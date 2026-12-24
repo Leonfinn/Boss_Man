@@ -1441,6 +1441,11 @@ describe("BOS-4565: a check ticket made before its build merges does not hold th
     const started = await c.setState(c.dev.id, { ticketId: ready.id, state: "in_progress" });
     expect(started.isError, started.text).toBe(false);
     expect((await c.row(ready.id)).systemState).toBe("in_progress");
+    // Rod round 2: nor can it be parked in Blocked on that check alone, where neither would ever move.
+    const parked = await c.setState(c.dev.id, { ticketId: ready.id, state: "blocked", summary: "Waiting for the live check" });
+    expect(parked.isError, parked.text).toBe(true);
+    expect(parked.text).toContain("its own after-merge check doesn't count");
+    expect((await c.row(ready.id)).systemState).toBe("in_progress");
 
     // The same start through work.updateTicket (the page and every service move) by the developer.
     const ready2 = await insertBuild("Second ready build later marked no code", "ready");

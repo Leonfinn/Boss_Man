@@ -24,7 +24,7 @@ import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, startBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
@@ -675,8 +675,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           const sig = b ? laneSignals(b) : null;
           return { ticketId: d.blockerTicketId, until: d.blockerTicketId ? d.until : null, ticketTitle: b?.title ?? null, ticketNumber: b?.number ?? null, ticketState: b?.systemState ?? null, ticketReviewStage: sig?.reviewStage ?? null, ticketWaitingOnOwner: sig?.waitingOnOwner ?? null, engagementId: d.blockerEngagementId, decisionId: d.blockerDecisionId };
         }),
-        // Why an in-progress ticket doesn't count towards a WIP limit (BOS-1172); null when it counts.
-        wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && linkOpen(d)), busyOn(t)?.id ?? null) : null,
+        // Why an in-progress ticket doesn't count towards a WIP limit (BOS-1172); null when it counts. A build's own check is no wait (BOS-4632, as in cantMoveSql).
+        wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && linkOpen(d) && byId.get(d.blockerTicketId!)?.checksTicketId !== t.id),busyOn(t)?.id ?? null) : null,
         // BOS-1908: the ticket this one's agent is running instead ("Agent busy on BOS-N"), and the one marked Next up in Ready.
         ownCheck: ownCheck.has(t.id),
         // BOS-3531: an In progress ticket with no run going may have a reason only the server knows (an update hold, or
@@ -809,7 +809,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       });
       // DR-080: merged work never waits in Blocked; the link is still recorded above.
       // BOS-4632: nor does a build on its own check (a noCode or no-repo build's check made as its sub-task): the check
-      // reports only once the build is finished, so Blocked would hold both. startBlockers leaves that link out.
+      // reports only once the build is finished, and nothing would hold it in Blocked (openBlockers leaves that link out).
       const [child] = await db.select({ checksTicketId: tickets.checksTicketId }).from(tickets).where(eq(tickets.id, childId));
       if (child?.checksTicketId === parent.id) return;
       if ((parent.systemState === "ready" || parent.systemState === "in_progress") && !parent.mergeCommit) await this.updateTicket(parent.id, { state: "blocked", overLimit: true, byAgentId });
@@ -1000,7 +1000,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // Starting work (BOS-254): a run can't begin a ticket that still waits on something unfinished,
       // or one in the Backlog nobody handed it. The owner, the CEO and managers override.
       if (target === "in_progress" && t.systemState !== "in_progress" && !patch.internal) {
-        const deps = await startBlockers(db, ticketId);
+        const deps = await openBlockers(db, ticketId);
         const [who] = patch.byAgentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, patch.byAgentId)) : [];
         const refusal = startRefusal({ systemState: t.systemState, createdAt: t.createdAt, lastActivityAt: t.lastActivityAt }, deps, { agentId: patch.byAgentId, role: who?.role ?? null });
         if (refusal) throw new WorkError(409, refusal);

@@ -28,7 +28,7 @@ import { heldTicketIds, pendingQuickCheck } from "./review-holds.js";
 import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
 import { endedWaitsByTicket } from "./park-waits.js";
-import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { notOwnCheck, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
 import { buildSummary } from "./watchdog-summary.js";
 import { dayFacts, dayLines } from "./weekly-summary.js";
@@ -444,7 +444,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
       .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
       .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
-      .where(inArray(ticketDependencies.blockedTicketId, ids));
+      .where(and(inArray(ticketDependencies.blockedTicketId, ids), notOwnCheck));
     const holds: SnapHold[] = depRows.map(({ dep, holderState, holderMergeCommit, engagementStatus, decisionStatus, decisionCreatedAt }) =>
       dep.blockerTicketId
         ? { blockedTicketId: dep.blockedTicketId, kind: "ticket", holderTicketId: dep.blockerTicketId, resolved: ticketBlockerFinished({ ticketState: holderState, mergeCommit: holderMergeCommit, until: dep.until }) }

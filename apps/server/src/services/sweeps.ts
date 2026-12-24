@@ -24,7 +24,7 @@ import { raiseDueGoalChecks } from "./goal-check.js";
 import { raiseHeldPortalCards } from "./feature-portal.js";
 import { record } from "./activity.js";
 import { agentWipHold, awaitingPlanApprovalSql, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, nothingToDoFor, readWipLimits, ticketIsBlocked, wasStarted, WIP_REFUSED_REASON } from "./agent-wip.js";
-import { blockedHolds, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
+import { blockedHolds, notOwnCheck, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
 import { checkPriority } from "./check-gate.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
 import { sweepPhoneApprove } from "./approve-tokens.js";
@@ -343,6 +343,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (b.t.systemState === "review" && mergeOrSignoffCard.has(b.t.id)) continue;
         // BOS-3862: an after-merge check waits by design on the build ticket it checks, until that merges. The build's own waits-on chain is still watched.
         if (blocked.checksTicketId === b.t.id && !b.t.mergeCommit) continue;
+        // BOS-4632: the same pair the other way round (a build that gets no merge commit): its own check never holds it.
+        if (b.t.checksTicketId === blocked.id && !blocked.mergeCommit) continue;
         // BOS-4249: a link "until merged" is satisfied once the blocker's merge commit is on main (BOS-989), so a merged,
         // watching blocker cannot stall it. BOS-4056 left these rows behind when it released them, so without this a blocker
         // watching its own after-merge work raised a false stale-blocker card on the next sweep. BOS-3862's after-merge check
@@ -1342,7 +1344,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .where(and(inArray(tickets.systemState, ["backlog", "blocked"]), eq(companies.paused, false), sql`exists (select 1 from ticket_dependencies td where td.blocked_ticket_id = ${tickets.id})`, sql`not exists (select 1 from ticket_dependencies td join tickets b on b.id = td.blocker_ticket_id where td.blocked_ticket_id = ${tickets.id} and ${ticketBlockerOpenSql("td", "b")})`,
         // Only if the last blocker finished after the ticket last changed state: a ticket put back in backlog on purpose stays there.
         // A blocker waited on "until merged" finishes at its merge, which stamps its last activity (BOS-989).
-        sql`(select max(greatest(b.state_changed_at, case when td.until = 'merged' and b.merge_commit is not null then b.last_activity_at end)) from ticket_dependencies td join tickets b on b.id = td.blocker_ticket_id where td.blocked_ticket_id = ${tickets.id}) > ${tickets.stateChangedAt}`));
+        // BOS-4632: a build's own check that is still open holds nothing (notOwnCheck), but it has not finished either, so it frees nothing.
+        sql`(select max(greatest(b.state_changed_at, case when td.until = 'merged' and b.merge_commit is not null then b.last_activity_at end)) from ticket_dependencies td join tickets b on b.id = td.blocker_ticket_id where td.blocked_ticket_id = ${tickets.id} and (b.system_state = 'done' or b.checks_ticket_id is distinct from td.blocked_ticket_id)) >${tickets.stateChangedAt}`));
     const byCompany = new Map<string, string[]>();
     for (const { id, title, companyId, stateNote, blockedUntil } of rows) {
       if (await isBlocked(id)) continue;
@@ -2213,7 +2216,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .from(ticketDependencies)
       .innerJoin(waiting, eq(waiting.id, ticketDependencies.blockedTicketId))
       .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
-      .where(and(eq(waiting.companyId, companyId), inArray(waiting.systemState, ["backlog", "ready", "blocked", "in_progress"])));
+      .where(and(eq(waiting.companyId, companyId), inArray(waiting.systemState, ["backlog", "ready", "blocked", "in_progress"]), notOwnCheck));
     for (const d of deps) if (!ticketBlockerFinished(d)) bump(d.blockerId, "starts");
     const inReview = await db
       .select({ id: tickets.id, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck })

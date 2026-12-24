@@ -25,7 +25,7 @@ import { WATCH_TRIGGER_REASON } from "./watch-triggers.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
-import { blockedHolds, openBlockers, startBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { blockedHolds, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
@@ -392,7 +392,7 @@ export function schedulerService(
     if (t?.state !== "backlog" && t?.state !== "ready") return false;
     // A launch starts a ticket handed to it; the start check's backlog rule asks about a wake nobody
     // handed over, which a launch always is.
-    if ((await startBlockers(db, ticketId)).some((b) => b.kind !== "decision")) return false;
+    if ((await openBlockers(db, ticketId)).some((b) => b.kind !== "decision")) return false;
     // The agent's WIP limit may hold the start: the ticket then waits in Ready and nothing starts (BOS-1029).
     const moved = await systemMoveTicket(db, { ticketId, from: ["backlog", "ready"], to: "in_progress", reason: "Boss Man: started on the wake", now: now() });
     if (moved?.systemState !== "in_progress") return false;
@@ -423,7 +423,7 @@ export function schedulerService(
   async function startRefusalFor(ticketId: string): Promise<string | null> {
     const held = await wipHeldRefusal(ticketId);
     if (held) return held;
-    const waiting = (await startBlockers(db, ticketId)).filter((b) => b.kind !== "decision");
+    const waiting = (await openBlockers(db, ticketId)).filter((b) => b.kind !== "decision");
     if (!waiting.length) return null;
     const names = waiting.map((d) => (d.title ? `"${d.title}"` : "another ticket"));
     return `it still waits on ${names.join(" and ")}, which ${waiting.length === 1 ? "isn't" : "aren't"} finished.`;
@@ -2967,8 +2967,7 @@ export function schedulerService(
       if (!cur || (cur.systemState !== "backlog" && cur.systemState !== "blocked")) return false;
       // A Blocked ticket uses the one "held in Blocked" rule (DR-061 Q2a, BOS-1532); a date still ahead is left to the parked branch below, which tells the assignee.
       // DR-080 (BOS-3108): the watch holds (merged_watch, check_watch) are not waits here: the ticket goes to Watching below.
-      // BOS-4632: a build's own open checks don't hold it here (startBlockers): they report only once it is finished.
-      if (cur.systemState === "blocked" ? (await blockedHolds(db, ticketId, { now: now(), ownChecksHold: false })).some((h) => h.kind !== "date" && h.kind !== "check_watch" && h.kind !== "merged_watch") : (await startBlockers(db, ticketId)).length) return false;
+      if (cur.systemState === "blocked" ? (await blockedHolds(db, ticketId, { now: now() })).some((h) => h.kind !== "date" && h.kind !== "check_watch" && h.kind !== "merged_watch") : (await openBlockers(db, ticketId)).length) return false;
       // DR-080: a check ticket whose build merged (or merged work with checks left) is watching, not Ready: its work is the watch.
       const watchAs = await watchingRule(db, ticketId);
       if (watchAs) {

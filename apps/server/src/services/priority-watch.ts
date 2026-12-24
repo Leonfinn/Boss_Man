@@ -17,7 +17,7 @@
 import { and, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
 import { ageWords, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { ticketBlockerFinished } from "./ticket-links.js";
+import { notOwnCheck, ticketBlockerFinished } from "./ticket-links.js";
 import { activity, agents, checkJobs, companies, decisions, notifications, reviewRequests, runs, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { CHECK_SLOTS_KEY, DEFAULT_CHECK_SLOTS } from "./check-queue.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
@@ -261,7 +261,7 @@ export function priorityWatchService(
       .select({ ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until })
       .from(ticketDependencies)
       .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
-      .where(eq(ticketDependencies.blockedTicketId, t.id));
+      .where(and(eq(ticketDependencies.blockedTicketId, t.id), notOwnCheck));
     const openWaitsOn = deps2.filter((d) => !ticketBlockerFinished(d)).length;
     const lineRows = await db
       .select({ id: activity.id, at: activity.at, detail: activity.detail })

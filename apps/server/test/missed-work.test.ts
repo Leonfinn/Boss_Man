@@ -423,6 +423,67 @@ describe("unmerged approvals sweep", () => {
 });
 
 
+// BOS-4632: a build that gets no merge commit (noCode, or no repo) links to its own after-merge check until done. The
+// check can only report on the finished build, so that link must never leave the build with nobody woken.
+describe("a build that waits only on its own check (BOS-4632)", () => {
+  /** The build, linked to its own open check as alignCheckLinks and create_ticket leave them. The check has nobody assigned, so only the build can be woken. */
+  const buildWithCheck = async (set: Partial<typeof tickets.$inferInsert>) => {
+    const build = await ctx.forgotten("Docs build", { noCode: true, ...set });
+    const check = await ctx.forgotten("Check of the docs build", { assigneeAgentId: null, checksTicketId: build, checksCriterion: 1 });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: build, blockerTicketId: check, until: "done" });
+    return build;
+  };
+  const stateOf = async (id: string) => (await ctx.db.select({ s: tickets.systemState }).from(tickets).where(eq(tickets.id, id)))[0]!.s;
+
+  it("In progress with an idle developer: the missed-work sweep wakes them", async () => {
+    ctx = await setup();
+    const build = await buildWithCheck({ systemState: "in_progress" });
+    expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 1 } });
+    expect((await ctx.missed()).map((w) => w.ticketId)).toEqual([build]);
+  });
+
+  it("urgent and In progress with an idle developer: the urgent-idle sweep wakes them", async () => {
+    ctx = await setup();
+    const build = await buildWithCheck({ systemState: "in_progress", urgent: true, lastActivityAt: new Date(Date.now() - 5 * 60_000) });
+    expect(await ctx.sweeps.run()).toMatchObject({ urgentIdle: { woken: 1 } });
+    expect((await ctx.db.select().from(wakes).where(eq(wakes.reason, URGENT_IDLE_REASON))).map((w) => w.ticketId)).toEqual([build]);
+  });
+
+  it("Blocked on a card: back to Ready with its developer woken once the card is answered", async () => {
+    ctx = await setup();
+    const build = await buildWithCheck({ systemState: "blocked" });
+    const d = await ctx.decisions.raise({ companyId: ctx.company.id, agentId: ctx.worker.id, question: "Which one?", options: ["A", "B"], recommended: "A" });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: build, blockerDecisionId: d.id });
+    await ctx.sweeps.run();
+    expect(await stateOf(build)).toBe("blocked");
+    await ctx.decisions.answer(d.id, "A");
+    expect(await stateOf(build)).toBe("ready");
+    expect((await ctx.db.select().from(wakes).where(eq(wakes.ticketId, build))).map((w) => w.agentId)).toContain(ctx.worker.id);
+  });
+
+  it("Blocked with nothing but its own check: the sweep frees it", async () => {
+    ctx = await setup();
+    const build = await buildWithCheck({ systemState: "blocked", stateChangedAt: new Date(Date.now() - HOUR) });
+    await ctx.sweeps.run();
+    expect(await stateOf(build)).toBe("ready");
+  });
+
+  it("in Backlog: the open check frees nothing, so the sweep leaves it there", async () => {
+    ctx = await setup();
+    const build = await buildWithCheck({ systemState: "backlog", stateChangedAt: new Date(Date.now() - HOUR) });
+    await ctx.sweeps.run();
+    expect(await stateOf(build)).toBe("backlog");
+  });
+
+  it("a wait on another ticket still holds it", async () => {
+    ctx = await setup();
+    const build = await buildWithCheck({ systemState: "in_progress" });
+    const other = await ctx.forgotten("Unrelated prerequisite", { assigneeAgentId: null });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: build, blockerTicketId: other });
+    expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0 } });
+  });
+});
+
 describe("urgent-idle sweep (BOS-346)", () => {
   it("wakes the idle assignee of an urgent in-progress ticket at once, once per ticket", async () => {
     ctx = await setup();
