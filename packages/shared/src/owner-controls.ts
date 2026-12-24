@@ -317,6 +317,8 @@ export const OWNER_FIELDS = {
   Settings: ["Find a setting"],
   Setup: [
     "Company name", "What it's for", "Project name", "The CEO", "Title", "Description", "Give it to",
+    // The company step's own run time limit (BOS-3666).
+    "Longest an agent may work in one go (minutes)",
     // The connect step's value box (BOS-2815); each key's box takes the provider's name, so it is not one fixed label.
     "The setup token",
     // The git-token step's box (BOS-2823), then the funding panel Setup shares with Settings and Projects. Since
