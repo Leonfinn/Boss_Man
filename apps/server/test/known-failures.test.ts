@@ -50,6 +50,61 @@ const vitestOutput = (test: string, message: string) => [
   "      Tests  1 failed | 2 passed (3)",
 ];
 
+/**
+ * A failed full check's log tail, in the shape check-all.sh really prints (taken from steps made to fail on purpose): no "FAIL"
+ * line, the steps that passed before it, the failed step's output, its closing "took ... (exit 1" line, then the exit lines.
+ */
+const fullLog = (step: string, output: string[], o: { noise?: string; seconds?: number } = {}) =>
+  [
+    "stderr | test/other.test.ts > logs a failure on purpose and passes",
+    o.noise ?? "Error: connect ECONNREFUSED while the server was stopped",
+    "FAIL  test/fixture.test.ts > a nested fixture > is not this failure",
+    `check-all: step test:shared took ${o.seconds ?? 40}s (exit 0, at 09:14:02 UTC)`,
+    "PASS check-all:test:shared",
+    ...output,
+    `check-all: step ${step} took ${(o.seconds ?? 40) * 2}s (exit 1, at 09:15:44 UTC)`,
+    "check-all: memory: limit 16.0 GB, memory-limit kills (oom_kill) during this check: 0",
+    "check-all: peak memory of this check about 1.2 GB (ceiling 6912 MB, BOSSMAN_CHECK_MEMORY_MB)",
+  ].join("\n");
+
+/** vitest's whole output: passing tests that log failures of their own, then its report. */
+const vitestReport = (o: { failed?: [string, string]; unhandled?: string }) => [
+  "> vitest run --reporter=default",
+  " RUN  v5.0.5 /srv/checkout/apps/server",
+  "stdout | test/quiet.test.ts > logs a failure on purpose and passes",
+  "FAIL  test/fixture.test.ts > a nested fixture > is not this failure",
+  "stderr | test/quiet.test.ts > logs a failure on purpose and passes",
+  "Error: connect ECONNREFUSED while the server was stopped",
+  " ✓ test/quiet.test.ts (1 test) 25ms",
+  ...(o.failed ? ["⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯", "", ` FAIL  ${o.failed[0]}`, o.failed[1], "", " ❯ test/port.test.ts:6:45", "⎯⎯⎯⎯⎯⎯⎯[1/1]⎯"] : []),
+  ...(o.unhandled
+    ? ["⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯", "", "Vitest caught 1 unhandled error during the test run.", "", "⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯⎯", o.unhandled, " ❯ test/quiet.test.ts:4:23", "", 'This error originated in "test/quiet.test.ts" test file.']
+    : []),
+  ` Test Files  ${o.failed ? "1 failed | " : ""}40 passed (41)`,
+  "   Duration  391ms (transform 42%, import 35%)",
+  "JSON report written to /srv/checkout/vitest-server.json",
+  ...(o.failed || o.unhandled ? [" ELIFECYCLE  Test failed. See above for more details."] : []),
+];
+
+/** Vite's output for a build that failed on one file. */
+const viteOutput = (at: string, message: string, code: string, dir = "/srv/checkout") => [
+  `> @boss-man/web@0.0.0 build ${dir}/apps/web`,
+  "> vite build",
+  "✗ Build failed in 669ms",
+  "error during build:",
+  "Build failed with 1 error:",
+  "",
+  `\u001b[31m[builtin:vite-transform] \u001b[0m${message}`,
+  `   ╭─[ ${at} ]`,
+  ` 1 │ ${code}`,
+  "───╯",
+  `    at #build (file://${dir}/node_modules/.pnpm/rolldown@1.2.19/node_modules/rolldown/dist/rolldown.mjs:146:34)`,
+  `${dir}/apps/web:`,
+  " ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL  @boss-man/web@0.0.0 build: `vite build`",
+  "Exit status 1",
+  " ELIFECYCLE  Command failed with exit code 1.",
+];
+
 async function setup() {
   const { db } = await shared;
   const [co] = await db.insert(companies).values({ name: `Co ${Math.random()}`, ticketPrefix: "BOS" } as never).returning();
@@ -114,6 +169,87 @@ describe("the failure signature", () => {
     for (const s of signatures) expect(s).not.toContain("check-quick: failed");
     // The same failure on another ticket, with the line moved, is still the same one.
     expect(logSignature(quickLog("shellcheck", shellcheckOutput("scripts/backup.sh", 31, "cp $src /backup", "SC2086 (info): Double quote to prevent globbing and word splitting.")))).toBe(signatures[0]);
+  });
+
+  describe("of a full check, which prints the failed step's name after its output", () => {
+    /** The failing test's name and message change; a passing test's log lines around it do not. */
+    const testStep = (test: string, message: string) => fullLog("test:server", vitestReport({ failed: [test, message] }));
+    const shellStep = (file: string, output: string[]) =>
+      fullLog("shell-tests", ["check machine: awk is GNU Awk 5.2.1", "ok: refuses when the pull failed", ...output, `test-shell: FAILED ${file} (exit 1)`]);
+    const unquoted = (file: string, line: number) => shellcheckOutput(file, line, "cp $src /backup", "SC2086 (info): Double quote to prevent globbing and word splitting.");
+    /** ShellCheck's parse errors: each line has the word "error" and the same text in every script. */
+    const unclosed = (file: string) => [`In ${file} line 2:`, "if [ -f /etc/hosts ]; then", "^-- SC1046 (error): Couldn't find 'fi' for this 'if'.", "^-- SC1073 (error): Couldn't parse this if expression. Fix to allow more checks."];
+
+    it("differs for a ShellCheck fault, a failed shell test, a failed web build and a failed test after the same passing tests", () => {
+      const logs = {
+        shellcheck: fullLog("shellcheck", unquoted("scripts/backup.sh", 12)),
+        parseError: fullLog("shellcheck", unclosed("scripts/backup.sh")),
+        parseErrorElsewhere: fullLog("shellcheck", unclosed("scripts/start.sh")),
+        shellTest: shellStep("scripts/backup.test.sh", ["FAIL: the port was not released"]),
+        sameTestOtherCase: shellStep("scripts/backup.test.sh", ["FAIL: the copy is empty"]),
+        otherShellTest: shellStep("scripts/start.test.sh", ["FAIL: the port was not released"]),
+        build: fullLog("build", viteOutput("src/pages/Board.tsx:12:9", "Unexpected token", "const a = (1 + ;")),
+        buildElsewhere: fullLog("build", viteOutput("src/pages/Team.tsx:12:9", "Unexpected token", "const b = [;")),
+        test: testStep("test/port.test.ts > opens the port", "AssertionError: expected 'closed' to be 'open'"),
+        otherTest: testStep("test/port.test.ts > closes the port", "AssertionError: expected 'open' to be 'closed'"),
+        unhandled: fullLog("test:server", vitestReport({ unhandled: "Error: the socket was left open" })),
+        skipped: fullLog("test:server", [...vitestReport({}), "check-no-skips: 40 passed, 1 skipped", "check-no-skips: these tests skipped. At the merge gate a missing web build, browser or Vite must fail, not skip:", "/srv/checkout/apps/server/test/page.test.ts: draws the page"]),
+        guard: fullLog("guard:owner-controls", ["Error: apps/web/src/pages/Board.tsx has a label the list does not hold: Send it", "check-guards: FAILED owner-controls"]),
+        typecheck: fullLog("typecheck:server", ["src/limit.ts(12,7): error TS2304: Cannot find name 'LIMIT'.", " ELIFECYCLE  Command failed with exit code 2."]),
+      };
+      const signatures = Object.fromEntries(Object.entries(logs).map(([k, l]) => [k, logSignature(l)]));
+      expect(Object.entries(signatures).filter(([, s]) => s === null)).toEqual([]);
+      expect(new Set(Object.values(signatures)).size, JSON.stringify(signatures, null, 1)).toBe(Object.keys(logs).length);
+      // None is taken from what a passing test logged.
+      for (const s of Object.values(signatures)) expect(s).not.toMatch(/econnrefused|nested fixture/);
+      expect(signatures.test).toContain("check-step:test:server:test/port.test.ts > opens the port > assertionerror");
+    });
+
+    it("is the same when the same step fails the same way on another ticket", () => {
+      const other = { dir: "/data/other", noise: "Error: a different passing test logged this", seconds: 71 };
+      const pairs: Array<[string, string]> = [
+        [fullLog("shellcheck", unquoted("scripts/backup.sh", 12)), fullLog("shellcheck", unquoted("scripts/backup.sh", 31), other)],
+        [shellStep("scripts/backup.test.sh", ["FAIL: exit 3 from /tmp/tmp.aB3 is wrong"]), shellStep("scripts/backup.test.sh", ["ok: one more passing case", "FAIL: exit 4 from /tmp/tmp.Zz9 is wrong"])],
+        [fullLog("build", viteOutput("src/Board.tsx:12:9", "Unexpected token", "const a = (1 + ;")), fullLog("build", viteOutput("src/Board.tsx:40:9", "Unexpected token", "const a = (1 + ;", "/data/other"), other)],
+        [fullLog("test:web", vitestReport({ failed: ["test/a.test.ts > opens", "Error: Test timed out in 5000ms."] })), fullLog("test:web", vitestReport({ failed: ["test/a.test.ts > opens", "Error: Test timed out in 15000ms."] }), other)],
+      ];
+      for (const [a, b] of pairs) {
+        expect(logSignature(a), a).not.toBeNull();
+        expect(logSignature(b)).toBe(logSignature(a));
+      }
+    });
+
+    it("is not taken from another check's log printed inside a test's output", () => {
+      // The nested log ends in its own failed step; the outer check went on after it.
+      const nested = fullLog("typecheck:shared", ["src/x.ts(1,2): error TS2304: Cannot find name 'NESTED'."]).split("\n");
+      const s = logSignature(fullLog("shell-tests", [...nested, "FAIL: the nested check should have passed", "test-shell: FAILED scripts/check-all.test.sh (exit 1)"]));
+      expect(s).toContain("check-step:shell-tests:scripts/check-all.test.sh > fail: the nested check should have passed");
+      // Cut off before the outer check printed its step, the log shows no failed step.
+      expect(logSignature([...nested, "ok: the nested check failed as it should"].join("\n"))).toBeNull();
+    });
+
+    it("is null when the step's output does not say what went wrong, whatever passing tests logged before it", () => {
+      const vague = {
+        shellTestSaysNothing: shellStep("scripts/backup.test.sh", []),
+        shellcheckSaysNothing: fullLog("shellcheck", []),
+        killedMidRun: fullLog("test:server", vitestReport({}).slice(0, 6)),
+        // The first-load limit replaces the bundler's error on a fresh checkout, so every failed build ends the same way.
+        buildErrorHidden: fullLog("build", ["✗ Build failed in 1.33s", "error during build:", "Error: ENOENT: no such file or directory, open '/srv/checkout/apps/web/dist/index.html'", "    at readFileSync (node:fs:440:20)", "  plugin: 'boss-man:first-load-limit',"]),
+        // The scripts' own tests run before the first step, and node's runner names no file.
+        outsideAnyStep: ["Error: connect ECONNREFUSED while the server was stopped", "not ok 12 - lists the files", "# pass 40", "# fail 1", "check-all: cpu: unknown"].join("\n"),
+        noStepNamed: ["Error: connect ECONNREFUSED while the server was stopped", "something else went on", "check-all: peak memory of this check about 1.2 GB"].join("\n"),
+      };
+      for (const [k, l] of Object.entries(vague)) expect(logSignature(l), k).toBeNull();
+    });
+  });
+
+  it("does not take a passing test's log line, or a parse error every script shares, from a quick check either", () => {
+    const unhandled = (message: string) => logSignature(quickLog("tests related to apps/server changes", vitestReport({ unhandled: message })));
+    expect(unhandled("Error: the socket was left open")).toContain("the socket was left open");
+    expect(unhandled("Error: the socket was left open")).not.toBe(unhandled("Error: the file was closed twice"));
+    const parse = (file: string) => logSignature(quickLog("ShellCheck", [`In ${file} line 2:`, "if true; then", "^-- SC1046 (error): Couldn't find 'fi' for this 'if'."]));
+    expect(parse("scripts/a.sh")).not.toBe(parse("scripts/b.sh"));
+    expect(parse("scripts/a.sh")).not.toBeNull();
   });
 
   it("is null when the log shows only that something failed", () => {
