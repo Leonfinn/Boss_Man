@@ -247,7 +247,14 @@ function explainSegment(seg: string): Part {
   const nested = /^\w+\+?=\$\((.+)$/.exec(args[0] ?? "");
   if (nested) args[0] = nested[1]!.replace(/\)$/, "");
   let assigns = Boolean(nested);
-  while (args[0] && (/^\w+\+?=/.test(args[0]) || KEYWORDS.has(args[0]) || /^[\w-]+\(\)$|^[\w-]*\)$/.test(args[0]))) assigns = /^\w+\+?=/.test(args.shift()!) || assigns;
+  // Count the leading words, then drop them in one go: a shift() per word moves the whole rest of a long list each time (BOS-4768).
+  let lead = 0;
+  for (; args[lead]; lead++) {
+    const word = args[lead]!;
+    if (/^\w+\+?=/.test(word)) assigns = true;
+    else if (!KEYWORDS.has(word) && !/^[\w-]+\(\)$|^[\w-]*\)$/.test(word)) break;
+  }
+  args.splice(0, lead);
   const program = (args[0] ?? "").split("/").pop() ?? "";
   const first = seg.trimStart().split(/\s+/)[0] ?? "";
   const rest = args.slice(1);
