@@ -18,7 +18,7 @@ import type { ModelChoice } from "./models.js";
 import { getStandingRules, normalizeStandingRules, setStandingRules, standingRulesError, StandingRulesError } from "./standing-rules.js";
 import { coverageFromRows, type PricedCoverage } from "./cost-check.js";
 import { servedByKind } from "./served-account.js";
-import { usableFundingSources } from "./funding.js";
+import { usableFundingSources } from "./company-funding.js";
 
 export class AgentError extends Error {
   constructor(

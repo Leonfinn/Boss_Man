@@ -16,7 +16,7 @@ import { cleanPath, LIMITS, needsLine, noInstructionsReason, normalise, parseSki
 import { sha256 } from "./skill-files.js";
 import { allowsPrivate, gitHostAddress, reachesStack, sendableAddress } from "./launcher.js";
 import { normalizeStandingRules, standingRulesError } from "./standing-rules.js";
-import { fittingSubscriptionForCompany } from "./funding.js";
+import { fittingSubscriptionForCompany } from "./company-funding.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { applySettings, PackageSettings, screenSettings } from "./company-settings-package.js";
 import { AGENT_NOTES_FILE, applyNotes, notesLine, screenNotes, screenWatchdog } from "./company-way-of-working.js";
