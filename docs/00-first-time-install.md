@@ -269,6 +269,8 @@ On a fresh install, Boss Man requires a **one-time setup code** so nobody else w
 docker compose logs server | grep "One-time setup code"
 ```
 
+The server writes the same code to its log at every start until the owner account exists. If the command prints nothing, run `docker compose restart server`, wait a minute and try again.
+
 On your own computer, open `http://`, the `BOSSMAN_BIND` address and `:3100` in a browser, for example `http://192.168.1.20:3100`. Use the port from your `.env`.
 
 You see "Create the owner account. There's only one, and it controls every company on this server."

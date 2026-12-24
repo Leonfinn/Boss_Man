@@ -35,7 +35,7 @@ case "$*" in
     if [ -e "$FAKE_DIR/key-made" ]; then echo "Kept master.key (already there; not changed)"; echo "Kept db_password (already there; not changed)"; echo "Kept setup.code (already there; not changed)"
     else touch "$FAKE_DIR/key-made"; echo "Created master.key"; echo "Created db_password"; echo "Created setup.code"; fi
     echo "One-time setup code: ABCD-EFGH-JKLM-NPQR"
-    echo "Enter this code when you create the owner account. Once the owner account exists, the code stops working."
+    echo "Enter this code when you create the owner account. If you already have an owner account, ignore it: it no longer works."
     echo "Setup is done. Two small keys were made, and you need a copy of both:"
     echo "  (umask 077; docker run --rm -v boss-man_config:/from/config:ro tar czf - -C /from . > boss-man-keys.tgz)" ;;
   "compose version") [ -z "${NO_COMPOSE:-}" ] || exit 1 ;;
@@ -454,5 +454,22 @@ rm -rf "$D" "$T/key-made"
 FAKE_HOST_IPS="192.168.1.20 172.17.0.1" run --host 0.0.0.0 || fail "0.0.0.0 with private IPs failed"
 said "WARNING:" && fail "0.0.0.0 with only private IPs triggered the public-host warning"
 rm -f "$T/bin/hostname"
+# A host name is looked up: a public answer warns, a private one does not.
+cat >"$T/bin/getent" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *public.example.com) echo "203.0.113.20 STREAM public.example.com" ;;
+  *home.example.com) echo "192.168.1.30 STREAM home.example.com" ;;
+  *) exit 2 ;;
+esac
+FAKE
+chmod +x "$T/bin/getent"
+rm -rf "$D" "$T/key-made"
+run --host public.example.com || fail "a host name with a public address failed"
+said "WARNING: public.example.com resolves to a public internet address (203.0.113.20)." || fail "a host name with a public address did not warn"
+rm -rf "$D" "$T/key-made"
+run --host home.example.com || fail "a host name with a private address failed"
+said "WARNING:" && fail "a host name with a private address triggered the public-host warning"
+rm -f "$T/bin/getent"
 
 echo "install-images-script.test.sh: ok"

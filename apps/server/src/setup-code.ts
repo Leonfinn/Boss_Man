@@ -40,14 +40,16 @@ function isEncryptedSetting(v: unknown): v is EncryptedSetting {
   return !!v && typeof v === "object" && typeof (v as EncryptedSetting).ciphertext === "string" && typeof (v as EncryptedSetting).wrappedKey === "string";
 }
 
-function readSetupCodeFile(file: string): string | undefined {
+function readSetupCodeFile(file: string, log: (msg: string) => void): string | undefined {
   if (!existsSync(file)) return undefined;
   try {
     const raw = readFileSync(file, "utf8").trim();
-    return raw || undefined;
-  } catch {
-    return undefined;
+    if (raw) return raw;
+    log(`The setup code file ${file} is empty, so the code the installer printed does not work. Use the code below instead.`);
+  } catch (err) {
+    log(`The setup code file ${file} could not be read (${(err as NodeJS.ErrnoException).code ?? "unknown error"}), so the code the installer printed does not work. Use the code below instead.`);
   }
+  return undefined;
 }
 
 export function formatSetupCodeBanner(code: string): string {
@@ -77,7 +79,7 @@ export async function resolveInitialSetupCode(opts: {
   const [ownerCount] = await db.select({ n: count() }).from(owners);
   if ((ownerCount?.n ?? 0) > 0) return undefined;
 
-  let code = env.BOSSMAN_SETUP_CODE?.trim() || (env.BOSSMAN_SETUP_CODE_FILE ? readSetupCodeFile(env.BOSSMAN_SETUP_CODE_FILE) : undefined);
+  let code = env.BOSSMAN_SETUP_CODE?.trim() || (env.BOSSMAN_SETUP_CODE_FILE ? readSetupCodeFile(env.BOSSMAN_SETUP_CODE_FILE, log) : undefined);
 
   if (!code) {
     const [existing] = await db.select().from(settings).where(eq(settings.key, SETUP_CODE_SETTING_KEY));

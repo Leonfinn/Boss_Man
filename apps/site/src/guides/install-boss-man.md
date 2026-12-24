@@ -191,7 +191,7 @@ If you see `Connection refused`, the server has not started yet or the port is w
 
 ### 6. Make the owner account
 
-On a fresh install, Boss Man requires a **one-time setup code** so nobody else can claim the owner account first. Read it from the server log:
+On a fresh install, Boss Man requires a **one-time setup code** so nobody else can claim the owner account first. Read it from the server log. The server writes the same code there at every start until the owner account exists, so if the command prints nothing, run `docker compose restart server`, wait a minute and try again:
 
 ```sh Run in the boss-man source folder
 docker compose logs server | grep "One-time setup code"

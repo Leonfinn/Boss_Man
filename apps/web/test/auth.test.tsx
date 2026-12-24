@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Auth } from "../src/pages/Auth";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -55,8 +56,7 @@ describe("first run (BOS-2826)", () => {
 
   it("sends the setup code to /api/setup on first run (BOS-4208)", async () => {
     const onDone = vi.fn();
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ username: "leon" }), { status: 201 }));
-    vi.stubGlobal("fetch", fetchMock);
+    const fetchMock = stubFetchByUrl({ "/api/setup": () => new Response(JSON.stringify({ username: "leon" }), { status: 201 }) });
     render(<Auth firstRun={true} onDone={onDone} />);
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "leon" } });
     fireEvent.change(screen.getByLabelText("Password", { selector: "input" }), { target: { value: "correct horse battery" } });
@@ -89,10 +89,22 @@ describe("first run refusals (BOS-3640)", () => {
   });
 
   it("shows the server's message when the setup code is wrong (BOS-4208)", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "invalid_setup_code", message: "That setup code does not match. Check the terminal output from when Boss Man installed." }), { status: 403 })));
+    const message = `That setup code does not match. "Can't find the code?" shows how to print it again.`;
+    stubFetchByUrl({ "/api/setup": () => new Response(JSON.stringify({ error: "invalid_setup_code", message }), { status: 403 }) });
     render(<Auth firstRun={true} onDone={() => {}} />);
     submitFirstRun();
-    expect((await screen.findByRole("alert")).textContent).toBe("That setup code does not match. Check the terminal output from when Boss Man installed.");
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+  });
+
+  it("says how to print a lost setup code again, for both kinds of install, and not on sign-in (BOS-4208)", () => {
+    const { rerender } = render(<Auth firstRun={true} onDone={() => {}} />);
+    const help = screen.getByText("Can't find the code?").closest("details")!;
+    expect([...help.querySelectorAll("code")].map((c) => c.textContent)).toEqual([
+      "docker compose --env-file images.env -f docker-compose.images.yml run --rm setup",
+      'docker compose logs server | grep "One-time setup code"',
+    ]);
+    rerender(<Auth firstRun={false} onDone={() => {}} />);
+    expect(screen.queryByText("Can't find the code?")).toBeNull();
   });
 
   it("shows the server's own sentence for a refused input, not the fixed 12-character line", async () => {

@@ -50,7 +50,7 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = (name: string) => (scratch ? path.join(scratch, `auth-setup-code-${name}.png`) : null);
 
 const pageHtml = (firstRun: boolean) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>${renderToStaticMarkup(<Auth firstRun={firstRun} onDone={() => {}} />)}</body></html>`;
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body>${renderToStaticMarkup(<Auth firstRun={firstRun} onDone={() => {}} />)}</body></html>`;
 
 const devices = [
   { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
@@ -64,7 +64,9 @@ describe.skipIf(!browser)("Auth first-run Setup code layout (BOS-4208)", () => {
       const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await page.setContent(pageHtml(true), { waitUntil: "load" });
-        const metrics = await page.evaluate(() => {
+        // Without the viewport line above a phone lays the page out 980 px wide, and every check below passes on the wrong page.
+        expect(await page.evaluate(() => window.innerWidth)).toBe(d.viewport.width);
+        const measure = () => {
           const form = document.querySelector("form") as HTMLElement;
           const again = document.getElementById("password-again") as HTMLElement;
           const code = document.getElementById("setup-code") as HTMLElement;
@@ -82,17 +84,35 @@ describe.skipIf(!browser)("Auth first-run Setup code layout (BOS-4208)", () => {
             hintInsideForm: hBox.left >= fBox.left - 0.5 && hBox.right <= fBox.right + 0.5,
             belowAgain: cBox.top > aBox.bottom,
             aboveSubmit: hBox.bottom < bBox.top,
+            // The "Can't find the code?" commands: shown or not, each inside the form and wrapped, not cut off or scrolling sideways.
+            commands: [...document.querySelectorAll("details pre")].map((el) => {
+              const p = el as HTMLElement;
+              const b = p.getBoundingClientRect();
+              return { shown: p.checkVisibility(), fits: b.left >= fBox.left - 0.5 && b.right <= fBox.right + 0.5 && p.scrollWidth <= p.clientWidth && p.scrollHeight <= p.clientHeight + 1, above: b.bottom < bBox.top };
+            }),
           };
-        });
+        };
+        const metrics = await page.evaluate(measure);
         expect(metrics.overflowX).toBe(false);
         expect(metrics.codeHeight).toBeGreaterThanOrEqual(30);
         expect(metrics.codeInsideForm).toBe(true);
         expect(metrics.hintInsideForm).toBe(true);
         expect(metrics.belowAgain).toBe(true);
         expect(metrics.aboveSubmit).toBe(true);
+        expect(metrics.commands.map((c) => c.shown)).toEqual([false, false]);
 
         const out = shotPath(d.name);
         if (out) await page.screenshot({ path: out, fullPage: true });
+
+        await page.evaluate(() => document.querySelector("details")!.setAttribute("open", ""));
+        const opened = await page.evaluate(measure);
+        expect(opened.overflowX).toBe(false);
+        expect(opened.commands).toEqual([
+          { shown: true, fits: true, above: true },
+          { shown: true, fits: true, above: true },
+        ]);
+        const openOut = shotPath(`${d.name}-open`);
+        if (openOut) await page.screenshot({ path: openOut, fullPage: true });
       } finally {
         await page.close();
       }

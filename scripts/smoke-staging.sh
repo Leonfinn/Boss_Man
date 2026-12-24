@@ -11,6 +11,8 @@
 # Sign-in checks use an optional smoke account: SMOKE_CREDENTIALS names a root-only file with two lines,
 # smoke_username=<name> and smoke_password=<password>. The values are only ever sent to staging's own address and
 # never printed. Without the file those checks are "skipped: not set up", never a failure.
+# On a staging with no owner yet, creating that account needs the one-time setup code (BOS-4208). The script reads it from
+# staging's own server log and never prints it; nothing has to be typed or kept in a file.
 # With no company on staging, the check makes a staging-only company and project (BOS-2405); SMOKE_RUNNER_WAIT (seconds, default 120) is how long it waits for that company's runner to connect.
 # Other environment: SMOKE_TIMEOUT (seconds per request, default 10), SMOKE_WAIT (seconds to wait for the address, default 60),
 # SMOKE_PRODUCTION_PROJECT (compose project whose containers must not change, default boss-man).
@@ -85,30 +87,35 @@ else
 fi
 
 # 2, 4, 5. Sign-in, a ticket and the runner, with the smoke account.
-CRED="${SMOKE_CREDENTIALS:-}" user="" pass="" setup_code="${BOSSMAN_SETUP_CODE:-}"
+CRED="${SMOKE_CREDENTIALS:-}" user="" pass=""
 if [[ -n $CRED && -f $CRED && ! -L $CRED ]]; then
   user="$(grep -E '^smoke_username=' "$CRED" | head -n 1 | cut -d= -f2-)"; pass="$(grep -E '^smoke_password=' "$CRED" | head -n 1 | cut -d= -f2-)"
-  setup_code="$(grep -E '^setup_code=' "$CRED" | head -n 1 | cut -d= -f2- || true)"
-  setup_code="${setup_code:-${BOSSMAN_SETUP_CODE:-}}"
 fi
+# The one-time setup code from staging's own server log: the server writes it at every start until an owner exists, before
+# it answers /api/health. The compose files and project are the ones deploy-staging.sh uses; production's project is never read.
+staging_setup_code() {
+  local proj; proj="$(env_get COMPOSE_PROJECT_NAME)"; proj="${proj:-boss-man-staging}"
+  ((HAVE_DOCKER)) && [[ $proj != "$PROD_PROJECT" ]] || return 0
+  (cd "$DIR" && COMPOSE_PROJECT_NAME="$proj" docker compose -p "$proj" -f docker-compose.yml -f deploy/staging.yml logs --no-color server 2>/dev/null) |
+    grep -oE 'One-time setup code: [A-Z0-9-]+' | tail -n 1 | sed 's/.*: //'
+}
 if [[ -z $health ]]; then
   report signin skipped "the address did not answer"; report ticket skipped "the address did not answer"; report runner skipped "the address did not answer"
 elif [[ -z $user || -z $pass ]]; then
   report signin skipped "not set up: no smoke account file"; report ticket skipped "not set up: no smoke account file"; report runner skipped "not set up: no smoke account file"
 else
   # JSON-escape backslash and quote (a bare one made invalid JSON or a wrong password); drop a CR left by a Windows-edited file.
-  user="${user%$'\r'}"; pass="${pass%$'\r'}"; setup_code="${setup_code%$'\r'}"
+  user="${user%$'\r'}"; pass="${pass%$'\r'}"
   user="${user//\\/\\\\}"; user="${user//\"/\\\"}"; pass="${pass//\\/\\\\}"; pass="${pass//\"/\\\"}"
-  setup_code="${setup_code//\\/\\\\}"; setup_code="${setup_code//\"/\\\"}"
   body="$(printf '{"username":"%s","password":"%s"}' "$user" "$pass")"
-  setup_body="$body"
-  [[ -z $setup_code ]] || setup_body="$(printf '{"username":"%s","password":"%s","setupCode":"%s"}' "$user" "$pass" "$setup_code")"
   # A fresh staging (new host, or its data removed with down -v) has no owner at all, so the smoke account can't exist yet.
   # Boss Man's first-run setup (POST /api/setup) creates the one owner and refuses with 409 once an owner exists, so it can
   # never change an account that is already there. Staging holds no real data; the smoke account becomes its owner.
-  created=""; needs=""; scode=""
+  created=""; needs=""; scode=""; setup_code=""
   if [[ $(api "$BASE/api/setup" 2>/dev/null | field needsSetup) == true ]]; then
-    needs=1
+    needs=1; setup_code="$(staging_setup_code)" setup_body="$body"
+    # An older staging commit has no setup code and prints none: the plain body still works there.
+    [[ -z $setup_code ]] || setup_body="$(printf '{"username":"%s","password":"%s","setupCode":"%s"}' "$user" "$pass" "$setup_code")"
     # Boss Man refuses a password under 12 characters (and a name over 64), so setup fails with 400 and no owner is made.
     scode="$(printf '%s' "$setup_body" | api -o /dev/null -w '%{http_code}' --data-binary @- "$BASE/api/setup" 2>/dev/null)"
     [[ $scode == 201 ]] && created=1
@@ -180,6 +187,10 @@ else
         hint=": staging already has an owner whose name or password differs from the credentials file"
       elif [[ $scode == 400 ]]; then
         hint=": staging has no owner, but it refused to create one from the credentials file (the password must be at least 12 characters and the name at most 64; the password is ${#pass} characters, the name ${#user})"
+      elif [[ $scode == 403 && -z $setup_code ]]; then
+        hint=": staging has no owner, and its one-time setup code was not found in staging's server log (restart staging's server and it prints it again)"
+      elif [[ $scode == 403 ]]; then
+        hint=": staging has no owner, and it refused the one-time setup code found in its server log"
       else
         hint=": staging has no owner and creating one from the credentials file failed (HTTP ${scode:-none})"
       fi

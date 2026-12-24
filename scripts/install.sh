@@ -148,8 +148,8 @@ echo
 say "Boss Man is running. Open http://$shown:$port and make the owner account."
 if [ -n "$setup_code" ]; then
   say "One-time setup code: $setup_code"
-  say 'Enter this code on the "Create owner account" page. Once the owner account exists, the code stops working.'
+  say 'Enter this code on the "Create owner account" page. If you already have an owner account, ignore it: it no longer works.'
 else
-  say "On a fresh install, view the one-time setup code with: docker compose logs server | grep 'One-time setup code'"
+  say "If you have not made the owner account yet, you need the one-time setup code. In $repo, this prints it: docker compose logs server | grep 'One-time setup code'"
 fi
 say "Now copy $key somewhere safe outside this machine. Without it, stored secrets cannot be read again."

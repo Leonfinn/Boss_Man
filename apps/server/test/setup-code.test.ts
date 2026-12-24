@@ -160,4 +160,20 @@ describe("resolveInitialSetupCode (BOS-4208)", () => {
     expect(afterOwner).toBeUndefined();
     expect(afterLogs).toEqual([]);
   });
+
+  it("says so in the log when the code file exists but can't be read or is empty, and prints the code that works instead", async () => {
+    const t = await makeSetupApp();
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-code-"));
+    dirs.push(dir);
+    const empty = path.join(dir, "empty.code");
+    writeFileSync(empty, "\n");
+    // A folder in the file's place can't be read by any user, root included (a mode of 000 would not stop root).
+    for (const [file, why] of [[dir, "could not be read (EISDIR)"], [empty, "is empty"]] as const) {
+      const logs: string[] = [];
+      const code = await resolveInitialSetupCode({ db: t.db, master: t.master, env: { BOSSMAN_SETUP_CODE_FILE: file }, log: (m) => logs.push(m) });
+      expect(logs[0]).toContain(why);
+      expect(logs[0]).toContain("Use the code below instead.");
+      expect(logs[1]).toContain(`One-time setup code: ${code}`);
+    }
+  });
 });

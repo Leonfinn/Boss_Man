@@ -391,7 +391,7 @@ else
 fi
 if [ -n "$setup_code" ]; then
   say "One-time setup code: $setup_code"
-  say 'Enter this code on the "Create owner account" page. Once the owner account exists, the code stops working.'
+  say 'Enter this code on the "Create owner account" page. If you already have an owner account, ignore it: it no longer works.'
 fi
 if [ -n "$public_addrs" ]; then
   echo

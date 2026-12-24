@@ -34,7 +34,7 @@ export function readSetupCode(dir: string): string | null {
 export function setupCodeLines(code: string): string[] {
   return [
     `One-time setup code: ${code}`,
-    "Enter this code when you create the owner account. Once the owner account exists, the code stops working.",
+    "Enter this code when you create the owner account. If you already have an owner account, ignore it: it no longer works.",
   ];
 }
 

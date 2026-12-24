@@ -88,6 +88,18 @@ export function Auth({ firstRun: firstRunProp, onDone }: { firstRun: boolean; on
               <small id="setup-code-hint" className="muted">
                 Printed in your terminal when Boss Man installed.
               </small>
+              <details>
+                <summary>Can't find the code?</summary>
+                <p className="muted">Print it again, on the machine Boss Man runs on, in the folder you installed it in. The code stays the same.</p>
+                <p>If you installed from ready-made images:</p>
+                <pre className="chapter-text">
+                  <code>docker compose --env-file images.env -f docker-compose.images.yml run --rm setup</code>
+                </pre>
+                <p>If you built Boss Man from its code:</p>
+                <pre className="chapter-text">
+                  <code>docker compose logs server | grep "One-time setup code"</code>
+                </pre>
+              </details>
             </div>
           </>
         )}

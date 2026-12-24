@@ -2075,7 +2075,8 @@ export async function buildApp(opts: AppOptions) {
   });
 
   /** First run only: create the single owner account. */
-  let activeSetupCode = opts.setupCode?.trim() || undefined;
+  // Never cleared after sign-up: the owner count above already refuses, and a second request in flight must still meet the check.
+  const activeSetupCode = opts.setupCode?.trim() || undefined;
   const setupAttempts = loginLimiter(opts.loginLimits, () => (opts.now ? opts.now().getTime() : Date.now()));
   app.post("/api/setup", async (req, reply) => {
     const [row] = await db.select({ n: count() }).from(owners);
@@ -2093,16 +2094,15 @@ export async function buildApp(opts: AppOptions) {
       const rawCode = typeof (req.body as { setupCode?: unknown } | null)?.setupCode === "string" ? (req.body as { setupCode: string }).setupCode : "";
       if (!rawCode.trim()) {
         setupAttempts.failed(req.ip, req.ip);
-        return reply.code(403).send({ error: "setup_code_required", message: "Enter the one-time setup code printed when Boss Man installed." });
+        return reply.code(403).send({ error: "setup_code_required", message: `Enter the one-time setup code printed when Boss Man installed. "Can't find the code?" shows how to print it again.` });
       }
       if (!setupCodesMatch(activeSetupCode, rawCode)) {
         setupAttempts.failed(req.ip, req.ip);
-        return reply.code(403).send({ error: "invalid_setup_code", message: "That setup code does not match. Check the terminal output from when Boss Man installed." });
+        return reply.code(403).send({ error: "invalid_setup_code", message: `That setup code does not match. "Can't find the code?" shows how to print it again.` });
       }
     }
     const body = SetupCredentials.parse(req.body);
     const [owner] = await db.insert(owners).values({ username: body.username, passwordHash: await hashPassword(body.password) }).returning();
-    activeSetupCode = undefined;
     setupAttempts.succeeded(req.ip, req.ip);
     await clearStoredSetupCode(db);
     await startSession(req, reply, owner!.id);
