@@ -26,6 +26,7 @@ import { NOTHING_CHANGED, ReviewError } from "./services/review.js";
 import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem, noVisualChangeVsShotCriterion } from "./services/render-check-gate.js";
 import { readVerdicts, authorNewWordsRefusal, describeRecurSchedule, parseRecurSchedule, HOW_TO_WAIT, settledFactRefusal } from "@boss-man/shared";
 import { renderCheckForMove } from "./services/render-check-move.js";
+import { siteCheckForMove } from "./services/site-shots-move.js";
 import { NO_CHECK_COMMAND } from "./services/check-request.js";
 import { otherProducts, serverIsGoLive } from "./services/go-live-wait.js";
 import { ownerFacingFiles, SURFACES_MAX, surfacesProblem, surfacesRefusal } from "./services/surfaces-gate.js";
@@ -1017,9 +1018,13 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // its render tests), so they run only for the company whose merges this server deploys. Another company's repo
       // may use the same folder names for its own app, and was asked for Boss Man's Surfaces, render test and words.
       if (state === "review" && !sameState && !withCriteria.noCode && (await serverIsGoLive(db, scope.companyId))) {
-        // Both checks read the branch diff; diffOnce asks the runner for it once. Both refusals are given together.
+        // All diff-based move checks share diffOnce so the runner is asked once. Refusals are given together.
         const reads = diffOnce(review);
-        const [r, g] = await Promise.all([renderCheckForMove(db, reads, { ticketId, companyId: scope.companyId, noVisualChange }), listGuardForMove(db, reads, { ticketId, companyId: scope.companyId })]);
+        const [r, g, site] = await Promise.all([
+          renderCheckForMove(db, reads, { ticketId, companyId: scope.companyId, noVisualChange }),
+          listGuardForMove(db, reads, { ticketId, companyId: scope.companyId }),
+          siteCheckForMove(db, reads, { ticketId, companyId: scope.companyId }),
+        ]);
         const guardRefusal = listGuardWrong?.trim() ? undefined : g.refusal;
         // BOS-2733: the same cached diff; one that can't be read skips the check, like the others.
         const [withRepo] = surfaces?.trim() ? [] : await db.select({ url: projects.repoUrl }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
@@ -1040,11 +1045,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
                 const files = figuresCardFiles(d);
                 return files.length ? figuresReadingRefusal(files) : undefined;
               }, () => undefined);
-        if (r.refusal || guardRefusal || surfacesRefused || wordsRefused || figuresRefused) return fail([r.refusal, guardRefusal, surfacesRefused, wordsRefused, figuresRefused].filter(Boolean).join("\n\n"));
+        if (r.refusal || guardRefusal || surfacesRefused || wordsRefused || figuresRefused || site.refusal) return fail([r.refusal, guardRefusal, surfacesRefused, wordsRefused, figuresRefused, site.refusal].filter(Boolean).join("\n\n"));
         if (surfaces?.trim()) summary = `${summary?.trim() ?? ""}\nSurfaces: ${surfaces.trim()}`;
         if (figuresReading?.trim()) summary = `${summary?.trim() ?? ""}\nFigures reading: ${figuresReading.trim()}`;
         if (r.skipped) renderUnread = "\n\nThe branch's diff couldn't be read, so the screen-change check (BOS-2511) was skipped: if this changes a screen's layout, add a render test and before/after screenshots anyway; the reviewer will ask for them.";
         if (g.skipped && !r.skipped) renderUnread += "\n\nThe list-guard check (BOS-2522) couldn't run, so the queued quick check is the first to run the owner-controls, wake-classes and update-waits guards.";
+        if (site.skipped) renderUnread += "\n\nThe website screenshot check (BOS-4147) was skipped because the branch's diff couldn't be read: if this changes apps/site/, attach Chromium and WebKit laptop and phone screenshots anyway; the reviewer will check them.";
         // Kept with the move so the reviewer reads it and agrees or not.
         if (r.layout && noVisualChange?.trim()) summary = `${summary?.trim() ?? ""}\nNo visual change (author's reason): ${noVisualChange.trim()}`;
         if (g.refusal && listGuardWrong?.trim()) summary = `${summary?.trim() ?? ""}\nList-guard check overruled (author's reason): ${listGuardWrong.trim()}`;
