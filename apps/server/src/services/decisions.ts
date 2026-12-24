@@ -29,6 +29,8 @@ import {
   judgePermission,
   selfSetVariableRefusal,
   shellFileWriteRefusal,
+  ENV_PRINT_HINT,
+  ENV_PRINT_RULE,
   inlineCodeRefusal,
   INLINE_CODE_REFUSAL_RULE,
   INLINE_CODE_RULE,
@@ -49,6 +51,7 @@ import {
   ownerWhy,
   formatDate,
   cardAnswerLine,
+  saysStillWrong,
   optionVerdictsRefusal,
   type OptionVerdicts,
   type AlwaysChoice,
@@ -89,8 +92,8 @@ import { signoffFacts, type SignoffFacts } from "./signoff-facts.js";
 import { planOverlapNote as overlapNoteOf, planOverlaps } from "./merge-line-conflicts.js";
 import { overrideLines, parseStoredOverride, resolveOverride } from "./lint-override.js";
 import { type CardLint, type LintFinding, SCREEN_DIFFERENT_OPTION, THIS_HOST_POINTER, fillHostTokensIn, lintLines, outsideSiteKeys, unfilledTokens } from "./steps.js";
-import { HOST_TOKEN_HELP, NOT_GIVEN, type OwnerSetupFacts, checkOwnerSetup } from "./owner-setup-check.js";
-import { otherProducts } from "./go-live-wait.js";
+import { HOST_TOKEN_HELP, type OwnerSetupFacts,checkOwnerSetup, setupWhyLines } from "./owner-setup-check.js";
+import { otherProducts, projectNames } from "./go-live-wait.js";
 import { loadCompanyFacts } from "./company-facts.js";
 import type { Addon } from "./addons.js";
 import { type CardOpening, type OwnerOnlyKind, routeAgentCard, CHECK_AGAIN, CHECK_SEND_BACK, CHECK_SKIP, isSystemCard, ceoAnswerRefusal, OWNER_ONLY_ANSWER_TYPES, fileList } from "./card-check.js";
@@ -239,6 +242,8 @@ export type DeployUpdate = {
   /** Plain yes/no needs for a hand-applied update (BOS-218). */
   needsDeployerCopy?: boolean;
   needsRunnerUpdate?: boolean;
+  /** BOS-4512: the update changes the launcher, so the by-hand card has a launcher rebuild step the host can confirm. */
+  needsLauncherRebuild?: boolean;
   risks: string[];
 };
 
@@ -291,7 +296,7 @@ export type DecisionContext =
   | { type: "engagement"; engagementId: string }
   | { type: "question"; /** Why only the owner can take this card (BOS-1318). Counted by Moony; the CEO may never answer one. */ ownerOnly?: OwnerOnlyKind; ownerOnlyWhy?: string; /** What the agent tried first, and why only the owner can do this. */ triedFirst?: string; /** Numbered steps when the owner must do something, with no checker tags (BOS-1665). */ steps?: string[]; /** Where each step's clicks came from (R19), by step; the owner reads a muted line from it, never the tag. */ stepSources?: Array<StepSource | null>; /** Why this ask is still fresh even though the owner answered something like it before (BOS-123). */ stillNeeded?: string; /** The card opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening; /** The owner has to act (BOS-243 rule 1: never phone-approvable). */ ownerMustDo?: true; /** The raiser marked it as holding the linked ticket's merge until it is answered (BOS-1078); without it the card never holds a merge. */ holdsMerge?: true; /** One line, by the asking agent, on what the recommended option does: the phone Approve text (BOS-243). */ approveSummary?: string; /** What the owner-step lint flagged, and a CEO override (BOS-417). */ lint?: CardLint; /** A plan put by submit_plan for a plan-first ticket that has no ExitPlanMode (BOS-531): approving it sets planApprovedAt. */ plan?: boolean; /** The planner's plan text, kept on the card so approving it records that plan (BOS-4425). */ planText?: string; /** BOS-3339: the planner's plain-words summary of the plan, shown first on the card. */ ownerSummary?: string; /** BOS-4428: the plan's Outcome line, and a warning when it only reports a problem. */ outcomeLine?: string; outcomeWarning?: string; ticketId?: string; /** The after-merge criteria this card settles, as 0-based indexes into the ticket's list (BOS-963): the owner's answer records those, whatever its wording. Unset means the card's own words decide. */ criterionIndexes?: number[]; /** What each option means for those criteria, by option text: pass, fail or none (BOS-1155). The only thing that turns an answer into a verdict. */ optionVerdicts?: Record<string, "pass" | "fail" | "none">; /** Ordering against other owner cards (BOS-551): this one has to be done after these. */ doAfter?: OrderLink[]; /** Ordering against other owner cards: this one has to be done before these. */ doBefore?: OrderLink[]; /** A restart of the server would reset what this card measures, so a server update card lists it to do first (BOS-551). */ resetsOnRestart?: boolean; /** BOS-2085 (R54): the card asks the owner to put something live; a repo security alert opening or closing sends it back for a re-check. */ goLive?: true; /** The full commit sha the card's question or steps name as the one to release. */ releasesCommit?: string; /** BOS-2742: options the raiser marked as needing a screenshot (raise_decision needsAttachment), on top of the ones whose words promise one. */ attachOptions?: string[]; /** BOS-2798: options the raiser marked as needing text in the note (raise_decision needsNote), on top of the ones whose words promise it. */ noteOptions?: string[]; /** BOS-3513: every answer the owner took back, newest first: kept as its history, never deleted. */ takenBack?: TakenBackAnswer[]; /** BOS-3513: the other tickets one answer released along with ticketId (BOS-1591), recorded so a take-back can refuse a card whose answer freed several tickets. */ alsoBlockedTicketIds?: string[] }
   /** BOS-4056: blockedTicketIds are all the tickets one blocker holds, and a grouped card's options act on all of their links. A one-ticket card leaves it unset and keeps blockedTicketId alone. */
-  | { type: "stale_blocker"; dependencyId: string; blockedTicketId: string; blockedTicketIds?: string[]; blockerTicketId: string | null; blockerEngagementId: string | null }
+  | { type: "stale_blocker"; dependencyId: string; blockedTicketId: string; blockedTicketIds?: string[]; blockerTicketId: string | null; blockerEngagementId: string | null; ladder?: Ladder }
   | { type: "stalled_run"; runnerId: string; runId: string }
   | { type: "deploy"; deployId: string; /** BOS-1516: the owner's Priority 1 work is in this deploy: the card is marked urgent, headed "Ready to put live". */ urgent?: DeployUrgent }
   /** The follow-up after a feature ships: did it move its key result? */
@@ -312,7 +317,7 @@ export type DecisionContext =
    * commit differs, the hand-apply reached the host (BOS-122). `lastFailure` keeps the owner's note from
    * "A step failed" on the card.
    */
-  | { type: "owner_todo"; ofDecisionId: string; steps: string[]; ownerMustDo?: true; check?: string; rollback?: string; /** BOS-2742: options that need a screenshot attached (the R19 "My screen looks different" stop). */ attachOptions?: string[];/** What the to-do applies: a self-deploy's target and commit, or a deploy target's deploy id. */ target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; lastFailure?: { note: string; at: string }; /** What the approved update contains, so the to-do says the same as the card (BOS-213). */ update?: DeployUpdate; /** Owner cards that must be done first, because this update restarts the server (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** A server update's quiet-machine check, while the owner waits to apply it by hand (BOS-420). */ quiet?: { ready: boolean; runs: number; checks: number; freeMb: number | null; needMb: number | null; why: string[]; at: string }; /** BOS-2783: the steps of a by-hand update still to do after its server part went live (no target: it isn't an update of its own). */ handLeft?: { deployer: boolean; runner: boolean }; /** BOS-2887: the owner approved with APPROVE_HAND_APPLY_AND_RUNNERS, so the runner update is queued once the host runs the commit; `runnersQueued` marks it done, once. */ thenRunners?: true; runnersQueued?: true }
+  | { type: "owner_todo"; ofDecisionId: string; steps: string[]; ownerMustDo?: true; check?: string; rollback?: string; /** BOS-2742: options that need a screenshot attached (the R19 "My screen looks different" stop). */ attachOptions?: string[];/** What the to-do applies: a self-deploy's target and commit, or a deploy target's deploy id. */ target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; lastFailure?: { note: string; at: string }; /** What the approved update contains, so the to-do says the same as the card (BOS-213). */ update?: DeployUpdate; /** Owner cards that must be done first, because this update restarts the server (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** A server update's quiet-machine check, while the owner waits to apply it by hand (BOS-420). */ quiet?: { ready: boolean; runs: number; checks: number; freeMb: number | null; needMb: number | null; why: string[]; at: string }; /** BOS-2783: the steps of a by-hand update still to do after its server part went live (no target: it isn't an update of its own). BOS-4512: now also kept on the approved to-do itself, which stays open until none is left; `launcher` is absent on a card from before. */ handLeft?: { deployer: boolean; runner: boolean; launcher?: boolean }; /** BOS-4512: each step's state on that card at the last rewrite (done, todo, underway), so an unchanged pass writes nothing. */ handProgress?: Record<string, string>; /** BOS-2887: the owner approved with APPROVE_HAND_APPLY_AND_RUNNERS, so the runner update is queued once the host runs the commit; `runnersQueued` marks it done, once. */ thenRunners?: true; runnersQueued?: true }
   /**
    * The owner's setup steps for a ticket, raised by Boss Man once the ticket's change is live (DR-011).
    * `ticketId` links it back; `commit` is the live commit it was raised on, so a later switch-back to
@@ -320,7 +325,7 @@ export type DecisionContext =
    * `tickets` lists every ticket going live with identical steps that share this one card (BOS-741); it
    * always starts with `ticketId`, and a card with one ticket is the same card DR-011 raised before.
    */
-  | { type: "owner_setup"; ticketId: string; tickets?: { ticketId: string; title: string; why?: string | null; ifSkipped?: string | null }[]; steps: string[]; commit: string }
+  | { type: "owner_setup"; ticketId: string; tickets?: { ticketId: string; title: string; why?: string | null; ifSkipped?: string | null }[]; steps: string[]; commit: string; /** BOS-4235: the steps whose fact Boss Man reads back about 15 minutes after "Done" (services/setup-readback.ts). */ readbacks?: { step: number; fact: string }[]; /** BOS-4235: set once the read-back has been made. */ readback?: { at: string; result: string; reading?: string[]; reopenedAs?: string }; /** BOS-4235: on a card raised again after a read-back: the answered card it replaces, and how many times this has happened. */ reopenedFrom?: string; reopens?: number }
   /** Boss Man updating itself through the host deployer; `infra` ones are only an alert (the owner deploys those by hand on the host). */
   | { type: "self_deploy"; target: "server" | "runner"; commit: string; fromCommit: string; runnerChanged?: boolean; /** Runner card only (DR-042 point 5): the live tickets whose only setup step is the runner update and whose merge the runners lack, named when the card was raised. */ tickets?: { ticketId: string; title: string }[]; /** Runner card only: raised by the owner's Build and update runners button, so it is never closed under them. */ requested?: boolean; infra?: boolean; /** Commit subjects, so the "updated" note says what changed. */ changes?: string[]; /** For an infra change the owner applies by hand: numbered steps, how to check it worked, and how to roll back. */ handSteps?: string[]; check?: string; rollback?: string; /** What the update contains, in plain words (BOS-213). */ update?: DeployUpdate; /** It carries the fix for a live problem (BOS-639): headed, paged once and sorted first. */ urgent?: DeployUrgent; result?: { result: string; message: string; at: string; /** R59: on a "replaced" end, the id of the card that replaced this one. */ by?: string }; /** Owner cards to do first, because this update restarts Boss Man (BOS-551). */ doAfter?: OrderLink[]; /** When the owner last opened its hand-apply steps (BOS-739). */ ownerOpenedAt?: string; /** Why Boss Man closed it, shown where it was (BOS-739). */ closedNotice?: ClosedNotice; /** BOS-2554 (DR-076 A): the owner hold (id and state) the card was raised under after a failed update; a card whose hold has moved on is replaced. */ holdStamp?: string; /** BOS-2901: a hand card that follows a phone Deploy card for this commit ("after the phone update"); the two cards are kept side by side. */ afterPhone?: string }
   /** The runner update's deadline question (services/maintenance.ts): stop the rest, wait more, or cancel. */
@@ -376,8 +381,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const CHASE = "Chase";
 export const REASSIGN = "Reassign";
 export const DROP = "Drop dependency";
-/** On a stale-blocker card: hand it to the company's CEO to settle. */
+/** On a stale-blocker card: hand it to the company's CEO to settle (legacy option; accepted from the CEO as Leave it, BOS-4286). */
 export const LET_CEO_DECIDE = "Let the CEO decide";
+/** On a stale-blocker card (BOS-4286): leave the blocker alone and restart the stale clock without waking anyone. */
+export const LEAVE_IT = "Leave it";
 export const KEEP_WAITING = "Keep waiting";
 export const CANCEL_RUN = "Cancel run";
 export const RAISE_BUDGET = "Raise it by half";
@@ -386,6 +393,17 @@ export const LEAVE_BUDGET = "Leave it";
 export const APPROVE_PLAN = "Approve plan";
 export const KEEP_PLANNING = "Keep planning";
 export const APPROVE_MERGE = "Approve and merge";
+/** BOS-4017: with nothing to merge (a project with no code repo), the card's approve option says just that. */
+export const APPROVE_WORK = "Approve";
+/** A sign-off's send-back option; the same words whether or not there is code to merge. */
+export const SIGNOFF_SEND_BACK = "Send it back";
+
+/**
+ * BOS-4017: a sign-off card for a ticket in a project with no code repo has nothing to merge, so it says "Approve this
+ * work?" and "Approve" / "Send it back" instead of promising a merge their owner never asked for. The answer still
+ * takes the same path as "Approve and merge" (`markDone` finishes the ticket in the one press).
+ */
+export const signoffWords = (noRepo: boolean) => (noRepo ? { approve: APPROVE_WORK, options: [APPROVE_WORK, SIGNOFF_SEND_BACK], question: (title: string) => `Approve this work? ${title}` } : { approve: APPROVE_MERGE, options: [APPROVE_MERGE, SIGNOFF_SEND_BACK], question: (title: string) => `Merge "${title}"?` });
 /** The stuck-review card's third choice (BOS-422): offered when the reviewers fail only checks that need the live work. */
 export const MOVE_AFTER_MERGE = "Move these checks to after the merge";
 /** An owner to-do (BOS-122): the approved deploy still needs the owner's own hand. */
@@ -701,7 +719,7 @@ export function ceoFirstMergeNote(title: string, cardId: string, what: string) {
  */
 export async function raiseOwnerTodo(
   db: Db,
-  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean }; /** BOS-2887: queue the runner update once the host runs this to-do's commit. */ thenRunners?: boolean },
+  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean; launcher?: boolean }; /** BOS-2887: queue the runner update once the host runs this to-do's commit. */ thenRunners?: boolean },
 ) {
   // BOS-2336: Boss Man's own cards pass the same step checks as an agent's card and a ticket's setup (R19, R19b, R19c,
   // the host fences). A refused step list never reaches the owner: the CEO gets a card with the findings instead.
@@ -817,12 +835,13 @@ export async function vetOwnerTodoSteps(db: Db, t: { companyId: string; key: str
   let checked: string[] = t.steps;
   try {
     const base = await ownerTodoBaseFacts(t.facts);
-    const [company, images, mismatchedSites] = await Promise.all([
+    const [company, images, mismatchedSites, projects] = await Promise.all([
       base.company ?? loadCompanyFacts(db, t.companyId, t.steps),
       seenImageDates(db, t.companyId, t.steps),
       screenMismatchSites(db, t.companyId, t.steps, base.serverHost),
+      base.projects ?? projectNames(db, t.companyId),
     ]);
-    const check = checkOwnerSetup(t.steps, { ...base, ...(company ? { company } : {}), options: t.options, todo: true, ...(images ? { images } : {}), ...(mismatchedSites ? { mismatchedSites } : {}) }, "raise");
+    const check = checkOwnerSetup(t.steps, { ...base, ...(company ? { company } : {}), options: t.options, todo: true, ...(images ? { images } : {}), ...(mismatchedSites ? { mismatchedSites } : {}), ...(projects.length ? { projects } : {}) }, "raise");
     findings = [...check.hard, ...check.soft];
     checked = check.steps;
   } catch (err) {
@@ -898,7 +917,9 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
   const company = t.facts?.company ?? (await loadCompanyFacts(db, t.companyId, t.steps));
   // BOS-3262: the same product names the write-time check used, so a step it let through isn't refused at go-live.
   const products = t.facts?.products ?? (await otherProducts(db, t.companyId));
-  const check = checkOwnerSetup(t.steps, { ...(t.facts ?? {}), ...(company ? { company } : {}), ...(products.length ? { products } : {}) }, "raise");
+  // BOS-3680: and the same project names, so "Projects → X" is read against the projects the write-time check knew.
+  const projects = t.facts?.projects ?? (await projectNames(db, t.companyId));
+  const check = checkOwnerSetup(t.steps, { ...(t.facts ?? {}), ...(company ? { company } : {}), ...(products.length ? { products } : {}), ...(projects.length ? { projects } : {}) }, "raise");
   // BOS-1660: the why and if-skipped lines are read by the owner as much as the steps: host tokens are filled there too,
   // and one left over (no recorded fact) sends the CEO the same fix card, never the owner a raw `{{…}}`.
   const hostValues = t.facts?.values ?? {};
@@ -940,10 +961,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
         : `${t.tickets.length} tickets are live: ${t.tickets.map((x) => `"${x.title}"`).join(", ")}.`;
   // BOS-1650: the card opens with why it matters and what skipping costs. A ticket written before these existed is
   // still raised, saying "not given", so nothing is dropped.
-  const given = (v: string | null | undefined) => v?.trim() || NOT_GIVEN;
-  const whyLines = t.tickets.length === 1
-    ? `Why: ${given(filledTickets[0]!.why)}\nIf you skip it: ${given(filledTickets[0]!.ifSkipped)}`
-    : filledTickets.map((x) => `"${x.title}"\nWhy: ${given(x.why)}\nIf you skip it: ${given(x.ifSkipped)}`).join("\n\n");
+  const whyLines = setupWhyLines(filledTickets);
   const [row] = await db
     .insert(decisions)
     .values({
@@ -954,7 +972,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
       recommendedOption: TODO_DONE,
       tier: "owner",
       dedupeKey: ownerSetupKey(first.ticketId),
-      context: { type: "owner_setup", ticketId: first.ticketId, tickets: filledTickets, steps: check.steps, commit: t.commit } satisfies DecisionContext,
+      context: { type: "owner_setup", ticketId: first.ticketId, tickets: filledTickets, steps: check.steps, commit: t.commit, ...(check.readbacks.length ? { readbacks: check.readbacks } : {}) } satisfies DecisionContext,
     })
     .onConflictDoNothing()
     .returning({ id: decisions.id, companyId: decisions.companyId });
@@ -1447,9 +1465,15 @@ async function postAnswerOnTickets(
  * which the done gate reads however the criterion is worded; the owner's words are quoted too.
  * Returns the tickets it wrote to.
  */
-async function recordOwnerHostChecks(db: Db, d: { question: string; answer: string | null; options?: string[] | null; recommended?: string | null; criterionIndexes?: number[] | null; optionVerdicts?: Record<string, string> | null }, ticketIds: string[], by: string, now: () => Date): Promise<string[]> {
+async function recordOwnerHostChecks(db: Db, d: { question: string; answer: string | null; note?: string | null; options?: string[] | null; recommended?: string | null; criterionIndexes?: number[] | null; optionVerdicts?: Record<string, string> | null }, ticketIds: string[], by: string, now: () => Date): Promise<string[]> {
   const answer = (d.answer ?? "").trim();
   if (!ticketIds.length || !answer) return [];
+  // BOS-4264: the owner's own words overrule a pass. On BOS-3970 they answered a pass-mapped option with "it's changed
+  // but still wrong, the account is $0 at the moment", the criterion was recorded as passed and the ticket closed while
+  // the problem remained. Whatever option or optionVerdicts said, wording that the problem remains records a fail.
+  const stillWrong = saysStillWrong(`${answer}\n${d.note ?? ""}`);
+  const wrote: string[] = [];
+  // ticketIds are the tickets this card released (freed), which already include those it also held (BOS-1591).
   const rows = await db.select({ id: tickets.id, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, merged: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, ticketIds));
   // Only a choice the owner made on purpose is a verdict (BOS-1091). A chosen option counts as the raiser
   // said when raising the card (BOS-1155): optionVerdicts maps each option to pass, fail or none. No guessing
@@ -1464,16 +1488,22 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
   const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
   const chosen = (d.options ?? []).find((o) => norm(o) === norm(answer));
   let verdict: "pass" | "fail" | null;
+  let freeText = false;
   if (chosen !== undefined) {
     const mapped = Object.entries(d.optionVerdicts ?? {}).find(([o]) => norm(o) === norm(chosen))?.[1];
-    if (mapped !== "pass" && mapped !== "fail") return [];
-    verdict = mapped;
+    // BOS-4264: a "none" option records nothing, unless the owner's words say the problem remains, which records a fail.
+    if (mapped !== "pass" && mapped !== "fail" && !stillWrong) return [];
+    verdict = mapped === "fail" || mapped === "pass" ? mapped : null;
   } else {
     const bare = /^(pass|passed|fail|failed|yes|no)[.!]?$/i.exec(answer)?.[1]?.toLowerCase();
     verdict = !bare ? null : bare.startsWith("fail") || bare === "no" ? "fail" : "pass";
+    freeText = !bare;
   }
+  // BOS-4264: the owner's words say the problem remains, so the answer records a fail whatever the option meant.
+  // Typed free text on a card not tied to criteria by index keeps the "records no verdict" path below, so a guess
+  // never turns a passing note into a recorded fail (BOS-4264 review).
+  if (stillWrong && (!freeText || (d.criterionIndexes?.length ?? 0) > 0)) verdict = "fail";
   const said = answer.replace(/\s+/g, " ").slice(0, 200);
-  const wrote: string[] = [];
   for (const r of rows) {
     const criteria = readCriteria(r.criteria);
     // Only a merged ticket has after-merge checks to settle; before that its own assignee reports them.
@@ -1498,7 +1528,9 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
     // are quoted after it so a reader sees what was checked.
     // cardAnswerLine keeps it one segment that readVerdicts reads by number and a later author verdict replaces.
     const line = cardAnswerLine(d.question.split("\n")[0]!, by, settle.map((i) => ({ n: i + 1, verdict: verdict!, text: criterionText(criteria[i]!) })), said);
-    await db.update(tickets).set({ stateNote: `${(r.note ?? "").trim()}${r.note ? ". " : ""}${line}`.slice(0, 4000), stateNoteAt: now() }).where(eq(tickets.id, r.id));
+    // BOS-4264: say why a pass-mapped option recorded a fail, so nobody reads it as a mistake.
+    const why = stillWrong && verdict === "fail" ? ` The owner's own words say the problem is still there, so Boss Man recorded this as a fail whatever the option meant.` : "";
+    await db.update(tickets).set({ stateNote: `${(r.note ?? "").trim()}${r.note ? ". " : ""}${line}${why}`.slice(0, 4000), stateNoteAt: now() }).where(eq(tickets.id, r.id));
     wrote.push(r.id);
   }
   return wrote;
@@ -1627,7 +1659,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         throw new AnswerError("This is a security review task: only the Security Reviewer and the owner can move it. Pick another ticket to hand on, or chase it instead.");
       }
     }
-    if (ctx.type === "stale_blocker" && answer === LET_CEO_DECIDE) {
+    if (ctx.type === "stale_blocker" && answer === LET_CEO_DECIDE && !extra.settledBy) {
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo")));
       if (!ceo) throw new AnswerError("This company has no CEO to hand it to.");
     }
@@ -1771,6 +1803,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       for (const id of blockedIds) await releaseIfFree(id);
       return;
     }
+    // BOS-4286: nothing to do; the sweep restarts the stale clock from the answered card.
+    if (answer === LEAVE_IT || answer === LET_CEO_DECIDE) return;
     // BOS-4056: a grouped card names every ticket the blocker holds, so its wake says what is waiting in all of them.
     const waiting = blockedIds.length === 1 ? `"${blocked?.title ?? "Another ticket"}"` : `${blockedIds.length} tickets`;
     if (ctx.blockerTicketId) {
@@ -1920,7 +1954,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   async function handToCeo(d: typeof decisions.$inferSelect) {
     const ctx = d.context as Extract<DecisionContext, { type: "stale_blocker" }>;
     const at = now().toISOString();
-    const ladder = { rung: "ceo", since: at, ticketId: ctx.blockerTicketId ?? ctx.blockedTicketId, about: [] as string[], hops: [{ to: "ceo", at, why: "the owner asked the CEO to decide" }] };
+    // BOS-4286: stale-blocker alerts stay with the CEO and never climb back to the owner.
+    const ladder: Ladder = { rung: "ceo", since: at, ticketId: ctx.blockerTicketId ?? ctx.blockedTicketId, about: [], topRung: "ceo", hops: [{ to: "ceo", at, why: "the owner asked the CEO to decide" }] };
     const [moved] = await db
       .update(decisions)
       .set({ tier: "ceo", forAgentId: null, context: mergeContext({ ladder }) })
@@ -1929,7 +1964,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     if (!moved) return null;
     const [blocker] = ctx.blockerTicketId ? await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, ctx.blockerTicketId)) : [];
     await record(db, { companyId: d.companyId, ticketId: ladder.ticketId, kind: "decision_answered", summary: `The owner handed "${d.question}" to the CEO to decide`, at: now() });
-    await tellCeo(d.companyId, `${untrusted("Boss Man decision", d.question)}\nThe owner asked you to settle this ${blocker ? `(the blocking ticket is "${blocker.title}")` : ""}. Answer decision ${d.id} with Chase, Reassign (give assigneeAgentId) or Drop dependency.`);
+    await tellCeo(d.companyId, `${untrusted("Boss Man decision", d.question)}\nThe owner asked you to settle this ${blocker ? `(the blocking ticket is "${blocker.title}")` : ""}. Answer decision ${d.id} with Chase, Reassign (give assigneeAgentId), Drop dependency or Leave it.`);
     return { id: d.id, answer: LET_CEO_DECIDE, delivered: null as boolean | null, endedHere: false };
   }
 
@@ -2382,6 +2417,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
       }
       if (outcome === "allow" || outcome === "deny") {
+        // BOS-4569: the hint goes before the verdict, so the agent reads why and what to run instead as its next turn.
+        if (rule === ENV_PRINT_RULE) send(runner.id, { type: "run.message", runId: event.runId, text: ENV_PRINT_HINT, interrupt: false });
         record(null);
         // BOS-1453: a plain /tmp cleanup is allowed with no card, so the owner's activity feed is where it shows: the agent and the command.
         if (rule === TEMP_CLEANUP_AUTO_RULE) {
@@ -3202,7 +3239,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             ...(opts.companyId ? [eq(decisions.companyId, opts.companyId)] : []),
             ...(opts.includeAll
               ? []
-              : [sql`coalesce(${decisions.context}->'ladder'->>'rung', 'owner') = 'owner'`, sql`coalesce(${decisions.context}->>'type', '') not in ('lesson', 'lesson_replace')`]),
+              : [sql`coalesce(${decisions.context}->'ladder'->>'rung', 'owner') = 'owner'`, sql`coalesce(${decisions.context}->>'type', '') not in ('lesson', 'lesson_replace', 'stale_blocker')`]),
           ),
         );
       const waits = answered.map((a) => Math.max(0, a.answeredAt!.getTime() - a.createdAt.getTime())).sort((a, b) => a - b);
@@ -3227,7 +3264,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             ...(opts.companyId ? [eq(decisions.companyId, opts.companyId)] : []),
             ...(opts.includeAll
               ? []
-              : [sql`coalesce(${decisions.context}->'ladder'->>'rung', 'owner') = 'owner'`, sql`coalesce(${decisions.context}->>'type', '') not in ('lesson', 'lesson_replace')`]),
+              : [sql`coalesce(${decisions.context}->'ladder'->>'rung', 'owner') = 'owner'`, sql`coalesce(${decisions.context}->>'type', '') not in ('lesson', 'lesson_replace', 'stale_blocker')`]),
           ),
         );
       if (!open.length) return [];
@@ -3825,10 +3862,21 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (ctx.type === "permission" && (!planCard || (await holdsLiveRun(db, d.context)))) throw new AnswerError("A permission request holds a live run, so the CEO can't withdraw it. Leave it for the owner; it expires on its own.");
       // A card being re-checked is the CEO's to settle (BOS-1193), duplicate or stale or not.
       const inRecheck = !!d.staleAt && (d.recheckStage === "author" || d.recheckStage === "ceo");
-      // Fail closed: only system and info cards may be cleared outright, and a live merge card never:
-      // it is waiting on the owner and can only be answered, not dropped (BOS-149).
-      const direct = isSystemCard(d) && ctx.type !== "check_stuck";
+      // Fail closed: only system and info cards (and CEO-only stale-blocker alerts, BOS-4286) may be cleared outright,
+      // and a live merge card never: it is waiting on the owner and can only be answered, not dropped (BOS-149).
+      const direct = (isSystemCard(d) && ctx.type !== "check_stuck") || ctx.type === "stale_blocker";
       const staleOnly = OWNER_ONLY_ANSWER_TYPES.has(ctx.type) || STALE_ONLY_WITHDRAW_TYPES.has(ctx.type);
+      // BOS-4286: report_ready cards deliberately return null from cardInvalidReason so closeInvalidCards does not
+      // auto-close them the moment a ticket closes. When the CEO asks to withdraw one, read the ticket's real state:
+      // done tickets can be withdrawn, open/reopened ones stay refused.
+      const reportReadyTicketDone = async (): Promise<boolean> => {
+        if (ctx.type !== "report_ready" || typeof ctx.ticketId !== "string" || !UUID_RE.test(ctx.ticketId)) return false;
+        const [t] = await db
+          .select({ state: tickets.systemState })
+          .from(tickets)
+          .where(and(eq(tickets.id, ctx.ticketId), eq(tickets.companyId, d.companyId)));
+        return t?.state === "done";
+      };
       // BOS-3825: the CEO's own unanswered proposal (model change, instructions, rename, team plan) is the CEO's to take
       // back. The stale-only rule exists so the CEO can't remove a choice from the owner (BOS-149); retracting a
       // proposal the CEO itself made, before anyone answered it, takes no choice away. The card is open (checked above),
@@ -3841,7 +3889,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       } else if (staleOnly) {
         // Two open sign-offs or loop cards for one ticket are normal (one per round), so a duplicate
         // is not a reason to clear one of the owner's own cards: only a finished ticket is.
-        if (!(await cardInvalidReason(db, d))) {
+        if (!(ctx.type === "report_ready" ? await reportReadyTicketDone() : await cardInvalidReason(db, d))) {
           throw new AnswerError(
             ctx.type === "check_stuck"
               ? "This merge card can only be withdrawn when its ticket is finished or merged, or when replacedBy names an open shared-fault or GitHub CI-pause card (replacedBy card:<id>)."
@@ -3991,7 +4039,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (!d) {
         // A sign-off the owner pressed twice (or the CEO settled) is already answered, and the ticket page's
         // Approve and merge still merges it rather than refusing on a card that is no longer open (BOS-471).
-        if (answer === APPROVE_MERGE) {
+        // BOS-4017: a no-repo card's "Approve" is the same press.
+        if (answer === APPROVE_MERGE || answer === APPROVE_WORK) {
           const [row] = await db.select({ status: decisions.status, context: decisions.context }).from(decisions).where(eq(decisions.id, id));
           if (row?.status === "answered" && (row.context as DecisionContext).type === "risk_review") return { settled: "already" };
         }
@@ -4027,6 +4076,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (refusal) throw new AnswerError(refusal);
       }
       const options = d.options as string[];
+      // BOS-4017: a project with no code repo has "Approve" instead of "Approve and merge". A screen or tool that still
+      // sends "Approve and merge" is taken as this card's own approve, so the one press works whatever wording it used.
+      const noRepoSignedOff = (d.context as DecisionContext).type === "risk_review" && !options.includes(APPROVE_MERGE) && options.includes(APPROVE_WORK);
+      if (noRepoSignedOff && answer === APPROVE_MERGE) answer = APPROVE_WORK;
       // A drop-one decision also takes the short form "Replace #12" for its numbered option.
       const short = /^Replace #(\d+)$/.exec(answer.trim());
       if (short && (d.context as DecisionContext).type === "lesson_replace") answer = options.find((o) => o.startsWith(`Replace #${short[1]}: `)) ?? answer;
@@ -4034,9 +4087,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // answer (a permission, a deploy, a budget) keeps to its options.
       const ownWords = extra.custom === true && d.kind === "question";
       if (extra.custom && !ownWords) throw new AnswerError("This decision needs one of its options; only an agent's question takes your own answer.");
-      const handOff = (d.context as DecisionContext).type === "stale_blocker" && answer === LET_CEO_DECIDE; // also on cards raised before the option existed
-      if (handOff && extra.settledBy) throw new AnswerError("Only the owner can hand this to the CEO; answer Chase, Reassign or Drop dependency.");
-      if (options.length > 0 && !ownWords && !handOff && !options.includes(answer)) throw new AnswerError(`Answer must be one of: ${options.map(shortLabel).join(", ")}`);
+      // BOS-4286: stale-blocker alerts are the CEO's alone; the CEO may settle them with "Leave it" or legacy "Let the CEO decide".
+      const leaveBlocker = (d.context as DecisionContext).type === "stale_blocker" && (answer === LEAVE_IT || (answer === LET_CEO_DECIDE && !!extra.settledBy));
+      const handOff = (d.context as DecisionContext).type === "stale_blocker" && answer === LET_CEO_DECIDE && !extra.settledBy; // also on cards raised before the option existed
+      if (options.length > 0 && !ownWords && !handOff && !leaveBlocker && !options.includes(answer)) throw new AnswerError(`Answer must be one of: ${options.map(shortLabel).join(", ")}`);
       // BOS-2742, BOS-2798 (DR-078): an option that promises a hand-over is taken only with it. A screenshot: a link to an image
       // of this company in the answer or its note. A note: any text in it (an attachment travels in the note, so it counts).
       // Checked here, not only on the card, so no screen or tool can close it without.
@@ -4058,7 +4112,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // fails and is re-sent doesn't lose the audit of what this one answer settled).
       let repeatsNow = ctx.type === "permission" ? ctx.repeats : undefined;
       // A sign-off card for code that has since changed is never taken as an approval: it is replaced, and the owner is told why (BOS-734).
-      if (ctx.type === "risk_review" && answer === APPROVE_MERGE && !extra.settledBy && ctx.head && loopHooks?.signoffStale) {
+      // BOS-4017: a project with no code repo has "Approve" instead of "Approve and merge". Both take the same path below;
+      // the answer stays the card's own wording (so its history reads "Approve"), but every check here says "approve".
+      const approvesWork = ctx.type === "risk_review" && (answer === APPROVE_MERGE || answer === APPROVE_WORK);
+      if (approvesWork && !extra.settledBy && ctx.head && loopHooks?.signoffStale) {
         const stale = await loopHooks.signoffStale(ctx.ticketId, ctx.head).catch(() => null);
         if (stale) throw new AnswerError(stale);
       }
@@ -4399,11 +4456,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         await clearMergeCards(db, ctx.ticketId, { by: "system", note: "The owner's sign-off was answered, so this retry card is no longer needed.", at: new Date().toISOString() });
         // DR-013: the owner signed off this commit. Merged into the stored context (not overwriting it) so an advice record stays.
         // Only the owner's own answer counts; the CEO is refused above, and this keeps it so if that guard ever changes.
-        if (answer === APPROVE_MERGE && !extra.settledBy && ctx.head) {
+        if (approvesWork && !extra.settledBy && ctx.head) {
           const signedOff = { head: ctx.head, risk: ctx.risk ?? null, at: now().toISOString(), by: "owner" as const };
           await db.update(decisions).set({ context: sql`${decisions.context} || ${JSON.stringify({ signedOff })}::jsonb` }).where(eq(decisions.id, id));
         }
-        if (answer === APPROVE_MERGE) {
+        if (approvesWork) {
           // BOS-4024: the owner's one approval settles every review kind they hold (no agent could take them), so the
           // reviews pass and the merge goes through on this press instead of looping with "its reviews aren't all in".
           // Loaded here, not at the top: signoff.ts imports this module (APPROVE_MERGE, supersedeSignoffs).
@@ -4472,7 +4529,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-3922: the CEO's handled route (extra.by) is no owner reading either, so it records no verdict, as settledBy doesn't.
       if (!extra.settledBy && extra.by !== "ceo" && ctx.type === "question") {
         try {
-          await recordOwnerHostChecks(db, { question: d.question, answer, options: d.options as string[] | null, recommended: d.recommendedOption, criterionIndexes: (ctx as { criterionIndexes?: number[] }).criterionIndexes ?? null, optionVerdicts: (ctx as { optionVerdicts?: Record<string, string> }).optionVerdicts ?? null }, [...new Set(freed.map((f) => f.ticketId))], "the owner", now);
+          await recordOwnerHostChecks(db, { question: d.question, answer, note: extra.note ?? null, options: d.options as string[] | null, recommended: d.recommendedOption, criterionIndexes: (ctx as { criterionIndexes?: number[] }).criterionIndexes ?? null, optionVerdicts: (ctx as { optionVerdicts?: Record<string, string> }).optionVerdicts ?? null }, [...new Set(freed.map((f) => f.ticketId))], "the owner", now);
         } catch (err) {
           // The answer is saved; a failed write here must not stop it reaching the asker.
           log(`answering decision ${id} was saved, but recording the owner's host check on its ticket failed: ${(err as Error).message}`);

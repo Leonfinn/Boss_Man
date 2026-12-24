@@ -11,7 +11,7 @@
 # Typecheck and vitest are heavy (1-1.5 GB, up to an hour), so they run only while holding the merge gate's one-slot check lock
 # (scripts/check-all.sh does the waiting and prints "waiting for a free check slot (place N ...)"); the gate keeps priority.
 # BOSSMAN_FULL_CHECK_NEXT (set by the merge gate when check-all.sh runs next): only the merge check, migration lint and script tests run.
-# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, app.ts/main.ts/mcp.ts, or reaching over CHECK_QUICK_BROAD_TESTS tests through imports, default 100, BOS-3145) is skipped unless CHECK_QUICK_FORCE_RELATED=1; its nearest tests (at most CHECK_QUICK_NEAR_MAX, default 30) run instead. Queued pre-review checks (BOSSMAN_PRE_REVIEW_CHECK=1) also skip the blanket apps/web whole-repo browser sweep (BOS-4207) while still running non-browser whole-repo tests and any branch/selected browser tests after building apps/web; the merge gate and GitHub CI run the full browser suite.
+# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, app.ts/main.ts/mcp.ts, or reaching over CHECK_QUICK_BROAD_TESTS tests through imports, default 100, BOS-3145) is skipped unless CHECK_QUICK_FORCE_RELATED=1; its nearest tests (at most CHECK_QUICK_NEAR_MAX, default 30) run instead. Queued pre-review checks (BOSSMAN_PRE_REVIEW_CHECK=1) also skip the blanket apps/web whole-repo browser sweep (BOS-4207) while still running non-browser whole-repo tests and any branch/selected browser tests after building apps/web; the merge gate and GitHub CI run the full browser suite. They also skip the blanket apps/server whole-repo sweep (BOS-4597), keeping the branch's own tests, those reading another changed package and those naming a changed file outside the packages.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 base="${BASE:-origin/main}"
@@ -142,14 +142,20 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
     step "guard: docs-checked commit can be released" scripts/docs-record-gate.sh check "$base"
   fi
   if has '^apps/server/src/|^scripts/check-in-memory-state'; then step "in-memory-state lint" node scripts/check-in-memory-state.mjs apps/server/src; fi
-  g_wake=0 g_owner=0 g_screen=0
+  g_wake=0 g_owner=0 g_screen=0 g_site=0
   # The full check that runs next (BOSSMAN_FULL_CHECK_NEXT) starts with these guards itself (check-all.sh), after its own install.
   [ -n "${BOSSMAN_FULL_CHECK_NEXT:-}" ] || {
   has '^apps/server/src/|^apps/server/test/wake-classes\.test\.ts$|^scripts/check-guards\.sh$' && g_wake=1
-  has '^apps/web/src/pages/|^apps/web/src/components/|^packages/shared/src/owner-controls\.ts$|^apps/server/test/owner-control-list\.test\.ts$|^scripts/check-guards\.sh$' && g_owner=1
+  # BOS-4539: the owner-controls test walks every .tsx under apps/web/src (App.tsx, hooks, a new folder), not only pages/ and
+  # components/, and reads its scanner from the server's guard-scan.ts; a button added in any of them has to be on the list.
+  has '^apps/web/src/.*\.tsx$|^apps/server/src/services/guard-scan\.ts$|^packages/shared/src/owner-controls\.ts$|^apps/server/test/owner-control-list\.test\.ts$|^scripts/check-guards\.sh$' && g_owner=1
   has '^apps/web/src/|^apps/web/test/screen-(inventory|scan)|^apps/web/test/live-signal-guard\.test\.ts$|^scripts/check-guards\.sh$' && g_screen=1
+  # BOS-4539: the website's publish gate test reads the real README, docs/ install guides and the built site, so a guide fix that
+  # empties a recorded placeholder line fails its ratchet as "stale" (BOS-4209 bounced at the merge check on it). No guide .md runs
+  # a related test, and apps/site is not in the whole-repo package list, so nothing else picked it. About 3 s.
+  has '^README\.md$|^docs/.*install.*\.md$|^apps/site/|^scripts/check-guards\.sh$' && g_site=1
   }
-  if [ $((g_wake + g_owner + g_screen)) -gt 0 ] && [ ! -d node_modules ]; then
+  if [ $((g_wake + g_owner + g_screen + g_site)) -gt 0 ] && [ ! -d node_modules ]; then
     # A fresh tree (the queued check job) has no packages yet; install them here, as the later install step would.
     before=$failed failed=0 irc=0
     iout="$(install_packages 2>&1)" || irc=$?
@@ -160,7 +166,7 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
     fi
     install_failed=$failed failed=$((before | failed))
     install_tried=1 install_tried_failed=$install_failed
-    [ "$install_failed" -eq 0 ] || { g_wake=0 g_owner=0 g_screen=0; echo "SKIP  list guards: the install failed"; }
+    [ "$install_failed" -eq 0 ] || { g_wake=0 g_owner=0 g_screen=0 g_site=0; echo "SKIP  list guards: the install failed"; }
   fi
   [ "$g_wake" -eq 0 ] || step "guard: wake classes (every wake reason has a class)" scripts/check-guards.sh wake-classes
   # BOS-2058: same trigger (any server source): every update wait has a rule, and no new file reads an update hold.
@@ -171,6 +177,8 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
   [ "$g_screen" -eq 0 ] || step "guard: screen inventory (screen-inventory.txt is current)" scripts/check-guards.sh screen-inventory
   # BOS-3534 (DR-089): same trigger (any web source): pulse and working-now live marks stay inside LiveWorkMark and the CSS allowlist.
   [ "$g_screen" -eq 0 ] || step "guard: live signal (working-now pulse stays in LiveWorkMark)" scripts/check-guards.sh live-signal
+  # BOS-4539: the website's publish gate over the real guides (see g_site above).
+  [ "$g_site" -eq 0 ] || step "guard: commands gate (README, install guides and the built site; no stale recorded placeholder)" scripts/check-guards.sh commands-gate
 fi
 
 # Tests that find their source files by path (readFileSync, readdirSync) instead of importing them: vitest related can't
@@ -201,6 +209,26 @@ whole_repo_on() { [ -n "${BOSSMAN_MERGE_CHECK:-}" ] || [ -n "${CHECK_QUICK_WHOLE
 # Skip the blanket apps/web browser sweep on pre-review checks (unless CHECK_QUICK_WHOLE_REPO=1); real merge-gate
 # checks and GitHub CI still run the full browser suite.
 pre_review_skip_browser() { [ -n "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] && [ -z "${CHECK_QUICK_WHOLE_REPO:-}" ]; }
+# BOS-4597: the same for apps/server. Any server change ran every server whole-repo test (71 to 79 files), about 3.4 minutes
+# and 30% of a pre-review check's slot time on 22 Dec; none of 17 pre-review failures in 31 hours came from it. The cost is per
+# file (each one starts its own in-process Postgres and imports the server), so no subset of "cheap" files saves much.
+# A pre-review check keeps only the files the change can be tied to; the merge check and GitHub CI run the whole set:
+#   - the branch's own test files (added or changed);
+#   - a test that reads another package the branch really changed (BOS-1789: owner-control-list.test.ts reads apps/web);
+#   - a test that names a changed file outside the packages by path (BOS-2286: compose-memory-limits.test.ts).
+# Known limit: a reason found only through a helper in test/ is missed (the server has none today); the merge check runs it.
+pre_review_server_keep() { # pre_review_server_keep <files relative to apps/server>: the ones a pre-review check still runs
+  local t p own
+  own="$(related_files apps/server | { grep -E "$test_file_re" || true; })"
+  for t in $1; do
+    if [ -n "$own" ] && grep -qxF -- "$t" <<<"$own"; then echo "$t"; continue; fi
+    for p in $(whole_repo_pkgs_in "apps/server/$t"); do
+      [ "$p" != apps/server ] || continue
+      if has "^$p/"; then echo "$t"; continue 2; fi
+    done
+    if [ -n "$wr_outside" ] && grep -qF -f <(printf '%s\n' "$wr_outside") "apps/server/$t" </dev/null 2>/dev/null; then echo "$t"; fi
+  done
+}
 # BOS-1789: a whole-repo test also reads files of another package (the server's owner-control-list.test.ts reads apps/web, the
 # runner tests read apps/runner/Dockerfile). Which packages a test reads is taken from the package paths its text names (and its
 # helpers' text): "apps/web", "packages/shared", or the relative form "../../web/src". The gate then runs such a test when the
@@ -464,6 +492,30 @@ fi
       echo "      the merged-tree ratchet took $(( ($(date +%s%N) - t0) / 1000000 )) ms"
     fi
     failed=$((tl_before | failed))
+  fi
+  # BOS-4539: the test-clock guard (scripts/check-test-clock.mjs, BOS-3564) was only in check-guards.sh and the full check, so a
+  # new test with a literal date within 60 days of today passed here and bounced at the merge check (BOS-4342; BOS-4381 the same
+  # on main). It scans every test file in about 0.3 s with plain node. Only a hit in a file THIS branch changed fails the step: a
+  # date already on main that has just come into the window is main's fault (the full check and CI report it), not a branch's.
+  # shellcheck disable=SC2317  # called through step below
+  test_clock_changed() {
+    local hits mine f
+    hits="$(node scripts/check-test-clock.mjs --list)" || return 1
+    [ -n "$hits" ] || return 0
+    mine=""
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      grep -qxF -- "${f%%:*}" <<<"$changed" && mine="$mine$f"$'\n'
+    done <<<"$hits"
+    if [ -n "$mine" ]; then
+      printf '%s' "$mine" | sed 's/^/the literal date is within 60 days of today and the test reads the real clock: /'
+      echo "Make the date relative to now (a server test imports daysFromToday from apps/server/test/helpers/today.ts) or pin the clock (vi.useFakeTimers + vi.setSystemTime); if the date cannot reach the clock, put test-clock-ok: <why> on its line or above it. Run it alone: scripts/check-guards.sh test-clock"
+      return 1
+    fi
+    return 0 # (a step hides the output of a pass, so main's own hits are not printed here; check-guards.sh test-clock lists them)
+  }
+  if has '(^|/)test/|\.(test|spec)\.(ts|tsx|mjs|js)$|^scripts/check-test-clock' && [ -z "${BOSSMAN_FULL_CHECK_NEXT:-}" ] && [ -f scripts/check-test-clock.mjs ]; then
+    step "guard: test clock (no new literal date near today in a test)" test_clock_changed
   fi
 if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.mjs; fi
   # Compose files and CI workflows (BOS-1036): validated by the Docker CLI's compose plugin (no daemon, no socket) and actionlint.
@@ -827,6 +879,14 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
           fi
         fi
         files="$({ printf '%s\n' "$non_browser"; printf '%s\n' "$changed_web_browser"; } | { grep . || true; } | sort -u)"
+        [ -n "$files" ] || continue
+      fi
+      if [ "$d" = apps/server ] && pre_review_skip_browser; then
+        # BOS-4597: no blanket server sweep on a pre-review check (see pre_review_server_keep).
+        wr_all_n="$(grep -c . <<<"$files")"
+        files="$(pre_review_server_keep "$files")"
+        wr_skip_n=$((wr_all_n - $(grep -c . <<<"$files" || true)))
+        [ "$wr_skip_n" -eq 0 ] || echo "SKIP  whole-repo tests (apps/server, $wr_skip_n of $wr_all_n files): skipped on a pre-review check, the merge check and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)"
         [ -n "$files" ] || continue
       fi
       without_ran "$d" "$files"

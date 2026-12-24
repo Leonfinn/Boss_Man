@@ -93,6 +93,7 @@ describe("Needs you", () => {
 
   it("names the button by kind", () => {
     expect(needsKind(card(1, { kind: "signoff" }))).toEqual({ tag: "Sign-off", button: "Sign off" });
+    expect(needsKind(card(1, { kind: "signoff", options: ["Approve", "Send it back"] }))).toEqual({ tag: "Sign-off", button: "Approve" });
     expect(needsKind(card(1, { options: ["Approve plan", "Change"] }))).toEqual({ tag: "Review", button: "Review" });
     expect(needsKind(card(1))).toEqual({ tag: "Card", button: "Answer" });
   });
@@ -139,6 +140,16 @@ describe("Right now", () => {
     render(<RightNow lines={lines} paused={false} companyId="c1" />);
     expect(screen.getAllByRole("listitem")).toHaveLength(4);
     expect(screen.getByRole("heading", { name: /Right now/ })).toBeTruthy();
+  });
+
+  it("promises no time for agents that wait for the company's share of a subscription (BOS-4676)", () => {
+    const usage = (over: object) => healthLines({ health: { ...ok, usage: { agents: 2, accounts: ["Claude Max"], firstResetAt: new Date(Date.now() + 3_600_000).toISOString(), ...over } }, merges: view(), stuck: null, running: 0, companyId: "c1" })[2]!;
+    expect(usage({ share: 0 }).pill).toMatch(/^2 held till /);
+    const all = usage({ share: 2, accounts: [], firstResetAt: null });
+    expect([all.pill, all.text]).toEqual(["2 held", "Waiting for this company's share of a subscription."]);
+    const some = usage({ share: 1 });
+    expect(some.pill).toBe("2 held");
+    expect(some.text).toMatch(/^Claude Max account resets at .+\. Some wait for this company's share of a subscription\.$/);
   });
 
   it("reports no runner set up, not offline, when none is registered", () => {

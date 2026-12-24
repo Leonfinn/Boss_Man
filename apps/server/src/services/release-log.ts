@@ -10,6 +10,7 @@ import { OWNER_SETUP_FIX_PREFIX, raiseOwnerSetup, withdrawOwnerSetup } from "./d
 import type { OwnerSetupFacts } from "./owner-setup-check.js";
 import type { NotifyInput } from "./notifications.js";
 import { allMergeOrder, serverIsGoLive } from "./go-live-wait.js";
+import { plainSetupStep } from "@boss-man/shared";
 import { isRunnerOnlyStep, splitSteps, stepKey } from "./runner-image.js";
 import { moveTicket } from "./ticket-moves.js";
 
@@ -39,8 +40,16 @@ const HOW_WORDS: Record<ReleaseHow, string> = {
 function setupStepsOf(steps: string[]) {
   // shortcut: built fresh for each pass and thrown away, so it never outlives a call.
   const unique = new Map<string, string>();
-  for (const step of steps) if (!isRunnerOnlyStep(step)) unique.set(stepKey(step), step);
+  for (const step of steps) if (!isRunnerOnlyStep(step)) keepStep(unique, setupKey(step), step);
   return unique;
+}
+
+/** Two steps that differ only by a `[reread]` marker read the same to the owner, so they group together (BOS-4235). */
+const setupKey = (step: string) => stepKey(plainSetupStep(step));
+/** Keeps the marked wording of a step when one ticket wrote the marker and another didn't, so it is still read back. */
+function keepStep(into: Map<string, string>, key: string, step: string) {
+  const kept = into.get(key);
+  if (kept === undefined || kept === plainSetupStep(kept)) into.set(key, step);
 }
 
 /** A live ticket and the owner steps it still needs after the runner-update-only ones are taken out (BOS-741). */
@@ -305,7 +314,7 @@ export const releaseLogService = (
     for (const group of setupGroups(live)) {
       // A CEO override covers only the exact steps it was given with, so it counts only from a ticket whose own
       // steps are the card's (a bigger card shared with other tickets carries steps it never saw).
-      const same = (t: SetupTicket) => t.steps.size === group.steps.length && group.steps.every((s) => t.steps.has(stepKey(s)));
+      const same = (t: SetupTicket) => t.steps.size === group.steps.length && group.steps.every((s) => t.steps.has(setupKey(s)));
       const override = group.tickets.find((t) => t.override && same(t))?.override ?? null;
       const card = await raiseOwnerSetup(db, { companyId, tickets: group.tickets.map((t) => ({ ticketId: t.id, title: t.title, why: t.why, ifSkipped: t.ifSkipped })), steps: group.steps, commit: to, facts, override });
       if (!card) continue;
@@ -330,7 +339,7 @@ export const releaseLogService = (
     // shows each step as it was written, not as its whitespace-squeezed key.
     const SEP = "\u0000";
     const written = new Map<string, string>();
-    for (const t of withSteps) for (const [k, v] of t.steps) if (!written.has(k)) written.set(k, v);
+    for (const t of withSteps) for (const [k, v] of t.steps) keepStep(written, k, v);
     const signature = (t: SetupTicket) => [...t.steps.keys()].sort().join(SEP);
     const bySignature = new Map<string, SetupTicket[]>();
     for (const t of withSteps) bySignature.set(signature(t), [...(bySignature.get(signature(t)) ?? []), t]);

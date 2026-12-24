@@ -7,6 +7,7 @@ import { createBackground } from "./background.js";
 import { buildPortalApp } from "./portal.js";
 import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
 import { closeOpenOnStart, pruneConnections } from "./services/runner-connections.js";
+import { pruneBranchClashes } from "./services/branch-clashes.js";
 import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsDays } from "./services/housekeeping.js";
 import { providerLiveValidator } from "./services/secrets.js";
 import { checkLimitReconciler, isTransientStagingRun, readCompanyNeeds, readRunnerAgents, runnerBudgetWatch } from "./services/check-limit.js";
@@ -14,6 +15,7 @@ import { serverCompany } from "./services/server-company.js";
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
+import { cleanupOwnerDecisionsQueueOnce } from "./services/queue-cleanup.js";
 import { backfillReadoutExtras, runCostRepairOnce } from "./services/cost-repair.js";
 import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { repairRunSourcesOnce } from "./services/run-source-repair.js";
@@ -66,6 +68,8 @@ const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, rele
   deployerDir: env.BOSSMAN_DEPLOYER_DIR,
   portalUrl: env.BOSSMAN_PORTAL_URL,
   drainMinutes: env.BOSSMAN_DRAIN_MINUTES ? Number(env.BOSSMAN_DRAIN_MINUTES) : undefined,
+  // BOS-3938: a merged ticket's working copy is freed after a quiet spell; BOSSMAN_RELEASE_MERGED_WORKSPACES=0 keeps it for the usual 7 days after done.
+  diskLimits: env.BOSSMAN_RELEASE_MERGED_WORKSPACES === "0" ? { releaseMerged: false } : undefined,
   // The runner launcher (R55): starts each company's runner, so no tokens are copied by hand.
   launcher: env.BOSSMAN_LAUNCHER === "1" ? { url: env.BOSSMAN_LAUNCHER_URL ?? "http://launcher:3105", keyFile: env.BOSSMAN_LAUNCHER_KEY_FILE ?? "/run/launcher/key" } : undefined,
   sweepLimits: {
@@ -96,7 +100,8 @@ const checkLimit = checkLimitReconciler({
   }),
   launch: launcher,
   holdActive: async () => !!(await getHold(db)),
-  startDrain: () => maintenance.start({ kind: "settings" }),
+  // BOS-4360: the reason (which runner is off its plan, and what) goes into the update's record.
+  startDrain: (why) => maintenance.start({ kind: "settings", why }),
   // BOS-4484: defer runner drains/alerts during an active on-demand staging deploy (capped at 35 min failsafe).
   stagingRunning: async () => isTransientStagingRun(await selfDeploy.stagingStatus().catch(() => null)),
 });
@@ -202,6 +207,8 @@ const bg = createBackground(
     // them (an older build wrote the months without the scans) so the owner's open only reads them; cheap once stored (a
     // stored row is read and returns). A short first pass so a start-time failure is retried soon, not a day later. // leader-only
     { name: "cost repair readout backfill", everyMs: Number(env.BOSSMAN_COST_REPAIR_FIGURES_MS ?? 6 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_COST_REPAIR_FIGURES_FIRST_MS ?? 60_000), run: () => backfillReadoutExtras(db).then(() => undefined) },
+    // Trial-merge clash records cleared over 90 days ago are removed daily, and the table's 10 MB ceiling is checked (BOS-4470). // leader-only
+    { name: "branch clashes prune", everyMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_FIRST_MS ?? 40 * 60_000), run: () => pruneBranchClashes(db, { alert: (input) => alerts.raise(input), homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }) }).then(() => undefined) },
     // GitHub call counts older than 90 days are removed daily, and the table's 20 MB ceiling is checked (BOS-4245). // leader-only
     { name: "github call counts prune", everyMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_FIRST_MS ?? 35 * 60_000), run: () => githubCalls.prune({ stop: () => leader.role() !== "leader" }) },
   ],
@@ -227,6 +234,9 @@ leader.onPromote(async () => {
   await closeOpenOnStart(db, processStartedAt).catch((err) => app.log.warn({ err }, "closing runner connection rows left open failed")); // BOS-2459
   // BOS-3111: the move of today's watches onto event subscriptions. Idempotent; only watches the old trigger path already wakes are mapped, so it changes no wake.
   await backfillEventSubscriptions(db).catch((err) => app.log.warn({ err }, "event subscription backfill failed"));
+  // BOS-4286: one-off clean-up of open stale-blocker alerts and done-ticket report cards on the owner's Decisions queue.
+  // Runs before startBackground() so legacy owner-visible stale-blocker rows are cleared before the first sweep; guarded by a setting.
+  await cleanupOwnerDecisionsQueueOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "owner decisions queue clean-up failed"));
   bg.startBackground();
   void launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
   // BOS-3206: the one-time correction of the past cost rows a reopened session inflated. Guarded by a setting, so it

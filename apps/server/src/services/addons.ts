@@ -11,7 +11,7 @@ import type { notificationsService } from "./notifications.js";
 
 export const ADDONS = ["tailscale", "ntfy", "penpot"] as const;
 export type Addon = (typeof ADDONS)[number];
-export type AddonState = "not_set_up" | "stopped" | "needs_login" | "running" | "unknown";
+export type AddonState = "not_set_up" | "taken_down" | "stopped" | "needs_login" | "running" | "unknown";
 /** One add-on's state, when it was last seen in it (null when that isn't known) and what the state was read from. */
 export type AddonFact = {
   state: AddonState;
@@ -44,12 +44,12 @@ export function unknownAddons(why: string): AddonFacts {
 }
 
 /** How bad each state is; "unknown" knows nothing, so it never beats a known state. */
-const SEVERITY: Record<AddonState, number> = { running: 0, needs_login: 1, stopped: 2, not_set_up: 3, unknown: -1 };
+const SEVERITY: Record<AddonState, number> = { running: 0, needs_login: 1, stopped: 2, taken_down: 2, not_set_up: 3, unknown: -1 };
 
 /**
  * Merge what the host deployer reported (BOS-419, DR-023 ticket 2) into the server's own signals. When both know
  * and disagree, the worse state wins, so a card never relies on an add-on one side says isn't working. A host
- * state outside the four it may report is ignored.
+ * state outside the known ones is ignored.
  */
 export function mergeHostAddons(own: AddonFacts, reported: Record<string, string>, at: string): AddonFacts {
   const out = { ...own };
