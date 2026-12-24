@@ -7193,6 +7193,21 @@
           "method": "btree",
           "with": {}
         },
+        "notifications_surfaced_time": {
+          "name": "notifications_surfaced_time",
+          "columns": [
+            {
+              "expression": "coalesce(\"reminded_at\", \"created_at\")",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "notifications_unread_decision": {
           "name": "notifications_unread_decision",
           "columns": [

@@ -1758,6 +1758,7 @@ export const notifications = pgTable(
   (t) => [
     index("notifications_agent_time").on(t.agentId, t.createdAt),
     index("notifications_time").on(t.createdAt),
+    index("notifications_surfaced_time").on(sql`coalesce(${t.remindedAt}, ${t.createdAt})`),
     // Every /api/notifications GET marks the unread ones for settled decisions (BOS-407).
     index("notifications_unread_decision").on(t.decisionId).where(sql`${t.readAt} is null`),
   ],

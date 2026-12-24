@@ -346,6 +346,47 @@ describe("the watchdog sweep (BOS-58)", () => {
     expect(await ctx.notes.remindCard(waiting!.id)).toBe(false);
   });
 
+  // BOS-3724: one card holding several tickets is still one reminder, not one per ticket.
+  it("rule 2: one card holding three tickets counts one reminder (BOS-3724)", async () => {
+    await ctx.switchOn();
+    const [waiting] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Add the secrets?", options: ["Done", "Not yet"], recommendedOption: "Done", createdAt: ctx.ago(479) }).returning();
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket({ title: `Penpot export ${i}`, systemState: "blocked", stateChangedAt: ctx.ago(600) });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: waiting!.id });
+    }
+    expect(await ctx.notes.syncDecisions()).toBe(1);
+    await ctx.db.update(notifications).set({ readAt: ctx.now() }).where(eq(notifications.decisionId, waiting!.id));
+    await ctx.watchdog.run();
+    ctx.advance(2);
+    await ctx.watchdog.run();
+    ctx.advance(24 * 60);
+    await ctx.watchdog.run();
+    expect(await ctx.db.select().from(notifications).where(sql`${notifications.title} like '%waited%for your decision'`)).toHaveLength(0);
+    const rows = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, waiting!.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ remindedCount: 1, readAt: null });
+  });
+
+  // BOS-3724: the "holding up N tickets" page is the card's own row, and answering the card clears it.
+  it("urgent page: a decision holding up 3 tickets uses the card's one row, and answering clears it (BOS-3724)", async () => {
+    await ctx.switchOn();
+    const [big] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Pick a layout?", options: ["A", "B"], recommendedOption: "A", createdAt: ctx.ago(5) }).returning();
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket({ title: `Held ${i}`, systemState: "blocked", stateChangedAt: ctx.ago(5) });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: big!.id });
+    }
+    await ctx.watchdog.run();
+    const rows = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ title: "Your decision is holding up 3 tickets", readAt: null });
+    expect(rows[0]!.body).toContain("Pick a layout?");
+    expect(await ctx.db.select().from(notifications)).toHaveLength(1);
+    await ctx.decisions.answer(big!.id, "A");
+    const [after] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
+    expect(after!.readAt).not.toBeNull();
+    expect(await ctx.db.select().from(notifications)).toHaveLength(1);
+  });
+
   it("rule 2: does not remind the owner about a card they have answered (BOS-175)", async () => {
     await ctx.switchOn();
     const t = await ctx.ticket({ title: "Penpot export", systemState: "blocked", stateChangedAt: ctx.ago(600) });

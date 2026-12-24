@@ -378,6 +378,69 @@ describe("notification ladder (R44)", () => {
     expect(feed.items.find((n: { body: string }) => n.body === "Ship the beta?").readAt).not.toBeNull();
   });
 
+  // BOS-3724: a reminder about an open card keeps one row, surfaces it at the top of the feed (and the paging cursor),
+  // and reaches the phone under the old flag rules, replacing the card's earlier push by its row id.
+  it("a reminder surfaces the card's row at the top, pages by the same key, and pushes as a flag with the row's sequence id (BOS-3724)", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, phonePush: undefined, pushLevels: ["flag"] });
+    const [first] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "First card", options: ["Yes", "No"], recommendedOption: "Yes", context: { type: "question" } }).returning();
+    await c.notes.syncDecisions();
+    c.setClock(new Date("2026-10-17T10:00:00Z"));
+    const [second] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Second card", options: ["Yes", "No"], recommendedOption: "Yes", context: { type: "question" } }).returning();
+    await c.notes.syncDecisions();
+    expect(c.pushed).toHaveLength(0);
+    const [row] = await c.db.select().from(notifications).where(eq(notifications.decisionId, first!.id));
+    await c.db.update(notifications).set({ readAt: new Date("2026-10-17T10:05:00Z") }).where(eq(notifications.id, row!.id));
+    c.setClock(new Date("2026-10-17T11:00:00Z"));
+    expect(await c.notes.remindCard(first!.id)).toBe(true);
+    const [after] = await c.db.select().from(notifications).where(eq(notifications.id, row!.id));
+    expect(after).toMatchObject({ remindedCount: 1, readAt: null });
+    expect(after!.remindedAt).not.toBeNull();
+    expect(c.pushed).toHaveLength(1);
+    expect(c.pushed[0]!.body).toMatchObject({ title: "App Co needs a decision", message: "First card", priority: 3, sequence_id: row!.id });
+    const feed = (await c.req("GET", "/api/notifications")).json();
+    expect(feed.items.map((n: { decisionId: string }) => n.decisionId)).toEqual([first!.id, second!.id]);
+    expect(feed.items[0].remindedAt).toBe(after!.remindedAt!.toISOString());
+    const older = (await c.req("GET", `/api/notifications?before=${encodeURIComponent(feed.items[0].remindedAt)}`)).json();
+    expect(older.items.map((n: { decisionId: string }) => n.decisionId)).toEqual([second!.id]);
+  });
+
+  it("a reminder respects quiet hours and sends no phone push while they last (BOS-3724)", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, phonePush: undefined, pushLevels: ["flag"], quietHours: { start: "22:00", end: "07:00", timeZone: "Europe/London" } });
+    // 00:30 in London: quiet hours.
+    const [d] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Quiet card", options: ["Yes", "No"], recommendedOption: "Yes", context: { type: "question" } }).returning();
+    await c.notes.syncDecisions();
+    c.pushed.length = 0;
+    await c.db.update(notifications).set({ readAt: new Date() }).where(eq(notifications.decisionId, d!.id));
+    expect(await c.notes.remindCard(d!.id)).toBe(true);
+    expect(c.pushed).toHaveLength(0);
+    const [row] = await c.db.select().from(notifications).where(eq(notifications.decisionId, d!.id));
+    expect(row).toMatchObject({ remindedCount: 1, readAt: null });
+  });
+
+  // BOS-3724: a card that started with the CEO kept a quiet "for the CEO" note row; once the card is the owner's,
+  // the reminder rewrites it as the owner's row instead of bumping a note addressed to the CEO.
+  it("a reminder rewrites a CEO-era note row as the owner's card row (BOS-3724)", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, phonePush: undefined, pushLevels: ["flag"] });
+    const [d] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", tier: "ceo", question: "Ship it?", options: ["Yes", "No"], recommendedOption: "Yes", context: { type: "question" } }).returning();
+    await c.notes.syncDecisions();
+    const [before] = await c.db.select().from(notifications).where(eq(notifications.decisionId, d!.id));
+    expect(before).toMatchObject({ title: "App Co: for the CEO", level: "note" });
+    // Still the CEO's card: no owner reminder.
+    expect(await c.notes.remindCard(d!.id)).toBe(false);
+    // It moves to the owner (as the alert ladder does), and the owner had read the old note.
+    await c.db.update(decisions).set({ tier: "owner" }).where(eq(decisions.id, d!.id));
+    await c.db.update(notifications).set({ readAt: new Date() }).where(eq(notifications.id, before!.id));
+    c.setClock(new Date("2026-10-17T10:00:00Z"));
+    expect(await c.notes.remindCard(d!.id)).toBe(true);
+    const [after] = await c.db.select().from(notifications).where(eq(notifications.id, before!.id));
+    expect(after).toMatchObject({ title: "App Co needs a decision", level: "ask", requested: "ask", remindedCount: 1, readAt: null });
+    expect(c.pushed).toHaveLength(1);
+    expect(c.pushed[0]!.body).toMatchObject({ title: "App Co needs a decision", message: "Ship it?", priority: 3 });
+  });
+
   it("lowers levels in quiet hours and past an agent's hourly cap", async () => {
     const c = await setup();
     await c.req("PUT", "/api/notification-settings", { ...SETTINGS, quietHours: { start: "22:00", end: "07:00", timeZone: "Europe/London" }, agentHourlyCap: 2 });

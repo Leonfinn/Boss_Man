@@ -45,7 +45,7 @@ describe("the notification reminders migration (BOS-3724)", () => {
     // As the server was before: no reminder columns.
     await db.execute(sql`ALTER TABLE "notifications" DROP COLUMN "reminded_count"`);
     await db.execute(sql`ALTER TABLE "notifications" DROP COLUMN "reminded_at"`);
-    const read = new Date("2026-12-01T10:00:00Z");
+    const read = new Date(Date.now() - 60_000);
     const ids = [] as string[];
     for (const [i, d] of cards.entries()) {
       const res = await db.execute(sql`INSERT INTO "notifications" ("company_id", "requested", "level", "title", "body", "link", "decision_id", "read_at") VALUES (${company!.id}, 'ask', 'ask', ${`Co needs a decision ${i}`}, ${d.question}, '#/decisions', ${d.id}, ${i === 2 ? read.toISOString() : null}) RETURNING "id"`);

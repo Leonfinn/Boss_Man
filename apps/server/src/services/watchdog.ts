@@ -95,6 +95,8 @@ export type WatchdogDeps = {
   notifyOwner: (n: { companyId: string; level: "note" | "flag" | "page"; title: string; body?: string; link: string; /** Feed and browser only, never the phone (BOS-1097). */ noPush?: boolean; /** For the owner's Slack, Discord and webhook destinations (BOS-2199). */ kind?: "daily_summary" }) => Promise<unknown>;
   /** BOS-3724: a reminder about an open card updates the card's own Notifications row; false when it has none to update (the reminder is then a flag). */
   remindCard?: (decisionId: string) => Promise<boolean>;
+  /** BOS-3724: the "holding up N tickets" page goes on the card's own Notifications row (one raised only if there is none). */
+  holdUpCard?: (decisionId: string, n: { companyId: string; title: string; body: string; link: string }) => Promise<boolean>;
   now?: () => Date;
   /** The host facts Boss Man recorded (BOS-427), for R6 when it raises an owner card. Absent: only the host/account check runs. */
   hosts?: () => Promise<HostFacts[]>;
@@ -1081,9 +1083,13 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     // and adds no flag. Only a reminder with no open card row left (the card settled, or the row was never made) is a flag.
     const reminded = new Set<string>();
     if (!s.recordOnly && deps.remindCard) {
+      const byCard = new Map<string, boolean>();
       for (const r of reminders) {
         const decisionId = (r.f.detail as Trip["detail"]).decisionId;
-        if (decisionId && (await deps.remindCard(decisionId).catch(() => false))) reminded.add(r.f.id);
+        if (!decisionId) continue;
+        // One card holding several tickets is one reminder: count it once, then mark every flag of that card reminded.
+        if (!byCard.has(decisionId)) byCard.set(decisionId, await deps.remindCard(decisionId).catch(() => false));
+        if (byCard.get(decisionId)) reminded.add(r.f.id);
       }
     }
     const flagged = reminders.filter((r) => !reminded.has(r.f.id));
@@ -1278,9 +1284,16 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         await recordMove({ companyId, kind: "record_urgent_page", reason: `one decision holds ${d.blocks.length} tickets`, after: { decisionId: d.id, tickets: d.blocks }, summary: `Record only: would have paged the owner that one decision holds ${d.blocks.length} tickets (${d.blocks.join(", ")}). Nothing was sent.` });
         continue;
       }
-      await deps.notifyOwner({ companyId, level: "page", title: `Your decision is holding up ${d.blocks.length} tickets`, body: `"${q}" blocks ${d.blocks.join(", ")}. It is in Your Review.`, link: "#/decisions",
-        // BOS-1097: holding up tickets is not urgency. This page names no card, so the phone could never clear it once the card was answered: feed and browser only.
-        noPush: true });
+      const title = `Your decision is holding up ${d.blocks.length} tickets`;
+      const body = `"${q}" blocks ${d.blocks.join(", ")}. It is in Your Review.`;
+      if (deps.holdUpCard) {
+        // BOS-3724: one event, one item: the card's own Notifications row carries this, and answering the card clears it.
+        if (!(await deps.holdUpCard(d.id, { companyId, title, body, link: "#/decisions" }).catch(() => false))) continue;
+      } else {
+        await deps.notifyOwner({ companyId, level: "page", title, body, link: "#/decisions",
+          // BOS-1097: holding up tickets is not urgency. Feed and browser only.
+          noPush: true });
+      }
       await log({ companyId, kind: "urgent_alert", reason: `one decision holds ${d.blocks.length} tickets`, after: { decisionId: d.id, tickets: d.blocks }, summary: `Boss Man paged the owner: one decision holds ${d.blocks.length} tickets (${d.blocks.join(", ")})` });
     }
   }

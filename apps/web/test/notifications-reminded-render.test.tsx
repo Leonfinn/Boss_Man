@@ -24,23 +24,33 @@ const items = [
     title: "Boss Man Co needs a decision",
     body: "Add the Penpot secrets to the host file, then say Done. It can't move until you answer.",
     link: "#/tickets/t1",
-    remindedCount: 2,
-    pushedAt: new Date().toISOString(),
-    pushError: "phone unreachable",
+    requested: "page",
+    level: "flag",
     demotedBy: "quiet hours",
+    remindedCount: 2,
+    remindedAt: new Date().toISOString(),
   }),
   notice("plain", { title: "A card never reminded" }),
+  notice("answered", {
+    title: "Boss Man Co needs a decision",
+    body: "Answered: Done. The ticket moves on.",
+    link: "#/tickets/t2",
+    readAt: new Date().toISOString(),
+    createdAt: new Date(Date.now() - 3_600_000).toISOString(),
+  }),
 ];
 const api = { ...API, "/api/notifications": { items, unread: 2 } };
 
 const SIZES = [
   { name: "1550", width: 1550, height: 900, touch: false },
   { name: "390", width: 390, height: 844, touch: true },
+  { name: "380", width: 380, height: 844, touch: true },
 ];
 
 describe.skipIf(!browser || !server)("BOS-3724 a reminded card's row in a real browser", () => {
   for (const s of SIZES) {
     it(`${s.name}: the reminder count shows on the card's row, inside it, without overflow or overlap`, async () => {
+      // The fixture is a state the server can produce: a page lowered to a flag in quiet hours, reminded twice (feed and browser only).
       const page = await browser!.newPage({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, isMobile: s.touch });
       try {
         await stubApi(page, api);
