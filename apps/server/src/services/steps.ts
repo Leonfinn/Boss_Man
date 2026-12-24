@@ -707,6 +707,25 @@ const NOT_A_CONTROL_WORD = new Set(["it", "them", "this", "that", "these", "thos
 const OUTSIDE_UI_ACTION_NOUN = /\b(?:press|click|tap|hit|follow)\s+(?:on\s+)?(?:the\s+)?(?:[\w/'-]+\s+){0,3}(?:button|link|tab|option|menu|checkbox|toggle)\b/i;
 const OUTSIDE_FIELD_ENTRY = /\b(?:fill(?:\s+in|\s+out)?|enter|type|paste|write|put)\b[^.;\n]{0,60}?\b(?:in|into)\s+(?:the\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+'|\p{Lu}[\p{L}\p{N}_'-]*|[\w/'-]+\s+(?:field|box|input|text\s*area))|\bfill\s+(?:in|out)\s+(?:the\s+)?(?:"[^"\n]+"|“[^”\n]+”|\*\*[^*\n]+\*\*|`[^`\n]+`|'[^'\n]+'|\p{Lu}[\p{L}\p{N}_'-]*)/iu;
 const OUTSIDE_ARROW_PATH = /\S\s*(?:→|->|⟶|»)\s*\S/;
+/** What follows a name that is a line of a settings file ("the TUNNEL_TOKEN line", "TUNNEL_TOKEN="), not a web field. */
+const FILE_LINE_NAME = /\b[A-Z][A-Z0-9_]{2,}[`"”*']*$/;
+const FILE_LINE_AFTER = /^[`"”*']*(?:=|\s+line\b)/;
+
+/** Whether the step has the owner type something into a web page's field, not into a line of a settings file. */
+function entersOutsideField(prose: string): boolean {
+  for (const m of prose.matchAll(new RegExp(OUTSIDE_FIELD_ENTRY.source, "giu"))) {
+    if (!(FILE_LINE_NAME.test(m[0]) && FILE_LINE_AFTER.test(prose.slice(m.index + m[0].length, m.index + m[0].length + 12)))) return true;
+  }
+  return false;
+}
+
+// A key on the keyboard, not a button whose name starts with the same word ("Delete repository", "Command palette";
+// Rex, round 2): after press or hit, unquoted, and the key stands alone, is followed by "key", or is a combination.
+// "Delete" alone is taken as a button, since on a website it nearly always is; "the Delete key" is the key. Key presses
+// are taken out of the text before looking for controls, so "press Enter then click Archive" still shows its button.
+const KEY_ALONE = /\b(?:press|hit)\s+(?:(?:the\s+)?(?:enter|return|esc|escape|tab|space|spacebar|ctrl|control|cmd|command|shift|alt|option|delete|del|backspace|f\d{1,2}|[ynq])\s+(?:key|bar)\b|(?:enter|return(?!\s+to\b)|esc|escape|tab|space|spacebar|ctrl|control|cmd|command|shift|alt|option|backspace|f\d{1,2}|[ynq])(?=\s*(?:$|[.,;:!?()/\n–—]|(?:on|in|at|to|for|from|when|once|if|so|or|and|then|until|again|now|first|twice)\b)))/gi;
+const KEY_COMBINATION = /\b(?:press|hit)\s+(?:the\s+)?[`"“*']*(?:ctrl|control|cmd|command|shift|alt|option)(?:\s*\+\s*|-)(?:[a-z0-9]|f\d{1,2}|enter|return|esc|escape|tab|space|shift|alt|option|delete|del|backspace)\b/gi;
+const withoutKeyPresses = (text: string) => text.replace(KEY_COMBINATION, " ").replace(KEY_ALONE, " ");
 
 /**
  * Whether a step on an outside site names a control there. `carried` is a step that names no site of its own but
@@ -715,20 +734,48 @@ const OUTSIDE_ARROW_PATH = /\S\s*(?:→|->|⟶|»)\s*\S/;
  */
 function namesOutsideUiElement(prose: string, site: string | null, options: readonly string[] | undefined, carried = false): boolean {
   if (!site) return false;
-  const cleaned = cleanOutsideProse(prose);
-  if (OUTSIDE_UI_NOUN.test(cleaned) || OUTSIDE_UI_ACTION_NOUN.test(cleaned) || OUTSIDE_FIELD_ENTRY.test(cleaned) || OUTSIDE_ARROW_PATH.test(cleaned)) return true;
+  const cleaned = withoutKeyPresses(cleanOutsideProse(prose));
+  if (OUTSIDE_UI_NOUN.test(cleaned) || OUTSIDE_UI_ACTION_NOUN.test(cleaned) || entersOutsideField(cleaned) || OUTSIDE_ARROW_PATH.test(cleaned)) return true;
   const ownList = (options ?? []).map(norm);
   const own = new Set(ownList);
   for (const m of cleaned.matchAll(OUTSIDE_UI_VERB)) {
     const raw = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? "").trim();
     const n = norm(raw);
     const first = n.split(" ")[0]!;
-    if (!n || KEYS.has(first) || NOT_A_CONTROL_WORD.has(first) || own.has(n) || ownList.some((o) => o && n.startsWith(`${o} `))) continue;
+    if (!n || NOT_A_CONTROL_WORD.has(first) || own.has(n) || ownList.some((o) => o && n.startsWith(`${o} `))) continue;
     // Boss Man's controls are written as the screen shows them (quoted or capitalised); "click continue" is not one.
-    if (carried && (m[6] === undefined || /^\p{Lu}/u.test(raw)) && controlLabel(raw, m[6] === undefined, own) !== null) continue;
+    if (carried && (m[6] === undefined || /^\p{Lu}/u.test(raw)) && listedLabel(raw, m[6] === undefined, own) !== null) continue;
     return true;
   }
   return false;
+}
+
+/** The step sends the owner to a named site: "On GitHub, …", "… then in your Cloudflare account". Not a vendor's name
+ * inside a control ("Wait for GitHub CI before merging"). */
+const VENDOR_AS_PLACE = new RegExp(String.raw`(?:^|[.;:!?,(\n]\s*|\b(?:then|and)\s+)(?:on|in|at|open|visit|go\s+to|from)\s+(?![^.,;:\n"“→>]*\bboss man\b)[^.,;:\n"“→>]*(?:${OUTSIDE_VENDORS.source})`, "i");
+
+/**
+ * The outside site R19d judges a step on, or null. As `outsideSite`, but a vendor's name on a real Boss Man path is a
+ * Boss Man control's own wording, not a place (Dougal, round 2): "Open Settings → Server and runner → Checks and tick
+ * "Wait for GitHub CI before merging"". "On GitHub, open Settings → …" stays GitHub's.
+ */
+function quoteSite(prose: string, serverHost: string | null | undefined): string | null {
+  const site = outsideSite(prose, serverHost);
+  if (!site || site.includes(".") || !hasWalkingSettingsPath(prose) || VENDOR_AS_PLACE.test(prose)) return site;
+  return null;
+}
+
+/** A file on a server: an absolute path in one of the folders a host keeps, or a host token still to be filled in. */
+const HOST_PATH = /(?:^|[\s`"“'(=])\/(?:srv|etc|opt|home|root|var|usr|mnt|data|volume\d*|Users)\/[\w./-]*\w|\{\{\s*host\.(?:env|paths|compose)\b/;
+
+/**
+ * A step done on the owner's server: it has a command block saying which host it runs on, or works on a file there, and
+ * names no outside site. It isn't on the site of the step before it, and ends that run (Dougal, round 2).
+ */
+function onServerStep(text: string, serverHost: string | null | undefined): boolean {
+  const { blockPieces, prose } = pieces(text);
+  if (outsideSite(prose, serverHost)) return false;
+  return blockPieces.some((b) => b.where) || (FILE_VERB.test(prose) && HOST_PATH.test(prose));
 }
 
 /** A step on Boss Man's own screens: it names one of them, or links only to this server. Such a step ends a run of
@@ -781,18 +828,64 @@ function hasValidDate(prose: string, now: Date): boolean {
 const WEB_TARGET = String.raw`(?:the|this|that|their|those|a|an|its)?\s*(?:[\w'-]+\s+){0,3}(?:page|site|website|screen|form|url|link|portal|dashboard)\b|https?:\/\/\S+`;
 const CANNOT_OPEN_PAGE = new RegExp(
   [
-    String.raw`\b(?:nobody|no one)(?:\s+on\s+our\s+side)?\s+(?:can|could|is able to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET}|\bit\b)`,
-    String.raw`\b(?:we|i|agents?|an agent|boss man)\s+(?:can(?:'t|not)|could(?:'t| not)|(?:are|am|is)\s+unable\s+to|haven'?t\s+been\s+able\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
+    String.raw`\b(?<nobodyOurs>nobody|no one)\s+on\s+our\s+side\s+(?:can|could|is able to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET}|\bit\b)`,
+    String.raw`\b(?<nobody>nobody|no one)\s+(?:can|could|is able to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET}|\bit\b)`,
+    String.raw`\b(?<ours>we|i|agents?|an agent|boss man)\s+(?:can(?:'t|not)|could(?:n't| not)|(?:are|am|is)\s+unable\s+to|haven'?t\s+been\s+able\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
     // Not "if you can't see the link": that is the owner's screen, not ours (Rex, round 1).
-    String.raw`(?<!\b(?:you|owner|they)\s+)(?<!\b(?:you|owner|they)\s+are\s+)\b(?:can(?:'t|not)|could(?:'t| not)|unable\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
+    String.raw`(?<!\b(?:you|owner|they)\s+)(?<!\b(?:you|owner|they)\s+are\s+)\b(?<bare>can(?:'t|not)|could(?:n't| not)|unable\s+to)\s+(?:open|reach|load|view|see|access)\s+(?:${WEB_TARGET})`,
     String.raw`\b(?:page|site|website|screen|form|url|portal|dashboard)\s+(?:needs?|requires?)\s+(?:a\s+|your\s+)?(?:sign-?in|log-?in)\b`,
     String.raw`\bbehind\s+(?:a\s+|your\s+)?(?:sign-?in|log-?in)\b`,
     String.raw`\b(?:headless\s+)?browser\s+(?:failed|fails|wouldn'?t\s+start|could(?:n'?t|\s+not)\s+(?:start|open|load)|is\s+(?:broken|down|unavailable)|crashed)\b`,
     String.raw`\bwithout\s+(?:a\s+|signing\s+in|logging\s+in|log-?in)[^.\n]{0,40}\b(?:only\s+shows?\s+["“]?loading|blank|can'?t|cannot|won'?t)\b`,
-    String.raw`\b(?:haven'?t|have\s+not|hasn'?t|has\s+not)\s+(?:opened|seen)\s+(?:the|this|that)\s+(?:[\w'-]+\s+){0,2}(?:page|screen|form|site|website)\b`,
+    String.raw`\b(?<unopened>haven'?t|have\s+not|hasn'?t|has\s+not)\s+(?:opened|seen)\s+(?:the|this|that)\s+(?:[\w'-]+\s+){0,2}(?:page|screen|form|site|website)\b`,
   ].join("|"),
-  "i",
+  "gi",
 );
+/** Someone other than us as the subject just before "can't open the page": an outage, not a page we couldn't read. */
+const OTHER_PEOPLE_BEFORE = /\b(?:visitors?|users?|customers?|clients?|people|readers?|guests?|shoppers?|members?|everyone|everybody|anyone|someone|somebody|staff)(?:\s+(?!(?:but|and|so|then)\b)[\w'-]+){0,4}\s+$/i;
+/** Where one statement ends and the next begins, for reading which page a "can't open" is about. */
+const CLAUSE_BREAK = /[.,;:!?](?=\s|$)|[\n()]|\s(?:so|and|but|then|because|since|—|–|-)\s/g;
+
+/** The statement around `from`..`to` in a text. */
+function clauseAround(text: string, from: number, to: number): string {
+  let start = 0;
+  let end = text.length;
+  for (const m of text.matchAll(CLAUSE_BREAK)) {
+    if (m.index + m[0].length <= from) start = m.index + m[0].length;
+    else if (m.index >= to) { end = m.index; break; }
+  }
+  return text.slice(start, end);
+}
+
+/** Whether a text names a Boss Man screen as the place, and no outside site. "Boss Man" on its own is not enough here:
+ * "Boss Man can't open the appeal page" is about the appeal page. */
+function namesBossManScreen(text: string, serverHost: string | null | undefined): boolean {
+  if (quoteSite(text, serverHost)) return false;
+  return /\b(?:in|on|of)\s+boss man\b(?!')|\bboss man(?:'s)?\s+(?:own\s+)?(?:page|screen|app|site)s?\b/i.test(text) || onOwnScreen(text.replace(/\bboss man\b/gi, " "), serverHost);
+}
+
+/**
+ * How a text says an outside page could not be opened, or null. "ours": it says so of us ("nobody on our side can
+ * open", "we can't open"). "indirect": the page needs a sign-in, a browser failed, or it doesn't say who couldn't.
+ * Not counted: other people's trouble (visitors can't reach the site, an outage; Dougal, round 2) and, with
+ * `skipOwnScreens`, a statement about one of Boss Man's own screens ("Agents can't open the Settings page"; Jane, round 2).
+ */
+function saysCannotOpen(raw: string, serverHost: string | null | undefined, skipOwnScreens: boolean): "ours" | "indirect" | null {
+  const text = raw.replace(/’/g, "'");
+  let found: "indirect" | null = null;
+  for (const m of text.matchAll(CANNOT_OPEN_PAGE)) {
+    const who = m.groups!;
+    const end = m.index + m[0].length;
+    if ((who.bare || who.unopened) && OTHER_PEOPLE_BEFORE.test(text.slice(Math.max(0, m.index - 80), m.index))) continue;
+    // "Can't reach the site", with no vendor's name, is the company's own site being down, unless it says "on our side".
+    const plainSite = /\b(?:web)?site$/i.test(m[0]) && !OUTSIDE_VENDORS.test(m[0]);
+    if (plainSite && (who.nobody || ((who.ours || who.bare) && /\b(?:reach|load|see|access)\s/i.test(m[0])))) continue;
+    if (skipOwnScreens && namesBossManScreen(clauseAround(text, m.index, end), serverHost)) continue;
+    if (who.nobodyOurs || who.unopened || who.ours) return "ours";
+    found = "indirect";
+  }
+  return found;
+}
 
 /** Wording in step 1 of an unopenable-page card that reaches past the first screen. */
 const LATER_SCREEN_HINT = /\b(?:next|second|third|later|following|final|confirmation)\s+(?:screen|page|step)\b|\bafter\s+(?:you\s+)?(?:submit|click|press|fill|enter|choose|select)\b|\bonce\s+(?:you\s+)?(?:submit|click|press|fill|enter)\b/i;
@@ -804,25 +897,33 @@ function unopenablePageState(steps: readonly string[], facts: LintFacts, now: Da
   const firstLine = facts.question !== undefined ? (facts.question.split(/\r?\n/).find((l) => l.trim()) ?? "") : firstProse;
   // R19d is about outside pages only: a card whose steps are all on Boss Man's own screens is judged as before, even
   // when its text says an agent "can't open the Settings page" (Jane, round 1).
-  if (!steps.some((s) => outsideSite(pieces(s).prose, facts.serverHost))) return { active: false, saidFirstLine: false, firstAsksShot: false, firstHasLaterAction: false, firstIsCleanShotAsk: false };
-  // A card whose outside steps already quote dated words was written from the page or a screenshot of it, so a
-  // "behind a login" in triedFirst only tells how it was reached (Rex, round 1).
-  const stepHasQuotedShot = steps.some((s) => {
-    const p = pieces(s).prose;
-    return (citesScreenshot(p) || outsideSite(p, facts.serverHost)) && hasOutsideQuote(p, facts.options) && hasValidDate(p, now);
-  });
-  const active =
-    (facts.question !== undefined && CANNOT_OPEN_PAGE.test(facts.question)) ||
-    steps.some((s) => CANNOT_OPEN_PAGE.test(pieces(s).prose)) ||
-    (!!facts.triedFirst && !stepHasQuotedShot && CANNOT_OPEN_PAGE.test(facts.triedFirst));
-  if (!active) return { active: false, saidFirstLine: false, firstAsksShot: false, firstHasLaterAction: false, firstIsCleanShotAsk: false };
-  const saidFirstLine = CANNOT_OPEN_PAGE.test(firstLine);
-  const firstAsksShot = steps.length > 0 && asksForFirstScreenScreenshot(firstProse);
-  const firstHasLaterAction =
-    steps.length > 0 &&
-    (namesOutsideUiElement(firstProse, outsideSite(firstProse, facts.serverHost), facts.options) || LATER_SCREEN_HINT.test(cleanOutsideProse(firstProse)));
+  const host = facts.serverHost;
+  const inactive: UnopenableState = { active: false, saidFirstLine: false, firstAsksShot: false, firstHasLaterAction: false, firstIsCleanShotAsk: false };
+  const proses = steps.map((s) => pieces(s).prose);
+  if (!proses.some((p) => quoteSite(p, host))) return inactive;
+  const firstAsksShot = asksForFirstScreenScreenshot(firstProse);
+  const firstHasLaterAction = namesOutsideUiElement(firstProse, quoteSite(firstProse, host), facts.options) || LATER_SCREEN_HINT.test(cleanOutsideProse(firstProse));
   const firstIsCleanShotAsk = firstAsksShot && !firstHasLaterAction && !citesScreenshot(firstProse);
-  return { active: true, saidFirstLine, firstAsksShot, firstHasLaterAction, firstIsCleanShotAsk };
+  // A card whose outside steps already quote dated words was written from the page or a screenshot of it, so "the page
+  // needs a sign-in" only tells how it was reached (Rex, rounds 1 and 2). Saying outright that we can't open the page
+  // still counts, except in triedFirst, and a card whose first step only asks for the screenshot is still held to it.
+  const quoted =
+    !firstIsCleanShotAsk &&
+    proses.some((p) => (citesScreenshot(p) || quoteSite(p, host)) && hasOutsideQuote(p, facts.options) && hasValidDate(p, now));
+  // A Boss Man screen's name can be an outside page's too (GitHub has a Settings page), so it is read as Boss Man's only
+  // on a card that goes there, or whose outside steps are quoted anyway.
+  const ownStep = proses.map((p) => namesBossManScreen(p, host));
+  const skipOwn = quoted || ownStep.some(Boolean);
+  const counts = (text: string) => {
+    const said = saysCannotOpen(text, host, skipOwn);
+    return said === "ours" || (said === "indirect" && !quoted);
+  };
+  const active =
+    (facts.question !== undefined && counts(facts.question)) ||
+    proses.some((p, i) => !ownStep[i] && !onServerStep(steps[i]!, host) && counts(p)) ||
+    (!!facts.triedFirst && !quoted && saysCannotOpen(facts.triedFirst, host, skipOwn) !== null);
+  if (!active) return inactive;
+  return { active: true, saidFirstLine: saysCannotOpen(firstLine, host, skipOwn) !== null, firstAsksShot, firstHasLaterAction, firstIsCleanShotAsk };
 }
 
 /**
@@ -830,7 +931,7 @@ function unopenablePageState(steps: readonly string[], facts: LintFacts, now: Da
  * screens. A step on Boss Man's own screens is left as before, screenshot wording included (Rex, round 1).
  */
 function outsideQuoteFindings(step: number, prose: string, facts: LintFacts, now: Date, refuse: LintFinding[], carriedSite: string | null): void {
-  const own = outsideSite(prose, facts.serverHost);
+  const own = quoteSite(prose, facts.serverHost);
   const ownScreen = !own && onOwnScreen(prose, facts.serverHost);
   if (ownScreen && !SEEN_MARK.test(prose)) return;
   const site = own ?? (ownScreen ? null : carriedSite);
@@ -938,7 +1039,14 @@ const SCREENS = (Object.keys(OWNER_CONTROLS) as OwnerScreen[]).filter((k) => k !
  */
 function controlLabel(name: string, quoted: boolean, options: Set<string>): string | null {
   const n = norm(name);
-  if (!n || KEYS.has(n.split(" ")[0]!) || options.has(n)) return "";
+  if (!n || KEYS.has(n.split(" ")[0]!)) return "";
+  return listedLabel(name, quoted, options);
+}
+
+/** `controlLabel` without the keyboard keys: only what the app's lists, or the card's options, name. */
+function listedLabel(name: string, quoted: boolean, options: Set<string>): string | null {
+  const n = norm(name);
+  if (options.has(n)) return "";
   if (CONTROLS.exact.has(n)) return n;
   for (const p of CONTROLS.prefix) if (n === p || n.startsWith(`${p} `)) return p;
   if (quoted) return null;
@@ -1259,6 +1367,7 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
     runnerUpdateFindings(step, text, code, given, refuse, warn);
     if (given.addons) addonFindings(step, text, given.addons, given.setsUp, refuse, warn);
     vagueHostFindings(step, prose, blocks, refuse);
+    if (onServerStep(text, given.serverHost)) carriedSite = null;
     const cleanShotAsk = step === 1 && unopenable.firstIsCleanShotAsk;
     if (!cleanShotAsk) {
       if (outsideSiteFindings(step, prose, given, refuse, seenSites) && !notSeenStep) notSeenStep = step;
@@ -1270,8 +1379,8 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
       outsideQuoteFindings(step, prose, given, now, refuse, carriedSite);
     }
     // The site a following step is on when it names none: this step's own, else the one carried, until a step on
-    // Boss Man's own screens.
-    carriedSite = outsideSite(prose, given.serverHost) ?? (onOwnScreen(prose, given.serverHost) ? null : carriedSite);
+    // Boss Man's own screens or the owner's server.
+    carriedSite = quoteSite(prose, given.serverHost) ?? (onOwnScreen(prose, given.serverHost) ? null : carriedSite);
     apiAddressFindings(step, prose, refuse);
     const secret = secretScreenshotFinding(step, prose, i > 0 ? pieces(steps[i - 1]!).prose : undefined, given.serverHost);
     if (secret) refuse.push(secret);

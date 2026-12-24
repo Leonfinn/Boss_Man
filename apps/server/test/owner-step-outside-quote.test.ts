@@ -202,6 +202,119 @@ describe("R19d criterion 3: unopenable page (needs sign-in or browser fails)", (
   });
 });
 
+// Round 2 (Rex, Dougal and Jane): each reviewer's card, and the nearest one that must go the other way.
+describe("R19d round 2: names that start like a key, the owner's server, Boss Man's own screens and outages", () => {
+  const OPENED = 'Open https://github.com/example/site/settings (opened 2026-12-22, shows "Actions") and click "Actions".';
+  const TOKEN = 'Open https://dash.cloudflare.com/profile/api-tokens (opened 2026-12-22, shows "Create Token") and press "Create Token".';
+  const block = (c: string) => `\n\`\`\`sh host="${SERVER}" as="login"\n${c}\n\`\`\``;
+
+  it.each([
+    "On GitHub, click Delete repository.",
+    'On GitHub, press "Delete this repository".',
+    "On GitHub, click Delete.",
+    "On GitHub, press Delete.",
+    "On GitHub, press **Delete this repository**.",
+    "On Cloudflare, select Command palette.",
+    "On GitHub, press Return to dashboard.",
+    "On GitHub, press Enter then click Tab settings.",
+  ])("refuses a control whose name starts like a key: %s", (step) => {
+    expect(r19d([step])).toHaveLength(1);
+    // The same button named in the step after the one that opened the site.
+    if (step.includes("repository")) expect(r19d([OPENED, step.replace("On GitHub, ", "Then ")]).map((f) => f.step)).toEqual([2]);
+  });
+
+  it.each(["press Enter", "press Enter to search", "hit Esc", "press the Delete key", "press Ctrl+F", "press `Ctrl+Shift+R`", "press Tab twice", "press Y"])("still takes a key press as a key: %s", (key) => {
+    expect(r19d([`On GitHub, ${key}.`])).toEqual([]);
+  });
+
+  it.each([
+    ["the question", [OPENED], "Turn Actions on? The GitHub page needs a sign-in."],
+    ["a step", [OPENED.replace(" and click", "; the page needs your sign-in. Click")], "Turn Actions on?"],
+    ["a step's condition", ['Open https://github.com/example/site/settings. If it is behind a sign-in, sign in. Then click "Actions" (opened 2026-12-22, shows "Actions").'], "Turn Actions on?"],
+  ])("passes a card that quotes dated words and mentions a sign-in in %s", (_where, steps, question) => {
+    expect(r19d(steps, { question })).toEqual([]);
+  });
+
+  it.each([
+    "Nobody on our side can open the page. Turn Actions on?",
+    "We can't open the GitHub page. Turn Actions on?",
+    "We can’t open the GitHub page. Turn Actions on?",
+    "Boss Man can't open the GitHub page. Turn Actions on?",
+    "I couldn't open the page. Turn Actions on?",
+  ])("still holds a quoted card that says outright we can't open the page: %s", (question) => {
+    expect(r19d([OPENED], { question })[0]!.problem).toContain("screenshot of the first screen");
+  });
+
+  it("still holds an unquoted card whose question says the page needs a sign-in", () => {
+    expect(r19d(["Open https://github.com/example/site/settings."], { question: "Turn Actions on? The page needs a sign-in." })).toHaveLength(1);
+  });
+
+  it("leaves a step on the owner's own server alone, on a card and in ownerSetup", () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const from = `(not seen: ${DOC}, ${today}; not yet confirmed)`;
+    const create = `Open https://dash.cloudflare.com ${from}. You should see "example.com" listed (opened ${today}). Press "Create Token".`;
+    const look = `Check the tunnel and paste back what it prints.${block("docker ps --filter name=cloudflared")}`;
+    const card = (steps: string[]) =>
+      checkAsk({
+        question: "Set up the tunnel token?",
+        triedFirst: "Agents have no login to the owner's account, so the owner does this.",
+        why: "The site gets its own address.",
+        minutes: 5,
+        ownerMustDo: true,
+        steps,
+        options: ["Done", SCREEN_DIFFERENT_OPTION],
+        serverHost: SERVER,
+        proof: "not rehearsed: the owner's own token, which no agent holds",
+      }).error;
+    for (const token of ["the token", "the Cloudflare token"]) {
+      const mark = token === "the token" ? "" : ` ${from}. You should see "TUNNEL" there`;
+      const edit = `Open the settings file on the server and paste ${token} into the CLOUDFLARE_TUNNEL_TOKEN line of /srv/bossman/.env${mark}.${block("nano /srv/bossman/.env")}`;
+      expect(card([create, edit, look])).toBeNull();
+      expect(ownerSetupWriteCheck([create, edit, look], { options: ["Done", SCREEN_DIFFERENT_OPTION], serverHost: SERVER }, { byCeo: false }).error).toBeNull();
+    }
+    // A file on the server with no command block, and the step after it.
+    expect(r19d([TOKEN, "On the server, run `nano /srv/bossman/.env` and put the token in the TUNNEL_TOKEN= line. Save with Ctrl+O.", "Then press Restart."])).toEqual([]);
+    // A command block does not excuse a button on a site the step names.
+    expect(r19d([`On GitHub, click Archive repository.${block("docker ps")}`])).toHaveLength(1);
+    expect(r19d(["On GitHub, paste the token into the DEPLOY_TOKEN field."])).toHaveLength(1);
+    expect(r19d([TOKEN, "Paste the name into the Token name field."]).map((f) => f.step)).toEqual([2]);
+  });
+
+  it("takes a vendor's name on a real Boss Man path as Boss Man's own control", () => {
+    const tick = 'Open Settings → Server and runner → Checks and tick "Wait for GitHub CI before merging".';
+    expect(r19d([tick])).toEqual([]);
+    expect(r19d([TOKEN, tick, "Press Save."])).toEqual([]);
+    expect(r19d([tick], { question: "Tick the GitHub box? Agents can't open the Settings page." })).toEqual([]);
+    // GitHub has a Settings menu too, and a step can go to both.
+    for (const github of ["On GitHub, open Settings → Secrets.", "In your GitHub repository, open Settings → Secrets.", "Open Settings → Secrets and press Save, then on GitHub click Archive repository."]) expect(r19d([github])).toHaveLength(1);
+  });
+
+  it.each([
+    ["the question", "Open Settings → Secrets and press Save.", "Save the token? Agents can't open the Settings page."],
+    ["the Settings step", "Agents can't open the Settings page: open Settings → Secrets and press Save.", "Save the token?"],
+    ["the question, about a page that needs a sign-in", "Open Settings → Secrets and press Save.", "Save the token? The Secrets page needs your sign-in."],
+  ])("ignores a can't-open sentence about a Boss Man screen in %s, on a card with outside steps", (_where, save, question) => {
+    expect(r19d([TOKEN, save], { question })).toEqual([]);
+  });
+
+  it("still holds a mixed card that says the outside page can't be opened", () => {
+    const save = "Open Settings → Secrets and press Save.";
+    for (const question of ["Agents can't open the Cloudflare page. Save the token?", "Agents can't open GitHub's Settings page. Save the token?", "Agents can't open the page, so save it in Settings → Secrets?"]) {
+      expect(r19d([TOKEN, save], { question }).map((f) => f.step)).toEqual([1, 2]);
+    }
+    // With no step on Boss Man's screens and nothing quoted, "the Settings page" is the outside site's own.
+    expect(r19d(["Open https://github.com/example/site/settings."], { question: "Agents can't open the Settings page." })).toHaveLength(1);
+  });
+
+  it.each(["Visitors can't reach the site. Fix its DNS record?", "The public site is down and nobody can reach the site. Fix its DNS record?", "Customers on mobile still can't open the contact form. Fix its DNS record?", "We can't reach the site either. Fix its DNS record?"])(
+    "does not read an outage as a page we couldn't open: %s",
+    (question) => {
+      expect(r19d([TOKEN], { question })).toEqual([]);
+      expect(r19d(['Open https://dash.cloudflare.com. You should see "example.com" listed.'], { question })).toEqual([]);
+    },
+  );
+});
+
 describe("R19d criterion 4: applies across raise_decision, reissue, escalate and ownerSetup", () => {
   it("ownerSetupWriteCheck enforces R19d at write time, while leaving pre-existing steps alone on move-to-review and go-live", () => {
     // These calls use the real clock, so the dates come from it (round 1: no fixed date against the real clock).
