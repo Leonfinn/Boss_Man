@@ -250,7 +250,7 @@ describe("end date is opt-in (BOS-4012)", () => {
       "/api/companies/c1/grants": [],
       "/api/companies/c1/deploy-targets": [],
       "/api/secrets/s9/grants": {},
-      "/api/secrets": (_url, init) => {
+      "/api/secrets": (_url: string, init?: RequestInit) => {
         if (init?.method === "POST") {
           posts.push({ url: "/api/secrets", body: JSON.parse(String(init.body)) as Record<string, unknown> });
           return { secret: { id: "s9" }, warnings: [] };
