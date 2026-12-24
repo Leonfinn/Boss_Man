@@ -941,7 +941,7 @@ export const FENCE_UNAVAILABLE_ERROR =
 /**
  * How the runner's run-end error starts when the agent process died (BOS-3741, BOS-4036):
  * `The agent process exited (code N). <stderr tail>`, `The agent process exited (killed by SIGKILL). <stderr tail>`,
- * or `The agent process was killed for memory (killed by SIGKILL) at 18.2 GB peak. <stderr tail>`.
+ * or `The agent process was killed for memory (killed by SIGKILL), after using up to 18.2 GB itself. <stderr tail>`.
  * Everything after the first sentence is the process's stderr, text the agent's own session may be able to write,
  * so the server never takes a reset time or a funding-account hold length from it. The server tells this form by
  * these prefixes, so the runner and the server share one text (and runners already deployed keep working).
@@ -965,13 +965,9 @@ export const agentProcessExitedError = (code: number | null, stderrTail: string,
     if (typeof detail.oomKill === "object") {
       const agent = detail.oomKill.agentPeakBytes;
       const children = detail.oomKill.childrenPeakBytes;
-      const total = agent + children;
-      if (total > 0) {
-        size =
-          children >= MIB_BYTES
-            ? ` at ${formatMemoryBytes(total)} peak (${formatMemoryBytes(agent)} agent, ${formatMemoryBytes(children)} child programs)`
-            : ` at ${formatMemoryBytes(total)} peak`;
-      }
+      // Two peaks, never their sum: they may have come at different moments, so the sum may never have been in use.
+      const started = children >= MIB_BYTES ? ` and up to ${formatMemoryBytes(children)} in the programs it started` : "";
+      if (agent + children > 0) size = `, after using up to ${formatMemoryBytes(agent)} itself${started}`;
     }
     return `${AGENT_PROCESS_OOM_PREFIX}${how})${size}. ${stderrTail}`.trim();
   }

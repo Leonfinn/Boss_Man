@@ -1,7 +1,7 @@
 // BOS-4032: one agent run over its memory ceiling is stopped on its own, before it fills the runner or the machine.
 import { spawn } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { agentCeilingBytes, anonOf, fullMessage, oomKillCount, overMessage, pgrpOf, readOomKillCount, readProcMem, RunMemGuard, runnerAnonBytes, runnerLimitBytes, type OomKillReport, type ProcMem } from "../src/run-mem-guard.js";
+import { agentCeilingBytes, anonOf, fullMessage, overMessage, pgrpOf, readOomKillCount, readProcMem, RunMemGuard, runnerAnonBytes, runnerLimitBytes, type OomKillReport, type ProcMem } from "../src/run-mem-guard.js";
 
 const GIB = 1024 ** 3;
 
@@ -26,9 +26,24 @@ describe("reading /proc", () => {
     };
     const read = (f: string) => files[f] ?? null;
     expect(readProcMem(new Set([10]), read, () => ["10", "11", "20", "self"])).toEqual([
-      { pid: 10, pgrp: 10, anonBytes: GIB },
-      { pid: 11, pgrp: 10, anonBytes: GIB },
+      { pid: 10, pgrp: 10, anonBytes: GIB, role: "harness" },
+      { pid: 11, pgrp: 10, anonBytes: GIB, role: "child" },
     ]);
+  });
+  it("tells an adapter, its launcher and the harness from what the harness started (BOS-4036)", () => {
+    // 10 adapter -> 11 launcher -> 12 harness -> 13 tool server in the group, 14 a shell command in a session of its own.
+    const parents: Record<number, [number, number]> = { 10: [1, 10], 11: [10, 10], 12: [11, 10], 13: [12, 10], 14: [12, 14] };
+    const files = Object.fromEntries(
+      Object.entries(parents).flatMap(([pid, [ppid, pgrp]]) => [
+        [`/proc/${pid}/stat`, `${pid} (node) S ${ppid} ${pgrp} ${pgrp}`],
+        [`/proc/${pid}/status`, "RssAnon:\t1024 kB\n"],
+      ]),
+    );
+    const roles = (harnessDepth: number) =>
+      Object.fromEntries(readProcMem([{ pid: 10, mark: null, harnessDepth }], (f) => files[f] ?? null, () => Object.keys(parents)).map((p) => [p.pid, p.role]));
+    expect(roles(0)).toEqual({ 10: "harness", 11: "child", 12: "child", 13: "child", 14: "child" });
+    expect(roles(1)).toEqual({ 10: "adapter", 11: "harness", 12: "child", 13: "child", 14: "child" });
+    expect(roles(2)).toEqual({ 10: "adapter", 11: "adapter", 12: "harness", 13: "child", 14: "child" });
   });
   it("finds a real process group's memory on this machine", async () => {
     // A real child in its own group: what the runner starts for every agent run.
@@ -131,6 +146,33 @@ describe("RunMemGuard", () => {
     s.guard.sample();
     expect(s.guard.takePeak("run-a")).toEqual({ agentPeakBytes: 1.5 * GIB, childrenPeakBytes: 2.5 * GIB });
     expect(s.guard.peekPeak("run-a")).toBeNull();
+  });
+
+  it("keeps counting a harness as the agent after its adapter died, and says when it was killed for memory (BOS-4036)", () => {
+    const root = { pid: 100, mark: null, harnessDepth: 1 };
+    const adapter: ProcMem = { pid: 100, pgrp: 100, anonBytes: 0.1 * GIB, role: "adapter" };
+    const harness: ProcMem = { pid: 101, pgrp: 100, anonBytes: 3 * GIB, role: "harness" };
+    let procs = [adapter, harness];
+    let oomCount = 1;
+    const guard = new RunMemGuard({ runGroups: () => new Map([[100, "run-a"]]), runRoots: () => [root], ceilingBytes: 0, onOver: () => {}, readProcs: () => procs, readOomKill: () => oomCount });
+    guard.sample();
+    // The adapter died: the harness has another parent now, so the process table no longer shows it as the adapter's child.
+    procs = [{ ...harness, role: "child" }];
+    guard.sample();
+    expect(guard.peekPeak("run-a")).toEqual({ agentPeakBytes: 3.1 * GIB, childrenPeakBytes: 0 });
+    // Another process was killed for memory while this harness lived on; the harness then leaves by itself.
+    oomCount = 2;
+    guard.sample();
+    expect(guard.harnessKilled("run-a", root)).toBe(false);
+    procs = [adapter];
+    expect(guard.harnessKilled("run-a", root)).toBe(false);
+    // A harness that goes as the count rises was killed; one started directly is told by its own exit instead.
+    procs = [adapter, harness];
+    guard.sample();
+    oomCount = 3;
+    procs = [adapter, { ...harness, anonBytes: 0 }];
+    expect(guard.harnessKilled("run-a", { ...root, harnessDepth: 0 })).toBe(false);
+    expect(guard.harnessKilled("run-a", root)).toBe(true);
   });
 
   it("stops nothing under the ceiling, or with the ceiling off, but still keeps each run's peak", () => {
@@ -275,10 +317,5 @@ describe("reading the runner's cgroup (BOS-4089)", () => {
     const v1: Record<string, string> = { "/sys/fs/cgroup/memory/memory.stat": "rss 1\ntotal_rss 2147483648\n" };
     expect(runnerAnonBytes((f) => v1[f] ?? null)).toBe(2 * GIB);
     expect(runnerAnonBytes(() => null)).toBeNull();
-  });
-  it("reads the OOM killer's count, v2 then v1", () => {
-    expect(oomKillCount((f) => (f === "/sys/fs/cgroup/memory.events" ? "low 0\nhigh 0\nmax 12\noom 3\noom_kill 2\n" : null))).toBe(2);
-    expect(oomKillCount((f) => (f === "/sys/fs/cgroup/memory/memory.oom_control" ? "oom_kill_disable 0\nunder_oom 0\noom_kill 5\n" : null))).toBe(5);
-    expect(oomKillCount(() => null)).toBeNull();
   });
 });

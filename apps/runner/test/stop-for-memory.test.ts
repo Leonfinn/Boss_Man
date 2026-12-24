@@ -76,7 +76,7 @@ describe("an agent the container's OOM killer ends (BOS-4089)", () => {
       mcpUrl: "http://127.0.0.1:9/mcp",
       baseEnv: { PATH: process.env.PATH },
       adapterBins: { opencode: fake },
-      oomKills: () => oomKills,
+      memory: { peekPeak: () => null, takePeak: () => null, oomKillCount: () => oomKills, checkOomKill: () => oomKills, harnessKilled: () => false },
       resolveEnv: async () => ({ DUMP: path.join(mkdtempSync(path.join(tmpdir(), "bm-oom-")), "calls.jsonl"), FAKE_STEER: "none", FAKE_TOOL_MS: "0" }),
       emit: (e) => {
         events.push(e);

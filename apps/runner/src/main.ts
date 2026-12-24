@@ -178,6 +178,7 @@ const sessions = new SessionManager({
     takePeak: (runId, root) => memGuard.takePeak(runId, root),
     oomKillCount: () => memGuard.readOomKillCount(),
     checkOomKill: () => memGuard.checkOomKill(),
+    harnessKilled: (runId, root) => memGuard.harnessKilled(runId, root),
   },
   // The Claude adapter comes from the ready pack, not the runner's node_modules (DR-050).
   ...(claudePack.ready && claudePack.dir ? { adapterBins: { claude: adapterBin(claudePack.dir) } } : {}),

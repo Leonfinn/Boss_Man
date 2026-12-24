@@ -18,7 +18,7 @@ describe("runFigures", () => {
   });
   it("includes peak memory when recorded, with agent and child program split (BOS-4036)", () => {
     const GIB = 1024 ** 3;
-    expect(runFigures({ ...base, peakAgentMemoryBytes: 0.7 * GIB, peakChildrenMemoryBytes: 0 } as never)).toContain("· peak 0.7 GB");
-    expect(runFigures({ ...base, peakAgentMemoryBytes: 0.7 * GIB, peakChildrenMemoryBytes: 1.5 * GIB } as never)).toContain("· peak 2.2 GB (0.7 GB agent, 1.5 GB child programs)");
+    expect(runFigures({ ...base, peakAgentMemoryBytes: 0.7 * GIB, peakChildrenMemoryBytes: 0 } as never)).toMatch(/· peak 0\.7 GB agent$/);
+    expect(runFigures({ ...base, peakAgentMemoryBytes: 0.7 * GIB, peakChildrenMemoryBytes: 1.5 * GIB } as never)).toMatch(/· peak 0\.7 GB agent, peak 1\.5 GB child programs$/);
   });
 });

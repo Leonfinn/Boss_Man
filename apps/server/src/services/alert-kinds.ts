@@ -97,6 +97,9 @@ export type AlertCause = {
 const faultGroup = (c: AlertCause) => (c.companyId && c.faultKey ? `fault:${c.companyId}:${c.faultKey}` : null);
 const faultTitle = (c: AlertCause, n: number) => `${c.faultWords ?? "Stuck work"}${n > 1 ? ` (found ${n} times)` : ""}`;
 
+/** BOS-4036: one memory-kill card per runner. runner-oom.ts frees this key once the card is answered, so the next kill gets a new one. */
+export const runnerOomKey = (runnerId: string) => `runner-oom:${runnerId}`;
+
 export type AlertKindRow = {
   /** The highest rung this card may reach. A CEO-ceiling card never falls through to the owner (DR-015). */
   topRung: AlertRung;
@@ -315,7 +318,7 @@ export const ALERT_KINDS = {
   // Stops at the CEO; folds repeated kills into the open card for the same runner so the CEO is told once.
   runner_oom_kill: {
     topRung: "ceo",
-    groupBy: (c) => (c.runnerId ? `runner-oom:${c.runnerId}` : null),
+    groupBy: (c) => (c.runnerId ? runnerOomKey(c.runnerId) : null),
     title: (_c, n) => `Runner killed processes for memory (${n} incidents)`,
   },
   // watchdog.ts spareCapacity (BOS-659): the company is under-used while work waits, and picking the

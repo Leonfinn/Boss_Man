@@ -168,9 +168,8 @@ export function runFigures(run: Pick<Transcript["run"], "model" | "inputTokens" 
       ? (() => {
           const agent = run.peakAgentMemoryBytes ?? 0;
           const children = run.peakChildrenMemoryBytes ?? 0;
-          return children >= 1024 ** 2
-            ? `peak ${formatMemoryBytes(agent + children)} (${formatMemoryBytes(agent)} agent, ${formatMemoryBytes(children)} child programs)`
-            : `peak ${formatMemoryBytes(agent + children)}`;
+          // Two peaks, never their sum: they may have come at different moments.
+          return `peak ${formatMemoryBytes(agent)} agent${children >= 1024 ** 2 ? `, peak ${formatMemoryBytes(children)} child programs` : ""}`;
         })()
       : null;
   return [

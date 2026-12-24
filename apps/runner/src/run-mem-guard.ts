@@ -15,7 +15,7 @@
 // run through the run's mark (run-procs.ts). Limits: shared anonymous memory after a fork is counted in each process (rare in
 // agents' tools, and it only makes a stop earlier); run-procs.ts says which processes a run can still lose.
 import { readdirSync, readFileSync } from "node:fs";
-import { readProcTable, RunProcs, runProcs, type RunRoot } from "./run-procs.js";
+import { readProcTable, RunProcs, runProcs, type ProcRow, type RunRoot } from "./run-procs.js";
 
 const GIB = 1024 ** 3;
 /** Default ceiling: half the runner's memory, but at least AGENT_MIN and at most AGENT_MAX. */
@@ -27,9 +27,18 @@ export const AGENT_SHARE = 0.5;
 export const AGENT_MIN_BYTES = 5 * GIB;
 export const AGENT_MAX_BYTES = 12 * GIB;
 
-export type ProcMem = { pid: number; pgrp: number; anonBytes: number };
+/**
+ * What a run's process is (BOS-4036): the agent's own harness (OpenCode, Claude Code, Codex), an adapter or launcher in front of
+ * it, or a program the agent started. The first two count as the agent.
+ */
+export type ProcRole = "harness" | "adapter" | "child";
+/** `pgrp` is the run's group id. Without a role, the started program is the harness and everything else its child. */
+export type ProcMem = { pid: number; pgrp: number; anonBytes: number; role?: ProcRole };
 
-/** Highest anonymous resident memory seen over a run, split between the agent program itself and programs it started (BOS-4036). */
+/**
+ * Highest anonymous resident memory seen over a run, split between the agent program itself and programs it started (BOS-4036).
+ * Each is the highest of its own: the two may have come at different moments, so never show their sum as a peak.
+ */
 export type RunMemPeak = {
   agentPeakBytes: number;
   childrenPeakBytes: number;
@@ -75,6 +84,24 @@ const read: Read = (f) => {
 };
 
 /**
+ * BOS-4036: the processes of the runs that are the agent itself, by pid: the started program and, for a harness behind an adapter
+ * (RunRoot.harnessDepth), the chain below it down to the harness. Only within the started program's group: what the agent runs
+ * has a session of its own or sits deeper (a tool server is the harness's own child).
+ */
+function agentRoles(runs: RunRoot[], rows: ProcRow[]): Map<number, ProcRole> {
+  const roles = new Map<number, ProcRole>();
+  for (const { pid, harnessDepth = 0 } of runs) {
+    roles.set(pid, harnessDepth === 0 ? "harness" : "adapter");
+    let level = new Set([pid]);
+    for (let depth = 1; depth <= harnessDepth; depth++) {
+      level = new Set(rows.filter((r) => r.pgrp === pid && level.has(r.ppid)).map((r) => r.pid));
+      for (const p of level) roles.set(p, depth === harnessDepth ? "harness" : "adapter");
+    }
+  }
+  return roles;
+}
+
+/**
  * The anonymous memory of every process of the given runs, each under its run's group id (the started program's pid). A run
  * is its group, plus (BOS-4084) every process carrying its mark and their descendants (run-procs.ts): a shell command in a
  * session of its own counts in its run's figure. A bare group id (no mark) counts the group and its descendants. Only the
@@ -88,10 +115,12 @@ export function readProcMem(
 ): ProcMem[] {
   const out: ProcMem[] = [];
   const runs: RunRoot[] = Array.isArray(roots) ? roots : [...roots].map((pid) => ({ pid, mark: null }));
-  const owners = finder.owners(runs, readProcTable(readFile, list));
+  const rows = readProcTable(readFile, list);
+  const owners = finder.owners(runs, rows);
+  const roles = agentRoles(runs, rows);
   for (const [pid, pgrp] of owners) {
     const status = readFile(`/proc/${pid}/status`);
-    if (status) out.push({ pid, pgrp, anonBytes: anonOf(status) });
+    if (status) out.push({ pid, pgrp, anonBytes: anonOf(status), role: roles.get(pid) ?? "child" });
   }
   return out;
 }
@@ -186,9 +215,6 @@ export function runnerAnonBytes(readFile: Read = read): number | null {
   return null;
 }
 
-/** BOS-4089 alias for readOomKillCount: how many times the container's own OOM killer has acted, or null. */
-export const oomKillCount = readOomKillCount;
-
 const gb = (b: number) => `${(b / GIB).toFixed(1)} GB`;
 /** The plain reason a run stopped by the guard ends with. */
 export const overMessage = (used: number, ceiling: number) =>
@@ -227,8 +253,12 @@ export type GuardDeps = {
 export class RunMemGuard {
   /** Highest combined use seen per live run, in bytes. */
   readonly peaks = new Map<string, number>();
-  /** Highest use seen per live run, split between the agent program (pid === pgrp) and its children (BOS-4036). */
+  /** Highest use seen per live run, split between the agent (its harness and any adapter) and the programs it started (BOS-4036). */
   private readonly peakDetails = new Map<string, RunMemPeak>();
+  /** Per live run, the processes seen to be the agent: once an adapter dies its harness has another parent, and is still the agent. */
+  private readonly agentPids = new Map<string, Map<number, ProcRole>>();
+  /** Per live run whose harness was seen: whether it was there in the last pass, and the oom_kill count just before it last was. */
+  private readonly harness = new Map<string, { alive: boolean; oomKills: number | null }>();
   private readonly current = new Map<string, { agentBytes: number; childrenBytes: number }>();
   private readonly lastLive = new Map<string, { agentBytes: number; childrenBytes: number }>();
   private readonly stopped = new Set<string>();
@@ -238,12 +268,35 @@ export class RunMemGuard {
   }
 
   private rootsFor(groups: Map<number, string>): RunRoot[] {
-    const marks = new Map((this.d.runRoots?.() ?? []).map((r) => [r.pid, r.mark]));
-    return [...groups.keys()].map((pid) => ({ pid, mark: marks.get(pid) ?? null }));
+    const roots = new Map((this.d.runRoots?.() ?? []).map((r) => [r.pid, r]));
+    return [...groups.keys()].map((pid) => roots.get(pid) ?? { pid, mark: null });
+  }
+
+  /** Whether each process is the agent's, and whether its harness is alive; remembers both for the next pass. */
+  private rolesFor(runId: string, pgrp: number, list: ProcMem[], oomKills: number | null): Map<number, ProcRole> {
+    const before = this.agentPids.get(runId);
+    const roles = new Map<number, ProcRole>();
+    const agent = new Map<number, ProcRole>();
+    for (const p of list) {
+      const now = p.role ?? (p.pid === pgrp ? "harness" : "child");
+      const role = now === "child" ? (before?.get(p.pid) ?? "child") : now;
+      roles.set(p.pid, role);
+      if (role !== "child") agent.set(p.pid, role);
+    }
+    this.agentPids.set(runId, agent);
+    // A process that is being torn down has no memory of its own left: gone, for this.
+    if (list.some((p) => roles.get(p.pid) === "harness" && p.anonBytes > 0)) this.harness.set(runId, { alive: true, oomKills });
+    else {
+      const seen = this.harness.get(runId);
+      if (seen) seen.alive = false;
+    }
+    return roles;
   }
 
   private recordProcs(groups: Map<number, string>, explicitRoots?: RunRoot[]): Map<string, number> {
     const byPgrp = new Map<number, ProcMem[]>();
+    // Read before the processes: a harness still there in the listing was killed, if at all, after this count.
+    const oomKills = groups.size > 0 ? this.readOomKillCount() : null;
     if (groups.size > 0) {
       const roots = explicitRoots ?? this.rootsFor(groups);
       for (const p of (this.d.readProcs ?? readProcMem)(roots)) {
@@ -255,6 +308,7 @@ export class RunMemGuard {
     const totals = new Map<string, number>();
     for (const [pgrp, runId] of groups) {
       const list = byPgrp.get(pgrp);
+      const roles = this.rolesFor(runId, pgrp, list ?? [], oomKills);
       if (!list?.length) {
         this.current.set(runId, { agentBytes: 0, childrenBytes: 0 });
         totals.set(runId, 0);
@@ -263,8 +317,8 @@ export class RunMemGuard {
       let self = 0;
       let children = 0;
       for (const p of list) {
-        if (p.pid === pgrp) self += p.anonBytes;
-        else children += p.anonBytes;
+        if (roles.get(p.pid) === "child") children += p.anonBytes;
+        else self += p.anonBytes;
       }
       const total = self + children;
       const prev = this.peakDetails.get(runId) ?? { agentPeakBytes: 0, childrenPeakBytes: 0 };
@@ -285,6 +339,8 @@ export class RunMemGuard {
     this.peakDetails.delete(runId);
     this.current.delete(runId);
     this.lastLive.delete(runId);
+    this.agentPids.delete(runId);
+    this.harness.delete(runId);
     this.stopped.delete(runId);
   }
 
@@ -329,6 +385,21 @@ export class RunMemGuard {
       this.lastOomKill = now;
     }
     return now;
+  }
+
+  /**
+   * BOS-4036: whether the harness an ACP adapter runs was killed for memory: it was seen, a fresh reading finds it gone, and the
+   * container's oom_kill count rose since the last pass that saw it alive. The runner is not its parent, so it never gets the
+   * signal itself. Always false for a harness started directly: its exit says how it ended. Limit: a harness that dies of
+   * something else within the same 2 s pass as another process's memory kill is counted as killed too.
+   */
+  harnessKilled(runId: string, root: RunRoot): boolean {
+    if (!root.harnessDepth) return false;
+    this.recordProcs(new Map([[root.pid, runId]]), [root]);
+    const seen = this.harness.get(runId);
+    if (!seen || seen.alive || seen.oomKills === null) return false;
+    const now = this.readOomKillCount();
+    return now !== null && now > seen.oomKills;
   }
 
   /** Returns the peak memory recorded so far for a live run, without removing it. */

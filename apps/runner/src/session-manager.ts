@@ -15,7 +15,7 @@ import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENI
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv } from "./command-env.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
-import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
+import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { withoutCoreDumps } from "./no-core.js";
@@ -100,8 +100,6 @@ export type SessionManagerOptions = {
   lockRetryMs?: number;
   /** The pause between those retries (default 5-10 seconds, random so queued runs don't move in step). */
   lockRetryDelayMs?: number;
-  /** BOS-4089: how many times the container's OOM killer has acted (run-mem-guard.ts oomKillCount); null or unset = unknown. */
-  oomKills?: () => number | null;
   /** The company's granted secrets outside a run, e.g. a GIT_TOKEN for pushing a merge. */
   resolveCompanyEnv?: (purpose: "merge" | "check" | "deploy_tag") => Promise<Record<string, string>>;
   /** Where each run's skills are written for the agent to load (R71). */
@@ -129,6 +127,8 @@ export type SessionManagerOptions = {
     takePeak: (runId: string, root?: number | RunRoot) => import("./run-mem-guard.js").RunMemPeak | null;
     oomKillCount: () => number | null;
     checkOomKill: () => number | null;
+    /** True when the harness an ACP adapter runs (Claude Code, Codex) has gone and oom_kill rose since it was last seen alive. */
+    harnessKilled: (runId: string, root: RunRoot) => boolean;
   };
   log?: (msg: string) => void;
 };
@@ -791,7 +791,7 @@ export class SessionManager {
    * of the run (run-procs.ts), including commands in a session of their own. Keyed by the same group id as runGroups().
    */
   runRoots(): RunRoot[] {
-    return [...this.runs.values()].flatMap((r) => (r.child.pid ? [{ pid: r.child.pid, mark: r.mark }] : []));
+    return [...this.runs.values()].flatMap((r) => (r.child.pid ? [{ pid: r.child.pid, mark: r.mark, harnessDepth: harnessDepthOf(r.agentKind) }] : []));
   }
 
   /**
@@ -1739,7 +1739,7 @@ export class SessionManager {
     // Claude Code carries on headless with every permission denied (spike S4). Ending the run
     // kills the whole group.
     // BOS-4036 & BOS-4089: snapshot the container's OOM-kill counter before launch so a SIGKILL after it rose says killed for memory.
-    const oomStart = this.opts.memory?.oomKillCount() ?? this.opts.oomKills?.() ?? null;
+    const oomStart = this.opts.memory?.oomKillCount() ?? null;
     // BOS-4084: but a shell command leaves that group (OpenCode and Claude Code start each one in a session of its own), so the
     // run also carries a mark every program it starts inherits; the stop and the memory and CPU figures find the run by both.
     const mark = newRunMark();
@@ -1987,10 +1987,24 @@ export class SessionManager {
       storeTokens = now;
       if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
+    const memRoot: RunRoot | undefined = child.pid ? { pid: child.pid, mark, harnessDepth: harnessDepthOf(cmd.agentKind) } : undefined;
+    // BOS-4036 & BOS-4089: the run's reason when the kernel killed its agent for memory (with the peak sizes), else null. Called
+    // while the run is still listed as live, so the runner.oom_kill event checkOomKill may send names it too. Two ways to tell:
+    // the started program itself got the SIGKILL after the count rose; or, for Claude Code and Codex, which run under an ACP
+    // adapter that outlives them, the harness went as the count rose (the run then ends on the adapter's error or exit code).
+    const memoryKill = (code: number | null, signal: string | null, tail: string): string | null => {
+      const memory = this.opts.memory;
+      if (!memory) return null;
+      const oomNow = memory.checkOomKill();
+      const started = (signal === "SIGKILL" || code === 137) && oomStart !== null && oomNow !== null && oomNow > oomStart;
+      if (!started && !(memRoot && memory.harnessKilled(cmd.runId, memRoot))) return null;
+      const oomKill = memory.peekPeak(cmd.runId) ?? true;
+      return started ? agentProcessExitedError(code, tail, { signal, oomKill }) : agentProcessExitedError(null, tail, { signal: "SIGKILL", oomKill });
+    };
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
       // BOS-4036: sample one last time before killGroup so short runs still record their peak memory (including marked children, BOS-4084).
-      const memory = this.opts.memory?.takePeak(cmd.runId, child.pid ? { pid: child.pid, mark } : undefined) ?? null;
+      const memory = this.opts.memory?.takePeak(cmd.runId, memRoot) ?? null;
       this.runs.delete(cmd.runId);
       this.setupDone(cmd.runId);
       this.saveState();
@@ -2029,17 +2043,8 @@ export class SessionManager {
       if (!this.runs.has(cmd.runId)) return;
       // BOS-4036 & BOS-4089: check the container's cgroup oom_kill counter while this run is still listed as live so any
       // runner.oom_kill event includes it, and keep the exit signal (and memory-kill reason with peak size) on the run's end.
-      const oomNow = this.opts.memory ? this.opts.memory.checkOomKill() : (this.opts.oomKills?.() ?? null);
-      const oomRose = oomStart !== null && oomNow !== null && oomNow > oomStart;
-      const killedByOom = oomRose && (signal === "SIGKILL" || code === 137);
-      const peak = killedByOom ? (this.opts.memory?.peekPeak(cmd.runId) ?? null) : null;
-      finish(
-        null,
-        agentProcessExitedError(code, stderrTail(stderr), {
-          signal,
-          ...(killedByOom ? { oomKill: peak ?? true } : {}),
-        }),
-      );
+      const tail = stderrTail(stderr);
+      finish(null, memoryKill(code, signal, tail) ?? agentProcessExitedError(code, tail, { signal }));
     });
 
     try {
@@ -2304,7 +2309,10 @@ export class SessionManager {
       // BOS-4505: a turn that failed (the provider refused a call, the agent died) still ran the calls before it, and
       // OpenCode's store holds them; the reply that would have carried a figure never came.
       if (cmd.agentKind === "opencode" && this.runs.has(cmd.runId)) await countTokens(undefined);
-      if (this.runs.has(cmd.runId)) finish(null, sessionError(cmd.agentKind, message));
+      if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036: also here, not only on "close": a killed harness's adapter answers with an error of its own and stays, and a
+      // command that still holds a dead agent's stderr keeps "close" from coming.
+      finish(null, memoryKill(child.exitCode, child.signalCode, message) ?? sessionError(cmd.agentKind, message));
     }
   }
 }

@@ -70,7 +70,7 @@ describe("the dead-process error form (BOS-3741, BOS-4036)", () => {
     expect(agentProcessExitedError(null, "", { signal: "SIGKILL" })).toBe("The agent process exited (killed by SIGKILL).");
     expect(agentProcessExitedError(null, "boom", { signal: "SIGTERM" })).toBe("The agent process exited (killed by SIGTERM). boom");
     const oom = agentProcessExitedError(null, "", { signal: "SIGKILL", oomKill: { agentPeakBytes: 18 * 1024 ** 3, childrenPeakBytes: 512 * 1024 ** 2 } });
-    expect(oom).toBe("The agent process was killed for memory (killed by SIGKILL) at 18.5 GB peak (18.0 GB agent, 0.5 GB child programs).");
+    expect(oom).toBe("The agent process was killed for memory (killed by SIGKILL), after using up to 18.0 GB itself and up to 0.5 GB in the programs it started.");
     expect(isAgentProcessExitedError("error: The agent process exited (code 137). x")).toBe(true);
     expect(isAgentProcessExitedError("The agent process exited (code 0). x")).toBe(true);
     expect(isAgentProcessExitedError("error: The agent process exited (killed by SIGKILL). weekly limit resets tomorrow")).toBe(true);
