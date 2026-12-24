@@ -235,6 +235,30 @@ describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
     expect((await statusOf(ctx, source.id)).providerAccount).toMatchObject({ remainingMicros: 20_000_000, windowSpentMicros: 2_000_000 });
   });
 
+  it("takes the attached key off when the source's provider changes without a new key, so the old key never reaches the new provider", async () => {
+    ctx = await setup({ key: null, balance: balance(), usage: usage() });
+    const { secret } = (await ctx.req("POST", "/api/secrets", { name: "Old provider key", kind: "generic", value: "sk-old-provider-secret" })).json();
+    const card = await ollama(ctx, { name: "Card move", kind: "api_payg", secretId: secret.id });
+    await statusOf(ctx, card.id);
+    expect(ctx.calls.find((x) => x.url === BALANCE)?.authorization).toBe("Bearer sk-old-provider-secret");
+
+    // Moving the source to OpenRouter without a new key clears the attached key instead of sending it to openrouter.ai.
+    const moved = await ctx.req("PATCH", `/api/funding-sources/${card.id}`, { provider: "openrouter" });
+    expect(moved.statusCode).toBe(200);
+    expect(moved.json().secretId).toBeNull();
+    const status = await statusOf(ctx, card.id);
+    expect(status.providerUsage).toBeNull();
+    expect(ctx.calls.filter((x) => x.url.startsWith("https://openrouter.ai"))).toEqual([]);
+
+    // Moving a source to a gateway without a new key stops its model list asking the gateway with the old key too.
+    const modelList = await ollama(ctx, { name: "Model move", kind: "api_payg", secretId: secret.id });
+    const moved2 = await ctx.req("PATCH", `/api/funding-sources/${modelList.id}`, { provider: "gateway" });
+    expect(moved2.json().secretId).toBeNull();
+    const start = ctx.calls.length;
+    await ctx.req("GET", `/api/companies/${ctx.company.id}/models?refresh=1`);
+    expect(ctx.calls.slice(start).filter((x) => x.authorization === "Bearer sk-old-provider-secret")).toEqual([]);
+  });
+
   it("is per source: two Ollama sources on different keys each read their own account", async () => {
     ctx = await setup({
       key: null,

@@ -345,10 +345,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
    * under that name points to the same secret; with two companies on different keys it would be a guess whose
    * account to show, so there is no figure until the owner attaches a key to the source (BOS-4260).
    */
-  async function providerKey(source: FundingRow): Promise<string | null> {
+  async function providerKey(source: FundingRow, envName = PROVIDER_USAGE_ENV[source.provider]): Promise<string | null> {
     if (!deps.reveal) return null;
     if (source.secretId) return deps.reveal(source.secretId);
-    const envName = PROVIDER_USAGE_ENV[source.provider];
     if (!envName) return null;
     const grants = await db
       .select({ secretId: secretGrants.secretId })
@@ -557,12 +556,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     // A failed or missing reading is unknown, never an error: it must not block a run.
     if (!deps.reveal) return unknown;
     try {
-      // A Synthetic source usually has no secret attached; the key is the one granted to the
-      // company as SYNTHETIC_API_KEY from Settings > Secrets.
-      const [granted] = source.secretId
-        ? [{ secretId: source.secretId }]
-        : await db.select({ secretId: secretGrants.secretId }).from(secretGrants).where(eq(secretGrants.envName, "SYNTHETIC_API_KEY"));
-      const key = granted ? await deps.reveal(granted.secretId) : null;
+      // A Synthetic source usually has no secret attached; the key is the one granted as SYNTHETIC_API_KEY from
+      // Settings > Secrets. Like the other providers, use it only when every grant points to one secret and ignore
+      // deploy-target grants, so two companies' keys are never guessed (BOS-4260 review).
+      const key = await providerKey(source, "SYNTHETIC_API_KEY");
       if (!key) return unknown;
       // Synthetic's quota endpoint is free and doesn't count against the plan's limits.
       const res = await http("https://api.synthetic.new/v2/quotas", { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });

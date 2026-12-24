@@ -912,18 +912,12 @@ function OllamaAccount({ s }: { s: FundingStatus }) {
   const unreadable = (
     <span className="muted" style={{ fontSize: 12 }}>
       Ollama's own figure can't be read here: this card needs an Ollama API key it can use. Add{" "}
-      <code>OLLAMA_API_KEY</code> in Settings → Secrets, or attach a key to this funding source in Settings → Funding; the
-      "Ollama Cloud plan" preset signs in on the runner and stores no key. If a key is already set, ollama.com may be
+      <code>OLLAMA_API_KEY</code> in Settings → Secrets, or attach a key to this funding source in Settings → Funding
+      (if companies hold different <code>OLLAMA_API_KEY</code> keys, attach the one this source uses); the "Ollama
+      Cloud plan" preset signs in on the runner and stores no key. If a key is already set, ollama.com may be
       unreachable right now.
       {lowReads ? " Boss Man counts low while OpenCode 1.x is in use, so the estimate above is a lower bound." : ""} See Ollama's
       usage page at {usageLink}.
-    </span>
-  );
-  const estimate = (
-    <span className="muted" style={{ fontSize: 12 }} data-testid="ollama-estimate">
-      Boss Man counts its own runs at {usd(weekMicros)} in the last 7 days, a list-price estimate
-      {lowReads ? `; it reads low while OpenCode 1.x is in use (see the note below), so the real spend is at least ${usd(weekMicros)}` : ""}. The
-      figure above is Ollama's own.
     </span>
   );
   if (!a) {
@@ -964,6 +958,13 @@ function OllamaAccount({ s }: { s: FundingStatus }) {
         {usd(a.spentMicros)} <small>spent this period at Ollama, per Ollama</small>
       </span>
     ) : null;
+  const estimate = (
+    <span className="muted" style={{ fontSize: 12 }} data-testid="ollama-estimate">
+      Boss Man counts its own runs at {usd(weekMicros)} in the last 7 days, a list-price estimate
+      {lowReads ? `; it reads low while OpenCode 1.x is in use (see the note below), so the real spend is at least ${usd(weekMicros)}` : ""}.
+      {left ? " The figure above is Ollama's own." : ""}
+    </span>
+  );
   return (
     <>
       {left}

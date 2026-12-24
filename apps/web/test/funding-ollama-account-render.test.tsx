@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
 import { SourceCard } from "../src/pages/Funding";
+import { FundingKeyField } from "../src/pages/settings/Funding";
 import type { FundingStatus } from "../src/api";
 
 const status = (over: Partial<FundingStatus>) =>
@@ -150,6 +151,30 @@ describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
     expect(text).not.toContain("left");
     expect(text).not.toContain("$56.77");
   });
+
+  it("does not claim a figure is above when the reading has no headline", () => {
+    const text = textOf(
+      renderToStaticMarkup(
+        <SourceCard
+          s={status({
+            providerAccount: {
+              remainingMicros: null,
+              allowanceMicros: 60_000_000,
+              spentMicros: null,
+              periodStart: null,
+              periodEnd: null,
+              purchasedMicros: null,
+              windowSpentMicros: null,
+              windowRequests: null,
+              ageSeconds: 30,
+            },
+          })}
+        />,
+      ),
+    );
+    expect(text).not.toContain("The figure above is Ollama's own");
+    expect(text).toContain("Boss Man counts its own runs at $1.46 in the last 7 days");
+  });
 });
 
 // The rendered check the website rules ask for: the real SourceCard with the real styles.css, in Chrome and Safari's
@@ -270,6 +295,91 @@ for (const { name: engine, browser: b } of engines) {
           await p.close();
         }
       });
+    }
+  });
+}
+
+// The account-key field added to Settings → Funding for Ollama and OpenRouter (BOS-4260 review): measured inside the
+// form at the owner's laptop and phone width, and in a 180 px column (the form's narrowest), so the long option and
+// the help line stay readable and inside the form.
+const keyField = (provider: "ollama" | "openrouter") =>
+  renderToStaticMarkup(
+    <form style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", alignItems: "end" }}>
+      <FundingKeyField
+        provider={provider}
+        value=""
+        secrets={[
+          { id: "s1", name: "Ollama key A", kind: "generic" },
+          { id: "s2", name: "Ollama key B", kind: "generic" },
+        ]}
+        onChange={() => {}}
+      />
+    </form>,
+  );
+const fieldPage = (provider: "ollama" | "openrouter") =>
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div id="wide">${keyField(provider)}</div><div id="narrow" style="width:180px;margin-top:16px">${keyField(provider)}</div></main></body></html>`;
+
+const readKeyField = () =>
+  ["wide", "narrow"].map((id) => {
+    const wrap = document.getElementById(id) as HTMLElement;
+    const form = wrap.querySelector("form") as HTMLElement;
+    const field = form.querySelector(".field") as HTMLElement;
+    const label = field.querySelector("label") as HTMLElement;
+    const select = field.querySelector("select") as HTMLSelectElement;
+    const help = field.querySelector("small") as HTMLElement;
+    const formBox = form.getBoundingClientRect();
+    const fieldBox = field.getBoundingClientRect();
+    const insideForm = (n: HTMLElement) => {
+      const r = n.getBoundingClientRect();
+      return r.left >= formBox.left - 0.5 && r.right <= formBox.right + 0.5 && r.top >= formBox.top - 0.5 && r.bottom <= formBox.bottom + 0.5;
+    };
+    const insideField = (n: HTMLElement) => {
+      const r = n.getBoundingClientRect();
+      return r.left >= fieldBox.left - 0.5 && r.right <= fieldBox.right + 0.5;
+    };
+    const canvas = document.createElement("canvas").getContext("2d")!;
+    const style = getComputedStyle(select);
+    canvas.font = style.font;
+    const longestOption = Math.max(...[...select.options].map((o) => canvas.measureText(o.textContent ?? "").width));
+    const contentWidth = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    return {
+      id,
+      option: select.options[0]?.textContent ?? "",
+      help: help.innerText,
+      fieldInside: insideForm(field),
+      labelInside: insideForm(label) && insideField(label),
+      selectInside: insideForm(select) && insideField(select),
+      helpInside: insideForm(help) && insideField(help),
+      noOverflow: form.scrollWidth - form.clientWidth <= 1 && field.scrollWidth - field.clientWidth <= 1 && select.scrollWidth - select.clientWidth <= 1 && help.scrollWidth - help.clientWidth <= 1,
+      optionFits: longestOption <= contentWidth + 1,
+    };
+  });
+
+for (const { name: engine, browser: b } of engines) {
+  describe.skipIf(!b)(`Funding account-key field renders in ${engine} (BOS-4260 review)`, () => {
+    for (const d of devices.filter((x) => x.name === "safari-1550" || x.name === "phone-390")) {
+      for (const provider of ["ollama", "openrouter"] as const) {
+        it(`${d.name} ${provider}: the field, option and help line stay inside the form and readable`, async () => {
+          const p = await b!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+          try {
+            await p.setContent(fieldPage(provider), { waitUntil: "load" });
+            const got = await p.evaluate(readKeyField);
+            for (const g of got) {
+              expect(g.fieldInside, `${g.id} field inside form`).toBe(true);
+              expect(g.labelInside, `${g.id} label inside field`).toBe(true);
+              expect(g.selectInside, `${g.id} select inside field`).toBe(true);
+              expect(g.helpInside, `${g.id} help inside field`).toBe(true);
+              expect(g.noOverflow, `${g.id} has no sideways overflow`).toBe(true);
+              expect(g.optionFits, `${g.id} default option fits the select`).toBe(true);
+              expect(g.option).toBe("None (company key)");
+              expect(g.help).toContain(provider === "ollama" ? "OLLAMA_API_KEY" : "OPENROUTER_API_KEY");
+              expect(g.help).toContain("Settings → Secrets");
+            }
+          } finally {
+            await p.close();
+          }
+        });
+      }
     }
   });
 }

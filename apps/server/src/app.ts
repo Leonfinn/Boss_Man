@@ -2638,11 +2638,15 @@ export async function buildApp(opts: AppOptions) {
       if (clash) return reply.code(409).send({ error: "already_exists", message: `There's already a funding source called ${b.name}.` });
       const problem = fundingComboError(b.kind ?? cur.kind, b.provider ?? cur.provider);
       if (problem) return reply.code(400).send({ error: "invalid_request", message: problem });
+      // BOS-4260: a key attached for one provider belongs to that provider, so a provider change without a new key
+      // clears it instead of sending the old provider's key to the new one.
+      const providerChanged = b.provider !== undefined && b.provider !== cur.provider;
+      const secretId = b.secretId !== undefined ? b.secretId : providerChanged ? null : undefined;
       const badRank = await rankProblem(
         b.kind ?? cur.kind,
         b.provider ?? cur.provider,
         b.fallbackRank === undefined ? cur.fallbackRank : b.fallbackRank,
-        b.secretId === undefined ? cur.secretId : b.secretId,
+        secretId === undefined ? cur.secretId : secretId,
       );
       if (badRank) return reply.code(400).send({ error: "invalid_request", message: badRank });
       // BOS-3379: one Google source, and it never runs past its allowance (no Google AI credits), whatever the edit.
@@ -2654,7 +2658,7 @@ export async function buildApp(opts: AppOptions) {
         provider: b.provider,
         monthlyGrantMicros: b.monthlyGrantUsd != null ? usdToMicros(b.monthlyGrantUsd) : undefined,
         cycleAnchor: b.cycleAnchor,
-        secretId: b.secretId,
+        secretId,
         fallbackRank: b.fallbackRank,
         quotaHoldAt: b.quotaHoldAt,
         quotaOverage: google ? ("pause" as const) : b.quotaOverage,
