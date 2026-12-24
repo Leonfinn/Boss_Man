@@ -102,6 +102,8 @@ describe("the Release Manager is woken when a release's install result lands (BO
     expect(waiting[0]).toMatchObject({ agentId: rmId, reason: RELEASE_REASON });
     expect(waiting[0]!.note).toContain(`commit ${SHA}`);
     expect(waiting[0]!.note).toContain("scripts/publish-site.sh");
+    // Publishing the release's commit alone would take pages back when a later deploy has already published.
+    for (const text of [waiting[0]!.note, made[0]!.body]) expect(text).toContain("or from the commit the site was last published from if that is newer");
     // No "Release log: record" ticket was needed: nothing deployed.
     expect((await c.db.select().from(tickets)).filter((x) => x.title.startsWith("Release log:"))).toHaveLength(0);
 
@@ -156,7 +158,7 @@ describe("the Release Manager is woken when a release's install result lands (BO
 
   it("an unreadable list wakes nobody and forgets nothing: the release is woken for once the list reads again", async () => {
     const c = (ctx = await setupApp());
-    const { projectId } = await homeCompany(c);
+    const { companyId } = await homeCompany(c);
     const state = { list: [release("v0.1.0-beta.4")] as PublishedRelease[] | Error, now: T0, reads: 0 };
     const logs: string[] = [];
     const watch = releaseResultWatchService(c.db, {
@@ -171,12 +173,61 @@ describe("the Release Manager is woken when a release's install result lands (BO
     expect(await watch.run()).toBe(0);
     expect(await watch.run()).toBe(0);
     expect(logs).toHaveLength(1); // said once, not on every pass
-    const [row] = await c.db.select().from(settings).where(eq(settings.key, releaseResultKey(projectId)));
+    const [row] = await c.db.select().from(settings).where(eq(settings.key, releaseResultKey(companyId, "example-org", "example-repo")));
     expect((row!.value as { seen: string[] }).seen).toEqual(["v0.1.0-beta.4"]);
 
     state.list = [release("v0.1.0-beta.5"), release("v0.1.0-beta.4")];
     expect(await watch.run()).toBe(1);
     expect(await watch.run()).toBe(0);
+  });
+
+  it("a failed first read is not the first look: the first good read only records, and a later release wakes once", async () => {
+    const c = (ctx = await setupApp());
+    await homeCompany(c);
+    const state = { list: new Error("Couldn't read the releases: HTTP 502") as PublishedRelease[] | Error, now: T0, reads: 0 };
+    const watch = watcher(c, state);
+    expect(await watch.run()).toBe(0);
+    expect(await watch.run()).toBe(0);
+    state.list = [release("v0.1.0-beta.4"), release("v0.1.0-beta.3")];
+    expect(await watch.run()).toBe(0);
+    expect(await siteTickets(c)).toHaveLength(0);
+
+    state.list = [release("v0.1.0-beta.5"), release("v0.1.0-beta.4"), release("v0.1.0-beta.3")];
+    expect(await watch.run()).toBe(1);
+    expect(await siteTickets(c)).toHaveLength(1);
+  });
+
+  it("two projects on one repository are one watch: one read a pass, and a finished release ticket is not opened again", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId } = await homeCompany(c);
+    const second = (await c.req("POST", `/api/companies/${companyId}/projects`, { name: "Website" })).json() as { id: string };
+    await c.db.update(projects).set({ repoUrl: "https://github.com/Example-Org/example-repo", gitHost: "github", gitApiBase: "https://api.github.com" }).where(eq(projects.id, second.id));
+    let reads = 0;
+    let list = [release("v0.1.0-beta.4")];
+    let failAfterFirstRead = false;
+    const watch = releaseResultWatchService(c.db, {
+      gitHosts: {
+        releases: async () => {
+          if (++reads > 1 && failAfterFirstRead) throw new Error("Couldn't read the releases: HTTP 502");
+          return list;
+        },
+      },
+      createTicket: (p, input) => c.work.createTicket(p, input),
+      notify: (a, input) => c.scheduler.notify(a, input),
+      now: () => T0,
+    });
+    await watch.run();
+    expect(reads).toBe(1);
+
+    list = [release("v0.1.0-beta.5"), release("v0.1.0-beta.4")];
+    reads = 0;
+    failAfterFirstRead = true;
+    expect(await watch.run()).toBe(1);
+    const [t] = await siteTickets(c);
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t!.id));
+    failAfterFirstRead = false;
+    expect(await watch.run()).toBe(0);
+    expect(await siteTickets(c)).toHaveLength(1);
   });
 
   it("a company with no Release Manager is not woken for, and one hired later is not woken for old news", async () => {

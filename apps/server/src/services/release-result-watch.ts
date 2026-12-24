@@ -8,8 +8,9 @@
 // nothing names a host. It reads public data (a token is used only for a higher rate limit). Only the home company, whose
 // projects are Boss Man's own code (go-live-wait.ts serverIsGoLive), has a release to publish a site for.
 //
-// State lives in the settings table (key release_result_watch:<projectId>), never in memory: a restart or a second
-// server reads the same list of releases already woken for, so a second look at a release never wakes again.
+// State lives in the settings table, one row per repository (releaseResultKey), never in memory: a restart or a second
+// server reads the same list of releases already woken for, so a second look at a release never wakes again, and two
+// projects on one repository share the row.
 import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import { parseRepoUrl, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
@@ -27,11 +28,11 @@ export const NEWS_WINDOW_MS = 7 * 24 * 3_600_000;
 /** How many tags the list of releases already woken for keeps. */
 const SEEN_MAX = 100;
 
-export const releaseResultKey = (projectId: string) => `release_result_watch:${projectId}`;
+export const releaseResultKey = (companyId: string, owner: string, repo: string) => `release_result_watch:${companyId}:${owner}/${repo}`.toLowerCase();
 
 export type ReleaseResultState = {
-  /** Tags already woken for (or already carrying a result when the watch first looked), newest first. */
-  seen: string[];
+  /** Tags already woken for (or already carrying a result at the first look), newest first. Absent until a read has succeeded. */
+  seen?: string[];
   checkedAt: string;
   /** The last read failed with this; cleared by the next good one. Logged once per change, not on every pass. */
   error?: string;
@@ -58,12 +59,12 @@ export function releaseResultWatchService(
   const log = deps.log ?? (() => {});
   const now = deps.now ?? (() => new Date());
 
-  async function stateOf(projectId: string): Promise<ReleaseResultState | null> {
-    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, releaseResultKey(projectId)));
+  async function stateOf(key: string): Promise<ReleaseResultState | null> {
+    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
     return (row?.value as ReleaseResultState | undefined) ?? null;
   }
-  async function save(projectId: string, value: ReleaseResultState) {
-    await db.insert(settings).values({ key: releaseResultKey(projectId), value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+  async function save(key: string, value: ReleaseResultState) {
+    await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
   }
 
   const versionOf = (tag: string) => (tag.startsWith("v") ? tag.slice(1) : tag);
@@ -74,8 +75,10 @@ export function releaseResultWatchService(
     const version = versionOf(r.tag);
     const title = `${SITE_TICKET_PREFIX}${version}`;
     const commit = isSha(r.commit) ? r.commit.toLowerCase() : null;
-    const from = commit ? `commit ${commit}` : `the commit tag ${r.tag} points at (git fetch --tags, then git rev-parse ${r.tag}^{commit})`;
-    const note = `Release ${r.tag} has its ${INSTALL_RESULT_ASSET} now${/FAILED/i.test(r.name) ? " (the install test FAILED)" : ""}. Republish the website from ${from} with scripts/publish-site.sh, read the live install guide to check it shows this release's date, version and minutes, and say in the Release log entry what the test gave and whether the site was republished. Then finish this ticket.`;
+    const release = commit ? `commit ${commit}` : `the commit tag ${r.tag} points at (git fetch --tags, then git rev-parse ${r.tag}^{commit})`;
+    // Deploys publish newer commits than the last release, so publishing the release's commit alone would take pages back.
+    const from = `${release}, or from the commit the site was last published from if that is newer (the newest Release log entry saying the website was republished names it)`;
+    const note = `Release ${r.tag} has its ${INSTALL_RESULT_ASSET} now${/FAILED/i.test(r.name) ? " (the install test FAILED)" : ""}. Republish the website with scripts/publish-site.sh from ${from}. Read the live install guide to check it shows this release's date, version and minutes, and say in the Release log entry what the test gave, whether the site was republished and from which commit. Then finish this ticket.`;
     let ticket = await db
       .select({ id: tickets.id, title: tickets.title })
       .from(tickets)
@@ -86,9 +89,9 @@ export function releaseResultWatchService(
       const body = [
         `Release ${r.tag} was published${r.publishedAt ? ` at ${r.publishedAt}` : ""}, and its Install test has attached ${INSTALL_RESULT_ASSET} (pass or fail).`,
         "",
-        `Republish the website from ${from} with scripts/publish-site.sh (docs/18-website.md), so the install guide's "Last tested on ..." line shows this release. Read the live guide afterwards.`,
+        `Republish the website with scripts/publish-site.sh (docs/18-website.md) from ${from}, so the install guide's "Last tested on ..." line shows this release. Read the live guide afterwards.`,
         `If the release title ends "(install test FAILED)", also raise a ticket for the CEO with create_ticket (project Development, risk high, size 1), saying which release failed.`,
-        `In the Release log entry say what the test gave (pass or fail, minutes) and whether the site was republished.`,
+        `In the Release log entry say what the test gave (pass or fail, minutes), whether the site was republished and from which commit.`,
         "",
         `Release: ${r.url || r.tag}`,
         commit ? `Commit: ${commit}` : `Tag: ${r.tag}`,
@@ -117,26 +120,29 @@ export function releaseResultWatchService(
     return true;
   }
 
-  /** One project: reads its releases list and wakes for each new release that has a result. Returns how many wakes were queued. */
-  async function watchProject(p: Project): Promise<number> {
+  function githubConfigOf(p: Project): GitHostConfig | null {
     const addr = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
-    if (!addr || addr.kind !== "github" || p.gitHost !== "github" || !p.gitApiBase) return 0;
-    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" };
-    const before = await stateOf(p.id);
+    if (!addr || addr.kind !== "github" || p.gitHost !== "github" || !p.gitApiBase) return null;
+    return { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" };
+  }
+
+  /** One repository: reads its releases list and wakes for each new release that has a result. Returns how many wakes were queued. */
+  async function watchRepo(key: string, p: Project, cfg: GitHostConfig): Promise<number> {
+    const before = await stateOf(key);
     let list: PublishedRelease[];
     try {
       list = await deps.gitHosts.releases(cfg, (await deps.gitToken?.(p.companyId).catch(() => undefined)) ?? null);
     } catch (err) {
       const error = (err as Error).message.slice(0, 200);
-      // The seen list is kept as it was: a failed read never wakes and never forgets.
+      // The seen list is kept as it was, absent if nothing was ever read: a failed read never wakes and never forgets.
       if (before?.error !== error) log(`release result watch: ${p.name}: ${error}`);
-      await save(p.id, { seen: before?.seen ?? [], checkedAt: now().toISOString(), error });
+      await save(key, { seen: before?.seen, checkedAt: now().toISOString(), error });
       return 0;
     }
     const withResult = list.filter(hasResult);
-    // The first look only records what already has a result, so switching this on never wakes anyone for old releases.
-    if (!before) {
-      await save(p.id, { seen: withResult.map((r) => r.tag).slice(0, SEEN_MAX), checkedAt: now().toISOString() });
+    // The first good read only records what already has a result, so switching this on never wakes anyone for old releases.
+    if (!before?.seen) {
+      await save(key, { seen: withResult.map((r) => r.tag).slice(0, SEEN_MAX), checkedAt: now().toISOString() });
       return 0;
     }
     const known = new Set(before.seen);
@@ -157,12 +163,12 @@ export function releaseResultWatchService(
       }
       done.push(r.tag);
     }
-    await save(p.id, { seen: [...done.reverse(), ...before.seen].slice(0, SEEN_MAX), checkedAt: now().toISOString() });
+    await save(key, { seen: [...done.reverse(), ...before.seen].slice(0, SEEN_MAX), checkedAt: now().toISOString() });
     return woken;
   }
 
   return {
-    /** One pass over the home company's GitHub projects. A failure on one project never stops the rest. Returns the wakes queued. */
+    /** One pass over the home company's GitHub repositories. A failure on one never stops the rest. Returns the wakes queued. */
     async run(): Promise<number> {
       const rows: Project[] = await db
         .select({ id: projects.id, companyId: projects.companyId, name: projects.name, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase })
@@ -170,12 +176,16 @@ export function releaseResultWatchService(
         .where(isNull(projects.archivedAt));
       let woken = 0;
       const home = new Map<string, boolean>();
+      const repos = new Map<string, { p: Project; cfg: GitHostConfig }>();
       for (const p of rows) {
-        if (!p.repoUrl) continue;
+        const cfg = githubConfigOf(p);
+        if (!cfg) continue;
         if (!home.has(p.companyId)) home.set(p.companyId, await serverIsGoLive(db, p.companyId));
-        if (!home.get(p.companyId)) continue;
+        if (home.get(p.companyId)) repos.set(releaseResultKey(p.companyId, cfg.owner, cfg.repo), { p, cfg });
+      }
+      for (const [key, { p, cfg }] of repos) {
         try {
-          woken += await watchProject(p);
+          woken += await watchRepo(key, p, cfg);
         } catch (err) {
           log(`release result watch: ${p.name}: ${(err as Error).message}`);
         }

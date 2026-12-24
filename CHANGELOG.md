@@ -35,8 +35,9 @@ Release step: adding to this file is part of every release (Release Manager, on 
    an `install-result.json` file (pass or fail), wakes you once with the reason "live release" on its own ticket,
    "Release site: publish v<version>", whether or not a deploy happened near it. That ticket's note names the commit the
    release was made from. Finish the step 5 wake without waiting for the result. On the "Release site" wake,
-   republish the site yourself from that commit
-   with `scripts/publish-site.sh` (since BOS-3288 this is the normal path: the release notes say "Website:
+   republish the site yourself from that commit, or from the commit the site was last published from if that is newer
+   (the newest release log entry saying the website was republished names it; an older commit would take newer pages
+   off the live site), with `scripts/publish-site.sh` (since BOS-3288 this is the normal path: the release notes say "Website:
    publishes from this release's commit once its install test finishes (Boss Man), not from GitHub", and GitHub's own
    "site" job runs only where the repository variable SITE_PUBLISH_IN_GITHUB is true); check the live guide shows the
    new date, version and minutes. Where that variable is true, also read the release notes (`gh release view
@@ -44,7 +45,7 @@ Release step: adding to this file is part of every release (Release Manager, on 
    republish shows there as a "Website republish FAILED" line and a red `site` job (a workflow cannot message Boss Man);
    run `scripts/publish-site.sh` a second time yourself. If the release title ends "(install test FAILED)", also raise a ticket for the CEO with
    `create_ticket` (project Development, risk high, size 1), saying which release failed. In the log entry say what the
-   test gave (pass or fail, minutes) and whether the site was republished.
+   test gave (pass or fail, minutes), whether the site was republished and from which commit.
 7. Record the docs check, on every Monday docs-vs-code check (BOS-2667) as well as on a release wake: the Release
    workflow's docs gate (BOS-2666, scripts/release-docs-gate.sh) refuses a release whose docs check does not cover the
    commit. The check is ONE line of its own, outside this comment and above the first dated heading: the words "Docs
