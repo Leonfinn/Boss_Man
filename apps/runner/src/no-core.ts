@@ -15,10 +15,13 @@ export function withoutCoreDumps(launch: { bin: string; args: string[] }, opts: 
   // calls landlock_restrict_self and makes /proc read-only) and before the agent program starts. The runner used to write it
   // after the spawn, from outside, which needs the program's /proc files writable by the runner. A brace group, not a
   // subshell, so /proc/self is this shell, whose score the exec'd program keeps. Best effort: a refused write (Docker's
-  // AppArmor profile, BOS-4032) prints the shell's own reason and OOM_SCORE_REFUSED on stderr and the command still starts.
+  // AppArmor profile, BOS-4032) prints OOM_SCORE_REFUSED on stderr and the command still starts; no /proc (macOS) prints nothing.
+  // The shell's own "cannot create ..." is silenced: it writes that line in up to three pieces, which reached the runner as
+  // separate chunks in about 1 start in 8 and could not be told from the program's output (Dougal, BOS-4449 round 3).
+  const oomFile = "/proc/self/oom_score_adj";
   return {
     bin: START_SHELL,
-    args: ["-c", `ulimit -c 0 || exit 1; { echo ${score} > /proc/self/oom_score_adj; } || echo ${OOM_SCORE_REFUSED} >&2; exec "$@"`, "sh", launch.bin, ...launch.args],
+    args: ["-c", `ulimit -c 0 || exit 1; { echo ${score} > ${oomFile}; } 2>/dev/null || [ ! -e ${oomFile} ] || echo ${OOM_SCORE_REFUSED} >&2; exec "$@"`, "sh", launch.bin, ...launch.args],
   };
 }
 
@@ -26,41 +29,15 @@ export function withoutCoreDumps(launch: { bin: string; args: string[] }, opts: 
 export const OOM_SCORE_REFUSED = "BOSSMAN_OOM_SCORE_REFUSED";
 
 /**
- * Takes the wrapper's refusal lines out of a program's stderr (BOS-4449): the shell's own "cannot create
- * /proc/self/oom_score_adj: <reason>" and the marker. Returns the rest, and the reason when the write was refused.
+ * Takes that line out of a program's stderr as it arrives (BOS-4449). The wrapper prints it before the exec and in one write,
+ * so it can only be the start of the first chunk, whole; everything after it is the program's own and passes as it is.
  */
-export function takeOomRefusal(chunk: string): { rest: string; refused: string | null } {
-  if (!chunk.includes(OOM_SCORE_REFUSED) && !chunk.includes("/proc/self/oom_score_adj")) return { rest: chunk, refused: null };
-  let refused: string | null = null;
-  const kept: string[] = [];
-  for (const line of chunk.split("\n")) {
-    if (line.includes("/proc/self/oom_score_adj")) {
-      refused = /oom_score_adj:\s*(.+)$/.exec(line)?.[1]?.trim() || refused || "refused";
-      continue;
-    }
-    if (line.trim() === OOM_SCORE_REFUSED) {
-      refused ??= "refused";
-      continue;
-    }
-    kept.push(line);
-  }
-  return { rest: kept.join("\n"), refused };
-}
-
-/**
- * takeOomRefusal over a program's stderr as it arrives. The shell's reason and the marker are two writes, so they may come as
- * two chunks (Rod, BOS-4449 round 3): it looks on until the marker, or until the program's own first output. The reason is
- * returned once.
- */
-export function oomRefusalReader(): (chunk: string) => { rest: string; refused: string | null } {
-  let done = false;
-  let told = false;
+export function oomRefusalReader(): (chunk: string) => { rest: string; refused: boolean } {
+  const line = `${OOM_SCORE_REFUSED}\n`;
+  let first = true;
   return (chunk) => {
-    if (done) return { rest: chunk, refused: null };
-    const { rest, refused } = takeOomRefusal(chunk);
-    done = chunk.includes(OOM_SCORE_REFUSED) || (refused === null && rest.length > 0);
-    const first = refused !== null && !told;
-    told ||= first;
-    return { rest, refused: first ? refused : null };
+    const refused = first && chunk.startsWith(line);
+    first = false;
+    return { rest: refused ? chunk.slice(line.length) : chunk, refused };
   };
 }

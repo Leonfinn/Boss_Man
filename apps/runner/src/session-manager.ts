@@ -1813,10 +1813,10 @@ export class SessionManager {
     const readOomRefusal = oomRefusalReader();
     child.stderr?.on("data", (d) => {
       const { rest, refused } = readOomRefusal(String(d));
-      // No /proc (macOS): nothing to say. Anything else is the host refusing it: said once per runner.
-      if (refused !== null && !/no such file/i.test(refused) && !this.oomScoreRefused) {
+      // The host refused it: said once per runner.
+      if (refused && !this.oomScoreRefused) {
         this.oomScoreRefused = true;
-        this.opts.log?.(`agent runs can't be given the first place for the kernel's out-of-memory stop on this host (${refused.slice(0, 200)}); the per-agent memory ceiling still applies`);
+        this.opts.log?.("agent runs can't be given the first place for the kernel's out-of-memory stop: this host refuses the write to /proc/self/oom_score_adj; the per-agent memory ceiling still applies");
       }
       stderr = hideAgyToken(stderr + rest, env).slice(-4000);
     });

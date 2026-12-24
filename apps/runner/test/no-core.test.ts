@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { FENCE_PERL, fencedCommand } from "../src/fence.js";
-import { OOM_SCORE_REFUSED, oomRefusalReader, START_SHELL, takeOomRefusal, withoutCoreDumps } from "../src/no-core.js";
+import { OOM_SCORE_REFUSED, oomRefusalReader, START_SHELL, withoutCoreDumps } from "../src/no-core.js";
 
 const src = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
 
@@ -61,9 +61,10 @@ describe("out-of-memory score in the start wrapper (BOS-4449)", () => {
     const r = spawnSync(l.bin, l.args, { encoding: "utf8" });
     expect(r.status).toBe(0);
     expect(r.stdout).toBe("started");
-    const taken = takeOomRefusal(r.stderr);
-    expect(taken.refused).toMatch(/denied|not permitted/i);
-    expect(taken.rest.trim()).toBe("");
+    // The marker and nothing else: the shell's own line comes in pieces, which the runner can't tell from the program's
+    // output (Dougal, round 3). One write, so the runner gets it whole.
+    expect(r.stderr).toBe(`${OOM_SCORE_REFUSED}\n`);
+    expect(oomRefusalReader()(r.stderr)).toEqual({ rest: "", refused: true });
   });
 
   it("keeps a core limit of 0 and the arguments intact with the score on", () => {
@@ -89,20 +90,15 @@ describe("out-of-memory score in the start wrapper (BOS-4449)", () => {
     }
   });
 
-  it("takeOomRefusal leaves other stderr alone", () => {
-    expect(takeOomRefusal("adapter says hi\n")).toEqual({ rest: "adapter says hi\n", refused: null });
-    expect(takeOomRefusal(`sh: 1: cannot create /proc/self/oom_score_adj: Permission denied\n${OOM_SCORE_REFUSED}\nadapter line\n`)).toEqual({ rest: "adapter line\n", refused: "Permission denied" });
-  });
-
-  it("the reason and the marker in two chunks: neither reaches the run's error text, and the reason is told once (Rod, round 3)", () => {
-    const read = oomRefusalReader();
-    expect(read("sh: 1: cannot create /proc/self/oom_score_adj: Permission denied\n")).toEqual({ rest: "", refused: "Permission denied" });
-    expect(read(`${OOM_SCORE_REFUSED}\n`)).toEqual({ rest: "", refused: null });
-    // After the marker, or once the program itself has written, its output is passed on as it is.
-    expect(read(`adapter names ${OOM_SCORE_REFUSED}\n`)).toEqual({ rest: `adapter names ${OOM_SCORE_REFUSED}\n`, refused: null });
-    const other = oomRefusalReader();
-    expect(other("adapter line\n")).toEqual({ rest: "adapter line\n", refused: null });
-    expect(other(`${OOM_SCORE_REFUSED}\n`)).toEqual({ rest: `${OOM_SCORE_REFUSED}\n`, refused: null });
+  it("the marker is taken off the start of a run's stderr only, and the program's own output passes as it is", () => {
+    // The program's first line may arrive in the marker's chunk or in the next one.
+    const joined = oomRefusalReader();
+    expect(joined(`${OOM_SCORE_REFUSED}\nadapter line\n`)).toEqual({ rest: "adapter line\n", refused: true });
+    const apart = oomRefusalReader();
+    expect(apart(`${OOM_SCORE_REFUSED}\n`)).toEqual({ rest: "", refused: true });
+    expect(apart(`${OOM_SCORE_REFUSED}\n`)).toEqual({ rest: `${OOM_SCORE_REFUSED}\n`, refused: false });
+    const quiet = oomRefusalReader();
+    expect(quiet(`adapter names ${OOM_SCORE_REFUSED}\n`)).toEqual({ rest: `adapter names ${OOM_SCORE_REFUSED}\n`, refused: false });
   });
 
   it("the runner reads a run's stderr through that reader", () => {
