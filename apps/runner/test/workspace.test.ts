@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
+import { SessionManager } from "../src/session-manager.js";
 import { branchFor, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
@@ -626,6 +627,24 @@ describe("kept scratch per ticket (BOS-592)", () => {
     releaseSpy.mockRestore();
     expect(existsSync(scratch)).toBe(false);
     expect(logged.some((l) => l.includes(`removed kept scratch of ticket ${ids.a}`) && l.includes("its work is released"))).toBe(true);
+  });
+
+  it("keeps a week-old scratch once a run with a checkout starts on it", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
+    const ws = new Workspaces(root);
+    await ws.ensure({ projectId: ids.project, ticketId: ids.a, repoUrl: remote().dir, baseRef: "main" });
+    const scratch = ws.scratchDir(ids.a);
+    mkdirSync(scratch, { recursive: true });
+    const old = new Date(Date.now() - SCRATCH_KEEP_MS - 24 * 3600_000);
+    utimesSync(scratch, old, old);
+
+    const m = new SessionManager({ mcpUrl: "http://127.0.0.1:1/mcp", baseEnv: { PATH: "/usr/bin" }, resolveEnv: async () => ({}), emit: () => {}, workspaces: ws });
+    const cmd = { type: "run.start", runId: ids.a, agentId: ids.a, agentKind: "claude", model: null, fundingSourceId: ids.a, cwd: root, prompt: "x", mcpToken: "bm_x", workspace: { projectId: ids.project, ticketId: ids.a } };
+    const env = (m as unknown as { launchEnv: (c: unknown, s: Record<string, string>) => NodeJS.ProcessEnv }).launchEnv(cmd, {});
+
+    expect(env.BOSSMAN_SCRATCH).toBe(scratch);
+    expect((await ws.housekeeping()).removed).not.toContain(ids.a);
+    expect(existsSync(scratch)).toBe(true);
   });
 
   it("keeps the scratch of a run with no checkout for the week after its last write, not the few hours of a released ticket (BOS-4472)", async () => {
