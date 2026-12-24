@@ -370,6 +370,10 @@ export type Ticket = {
   watchingFor?: string | null;
   watchUntil?: string | null;
   watchEndsAt?: string | null;
+  /** BOS-4626: true when watchEndsAt fell back to the 14-day default (no recorded date and no criteria rule). */
+  watchEndDefault?: boolean;
+  /** BOS-4626: when the watch began (go-live or merge), so a past-end tag counts days from the real start. */
+  watchStartedAt?: string | null;
   /** BOS-2934: merged, and it (or a check ticket's build) still waits for the update: counted as "waiting for go-live", not "watching". */
   goLiveWaiting?: boolean;
   /** BOS-2934: a check ticket whose build is itself still in the lane; the build's card counts the watch. */

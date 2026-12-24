@@ -27,6 +27,15 @@ describe("BOS-4269: needsOwnerReading", () => {
       "The board shows the new lane wording",
       "For 7 days live, no new stuck alerts appear",
       "Over 3 days live, nothing fails",
+      // BOS-4626: ordinary operational wording that merely mentions a number, count or "under" is not a measured reading.
+      "The update card names the PR number and closes by itself",
+      "The footer shows the new version number",
+      "The Board's count badge matches the lane",
+      "No run is stopped for memory while the runner is under its limit",
+      "The note names the ticket number",
+      "The release note shows the version number",
+      "The merge queue page counts no ticket twice",
+      "No number is missing from the ticket list after the next update",
     ]) expect(needsOwnerReading(t), t).toBe(false);
   });
 });

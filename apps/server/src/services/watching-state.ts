@@ -71,7 +71,7 @@ export async function watchingPlan(db: Db): Promise<WatchingPlan> {
     .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, criteria: tickets.acceptanceCriteria, note: tickets.stateNote })
     .from(tickets)
     .where(and(or(isNotNull(tickets.mergeCommit), and(eq(tickets.noCode, true), isNotNull(tickets.mergedAt))), inArray(tickets.systemState, MERGED_FROM), isNull(tickets.outcome)));
-  const build = sql`(select b.merge_commit is not null and b.outcome is distinct from 'cancelled' from ${tickets} b where b.id = ${tickets.checksTicketId})`;
+  const build = sql`(select (b.merge_commit is not null or (b.no_code = true and b.merged_at is not null)) and b.outcome is distinct from 'cancelled' from ${tickets} b where b.id = ${tickets.checksTicketId})`;
   const checks = await db
     .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState })
     .from(tickets)
@@ -152,10 +152,10 @@ export const MERGED_BLOCKED_REFUSAL =
 export const WATCHING_REFUSAL =
   "Only Boss Man puts a ticket in Watching: it is for merged work with after-merge checks still to report, or a check ticket whose build has merged. This ticket is neither. If it waits on something, use Blocked with a waits-on link, an open card or a date at most 3 days ahead; for a longer wait, Backlog with a re-check date.";
 
-const buildMerged = (checksTicketId: unknown) => sql`exists (select 1 from ${tickets} b where b.id = ${checksTicketId} and b.merge_commit is not null and b.outcome is distinct from 'cancelled')`;
-
 /** BOS-4626: a ticket whose approved work landed: a code merge, or a no-code ticket with mergedAt recorded. */
 const landedSql = sql`(${tickets.mergeCommit} is not null or (${tickets.noCode} = true and ${tickets.mergedAt} is not null))`;
+
+const buildMerged = (checksTicketId: unknown) => sql`exists (select 1 from ${tickets} b where b.id = ${checksTicketId} and (b.merge_commit is not null or (b.no_code = true and b.merged_at is not null)) and b.outcome is distinct from 'cancelled')`;
 
 /** True for a merged ticket, or a check ticket whose build merged and was not cancelled: never Blocked (DR-080). */
 export async function mergedOrChecksMerged(db: Db, ticketId: string): Promise<boolean> {

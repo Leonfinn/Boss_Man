@@ -178,12 +178,14 @@ export const DURATION_WATCH_NOT_OBSERVED = "nothing reported by the end of the w
  * and its assignee or the CEO is woken to get the reading. So a watch end asks this first.
  *
  * Narrow on purpose: it names the owner's own reading (a paste, a screenshot, a figure they measured, words "quoted on
- * the ticket"), not every positive check. An operational event check ("the update card closes by itself", "the note names
- * the commit") an agent can see for itself, so it still ends as not observed. Worded from the ticket's own repro on
- * BOS-3415, where "the owner's paste of the readout is quoted on the ticket" was written "3 pass: not observed in 7 days"
- * over a card whose only answer timed out.
+ * the ticket") or a measured quantity compared with a limit (a count, figure, growth or rate at or under a number, or
+ * low/high/small enough), not every positive check. An operational event check ("the update card closes by itself",
+ * "the note names the commit", "the footer shows the version number") an agent can see for itself, so it still ends as
+ * not observed. Worded from the ticket's own repro on BOS-3415, where "the owner's paste of the readout is quoted on
+ * the ticket" was written "3 pass: not observed in 7 days" over a card whose only answer timed out. BOS-4626 narrowed
+ * the measured-quantity branch after bare "number", "count" and "stays under" caught ordinary operational checks.
  */
-const OWNER_READING = /\b(?:owner(?:'s|s')?\s+(?:own\s+)?(?:paste|screenshot|screen\s?shot|photo|figures?|numbers?|counts?|readout|reading|measurements?)|paste[sd]?\b|screenshot|screen\s?shot|quoted on the ticket|figures?|numbers?|counts?|readouts?|measurements?|(?:is|stays?|remains?)\s+(?:low enough|under|below|above|at most|at least))\b/i;
+const OWNER_READING = /\b(?:owner(?:'s|s')?\s+(?:own\s+)?(?:paste|screenshot|screen\s?shot|photo|figures?|numbers?|counts?|readout|reading|measurements?)|paste[sd]?\b|screenshot|screen\s?shot|quoted on the ticket|(?:count|figure|number|reading|measurement|readout|growth|usage|size|total|average|rate)s?\b[^.;\n]{0,40}?\b(?:stays?|remains?|is|are|rises?|drops?|falls?|grows?|climbs?)\s+(?:(?:at|to|within|under|below|above|around|about)\s+)?(?:at\s+most\s+|at\s+least\s+|no\s+more\s+than\s+|no\s+less\s+than\s+)?(?:\d|low enough|high enough|small enough)|(?:stays?|remains?)\s+(?:at\s+most\s+|at\s+least\s+|no\s+more\s+than\s+|no\s+less\s+than\s+)?(?:under|below|above|within)\s+\d)\b/i;
 export function needsOwnerReading(text: string): boolean {
   return OWNER_READING.test(text);
 }
@@ -249,6 +251,7 @@ export function watchEndsAt(t: { watchUntil?: Date | string | null; liveAt?: Dat
 /** Fields needed to compute the Board's watch end for a ticket or its merged build (BOS-3949). */
 export type WatchEndTicket = {
   mergeCommit?: string | null;
+  noCode?: boolean | null;
   watchUntil?: Date | string | null;
   liveAt?: Date | string | null;
   mergedAt?: Date | string | null;
@@ -258,8 +261,17 @@ export type WatchEndTicket = {
 
 export type WatchEnd = { endsAt: Date | null; explicit: boolean };
 
-/** BOS-4626: a code merge (mergeCommit) or a no-code ticket whose approved work landed (mergedAt). */
-const landedWatch = (t: WatchEndTicket): boolean => !!(t.mergeCommit || t.mergedAt);
+/**
+ * BOS-4626: one rule for "approved work landed": a code merge (mergeCommit) or a no-code ticket whose work landed with a
+ * recorded merge time (mergedAt). Shared by the watch end, the Board, the sweep, watching state and the watch tools so
+ * they cannot disagree.
+ */
+export type LandedTicket = { mergeCommit?: string | null; noCode?: boolean | null; mergedAt?: Date | string | null };
+export function hasLanded(t: LandedTicket | null | undefined): boolean {
+  return !!t && (!!t.mergeCommit || (t.noCode === true && !!t.mergedAt));
+}
+
+const landedWatch = (t: WatchEndTicket): boolean => hasLanded(t);
 
 /**
  * BOS-4626: the real end of a watch, using the same rules as the end sweep: a duration criterion ends at the latest of
@@ -280,8 +292,9 @@ export function watchEndFor(t: WatchEndTicket, watchUntilOverride?: Date | strin
   }
   if (!ends.length) return { endsAt: watchUntil ? new Date(watchUntil) : null, explicit: !!watchUntil };
   const endsAt = new Date(Math.max(...ends.map((d) => d.getTime())));
-  const eventDefault = !watchUntil && texts.every((text) => longWatchDays(text) === null);
-  return { endsAt, explicit: !!watchUntil || eventDefault };
+  // A criteria-driven date (7-day event or duration rule) is a real rule date, not the 14-day fallback for a ticket
+  // with no criteria; only the no-criteria fallback below is marked default.
+  return { endsAt, explicit: true };
 }
 
 /**
@@ -289,8 +302,8 @@ export function watchEndFor(t: WatchEndTicket, watchUntilOverride?: Date | strin
  * (work.ts) and the tickets tool (mcp.ts) so the two can't disagree with the end sweep. A landed ticket uses its own
  * criteria-aware end; a split-out check ticket whose build has landed uses its own watchUntil if set, else its build's
  * watch end, and ends with the last folded build that has merged and gone live (folded, from the server's look-up);
- * anything else has no watch end (endsAt: null). `explicit` is true when the date came from a recorded watchUntil (or
- * an event's 7-day default), false when it fell back to the 14-day duration default or is null.
+ * anything else has no watch end (endsAt: null). `explicit` is true when the date came from a recorded watchUntil or the
+ * criteria rule (event or duration), false when it fell back to the 14-day default (or is null).
  */
 export function boardWatchEnd(t: WatchEndTicket, parent?: WatchEndTicket | null, folded?: ReadonlyArray<WatchEndTicket>): WatchEnd {
   if (landedWatch(t)) return watchEndFor(t);

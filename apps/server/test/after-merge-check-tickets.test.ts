@@ -671,7 +671,7 @@ describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own che
       return { made, liveAt };
     }
     const sweep = (c: Awaited<ReturnType<typeof setup>>, at: Date, woken: Array<{ agentId: string; reason: string; ticketId: string }>) =>
-      eventCheckEndSweep(c.db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id) => c.work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
+      eventCheckEndSweep(c.db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome) => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true }) });
 
     it("the watch note says the check ends 7 days after go-live", async () => {
       const c = await setup();
@@ -717,6 +717,11 @@ describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own che
       const duration = checks.find((x) => x.checksCriterion === 3)!;
       await c.db.update(tickets).set({ systemState: "watching", stateNote: "1 pass: saw it on the 3 Dec update" }).where(eq(tickets.id, event.id));
       await c.db.update(tickets).set({ systemState: "watching" }).where(eq(tickets.id, duration.id));
+      // BOS-4626: the event check's reading is already reported, so at its end Boss Man closes it and keeps its line.
+      expect(await sweep(c, new Date(liveAt.getTime() + 8 * DAY), [])).toEqual({ warned: 0, closed: 1 });
+      const eventClosed = await c.row(event.id);
+      expect([eventClosed.systemState, eventClosed.outcome]).toEqual(["done", "completed"]);
+      expect(eventClosed.stateNote).toBe("1 pass: saw it on the 3 Dec update");
       // "Over 3 days live": its own end is 4 days after go-live, but the 14-day floor holds it, so nothing at 12 days.
       expect(await sweep(c, new Date(liveAt.getTime() + 12 * DAY), [])).toEqual({ warned: 0, closed: 0 });
       // A day before the 14-day end: warned once; past it: closed with the duration line, which is not a fail.
@@ -725,9 +730,6 @@ describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own che
       expect((await c.row(duration.id)).systemState).toBe("done");
       expect((await c.row(duration.id)).stateNote).toBe(`1 pass: ${DURATION_WATCH_NOT_OBSERVED}`);
       expect((await c.row(made.id!)).stateNote).toMatch(/reported: 3 pass/);
-      // The event check with a reading is left to its assignee.
-      expect((await c.row(event.id)).systemState).toBe("watching");
-      expect((await c.row(event.id)).stateNote).toBe("1 pass: saw it on the 3 Dec update");
     });
 
     // BOS-2934 changed this: a check from before BOS-2863 now gets an end too (it was never closed or warned before).
@@ -800,7 +802,7 @@ describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own che
 // merged build is marked no-code for its live checks), so BOS-2925 and BOS-2884 sat Blocked holding their features.
 describe("BOS-3016: a watch set after merge gets its own check, and builds left stuck get one once", () => {
   const WATCH = { text: "Over 3 days live, no main CI run is cancelled for a higher priority waiting request", after: "merge" as const };
-  const sweepDeps = (c: Awaited<ReturnType<typeof setup>>) => ({ notify: async () => undefined, close: (id: string) => c.work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
+  const sweepDeps = (c: Awaited<ReturnType<typeof setup>>) => ({ notify: async () => undefined, close: (id: string, outcome?: "completed" | "cancelled") => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true }) });
 
   it("update_ticket on a merged build opens the check, which waits for the build's close; the sweep closes the live build and frees it", async () => {
     const c = await setup();
