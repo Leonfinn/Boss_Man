@@ -200,7 +200,7 @@ export type ClosedNoticeCard = {
   companyId: string;
   question: string;
   /** A hand-apply card keeps its steps as `handSteps`; a hand-apply to-do as `steps` (BOS-739). */
-  context: { steps?: string[]; handSteps?: string[]; check?: string; rollback?: string };
+  context: { type?: string; steps?: string[]; handSteps?: string[]; check?: string; rollback?: string };
   notice: ClosedNotice;
 };
 
@@ -424,6 +424,8 @@ export type FundingSource = {
   /** A Google subscription only (BOS-3379): what Google's agy on the runner last said, and when. */
   signinState?: "signed_in" | "signed_out" | "unknown" | null;
   signinCheckedAt?: string | null;
+  /** Why the runner isn't starting Google's agy at all, whatever the sign-in state (BOS-4616). */
+  signinStopReason?: string | null;
 };
 /**
  * A run's tokens, all four kinds (BOS-3425). `total` is the sum of the four; a card's token figure is this total,
@@ -465,14 +467,26 @@ export type FundingStatus = {
   } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
-  /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 (1.x counts only the last model call; a run whose version is not known reads low too); null when every OpenCode run in the window was served by 2.x (every call counted) or no run is OpenCode. Each run is judged by the version in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
+  /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 and not counted from OpenCode's own store (1.x counts only the last model call; a run whose version is not known reads low too); null when every such run was counted from the store, served by 2.x (every call counted), or no run is OpenCode. Each run is judged by the histories in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
   incompleteSince?: string | null;
+  /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */
+  incompleteUntil?: string | null;
+  /** BOS-4508: the earliest OpenCode 1.x run in the window counted from OpenCode's own store (BOS-4505); it holds every model call except the one small title call per session, so it normally reads low by that (a failed store read falls back to the last model call). Null when none. */
+  titleCallLowSince?: string | null;
+  /** BOS-4508: the latest store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
+  titleCallLowUntil?: string | null;
   /** The zone the days are cut in: the server's own. */
   timeZone?: string;
   /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */
   notRecorded?: { runs: number; tokens: TokenBreakdown };
   /** The last 7 days per company, biggest first; `tokens` is all four kinds (BOS-3425). */
   byCompany?: Array<{ companyId: string; name: string; runs: number; tokens: TokenBreakdown; costMicros: number }>;
+  /**
+   * Each company's part of the plan's own weekly reading (BOS-4674), per weekly limit. Figures are tenths of a point: the
+   * parts plus `outside` are `total`. "estimated": an old reading moved forward by the runs since. "reset": the week has
+   * reset since the reading. `learning`: too few readings yet to tell outside use from Boss Man's own.
+   */
+  weeklyShares?: Array<{ window: string; state: "read" | "estimated" | "reset"; readAt: string; resetsAt: string | null; total: number; parts: Array<{ companyId: string | null; name: string; share: number }>; outside: number; learning: boolean }>;
   /** The last 7 days by agent and by project: plan tokens (all four kinds), pay-as-you-go spend and share of the source's total. */
   whoUsedIt?: {
     days: number;

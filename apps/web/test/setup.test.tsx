@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Setup, SetupChecklist } from "../src/pages/Setup";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -342,6 +343,42 @@ describe("setup wizard frame (BOS-2826)", () => {
     expect(next.textContent).toBe("Next: How do you want to connect your first agent?");
     expect(next.className).toContain("primary");
     expect(screen.getByText("Skip this step").className).toBe("linkish");
+  });
+});
+
+describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
+  const withLimit: Company = { ...company, maxRunMinutes: 480 };
+
+  it("shows the limit the new company was given, on the company step", async () => {
+    stubFetchByUrl({
+      "/api/setup-progress": { dismissed: false, step: 0, companyId: "c1" },
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [],
+    });
+    render(<Setup companies={[withLimit]} go={() => {}} onChanged={() => {}} />);
+    const field = (await screen.findByLabelText("Longest an agent may work in one go (minutes)")) as HTMLInputElement;
+    expect(field.value).toBe("480");
+  });
+
+  it("lets the owner clear it, and the clear goes to the server as no limit", async () => {
+    const patches: unknown[] = [];
+    stubFetchByUrl({
+      "/api/setup-progress": (_url: string, init?: RequestInit) => {
+        if (init?.method === "PUT") return {};
+        return { dismissed: false, step: 0, companyId: "c1" };
+      },
+      "/api/companies/c1": (_url: string, init?: RequestInit) => {
+        if (init?.method === "PATCH") patches.push(JSON.parse(String(init.body)));
+        return withLimit;
+      },
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [],
+    });
+    render(<Setup companies={[withLimit]} go={() => {}} onChanged={() => {}} />);
+    const field = (await screen.findByLabelText("Longest an agent may work in one go (minutes)")) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save run time limit" }));
+    await waitFor(() => expect(patches).toContainEqual({ maxRunMinutes: null }), { timeout: 5000 });
   });
 });
 

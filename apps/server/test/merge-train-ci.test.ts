@@ -21,6 +21,7 @@ import { activity, checkJobs, checkResults, decisions, projects, reviewRequests,
 import { checkQueue, FIX_FIRST_TEXT } from "../src/services/check-queue.js";
 import { resetTrains } from "../src/services/merge-train.js";
 import { overlapHold } from "../src/services/overlap-hold.js";
+import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 import { holdView } from "../src/services/review-holds.js";
 import { setInfraRetryBase } from "../src/services/review.js";
 
@@ -678,7 +679,8 @@ describe("merge train: a front seat whose own GitHub CI failure stands goes back
     expect(await c.waitFor(() => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "B"))).toBe(true);
     // B changes another file, so only A yields to the urgent ticket.
     await c.db.update(tickets).set({ diffFiles: ["src/b.ts"] }).where(eq(tickets.id, b));
-    expect((await overlapHold(c.db, urgent)).yielded).toEqual([a]);
+    // BOS-4470: the yield follows a real clash from the trial merge; here the shared file really clashes.
+    expect((await overlapHold(c.db, urgent, { trial: await fakeTrialRunner(c.db, c.companyId, clashOnSharedFiles(c.db)) })).yielded).toEqual([a]);
     yielded = true;
     expect(await c.outcome(a)).toBe("verify_failed");
     // Sent back to its author with GitHub's failure, not "Passed, held" on the yield link.

@@ -13,6 +13,7 @@ import { lineEvent } from "../src/services/merge-line.js";
 import { alertNoBlocker, NO_BLOCKER_ALERT_MIN, noBlockerTickets } from "../src/services/no-blocker-alert.js";
 import type { DetectedFault } from "../src/services/stuck-ledger-detectors.js";
 import { addTicketDependency, ticketBlockerOpenSql } from "../src/services/ticket-links.js";
+import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 type Card = { id: string; blockedBy: Array<{ ticketId: string | null; ticketNumber?: number | null; ticketState?: string | null; engagementId: string | null; decisionId: string | null }> };
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -26,6 +27,8 @@ async function setup() {
   const co = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   const board = async () => ((await req("GET", `/api/projects/${project.id}/board`)).json() as { columns: Array<{ tickets: Card[] }> }).columns.flatMap((c) => c.tickets);
+  // BOS-4470: only a real clash holds; here every shared file really clashes (the stand-in runner's trial merge).
+  await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
   return { ...built, db, close, req, companyId: co.company.id, project, board };
 }
 
@@ -72,7 +75,7 @@ describe("the gate's same-files hold before review is a recorded blocker (BOS-35
     const links = await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, b.id));
     expect(links.map((d) => [d.blockerTicketId, d.until])).toEqual([[a.id, "merged"]]);
     const card = (await ctx.board()).find((c) => c.id === b.id)! as Card & { reviewStage?: string; heldBeforeReview?: string };
-    expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: "waits on APP-3415 (same files)" });
+    expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: "clashes with APP-3415 in apps/server/src/services/sweeps.ts" });
     // BOS-3636: the label names the lane the blocker is shown in. Approved here but with no review on record, it is
     // "unreviewed", so the Board puts its card in "Your review" — the label says "waiting for you", not "in review".
     expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (waiting for you)" });
