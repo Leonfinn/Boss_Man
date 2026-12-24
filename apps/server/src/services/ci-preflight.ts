@@ -169,7 +169,8 @@ const parseDeferred = (detail: string) => {
 
 /**
  * BOS-4231: the current CI deferral of each ticket, for the Board, the ticket page and the watchdog. A deferral is current
- * when no newer start, result or not-applicable row exists for the same commit (a retry is then running or the hold ended).
+ * when no newer start, result, wait or not-applicable row exists (a retry is then running or the hold ended), and no newer
+ * pre-review check job or GitHub CI row exists for a different commit (a newer commit is then what is being checked).
  */
 export async function activeDeferredFor(db: Db, ticketIds: string[]): Promise<Map<string, PreflightDeferred>> {
   const out = new Map<string, PreflightDeferred>(); // not state: a local rebuilt from the database on every call
@@ -182,13 +183,19 @@ export async function activeDeferredFor(db: Db, ticketIds: string[]): Promise<Ma
   const newest = new Map<string, { sha: string | null; detail: string | null; at: Date }>(); // not state: a local of this call
   for (const r of rows) if (!newest.has(r.ticketId)) newest.set(r.ticketId, r);
   if (!newest.size) return out;
+  const ids = [...newest.keys()];
   const others = await db
     .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, at: checkResults.at })
     .from(checkResults)
-    .where(and(inArray(checkResults.ticketId, [...newest.keys()]), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND])));
+    .where(and(inArray(checkResults.ticketId, ids), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_WAITING_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND])));
+  const jobs = await db
+    .select({ ticketId: checkJobs.ticketId, commit: checkJobs.commit, queuedAt: checkJobs.queuedAt, endedAt: checkJobs.endedAt })
+    .from(checkJobs)
+    .where(and(inArray(checkJobs.ticketId, ids), eq(checkJobs.kind, "pre_review")));
   for (const [ticketId, r] of newest) {
     if (!r.sha || !r.detail) continue;
-    if (others.some((o) => o.ticketId === ticketId && o.sha === r.sha && o.at > r.at)) continue;
+    if (others.some((o) => o.ticketId === ticketId && o.sha && o.at > r.at)) continue;
+    if (jobs.some((j) => j.ticketId === ticketId && j.commit !== r.sha && (j.queuedAt > r.at || (j.endedAt !== null && j.endedAt > r.at)))) continue;
     const d = parseDeferred(r.detail);
     const fixes = d.why === "fix" ? (/^Waits on (.*?)(?:, which fixes the merge check|$)/.exec(d.words)?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean) : [];
     out.set(ticketId, { why: d.why, fixes });

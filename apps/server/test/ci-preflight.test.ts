@@ -967,6 +967,24 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toEqual({ why: "fix", fixes: ["BOS-4230"] });
   });
 
+  it("activeDeferredFor drops a held row once a newer commit's pre-review check or GitHub CI has started", async () => {
+    const { db } = await shared;
+    const [co] = await db.insert(companies).values({ name: `Co ${Math.random()}` }).returning();
+    const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
+    const [a] = await db.insert(agents).values({ companyId: co!.id, name: "A", role: "worker", agentKind: "claude" } as never).returning();
+    const [mine] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Mine", number: 1, assigneeAgentId: a!.id, systemState: "review", checkHoldAt: new Date() } as never).returning();
+    const now = Date.now();
+    await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_deferred", passed: false, detail: `${a!.id}||push|${now - 3_600_000}|GitHub refused the push`, at: new Date(now - 3_600_000) });
+    expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toEqual({ why: "push", fixes: [] });
+    // A newer commit's quick check being queued is not the old commit's hold: the screens must not say held for GitHub CI.
+    await db.insert(checkJobs).values({ companyId: co!.id, projectId: p!.id, ticketId: mine!.id, kind: "pre_review", scope: "quick", commit: "head2", tree: "tree2", state: "queued", queuedAt: new Date(now - 60_000) });
+    expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toBeUndefined();
+    // The newer commit's quick check passed and GitHub's CI started: the old hold still does not describe the ticket.
+    await db.update(checkJobs).set({ state: "passed", endedAt: new Date(now - 30_000) }).where(eq(checkJobs.ticketId, mine!.id));
+    await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head2", kind: "ci_preflight_started", passed: false, detail: a!.id, at: new Date(now - 20_000) });
+    expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toBeUndefined();
+  });
+
   it("a hand-in that waits for its quick check is held for an open fix when the check passes", async () => {
     const s = await setup({ files: [wf], ci: "passed", quick: "none" });
     const pf = ciPreflightService(s.db, { hosts: hosts() as never, timing: FAST, fixes: async () => ["BOS-4230"], context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }) });

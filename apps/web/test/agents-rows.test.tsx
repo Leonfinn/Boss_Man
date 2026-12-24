@@ -87,6 +87,14 @@ describe("agent rows (BOS-1256)", () => {
     expect(name.getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("the being-checked tooltip covers a ticket held for GitHub CI as well as one waiting for its quick check", async () => {
+    stub([{ ...base, id: "a1", name: "Bramble", wipLimit: 3, wipCount: 2, beingChecked: 1 }]);
+    render(<Agents company={company} onChanged={() => {}} />);
+    const tag = await screen.findByTitle(/Handed in/);
+    expect(tag.textContent).toContain("1 being checked");
+    expect(tag.getAttribute("title")).toMatch(/quick check or held for GitHub CI/);
+  });
+
   it("says over the limit in words, shows Start when paused, and History alone when retired", async () => {
     stub([
       { ...base, id: "a1", name: "Rex", wipCount: 4, wipLimit: 3 },
