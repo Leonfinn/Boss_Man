@@ -20,6 +20,7 @@ const DIFF: WorkspaceDiff = { baseCommit: BASE_A, head: HEAD, commits: [{ sha: H
 let ctx: Awaited<ReturnType<typeof setup>>;
 let answer: (command: Extract<RunnerCommand, { type: "workspace.diff" }>) => WorkspaceDiff | { error: string };
 const clients: Client[] = [];
+let runId: string;
 
 async function setup() {
   const { db, close } = await openPglite();
@@ -51,7 +52,8 @@ async function setup() {
 }
 
 beforeEach(async () => {
-  answer = (command) => (command.pinnedBase ? DIFF : DIFF);
+  answer = () => DIFF;
+  runId = randomUUID();
   ctx = await setup();
 });
 afterEach(async () => {
@@ -60,8 +62,8 @@ afterEach(async () => {
   await ctx.close();
 });
 
-async function call(args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
-  const token = await issueRunToken(ctx.db, { companyId: ctx.co.company.id, agentId: ctx.co.ceo.id, runId: randomUUID() });
+async function call(args: Record<string, unknown>, forRun: string = runId): Promise<{ text: string; isError: boolean }> {
+  const token = await issueRunToken(ctx.db, { companyId: ctx.co.company.id, agentId: ctx.co.ceo.id, runId: forRun });
   const c = new Client({ name: "test", version: "0" });
   await c.connect(new StreamableHTTPClientTransport(new URL(`http://${ctx.base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
   clients.push(c);
@@ -69,7 +71,7 @@ async function call(args: Record<string, unknown>): Promise<{ text: string; isEr
   const message = r as { content: Array<{ text: string }>; isError?: boolean };
   return { text: message.content[0]?.text ?? "", isError: !!message.isError };
 }
-const reviewDiff = (args: Record<string, unknown> = {}) => call({ action: "diff", ...args });
+const reviewDiff = (args: Record<string, unknown> = {}, forRun: string = runId) => call({ action: "diff", ...args }, forRun);
 const lastDiff = () => ctx.sent.filter((c) => c.type === "workspace.diff").at(-1) as Extract<RunnerCommand, { type: "workspace.diff" }>;
 
 describe("review diff pages stay on one base and head (BOS-4656)", () => {
@@ -100,10 +102,93 @@ describe("review diff pages stay on one base and head (BOS-4656)", () => {
     expect(later.text).not.toContain("OTHER DIFF");
 
     // Starting again with no offset re-pins to the fresh diff.
-    await reviewDiff();
-    answer = (command) => (command.pinnedBase === BASE_B ? { ...DIFF, baseCommit: BASE_B } : DIFF);
+    answer = (command) => ({ ...DIFF, baseCommit: command.pinnedBase ?? BASE_B });
+    const restarted = await reviewDiff();
+    expect(restarted.text).toContain(`Base ${BASE_B.slice(0, 12)}`);
     const freshPage = await reviewDiff({ offset: 10 });
     expect(freshPage.text).toContain(`Base ${BASE_B.slice(0, 12)}`);
+  });
+
+  it("refuses a later page when the diff text changed under the same base and head (uncommitted files)", async () => {
+    await reviewDiff();
+    // Same base and head, but an untracked file was added (or removed) since page 1: every offset shifted.
+    const changedText = `${DIFF_TEXT}diff --git a/new.ts b/new.ts\n+NEW FILE\n`;
+    answer = () => ({ ...DIFF, diff: changedText });
+    const later = await reviewDiff({ offset: 10 });
+    expect(later.isError).toBe(true);
+    expect(later.text).toContain("This page came from a different diff");
+    expect(later.text).toContain("no offset and no path");
+    expect(later.text).not.toContain("NEW FILE");
+
+    // Following the message starts again from page 1 and pins the new text.
+    answer = () => ({ ...DIFF, diff: changedText });
+    const fresh = await reviewDiff();
+    expect(fresh.isError).toBe(false);
+    expect(fresh.text).toContain("+NEW FILE");
+    answer = (command) => ({ ...DIFF, diff: command.pinnedBase ? changedText : DIFF_TEXT });
+    const next = await reviewDiff({ offset: 10 });
+    expect(next.isError).toBe(false);
+  });
+
+  it("refuses an offset from another run and keeps each run's pin separate", async () => {
+    // Run 1 reads page 1 on base A.
+    answer = (command) => ({ ...DIFF, baseCommit: command.pinnedBase ?? BASE_A });
+    const first = await reviewDiff();
+    expect(first.text).toContain(`Base ${BASE_A.slice(0, 12)}`);
+
+    // Run 2 of the same reviewer reads page 1 when a fresh diff gives base B, replacing the pin.
+    const run2 = randomUUID();
+    answer = (command) => ({ ...DIFF, baseCommit: command.pinnedBase ?? BASE_B });
+    const second = await reviewDiff({}, run2);
+    expect(second.text).toContain(`Base ${BASE_B.slice(0, 12)}`);
+
+    // Run 1's next offset is refused, not served from run 2's base B, and says how to start again.
+    answer = () => ({ ...DIFF, diff: "diff --git a/other.ts b/other.ts\n+OTHER\n" });
+    const stale = await reviewDiff({ offset: 10 });
+    expect(stale.isError).toBe(true);
+    expect(stale.text).toContain("no first page on record");
+    expect(stale.text).toContain("no offset and no path");
+    expect(stale.text).not.toContain("OTHER");
+
+    // A path read from a run that does not own the pin is a fresh read, not refused.
+    answer = (command) => ({ ...DIFF, baseCommit: command.pinnedBase ?? BASE_A });
+    const pathRead = await reviewDiff({ path: "a.ts" }, randomUUID());
+    expect(pathRead.isError).toBe(false);
+    expect(lastDiff().pinnedBase).toBeUndefined();
+  });
+
+  it("treats a new run's path read as a fresh read after the branch head moved, and restarts with no offset and no path", async () => {
+    const HEAD2 = "d".repeat(40);
+    let head = HEAD;
+    answer = (command) => {
+      if (command.pinnedHead && command.pinnedHead !== head) {
+        return { error: `The branch moved since the first page of this diff (page 1 read ${command.pinnedHead.slice(0, 12)}, it is now ${head.slice(0, 12)}). Call review action diff again with no offset and no path to start again from the first page.` };
+      }
+      return { ...DIFF, head };
+    };
+    const first = await reviewDiff();
+    expect(first.isError).toBe(false);
+    expect(first.text).toContain(`Base ${BASE_A.slice(0, 12)}`);
+
+    // The branch moves. This run's path read (no offset either) is refused, and the message names both.
+    head = HEAD2;
+    const refusedPath = await reviewDiff({ path: "a.ts" });
+    expect(refusedPath.isError).toBe(true);
+    expect(refusedPath.text).toContain("no offset and no path");
+
+    // Following the message (no offset and no path) starts again and re-pins on the new head.
+    const restarted = await reviewDiff();
+    expect(restarted.isError).toBe(false);
+    expect(lastDiff().pinnedBase).toBeUndefined();
+    const next = await reviewDiff({ offset: 10 });
+    expect(next.isError).toBe(false);
+    expect(lastDiff().pinnedHead).toBe(HEAD2);
+
+    // A new run whose first call is a path read is a fresh read, not refused by the old pin.
+    answer = () => ({ ...DIFF, head: HEAD2 });
+    const pathNewRun = await reviewDiff({ path: "a.ts" }, randomUUID());
+    expect(pathNewRun.isError).toBe(false);
+    expect(lastDiff().pinnedBase).toBeUndefined();
   });
 
   it("refuses an offset when there is no first page on record, without asking the runner", async () => {
@@ -116,7 +201,7 @@ describe("review diff pages stay on one base and head (BOS-4656)", () => {
 
   it("passes the runner's refusal to serve a moved branch or unreadable base", async () => {
     await reviewDiff();
-    answer = () => ({ error: "The branch moved since the first page of this diff (page 1 read bbbbbbbbbbbb, it is now dddddddddddd). Call review action diff again with no offset to start again from the first page." });
+    answer = () => ({ error: "The branch moved since the first page of this diff (page 1 read bbbbbbbbbbbb, it is now dddddddddddd). Call review action diff again with no offset and no path to start again from the first page." });
     const later = await reviewDiff({ offset: 10 });
     expect(later.isError).toBe(true);
     expect(later.text).toContain("branch moved since the first page");

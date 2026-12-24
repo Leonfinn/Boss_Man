@@ -488,11 +488,13 @@ describe("git workspaces (R38)", () => {
     git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Later work");
     const moved = await ws.diff(spec, undefined, "main", {}, pin).then(() => null, (e: Error) => e);
     expect(moved?.message).toMatch(/branch moved since the first page/);
+    expect(moved?.message).toMatch(/no offset and no path/);
     expect(moved?.message).toMatch(/start again from the first page/);
 
     // A base commit that can no longer be read is refused the same way.
     const gone = await ws.diff(spec, undefined, "main", {}, { baseCommit: "0".repeat(40), head: git(w.path, "rev-parse", "HEAD") }).then(() => null, (e: Error) => e);
     expect(gone?.message).toMatch(/base commit of this diff/);
+    expect(gone?.message).toMatch(/no offset and no path/);
     expect(gone?.message).toMatch(/start again from the first page/);
   });
 

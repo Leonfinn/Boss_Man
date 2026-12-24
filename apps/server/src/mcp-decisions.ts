@@ -1,5 +1,6 @@
 // The decisions and review tools, moved out of mcp.ts unchanged (BOS-298 step 15). Registered from
 // registerRunTools in the same place and order as before, so every run sees the same tools.
+import { createHash } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -456,19 +457,23 @@ export function registerDecisionTools(
             : "";
           // BOS-2820: a project with no repo has no diff; its result is its wiki pages and attachments, so list those to read.
           if (!(await ticketHasRepo(db, rt.id))) return text(`${checklist}${setup}${await producedBlock(db, scope.companyId, rt.id)}`);
-          // BOS-4656: every page of one diff must stay on the base and head page 1 read. A first page (no path/offset)
-          // starts a fresh diff and re-pins; a later page (offset or path) uses the pin, and is refused if the diff it
-          // would show isn't that exact one (the branch moved, the base can't be read, or an older runner ignored the pin).
+          // BOS-4656: every page of one diff must stay on the base, head and exact text page 1 read. An offset page needs
+          // this run's pin; a path read or first page (no path/offset) starts fresh when this run doesn't own the pin,
+          // so a new run's path read is never stuck. Later pages are refused if the diff changed (branch moved, base
+          // unreadable, uncommitted files changed the text, another run re-pinned, or an older runner ignored the pin).
           const firstPage = !input.path && !input.offset;
-          const pin = firstPage ? null : await review.diffPin(rt.id, scope.agentId);
-          if (!firstPage && !pin && input.offset) {
-            return fail("There is no first page on record for this diff, so offset cannot be matched to one diff. Call review action diff again with no offset to start again from the first page.");
+          const existing = firstPage ? null : await review.diffPin(rt.id, scope.agentId);
+          const ownsPin = !!existing && existing.runId === scope.runId;
+          if (input.offset && !ownsPin) {
+            return fail("There is no first page on record for this diff in this run, so offset cannot be matched to one diff. Call review action diff again with no offset and no path to start again from the first page.");
           }
+          const pin = ownsPin ? existing : null;
           const d = await review.diff(input.ticketId, scope.companyId, "base", pin ?? undefined);
-          if (pin && (d.baseCommit !== pin.baseCommit || d.head !== pin.head)) {
-            return fail(`This page came from a different diff (base ${d.baseCommit.slice(0, 12)}, head ${d.head.slice(0, 12)}; page 1 used base ${pin.baseCommit.slice(0, 12)}, head ${pin.head.slice(0, 12)}). Call review action diff again with no offset to start again from the first page.`);
+          const diffHash = createHash("sha256").update(d.diff).digest("hex");
+          if (pin && (d.baseCommit !== pin.baseCommit || d.head !== pin.head || diffHash !== pin.diffHash)) {
+            return fail(`This page came from a different diff (base ${d.baseCommit.slice(0, 12)}, head ${d.head.slice(0, 12)}; page 1 used base ${pin.baseCommit.slice(0, 12)}, head ${pin.head.slice(0, 12)}). Call review action diff again with no offset and no path to start again from the first page.`);
           }
-          if (!pin) await review.saveDiffPin(rt.id, scope.agentId, { baseCommit: d.baseCommit, head: d.head, staleBase: d.staleBase ?? null });
+          if (!pin) await review.saveDiffPin(rt.id, scope.agentId, { runId: scope.runId, baseCommit: d.baseCommit, head: d.head, diffHash, staleBase: d.staleBase ?? null });
           // BOS-1567: remember the head this diff showed, so submit can refuse an approval if the branch moved since.
           await review.noteRead(input.ticketId, scope.agentId, d.head);
           const staleBase = pin ? (pin.staleBase ?? undefined) : d.staleBase;

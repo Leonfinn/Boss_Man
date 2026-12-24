@@ -278,15 +278,18 @@ describe("review kinds", () => {
 
     it("refuses a later page when the branch moved since the first page, and tells the reviewer to start again", async () => {
       const c = await kinds();
-      await c.call(c.senior.id, { action: "diff" });
+      // BOS-4656: pages of one diff belong to one run, so page 1 and the later page use the same run.
+      const client = await c.mcp(c.senior.id);
+      const diff = async (args: Record<string, unknown>) => textOf(await client.callTool({ name: "review", arguments: { ticketId: c.t.id, action: "diff", ...args } }));
+      await diff({});
       branch.head = NEW_HEAD;
-      const later = await c.call(c.senior.id, { action: "diff", offset: 10 });
+      const later = await diff({ offset: 10 });
       expect(later).toContain("This page came from a different diff");
       expect(later).toContain("start again from the first page");
       // The refused page doesn't count as a read of the new head.
       expect((await c.rows()).find((r) => r.kind === "code")?.readHead).toBe(DIFF.head);
       // Starting again with a fresh first page pins and reads the new head.
-      await c.call(c.senior.id, { action: "diff" });
+      await diff({});
       expect((await c.rows()).find((r) => r.kind === "code")?.readHead).toBe(NEW_HEAD);
     });
   });

@@ -2,8 +2,10 @@ CREATE TABLE "review_diff_pins" (
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"ticket_id" uuid NOT NULL,
 	"reviewer_agent_id" uuid NOT NULL,
+	"run_id" uuid NOT NULL,
 	"base_commit" text NOT NULL,
 	"head" text NOT NULL,
+	"diff_hash" text NOT NULL,
 	"stale_base" text,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
 );

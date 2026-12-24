@@ -1433,9 +1433,11 @@ export const reviewRequests = pgTable(
 );
 
 /**
- * BOS-4656: the base and head a reviewer's first `review diff` page read, so every later page (offset or path) is
- * guaranteed to come from that exact diff. If the branch moved or the base can no longer be read, the page is refused
- * and the reviewer starts again from page 1, which replaces this row. staleBase keeps BOS-2986's warning on later pages.
+ * BOS-4656: the base, head and diff-text hash a reviewer run's first `review diff` page read, so every later page
+ * (offset or path) is guaranteed to come from that exact diff. The runner includes uncommitted files, so the text can
+ * change while base and head do not; diffHash catches that too. If the diff changed, the branch moved, the base can no
+ * longer be read, or another run replaced the pin, the page is refused and the reviewer starts again from page 1,
+ * which replaces this row. staleBase keeps BOS-2986's warning on later pages.
  */
 export const reviewDiffPins = pgTable(
   "review_diff_pins",
@@ -1443,8 +1445,10 @@ export const reviewDiffPins = pgTable(
     id: id(),
     ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
     reviewerAgentId: uuid("reviewer_agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    runId: uuid("run_id").notNull(),
     baseCommit: text("base_commit").notNull(),
     head: text("head").notNull(),
+    diffHash: text("diff_hash").notNull(),
     staleBase: text("stale_base"),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
