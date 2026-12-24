@@ -734,6 +734,11 @@ describe("raise_decision checks the owner's steps", () => {
     expect(textOf(await ceo.callTool({ name: "decisions", arguments: { action: "list", view: "owner" } }))).not.toContain(d.id);
     expect(((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((x) => x.id)).not.toContain(d.id);
     expect((await c.alerts.sweep()).moved).toBe(0);
+    // Passing it on as it stands would show the owner a host nobody confirmed: refused, naming the way that confirms it.
+    const escalated = await ceo.callTool({ name: "decisions", arguments: { action: "escalate", id: d.id, triedFirst: TRIED } });
+    expect(isError(escalated)).toBe(true);
+    expect(textOf(escalated)).toMatch(/hasn't been confirmed.*outcome reissue, newHost: "spare-box"/);
+    expect(((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((x) => x.id)).not.toContain(d.id);
     // The CEO confirms the host by reissuing it with newHost; the new card reaches the owner's queue.
     const reissued = await ceo.callTool({
       name: "decisions",
