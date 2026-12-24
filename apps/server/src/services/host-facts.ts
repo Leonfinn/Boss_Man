@@ -44,6 +44,8 @@ const HostRecord = z.object({
   paths: z.object({ install: z.string(), src: z.string(), deployer: z.string() }).optional().catch(undefined),
   /** BOS-990: sha256 of the script the deployer runs from, and of the copy in the checkout (the live version). Empty = unreadable. */
   deployer: z.object({ scriptSha: z.string().regex(/^[0-9a-f]{64}$/).or(z.literal("")).default(""), repoSha: z.string().regex(/^[0-9a-f]{64}$/).or(z.literal("")).default("") }).optional().catch(undefined),
+  /** BOS-4512: the commit the running launcher image was built from (its image label), so a by-hand update's launcher step closes on evidence. Empty = no launcher running, or an image without the label. */
+  launcher: z.object({ imageCommit: z.string().regex(/^[0-9a-f]{40}$/).or(z.literal("")).default("") }).optional().catch(undefined),
   compose: z.object({ files: z.array(z.string()).default([]), bluegreen: z.boolean().default(false), liveColour: z.string().default("") }).optional().catch(undefined),
   /** DR-052: the .env file the stack is started with, as the deployer knows it (never worked out on the server from
    * the src folder: that is right on one host and not on every host). Absent from an older deployer. */
@@ -152,6 +154,7 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
   }
   if (r.paths) { o["paths.install"] = r.paths.install; o["paths.src"] = r.paths.src; o["paths.deployer"] = r.paths.deployer; }
   if (r.deployer) { if (r.deployer.scriptSha) o["deployer.scriptSha"] = r.deployer.scriptSha; if (r.deployer.repoSha) o["deployer.repoSha"] = r.deployer.repoSha; }
+  if (r.launcher?.imageCommit) o["launcher.imageCommit"] = r.launcher.imageCommit;
   if (r.compose) { o["compose.files"] = csv(r.compose.files); o["compose.bluegreen"] = String(r.compose.bluegreen); o["compose.liveColour"] = r.compose.liveColour; }
   if (r.env) o["env.file"] = r.env.file;
   const cmd = composeCommand(r);
@@ -315,6 +318,14 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return { scriptSha: rec.facts["deployer.scriptSha"]?.value ?? "", repoSha: rec.facts["deployer.repoSha"]?.value ?? "", reportedAt: rec.reportedAt };
   }
 
+  /** BOS-4512: the commit the host's running launcher image was built from, or null when the host doesn't say (no report, no launcher running, or an image built without the label). */
+  async function launcherImageCommit(): Promise<string | null> {
+    const rec = await sync();
+    if (!rec.reportedAt) return null;
+    const v = rec.facts["launcher.imageCommit"]?.value;
+    return v && /^[0-9a-f]{40}$/.test(v) ? v : null;
+  }
+
   /** BOS-2890 review, item 5: is the "This host" report older than HOST_REPORT_STALE_MS? Read from the live file (not
    * the kept record, which outlives a report that stops coming), so a stuck report is noticed on the panel rather than
    * only when a card happens to want a fact. null when there is no report at all (the panel says that already) or it
@@ -342,5 +353,5 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return Object.keys(out).length ? out : null;
   }
 
-  return { read, hosts, serverHost, deployerScript, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf };
+  return { read, hosts, serverHost, deployerScript, launcherImageCommit, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf };
 }

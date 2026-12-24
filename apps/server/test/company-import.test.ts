@@ -4,8 +4,9 @@ import { eq } from "drizzle-orm";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { mcpServers } from "../src/db/schema.js";
+import { companies, mcpServers } from "../src/db/schema.js";
 import { screenExtras, type Package } from "../src/services/company-import.js";
+import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -37,7 +38,7 @@ async function setup() {
 
 describe("company import (docs/11, step 2)", () => {
   it("previews, then recreates an exported company as a new one: paused agents, remapped reviewers, no secrets", async () => {
-    const { req } = await setup();
+    const { req, db } = await setup();
     const { company } = (await req("POST", "/api/companies", { name: "Holiday Hours", mission: "Help people work out leave." })).json() as { company: { id: string } };
     const cid = company.id;
     const worker = (await req("POST", `/api/companies/${cid}/agents`, { name: "Celebrimbor", template: "engineer" })).json() as { id: string };
@@ -68,6 +69,9 @@ describe("company import (docs/11, step 2)", () => {
     expect(res.statusCode).toBe(201);
     const { companyId, checklist } = res.json() as { companyId: string; checklist: string[] };
     expect(checklist).toEqual(expect.arrayContaining(['Add the secret "Gitea token" and grant it as GITEA_TOKEN.', "Read the scripts in the skill deploy before agents use it."]));
+    // BOS-3666: an imported company is a new company, so it starts with the default run time limit too.
+    const [importedLimit] = await db.select({ v: companies.maxRunMinutes }).from(companies).where(eq(companies.id, companyId));
+    expect(importedLimit!.v).toBe(DEFAULT_MAX_RUN_MINUTES);
 
     const copy = ((await req("GET", "/api/companies")).json() as Array<{ id: string; name: string; mission: string; agents: Array<{ id: string; name: string; paused: boolean }> }>).find((c) => c.id === companyId)!;
     expect(copy).toMatchObject({ name: "Holiday Hours Copy", mission: "Help people work out leave." });
