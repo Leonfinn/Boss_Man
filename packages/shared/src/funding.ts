@@ -487,6 +487,13 @@ export function fitsFundingSources(harness: string, model: string, sources: read
 }
 
 /**
+ * Harnesses whose blank model is a fixed default that one provider's plan pays for. OpenCode's default model
+ * follows its own config and logged-in provider rather than a single plan, so a blank-model OpenCode agent is
+ * never linked automatically (BOS-3586 review); its owner picks the account.
+ */
+const AUTO_LINK_DEFAULT_HARNESSES: readonly string[] = ["claude", "codex", "antigravity"];
+
+/**
  * The subscription that pays for an agent on `harness` (a blank model is its default), in the owner's pick
  * order, or null when no subscription can run it (BOS-3586). Deliberately narrow: only a subscription is
  * picked automatically, never a pay-as-you-go account nobody chose (BOS-3335's confirm).
@@ -496,6 +503,7 @@ export function fittingSubscriptionFor<T extends { id: string; name: string; kin
   rows: readonly T[],
   model = "",
 ): T | null {
+  if (!model.trim() && !AUTO_LINK_DEFAULT_HARNESSES.includes(harness)) return null;
   const fits: FundingFit[] = rows
     .filter((s) => s.kind === "subscription")
     .map((s) => ({ id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank, accountsForModels: true }));

@@ -122,7 +122,7 @@ describe("paid from follows the model (BOS-3335)", () => {
     fireEvent.click(choose);
     // The agent's own settings panel opens (with its Save button), not a setup page that says "Connected".
     await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeTruthy());
-    expect(document.querySelector('a[href="#/setup"]')).toBeNull();
+    expect(warning.closest(".agent-body")?.querySelector('a[href="#/setup"]')).toBeNull();
   });
 
   it("a row with no account when the company has no account at all links to the setup step to connect one (BOS-3586)", async () => {

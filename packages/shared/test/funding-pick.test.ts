@@ -1,7 +1,7 @@
 // BOS-3335: the automatic "Paid from" pick. A model is served by some funding sources; one is set, several
 // are ordered for the owner, and none is a plain refusal. The same rule runs in the forms and on the server.
 import { describe, expect, it } from "vitest";
-import { fitsFundingSources, fundingPickLine, movesToPayAsYouGo, type FundingFit } from "../src/funding.js";
+import { fitsFundingSources, fittingSubscriptionFor, fundingPickLine, movesToPayAsYouGo, type FundingFit } from "../src/funding.js";
 
 const source = (id: string, over: Partial<FundingFit> = {}): FundingFit => ({ id, name: id, kind: "api_payg", provider: "anthropic", ...over });
 
@@ -109,6 +109,15 @@ describe("fitsFundingSources (BOS-3335)", () => {
     const fits = fitsFundingSources("claude", "", [openai]);
     expect(fits).toEqual([]);
     expect(fundingPickLine(fits, null, null, "")).toContain("No funding source can pay for this agent's default model");
+  });
+
+  it("auto-links a blank default model only for a harness with a fixed default, never OpenCode (BOS-3586 review)", () => {
+    const claude = source("claude-max", { name: "Claude Max", kind: "subscription", provider: "anthropic" });
+    const ollama = source("ollama-plan", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" });
+    expect(fittingSubscriptionFor("opencode", [ollama, claude], "")).toBeNull();
+    expect(fittingSubscriptionFor("claude", [ollama, claude], "")?.id).toBe("claude-max");
+    // A named model still links to a plan that serves it, OpenCode included.
+    expect(fittingSubscriptionFor("opencode", [claude, ollama], "ollama-cloud/mistral-large-4")?.id).toBe("ollama-plan");
   });
 });
 
