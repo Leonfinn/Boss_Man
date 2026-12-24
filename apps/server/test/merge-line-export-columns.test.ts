@@ -85,6 +85,7 @@ describe("CHECK_JOB_COLUMNS", () => {
       "busy_at_start",
       "ran",
       "steps",
+      "squeeze",
       "repeats",
       "reason",
     ]);

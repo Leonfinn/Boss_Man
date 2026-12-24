@@ -766,6 +766,15 @@ export class SessionManager {
     }
   }
 
+  /**
+   * The agents that have a run live now, or one still in setup after run.start (the agent history clean-up skips their homes,
+   * BOS-3475: a starting run is about to reopen its session, so its transcript must not go). A run is in `startingAgents` from
+   * run.start until start() settles, and in `runs` from before start() settles until it ends, so there is no gap.
+   */
+  liveAgentIds(): string[] {
+    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...this.startingAgents.values()])];
+  }
+
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
   activeSessionIds(): string[] {
     return [...this.runs.values()].flatMap((r) => (r.sessionId ? [r.sessionId] : []));
@@ -819,6 +828,8 @@ export class SessionManager {
   }
 
   private starting = new Set<string>();
+  /** BOS-3475: run id -> agent id of each run between run.start and the end of its setup (see liveAgentIds). */
+  private startingAgents = new Map<string, string>();
   private cancelledEarly = new Set<string>();
   /** BOS-4404: the setup step each starting run is on, and its repeat timer, until run.started or its end. */
   private setupSteps = new Map<string, { step: RunSetupStep; timer: ReturnType<typeof setInterval> }>();
@@ -869,8 +880,10 @@ export class SessionManager {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
+        this.startingAgents.set(command.runId, command.agentId);
         void this.start(command).finally(() => {
           this.starting.delete(command.runId);
+          this.startingAgents.delete(command.runId);
           this.setupDone(command.runId);
         });
         return;

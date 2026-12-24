@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { reopenedSetupQuestion } from "@boss-man/shared";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company, Decision } from "../src/api";
@@ -118,5 +119,15 @@ describe("labelled fences render as command blocks, wherever they sit (BOS-550)"
     expect(screen.getByText(/"Thing" is live\. To start using it:/)).toBeTruthy();
     expect(line(/^On app01, as root\.$/)).toBeTruthy();
     expect(screen.getAllByText("systemctl start thing")).toHaveLength(1);
+  });
+
+  it("a setup card that comes back shows the owner what Boss Man read, not only the steps again (BOS-4235)", () => {
+    const steps = ["Delete the BOSSMAN_RUNNER_MEMORY line from the .env file"];
+    const question = reopenedSetupQuestion({ title: "Thing", readings: [{ step: 1, reading: "the launcher still reports the old value" }], why: "Why: more room\nIf you skip it: nothing breaks", steps });
+    render(<Decisions decisions={[{ ...card(steps), question, options: ["Done"], context: { type: "owner_setup", steps } }]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    const heading = screen.getByRole("heading", { level: 2, name: /you pressed "Done", but the change has not taken effect/ });
+    expect(heading.textContent).toContain("Boss Man read: the launcher still reports the old value (step 1).");
+    expect(heading.textContent).toContain('Do the steps again, then press "Done"');
+    expect(screen.getAllByText(steps[0]!)).toHaveLength(1);
   });
 });
