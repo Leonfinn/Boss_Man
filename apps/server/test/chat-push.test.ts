@@ -8,6 +8,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, notifications, ownerChatMessages, runs } from "../src/db/schema.js";
 import { CHAT_PUSH_MAX_TRIES, chatPushService } from "../src/services/chat-push.js";
+import { chatService } from "../src/services/chat.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
@@ -87,6 +88,33 @@ describe("owner chat pushes (BOS-3866)", () => {
 
     expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1, skipped: 0 });
     expect(c.pushed[0]!.body.message).toBe("BOS-7 is finished: the export button works.");
+  });
+
+  it("still pushes what a run said before the owner's message was passed into it", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", SETTINGS);
+    const [run] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, purpose: "chat" }).returning();
+    await c.message({ text: "BOS-7 is finished: the export button works.", runId: run!.id });
+    await c.message({ role: "owner", text: "And BOS-8?", runId: run!.id, createdAt: new Date("2026-10-17T12:00:30Z") });
+    await c.message({ text: "BOS-8 is still in review.", runId: run!.id, createdAt: new Date("2026-10-17T12:00:50Z") });
+    c.setClock(new Date("2026-10-17T12:03:00Z"));
+
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1, skipped: 1 });
+    expect(c.pushed.map((p) => p.body.message)).toEqual(["BOS-7 is finished: the export button works."]);
+  });
+
+  it("sends no push for the failure line of a run whose passed-in message is handed back and asked again", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", SETTINGS);
+    const [run] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, purpose: "chat", startedAt: new Date("2026-10-17T11:59:00Z") }).returning();
+    await c.message({ text: "BOS-7 is finished: the export button works.", runId: run!.id });
+    await c.message({ role: "owner", text: "And BOS-8?", runId: run!.id, createdAt: new Date("2026-10-17T12:00:30Z") });
+    const chat = chatService(c.db, { notify: async () => {}, workspaceRoot: "/ws" });
+    await chat.onRunEnded(run!.id, "the model stopped answering");
+    c.setClock(new Date("2030-01-01T12:00:00Z"));
+
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1 });
+    expect(c.pushed.map((p) => p.body.message)).toEqual(["BOS-7 is finished: the export button works."]);
   });
 
   it("holds pushes from 00:00 to 08:00 when the owner set no quiet hours of their own", async () => {

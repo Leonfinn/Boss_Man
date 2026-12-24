@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { shareHeldReason, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, decisions, fundingSources, runners, runs, tickets, wakes } from "../src/db/schema.js";
@@ -245,6 +245,13 @@ describe("dashboard health lines (BOS-1507)", () => {
     h = await health();
     expect(h.usage?.agents).toBe(1);
     expect(h.usage?.firstResetAt).toBe(until.toISOString());
+  });
+
+  it("counts an agent its company's share holds, and gives no reset for it (BOS-4676)", async () => {
+    const c = (ctx = await setup());
+    const reason = shareHeldReason({ company: "Acme", plan: "Claude Max", why: "over_share", lending: true });
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.worker.id, reason: "ticket", status: "deferred", statusReason: reason, notBefore: new Date(Date.now() + 3_600_000) });
+    expect((await dashboardService(c.db).get(c.company.id)).health.usage).toEqual({ agents: 1, share: 1, accounts: [], firstResetAt: null });
   });
 
   it("greys a line that can't be read and leaves the others, and says offline when the runner is gone", async () => {

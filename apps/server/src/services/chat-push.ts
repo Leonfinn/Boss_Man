@@ -84,19 +84,21 @@ export function chatPushService(
         .limit(CHAT_SWEEP_MAX)) as ChatMessage[];
       if (!rows.length) return { pushed: 0, held: 0, skipped: 0 };
 
-      // A run that claimed an owner message was answering it, so its messages are replies, not news.
+      // A run that claimed an owner message was answering it, so what it says from then on is a reply, not news.
+      // What it said before a message passed into it mid-run (BOS-3656) is not.
       const runIds = [...new Set(rows.map((r) => r.runId).filter((id): id is string => !!id))];
-      const answered = new Set<string>();
+      const askedAt = new Map<string, number>();
       if (runIds.length) {
         const owned = await db
-          .select({ runId: ownerChatMessages.runId })
+          .select({ runId: ownerChatMessages.runId, createdAt: ownerChatMessages.createdAt })
           .from(ownerChatMessages)
           .where(and(inArray(ownerChatMessages.runId, runIds), eq(ownerChatMessages.role, "owner")));
-        for (const o of owned) if (o.runId) answered.add(o.runId);
+        for (const o of owned) if (o.runId) askedAt.set(o.runId, Math.min(o.createdAt.getTime(), askedAt.get(o.runId) ?? Infinity));
       }
 
-      const skippedIds = rows.filter((r) => !!r.runId && answered.has(r.runId)).map((r) => r.id);
-      const pending = rows.filter((r) => !(r.runId && answered.has(r.runId)));
+      const isReply = (r: ChatMessage) => !!r.runId && r.createdAt.getTime() >= (askedAt.get(r.runId) ?? Infinity);
+      const skippedIds = rows.filter(isReply).map((r) => r.id);
+      const pending = rows.filter((r) => !isReply(r));
       await markHandled(skippedIds);
 
       const groups = new Map<string, ChatMessage[]>();
