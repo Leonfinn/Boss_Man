@@ -302,7 +302,8 @@ for (const { name: engine, browser: b } of engines) {
 // The account-key field added to Settings → Funding for Ollama and OpenRouter (BOS-4260 review): measured inside the
 // form at the owner's laptop and phone width, and in a 180 px column (the form's narrowest), so the long option and
 // the help line stay readable and inside the form.
-const keyField = (provider: "ollama" | "openrouter") =>
+type KeyProvider = "ollama" | "openrouter" | "synthetic";
+const keyField = (provider: KeyProvider) =>
   renderToStaticMarkup(
     <form style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", alignItems: "end" }}>
       <FundingKeyField
@@ -316,7 +317,7 @@ const keyField = (provider: "ollama" | "openrouter") =>
       />
     </form>,
   );
-const fieldPage = (provider: "ollama" | "openrouter") =>
+const fieldPage = (provider: KeyProvider) =>
   `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div id="wide">${keyField(provider)}</div><div id="narrow" style="width:180px;margin-top:16px">${keyField(provider)}</div></main></body></html>`;
 
 const readKeyField = () =>
@@ -358,7 +359,7 @@ const readKeyField = () =>
 for (const { name: engine, browser: b } of engines) {
   describe.skipIf(!b)(`Funding account-key field renders in ${engine} (BOS-4260 review)`, () => {
     for (const d of devices.filter((x) => x.name === "safari-1550" || x.name === "phone-390")) {
-      for (const provider of ["ollama", "openrouter"] as const) {
+      for (const provider of ["ollama", "openrouter", "synthetic"] as const) {
         it(`${d.name} ${provider}: the field, option and help line stay inside the form and readable`, async () => {
           const p = await b!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
           try {
@@ -372,7 +373,7 @@ for (const { name: engine, browser: b } of engines) {
               expect(g.noOverflow, `${g.id} has no sideways overflow`).toBe(true);
               expect(g.optionFits, `${g.id} default option fits the select`).toBe(true);
               expect(g.option).toBe("None (company key)");
-              expect(g.help).toContain(provider === "ollama" ? "OLLAMA_API_KEY" : "OPENROUTER_API_KEY");
+              expect(g.help).toContain(provider === "ollama" ? "OLLAMA_API_KEY" : provider === "openrouter" ? "OPENROUTER_API_KEY" : "SYNTHETIC_API_KEY");
               expect(g.help).toContain("Settings → Secrets");
             }
           } finally {

@@ -64,17 +64,22 @@ describe("Synthetic quota", () => {
     expect((await c.req("GET", `/api/funding-sources/${s.id}/status`)).json().providerQuota).toMatchObject({ used: 1230, limit: 10_000, measure: "weekly" });
   });
 
-  it("doesn't guess between two companies' Synthetic keys", async () => {
+  it("doesn't guess between two companies' Synthetic keys, and reads an attached key", async () => {
     const c = (ctx = await setup());
     const { company } = (await c.req("POST", "/api/companies", { name: "App Co" })).json();
     const { company: other } = (await c.req("POST", "/api/companies", { name: "Other Co" })).json();
-    const { secret: a } = (await c.req("POST", "/api/secrets", { name: "Synthetic A", kind: "generic", value: "sk-syn-a" })).json();
-    const { secret: b } = (await c.req("POST", "/api/secrets", { name: "Synthetic B", kind: "generic", value: "sk-syn-b" })).json();
+    const { secret: a } = (await c.req("POST", "/api/secrets", { name: "Synthetic A", kind: "generic", value: "sk-syn-good" })).json();
+    const { secret: b } = (await c.req("POST", "/api/secrets", { name: "Synthetic B", kind: "generic", value: "sk-syn-bad" })).json();
     await c.req("POST", `/api/secrets/${a.id}/grants`, { companyId: company.id, envName: "SYNTHETIC_API_KEY" });
     await c.req("POST", `/api/secrets/${b.id}/grants`, { companyId: other.id, envName: "SYNTHETIC_API_KEY" });
     const s = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
     expect((await c.req("GET", `/api/funding-sources/${s.id}/status`)).json().providerQuota).toMatchObject({ used: null, limit: null });
     expect(c.calls.filter((x) => x.url === "https://api.synthetic.new/v2/quotas")).toHaveLength(0);
+
+    // Attaching a key to the source makes it clear which account to read.
+    const attached = (await c.req("POST", "/api/funding-sources", { name: "Synthetic attached", kind: "subscription", provider: "synthetic", secretId: a.id })).json() as { id: string };
+    expect((await c.req("GET", `/api/funding-sources/${attached.id}/status`)).json().providerQuota).toMatchObject({ used: 1230, limit: 10_000 });
+    expect(c.calls.filter((x) => x.url === "https://api.synthetic.new/v2/quotas").map((x) => x.authorization)).toEqual(["Bearer sk-syn-good"]);
   });
 
   it("ignores a deploy-target grant when reading Synthetic's quota", async () => {

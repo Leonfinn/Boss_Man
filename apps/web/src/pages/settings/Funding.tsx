@@ -1,5 +1,4 @@
 import { useState, type FormEvent } from "react";
-import { PROVIDER_USAGE_ENV } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../../api";
 import { usePoll } from "../../hooks";
 import { ProjectBudget } from "../ProjectBudget";
@@ -25,12 +24,13 @@ const PROVIDERS: Array<[string, string]> = [
 const providerFits = (kind: string, provider: string) =>
   provider === "google" ? kind === "subscription" : kind !== "subscription" || provider === "anthropic" || provider === "openai" || provider === "ollama" || provider === "synthetic";
 
-type KeyProvider = "ollama" | "openrouter";
-const isKeyProvider = (p: string): p is KeyProvider => p === "ollama" || p === "openrouter";
+type KeyProvider = "ollama" | "openrouter" | "synthetic";
+const isKeyProvider = (p: string): p is KeyProvider => p === "ollama" || p === "openrouter" || p === "synthetic";
+const KEY_ENV: Record<KeyProvider, string> = { ollama: "OLLAMA_API_KEY", openrouter: "OPENROUTER_API_KEY", synthetic: "SYNTHETIC_API_KEY" };
 
 /**
- * The key picker for a source whose provider usage the card reads with a key attached to it (BOS-4260): Ollama's
- * balance and OpenRouter's usage can both be read with an account key, so each can name its own here.
+ * The key picker for a source whose provider figure the card reads with a key attached to it (BOS-4260): Ollama's
+ * balance, OpenRouter's usage and Synthetic's quota can each be read with an account key, so each can name its own.
  */
 export function FundingKeyField({
   provider,
@@ -43,10 +43,14 @@ export function FundingKeyField({
   secrets: Array<{ id: string; name: string; kind: string }>;
   onChange: (secretId: string) => void;
 }) {
-  const envName = PROVIDER_USAGE_ENV[provider];
+  const envName = KEY_ENV[provider];
+  const what =
+    provider === "ollama" ? "Ollama's own balance and usage" : provider === "openrouter" ? "OpenRouter's own usage" : "Synthetic's own quota";
   return (
     <div className="field">
-      <label htmlFor="fs-provider-key">{provider === "ollama" ? "Ollama account key" : "OpenRouter account key"}</label>
+      <label htmlFor="fs-provider-key">
+        {provider === "ollama" ? "Ollama account key" : provider === "openrouter" ? "OpenRouter account key" : "Synthetic account key"}
+      </label>
       <select id="fs-provider-key" value={value} onChange={(e) => onChange(e.target.value)}>
         <option value="">None (company key)</option>
         {secrets
@@ -58,9 +62,7 @@ export function FundingKeyField({
           ))}
       </select>
       <small className="muted">
-        {provider === "ollama"
-          ? `The card reads Ollama's own balance and usage with this key, or with ${envName} from Settings → Secrets when none is picked. Add the key under Settings → Secrets first.`
-          : `The card reads OpenRouter's own usage with this key, or with ${envName} from Settings → Secrets when none is picked. Add the key under Settings → Secrets first.`}
+        The card reads {what} with this key, or with {envName} from Settings → Secrets when none is picked. Add the key under Settings → Secrets first.
       </small>
     </div>
   );

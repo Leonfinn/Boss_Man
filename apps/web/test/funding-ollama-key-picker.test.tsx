@@ -106,6 +106,28 @@ describe("Ollama funding source key picker (BOS-4260)", () => {
     await waitFor(() => expect(bodies.patches.at(-1)).toEqual(expect.objectContaining({ secretId: null })));
   });
 
+  it("shows the same picker for Synthetic and sends its key on create and edit", async () => {
+    const source = { ...baseSource, id: "f3", name: "Synthetic plan", kind: "subscription", provider: "synthetic", secretId: "sec-2" };
+    const bodies = stubFunding([source]);
+    render(<Funding company={company} onChanged={() => {}} />);
+
+    fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "synthetic" } });
+    const picker = (await screen.findByLabelText("Synthetic account key")) as HTMLSelectElement;
+    await waitFor(() => expect([...picker.options].map((o) => o.textContent)).toContain("Ollama key A"));
+    expect(screen.getByText(/or with SYNTHETIC_API_KEY from Settings → Secrets/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("New funding source"), { target: { value: "My Synthetic" } });
+    fireEvent.change(picker, { target: { value: "sec-1" } });
+    fireEvent.click(screen.getByText("Add funding source"));
+    await waitFor(() => expect(bodies.posts.at(-1)).toMatchObject({ name: "My Synthetic", provider: "synthetic", secretId: "sec-1" }));
+
+    fireEvent.click(await screen.findByLabelText("Edit Synthetic plan"));
+    const editPicker = (await screen.findByLabelText("Synthetic account key")) as HTMLSelectElement;
+    expect(editPicker.value).toBe("sec-2");
+    fireEvent.change(editPicker, { target: { value: "" } });
+    fireEvent.click(screen.getByText("Save"));
+    await waitFor(() => expect(bodies.patches.at(-1)).toEqual(expect.objectContaining({ secretId: null })));
+  });
+
   it("clears the old provider's key when the provider changes: the new key provider asks for one, another sends none", async () => {
     const source = { ...baseSource, id: "f1", name: "Ollama Cloud", kind: "subscription", provider: "ollama", secretId: "sec-1" };
     const bodies = stubFunding([source]);
