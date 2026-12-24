@@ -15,6 +15,7 @@ import { lineEvent } from "../src/services/merge-line.js";
 import { MISSED_REASON } from "../src/services/scheduler.js";
 import { ownerActed, STALE_REASON } from "../src/services/stale-requests.js";
 import { WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
+import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 let offset = 0;
@@ -33,7 +34,9 @@ async function setup() {
   const dev = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Dev" })).json() as { id: string };
   const other = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Other" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
-  return { ...built, db, close, co, dev, other, project, req };
+  // BOS-4470: only a real clash holds; here every shared file really clashes (the stand-in runner's trial merge).
+  const trial = await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
+  return { ...built, db, close, co, dev, other, project, req, trial };
 }
 
 beforeEach(async () => {
@@ -213,7 +216,7 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
   it("overlapHold closes pre-hold event waits and scheduled checks so holding before review fires neither 'event arrived' nor 'check due'", async () => {
     const a = await mk("Approved A", { diffFiles: FILES, assigneeAgentId: ctx.other.id });
     await approve(a.id);
-    const b = await mk("Has pre-hold wait", { diffFiles: FILES, monitorAt: new Date(T0 - 60_000), monitorNote: "Check review progress" });
+    const b = await mk("Has pre-hold wait", { diffFiles: FILES, monitorAt: new Date(T0 - 60_000), monitorNote: "Check review progress", monitorOutside: "the search engine sitemap" });
     await ctx.db.insert(eventWaits).values({
       companyId: ctx.co.company.id,
       ticketId: b.id,
@@ -236,6 +239,8 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     const [wait] = await ctx.db.select().from(eventWaits).where(eq(eventWaits.ticketId, b.id));
     expect(wait!.closedAt).toBeInstanceOf(Date);
     expect((await row(b.id)).monitorAt).toBeNull();
+    // BOS-4173: the cleared check's outside line goes with it, so a later check can't carry it.
+    expect((await row(b.id)).monitorOutside).toBeNull();
   });
 
   it("scheduler drops stale system wakes queued for a ticket now held before review, while keeping message, nudge, review and card re-checks", async () => {
