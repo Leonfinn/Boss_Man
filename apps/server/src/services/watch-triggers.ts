@@ -88,7 +88,7 @@ export async function askUnnamedWatches(db: Db, notify: WatchNotify | undefined,
     const w = (await notify(r.agentId, {
       ticketId: r.id,
       reason: WATCH_TRIGGER_REASON,
-      note: `Your watch names no event Boss Man can match and no outside reason${r.watchingFor ? ` (you were watching for: ${r.watchingFor})` : ""}. Boss Man no longer re-reads it every day. Do one of three things on this ticket: call set_ticket_state with state watching, watching_for and watch_trigger (${WATCH_TRIGGERS.join(", ")}) when an event Boss Man records is what you wait for; call it with watching_for and watch_outside (one line on what Boss Man can't see, for example a panel only the owner can open) when only a daily read can settle it; or finish the watch (report the criteria you can, and close or hand on the rest).`,
+      note: `Your watch names no event Boss Man can match and no outside reason${r.watchingFor ? ` (you were watching for: ${r.watchingFor})` : ""}. Boss Man no longer re-reads it every day. Do one of three things on this ticket: call set_ticket_state with state watching, watching_for and watch_trigger (${WATCH_TRIGGERS.join(", ")}) when an event Boss Man records is what you wait for; call it with watching_for and watch_outside (one line on what Boss Man can't see, for example a panel only the owner can open) when only a daily read can settle it; or finish the watch (report the criteria you can, and close or hand on the rest). Leave watch_until out to keep the end date the watch has now.`,
     }).catch(() => null)) as { status?: string } | null;
     if (!w || w.status === "dropped") continue;
     const dailyRead = r.monitorNote?.startsWith(DAILY_WATCH_NOTE);

@@ -14,6 +14,8 @@ import { activity, decisions, runners, runs, settings, ticketDependencies, ticke
 import { issueRunToken } from "../src/mcp.js";
 import { agentWipCount } from "../src/services/agent-wip.js";
 import { wakeWatchers } from "../src/services/watch-triggers.js";
+import { MERGED_BLOCKED_REFUSAL } from "../src/services/watching-state.js";
+import { RECEIPT_REFUSAL } from "../src/services/host-fact-gate.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -248,6 +250,38 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     expect((await c.row(t.id)).watchOutside).toBe("a panel only the owner can open");
     // A new watching_for with neither is refused again.
     expect(await c.watchRaw(agent, t.id, { watching_for: "something else" })).toMatch(/A watch names what wakes it/);
+  });
+
+  // BOS-3707: the refusals that send an agent to Watching say what a watch needs.
+  it("the merged-work Blocked refusal and the receipt refusal both offer watch_outside", () => {
+    expect(MERGED_BLOCKED_REFUSAL).toContain("watch_outside");
+    expect(RECEIPT_REFUSAL).toContain("watch_outside");
+  });
+
+  it("naming the event of a watch already on keeps its end date and stops the daily re-read", async () => {
+    const c = await setup();
+    const agent = await c.mcp(c.worker.id);
+    const day = 86_400_000;
+    const liveAt = new Date(Date.now() - 10 * day);
+    const t = await c.ticket();
+    await c.put(t.id, { systemState: "in_progress", mergeCommit: "d".repeat(40), mergedAt: liveAt, liveAt, acceptanceCriteria: [{ text: "A week of real use shows no new alerts", after: "merge" as const }] });
+    await c.watchRaw(agent, t.id, { watching_for: "the owner's own panel", watch_outside: "a panel only the owner can open" });
+    expect((await c.row(t.id)).monitorNote).toMatch(/Daily re-read of your watch/);
+    expect((await c.row(t.id)).monitorAt).not.toBeNull();
+
+    // No watch_until: the watch keeps the end date it had (14 days after go-live), not the event default (a day from now here).
+    const reply = await c.watchRaw(agent, t.id, { watching_for: "the next real server update", watch_trigger: "server_update" });
+    expect(reply).toContain("keeps its end date");
+    const r = await c.row(t.id);
+    expect(r.watchUntil?.getTime()).toBe(liveAt.getTime() + 14 * day);
+    expect([r.watchTrigger, r.watchOutside]).toEqual(["server_update", null]);
+    expect([r.monitorAt, r.monitorNote]).toEqual([null, null]);
+
+    // A date the agent gave earlier stays too, when the watch is re-set without one.
+    const chosen = new Date(Date.now() + 20 * day);
+    await c.watchRaw(agent, t.id, { watching_for: "the owner's own panel", watch_outside: "a panel only the owner can open", watch_until: chosen.toISOString() });
+    await c.watchRaw(agent, t.id, { watching_for: "the owner's own panel, again", watch_outside: "a panel only the owner can open" });
+    expect((await c.row(t.id)).watchUntil?.getTime()).toBe(chosen.getTime());
   });
 
   // BOS-2288: a watch names the event that wakes it, or gets a daily re-read; the event wakes only the matching watchers.

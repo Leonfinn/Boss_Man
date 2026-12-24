@@ -894,7 +894,7 @@ export function schedulerService(
       await log(`Check ${n} of ${x.monitorMax} fired: ${x.monitorNote}`);
       // BOS-3049: a watch's daily re-read books the next day itself while the watch is open and the count isn't used up.
       // Only if nothing re-booked meanwhile (monitorAt still null).
-      if (x.monitorNote?.startsWith(DAILY_WATCH_NOTE) && x.watchingFor && n < x.monitorMax) {
+      if (x.monitorNote?.startsWith(DAILY_WATCH_NOTE) && x.watchingFor && x.watchOutside && n < x.monitorMax) {
         await db.update(tickets).set({ monitorAt: new Date(now().getTime() + 24 * 60 * 60 * 1000) }).where(and(eq(tickets.id, x.id), isNull(tickets.monitorAt)));
       }
     }

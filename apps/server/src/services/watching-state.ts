@@ -146,7 +146,7 @@ export async function watchingSweep(db: Db, opts: { now?: () => Date; log?: (lin
 
 /** set_ticket_state's refusal of Blocked for merged work, or a check whose build merged (DR-080). */
 export const MERGED_BLOCKED_REFUSAL =
-  "This ticket has merged (or the build it checks has), so it never waits in Blocked: Boss Man keeps it in Watching until its after-merge checks are reported, and closes it at the watch end as not observed (not a fail) if nothing is. Report a check as \"N pass: <what you saw>\" or \"N fail: <why>\" and move it to done; for a check that needs a later event, use state watching with watching_for (one line), watch_until and watch_trigger.";
+  "This ticket has merged (or the build it checks has), so it never waits in Blocked: Boss Man keeps it in Watching until its after-merge checks are reported, and closes it at the watch end as not observed (not a fail) if nothing is. Report a check as \"N pass: <what you saw>\" or \"N fail: <why>\" and move it to done; for a check that needs a later event, use state watching with watching_for (one line), watch_until and either watch_trigger (an event Boss Man records) or watch_outside (what Boss Man cannot see).";
 
 /** set_ticket_state's refusal of Watching for anything else (DR-080). */
 export const WATCHING_REFUSAL =

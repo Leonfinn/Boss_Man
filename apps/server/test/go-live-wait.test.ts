@@ -174,6 +174,8 @@ describe("after-merge checks wait for go-live", () => {
     expect(wakeNotes).toHaveLength(1);
     expect(wakeNotes[0]!.note).toContain(LIVE.text);
     expect(wakeNotes[0]!.note).toContain("watching_for");
+    // BOS-3707: a watch with neither is refused, so the wake says to give one.
+    expect(wakeNotes[0]!.note).toContain("either watch_trigger (an event Boss Man records that wakes you) or watch_outside");
     // A second pass doesn't wake again.
     expect(await ctx.review.releaseGoLiveWaiters(ctx.co.company.id)).toBe(0);
     expect(await afterMergeWakes(id)).toHaveLength(1);

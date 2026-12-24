@@ -363,7 +363,7 @@ describe("carry on after a run", () => {
 describe("daily watch re-read (BOS-3049)", () => {
   it("books the next day when a daily re-read fires, until the count is used up", async () => {
     const t = await working();
-    await ctx.db.update(tickets).set({ watchingFor: "a quiet week", monitorNote: `${DAILY_WATCH_NOTE}a quiet week`, monitorMax: 2, monitorAttempts: 0 }).where(eq(tickets.id, t.id));
+    await ctx.db.update(tickets).set({ watchingFor: "a quiet week", watchOutside: "a panel only the owner can open",monitorNote: `${DAILY_WATCH_NOTE}a quiet week`, monitorMax: 2, monitorAttempts: 0 }).where(eq(tickets.id, t.id));
     await due(t.id);
     await ctx.scheduler.slow();
     expect(await checkWakes(t.id)).toHaveLength(1);
@@ -378,9 +378,17 @@ describe("daily watch re-read (BOS-3049)", () => {
     expect(last.monitorAt).toBeNull();
   });
 
-  it("books nothing once the ticket has left the watch", async () => {
+  it("books nothing for a watch with no outside reason", async () => {
     const t = await working();
     await ctx.db.update(tickets).set({ watchingFor: "a quiet week", monitorNote: `${DAILY_WATCH_NOTE}a quiet week`, monitorMax: 5 }).where(eq(tickets.id, t.id));
+    await due(t.id);
+    await ctx.scheduler.slow();
+    expect((await row(t.id)).monitorAt).toBeNull();
+  });
+
+  it("books nothing once the ticket has left the watch", async () => {
+    const t = await working();
+    await ctx.db.update(tickets).set({ watchingFor: "a quiet week", watchOutside: "a panel only the owner can open",monitorNote: `${DAILY_WATCH_NOTE}a quiet week`, monitorMax: 5 }).where(eq(tickets.id, t.id));
     await ctx.work.updateTicket(t.id, { state: "done" });
     await due(t.id);
     await ctx.scheduler.slow();

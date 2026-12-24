@@ -144,6 +144,7 @@ describe("one event wakes every subscribed ticket (BOS-3111)", () => {
     expect(asked.map((a) => [a.ticketId, a.reason])).toEqual([[unnamed, "watch trigger"]]);
     expect(asked[0]!.note).toContain("names no event Boss Man can match and no outside reason");
     expect(asked[0]!.note).toContain("a week of real use");
+    expect(asked[0]!.note).toContain("Leave watch_until out to keep the end date");
     const [row] = await c.db.select().from(tickets).where(eq(tickets.id, unnamed));
     expect(row!.watchAskedAt).not.toBeNull();
     expect(row!.monitorAt).toBeNull();
