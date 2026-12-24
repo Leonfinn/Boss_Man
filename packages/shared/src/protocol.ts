@@ -706,6 +706,13 @@ export type VerifyResult = { ok: boolean; exitCode: number | null; timedOut: boo
 export const SCRATCH_KEEP_MS = 7 * 24 * 60 * 60_000;
 export const RELEASED_SCRATCH_KEEP_MS = 6 * 60 * 60_000;
 /**
+ * BOS-4051: the size ceilings for kept scratch. One ticket's folder over SCRATCH_TICKET_CEILING_BYTES is shown to that
+ * ticket's agent on its next run; all of a runner's scratch together over SCRATCH_TOTAL_CEILING_BYTES raises the disk
+ * alert card naming the biggest tickets. Nothing is deleted for these: a live ticket's proofs live there.
+ */
+export const SCRATCH_TICKET_CEILING_BYTES = 5 * 1024 ** 3;
+export const SCRATCH_TOTAL_CEILING_BYTES = 30 * 1024 ** 3;
+/**
  * How long the runner lets a ticket's check run (R47), counted from when it actually starts. A check that is waiting
  * in scripts/check-all.sh's queue is given up to VERIFY_QUEUE_MAX_MS to reach the front first; the server waits for
  * the answer a minute longer than both.

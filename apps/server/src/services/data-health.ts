@@ -1,12 +1,13 @@
 // BOS-2380: data and database health for the server health box (not server-health.ts, the memory and freeze alerts): free space on the data disk, database size and growth, query limit hits,
 // long-running queries. Read on demand; checkWarnings() runs inside the hourly disk pass (services/disk.ts).
 import { statfsSync } from "node:fs";
-import { and, desc, eq, gte, isNotNull, isNull, sql, type AnyColumn } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, sql, type AnyColumn } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { companies, decisions, runners, serverSizeReadings, settings } from "../db/schema.js";
+import { agents, companies, decisions, runners, serverSizeReadings, settings, tickets } from "../db/schema.js";
 import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
+import { SCRATCH_TICKET_CEILING_BYTES } from "@boss-man/shared";
 import { DEFAULT_GITHUB_WRITES_PER_HOUR, readGithubWriteHealth, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
 import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
 
@@ -16,6 +17,29 @@ const DAY_MS = 86_400_000;
 const TABLES_KEPT = 10;
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const dayKey = (d: Date) => d.toISOString().slice(0, 10);
+
+/** BOS-4051: each kept scratch folder's size from the runners' reports of the last three days; two runners reporting one folder keep the bigger figure. */
+export async function reportedScratch(db: Db, now: Date, companyId?: string): Promise<Map<string, number>> {
+  const rows = await db
+    .select({ f: runners.diskScratch })
+    .from(runners)
+    .where(and(isNotNull(runners.diskScratch), gte(runners.diskCheckedAt, new Date(now.getTime() - 3 * DAY_MS)), companyId ? eq(runners.companyId, companyId) : undefined));
+  // not state: built from the database on each call.
+  const sizes = new Map<string, number>();
+  for (const s of rows.flatMap((r) => r.f ?? [])) sizes.set(s.ticketId, Math.max(sizes.get(s.ticketId) ?? 0, s.bytes));
+  return sizes;
+}
+
+/** BOS-4051: whose each scratch folder is. A folder is named by its ticket's id, or by its agent's for runs with no ticket. */
+export async function scratchNames(db: Db, ids: string[]): Promise<Map<string, { name: string; isTicket: boolean }>> {
+  if (!ids.length) return new Map();
+  const titled = await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(inArray(tickets.id, ids));
+  const people = await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, ids));
+  return new Map<string, { name: string; isTicket: boolean }>([
+    ...titled.map((t): [string, { name: string; isTicket: boolean }] => [t.id, { name: t.title, isTicket: true }]),
+    ...people.map((a): [string, { name: string; isTicket: boolean }] => [a.id, { name: `${a.name}'s runs with no ticket`, isTicket: false }]),
+  ]);
+}
 
 /** First 80 characters of a query with every value removed: quoted text, numbers and $n placeholders become "?". Never parameters. */
 export function maskQuery(text: string): string {
@@ -71,6 +95,9 @@ export type DataHealth = {
   breakdown: DiskBreakdown | null;
   /** BOS-3455: the database's biggest tables today, so a growing database says what grew. Empty when they could not be read. */
   biggestTables: { name: string; bytes: number; /** BOS-3476: its size 7 days ago; null when no week-old reading names it. */ weekAgoBytes: number | null }[];
+  /** BOS-4051: tickets whose kept scratch is over the per-ticket ceiling, biggest first, with their titles, so the Server health
+   * runner-folder list names them. Empty when every ticket is under the ceiling or nothing was measured. */
+  scratch: { ticketId: string; title: string; bytes: number }[];
   /** BOS-4053: database backup folder sizes from the host report, with 7-day-ago total and the size limit in use (null: switched off). Null: not reported. */
   backups: (BackupsReport & { weekAgoBytes: number | null; ceilingBytes: number | null }) | null;
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
@@ -174,6 +201,18 @@ export function dataHealthService(
          order by 2 desc limit ${TABLES_KEPT}`)) as unknown as { rows?: { name: string; bytes: string | number }[] } | { name: string; bytes: string | number }[];
       const rows = Array.isArray(r) ? r : (r.rows ?? []);
       return rows.map((x) => ({ name: String(x.name), bytes: Number(x.bytes) }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** BOS-4051: the kept scratch folders the runner last measured over the per-folder ceiling, biggest first, named so the
+   * Server health runner-folder list says whose they are. Empty when every folder is under it or nothing was measured. */
+  async function overCeilingScratch(): Promise<{ ticketId: string; title: string; bytes: number }[]> {
+    try {
+      const over = [...(await reportedScratch(db, now()))].filter(([, bytes]) => bytes > SCRATCH_TICKET_CEILING_BYTES).sort((a, b) => b[1] - a[1]);
+      const names = await scratchNames(db, over.map(([id]) => id));
+      return over.map(([ticketId, bytes]) => ({ ticketId, title: names.get(ticketId)?.name ?? ticketId, bytes }));
     } catch {
       return [];
     }
@@ -426,6 +465,7 @@ export function dataHealthService(
         workspaces,
         breakdown,
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
+        scratch: await overCeilingScratch(),
         backups: bkReport ? { ...bkReport, weekAgoBytes: backupsWeekAgo, ceilingBytes: backupsLimit(bkReport) } : null,
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         githubWrites: await readGithubWriteHealth(db, { limiter: deps.githubWrites, atMs: now().getTime() }).catch(() =>
