@@ -1,0 +1,141 @@
+// DR-099 (BOS-4676): whether a company's routine work may start on a shared subscription now. The scheduler asks before each
+// routine start. The figures come from plan-share.ts, the same as the Funding card's; the rule is share-lending.ts. It never
+// stops a run that is going, and when it can't tell (no weekly reading, a failed read) it holds nothing.
+import { and, eq, gt, gte, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { countsOnMeter, meterStanding, shareHeldReason, shareReachedLine, type MeterInput, type MeterStanding, type ShareHold } from "@boss-man/shared";
+import type { Db } from "../db/client.js";
+import { activity, costEvents, fundingSources, runs } from "../db/schema.js";
+import { record } from "./activity.js";
+import { readFundingShares, type FundingSharesView } from "./funding-shares.js";
+import { weeklyMeters } from "./plan-share.js";
+import { servedBy } from "./served-account.js";
+
+type Source = typeof fundingSources.$inferSelect;
+
+/** How old the month of runs may be. The shares, the runs going and the clock are read fresh on every pass. */
+const METERS_MAX_AGE_MS = 60_000;
+/** A company's typical run is learned from this many days. */
+const TYPICAL_DAYS = 14;
+const WEEK_MS = 7 * 86_400_000;
+export const SHARE_REACHED_KIND = "share_reached";
+
+/** Shares hold work on Claude subscriptions only, until the other plans' weekly readings are proven (BOS-4678). */
+export const sharesHoldOn = (source: Pick<Source, "kind" | "provider">): boolean => source.kind === "subscription" && source.provider === "anthropic";
+
+export type ShareCheck =
+  | { share: "inside" | "borrow" }
+  /** `until`: the weekly reset that ends the hold whatever happens. */
+  | { share: "held"; hold: ShareHold; until: Date };
+
+type Learned = { at: Date; meters: MeterInput[]; /** The middle cost of a company's finished runs, by company id. */ typical: Map<string, number> };
+
+async function learn(db: Db, source: Source, at: Date): Promise<Learned> {
+  const meters = await weeklyMeters(db, source, at);
+  const perRun = db
+    .select({ companyId: costEvents.companyId, cost: sql<number>`sum(${costEvents.costMicros})::float8`.as("cost") })
+    .from(costEvents)
+    .where(and(eq(costEvents.fundingSourceId, source.id), gte(costEvents.occurredAt, new Date(at.getTime() - TYPICAL_DAYS * 86_400_000)), lte(costEvents.occurredAt, at), isNotNull(costEvents.runId)))
+    .groupBy(costEvents.companyId, costEvents.runId)
+    .as("per_run");
+  const rows = await db
+    .select({ companyId: perRun.companyId, typical: sql<number>`percentile_cont(0.5) within group (order by ${perRun.cost})` })
+    .from(perRun)
+    .where(gt(perRun.cost, 0))
+    .groupBy(perRun.companyId);
+  return { at, meters, typical: new Map(rows.map((r) => [r.companyId, Number(r.typical)])) };
+}
+
+/**
+ * The runs the meters above don't show in full, each as what it will likely still add: a typical run of its company less
+ * what it had recorded when the meters were read. A run that ended since that read counts too, for its last cost isn't there.
+ */
+async function goingRuns(db: Db, sourceId: string, { at, typical }: Learned) {
+  const recorded = sql<number>`coalesce((select sum(${costEvents.costMicros}) from ${costEvents} where ${costEvents.runId} = ${runs.id} and ${costEvents.occurredAt} <= ${at.toISOString()}::timestamptz), 0)::float8`;
+  const rows = await db.select({ companyId: runs.companyId, model: runs.model, recorded }).from(runs).where(and(or(isNull(runs.endedAt), gt(runs.endedAt, at)), servedBy(sourceId)));
+  return rows.map((r) => ({ companyId: r.companyId, model: r.model, weight: Math.max(0, (typical.get(r.companyId) ?? 0) - Number(r.recorded)) }));
+}
+
+export function shareHolds(db: Db, defaultHoldAt: number, log?: (msg: string) => void) {
+  // lost on restart, harmless because it only saves reading a month of runs again within a minute; every hold is worked out
+  // from stored rows, so the first pass after a restart gives the same answer.
+  const learned = new Map<string, Learned>();
+
+  /** One scheduling pass: each subscription is worked out once, and again after a start on it. */
+  return function pass(t: Date) {
+    // not state: locals of one pass
+    const views = new Map<string, FundingSharesView | null>();
+    const standings = new Map<string, MeterStanding[]>();
+    const failed = new Set<string>();
+    const noted = new Set<string>();
+
+    async function standingsOf(source: Source, view: FundingSharesView): Promise<MeterStanding[]> {
+      const known = standings.get(source.id);
+      if (known) return known;
+      let l = learned.get(source.id);
+      const age = l ? t.getTime() - l.at.getTime() : NaN;
+      if (!l || !(age >= 0 && age <= METERS_MAX_AGE_MS)) learned.set(source.id, (l = await learn(db, source, t)));
+      const going = await goingRuns(db, source.id, l);
+      const plan = {
+        holdAt: (source.quotaHoldAt ?? defaultHoldAt) * 100,
+        lending: view.lending,
+        shares: Object.fromEntries(view.shares.map((s) => [s.companyId, s.percent])),
+        companies: [...view.shares, ...view.noShare].map((c) => c.companyId),
+      };
+      const off = new Set(source.quotaDisabledWindows ?? []);
+      const out = l.meters.filter((m) => !off.has(m.window)).flatMap((m) => meterStanding({ ...m, now: t }, plan, going) ?? []);
+      standings.set(source.id, out);
+      return out;
+    }
+
+    return {
+      /**
+       * Where a run of this company on this model stands on one subscription; null when shares decide nothing there.
+       * `windows`: the limits in the account's latest report, so one it stopped reporting never holds.
+       */
+      async check(source: Source, windows: readonly string[], companyId: string, model: string | null): Promise<ShareCheck | null> {
+        if (!sharesHoldOn(source) || failed.has(source.id)) return null;
+        try {
+          if (!views.has(source.id)) views.set(source.id, await readFundingShares(db, source.id));
+          const view = views.get(source.id);
+          if (!view?.shares.length) return null;
+          const counted = (await standingsOf(source, view)).filter((m) => windows.includes(m.window) && countsOnMeter(m.window, model)).flatMap((m) => (m.companies[companyId] ? [{ ...m.companies[companyId], until: m.weekEndsAt }] : []));
+          // Held on several weekly limits: the one that ends last decides.
+          const held = counted.filter((c) => c.held).sort((a, b) => b.until.getTime() - a.until.getTime())[0];
+          if (!held) return { share: counted.every((c) => c.inside) ? "inside" : "borrow" };
+          const own = view.shares.find((s) => s.companyId === companyId);
+          const company = (own ?? view.noShare.find((c) => c.companyId === companyId))!.name;
+          return { share: "held", until: held.until, hold: { company, plan: source.name, why: own ? held.held! : "no_share", lending: view.lending } };
+        } catch (err) {
+          failed.add(source.id);
+          log?.(`working out the shares of ${source.name} failed, so they hold nothing on this pass: ${(err as Error).message}`);
+          return null;
+        }
+      },
+
+      /** A run started on this subscription: the next check counts it. */
+      started(sourceId: string | null | undefined) {
+        if (sourceId) standings.delete(sourceId);
+      },
+
+      /** The activity line a company gets once per subscription and week, read back from the stored line, so a restart doesn't repeat it. */
+      async note(source: Source, companyId: string, check: Extract<ShareCheck, { share: "held" }>) {
+        const key = `${source.id}:${companyId}`;
+        if (noted.has(key)) return;
+        noted.add(key);
+        const [told] = await db
+          .select({ id: activity.id })
+          .from(activity)
+          .where(and(eq(activity.companyId, companyId), gte(activity.at, new Date(t.getTime() - WEEK_MS)), eq(activity.kind, SHARE_REACHED_KIND), sql`${activity.detail}->>'fundingSourceId' = ${source.id}`, sql`${activity.detail}->>'weekEndsAt' > ${t.toISOString()}`))
+          .limit(1);
+        if (!told) await record(db, { companyId, kind: SHARE_REACHED_KIND, summary: shareReachedLine(check.hold), detail: { fundingSourceId: source.id, weekEndsAt: check.until.toISOString() }, at: t });
+      },
+    };
+  };
+}
+
+/** One hold out of the accounts a wake could have used: the first account's words, naming every account held for the same cause. */
+export function shareHoldOf(held: ReadonlyArray<Extract<ShareCheck, { share: "held" }>>): string {
+  const { hold } = held[0]!;
+  const plans = held.filter((h) => h.hold.why === hold.why && h.hold.lending === hold.lending).map((h) => h.hold.plan);
+  return shareHeldReason({ ...hold, plan: plans.length > 1 ? `${plans.slice(0, -1).join(", ")} and ${plans.at(-1)}` : plans[0]! });
+}
