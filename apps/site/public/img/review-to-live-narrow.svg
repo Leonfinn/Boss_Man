@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 1330" width="360" height="1330" role="img" aria-labelledby="rln-title rln-desc">
-  <title id="rln-title">From review to live: reviews by risk level, your sign-off for high-risk work, the merge line, the merge check, the merge, then go-live and the after-merge checks</title>
-  <desc id="rln-desc">A ticket's path after the agent asks for review. First it is reviewed by risk level: trivial and low work by the CEO, medium, high and critical work by a senior developer, and every review the ticket needs must approve. High and critical work also needs your sign-off on a card. Approved work joins the merge line, where urgent work goes first and then the longest wait. Boss Man runs the merge check you chose for the ticket. If it fails, the work has conflicts or nothing changed, the ticket goes back to the agent, who fixes it and asks for review again. If it passes, the branch is merged or a pull request is opened. After the merge the change must go live: the server update, and the runner rebuild if runner code changed. While it waits, the ticket sits in Blocked. Once the change is live, the after-merge checks run and the ticket is done when each has been reported. A ticket with no after-merge checks is done at the merge.</desc>
+  <title id="rln-title">From review to live: reviews by risk level, your sign-off for high-risk work, the merge queue, the merge check, the merge, then go-live and the after-merge checks</title>
+  <desc id="rln-desc">A ticket's path after the agent asks for review. First it is reviewed by risk level: trivial and low work by the CEO, medium, high and critical work by a senior developer, and every review the ticket needs must approve. High and critical work also needs your sign-off on a card. Approved work joins the merge queue, where urgent work goes first and then the longest wait. Boss Man runs the merge check you chose for the ticket. If it fails, the work has conflicts or nothing changed, the ticket goes back to the agent, who fixes it and asks for review again. If it passes, the branch is merged or a pull request is opened. After the merge the change must go live: the server update, and the runner rebuild if runner code changed. While it waits, the ticket sits in Watching. Once the change is live, the after-merge checks run and the ticket is done when each has been reported. A ticket with no after-merge checks is done at the merge.</desc>
   <defs>
     <style>
       .d { font-family: "Archivo Variable", "Archivo", "IBM Plex Sans", Arial, sans-serif; font-stretch: 112%; font-weight: 750; }
@@ -31,10 +31,10 @@
   <rect x="186" y="286" width="160" height="38" rx="6" fill="#17202c"/><text x="266" y="310" class="bb" font-size="13" text-anchor="middle" fill="#ffffff">Send it back</text>
   <path d="M180 342 V366" stroke="#17202c" stroke-width="2.5" fill="none" marker-end="url(#rln-ar)"/>
 
-  <!-- 3 merge line -->
+  <!-- 3 merge queue -->
   <rect x="0" y="368" width="360" height="110" rx="10" fill="#f7f9fb" stroke="#c3cbd6" stroke-width="1.5"/>
   <rect x="0" y="368" width="360" height="34" rx="10" fill="#17202c"/><rect x="0" y="390" width="360" height="12" fill="#17202c"/>
-  <text x="14" y="391" class="d" font-size="16" fill="#eef2f6">3. Merge line</text>
+  <text x="14" y="391" class="d" font-size="16" fill="#eef2f6">3. Merge queue</text>
   <g class="b" font-size="13" fill="#17202c"><text x="14" y="424">Approved, merging. Urgent work goes first,</text><text x="14" y="443">then the longest wait.</text></g>
   <text x="14" y="466" class="bb" font-size="13" fill="#17202c">See it under Merge queue in the sidebar.</text>
   <path d="M180 480 V504" stroke="#17202c" stroke-width="2.5" fill="none" marker-end="url(#rln-ar)"/>
@@ -61,7 +61,7 @@
   <rect x="0" y="820" width="360" height="34" rx="10" fill="#17202c"/><rect x="0" y="842" width="360" height="12" fill="#17202c"/>
   <text x="14" y="843" class="d" font-size="16" fill="#eef2f6">6. Go-live</text>
   <g class="b" font-size="13" fill="#17202c"><text x="14" y="876">The change must be running: the server</text><text x="14" y="895">update, and the runner rebuild if runner</text><text x="14" y="914">code changed.</text></g>
-  <rect x="14" y="926" width="332" height="38" rx="8" fill="#f0b75c"/><text x="26" y="950" class="bb" font-size="13" fill="#17202c">The ticket waits in Blocked until then.</text>
+  <rect x="14" y="926" width="332" height="38" rx="8" fill="#f0b75c"/><text x="26" y="950" class="bb" font-size="13" fill="#17202c">The ticket waits in Watching until then.</text>
   <path d="M180 978 V1002" stroke="#17202c" stroke-width="2.5" fill="none" marker-end="url(#rln-ar)"/>
 
   <!-- 7 after-merge -->
