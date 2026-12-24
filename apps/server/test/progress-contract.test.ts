@@ -114,6 +114,89 @@ describe("silent working run", () => {
     await ctx.sweeps.run();
     expect(await ctx.statusWakes(id)).toHaveLength(0);
   });
+
+  it("closes an open without-posting alert with a plain reason once its run posts on the ticket (BOS-4652)", async () => {
+    ctx = await setup();
+    const id = await ctx.ticket("Long job");
+    const run = await ctx.liveRun(id, 61);
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const [card] = await ctx.cards(`silent:${run.id}`);
+    expect(card!.status).toBe("open");
+    // The alert was raised a minute ago, and the agent has now posted on the ticket.
+    await ctx.db.update(decisions).set({ createdAt: new Date(Date.now() - MIN) }).where(eq(decisions.id, card!.id));
+    await ctx.ticketChat.agentSays({ companyId: ctx.company.id, ticketId: id, agentId: ctx.worker.id, runId: run.id, text: "Status: halfway." });
+    await ctx.sweeps.run();
+    const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(after!.status).toBe("withdrawn");
+    expect((after!.context as { withdrawn?: { by: string; note: string } }).withdrawn?.by).toBe("system");
+    expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toMatch(/posted/i);
+  });
+
+  it("closes an open without-posting alert with a plain reason once its run ends (BOS-4652)", async () => {
+    ctx = await setup();
+    const id = await ctx.ticket("Long job");
+    const run = await ctx.liveRun(id, 61);
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const [card] = await ctx.cards(`silent:${run.id}`);
+    expect(card!.status).toBe("open");
+    await ctx.db.update(runs).set({ endedAt: new Date(), outcome: "end_turn" }).where(eq(runs.id, run.id));
+    await ctx.sweeps.run();
+    const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(after!.status).toBe("withdrawn");
+    expect((after!.context as { withdrawn?: { by: string; note: string } }).withdrawn?.by).toBe("system");
+    expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toMatch(/ended/i);
+  });
+
+  it("closes an open without-posting alert with a plain reason once its ticket is done (BOS-4652)", async () => {
+    ctx = await setup();
+    const id = await ctx.ticket("Long job");
+    const run = await ctx.liveRun(id, 61);
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const [card] = await ctx.cards(`silent:${run.id}`);
+    expect(card!.status).toBe("open");
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, id));
+    await ctx.sweeps.run();
+    const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(after!.status).toBe("withdrawn");
+    expect((after!.context as { withdrawn?: { by: string; note: string } }).withdrawn?.by).toBe("system");
+    expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toMatch(/finished/i);
+  });
+
+  it("keeps an open without-posting alert open while the run keeps having new events but still has not posted (BOS-4652)", async () => {
+    ctx = await setup();
+    const id = await ctx.ticket("Still working");
+    const run = await ctx.liveRun(id, 61);
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const [card] = await ctx.cards(`silent:${run.id}`);
+    expect(card!.status).toBe("open");
+    // A busy run keeps sending events; that is not a post on the ticket.
+    await ctx.db.update(decisions).set({ createdAt: new Date(Date.now() - MIN) }).where(eq(decisions.id, card!.id));
+    await ctx.db.update(runs).set({ lastEventAt: new Date() }).where(eq(runs.id, run.id));
+    await ctx.sweeps.run();
+    const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(after!.status).toBe("open");
+    expect(await ctx.cards(`silent:${run.id}`)).toHaveLength(1);
+  });
+
+  it("raises a fresh without-posting alert when a run posts and then goes quiet for the flag time again (BOS-4652)", async () => {
+    ctx = await setup();
+    const id = await ctx.ticket("Quiet again");
+    const run = await ctx.liveRun(id, 61);
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const [first] = await ctx.cards(`silent:${run.id}`);
+    await ctx.db.update(decisions).set({ createdAt: new Date(Date.now() - MIN) }).where(eq(decisions.id, first!.id));
+    await ctx.ticketChat.agentSays({ companyId: ctx.company.id, ticketId: id, agentId: ctx.worker.id, runId: run.id, text: "Status: halfway." });
+    await ctx.sweeps.run();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, first!.id)))[0]!.status).toBe("withdrawn");
+    // No alert while the post is recent, then quiet again for longer than the flag time.
+    expect(await ctx.cards(`silent:${run.id}`)).toHaveLength(0);
+    await ctx.db.update(runs).set({ lastPostAt: new Date(Date.now() - 61 * MIN) }).where(eq(runs.id, run.id));
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const fresh = await ctx.cards(`silent:${run.id}`);
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]!.id).not.toBe(first!.id);
+    expect(fresh[0]!.status).toBe("open");
+  });
 });
 
 describe("a review that ends without a verdict twice", () => {
@@ -145,6 +228,34 @@ describe("a review that ends without a verdict twice", () => {
     await ctx.sweeps.run();
     const [after] = await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.id, req!.id));
     expect(after!.reviewerAgentId).toBe(a.id);
+  });
+
+  // BOS-4603: the author resubmits while the ticket is still in review (another review still open, BOS-1958),
+  // so each ask reopens the same row in the same round. The runs that ended with the earlier asks' verdicts
+  // must not be counted as runs without a verdict for the next ask.
+  it("keeps the review for the next ask when the reviewer asked for changes in two earlier asks (BOS-4603)", async () => {
+    ctx = await setup();
+    const a = await ctx.hire("Reviewer A", { template: SENIOR_DEV_TEMPLATE });
+    await ctx.hire("Reviewer B", { template: SENIOR_DEV_TEMPLATE });
+    const id = await ctx.ticket("Reworked twice", { systemState: "review" });
+    const [req] = await ctx.db.insert(reviewRequests).values({ ticketId: id, kind: "code", reviewerAgentId: a.id, round: 1, status: "changes_requested", createdAt: new Date(Date.now() - 240 * MIN) }).returning();
+    const runAt = async (minsAgo: number) => {
+      const [run] = await ctx.db.insert(runs).values({ companyId: ctx.company.id, agentId: a.id, ticketId: id, startedAt: new Date(Date.now() - minsAgo * MIN + 60_000), endedAt: new Date(Date.now() - (minsAgo - 10) * MIN), outcome: "end_turn" }).returning();
+      await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: a.id, ticketId: id, reason: REVIEW_REASON, status: "launched", runId: run!.id, note: `- ${id} "Reworked twice": x`, createdAt: new Date(Date.now() - minsAgo * MIN + 120_000) });
+    };
+    // Ask 1: a run that ended with a changes_requested verdict; the author resubmits while still in review.
+    await runAt(180);
+    expect(await ctx.review.reAskChangesRequested(id, ctx.company.id)).toEqual(["Reviewer A"]);
+    // Ask 2: another run ends with changes_requested; the author resubmits again.
+    await runAt(120);
+    await ctx.db.update(reviewRequests).set({ status: "changes_requested", decidedAt: new Date() }).where(eq(reviewRequests.id, req!.id));
+    expect(await ctx.review.reAskChangesRequested(id, ctx.company.id)).toEqual(["Reviewer A"]);
+    // Ask 3 is open, still with Reviewer A, and the two earlier runs don't count against it.
+    expect((await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.id, req!.id)))[0]).toMatchObject({ status: "pending", round: 1, reviewerAgentId: a.id });
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { reviewsMoved: 0 } });
+    const [after] = await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.id, req!.id));
+    expect(after!.reviewerAgentId).toBe(a.id);
+    expect(await ctx.cards(`review-silent:${req!.id}`)).toHaveLength(0);
   });
 });
 

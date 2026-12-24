@@ -11,7 +11,7 @@ import { SessionManager } from "../src/session-manager.js";
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-steer-acp.mjs");
 
-async function run(mode: "none" | "injected" | "promptRequired" | "error", message: { steer?: boolean; interrupt?: boolean } = { steer: true }) {
+async function run(mode: "none" | "injected" | "promptRequired" | "error", message: { steer?: boolean; interrupt?: boolean } = { steer: true }, texts = ["Please wrap up."]) {
   const dump = path.join(mkdtempSync(path.join(tmpdir(), "bm-steer-")), "calls.jsonl");
   const events: RunnerEvent[] = [];
   let done!: () => void;
@@ -24,8 +24,8 @@ async function run(mode: "none" | "injected" | "promptRequired" | "error", messa
     resolveEnv: async () => ({ DUMP: dump, FAKE_STEER: mode }),
     emit: (e) => {
       events.push(e);
-      // The message arrives while the first turn (800 ms, starting just after run.started) is running.
-      if (e.type === "run.started") setTimeout(() => manager.handle({ type: "run.message", runId: "run-steer", text: "Please wrap up.", interrupt: message.interrupt ?? false, ...(message.steer === undefined ? {} : { steer: message.steer }) } as never), 300);
+      // The messages arrive while the first turn (800 ms, starting just after run.started) is running.
+      if (e.type === "run.started") setTimeout(() => texts.forEach((text) => manager.handle({ type: "run.message", runId: "run-steer", text, interrupt: message.interrupt ?? false, ...(message.steer === undefined ? {} : { steer: message.steer }) } as never)), 300);
       if (e.type === "run.ended") done();
     },
   });
@@ -60,6 +60,14 @@ describe("steering a message into a running turn (BOS-1016)", () => {
     expect(r.delivered).toHaveLength(1);
     expect(r.delivered[0]).not.toHaveProperty("steered");
     expect(r.ended).toMatchObject({ stopReason: "end_turn", error: null });
+  }, 30_000);
+
+  it("two long held messages go in one prompt and are each reported, so neither falls past the report's cut (BOS-3656)", async () => {
+    const texts = ["a".repeat(2500), "b".repeat(2500)];
+    const r = await run("none", {}, texts);
+    expect(r.calls.map((c) => c.method)).toEqual(["session/prompt", "session/prompt"]);
+    expect(r.calls[1]!.text).toBe(texts.join("\n\n"));
+    expect(r.delivered).toEqual(texts.map((text) => ({ kind: "message_delivered", text, fullLength: 2500 })));
   }, 30_000);
 
   it("a message without steer is queued even when the agent could steer (owner chat keeps its behaviour)", async () => {
