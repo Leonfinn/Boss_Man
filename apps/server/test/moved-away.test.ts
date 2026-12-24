@@ -81,6 +81,15 @@ describe("the mark the move guide writes", () => {
   });
 });
 
+describe("startup wiring", () => {
+  it("main.ts hands the mark check to the leader", () => {
+    const main = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../src/main.ts"), "utf8");
+    const start = main.indexOf("createLeader({");
+    expect(start).toBeGreaterThan(-1);
+    expect(main.slice(start, main.indexOf("\n});", start))).toContain("refuse: movedAwayReason,");
+  });
+});
+
 describe("health and readiness show why a server is on standby", () => {
   it("/api/health and /api/ready carry standbyReason", async () => {
     const { db } = await pg();
