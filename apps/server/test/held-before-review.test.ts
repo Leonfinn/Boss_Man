@@ -3,7 +3,7 @@
 // and the brief's blocked count leave it out, and its reviews open only when the hold lifts. Tickets an older server held
 // in Blocked move to Review with their hold kept (sweep step settleHeldBeforeReview). Runs the real app's scheduler.
 import { randomBytes } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -13,6 +13,7 @@ import { blockedSplit } from "../src/services/go-live-note.js";
 import { OVERLAP_HOLD_KIND, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
 import { returnHeldToReview } from "../src/services/overlap-return.js";
 import { restoreNoReviewerCard } from "../src/services/signoff.js";
+import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -31,7 +32,9 @@ async function setup() {
     const b = (await req("GET", `/api/projects/${project.id}/board`)).json() as { columns: Array<{ systemState: string; tickets: Card[] }> };
     return b.columns;
   };
-  return { ...built, db, close, co, dev, other, project, board };
+  // BOS-4470: only a real clash holds; here every shared file really clashes (the stand-in runner's trial merge).
+  const trial = await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
+  return { ...built, db, close, co, dev, other, project, board, trial };
 }
 
 beforeEach(async () => {
@@ -84,7 +87,9 @@ describe("held before review stays in Review (BOS-3884)", () => {
     const held = await row(b.id);
     expect(held.systemState).toBe("review");
     expect(held.reviewHeldAt).not.toBeNull();
-    expect(held.stateNote).toBe(`Held before review: waits for ${ref(a.number)} to merge (same files). It stays in Review; its reviews open after that.`);
+    // BOS-4470: the note names the one ticket and the first file the trial merge found clashing.
+    const file = (await row(b.id)).diffFiles![0]!;
+    expect(held.stateNote).toBe(`Held: clashes with ${ref(a.number)} in ${file}. It stays in Review; its reviews open after ${ref(a.number)} merges.`);
     // The hold itself is kept: its waits-on link (BOS-3568) and no review round.
     expect((await links(b.id)).map((l) => [l.blockerTicketId, l.until])).toEqual([[a.id, "merged"]]);
     expect(await reviews(b.id)).toEqual([]);
@@ -92,7 +97,7 @@ describe("held before review stays in Review (BOS-3884)", () => {
     // The Board: in Review, "Held · waits on APP-n (same files)", and not the owner's (no "no reviewer" card either).
     const review = (await ctx.board()).find((c) => c.systemState === "review")!;
     const card = review.tickets.find((t) => t.id === b.id)!;
-    expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: `waits on ${ref(a.number)} (same files)`, waitingOnOwner: false, noReviewer: false });
+    expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: `clashes with ${ref(a.number)} in ${file}`, waitingOnOwner: false, noReviewer: false });
     const anHourOn = new Date(Date.now() + 3_600_000);
     expect(await restoreNoReviewerCard(ctx.db, await row(b.id), anHourOn)).toBeNull();
 
@@ -139,7 +144,7 @@ describe("held before review stays in Review (BOS-3884)", () => {
     const woke = await unblocked(b.id);
     expect(woke).toHaveLength(1);
     expect(woke[0]!.agentId).toBe(ctx.dev.id);
-    expect(woke[0]!.note).toContain(`${ref(a.number)} is on main. Merge main if it clashes, then move this ticket to review`);
+    expect(woke[0]!.note).toContain(`${ref(a.number)} is on main. Merge main only if it clashes; if it doesn't, keep the head as it is`);
   });
 
   it("the Board's Blocked column and the brief's blocked count leave out held tickets", async () => {
@@ -201,6 +206,38 @@ describe("tickets an older server held in Blocked move to Review with their hold
 
     expect((await sweep()).moved).toBe(0);
     for (const t of [withLink, withCard, withDate]) expect((await row(t.id)).systemState).toBe("blocked");
+  });
+
+  it("BOS-4470: slow releases never hold up the step: each pass gets further, no release is started twice, and a finished one counts", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const held: string[] = [];
+    for (let i = 0; i < 6; i++) held.push((await heldTheOldWay(a.id)).id);
+    await ctx.db.update(tickets).set({ systemState: "review", reviewHeldAt: new Date() }).where(eq(tickets.title, "Held the old way"));
+    await ctx.db.update(tickets).set({ mergeCommit: "abc1234", mergedAt: new Date(), systemState: "done" }).where(eq(tickets.id, a.id));
+    const started: string[] = [];
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const release = async (id: string) => {
+      started.push(id);
+      await gate;
+      return ctx.scheduler.releaseIfUnblocked(id);
+    };
+    // The time is used up at once, so a pass that waited for its releases would never end here.
+    const passNow = () => settleHeldBeforeReview(ctx.db, release, undefined, { waitMs: 0 });
+
+    for (let i = 0; i < held.length; i++) {
+      expect(await passNow()).toEqual({ moved: 0, released: 0 });
+      expect(started).toHaveLength(i + 1);
+    }
+    expect(await passNow()).toEqual({ moved: 0, released: 0 });
+    expect([...started].sort()).toEqual([...held].sort());
+
+    open();
+    await vi.waitFor(async () => {
+      for (const id of held) expect((await row(id)).reviewHeldAt).toBeNull();
+    }, { timeout: 20_000 });
+    expect(started).toHaveLength(held.length);
   });
 
   it("a held ticket in Review whose hold lifted with no merge signal seen is released by the sweep", async () => {

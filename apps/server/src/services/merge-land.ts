@@ -15,6 +15,7 @@ import { record } from "./activity.js";
 import { leftLineSince, lineEvent, recordCancelled, type FailReason } from "./merge-line.js";
 import { recordFailedAttempt } from "./merge-failures.js";
 import { mainMoved } from "./merge-train.js";
+import { foldFromOpenCards } from "./ci-token-pause.js";
 import { clearProjectGateFaults, dueGateFaultProbes, noteGateFaultProbe } from "./gate-fault-hold.js";
 import { endHolds, openHold, releaseReadyHolds } from "./review-holds.js";
 import { carriedTitles } from "./merge-queue.js";
@@ -448,6 +449,9 @@ export async function gitRetryWait(ctx: Pick<ReviewCtx, "db" | "phases" | "beatN
 export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: string): Promise<string[]> {
   const { db, deps, landings, landingStale, now } = ctx;
   if (deps.isLeader && !deps.isLeader()) return [];
+  // BOS-4254: merge cards open for a push GitHub refused as the second account being suspended close into the one pause card, and
+  // their merges are held on it, before the holds are read. Only the sweep's and a merge's own pass (no ticket named) does this.
+  if (!ticketId) await foldFromOpenCards(db);
   const started = await releaseReadyHolds(db, (id) => this.startLanding(id, "Boss Man (what this merge waited on is merged and live)"), ticketId);
   // BOS-4262: probe each standing shared-gate-fault card that is due with one held ticket, a different one each time, so
   // one ticket's own refusal can't keep the merge queue paused and it resumes with no owner step.

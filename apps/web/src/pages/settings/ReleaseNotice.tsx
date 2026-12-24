@@ -117,8 +117,8 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
   const up = v.install?.updater ?? null;
   const watch = up?.watch ?? null;
   const running = !!up && RUNNING.has(up.stage);
-  // What the updater last did, until it is read: a finished install, a roll-back or a failure.
-  const finished = up && !running && up.stage !== "idle" && (up.report || up.error) && !(up.report?.acknowledged ?? false) ? up : null;
+  // What the updater last did, until it is read: a finished install, a roll-back, a failure, or an unread notice left while idle (BOS-4610).
+  const finished = up && !running && (up.report || up.error) && !(up.report?.acknowledged ?? false) ? up : null;
   return (
     <div data-testid="release-notice" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {v.available ? (

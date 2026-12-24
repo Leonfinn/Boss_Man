@@ -107,9 +107,11 @@ export function runnerEventsDays(raw: string | undefined): number {
  * Deletes quota samples older than `days` (default 30), a few thousand rows per statement so no
  * transaction runs long (BOS-4164). Keeps the newest sample per (funding_source_id, window) so
  * latest-reading readers (scheduler, watchdog, Funding card, Antigravity sign-in lapse check and
- * source-removal history guard) stay intact even for quiet accounts. All ongoing range readers
- * stay within 14 days (forecasting at most 7 days; limit-requeue at most 14 days; funding-figure
- * check 2 days), and weekly peaks are kept permanently in `funding_window_summaries`.
+ * source-removal history guard) stay intact even for quiet accounts. The range readers stay within
+ * 14 days (forecasting at most 7 days; limit-requeue at most 14 days; funding-figure check 2 days),
+ * except plan-share.ts, which learns a plan's normal rise from up to 30 days and works with fewer:
+ * fewer days kept only means fewer weeks to learn from. Weekly peaks are kept permanently in
+ * `funding_window_summaries`.
  * `stop` lets a demotion end the pass between batches.
  */
 export async function pruneQuotaSamples(
