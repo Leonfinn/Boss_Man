@@ -2032,20 +2032,19 @@ describe("rules judge: rules-judge rolling follow-ups (BOS-744)", () => {
     "echo / | parallel --halt echo perl -e 'unlink @ARGV'",
     "echo / | parallel --timeout echo perl -e 'unlink @ARGV'",
   ])("deny: xargs/parallel option value is not the program: %s", (cmd) => expect(judge(cmd).verdict).toBe("deny"));
-  it("reads long hostile input in linear time", () => {
-    const inputs = [
-      "cat `bash <<'E'` " + "x ".repeat(2000) + "\nrm -rf /etc\nE",
-      "cat x " + "`".repeat(3000) + " <<'A'\n" + "| tee ".repeat(500) + "\nA",
-      // The xargs/parallel option scan (BOS-744) reads each option word once: a long chain of unknown options stays linear.
-      "echo / | xargs " + "--unknown ".repeat(600) + "echo perl",
-      "echo / | parallel " + "-" + "z".repeat(3000) + " echo",
-      // An unclosed `((` run (BOS-4347 / BOS-4419): the arithmetic skip reads to the end once, not from every `((`.
-      "cat <<'A' " + "((".repeat(1500) + "\n" + "> >(".repeat(800) + "A",
-    ];
-    for (const cmd of inputs) {
-      expect(cmd.length).toBeLessThan(10_000);
-      expect(slowdown(judge, cmd), `${cmd.slice(0, 30)}…`).toBeLessThan(SLOWDOWN_LIMIT);
-    }
+  // One test per input (as BOS-4373 did for the nested -c shapes): the five slowdown reads together can pass the 5 s
+  // per-test timeout on a crowded GitHub run (BOS-4540). The limit and the ratio are unchanged.
+  it.each([
+    "cat `bash <<'E'` " + "x ".repeat(2000) + "\nrm -rf /etc\nE",
+    "cat x " + "`".repeat(3000) + " <<'A'\n" + "| tee ".repeat(500) + "\nA",
+    // The xargs/parallel option scan (BOS-744) reads each option word once: a long chain of unknown options stays linear.
+    "echo / | xargs " + "--unknown ".repeat(600) + "echo perl",
+    "echo / | parallel " + "-" + "z".repeat(3000) + " echo",
+    // An unclosed `((` run (BOS-4347 / BOS-4419): the arithmetic skip reads to the end once, not from every `((`.
+    "cat <<'A' " + "((".repeat(1500) + "\n" + "> >(".repeat(800) + "A",
+  ])("reads long hostile input in linear time: %s", (cmd) => {
+    expect(cmd.length).toBeLessThan(10_000);
+    expect(slowdown(judge, cmd), `${cmd.slice(0, 30)}…`).toBeLessThan(SLOWDOWN_LIMIT);
   });
 });
 
