@@ -1,9 +1,9 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, PortalShowVerdict, RecurSchedule } from "@boss-man/shared";
+import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule } from "@boss-man/shared";
 
-export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport };
+export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress };
 
 export class ApiError extends Error {
   constructor(
@@ -360,6 +360,8 @@ export type Ticket = {
   quotaHeldAgent?: boolean;
   /** In review with no agent able to review it, so the owner approves it on the ticket. */
   noReviewer?: boolean;
+  /** BOS-4017: its project has no code repo, so approving finishes the work rather than merging it. */
+  noRepo?: boolean;
   /** Who an open agent review waits on and why, e.g. "Sam is busy on BOS-7". */
   reviewWait?: string | null;
   /** BOS-1546: a merged ticket that only waits to go live, in plain words, and the owner's open update card if there is one. */
@@ -422,6 +424,8 @@ export type FundingSource = {
   /** A Google subscription only (BOS-3379): what Google's agy on the runner last said, and when. */
   signinState?: "signed_in" | "signed_out" | "unknown" | null;
   signinCheckedAt?: string | null;
+  /** Why the runner isn't starting Google's agy at all, whatever the sign-in state (BOS-4616). */
+  signinStopReason?: string | null;
 };
 /**
  * A run's tokens, all four kinds (BOS-3425). `total` is the sum of the four; a card's token figure is this total,
@@ -471,6 +475,12 @@ export type FundingStatus = {
   notRecorded?: { runs: number; tokens: TokenBreakdown };
   /** The last 7 days per company, biggest first; `tokens` is all four kinds (BOS-3425). */
   byCompany?: Array<{ companyId: string; name: string; runs: number; tokens: TokenBreakdown; costMicros: number }>;
+  /**
+   * Each company's part of the plan's own weekly reading (BOS-4674), per weekly limit. Figures are tenths of a point: the
+   * parts plus `outside` are `total`. "estimated": an old reading moved forward by the runs since. "reset": the week has
+   * reset since the reading. `learning`: too few readings yet to tell outside use from Boss Man's own.
+   */
+  weeklyShares?: Array<{ window: string; state: "read" | "estimated" | "reset"; readAt: string; resetsAt: string | null; total: number; parts: Array<{ companyId: string | null; name: string; share: number }>; outside: number; learning: boolean }>;
   /** The last 7 days by agent and by project: plan tokens (all four kinds), pay-as-you-go spend and share of the source's total. */
   whoUsedIt?: {
     days: number;
@@ -664,7 +674,9 @@ export type RoadmapFeature = {
   publicSummary: string | null;
   showPublicly: boolean;
   tickets: { total: number; done: number };
-  milestones: Array<{ id: string; title: string; targetDate: string | null; pinned: Horizon | null }>;
+  /** BOS-4379: ticket counts by stage, and a few words on what holds approved work; absent from an older server. */
+  progress?: FeatureProgress | null;
+  milestones: Array<{ id: string; title: string; targetDate: string | null; pinned: Horizon | null; progress?: FeatureProgress | null }>;
 };
 export type FeatureRoadmapCompany = { id: string; name: string; features: RoadmapFeature[] };
 

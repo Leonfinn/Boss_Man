@@ -93,6 +93,8 @@ describe("notify (R86)", () => {
     // BOS-1120: never the bare <root>/<agentId> folder, which can be a stale copy of an old ticket.
     expect(start.cwd).toBe(`/ws/agents/${c.alice.id}`);
     expect(start.prompt).toContain(`started in ${start.cwd}, which is not a copy of the repo`);
+    // BOS-4472: with no checkout and no ticket the run still gets a kept scratch, named by its agent.
+    expect(start.scratchId).toBe(c.alice.id);
   });
 
   // BOS-1120: whatever woke the run, one that has a ticket opens in that ticket's checkout with the same workspace as "assigned".
