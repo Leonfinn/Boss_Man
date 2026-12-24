@@ -16,7 +16,7 @@ describe("statusLineText", () => {
   it("shows why a merge waits for a place, with the blocker from the same reason", () => {
     const text = statusLineText({
       step: "waiting for a place in the merge queue (2 ahead)",
-      since: "2026-11-15T09:10:00Z",
+      since: new Date(Date.now() - 20 * 60_000).toISOString(),
       next: "It gets a place as soon as one frees; its check then starts by itself.",
       blocker: "Only a few restarted merges go at once after a server update.",
       message: "the server restarted during its merge, so it is starting again",

@@ -1167,6 +1167,25 @@ describe("merge train: why a ticket waits for a seat (BOS-4217)", () => {
     }
   });
 
+  it("passed members waiting on GitHub with no spare check place read as the cap, not full, at 1, 3 and 5 slots", () => {
+    for (const seats of [1, 3, 5]) {
+      const spare = { v: 99 };
+      const tr = new MergeTrain({ seats: () => seats, now: () => 0, unprovenCap: () => seats, spare: () => spare.v });
+      for (let i = 0; i < seats; i++) {
+        const id = `s${i}`;
+        tr.join(id, { priority: 1, place: i + 1 });
+        expect(tr.seated(id)).toBe(true);
+        prep(tr, id, i === 0 ? "main0" : `s${i - 1}1`, `${id}1`);
+        tr.passed(id);
+        tr.ciState(id, `${id}1`, "pending");
+      }
+      spare.v = 0;
+      tr.join("waiter", { priority: 1, place: seats + 1 });
+      expect(tr.seated("waiter")).toBe(false);
+      expect(tr.waitWhy()).toBe("cap");
+    }
+  });
+
   it("a free seat kept in by the unproven cap also reads as the cap", () => {
     const spare = { v: 0 };
     const tr = new MergeTrain({ seats: () => 3, now: () => 0, unprovenCap: () => 2, spare: () => spare.v });

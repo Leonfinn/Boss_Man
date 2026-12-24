@@ -517,8 +517,6 @@ export async function recordCancelled(db: Db, t: { id: string; companyId: string
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: MERGE_LINE_KIND, summary: summaryOf(e), detail: e as unknown as Record<string, unknown>, at: new Date() });
 }
 
-// BOS-4217: the seat-wait's own reason is part of the hold, so a wait that changes cause (cap → update hold → restart) is
-// a new hold row, not the same one kept open.
 /**
  * BOS-4171: true when the ticket's last merge-line "approved", "attempt" or "left" row is a stop by cancel_merge (a "left"
  * to cancelled) and nothing has started a merge since. Such a merge was stopped on purpose, not interrupted, so the sweep's
@@ -537,6 +535,8 @@ export async function lastAttemptCancelled(db: Db, ticketId: string): Promise<bo
   return e?.event === "left" && e.to === CANCELLED;
 }
 
+// BOS-4217: the seat-wait's own reason is part of the hold, so a wait that changes cause (cap → update hold → restart) is
+// a new hold row, not the same one kept open.
 const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>
   a.hold === b.hold &&
   a.why === b.why &&

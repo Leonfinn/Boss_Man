@@ -466,7 +466,7 @@ export class MergeTrain {
     const seats = Math.max(1, this.opts.seats());
     if (this.fix !== null) return "fix";
     if (this.seeding()) return "seeding";
-    if (this.members.length >= seats) return "full";
+    if (!this.seatFree()) return "full";
     if (this.members.some((m) => this.failedWaiting(m))) {
       if ([...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly)) return "none";
       return "failed_ahead";

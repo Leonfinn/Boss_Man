@@ -113,6 +113,13 @@ describe("priority watch: what counts as a next step", () => {
     expect(alarm!.text).toMatch(/\(2 of 4 places taken\)/);
   });
 
+  it("an interrupted hold is a deliberate restart wait, not a free place (BOS-4217)", () => {
+    const line = { event: "hold_started", hold: "train", why: "interrupted", at: ago(10 * MIN) };
+    const v = judge(facts({ state: "review", line, seatsFree: true, taken: 0, capacity: 3 }), NOW);
+    expect(v.alarms).toEqual([]);
+    expect(v.underWay.join(" ")).toContain("waiting to restart after the server update");
+  });
+
   it("registers its wake as one that is never dropped", () => {
     expect(WAKE_CLASS["priority watch"]).toBe("waiting");
   });
@@ -485,6 +492,34 @@ describe("priority watch: the sweep", () => {
     ctx.told.length = 0;
     await ctx.db.insert(runs).values({ companyId: ctx.company.id, ticketId: t.id, startedAt: ago(MIN) });
     expect(await ctx.watch.run(true)).toMatchObject({ told: 0, cleared: 1 });
+  });
+
+  it("BOS-4217: a cause change in a train wait keeps the wait's first start and alarm key, across more than six rows", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const t = await c.ticket("Urgent, seat wait");
+    await c.db.update(tickets).set({ urgent: true, systemState: "review", lastActivityAt: ago(30 * MIN) }).where(eq(tickets.id, t.id));
+    const m = (min: number) => new Date(NOW.getTime() - min * MIN);
+    const row = (event: string, at: Date, hold?: string, why?: string) =>
+      c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: MERGE_LINE_KIND, summary: event, detail: { event, ...(hold ? { hold } : {}), ...(why ? { why } : {}) }, at });
+    await row("hold_started", m(20), "train", "slots_full");
+    let prev = 20;
+    for (const [min, why] of [[17, "update_hold"], [14, "slots_full"], [11, "update_hold"], [8, "slots_full"]] as const) {
+      await row("hold_ended", new Date(m(prev).getTime() + 1), "train");
+      await row("hold_started", m(min), "train", why);
+      prev = min;
+    }
+    await row("hold_ended", new Date(m(prev).getTime() + 1), "train");
+    await row("hold_started", m(2), "train", "update_hold");
+    // The newest row is two minutes old, but the unbroken wait began twenty minutes ago: it alarms once.
+    expect(await c.watch.run(true)).toMatchObject({ told: 1 });
+    expect(c.told[0]!.note).toContain("for a place in the merge line");
+    // Another cause change does not restart the wait or wake the CEO again for the same key.
+    await row("hold_ended", new Date(m(1).getTime() + 1), "train");
+    await row("hold_started", new Date(m(1).getTime() + 2), "train", "slots_full");
+    c.advance(10 * MIN);
+    expect(await c.watch.run(true)).toMatchObject({ told: 0 });
+    expect(c.told).toHaveLength(1);
   });
 
   it("review -> blocked made by the merge (merged, waiting for go-live) raises nothing; the same move with no merge still alarms (BOS-1774)", async () => {
