@@ -3,14 +3,15 @@
 // name or address is never turned into a ticket. The cause was the Decisions screen's own linker; it now
 // uses the one shared builder (links.ts), so every card kind gets it, and the server works out refs with
 // the same whole-word rule.
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BoardTicket, Company, Decision } from "../src/api";
+import type { BoardTicket, ClosedNoticeCard, Company, Decision } from "../src/api";
+import { NeedsYou } from "../src/components/DashboardPanels";
 import { plainText } from "../src/components/MessageText";
 import { TicketOpenCards } from "../src/components/TicketOpenCards";
 import { linkPieces } from "../src/links";
 import { TicketCard } from "../src/pages/Board";
-import { Decisions } from "../src/pages/Decisions";
+import { AnsweredList, AnsweredRow, Decisions, answeredToCsv } from "../src/pages/Decisions";
 
 afterEach(() => {
   cleanup();
@@ -57,8 +58,19 @@ describe("the shared linker: a page name and a ticket number (BOS-4167)", () => 
     expect(linkPieces(text, ctx)).toContainEqual({ kind: "link", text: "wiki/" + COMPANY + "/engineering/architecture/cock-ups-answer-3-dec-2026", href: `#/wiki/${COMPANY}/engineering/architecture/cock-ups-answer-3-dec-2026` });
   });
 
-  it("still links a real, standalone ticket number", () => {
+  it("still links a real, standalone ticket number, including #BOS-12, a lower-case ref and a slash-separated list", () => {
     expect(linkPieces("Done in BOS-4167.", ctx)).toContainEqual({ kind: "link", text: "BOS-4167", href: "#/tickets/t4167" });
+    expect(linkPieces("See #BOS-4167.", ctx)).toContainEqual({ kind: "link", text: "BOS-4167", href: "#/tickets/t4167" });
+    expect(linkPieces("Done in bos-4167.", ctx)).toContainEqual({ kind: "link", text: "bos-4167", href: "#/tickets/t4167" });
+    const list = linkPieces("BOS-3455/BOS-4167", ctx).filter((p) => p.kind === "link");
+    expect(list).toEqual([
+      { kind: "link", text: "BOS-3455", href: "#/tickets/t3455" },
+      { kind: "link", text: "BOS-4167", href: "#/tickets/t4167" },
+    ]);
+  });
+
+  it("never turns a long number into a ticket reference", () => {
+    expect(linkPieces("The backup backup-20261224120000 failed. See BOS-4167.", ctx).filter((p) => p.kind === "link")).toEqual([{ kind: "link", text: "BOS-4167", href: "#/tickets/t4167" }]);
   });
 
   it("never turns a ticket number after a slash, dash or hash into a ticket link", () => {
@@ -206,5 +218,70 @@ describe("the ticket page's open-card box keeps the card's links (BOS-4167)", ()
     expect(screen.getByRole("link", { name: `wiki/${COMPANY}/${ARCH}` }).getAttribute("href")).toBe(`#/wiki/${COMPANY}/${ARCH}`);
     expect(screen.queryAllByRole("link", { name: /^BOS-\d+$/ })).toEqual([]);
     expect(container.querySelectorAll("a a")).toHaveLength(0);
+  });
+});
+
+describe("a card's page link reads as its title in every plain-text form (BOS-4167)", () => {
+  const linkedQuestion = `BOS-3455 "Where the 253 GB goes" is done. The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}).`;
+  const summary = { id: "d-done", companyId: COMPANY, question: linkedQuestion, status: "answered" as const, answer: "Got it", by: "owner" as const, byName: null, companyName: "App Co", note: null, at: "2026-12-11T17:00:00.000Z", askedAt: "2026-12-11T16:30:00.000Z", ticket: null };
+  const noMarkup = (text: string | null | undefined) => {
+    expect(text ?? "").not.toContain("](#/wiki/");
+    expect(text ?? "").not.toContain(COMPANY);
+    expect(text ?? "").toContain("Where the 253 GB goes");
+  };
+
+  it("the Answered row and its CSV show the page title, not the Markdown address", () => {
+    render(<AnsweredRow item={summary} />);
+    noMarkup(document.body.textContent);
+    const csv = answeredToCsv([summary]);
+    noMarkup(csv);
+  });
+
+  it("the take-back confirm names the card by its page title", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        String(url).includes("can-take-back")
+          ? new Response(JSON.stringify({ ids: ["d-done"] }), { status: 200, headers: { "content-type": "application/json" } })
+          : new Response(JSON.stringify({ items: [summary], next: null }), { status: 200, headers: { "content-type": "application/json" } }),
+      ),
+    );
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      const { container } = render(<AnsweredList companyId={COMPANY} />);
+      const details = container.querySelector("details")!;
+      details.open = true;
+      fireEvent(details, new Event("toggle"));
+      const button = await screen.findByRole("button", { name: "Take back this answer" });
+      fireEvent.click(button);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      noMarkup(confirm.mock.calls[0]![0]);
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("a card on 'Left your list recently' shows the page title", () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } })));
+    const now = Date.now();
+    const notice: ClosedNoticeCard = {
+      id: "a65d0309-1111-4111-8111-111111111111",
+      companyId: COMPANY,
+      question: linkedQuestion,
+      context: {},
+      notice: { why: "withdrawn", text: "Withdrawn by Boss Man.", at: new Date(now - 60_000).toISOString(), until: new Date(now + 3_600_000).toISOString() },
+    };
+    render(<Decisions decisions={[]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} closedNotices={[notice]} />);
+    noMarkup(screen.getByTestId("left-your-list").textContent);
+  });
+
+  it("the Dashboard title, tooltip and answer link's label show the page title", () => {
+    const d = decision({ about: [], question: `The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}).` });
+    render(<NeedsYou decisions={[d]} tally={{ open: 1, waiting: 0 }} />);
+    const title = document.querySelector(".dash-needs-title")!;
+    noMarkup(title.textContent);
+    noMarkup(title.getAttribute("title"));
+    const button = screen.getByRole("link", { name: /^Answer:/ });
+    noMarkup(button.getAttribute("aria-label"));
   });
 });

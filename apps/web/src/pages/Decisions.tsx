@@ -28,6 +28,7 @@ import { StartBlockBar, type StartBlock } from "../components/StartBlock";
 import { LoadError } from "../components/LoadError";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { GuideLink } from "../guide-links";
+import { plainText } from "../components/MessageText";
 import { linkContext, linkPieces } from "../links";
 
 // A card's note and own-word answer are kept in this browser as they are typed (BOS-637): a
@@ -389,8 +390,9 @@ function StepText({ text, refs, companyId, stored }: { text: string; refs?: Deci
  * A card's text with its links made clickable (BOS-4167): the same shared builder chat, Markdown and the wiki use
  * (links.ts), so a wiki page named on a card opens in one click and a ticket number inside a page address is never
  * turned into a ticket. It reads the card's own resolved tickets (`refs`), which keep the server's wording exactly,
- * and the company, so [[slug]] names a page in this company's wiki. The card's own text decides the page address,
- * not a title: a page Boss Man writes as "(page <slug>)" is linked to that slug, and an old card works the same.
+ * and the company, so [[slug]] names a page in this company's wiki. A new report card writes each page as a
+ * Markdown link carrying the page's stored address, so that link opens it. Old cards that still carry the plain
+ * "(page <slug>)" text are left as plain text; links are made when shown, never guessed into a slug (BOS-4167).
  */
 export function Linked({ text, refs, companyId }: { text: string; refs?: Decision["refs"]; /** The card's company, for page links. */ companyId?: string }) {
   const ctx = linkContext(companyId, refs ? Object.values(refs).find((t) => t.ref)?.ref.replace(/-\d+$/, "") : null, { tickets: refs ? Object.values(refs).map((t) => ({ id: t.ticketId, number: Number(t.ref.replace(/^.*-/, "")), prefix: t.ref.replace(/-\d+$/, "") })) : undefined });
@@ -1954,7 +1956,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                 {recheckCards.map((d) => (
                   <li key={d.id} id={`decision-${d.id}`} className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
                     <TicketRefs about={d.about} />
-                    <strong className="strip-title">{d.question.split("\n")[0]}</strong>
+                    <strong className="strip-title">{plainText(d.question.split("\n")[0] ?? "")}</strong>
                     <div style={{ fontSize: 13 }}>
                       Being re-checked by {d.rechecking!.by}
                       {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
@@ -1976,7 +1978,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                   <li key={d.id} id={`decision-${d.id}`} className={d.id === linkedId ? "linked" : undefined} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 8 }}>
                     <ProjectLabel d={d} />
                     <TicketRefs about={d.about} />
-                    <strong>{d.question.split("\n")[0]}</strong>
+                    <strong>{plainText(d.question.split("\n")[0] ?? "")}</strong>
                     {d.waiting ? <div className="muted" style={{ fontSize: 13 }}>{d.waiting}</div> : null}
                   </li>
                 ))}
@@ -1994,7 +1996,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 6 }}>
             {recentNotices.map((n) => (
               <li key={n.id} className="strip stack-narrow strip-cols" style={{ fontSize: 14 }}>
-                <RolledTitle text={n.question.split("\n")[0] ?? ""} /> <span className="muted strip-when">· {atTime(n.notice.at)}</span>
+                <RolledTitle text={plainText(n.question.split("\n")[0] ?? "")} /> <span className="muted strip-when">· {atTime(n.notice.at)}</span>
                 <div>{n.notice.text}</div>
                 {n.notice.newer && <a href={`#/decisions/${n.notice.newer.decisionId}`}>Open the newer card ›</a>}
               </li>
@@ -2096,7 +2098,7 @@ export function answeredSummary(rows: AnsweredItem[]): string | null {
 export function answeredToCsv(rows: AnsweredItem[]): string {
   return buildCsv(
     ["Answered at", "Company", "Ticket", "Question", "Answer", "Note", "Answered by", "Waited (minutes)"],
-    rows.map((i) => [i.at, i.companyName ?? "", i.ticket?.ref ?? "", i.question, i.status === "answered" ? i.answer ?? "" : "(withdrawn)", i.note ?? "", i.by === "owner" ? "owner" : i.by === "ceo" ? i.byName ?? "CEO" : i.by === "auto" ? "automatic" : "withdrawn", String(waitedMinutes(i) ?? "")]),
+    rows.map((i) => [i.at, i.companyName ?? "", i.ticket?.ref ?? "", plainText(i.question), i.status === "answered" ? i.answer ?? "" : "(withdrawn)", i.note ?? "", i.by === "owner" ? "owner" : i.by === "ceo" ? i.byName ?? "CEO" : i.by === "auto" ? "automatic" : "withdrawn", String(waitedMinutes(i) ?? "")]),
   );
 }
 
@@ -2208,7 +2210,7 @@ export function AnsweredList({ companyId, companies = [], linkedId }: { companyI
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opened, companyId, companies.join(","), takeBackKey]);
   const takeBack = async (i: AnsweredItem) => {
-    if (!window.confirm(`Take back your answer "${i.answer ?? ""}" on "${i.question.split("\n")[0]}"? The card goes back on your list unanswered, and the agent that asked is told to treat the answer as not given. It may already have acted on your answer.`)) return;
+    if (!window.confirm(`Take back your answer "${i.answer ?? ""}" on "${plainText(i.question.split("\n")[0] ?? "")}"? The card goes back on your list unanswered, and the agent that asked is told to treat the answer as not given. It may already have acted on your answer.`)) return;
     setTakingBack((t) => ({ ...t, [i.id]: true }));
     setTakeBackError(null);
     try {
@@ -2301,7 +2303,7 @@ export function AnsweredList({ companyId, companies = [], linkedId }: { companyI
 export function AnsweredRow({ item: i, pinned, canTakeBack, takingBack, onTakeBack }: { item: AnsweredItem; pinned?: boolean; canTakeBack?: boolean; takingBack?: boolean; onTakeBack?: () => void }) {
   return (
     <li id={`decision-${i.id}`} className={`strip stack-narrow strip-cols${pinned ? " linked" : ""}`} aria-current={pinned ? "true" : undefined} style={{ fontSize: 14 }} data-answered-row>
-      <RolledTitle text={i.question} />
+      <RolledTitle text={plainText(i.question)} />
       <div>
         {i.status === "answered" ? (
           <>
@@ -2391,7 +2393,7 @@ export function teamAlertLine(a: Pick<TeamAlert, "question" | "ownerLine">): str
  * The tag and "covered by a newer card ›" beside it say why it closed; the notice inside says the rest.
  */
 export function closedLineFor(n: Pick<ClosedNoticeCard, "question" | "notice">): string {
-  const head = (n.question.split("\n")[0] ?? "").trim();
+  const head = plainText(n.question.split("\n")[0] ?? "");
   const own = (/^.*?[.?!](?=\s|$)/.exec(head)?.[0] ?? head).replace(/\.$/, "");
   const day = new Date(n.notice.at).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
   return `${own} (closed ${day})`;
@@ -2421,7 +2423,7 @@ function ClosedGroup({ notices, advised }: { notices: ClosedNoticeCard[]; advise
           <li key={a.id} id={`closed-${a.id}`} data-closed-card>
             <details>
               <summary className={`covered-line${newer ? " wraps" : ""}`}>
-                <span className="tag grey">{verb}</span> {a.question.split("\n")[0]}{" "}
+                <span className="tag grey">{verb}</span> {plainText(a.question.split("\n")[0] ?? "")}{" "}
                 <span className="muted">
                   ·{" "}
                   {newer

@@ -150,12 +150,16 @@ function cardText(d: typeof decisions.$inferSelect): string {
  * A reference that matches nothing there is left out, so it stays plain text.
  * BOS-4167: the same whole-word rule as the web linker (links.ts): a number inside a page name or address
  * ("engineering/bos-3455-…", "#/wiki/<company>/bos-3455-…", "BOS-12-3") is part of that path, not a ticket, so the
- * card is never given the wrong ticket for it.
+ * card is never given the wrong ticket for it. A slash-separated list ("BOS-12/BOS-13") is read as both, and the
+ * number is capped at 9 digits like the old pattern so a long number elsewhere in a card can never reach the int4
+ * ticket-number query.
  */
-export const CARD_REF_PATTERN = /(?<![\w/\-#])([A-Za-z][A-Za-z0-9]*-)(\d+)(?![\w-])/g;
+export const CARD_REF_PATTERN = /(?<![\w/\-])(?<!\[\[)(?:[A-Za-z][A-Za-z0-9]*-\d{1,9})(?:\/(?:[A-Za-z][A-Za-z0-9]*-\d{1,9}))*(?![\w-]|\/[A-Za-z])/g;
+
+const refsIn = (text: string) => [...text.matchAll(CARD_REF_PATTERN)].flatMap((m) => m[0].split("/").map((r) => r.toUpperCase()));
 
 async function resolveRefs(db: Db, cards: Array<{ id: string; companyId: string; text: string }>) {
-  const wanted = cards.map((c) => ({ ...c, found: [...new Set([...c.text.matchAll(CARD_REF_PATTERN)].map((m) => `${m[1]!.toUpperCase()}${m[2]}`))] }));
+  const wanted = cards.map((c) => ({ ...c, found: [...new Set(refsIn(c.text))] }));
   const numbers = [...new Set(wanted.flatMap((w) => w.found.map((r) => Number(r.slice(r.lastIndexOf("-") + 1)))))];
   // lost on restart, harmless because it only lives for this one call
   const byCompany = new Map<string, Map<string, { ticketId: string; title: string; ref: string }>>();

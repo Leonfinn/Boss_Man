@@ -2,7 +2,7 @@
 // button (BOS-2853). The fences are read by the shared step parser (packages/shared/src/step-text.ts),
 // the same reading decision cards use, so a chat reply and a card show a command the same way.
 import { Fragment, type ReactNode } from "react";
-import { parseStep, type StepPiece } from "@boss-man/shared";
+import { linkWords, parseStep, type StepPiece } from "@boss-man/shared";
 import { linkPieces, type LinkContext } from "../links";
 import { CommandBlock } from "./CommandBlock";
 
@@ -58,9 +58,11 @@ export const previewText = (text: string) => piecesOf(text).map((p) => p.text).j
 export const plainText = (text: string) =>
   piecesOf(text)
     .map((p) =>
-      linkPieces(p.text, {})
-        .map((x) => (x.kind === "image" ? x.alt : x.text))
-        .join(""),
+      linkWords(
+        linkPieces(p.text, {})
+          .map((x) => (x.kind === "image" ? x.alt : x.text))
+          .join(""),
+      ),
     )
     .join("\n")
     .trim();

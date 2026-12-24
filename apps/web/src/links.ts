@@ -53,7 +53,7 @@ export function ticketHref(ref: string, ctx: LinkContext): string | null {
   if (!m) return null;
   const number = Number(m[2]);
   // A ticket in this screen's list already covers "this ticket" too, so one lookup is enough.
-  const known = ctx.tickets?.find((t) => t.number === number && (t.prefix ?? ctx.prefix ?? "T") === m[1]);
+  const known = ctx.tickets?.find((t) => t.number === number && (t.prefix ?? ctx.prefix ?? "T").toUpperCase() === m[1]!.toUpperCase());
   if (known) return `#/tickets/${known.id}`;
   return null;
 }
@@ -69,10 +69,12 @@ const IMG = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 // address are both written out, a bare in-app route, a page name in double brackets, and a
 // ticket reference. A bare route must start the text or follow whitespace, an opening bracket or
 // punctuation (not sit inside a URL or a word), and stops before whitespace or closing punctuation.
-// BOS-4167: a slash, dash or hash before a ticket reference, or one inside a path with a word or
-// digit before it, is a piece of a page name or address (engineering/bos-3455-…,
-// #/wiki/<company>/bos-3455-…), never a ticket; a standalone one still links.
-const REF_PATTERN = `(?<![\\w/\\-#])([A-Za-z][A-Za-z0-9]*-\\d+)(?![\\w-])`;
+// BOS-4167: a slash or dash before a ticket reference, or one inside a path with a word or digit
+// before it, is a piece of a page name or address (engineering/bos-3455-…,
+// #/wiki/<company>/bos-3455-…), never a ticket; a standalone one still links. A slash-separated
+// list ("BOS-12/BOS-13") is one match split into its references below, and a number is capped at 9
+// digits like the server's resolver.
+const REF_PATTERN = `(?<![\\w/\\-])(?<!\\[\\[)((?:[A-Za-z][A-Za-z0-9]*-\\d{1,9})(?:\\/(?:[A-Za-z][A-Za-z0-9]*-\\d{1,9}))*)(?![\\w-]|\\/[A-Za-z])`;
 const PATTERN = new RegExp(
   [
     `(!?)\\[([^\\]]*)\\]\\((/api/ticket-images/${IMG})\\)`,
@@ -138,13 +140,24 @@ export function linkPieces(text: string, ctx: LinkContext = {}): Piece[] {
       push({ kind: "link", text: shortSlug(page, ctx.companyId), href: wikiHref(page, ctx.companyId) });
       continue;
     }
-    const href = m[BARE] ?? (m[REF] ? ticketHref(m[REF], ctx) : null);
-    // A reference the screen can't place, or a bare route that is only "#/", is left as it was.
+    if (m[REF]) {
+      // One match may be a list like BOS-12/BOS-13: each reference links on its own, and any the
+      // screen cannot place stays plain text exactly as written.
+      m[REF].split("/").forEach((part, i) => {
+        if (i > 0) push({ kind: "text", text: "/" });
+        const refHref = ticketHref(part, ctx);
+        if (refHref) push({ kind: "link", text: part, href: refHref });
+        else push({ kind: "text", text: part });
+      });
+      continue;
+    }
+    const href = m[BARE];
+    // A bare route that is only "#/" is left as it was.
     if (!href || href === "#/") {
       push({ kind: "text", text: m[0] });
       continue;
     }
-    const label = m[BARE] ? (href.startsWith("#/tickets/") ? "task" : href.slice(2)) : m[REF]!;
+    const label = href.startsWith("#/tickets/") ? "task" : href.slice(2);
     push({ kind: "link", text: label, href });
   }
   push({ kind: "text", text: text.slice(at) });
