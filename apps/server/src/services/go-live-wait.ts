@@ -108,6 +108,16 @@ export async function commitIsLive(
   return serverContains(rec.live ?? (fallback && isSha(fallback) ? fallback : null), commit, order, rec.contains);
 }
 
+/**
+ * BOS-4512: whether an image other than the runners' (the launcher's) was built from `commit` or a later merge, given the
+ * commit it says it was built from. The same rule and merge order as commitIsLive's "runner" side; false when either commit
+ * can't be placed.
+ */
+export async function builtCommitIsLive(db: Db, companyId: string | null, built: string | null, commit: string | null | undefined): Promise<boolean> {
+  if (!built || !commit) return false;
+  return imageContains(built, commit, companyId ? await allMergeOrder(db, companyId) : []);
+}
+
 /** The go-live facts of a merged ticket that every reader needs (liveMarkedAt is required so no caller can forget it). */
 export type GoLiveTicket = { companyId: string; mergeCommit: string | null; touchesRunner: boolean | null; liveMarkedAt: Date | null; liveEvidence?: string | null; deploysNothing?: boolean | null };
 
@@ -122,6 +132,15 @@ export async function serverIsGoLive(db: Db, companyId: string): Promise<boolean
   // BOS-3461: stays on the oldest company whatever the owner chose to look after the server: this is about which
   // company's merges are Boss Man's own code going live, not about who gets the server's cards and alerts.
   return (await oldestCompany(db)) === companyId;
+}
+
+/**
+ * BOS-3680: the names of the company's projects (archived ones too: Projects lists them under "Archived"), which the
+ * owner-card lint reads so "Projects → X" must name a real project (R8). Every company, unlike `otherProducts`.
+ */
+export async function projectNames(db: Db, companyId: string): Promise<string[]> {
+  const ps = await db.select({ name: projects.name }).from(projects).where(eq(projects.companyId, companyId));
+  return [...new Set(ps.map((p) => p.name).filter((n) => !!n?.trim()))];
 }
 
 /**

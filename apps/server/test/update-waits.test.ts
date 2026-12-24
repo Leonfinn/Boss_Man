@@ -185,7 +185,7 @@ describe("activeWaits: one list for every screen", () => {
     const waits = await activeWaits(db, { landingSince: "2026-11-24T10:20:00.000Z", landingNames: ["BOS-2408"], drain: { runs: 0, runnerChecks: [quick("BOS-2456"), quick("BOS-2468")], workerChecks: [quick("BOS-2470")] } });
     expect(waits.map((w) => w.waitingOn)).toEqual([
       "running agents and checks to finish (2 quick checks: BOS-2456, BOS-2468. Not waited for: 1 quick check: BOS-2470 on a check worker)",
-      "a merge that is being pushed to main (BOS-2408)",
+      "a merge that is going into main (BOS-2408)",
     ]);
     // Without a landing, an empty drain says the swap is next; with the owner's force, no counts (it waits for none).
     expect((await activeWaits(db, { drain: { runs: 0, runnerChecks: [], workerChecks: [] } }))[0]!.waitingOn).toContain("nothing left; the swap happens on the next pass");

@@ -56,7 +56,7 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
         NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
         BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES | \
-        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_PENPOT_CONFIGURED)
+        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_PENPOT_CONFIGURED | BOSSMAN_REPORT_BACKUPS)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -359,6 +359,16 @@ host_extra_facts() {
   # the reporter now, so it is never the reporter's own sha). Run by hand with no deployer, there is nothing to
   # compare with: empty, which the server reads as "unknown", not as "behind".
   out+="$sep\"deployer\": {\"scriptSha\": $(jstr "${BOSSMAN_REPORT_DEPLOYER_SHA:-}"), \"repoSha\": $(jstr "$(file_sha256 "$REPO/scripts/host-deployer.sh")")}"
+  # --- BOS-4512: the commit the running launcher image was built from. The image carries it as the label
+  # org.opencontainers.image.revision (set at build from BOSSMAN_COMMIT, and by the publish workflow), and a container made from
+  # an image carries its labels. Only the boss-man project's launcher counts (the one update-runner.sh rebuilds), so a second
+  # install's never does, nor the staging stack's (label boss-man.stack). Empty when no launcher is running or its image has no
+  # label: the server then leaves a by-hand update's launcher step to the owner.
+  local lstack lrev lcommit=""
+  while read -r lstack lrev; do
+    if [[ $lstack == - && $lrev =~ ^[0-9a-f]{40}$ ]]; then lcommit=$lrev; break; fi
+  done <<<"$(docker_read ps --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=launcher --format '{{or (.Label "boss-man.stack") "-"}} {{or (.Label "org.opencontainers.image.revision") "-"}}')"
+  out+="$sep\"launcher\": {\"imageCommit\": $(jstr "$lcommit")}"
   # --- addresses and ports
   local addrs="" asep="" a n=0 ports="" psep="" k v
   while IFS= read -r a; do
@@ -542,6 +552,18 @@ host_extra_facts() {
     [[ -n $vol_s ]] && dparts+="${dparts:+, }\"volumes\": {\"size\": $vol_s, \"reclaimable\": ${vol_r:-0}}"
     [[ -n $con_s ]] && dparts+="${dparts:+, }\"containers\": {\"size\": $con_s, \"reclaimable\": ${con_r:-0}}"
     out+="$sep\"docker\": {$dparts}"
+  fi
+  # --- BOS-4053: database backup folder sizes (bossman-*, rebuild-* and daily/daily-*) and the size limit in use (0 = off),
+  # as prune-backups.sh --facts prints them: seven integers. Root hands them over in BOSSMAN_REPORT_BACKUPS so even a private
+  # backup folder reports when the reporter runs as nobody ("none": it had no figures, so leave them out); only by hand is the
+  # checkout's own script asked. Both look for the folders where the clean-up does. Bytes and file counts only (no paths or file names).
+  local bk="${BOSSMAN_REPORT_BACKUPS:-}" bk_dir="${BOSSMAN_BACKUP_DIR:-$D/..}"
+  [[ $bk_dir == /* ]] || bk_dir="$REPO/$bk_dir" # a relative path in .env starts at the checkout, as Compose reads it
+  if [[ -z $bk && -d $bk_dir && -r $bk_dir && -f $REPO/scripts/prune-backups.sh ]]; then
+    bk="$(BOSSMAN_CHECKOUT="$REPO" BOSSMAN_BACKUP_DIR="$bk_dir" bash "$REPO/scripts/prune-backups.sh" --facts 2>/dev/null </dev/null)" || bk=""
+  fi
+  if [[ $bk =~ ^([0-9]+):([0-9]+):([0-9]+):([0-9]+):([0-9]+):([0-9]+):([0-9]+)$ ]]; then
+    out+="$sep\"backups\": {\"totalBytes\": $((BASH_REMATCH[1] + BASH_REMATCH[3] + BASH_REMATCH[5])), \"limitBytes\": ${BASH_REMATCH[7]}, \"bossman\": {\"bytes\": ${BASH_REMATCH[1]}, \"files\": ${BASH_REMATCH[2]}}, \"rebuild\": {\"bytes\": ${BASH_REMATCH[3]}, \"files\": ${BASH_REMATCH[4]}}, \"daily\": {\"bytes\": ${BASH_REMATCH[5]}, \"files\": ${BASH_REMATCH[6]}}}"
   fi
   # --- read-only checks (DR-024), chosen by name from this fixed list
   # BOS-986: container_status counts only containers that are not running AND are meant to be. A one-shot setup or

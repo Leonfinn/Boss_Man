@@ -57,6 +57,7 @@ describe("OWNER_ONLY_ANSWER_TYPES", () => {
     "rule_proposal",
     "run_time_limit",
     "self_deploy",
+    "skill_removal",
     "standing_rules",
     "team_plan",
     "ticket_cap",

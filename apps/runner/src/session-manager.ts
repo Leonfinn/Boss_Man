@@ -4,14 +4,14 @@
 // and cost is reported as deltas (R34).
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv } from "./command-env.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
@@ -22,11 +22,13 @@ import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
 import { addonList, checkAddons } from "./addons.js";
+import { AGY_SERVER_ENV_NAME, hideAgyToken, newAgyServerToken } from "./agy-server-check.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { MessageBlocks } from "./message-blocks.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
-import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
+import { gitAuthorEnv, isClone,RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 import { PlainGitError } from "./git-config-guard.js";
+import { storeEnv } from "./store.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
 
@@ -772,6 +774,15 @@ export class SessionManager {
     }
   }
 
+  /**
+   * The agents that have a run live now, or one still in setup after run.start (the agent history clean-up skips their homes,
+   * BOS-3475: a starting run is about to reopen its session, so its transcript must not go). A run is in `startingAgents` from
+   * run.start until start() settles, and in `runs` from before start() settles until it ends, so there is no gap.
+   */
+  liveAgentIds(): string[] {
+    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...this.startingAgents.values()])];
+  }
+
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
   activeSessionIds(): string[] {
     return [...this.runs.values()].flatMap((r) => (r.sessionId ? [r.sessionId] : []));
@@ -825,6 +836,8 @@ export class SessionManager {
   }
 
   private starting = new Set<string>();
+  /** BOS-3475: run id -> agent id of each run between run.start and the end of its setup (see liveAgentIds). */
+  private startingAgents = new Map<string, string>();
   private cancelledEarly = new Set<string>();
   /** BOS-4404: the setup step each starting run is on, and its repeat timer, until run.started or its end. */
   private setupSteps = new Map<string, { step: RunSetupStep; timer: ReturnType<typeof setInterval> }>();
@@ -875,8 +888,10 @@ export class SessionManager {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
+        this.startingAgents.set(command.runId, command.agentId);
         void this.start(command).finally(() => {
           this.starting.delete(command.runId);
+          this.startingAgents.delete(command.runId);
           this.setupDone(command.runId);
         });
         return;
@@ -932,7 +947,7 @@ export class SessionManager {
         return;
       case "workspace.release":
         void this.opts.workspaces
-          ?.release({ projectId: command.projectId, ticketId: command.ticketId })
+          ?.release({ projectId: command.projectId, ticketId: command.ticketId }, { keepScratch: command.keepScratch })
           .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${command.ticketId}: ${String((err as Error)?.message ?? err)}` }));
         return;
       case "workspace.file": {
@@ -966,11 +981,13 @@ export class SessionManager {
         const spec = { projectId: command.projectId, ticketId: command.ticketId };
         const ws = this.opts.workspaces;
         // A base diff with a default branch needs origin fetched: the merge secrets give that fetch its credential.
+        // BOS-4656: a later page of a review diff carries the base and head page 1 used, so the runner diffs that exact pair.
+        const pin = command.pinnedBase && command.pinnedHead ? { baseCommit: command.pinnedBase, head: command.pinnedHead } : undefined;
         const work = command.range === "last_turn"
           ? ws.lastTurnDiff(spec)
           : command.baseRef
-            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets))
-            : ws.diff(spec);
+            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets, pin))
+            : ws.diff(spec, undefined, undefined, {}, pin);
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
           (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err) }),
@@ -1015,6 +1032,22 @@ export class SessionManager {
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
           .then((secrets) => ws.mergeLineConflicts({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.branches, secrets))
+          .then(
+            (data) => reply(command.requestId, { ok: true, data }),
+            (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+          );
+        return;
+      }
+      case "workspace.trialMerge": {
+        // BOS-4470: the read-only trial merge the same-files hold asks before it holds anything.
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
+          .then((secrets) => ws.trialMerge(command.projectId, command.target, command.items, command.fetch, secrets))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1317,7 +1350,8 @@ export class SessionManager {
       if (cmd.holdProjectInstructions) Object.assign(env, HELD_PROJECT_INSTRUCTIONS_OPENCODE_ENV);
     }
     // BOS-3379: Google's agy never updates itself; a new version is a reviewed change to agy-pin.ts.
-    if (cmd.agentKind === "antigravity") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+    // BOS-4616: and its local server answers only a caller with this run's own token. Both after the secrets, so none overrides them.
+    if (cmd.agentKind === "antigravity") Object.assign(env, { AGY_CLI_DISABLE_AUTO_UPDATE: "true", [AGY_SERVER_ENV_NAME]: newAgyServerToken() });
     if (this.opts.coordDir) Object.assign(env, checkQueueEnv(this.opts.coordDir, base.BOSSMAN_CHECK_SLOT));
     // Kept scratch (BOS-592): proofs and check logs that /tmp loses on every restart. Made here so a command
     // that only wants to write into it never has to, and reported as a warning when it can't be made.
@@ -1334,8 +1368,11 @@ export class SessionManager {
       try {
         mkdirSync(dir, { recursive: true });
         env.BOSSMAN_SCRATCH = dir;
+        // The sweep ages a scratch folder by its own mtime, so a run starting on it keeps it.
+        const now = new Date();
+        utimesSync(dir, now, now);
       } catch (err) {
-        this.opts.log?.(`couldn't make the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
+        this.opts.log?.(`couldn't make or refresh the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
       }
     } else if (!cmd.workspace && cmd.scratchId && typeof this.opts.workspaces?.openNoCheckoutScratch === "function") {
       // BOS-4472: a run with no checkout (a no-repo ticket, or no ticket) had no BOSSMAN_SCRATCH at all, and the fence refuses /tmp.
@@ -1405,7 +1442,7 @@ export class SessionManager {
     if (fence.pnpmStore) {
       // pnpm keeps the store's location in HOME's config; without this it starts a new store in the worktree.
       mkdirSync(fence.pnpmStore, { recursive: true });
-      env.npm_config_store_dir = fence.pnpmStore;
+      Object.assign(env, storeEnv(fence.pnpmStore));
       readWrite.push(fence.pnpmStore);
     }
     // The ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): the agent writes its proofs and logs there, and
@@ -1634,8 +1671,19 @@ export class SessionManager {
       mkdirSync(cmd.cwd, { recursive: true });
       if (cmd.agentKind === "antigravity") {
         const agy = this.opts.antigravity;
-        if (!agy?.installed()) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
+        if (!agy || (!agy.installed() && !agy.updateDue())) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
         bin = agy.binPath();
+        // BOS-4616: before the sign-in is copied anywhere, this agy must be known to keep other programs out of its local server.
+        const blocked = await agy.blocked(AGY_RUN_STOPPED);
+        if (this.cancelledEarly.delete(cmd.runId)) {
+          dropSkills();
+          emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
+          return;
+        }
+        if (blocked) {
+          agy.reportStop(); // before run.ended, so the server holds the put-back work with the reason instead of starting it again
+          throw new Error(blocked);
+        }
         agyDir = agy.runDir(cmd.runId);
         // agy reads its tool servers from its own config file, not from session/new (it advertises no MCP capability).
         const set = agy.launch(agyDir, antigravityServers(this.opts.mcpUrl, cmd, secrets, (m) => emit({ type: "runner.log", level: "warn", message: m })));
@@ -1751,7 +1799,7 @@ export class SessionManager {
     }
     let stderr = "";
     child.stderr?.on("data", (d) => {
-      stderr = (stderr + String(d)).slice(-4000);
+      stderr = hideAgyToken(stderr + String(d), env).slice(-4000);
     });
 
     const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
@@ -2045,7 +2093,7 @@ export class SessionManager {
         let pre = await mcpPreflight(this.opts.mcpUrl, cmd.mcpToken, { budgetMs, ...tuning });
         if (pre.ok || !this.runs.has(cmd.runId)) return pre;
         emit({ type: "runner.log", level: "warn", message: `mcp-preflight: Boss Man tools unreachable for run ${cmd.runId} after ${pre.attempts} tries over ${Math.round(pre.waitedMs / 1000)}s (${pre.lastError}); retrying once.` });
-        emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: "Boss Man tools didn't load, retrying." } });
+        emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: TOOLS_RETRY_NOTICE } });
         pre = await mcpPreflight(this.opts.mcpUrl, cmd.mcpToken, { budgetMs, ...tuning });
         if (!pre.ok) emit({ type: "runner.log", level: "error", message: `mcp-preflight: Boss Man tools still unreachable for run ${cmd.runId} (${pre.lastError}).` });
         return pre;
@@ -2054,7 +2102,7 @@ export class SessionManager {
         // An older server that doesn't send mcpRequired: wait, then start the turn anyway, saying so.
         const pre = await waitForBossMan(this.opts.mcpPreflightMs, this.opts.mcpPreflightTuning);
         if (!this.runs.has(cmd.runId)) return;
-        if (!pre.ok) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: "Boss Man tools could not be reached after a retry; this turn may run without them." } });
+        if (!pre.ok) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: TOOLS_UNREACHABLE_NOTICE } });
       }
       // agy advertises no MCP capability: its tool servers are in its own config file, written before it started (BOS-3379).
       const supported = cmd.agentKind === "antigravity" ? { http: true } : (init.agentCapabilities as { mcpCapabilities?: Record<string, boolean | undefined> } | undefined)?.mcpCapabilities;
@@ -2154,6 +2202,16 @@ export class SessionManager {
         return { ...(fresh as { sessionId: string; configOptions?: unknown[] | null }), resumed: false };
       };
       const session = await this.setupStep(cmd.runId, "session open", openSession);
+      // BOS-4616: agy's local server is up now and nothing has been asked of it yet. It must refuse a caller without the token.
+      if (cmd.agentKind === "antigravity") {
+        const open = await this.setupStep(cmd.runId, "session open", () => this.opts.antigravity!.checkRun(child.pid!, agyDir!, () => this.runs.has(cmd.runId)));
+        if (!this.runs.has(cmd.runId)) return;
+        if (open) {
+          killGroup(child, 0, mark); // at once: finish() gives a well-behaved agent 5 s, and this one is answering strangers
+          finish(null, open);
+          return;
+        }
+      }
       // Claude Code has read the file by now. Production runs are unfenced and share one user, so don't leave the token readable for the whole run (BOS-553 review).
       if (cmd.agentKind === "claude") dropMcp();
       state.sessionId = session.sessionId;
@@ -2255,10 +2313,12 @@ export class SessionManager {
       await checkpoint("after a turn");
       // Messages that arrived during the turn continue the same session (R37).
       while (state.queued.length && this.runs.has(cmd.runId)) {
-        const text = state.queued.splice(0).join("\n\n");
+        const held = state.queued.splice(0);
+        const text = held.join("\n\n");
         // The step shown on the ticket's feed is short (the full text is in the conversation anyway),
         // but a long owner message should still be recognisable rather than cut after a couple of lines.
-        emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length } });
+        // One report per message (BOS-3656): a joined one is cut, and the chat would answer a message past the cut again.
+        for (const m of held) emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: m.slice(0, 4000), fullLength: m.length } });
         message.split();
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
         turnEnded();
@@ -2269,7 +2329,7 @@ export class SessionManager {
     } catch (err) {
       // A dying agent shows first as "ACP connection closed"; wait briefly so its exit message (with stderr) is reported instead.
       if (child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 2000));
-      let message = String((err as Error)?.message ?? err);
+      let message = hideAgyToken(String((err as Error)?.message ?? err), env);
       if (cmd.agentKind === "antigravity") {
         // BOS-3379: any failure of a Google run gets a fresh reading at once (a used-up window or a lapsed sign-in
         // shows there; what agy says when a window runs out was never seen). agy's -32000 "Authentication required"

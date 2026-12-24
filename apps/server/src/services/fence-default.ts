@@ -17,6 +17,7 @@ import { FENCE_OFF_CONSEQUENCE, platformFingerprint, type SandboxReport } from "
 import type { Db } from "../db/client.js";
 import { companies, decisions, notifications, runners } from "../db/schema.js";
 import { record } from "./activity.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 
 export const FENCE_TO_WATCH = "Switch to Watch";
 export const FENCE_KEEP_OFF = "Keep Off";
@@ -162,6 +163,7 @@ export async function closeFenceUnavailableCard(db: Db, companyId: string, now: 
     .returning({ id: decisions.id });
   for (const r of open) await db.update(notifications).set({ readAt: now }).where(and(eq(notifications.decisionId, r.id), isNull(notifications.readAt)));
   await db.update(decisions).set({ dedupeKey: null }).where(eq(decisions.dedupeKey, key));
+  for (const r of open) await notifyCeoPlansCardClosed(db, companyId, r.id, { how: "closed by Boss Man", detail: note });
   return open.length;
 }
 
@@ -194,13 +196,15 @@ export async function applyFenceAnswer(db: Db, companyId: string, answer: string
  * rather than through its helper.)
  */
 export async function closeFenceCard(db: Db, companyId: string, now: Date) {
-  const withdrawn = { by: "system", note: "The owner chose the fence mode in Settings.", at: now.toISOString() };
+  const note = "The owner chose the fence mode in Settings.";
+  const withdrawn = { by: "system", note, at: now.toISOString() };
   const rows = await db
     .update(decisions)
     .set({ status: "withdrawn", answeredAt: now, context: sql`${decisions.context} || ${JSON.stringify({ withdrawn })}::jsonb` })
     .where(and(eq(decisions.dedupeKey, fenceCardKey(companyId)), eq(decisions.status, "open")))
     .returning({ id: decisions.id });
   for (const r of rows) await db.update(notifications).set({ readAt: now }).where(and(eq(notifications.decisionId, r.id), isNull(notifications.readAt)));
+  for (const r of rows) await notifyCeoPlansCardClosed(db, companyId, r.id, { how: "closed by Boss Man", detail: note });
 }
 
 // ---------- The network guard and the owner's choices (DR-049 point 1, BOS-938) ----------
@@ -264,6 +268,7 @@ export async function closeGuardCard(db: Db, companyId: string, now: Date, note:
     .returning({ id: decisions.id });
   for (const r of open) await db.update(notifications).set({ readAt: now }).where(and(eq(notifications.decisionId, r.id), isNull(notifications.readAt)));
   await db.update(decisions).set({ dedupeKey: null }).where(eq(decisions.dedupeKey, key));
+  for (const r of open) await notifyCeoPlansCardClosed(db, companyId, r.id, { how: "closed by Boss Man", detail: note });
   return open.length;
 }
 

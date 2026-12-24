@@ -265,6 +265,23 @@ describe("after-merge criteria", () => {
     expect(note).toMatch(/approve with the after-merge ones still unreported/);
   });
 
+  // BOS-4604: the BOS-4576 note gave "1 pass" for a before-merge criterion and restated the after-merge one's
+  // words in the same sentence. At the move to review that sentence must not record the after-merge one as passed.
+  it("a numbered pass does not record a shared-words after-merge criterion as passed at the move to review", async () => {
+    const C1 = "The start and end of the trial, runner build, drain and swap can each be read after an update: a test shows any new record, and the ticket says where to read each of the four";
+    const C2 = { text: "On the next real server update with a runner update, the minutes spent in trial, runner build, drain and swap are written on this ticket", after: "merge" as const };
+    const NOTE = "1 pass: start, end and minutes of trial, runner build, drain and swap are kept on the update's record; new tests pass and the ticket says where to read each. 2 is checked after merge, on the next real server and runner update.";
+    const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [C1, C2] });
+    const c = await ctx.agent(ctx.dev.id);
+    const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: NOTE } });
+    expect(textOf(r)).toContain("is now review");
+    const row = await ctx.row(t.id);
+    expect(readVerdicts([C1, C2], row.stateNote).map((v) => v.verdict)).toEqual(["pass", null]);
+    const note = (await ctx.db.select().from(wakes)).filter((w) => w.agentId === ctx.co.ceo.id && w.reason === "review requested").at(-1)?.note ?? "";
+    expect(note).toContain(`[pass] ${C1}`);
+    expect(note).toContain(`[not reported] ${C2.text}`);
+  });
+
   it("still refuses review while a before-merge criterion is unreported", async () => {
     const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, LIVE] });
     const c = await ctx.agent(ctx.dev.id);
