@@ -1,1 +1,0 @@
-ALTER TABLE "wiki_pages" ADD COLUMN "company_lessons" jsonb DEFAULT '[]'::jsonb NOT NULL;
