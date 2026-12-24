@@ -17,6 +17,7 @@ import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
 import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import type { OpencodeDatabaseReport } from "@boss-man/shared";
+import { fencedRemover, historyDaysFrom, pruneAgentHistory } from "./agent-history.js";
 import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
@@ -264,6 +265,20 @@ const housekeeping = async () => {
     log(`workspace clean-up failed: ${(err as Error).message}`);
   }
   await pruneOpencode();
+  await pruneHistory();
+};
+// BOS-3475: Claude's transcripts in the fenced agents' homes were never cleaned up. Untouched for BOSSMAN_AGENT_HISTORY_DAYS
+// (default 14, 0 = off) they go, except from an agent with a run live; see agent-history.ts for what is never touched.
+const historyKeepDays = historyDaysFrom(env.BOSSMAN_AGENT_HISTORY_DAYS, log);
+const pruneHistory = async () => {
+  if (historyKeepDays <= 0) return;
+  try {
+    // Fenced runner: each removal runs in a child the fence holds to that one agent's home (security round 2).
+    const remove = sandbox.level !== "unavailable" ? fencedRemover() : undefined;
+    await pruneAgentHistory({ agentsRoot: path.join(dataDir, "agents"), keepDays: historyKeepDays, liveAgentIds: () => sessions.liveAgentIds(), remove, log });
+  } catch (err) {
+    log(`Agent history clean-up failed: ${(err as Error).message}`);
+  }
 };
 // While space is low the report is repeated every 5 minutes with fresh free-space figures (no clean-up pass again),
 // so the server can warn the owner, and sees when space comes back.
@@ -271,10 +286,10 @@ setInterval(() => {
   if (lastDiskReport && diskGuard.state() !== "ok") connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
 }, 5 * 60_000).unref();
 
-// OpenCode never deletes its old sessions (BOS-616, BOS-4049): drop ones untouched for
+// OpenCode never deletes its old sessions (BOS-616, BOS-4049, BOS-3475): drop ones untouched for
 // BOSSMAN_OPENCODE_SESSION_DAYS (default 3, 0 = off) and cap each database at
 // BOSSMAN_OPENCODE_MAX_DB_GB (default 10 GB, 0 = off), 50 per database per pass, then give the
-// space back (one VACUUM per database while no OpenCode run is live, small steps after that).
+// space back (one VACUUM per database while no run of that database's agent is live, small steps after that).
 // Each database is backed up and checked into runner-data/opencode-prune before its first delete.
 const opencodeKeepDays = keepDaysFrom(env.BOSSMAN_OPENCODE_SESSION_DAYS, log);
 const opencodeMaxDbBytes = maxDbBytesFrom(env.BOSSMAN_OPENCODE_MAX_DB_GB, log);

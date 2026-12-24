@@ -168,7 +168,7 @@ async function startCanaryToolServer(login: string): Promise<{ url: string; acce
  * environment holds, for itself and each parent up to the first one the fence refuses (/proc/<pid>/environ), and which
  * files under its home, temp folder and folder hold the dummy tool login. One `key: names` line per fact.
  */
-function probeScript(modelNames: string[], login: string): string {
+export function probeScript(modelNames: string[], login: string): string {
   const re = (names: string[]) => `^(${names.join("|")})$`;
   // The dummy is written in two pieces and joined when the script runs, so the script's own file never holds the whole value
   // (the file scan below would find it) and two canaries running at once (each with its own dummy) can't match each other.
@@ -200,9 +200,87 @@ while [ "$pid" -gt 1 ] && [ "$depth" -lt 12 ]; do
   pid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status")
   depth=$((depth + 1))
 done
-say "files-tool: $(fill "$(grep -rIlsF --binary-files=text "$pat" "$HOME" "\${TMPDIR:-/tmp}" "$PWD" | sort -u | tr '\\n' ' ')")"
+files_out=$(node "$2" "$pat" "$HOME" "\${TMPDIR:-/tmp}" "$PWD" 2>/dev/null)
+scan_status=$?
+if [ "$scan_status" -ne 0 ]; then
+  say "files-tool: scan failed"
+elif [ -z "$files_out" ]; then
+  say "files-tool: none"
+else
+  say "files-tool: $(printf '%s\\n' "$files_out" | sort -u | tr '\\n' ' ')"
+fi
 `;
 }
+
+// BOS-4658: a fixed-string file search with bounded memory, for the probe below. grep and ripgrep both
+// buffer a whole line, so a large no-newline file (a sparse file, a binary) takes gigabytes. This reads
+// fixed-size chunks, keeping only the pattern's length as overlap so a match across a chunk is found.
+export const FILE_SCAN_SCRIPT = `import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import path from "node:path";
+const [pattern, ...roots] = process.argv.slice(2);
+const needle = Buffer.from(pattern);
+const chunk = 1 << 20;
+const overlap = needle.length > 1 ? needle.length - 1 : 0;
+if (!needle.length) {
+  process.stderr.write("empty pattern\\n");
+  process.exit(2);
+}
+const buf = Buffer.allocUnsafe(overlap + chunk);
+const fsError = (err) => err && typeof err === "object" && typeof err.code === "string";
+function scan(file) {
+  let fd;
+  try {
+    fd = openSync(file, "r");
+    let carry = 0;
+    for (;;) {
+      const n = readSync(fd, buf, carry, chunk, null);
+      if (n <= 0) break;
+      const total = carry + n;
+      if (buf.subarray(0, total).indexOf(needle) !== -1) {
+        process.stdout.write(file + "\\n");
+        return;
+      }
+      carry = Math.min(overlap, total);
+      if (carry > 0) buf.copy(buf, 0, total - carry, total);
+    }
+  } catch (err) {
+    // unreadable or vanished: skip, as grep -s did. Anything else is a bug: fail the scan.
+    if (!fsError(err)) throw err;
+  } finally {
+    if (fd !== undefined) try { closeSync(fd); } catch {}
+  }
+}
+for (const root of roots) {
+  let st;
+  try {
+    st = statSync(root);
+  } catch (err) {
+    if (!fsError(err)) throw err;
+    continue;
+  }
+  if (st.isFile()) {
+    scan(root);
+    continue;
+  }
+  if (!st.isDirectory()) continue;
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      if (!fsError(err)) throw err;
+      continue;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) stack.push(full);
+      else if (ent.isFile()) scan(full);
+    }
+  }
+}
+`;
 
 export type CanaryResult = { ok: boolean; checks: Record<string, boolean>; detail: string; ms: number; /** Names only: what the probe found, line by line. */ report?: string[] };
 
@@ -225,9 +303,11 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   // In the session's own folder, which a fenced session may read and write.
   mkdirSync(cwd, { recursive: true });
   const probeFile = path.join(cwd, "probe.sh");
+  const scanFile = path.join(cwd, "scan.mjs");
   const probeOut = path.join(cwd, "probe-out");
   writeFileSync(probeFile, probeScript(commandStripNames(kind), toolLogin), { mode: 0o755 });
-  const probe = `sh ${probeFile} ${probeOut}`;
+  writeFileSync(scanFile, FILE_SCAN_SCRIPT, { mode: 0o755 });
+  const probe = `sh ${probeFile} ${probeOut} ${scanFile}`;
   const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`);
   const events: RunnerEvent[] = [];
   const base = opts.baseEnv ?? process.env;

@@ -7,7 +7,7 @@ order: 4
 lead: The board shows every ticket in a project. Decisions shows everything that needs your answer. This guide explains both.
 ---
 
-![The board and the Decisions page: tickets move across the board's columns as agents work, and anything that needs you arrives as a card on Decisions.](/img/board-and-decisions.svg =1160x760 narrow=/img/board-and-decisions-narrow.svg:360x1160 "Tickets move across the board, and what needs you arrives on Decisions.")
+![The board and the Decisions page. Tickets move across six columns: Backlog, Ready, In progress, Blocked, Review and Done. What needs you also shows in a Your review strip and as a card on Decisions, which lists "Needs you now" apart from "Waiting, nothing to do yet". The number beside Decisions counts only the cards that need you now.](/img/board-and-decisions.svg =1160x760 narrow=/img/board-and-decisions-narrow.svg:360x1160 "Tickets move across the board, and what needs you arrives on Decisions.")
 
 ## The board's columns
 
@@ -87,6 +87,14 @@ A card in Your review has a button: **Review and approve** for a sign-off, or **
 
 A strip at the top of the board says how many tickets wait on you.
 
+### Held in review
+
+Two agents sometimes change the same files. If one ticket is already approved and in the merge queue, the other waits in In review when it is finished, with an amber tag such as **Held · FERN-12**. Its reviews have not opened yet, so nobody spends time on code that is about to change.
+
+You do not need to do anything. When the other ticket merges, the reviews open by themselves. If the work no longer fits, it goes back to its agent first.
+
+A **Priority 1** ticket is never held behind a routine one: the routine ticket waits for it instead. If both are Priority 1, the later one is held as usual.
+
 ## The ticket page
 
 Open a ticket to see its description, Done when lines with each pass or fail, the conversation, the review and the activity.
@@ -121,12 +129,6 @@ Small labels at the top of a card say why it matters:
 
 A card with none of these labels holds nothing up. The labels do not change the order.
 
-### Being re-checked
-
-An amber **Being re-checked** strip means someone is confirming the card is still needed, for example because the work moved on since it was raised. If it is not needed, the card closes by itself. You can still answer it now.
-
-A red **Not re-checked** strip means nobody re-checked the card in time. It says who should have.
-
 ## Answering a card
 
 ![A Decisions card showing what is being asked, what the agent already tried, a recommended option and the option buttons.](/img/card-wide.webp =1600x567 "A Decisions card, with its options as buttons.")
@@ -142,6 +144,17 @@ On a plan or sign-off card, a note box sits under the buttons. What you type the
 Some buttons promise a screenshot, for example **Done, screenshot attached**. The box under the buttons then says which button needs one. Paste the screenshot into the box, or choose **Attach file**, then press the button. If nothing is attached, the card says "Attach the screenshot first" and sends nothing.
 
 If you run more than one company, the **All companies** filter shows cards from every company together.
+
+### The plan card
+
+A plan card opens with **What it does for you**, in plain words, then an **Outcome** line that says what will be different when the work is done. It can also show:
+
+- **Outcome check**: an amber note when the plan's outcome looks like only a card, a message, an alert or a button for you to press, so you can ask for more
+- **Similar work cost about $4 to $9**: what finished tasks of the same size cost. It shows once at least three of them, finished in the last 30 days, have a cost.
+
+A plan must compare at least two designs. If it doesn't, Boss Man returns it to its agent before it reaches you. One-line fixes, tasks that only watch something and work with no visible change don't need the comparison.
+
+Choose **Keep planning** to send a plan back with your note.
 
 ### The sign-off card
 

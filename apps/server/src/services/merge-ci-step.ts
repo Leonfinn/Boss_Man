@@ -7,7 +7,7 @@ import { fullCheckAtGate, fullCheckAtGateOn, githubCiMode, githubCiNotUsedLine, 
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { CI_PAUSED, CiPublishError, cancelRefusalOf, ciAfterGatePassMs, ciStops,createCiStop, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { CI_PAUSED, CiPublishError, cancelRefusalOf, ciAfterGatePassMs, ciStops, createCiStop, publishAndWait as ciPublishAndWait, RERUN_REFUSED, stoppedPushRefusal, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
 import { ciBudgetWaitWords, publishCiBranch } from "./github-write-limiter.js";
 import { describeCiWait, gaveUpReason, readCiWaitBudget, type CiWaitBudget } from "./ci-wait-budget.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
@@ -143,6 +143,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         await ensureCiIdentityCard(db, t.companyId, ciToken);
         // BOS-2345: with that token granted, the gate's Actions writes (the one flake retry, re-run, cancel) go out with it first.
         // BOS-4238: a refusal of that token as suspended, blocked or revoked is kept as a pause, and GIT_TOKEN never stands in for it.
+        // BOS-4254: the runner pushes the merge copy with that same token, so a refused push is read the same way.
         // BOS-4241: carry companyId and projectId so Actions writes go through the per-project hourly write limiter.
         target = { ...target, companyId: t.companyId, projectId: t.projectId, ...(ciToken ? { actionsToken: ciToken, pause: ciPauseGate(db, t.companyId) } : {}) };
         resolvedCi = target;
@@ -227,6 +228,9 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
             }
             return res;
           } catch (err) {
+            // BOS-4254: GitHub refused the second account's push as suspended, blocked or revoked: nothing reached GitHub, so there is
+            // no copy to cancel or delete, and neither call is made with the refused token.
+            if (stoppedPushRefusal(target, err)) ciPushed = false;
             const msg = err instanceof Error ? err.message : String(err);
             if (/couldn't push/i.test(msg)) {
               const result = classifyGitPushError(msg);

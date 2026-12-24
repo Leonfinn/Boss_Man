@@ -3,7 +3,7 @@
 // "ceo" and "owner" outcomes become decision-queue rows; the agent waits for the answer.
 
 import { z } from "zod";
-import { commandRisks, DESTRUCTIVE, printsEnvironment, PUSHING, type Risk } from "./destructive.js";
+import { commandRisks, DESTRUCTIVE, matchesDestructive, matchesNonDeleteDestructive, printsEnvironment, PUSHING, type Risk } from "./destructive.js";
 import { ENV_PRINT_RULE } from "./env-print.js";
 import { autoTempCleanup, cleanupScope, explainCommand, readPush, removesReservedTmpEntry, TEMP_DELETE, tempCleanup, writesBeyondTmp } from "./explain.js";
 import { isBenignInlineOnly } from "./inline-code.js";
@@ -52,7 +52,7 @@ export type PolicyRuleSpec = { name: string; match: PolicyMatch; outcome: Policy
 /** The owner's opt-in standing rule for scratch work (Rules page switch). */
 export const SCRATCH_RULE: PolicyRuleSpec = { name: "Always allow commands that only work in /tmp", match: { kinds: ["execute"], scratchOnly: true }, outcome: "allow" };
 
-export { DESTRUCTIVE, PUSHING };
+export { DESTRUCTIVE, matchesDestructive, PUSHING };
 
 export const TEMP_CLEANUP_RULE = "Temp-file cleanup goes to the CEO first";
 /** The rule name logged when a plain /tmp cleanup is allowed without a card (BOS-1453). */
@@ -198,6 +198,8 @@ export function commandOf(rawInput: unknown): string | null {
 
 /** Programs that only ever use their quoted arguments as text (a message, a pattern), never run them. `printf -v` stores its text in a variable that can be run, so it's not one of them. */
 const DATA_ONLY = /^(?:echo|printf(?!\s+(?:--\s+)?-v)|grep|egrep|fgrep|git\s+(?:commit|tag)|(?:gh|glab)\s+(?:pr|issue|release|mr))(?=\s|$)/;
+const DEVNULL_REDIR = />>?\|?\s*(?:\/dev\/null|&\d)(?=[\s;&|)]|$)/y;
+const PUSHING_RE = new RegExp(PUSHING, "i");
 
 /**
  * The command for the text patterns, with quoted text blanked only where it can't run: the
@@ -216,7 +218,10 @@ function dataText(cmd: string): string {
     const c = cmd[i]!;
     if (c === "\\") i++;
     else if (c === "#") return cmd;
-    else if (c === ">" && !/^>>?\|?\s*(?:\/dev\/null|&\d)(?=[\s;&|)]|$)/.test(cmd.slice(i))) segs.at(-1)!.writes = true;
+    else if (c === ">") {
+      DEVNULL_REDIR.lastIndex = i;
+      if (!DEVNULL_REDIR.test(cmd)) segs.at(-1)!.writes = true;
+    }
     // &> and >& are redirects, not a background &: the segment (and its writes) goes on.
     else if (c === "&" && (cmd[i + 1] === ">" || cmd[i - 1] === ">")) continue;
     else if (c === "'" || c === '"') {
@@ -232,8 +237,13 @@ function dataText(cmd: string): string {
   const used = segs.filter((s, i) => i === 0 || cmd.slice(s.start, segs[i + 1]?.start ?? cmd.length).replace(/[;&|\n]/g, "").trim());
   const s = segs[0]!;
   if (used.length > 1 || s.writes || !DATA_ONLY.test(cmd.trimStart())) return cmd;
-  let out = cmd;
-  for (const [a, b] of s.quotes.reverse()) out = out.slice(0, a) + "''" + out.slice(b);
+  let out = "";
+  let pos = 0;
+  for (const [a, b] of s.quotes) {
+    out += cmd.slice(pos, a) + "''";
+    pos = b;
+  }
+  out += cmd.slice(pos);
   return out;
 }
 
@@ -251,12 +261,39 @@ function shellOf(info: PermissionInfo): string | string[] | null {
   return commandOf(info.rawInput) ?? (info.kind === "execute" ? info.title : null);
 }
 
-const hits = (info: PermissionInfo, kind: Risk["kind"], legacy: string) => {
-  const cmd = commandOf(info.rawInput) ?? (info.kind === "execute" ? info.title : null) ?? "";
-  return risksOf(info).some((r) => r.kind === kind) || new RegExp(legacy, "i").test(dataText(cmd));
+/** Per-request memo used inside decidePermission so commandRisks/dataText aren't recomputed for every rule (BOS-4567). */
+type MatchCache = { risks?: Risk[]; data?: string; destructive?: boolean; pushing?: boolean };
+
+const cachedRisks = (info: PermissionInfo, cache?: MatchCache): Risk[] => {
+  if (!cache) return risksOf(info);
+  return (cache.risks ??= risksOf(info));
 };
-export const isDestructive = (info: PermissionInfo) => hits(info, "destroys", DESTRUCTIVE);
-export const isPushing = (info: PermissionInfo) => hits(info, "pushes", PUSHING);
+
+const cachedDataText = (info: PermissionInfo, cache?: MatchCache): string => {
+  const compute = () => {
+    const cmd = commandOf(info.rawInput) ?? (info.kind === "execute" ? info.title : null) ?? "";
+    return dataText(cmd);
+  };
+  if (!cache) return compute();
+  return (cache.data ??= compute());
+};
+
+const checkDestructive = (info: PermissionInfo, cache?: MatchCache): boolean => {
+  if (cache?.destructive !== undefined) return cache.destructive;
+  const v = cachedRisks(info, cache).some((r) => r.kind === "destroys") || matchesDestructive(cachedDataText(info, cache));
+  if (cache) cache.destructive = v;
+  return v;
+};
+
+const checkPushing = (info: PermissionInfo, cache?: MatchCache): boolean => {
+  if (cache?.pushing !== undefined) return cache.pushing;
+  const v = cachedRisks(info, cache).some((r) => r.kind === "pushes") || PUSHING_RE.test(cachedDataText(info, cache));
+  if (cache) cache.pushing = v;
+  return v;
+};
+
+export const isDestructive = (info: PermissionInfo) => checkDestructive(info);
+export const isPushing = (info: PermissionInfo) => checkPushing(info);
 
 function safeRegex(pattern: string): RegExp | null {
   try {
@@ -266,7 +303,7 @@ function safeRegex(pattern: string): RegExp | null {
   }
 }
 
-export function matches(rule: PolicyMatch, info: PermissionInfo): boolean {
+export function matches(rule: PolicyMatch, info: PermissionInfo, cache?: MatchCache): boolean {
   // OpenCode asks about some shell commands (e.g. outside its folder) with kind "other"; a command is still a command.
   const kind = (!info.kind || info.kind === "other") && commandOf(info.rawInput) ? "execute" : info.kind;
   if (rule.agentIds && !(info.agentId && rule.agentIds.includes(info.agentId))) return false;
@@ -276,9 +313,9 @@ export function matches(rule: PolicyMatch, info: PermissionInfo): boolean {
     const re = safeRegex(rule.commandPattern);
     if (!cmd || !re || !re.test(cmd)) return false;
   }
-  if (rule.safeOnly && (isDestructive(info) || isPushing(info))) return false;
-  if (rule.destructive && !isDestructive(info)) return false;
-  if (rule.pushing && !isPushing(info)) return false;
+  if (rule.safeOnly && (checkDestructive(info, cache) || checkPushing(info, cache))) return false;
+  if (rule.destructive && !checkDestructive(info, cache)) return false;
+  if (rule.pushing && !checkPushing(info, cache)) return false;
   if (rule.scratchOnly) {
     // Paths are checked as written, so the note (scratchOnly in explain.ts) vouches only for
     // programs that can't follow a symlink at their target: rm/rmdir/unlink/mkdir of one plain
@@ -483,14 +520,15 @@ export function decidePermission(info: PermissionInfo, rules: PolicyRuleSpec[], 
   // BOS-4569: env, printenv, export -p… would put every password and token in the transcript. No rule or card can allow it; the server sends the agent ENV_PRINT_HINT.
   const shell = isBossmanCall(info) ? null : shellOf(info);
   if (shell && printsEnvironment(shell)) return { outcome: "deny", rule: ENV_PRINT_RULE, row: 1 };
+  const cache: MatchCache = {};
   // Row 3: the built-in guard that catches this request, if any.
-  const guard = BUILTIN_GUARDS.find((r) => matches(r.match, info));
+  const guard = BUILTIN_GUARDS.find((r) => matches(r.match, info, cache));
   // Row 4: company deny rules.
-  const deny = rules.find((r) => r.outcome === "deny" && matches(r.match, info));
+  const deny = rules.find((r) => r.outcome === "deny" && matches(r.match, info, cache));
   if (deny) return { outcome: "deny", rule: deny.name, row: 4 };
   // Rows 5 and 7 share the owner's order: the first company allow or routing rule that matches decides, so "ask me for ^x__delete" above "allow ^x__" still asks. A guarded request is lifted only by the owner's /tmp-only switch, which checks every path itself.
   const isRoute = (r: PolicyRuleSpec) => r.outcome === "ceo" || r.outcome === "owner";
-  const first = rules.find((r) => ((r.outcome === "allow" && (!guard || r.match.scratchOnly)) || isRoute(r)) && matches(r.match, info));
+  const first = rules.find((r) => ((r.outcome === "allow" && (!guard || r.match.scratchOnly)) || isRoute(r)) && matches(r.match, info, cache));
   if (first && first.outcome === "allow") return { outcome: "allow", rule: first.name, row: 5 };
   // Row 7 may change who is asked about a guarded request, never turn it into an allow.
   // BOS-1453: a cleanup that only deletes plain entries directly in /tmp is allowed by the rules, with no card. On unless the company turned it off;
@@ -499,7 +537,7 @@ export function decidePermission(info: PermissionInfo, rules: PolicyRuleSpec[], 
   if (guard?.name === TEMP_CLEANUP_RULE && !first && opts.autoTempCleanup !== false && typeof shellCmd === "string" && autoTempCleanup(shellCmd)) return { outcome: "allow", rule: TEMP_CLEANUP_AUTO_RULE, row: 3 };
   if (guard) return first ? { outcome: first.outcome, rule: first.name, row: 7 } : { outcome: guard.outcome, rule: guard.name, row: 3 };
   // Row 6: built-in allows. Company routing never reaches a request they allow (BOS-307; this replaces BOS-292's skip list).
-  const builtin = BUILTIN_ALLOWS.find((r) => matches(r.match, info));
+  const builtin = BUILTIN_ALLOWS.find((r) => matches(r.match, info, cache));
   if (builtin) return { outcome: builtin.outcome, rule: builtin.name, row: 6 };
   if (first) return { outcome: first.outcome, rule: first.name, row: 7 };
   // Row 8: nothing above decided, so the CEO is asked first in every company, with no rule needed (BOS-295, BOS-752). The real owner-only cases are the guards in row 3.
@@ -547,16 +585,16 @@ export function recommendedVerdict(info: PermissionInfo): "allow" | "deny" {
   const push = readPush(cmd);
   if (push) return push.dangerous ? "deny" : "allow";
   const run = dataText(cmd);
-  const hits = run.match(new RegExp(DESTRUCTIVE, "gi")) ?? [];
+  const hasNonDeleteHit = matchesNonDeleteDestructive(run);
+  const hasDestructiveHit = hasNonDeleteHit || matchesDestructive(run);
   // Destructive commands that aren't file deletes are Deny even in /tmp (shred /tmp/a); find -delete counts as a delete.
-  if ([...hits, ...found.map((r) => r.text)].some((h) => !/^(rm|find)\b/i.test(h))) return "deny";
+  if (hasNonDeleteHit || found.some((r) => !/^(rm|find)\b/i.test(r.text))) return "deny";
   // A command that only works in /tmp, with nothing in it Boss Man can't check, is safe too.
   const scratch = explainCommand(cmd).scratch;
   if (scratch && !scratch.unchecked.length) return "allow";
-  if (!hits.length && !found.length) return "allow";
+  if (!hasDestructiveHit && !found.length) return "allow";
   // A shell still runs $( ), backticks and <( ) inside double quotes, which `run` blanked out, so the pieces below can't be judged without seeing them (security round 2).
   if (/\$\(|`|[<>]\(/.test(cmd)) return "deny";
-  const destructive = new RegExp(DESTRUCTIVE, "i");
   const pieces = run.split(/&&|\|\||[;|\n]|(?<!>)&(?!>)/).map((s) => s.trim());
   // A throwaway file this same command copied or wrote into the folder may be removed again (BOS-328): those rm pieces are vouched for.
   const made = new Set<string>();
@@ -571,14 +609,14 @@ export function recommendedVerdict(info: PermissionInfo): "allow" | "deny" {
   // FIND_TMP_DELETE accepts: a find inside bash -c, a wrapper or a subshell doesn't make one.
   const vouchedRisk = (r: Risk) => madeDeletes.has(r.text) || (r.plain ? vouched(r.text) : /^find\s/.test(r.text) && FIND_TMP_DELETE.test(r.text) && pieces.some((p) => FIND_TMP_DELETE.test(p)));
   if (!found.every(vouchedRisk)) return "deny";
-  if (hits.some((h) => !/^(?:rm|find)\b/i.test(h)) || /(^|[\s;&|(])cd\s/.test(run)) return "deny";
+  if (/(^|[\s;&|(])cd\s/.test(run)) return "deny";
   // A plain delete of one-level /tmp entries never makes the suggestion Deny, whatever else the
   // command does (BOS-165, from BOS-153 finding 2). TEMP_DELETE accepts no trailing slash, deeper
   // path, glob or redirect to a file, so /tmp/a/, /tmp/a/b and rm > /home/x stay Deny. A piece with
   // no vouched delete is accepted only when it can't reach beyond /tmp either (writesBeyondTmp),
   // so cp -t /home and a redirect into the home folder still pay Deny.
   // A piece counts as a delete when the reader finds one in it too (rm --rec dist), so the vouched check, not writesBeyondTmp, judges it.
-  const deletes = (s: string) => destructive.test(s) || commandRisks(s).some((r) => r.kind === "destroys");
+  const deletes = (s: string) => matchesDestructive(s) || commandRisks(s).some((r) => r.kind === "destroys");
   return pieces.every((s) => (deletes(s) ? vouched(s) || madeDeletes.has(s) : okPieces.has(s) || !writesBeyondTmp(s))) ? "allow" : "deny";
 }
 

@@ -28,7 +28,7 @@ import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinis
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
-import { heldBeforeReviewBy, heldBeforeReviewLabel } from "./overlap-hold.js";
+import { heldBeforeReviewLine } from "./overlap-hold.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
@@ -132,6 +132,8 @@ type TicketPatch = {
   reviewRound?: "new" | "keep";
   /** Why it moved, for the one history line (the owner's move says "Owner moved it to Done"). Defaults to the state note. */
   moveReason?: string;
+  /** Structured detail for the state history row (BOS-4636: Boss Man's own send-back mark). */
+  moveDetail?: Record<string, unknown>;
   /** Boss Man's own move (a review sent back, a landing): not an agent starting work, so the start check (BOS-254) does not apply. */
   internal?: boolean;
   /** Write only if the ticket is still at this version (R81, BOS-897): checked in the UPDATE itself, so a change landing after the caller's read is not overwritten. */
@@ -438,8 +440,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         ];
         const [co] = marked.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
         for (const t of marked) {
-          const by = await heldBeforeReviewBy(db, t.id);
-          if (by.length) heldBeforeReview.set(t.id, heldBeforeReviewLabel(co?.prefix, by));
+          const line = await heldBeforeReviewLine(db, t.id, co?.prefix);
+          if (line) heldBeforeReview.set(t.id, line);
         }
       }
       // BOS-1910: the watchdog's open flag per ticket is the "Looks stuck" verdict (the same flag that goes to the Scrum Master).
@@ -944,7 +946,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (patch.milestoneId) await assertLinkInCompany("milestone", patch.milestoneId, t.companyId);
       if (patch.keyResultId) await assertLinkInCompany("keyResult", patch.keyResultId, t.companyId);
       if (patch.featureId) await assertFeatureInCompany(patch.featureId, t.companyId);
-      const { overLimit: _ignored, internal: _internal, reviewRound: _round, moveReason: _why, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
+      const { overLimit: _ignored, internal: _internal, reviewRound: _round, moveReason: _why, moveDetail: _detail, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
       const dest = patch.projectId && patch.projectId !== t.projectId ? await project(patch.projectId) : null;
       const kids = dest || newParent ? await db.select().from(tickets).where(eq(tickets.parentTicketId, t.id)) : [];
       if (dest) {
@@ -1041,6 +1043,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         expectedVersion: expected,
         outcome: patch.outcome,
         note: patch.moveReason ?? patch.stateNote,
+        detail: patch.moveDetail,
         // A move to another project keeps the state in that board's column and never stops at a limit.
         overLimit: patch.overLimit,
         internal: patch.internal,
