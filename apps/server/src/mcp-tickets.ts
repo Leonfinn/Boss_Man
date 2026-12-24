@@ -28,7 +28,7 @@ import { readVerdicts, authorNewWordsRefusal, describeRecurSchedule, parseRecurS
 import { renderCheckForMove } from "./services/render-check-move.js";
 import { siteCheckForMove } from "./services/site-shots-move.js";
 import { NO_CHECK_COMMAND } from "./services/check-request.js";
-import { otherProducts, serverIsGoLive } from "./services/go-live-wait.js";
+import { otherProducts, projectNames, serverIsGoLive } from "./services/go-live-wait.js";
 import { ownerFacingFiles, SURFACES_MAX, surfacesProblem, surfacesRefusal } from "./services/surfaces-gate.js";
 import { figuresCardFiles, FIGURES_READING_MAX, figuresReadingProblem, figuresReadingRefusal, summaryHasFiguresReading } from "./services/figures-reading-gate.js";
 import { termsOnBranch } from "./services/branch-owner-terms.js";
@@ -107,7 +107,8 @@ async function setupFacts(db: Db, hostFacts: Services["hostFacts"] | undefined, 
   if (!steps.length) return {};
   const company = await loadCompanyFacts(db, companyId, steps);
   const products = await otherProducts(db, companyId);
-  return { ...(hostFacts ? await ownerSetupFacts(hostFacts) : {}), ...(company ? { company } : {}), ...(products.length ? { products } : {}) };
+  const projects = await projectNames(db, companyId);
+  return { ...(hostFacts ? await ownerSetupFacts(hostFacts) : {}), ...(company ? { company } : {}), ...(products.length ? { products } : {}), ...(projects.length ? { projects } : {}) };
 }
 
 /**
