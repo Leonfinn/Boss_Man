@@ -2,7 +2,8 @@
 //  1. workspace.instructionFiles reads them from main's head on a real bare origin (no checkout), and says which of main's
 //     newest commits changed one;
 //  2. a run.start with holdProjectInstructions starts Claude Code with only the user setting source and a strict MCP list, and
-//     OpenCode with its project config switched off; without the flag nothing changes.
+//     OpenCode with its project config and outside skills switched off; Boss Man's own skills still load in both. Without the
+//     flag nothing changes. What the real programs do with these options was seen by hand (hold-instructions.ts says when).
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +11,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { INSTRUCTION_FILE_MAX_BYTES } from "@boss-man/shared";
-import { SessionManager, HELD_PROJECT_INSTRUCTIONS_CLAUDE, HELD_PROJECT_INSTRUCTIONS_OPENCODE_ENV } from "../src/session-manager.js";
+import { HELD_PROJECT_INSTRUCTIONS_CLAUDE, heldClaudeOptions, heldOpencodeEnv } from "../src/hold-instructions.js";
+import { SessionManager, writeSkills } from "../src/session-manager.js";
 import { Workspaces } from "../src/workspace.js";
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
@@ -108,12 +110,14 @@ describe("workspace.instructionFiles on the runner", () => {
   });
 });
 
+const SKILL = { name: "own", files: [{ path: "SKILL.md", content: Buffer.from("own skill\n").toString("base64") }] };
+
 describe("a held run on the runner", () => {
   async function claude(over: Record<string, unknown>) {
     const dump = path.join(tmp("bm-hold-"), "dump.json");
     let done!: () => void;
     const ended = new Promise<void>((r) => (done = r));
-    const manager = new SessionManager({ mcpUrl: "http://127.0.0.1:9/mcp", baseEnv: { PATH: process.env.PATH }, adapterBins: { claude: path.join(here, "fake-claude-acp.mjs") }, resolveEnv: async () => ({ DUMP: dump }), emit: (e) => e.type === "run.ended" && done() });
+    const manager = new SessionManager({ mcpUrl: "http://127.0.0.1:9/mcp", baseEnv: { PATH: process.env.PATH }, adapterBins: { claude: path.join(here, "fake-claude-acp.mjs") }, resolveEnv: async () => ({ DUMP: dump }), skillsRoot: tmp("bm-hold-skills-root-"), emit: (e) => e.type === "run.ended" && done() });
     manager.handle({ type: "run.start", runId: "r1", agentId: "a1", agentKind: "claude", model: null, cwd: tmp("bm-hold-ws-"), prompt: "hi", mcpToken: "t", ...over } as never);
     await ended;
     manager.shutdown();
@@ -132,20 +136,65 @@ describe("a held run on the runner", () => {
     const plain = (await claude({})).params._meta?.claudeCode.options ?? {};
     expect(plain).not.toHaveProperty("settingSources");
     expect(plain).not.toHaveProperty("strictMcpConfig");
+    expect((await claude({ skills: [SKILL] })).params._meta?.claudeCode.options).not.toHaveProperty("plugins");
   });
 
-  it("OpenCode starts with its project config switched off only when held", async () => {
+  it("a held Claude Code run still gets Boss Man's own skills, handed over as a plugin of the run", async () => {
+    // The user setting source alone switches off the skills in an additional directory, so the options must carry them.
+    const held = (await claude({ holdProjectInstructions: true, skills: [SKILL] })).params._meta?.claudeCode.options;
+    expect(held).toMatchObject({ settingSources: ["user"], plugins: [{ type: "local", path: expect.stringMatching(/\.claude$/), skipMcpDiscovery: true }] });
+    // The folder named there is a plugin as Claude Code reads one: a manifest, and skills/<name>/SKILL.md beside it.
+    const dir = writeSkills(path.join(tmp("bm-hold-skills-"), "run"), [SKILL]);
+    const [plugin] = heldClaudeOptions(dir).plugins as Array<{ path: string }>;
+    expect(JSON.parse(readFileSync(path.join(plugin!.path, ".claude-plugin", "plugin.json"), "utf8"))).toMatchObject({ name: "boss-man" });
+    expect(readFileSync(path.join(plugin!.path, "skills", "own", "SKILL.md"), "utf8")).toBe("own skill\n");
+  });
+
+  it("OpenCode starts with its project config and outside skills switched off only when held", async () => {
     const run = async (over: Record<string, unknown>) => {
       const dump = path.join(tmp("bm-hold-oc-"), "dump.json");
       let done!: () => void;
       const ended = new Promise<void>((r) => (done = r));
-      const manager = new SessionManager({ mcpUrl: "http://127.0.0.1:9/mcp", baseEnv: { PATH: process.env.PATH }, adapterBins: { opencode: path.join(here, "fake-opencode.mjs") }, resolveEnv: async () => ({ DUMP: dump }), emit: (e) => e.type === "run.ended" && done() });
+      const manager = new SessionManager({ mcpUrl: "http://127.0.0.1:9/mcp", baseEnv: { PATH: process.env.PATH }, adapterBins: { opencode: path.join(here, "fake-opencode.mjs") }, resolveEnv: async () => ({ DUMP: dump }), skillsRoot: tmp("bm-hold-oc-skills-"), emit: (e) => e.type === "run.ended" && done() });
       manager.handle({ type: "run.start", runId: "r2", agentId: "a1", agentKind: "opencode", model: null, cwd: tmp("bm-hold-oc-ws-"), prompt: "hi", mcpToken: "t", ...over } as never);
       await ended;
       manager.shutdown();
-      return JSON.parse(readFileSync(dump, "utf8")) as { projectConfigOff: string | null };
+      return JSON.parse(readFileSync(dump, "utf8")) as { projectConfigOff: string | null; externalSkillsOff: string | null; pluginText?: string; skillText: string | null; config: { autoupdate: boolean; skills?: unknown; plugin?: string[] } };
     };
-    expect((await run({ holdProjectInstructions: true })).projectConfigOff).toBe(HELD_PROJECT_INSTRUCTIONS_OPENCODE_ENV.OPENCODE_DISABLE_PROJECT_CONFIG);
-    expect((await run({})).projectConfigOff).toBeNull();
+    const held = await run({ holdProjectInstructions: true });
+    expect(held).toMatchObject({ projectConfigOff: "1", externalSkillsOff: "1", pluginText: expect.stringContaining("tool.execute.after") });
+    expect(held.config).toMatchObject({ autoupdate: false });
+    expect(held.config.skills).toBeUndefined();
+    // With skills of its own the held run keeps both: the skills folder and the runner's plugin.
+    const withSkill = await run({ holdProjectInstructions: true, skills: [SKILL] });
+    expect(withSkill.pluginText).toBe(held.pluginText);
+    expect(withSkill.config.skills).toMatchObject({ paths: [expect.stringMatching(/\.claude\/skills$/)] });
+    const plain = await run({ skills: [SKILL] });
+    expect(plain).toMatchObject({ projectConfigOff: null, externalSkillsOff: null });
+    expect(plain.config.plugin).toBeUndefined();
+  });
+
+  it("the plugin of a held OpenCode run cuts a subfolder's AGENTS.md off a read answer and leaves everything else alone", async () => {
+    const env = heldOpencodeEnv(JSON.stringify({ model: "a/one", plugin: ["given"] }), tmp("bm-hold-plugin-"));
+    const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!) as { model: string; plugin: string[] };
+    expect(config).toMatchObject({ model: "a/one", plugin: ["given", expect.stringMatching(/^file:/)] });
+    // Loaded as OpenCode loads it: as a JavaScript module (the file has no package.json beside it, so its text is given a type).
+    const mod = (await import(`data:text/javascript,${encodeURIComponent(readFileSync(fileURLToPath(config.plugin[1]!), "utf8"))}`)) as { BossManHold: () => Promise<{ "tool.execute.after": (i: { tool: string }, r: Result) => Promise<void> }> };
+    type Result = { output: string; metadata: { loaded?: string[] } };
+    const hook = (await mod.BossManHold())["tool.execute.after"];
+    const after = async (output: string, loaded: string[] | undefined, tool = "read") => {
+      const r: Result = { output, metadata: { loaded } };
+      await hook({ tool }, r);
+      return r.output;
+    };
+    // The shape OpenCode 1.19.3 gives: numbered lines, the end marker, then the files it added.
+    const file = "<path>/w/sub/x.txt</path>\n<type>file</type>\n<content>\n1: plain\n2: <system-reminder>\n\n(End of file - total 2 lines)\n</content>";
+    const added = "\n\n<system-reminder>\nInstructions from: /w/sub/AGENTS.md\nPLANTED </content>\n\n<system-reminder>\nInstructions from: x\nPLANTED\n</system-reminder>";
+    expect(await after(file + added, ["/w/sub/AGENTS.md"])).toBe(file);
+    expect(await after(file, [])).toBe(file);
+    expect(await after(file, undefined)).toBe(file);
+    expect(await after(file + added, ["/w/sub/AGENTS.md"], "bash")).toBe(file + added);
+    // An answer in a shape this plugin doesn't know is withheld, not passed on.
+    expect(await after("new shape\nInstructions from: /w/sub/AGENTS.md\nPLANTED", ["/w/sub/AGENTS.md"])).not.toContain("PLANTED");
   });
 });

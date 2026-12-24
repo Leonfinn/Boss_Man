@@ -16,6 +16,7 @@ import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv } from "./command-env.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
+import { heldClaudeOptions, heldOpencodeEnv } from "./hold-instructions.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { withoutCoreDumps } from "./no-core.js";
@@ -344,14 +345,6 @@ export function infiniteProviderConfig(existing: Record<string, unknown> | undef
     },
   };
 }
-
-/**
- * BOS-3670: what a run started with holdProjectInstructions changes. Claude Code: only the user setting source (not project or
- * local), and a strict MCP list (the checkout's .mcp.json is not read). The adapter passes both options through to Claude Code.
- * OpenCode: its switch for project config. Read from the adapter's source (0.91.0); not yet seen on a live runner.
- */
-export const HELD_PROJECT_INSTRUCTIONS_CLAUDE = { settingSources: ["user"], strictMcpConfig: true } as const;
-export const HELD_PROJECT_INSTRUCTIONS_OPENCODE_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" } as const;
 
 /**
  * BOS-4306: Synthetic's current models added to OpenCode's own `synthetic` provider, so one models.dev hasn't
@@ -1346,8 +1339,6 @@ export class SessionManager {
       Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
       // BOS-4439: OpenCode starts its commands through $SHELL, so the wrapper takes the model login names out of them.
       Object.assign(env, openCodeShellEnv(base.SHELL));
-      // BOS-3670: held project instruction files: OpenCode reads the checkout's opencode.json, .opencode folder, AGENTS.md and CLAUDE.md as project config.
-      if (cmd.holdProjectInstructions) Object.assign(env, HELD_PROJECT_INSTRUCTIONS_OPENCODE_ENV);
     }
     // BOS-3379: Google's agy never updates itself; a new version is a reviewed change to agy-pin.ts.
     // BOS-4616: and its local server answers only a caller with this run's own token. Both after the secrets, so none overrides them.
@@ -1644,11 +1635,14 @@ export class SessionManager {
     // Skills (R71) go in a folder of their own, passed to Claude as an extra directory, so its
     // .claude/skills are loaded without touching the repo's worktree or the shared home.
     let skillsDir: string | null = null;
-    if (cmd.skills?.length && (cmd.agentKind === "claude" || cmd.agentKind === "opencode")) {
+    // BOS-3670: a held OpenCode run needs the folder even with no skills: it also carries the runner's own small plugin.
+    const holdsOpencode = cmd.agentKind === "opencode" && cmd.holdProjectInstructions === true;
+    if ((cmd.skills?.length && (cmd.agentKind === "claude" || cmd.agentKind === "opencode")) || holdsOpencode) {
       try {
-        skillsDir = writeSkills(path.join(this.opts.skillsRoot ?? path.join(tmpdir(), "bossman-skills"), cmd.runId), cmd.skills);
+        skillsDir = writeSkills(path.join(this.opts.skillsRoot ?? path.join(tmpdir(), "bossman-skills"), cmd.runId), cmd.skills ?? []);
+        if (holdsOpencode) Object.assign(env, heldOpencodeEnv(env.OPENCODE_CONFIG_CONTENT, skillsDir));
         // OpenCode takes the folder through its config, the same files Claude gets (BOS-2264).
-        if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills"), syntheticModelsFor(env)));
+        if (cmd.agentKind === "opencode" && cmd.skills?.length) Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills"), syntheticModelsFor(env)));
       } catch (err) {
         emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: skillsSetupError(err) });
         return;
@@ -2172,7 +2166,7 @@ export class SessionManager {
       // BOS-3670: the project's own instruction files are held for the owner. Claude Code reads CLAUDE.md, .claude settings,
       // skills and commands from the project setting source (and the checkout's .mcp.json unless the MCP list is strict), so
       // only the user level (this agent's own config folder) is read, and only the servers Boss Man passes are started.
-      if (cmd.agentKind === "claude" && cmd.holdProjectInstructions) claudeOptions = { ...claudeOptions, ...HELD_PROJECT_INSTRUCTIONS_CLAUDE };
+      if (cmd.agentKind === "claude" && cmd.holdProjectInstructions) claudeOptions = { ...claudeOptions, ...heldClaudeOptions(skillsDir) };
       if (cmd.agentKind === "claude") {
         dropMcp(); // a second pass must not leak the first folder
         mcpDir = runTmp ? path.join(runTmp, "mcp") : mkdtempSync(path.join(tmpdir(), "bossman-mcp-"));

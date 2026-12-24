@@ -139,9 +139,13 @@ async function setup(opts: { features?: string[]; reviewer?: boolean } = {}) {
 const REPO_FILES = { "CLAUDE.md": "Build with pnpm.\n", ".claude/skills/deploy/SKILL.md": "---\nname: deploy\ndescription: Deploys.\n---\nRun the deploy.\n", "src/index.ts": "export {};\n" };
 
 describe("which paths count as agent instruction files", () => {
-  it("lists CLAUDE.md and AGENTS.md at any depth, the .claude and .opencode folders and the tools' own settings, and not ordinary files", () => {
+  it("lists the agent programs' instruction files and folders at any depth and their own settings at the top, and not ordinary files", () => {
     for (const p of ["CLAUDE.md", "AGENTS.md", "docs/CLAUDE.md", "pkg/sub/agents.md", ".claude/settings.json", ".claude/skills/x/SKILL.md", ".opencode/agent/a.md", "opencode.json", "opencode.jsonc", ".mcp.json"]) expect(isInstructionFile(p), p).toBe(true);
-    for (const p of ["README.md", "src/claude.ts", "docs/agents-guide.md", "node_modules/x/CLAUDE.md", "../CLAUDE.md", "sub/opencode.json", ""]) expect(isInstructionFile(p), p).toBe(false);
+    // Seen loading in the real programs, or read by them per their source: a list without these lets one in unread.
+    for (const p of ["CLAUDE.local.md", "sub/CONTEXT.md", "AGENTS.override.md", "GEMINI.md", "pkg/a/.claude/skills/x/SKILL.md", ".agents/skills/x/SKILL.md", ".codex/config.toml", "node_modules/x/CLAUDE.md"]) expect(isInstructionFile(p), p).toBe(true);
+    // The folder's own name as a link to somewhere else in the repository.
+    expect(isInstructionFile(".claude")).toBe(true);
+    for (const p of ["README.md", "src/claude.ts", "docs/agents-guide.md", "agents/run.ts", "src/context.ts", "node_modules/x/index.js", "../CLAUDE.md", "sub/opencode.json", ""]) expect(isInstructionFile(p), p).toBe(false);
   });
   it("the bundle fingerprint changes with a path, a mode or a content id, and not with the order", () => {
     const a = { path: "CLAUDE.md", mode: "100644", blob: sha("1") };

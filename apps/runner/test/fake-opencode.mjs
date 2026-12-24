@@ -4,7 +4,7 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
-const dump = { argv: process.argv.slice(2), config: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? "null"), autoupdateOff: process.env.OPENCODE_DISABLE_AUTOUPDATE, projectConfigOff: process.env.OPENCODE_DISABLE_PROJECT_CONFIG ?? null, browserArgs: process.env.AGENT_BROWSER_ARGS ?? null, runnerOnly: process.env.SOME_RUNNER_ONLY_SETTING ?? null, model: null, effort: null, mcpServers: null, skillText: null };
+const dump = { argv: process.argv.slice(2), config: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? "null"), autoupdateOff: process.env.OPENCODE_DISABLE_AUTOUPDATE, projectConfigOff: process.env.OPENCODE_DISABLE_PROJECT_CONFIG ?? null, externalSkillsOff: process.env.OPENCODE_DISABLE_EXTERNAL_SKILLS ?? null, browserArgs: process.env.AGENT_BROWSER_ARGS ?? null, runnerOnly: process.env.SOME_RUNNER_ONLY_SETTING ?? null, model: null, effort: null, mcpServers: null, skillText: null };
 // BOS-4044: whether OpenCode's config folder could be written when this program started (null: no such folder yet).
 try {
   // Like OpenCode: $XDG_CONFIG_HOME, or ~/.config when it isn't set.
@@ -19,6 +19,8 @@ try {
 } catch {
   dump.skillText = "unreadable";
 }
+// BOS-3670: the runner's own plugin for a held run, read while the run is live.
+if (dump.config?.plugin?.[0]) dump.pluginText = readFileSync(new URL(dump.config.plugin[0]), "utf8");
 // Like OpenCode, the effort option lists the current model's variants.
 const options = [
   { id: "model", name: "Model", category: "model", currentValue: "a/one", options: [{ value: "a/one", name: "One" }, { value: "b/two", name: "Two" }, ...(process.env.FAKE_MODELS ? JSON.parse(process.env.FAKE_MODELS).map((v) => ({ value: v, name: v })) : [])] },
