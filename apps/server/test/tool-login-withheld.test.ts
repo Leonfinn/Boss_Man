@@ -169,6 +169,17 @@ describe("the server's answer to a run's secrets fetch leaves tool logins out (B
     expect(names(await c.secrets.resolveCompanyEnv(c.company.id, "merge"))).toEqual(["GIT_TOKEN", "OPENAI_API_KEY"]);
   });
 
+  it("leaves the server's own GitHub watch its token when a tool server names it, and still gives it to no run or runner job", async () => {
+    const c = await setup();
+    await c.grant("GITHUB_WATCH_TOKEN");
+    await c.toolServer("GITHUB_WATCH_TOKEN");
+    expect(names(await c.secrets.resolveCompanyEnv(c.company.id, "github_watch"))).toEqual(["GITHUB_WATCH_TOKEN"]);
+    const ceo = await c.chat(c.ceo.id);
+    const worker = await c.chat(c.worker.id);
+    for (const start of [ceo, worker]) expect(names(await c.secrets.resolveCompanyEnv(c.company.id, "run", start.runId))).toEqual([]);
+    for (const purpose of ["merge", "check", "deploy_tag"]) expect(names(await c.secrets.resolveCompanyEnv(c.company.id, purpose)), purpose).toEqual([]);
+  });
+
   it("refuses the fetch, handing over nothing, when it can't read the tool servers", async () => {
     const c = await setup();
     await c.grant(TOOL);

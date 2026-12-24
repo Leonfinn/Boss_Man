@@ -316,7 +316,8 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
       // treated the same, so a missing answer never hands anything over. Every tool server counts, the ones the scheduler leaves out too. Two names stay: one
       // that is also a harness's model login (the program can't start without it), and the git login, which the runner already keeps from every agent
       // (withoutGitCredentials) and the daemon needs for its own pushes. If the tool servers can't be read, this throws and the run gets nothing.
-      const withheld = run?.toolServersGiven === true ? new Set<string>() : new Set((await db.select({ secretEnv: mcpServers.secretEnv }).from(mcpServers).where(and(eq(mcpServers.companyId, companyId), isNotNull(mcpServers.secretEnv)))).map((s) => s.secretEnv!).filter((n) => !MODEL_LOGIN_NAMES.has(n) && !isDaemonOnlySecret(n)));
+      // The server's own reads (SERVER_ONLY_PURPOSES, which no runner can ask for) start no program, so nothing is withheld from them.
+      const withheld = SERVER_ONLY_PURPOSES.has(purpose) || run?.toolServersGiven === true ?new Set<string>() : new Set((await db.select({ secretEnv: mcpServers.secretEnv }).from(mcpServers).where(and(eq(mcpServers.companyId, companyId), isNotNull(mcpServers.secretEnv)))).map((s) => s.secretEnv!).filter((n) => !MODEL_LOGIN_NAMES.has(n) && !isDaemonOnlySecret(n)));
       const visible = serverOnly.filter((r) => !withheld.has(r.envName));
       const env: Record<string, string> = {};
       for (const r of visible) env[r.envName] = decryptSecret(master, r);
