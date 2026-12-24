@@ -149,17 +149,18 @@ async function setup(opts: { company?: number } = {}) {
   return { get built() { return built; }, db, clock, req, company, source, agent, ticket, reading, used, history, share, tick, wake, ran, held, wakeOf, lines, endAll, restart, close, starts };
 }
 
-/** Acme and Birch with half of one subscription each: Acme has used 80 points of the 95 Boss Man may use, Birch 5. */
-async function overShare(opts: { lending?: boolean; shares?: boolean; acme?: number; birch?: number; company?: number } = {}) {
+/** Acme and Birch with half of one subscription each: Acme has used 80 points of the 95 Boss Man may use, Birch 5, `hoursAgo`. */
+async function overShare(opts: { lending?: boolean; shares?: boolean; acme?: number; birch?: number; company?: number; hoursAgo?: number } = {}) {
   const c = (ctx = await setup(opts));
+  const spent = opts.hoursAgo ?? 10;
   const [acme, birch] = [await c.company("Acme"), await c.company("Birch")];
   const max = await c.source("Claude Max");
   await c.history(max.id, acme);
-  await c.used(max.id, acme, opts.acme ?? 80);
-  await c.used(max.id, birch, opts.birch ?? 5);
+  await c.used(max.id, acme, opts.acme ?? 80, spent);
+  await c.used(max.id, birch, opts.birch ?? 5, spent);
   // Read before the runs, as they ended and again just now, as a live account is.
-  await c.reading(max.id, 0, 11);
-  for (const hoursAgo of [9.9, 0.1]) await c.reading(max.id, (opts.acme ?? 80) + (opts.birch ?? 5), hoursAgo);
+  await c.reading(max.id, 0, spent + 1);
+  for (const hoursAgo of [spent - 0.1, 0.1]) await c.reading(max.id, (opts.acme ?? 80) + (opts.birch ?? 5), hoursAgo);
   if (opts.shares ?? true) await c.share(max.id, [[acme, 50], [birch, 50]], opts.lending ?? true);
   const ada = await c.agent(acme, "Ada", max.id);
   const ben = await c.agent(birch, "Ben", max.id);
@@ -683,7 +684,8 @@ describe("no alarm for a hold", () => {
   });
 
   it("every sweep for hours, then across the reset into the next week: no card, no push, one line a week", async () => {
-    const c = await overShare({ lending: false });
+    // Spent on an earlier UTC day whatever hour the test starts: $800 today would rightly raise the owner's spending card.
+    const c = await overShare({ lending: false, hoursAgo: 60 });
     const mine = await c.ticket(c.acme, "Tidy", c.ada);
     await c.wake(c.ada, "assigned", { ticketId: mine });
     await c.tick();
