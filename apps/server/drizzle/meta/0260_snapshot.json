@@ -1,6 +1,6 @@
 {
-  "id": "53cf577e-f7dc-4cc0-b797-a89bd47b02b8",
-  "prevId": "3e93d4eb-2e02-4ef7-be9e-c81d92acb9f1",
+  "id": "cdb9e85a-5110-4e11-a350-8df0a6ad0211",
+  "prevId": "99d9168e-bfda-4a84-bb69-1c1bba47d3b0",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -71,21 +71,6 @@
             },
             {
               "expression": "at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "activity_ticket": {
-          "name": "activity_ticket",
-          "columns": [
-            {
-              "expression": "ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -1882,6 +1867,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "squeeze": {
+          "name": "squeeze",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "ran_full": {
           "name": "ran_full",
           "type": "boolean",
@@ -2934,7 +2925,7 @@
           "name": "company_id",
           "type": "uuid",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
         "project_id": {
           "name": "project_id",
@@ -3106,7 +3097,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "set null",
+          "onDelete": "cascade",
           "onUpdate": "no action"
         },
         "cost_events_project_id_projects_id_fk": {
@@ -11042,21 +11033,6 @@
           "method": "btree",
           "with": {}
         },
-        "runs_run_ticket": {
-          "name": "runs_run_ticket",
-          "columns": [
-            {
-              "expression": "run_ticket_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "runs_live": {
           "name": "runs_live",
           "columns": [
@@ -14337,6 +14313,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "share_held_at": {
+          "name": "share_held_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "run_id": {
           "name": "run_id",
           "type": "uuid",
@@ -14402,21 +14384,6 @@
           "columns": [
             {
               "expression": "run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "wakes_ticket": {
-          "name": "wakes_ticket",
-          "columns": [
-            {
-              "expression": "ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

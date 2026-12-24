@@ -74,6 +74,7 @@ import { netguardAllowReport } from "./services/netguard-allow.js";
 import { deviceProfilesService } from "./services/device-profiles.js";
 import { ownerPreferencesService } from "./services/owner-preferences.js";
 import { releaseLogService } from "./services/release-log.js";
+import { setupReadbackService } from "./services/setup-readback.js";
 import { ownerSetupFacts } from "./services/owner-setup-check.js";
 import { closeStallAlertForRun, sweepService, type SweepLimits } from "./services/sweeps.js";
 import { stuckLedger } from "./services/stuck-ledger.js";
@@ -617,6 +618,11 @@ export async function buildApp(opts: AppOptions) {
     workspaceRoot: opts.workspaceRoot ?? "/home/node/workspaces",
     trace,
     flag: (n) => notes.notify({ ...n, level: "flag" }),
+    // BOS-3656: a message sent while the agent is answering goes into that run, no interrupt; the company's runner is found as the scheduler's steer does.
+    steer: async (companyId, runId, text) => {
+      const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, companyId));
+      return !!runner && runners.send(runner.id, { type: "run.message", runId, text, interrupt: false, steer: true });
+    },
     // DR-069 D2: read lazily, because the git host service and the host facts are made further down.
     // BOS-2116: lazy, because the semantic service is made further down.
     meaning: (companyId, ownerText) => meaningBriefLines(db, companyId, ownerText, { embedder: (c) => semantic.ticketEmbedder(c), wiki: (c, q) => semantic.similar(c, q) }),
@@ -1201,6 +1207,10 @@ export async function buildApp(opts: AppOptions) {
     // BOS-3731: a run counts as told to wrap up only once the runner says the message reached it.
     if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "message_delivered") {
       await maintenance.messageDelivered(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "recording a delivered wrap-up failed"));
+      // BOS-3656: the runner gave the run a message; one the chat passed in is now answered by it. Awaited here, before the
+      // runner's next event (the reply, the run's end) is applied and before the scheduler can start another chat run, so a
+      // confirmation never lands after the run it belongs to has moved on and the same message is answered twice.
+      await chat.onMessageDelivered(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chat steer confirm failed"));
     }
     await closeStallAlertForRun(db, clearing, event.runId)
       .then((closed) => (closed ? notes.syncDecisions() : null))
@@ -1995,6 +2005,11 @@ export async function buildApp(opts: AppOptions) {
   });
   const stopReleaseWatch = releaseWatch.start();
   app.addHook("onClose", async () => stopReleaseWatch());
+  // BOS-4235: about 15 minutes after the owner presses "Done" on a go-live setup card whose step names a fact Boss Man can read
+  // (the launcher's envMemoryCap is the first), the fact is read; if it still shows the old state the card comes back with the reading.
+  const setupReadback = setupReadbackService(db, { sources: { launcherChecks: () => launch.checks() }, now: opts.now, isLeader: () => leader.isLeader(), log: (m) => app.log.warn(m), wake: (w) => scheduler.notify(w.agentId, w) });
+  const stopSetupReadback = setupReadback.start();
+  app.addHook("onClose", async () => stopSetupReadback());
   // BOS-1749: bossman-ci/* branches the gate's own cleanup missed (a restart mid-check, a refused delete) are deleted from GitHub.
   // BOS-4242/BOS-4308: through the one throttled pass (at most 5 deletes per 30-minute pass, <= 10/hour, routed through BOS-4241's
   // hourly write limiter, raising a CEO alert card if > 25 branches or > 5 consecutive delete failures are seen). This idle timer
@@ -3788,5 +3803,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

@@ -59,7 +59,7 @@ describe("a message at the agent's next step (BOS-3731)", () => {
     const r = await run({ FAKE_STEER: "none", FAKE_TOOL_MS: "600" }, ["First.", "Second."]);
     expect(r.calls.map((c) => c.method)).toEqual(["session/prompt", "tool_done", "session/cancel", "session/prompt"]);
     expect(r.calls[3]!.text).toBe("First.\n\nSecond.");
-    expect(r.delivered).toHaveLength(1);
+    expect(r.delivered.map((d) => d.text)).toEqual(["First.", "Second."]);
   }, 15_000);
 
   it("a tool call that never ends is cut off when the wait is up, once", async () => {
