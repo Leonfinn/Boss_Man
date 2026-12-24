@@ -1997,7 +1997,8 @@ export class Workspaces {
         killGroup("SIGKILL"); // strays left behind by a check that has already exited
         // Only a log that is going to be kept is cut and redacted (a pass is not stored); a stop by the server adds its own line after.
         const fullLog = job && !(exitCode === 0 && !timedOut) ? prepareFullLog(logHead + (logCut ? `\n[... ${logCut} characters cut from the middle of the log ...]\n` : "") + logRest).log : undefined;
-        const result: VerifyResult = { ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...fenced, ...(fullLog !== undefined ? { fullLog } : {}), ...(job ? { stages: stageTracker.result().stages, ranFull: stageTracker.result().full } : {}) };
+        const tracked = job ? stageTracker.result() : null;
+        const result: VerifyResult = { ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...fenced, ...(fullLog !== undefined ? { fullLog } : {}), ...(tracked ? { stages: tracked.stages, ranFull: tracked.full, ...(tracked.squeeze.length ? { squeeze: tracked.squeeze } : {}) } : {}) };
         // The branch's scripts wrote in the check's temp folder, so it goes like a checkout does; clear never rejects without `must`.
         if (tmp) void this.clear(tmp).then(() => resolve(result));
         else resolve(result);
