@@ -281,8 +281,9 @@ describe.skipIf(!browser)("This host facts layout (BOS-924)", () => {
         await pp.close();
       }
     }
+    const engines: [string, Browser][] = [["chrome", browser!], ...(webkitBrowser ? [["webkit", webkitBrowser] as [string, Browser]] : [])];
     for (const [label, width, phone] of [["phone-390", 390, true], ["laptop-1280", 1280, false]] as const) {
-      for (const [engineName, engine] of [["chrome", browser!], ["webkit", webkitBrowser!]] as const) {
+      for (const [engineName, engine] of engines) {
         const ep = await engine.newPage({ viewport: { width, height: 844 }, deviceScaleFactor: 2, hasTouch: phone });
         try {
           await ep.setContent(HTML(true, phone), { waitUntil: "load" });
