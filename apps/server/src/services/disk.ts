@@ -6,7 +6,7 @@ import { and, eq, inArray, isNull } from "drizzle-orm";
 import { OPENCODE_DB_MAX_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
-import { dataHealthService, type DockerDf } from "./data-health.js";
+import { dataHealthService, type BackupsReport, type DockerDf } from "./data-health.js";
 
 /**
  * BOS-3938: `releaseMerged` frees a merged ticket's working copy once nothing has touched the ticket for `mergedGraceMs`
@@ -30,10 +30,10 @@ function pruneFailureStep(lastFailure: string | undefined): OpencodePruneFailure
   return "unknown";
 }
 
-export function diskService(db: Db, deps: { send: (runnerId: string, command: RunnerCommand) => boolean; limits?: Partial<DiskLimits>; now?: () => Date; dockerDf?: () => Promise<DockerDf | null> }) {
+export function diskService(db: Db, deps: { send: (runnerId: string, command: RunnerCommand) => boolean; limits?: Partial<DiskLimits>; now?: () => Date; dockerDf?: () => Promise<DockerDf | null>; backupsReport?: () => Promise<BackupsReport | null> }) {
   const limits = { ...DEFAULT_DISK_LIMITS, ...deps.limits };
   const now = deps.now ?? (() => new Date());
-  const health = dataHealthService(db, { now, dockerDf: deps.dockerDf });
+  const health = dataHealthService(db, { now, dockerDf: deps.dockerDf, backupsReport: deps.backupsReport });
 
   return {
     limits,
