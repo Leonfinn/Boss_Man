@@ -1,4 +1,4 @@
-import { commandRisks, DESTRUCTIVE, isUncheckedInlineRisk, PUSHING } from "./destructive.js";
+import { commandRisks, isUncheckedInlineRisk, matchesDestructive, PUSHING } from "./destructive.js";
 
 /**
  * BOS-4329. Routine inline interpreter checks (for example a reviewer's `node --input-type=module -e`
@@ -29,7 +29,7 @@ export function isBenignInlineOnly(command: string | string[]): boolean {
   if (!joined) return false;
   const risks = commandRisks(command);
   if (risks.length === 0 || !risks.every(isUncheckedInlineRisk)) return false;
-  if (new RegExp(DESTRUCTIVE, "i").test(joined) || new RegExp(PUSHING, "i").test(joined)) return false;
+  if (matchesDestructive(joined) || new RegExp(PUSHING, "i").test(joined)) return false;
   return true;
 }
 

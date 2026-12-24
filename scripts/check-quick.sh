@@ -11,7 +11,7 @@
 # Typecheck and vitest are heavy (1-1.5 GB, up to an hour), so they run only while holding the merge gate's one-slot check lock
 # (scripts/check-all.sh does the waiting and prints "waiting for a free check slot (place N ...)"); the gate keeps priority.
 # BOSSMAN_FULL_CHECK_NEXT (set by the merge gate when check-all.sh runs next): only the merge check, migration lint and script tests run.
-# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, app.ts/main.ts/mcp.ts, or reaching over CHECK_QUICK_BROAD_TESTS tests through imports, default 100, BOS-3145) is skipped unless CHECK_QUICK_FORCE_RELATED=1; its nearest tests (at most CHECK_QUICK_NEAR_MAX, default 30) run instead. Queued pre-review checks (BOSSMAN_PRE_REVIEW_CHECK=1) also skip the blanket apps/web whole-repo browser sweep (BOS-4207) while still running non-browser whole-repo tests and any branch/selected browser tests after building apps/web; the merge gate and GitHub CI run the full browser suite.
+# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, app.ts/main.ts/mcp.ts, or reaching over CHECK_QUICK_BROAD_TESTS tests through imports, default 100, BOS-3145) is skipped unless CHECK_QUICK_FORCE_RELATED=1; its nearest tests (at most CHECK_QUICK_NEAR_MAX, default 30) run instead. Queued pre-review checks (BOSSMAN_PRE_REVIEW_CHECK=1) also skip the blanket apps/web whole-repo browser sweep (BOS-4207) while still running non-browser whole-repo tests and any branch/selected browser tests after building apps/web; the merge gate and GitHub CI run the full browser suite. They also skip the blanket apps/server whole-repo sweep (BOS-4597), keeping the branch's own tests, those reading another changed package and those naming a changed file outside the packages.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 base="${BASE:-origin/main}"
@@ -209,6 +209,26 @@ whole_repo_on() { [ -n "${BOSSMAN_MERGE_CHECK:-}" ] || [ -n "${CHECK_QUICK_WHOLE
 # Skip the blanket apps/web browser sweep on pre-review checks (unless CHECK_QUICK_WHOLE_REPO=1); real merge-gate
 # checks and GitHub CI still run the full browser suite.
 pre_review_skip_browser() { [ -n "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] && [ -z "${CHECK_QUICK_WHOLE_REPO:-}" ]; }
+# BOS-4597: the same for apps/server. Any server change ran every server whole-repo test (71 to 79 files), about 3.4 minutes
+# and 30% of a pre-review check's slot time on 22 Dec; none of 17 pre-review failures in 31 hours came from it. The cost is per
+# file (each one starts its own in-process Postgres and imports the server), so no subset of "cheap" files saves much.
+# A pre-review check keeps only the files the change can be tied to; the merge check and GitHub CI run the whole set:
+#   - the branch's own test files (added or changed);
+#   - a test that reads another package the branch really changed (BOS-1789: owner-control-list.test.ts reads apps/web);
+#   - a test that names a changed file outside the packages by path (BOS-2286: compose-memory-limits.test.ts).
+# Known limit: a reason found only through a helper in test/ is missed (the server has none today); the merge check runs it.
+pre_review_server_keep() { # pre_review_server_keep <files relative to apps/server>: the ones a pre-review check still runs
+  local t p own
+  own="$(related_files apps/server | { grep -E "$test_file_re" || true; })"
+  for t in $1; do
+    if [ -n "$own" ] && grep -qxF -- "$t" <<<"$own"; then echo "$t"; continue; fi
+    for p in $(whole_repo_pkgs_in "apps/server/$t"); do
+      [ "$p" != apps/server ] || continue
+      if has "^$p/"; then echo "$t"; continue 2; fi
+    done
+    if [ -n "$wr_outside" ] && grep -qF -f <(printf '%s\n' "$wr_outside") "apps/server/$t" </dev/null 2>/dev/null; then echo "$t"; fi
+  done
+}
 # BOS-1789: a whole-repo test also reads files of another package (the server's owner-control-list.test.ts reads apps/web, the
 # runner tests read apps/runner/Dockerfile). Which packages a test reads is taken from the package paths its text names (and its
 # helpers' text): "apps/web", "packages/shared", or the relative form "../../web/src". The gate then runs such a test when the
@@ -859,6 +879,14 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
           fi
         fi
         files="$({ printf '%s\n' "$non_browser"; printf '%s\n' "$changed_web_browser"; } | { grep . || true; } | sort -u)"
+        [ -n "$files" ] || continue
+      fi
+      if [ "$d" = apps/server ] && pre_review_skip_browser; then
+        # BOS-4597: no blanket server sweep on a pre-review check (see pre_review_server_keep).
+        wr_all_n="$(grep -c . <<<"$files")"
+        files="$(pre_review_server_keep "$files")"
+        wr_skip_n=$((wr_all_n - $(grep -c . <<<"$files" || true)))
+        [ "$wr_skip_n" -eq 0 ] || echo "SKIP  whole-repo tests (apps/server, $wr_skip_n of $wr_all_n files): skipped on a pre-review check, the merge check and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)"
         [ -n "$files" ] || continue
       fi
       without_ran "$d" "$files"
