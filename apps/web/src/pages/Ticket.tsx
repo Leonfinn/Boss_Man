@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { POINTS_EXPLAINED, TASK_SIZES, ticketRef, windowLabel } from "@boss-man/shared";
+import { POINTS_EXPLAINED, readShareHold, shareHoldBanner, TASK_SIZES, ticketRef, windowLabel } from "@boss-man/shared";
 import { api, ApiError, RISKS, type Company, type Risk, type TicketDetail, type WorkspaceDiff } from "../api";
 import { RiskLevels, useRiskTiers } from "../components/RiskHelp";
 import { FieldHelp } from "../components/FieldHelp";
@@ -460,6 +460,9 @@ function holdBanner(t: TicketDetail): { headline: string; detail: string } {
     ? new Date(t.quotaHeldUntil).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) +
       " UTC"
     : "when it resets";
+  // DR-099: held by the company's share. The words, and what ends it, are the shared ones the Board uses too.
+  const share = readShareHold(t.quotaHeldReason);
+  if (share) return shareHoldBanner(share, t.assignee, t.quotaHeldUntil ? reset.replace(", ", " at ") : null);
   const account = source ? `${agent} is paid from ${source}, whose ${limit} is nearly used up.` : `${agent}'s ${limit} is nearly used up.`;
   const paused = `Boss Man pauses their routine work until it resets on ${reset}.`;
   const choice = `Run this one now, mark it urgent, or move ${agent} to another account in Agents.`;
@@ -876,7 +879,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       {/* One press (BOS-471): with a sign-off card open, this button is that card's answer too. */}
       <p className="muted" style={{ fontSize: 14 }}>
         {approves}
-        {t.signoffWaiting || t.signoff === "missing" ? " This is also your sign-off: one press approves, signs off and merges." : ""}
+        {t.signoffWaiting || t.signoff === "missing" ? (t.repoUrl ? " This is also your sign-off: one press approves, signs off and merges." : " This is also your sign-off: one press approves, signs off and finishes it.") : ""}
       </p>
       {sendingBack ? (
                 <>
@@ -1199,11 +1202,11 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 t.pullRequestNumber && t.pullRequestNote ? "waiting on the pull request" :
                 open.length ? `waiting for ${who}${t.ownerSignoff ? ", then you" : ""}` :
                 beingChecked ? "being checked; nobody is asked until it passes" :
-                approvedMerging ? "approved; Boss Man merges it" :
+                approvedMerging ? (t.repoUrl ? "approved; Boss Man merges it" : "approved; Boss Man finishes it") :
                 heldNotOwner ? reviewHold!.hint :
                 // Said from the decisions themselves (BOS-503), not guessed from the policy.
                 t.signoff === "waiting" || t.signoff === "missing" ? "waiting for your sign-off" :
-                t.signoff === "signed_off" ? "you signed it off; it merges next" :
+                t.signoff === "signed_off" ? (t.repoUrl ? "you signed it off; it merges next" : "you signed it off; Boss Man finishes it") :
                 "waiting for you"
               }
             >

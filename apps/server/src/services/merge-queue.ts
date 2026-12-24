@@ -8,7 +8,7 @@ import { type EstimateUnreliable, type RiskTier, riskOf, ticketRef } from "@boss
 import { estimateAccuracy, type EstimateStore } from "./merge-estimates.js";
 import type { Db } from "../db/client.js";
 import { stageLine } from "./check-stage-line.js";
-import { agents, checkJobs, checkResults, checkWorkers, companies, decisions, reviewRequests, runs, ticketDependencies, tickets } from "../db/schema.js";
+import { agents, checkJobs, checkResults, checkWorkers, companies, decisions, projects, reviewRequests, runs, ticketDependencies, tickets } from "../db/schema.js";
 import { evaluate } from "./review-kinds.js";
 import { softHold, softHoldReason } from "./deploy-wait-hold.js";
 import { GITHUB_WAIT_LABEL, holdView, mergeHolds } from "./review-holds.js";
@@ -512,8 +512,9 @@ export const mergeQueueQueries = {
   /** Approved work still in review, oldest state change first: a company+state index range. */
   inReview: (db: Db, companyId: string) =>
     db
-      .select({ id: tickets.id, number: tickets.number, title: tickets.title, urgent: tickets.urgent, risk: tickets.risk, pullRequestUrl: tickets.pullRequestUrl, pullRequestNote: tickets.pullRequestNote, lastActivityAt: tickets.lastActivityAt, stateChangedAt: tickets.stateChangedAt })
+      .select({ id: tickets.id, number: tickets.number, title: tickets.title, urgent: tickets.urgent, risk: tickets.risk, pullRequestUrl: tickets.pullRequestUrl, pullRequestNote: tickets.pullRequestNote, lastActivityAt: tickets.lastActivityAt, stateChangedAt: tickets.stateChangedAt, repoUrl: projects.repoUrl })
       .from(tickets)
+      .innerJoin(projects, eq(projects.id, tickets.projectId))
       .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "review")))
       .orderBy(tickets.stateChangedAt)
       .limit(200),
@@ -773,7 +774,8 @@ export function mergeQueueService(
       for (const l of live) if (!slotOf.has(l.ticketId) && l.ciBudget) ciBudgetWait.set(l.ticketId, l.ciBudget);
       for (const l of live) if (!slotOf.has(l.ticketId) && l.turn) turnWait.set(l.ticketId, l.turn);
       // BOS-2479: a push to main under way holds no slot (its check is over) but is what a runner update waits for, so it
-      // stays in Running now: whenever the update banner says a merge is being pushed, this tab shows it.
+      // stays in Running now. The update banner's merges "going into main" can also hold one whose check has just passed
+      // (BOS-4360, at most 5 minutes): until its push begins, this tab shows that one in the queue, waiting for its turn.
       live = live.filter((l) => slotOf.has(l.ticketId) || !!l.pushingSince);
       // BOS-1757: a running merge job is what holds a slot, so it is listed even when no landing marker owns it (the ticket
       // was sent back, or the server restarted). The Checks panel counts the same rows, so the two screens can't disagree.
@@ -1012,7 +1014,9 @@ export function mergeQueueService(
         }
         const view = (kind: HoldingCardView["kind"], staleHintText: string | null = null): HoldingCardView => ({ id: card!.id, kind, question: shortQuestion(card!.question), raisedBy: card!.raisedBy, raisedAt: card!.raisedAt.toISOString(), staleHint: staleHintText });
         if (card?.type === "risk_review") {
-          waiting.push({ ...base, state: "waiting_for_sign_off", label: "waiting for your sign-off", stuck: overAnHour || failedCheck, next: "Boss Man merges it as soon as you answer the sign-off.", actor: "owner", decisionId: card.id, card: view("sign_off"), signedOffAt: null });
+          // BOS-4017: with no code repo there is nothing to merge; approving finishes the work.
+          const noRepo = !r.repoUrl;
+          waiting.push({ ...base, state: "waiting_for_sign_off", label: "waiting for your sign-off", stuck: overAnHour || failedCheck, next: noRepo ? "Boss Man finishes the work as soon as you approve it; there is no code to merge." : "Boss Man merges it as soon as you answer the sign-off.", actor: "owner", decisionId: card.id, card: view("sign_off"), signedOffAt: null });
           continue;
         }
         if (card?.type === "check_stuck") {

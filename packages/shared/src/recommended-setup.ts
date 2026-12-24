@@ -88,6 +88,18 @@ export function duplicateRuleLines(rulesText: string | null | undefined, builtIn
   return out;
 }
 
+const ruleLineWords = (line: string): string => norm(line);
+
+/**
+ * BOS-3864: the heading a "remove this rule" row reads, naming the rule line it removes, so four such rows are not
+ * four identical "Remove a company rule…" headings. Long lines are cut so the heading stays one line's worth.
+ */
+export function duplicatedRuleTitle(line: string): string {
+  const words = ruleLineWords(line).replace(/^-\s*/, "");
+  const short = words.length > 90 ? `${words.slice(0, 87).replace(/\s+\S*$/, "")}…` : words;
+  return `Remove the company rule “${short}”: built-in guidance now repeats it`;
+}
+
 /** A short stable key for a rule line (the row key), so the same line is the same row on every load. */
 export function ruleKey(line: string): string {
   let h = 5381;

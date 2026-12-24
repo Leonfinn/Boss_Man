@@ -22,7 +22,8 @@ export function shortTitle(question: string): string {
 /** What the server's dashboard read says about the lines it owns; a missing field is an older server. */
 export type HealthData = {
   runner?: { registered: boolean; connected: boolean; lastSeenAt: string | null } | null;
-  usage?: { agents: number; accounts: string[]; firstResetAt: string | null } | null;
+  /** `share`: how many of the agents wait for their company's share of a subscription; absent from an older server. */
+  usage?: { agents: number; share?: number; accounts: string[]; firstResetAt: string | null } | null;
   update?: { waiting: boolean; phase: string | null; deadline: string | null } | null;
   /** BOS-1634: agents at once across all companies, as saved and in force; absent from an older server. */
   runLimit?: LimitInForce | null;
@@ -96,7 +97,9 @@ export function healthLines(input: { health: HealthData | null | undefined; merg
   else if (u.agents > 0) {
     const who = u.accounts.length === 1 ? `${u.accounts[0]} account` : u.accounts.length > 1 ? `${u.accounts.length} accounts` : "An account";
     const reset = u.firstResetAt ? (u.accounts.length > 1 ? `, first resets at ${clock(u.firstResetAt)}` : ` resets at ${clock(u.firstResetAt)}`) : " has no reset time yet";
-    usage = { key: "usage", tone: "warn", symbol: "‖", state: figureText("usage.held", u.agents), pill: u.firstResetAt ? `${u.agents} held till ${clock(u.firstResetAt)}` : `${u.agents} held`, text: `${who}${reset}.`, href: "#/agents", linkText: "Agents" };
+    // A share's hold (DR-099) can end sooner than the reset, or not at it, so it gets no time.
+    const text = u.share === u.agents ? "Waiting for this company's share of a subscription." : `${who}${reset}.${u.share ? " Some wait for this company's share of a subscription." : ""}`;
+    usage = { key: "usage", tone: "warn", symbol: "‖", state: figureText("usage.held", u.agents), pill: u.firstResetAt && !u.share ? `${u.agents} held till ${clock(u.firstResetAt)}` : `${u.agents} held`, text, href: "#/agents", linkText: "Agents" };
   } else if (cantStart) usage = { key: "usage", tone: "warn", symbol: "‖", state: "No usage limit holds, but no agent can start yet", pill: "Can't start yet", text: "Agents can't start until setup is finished.", href: "#/setup", linkText: "Finish setting up" };
   else usage = { key: "usage", tone: "ok", symbol: "✓", state: "No agent held by a usage limit", pill: "No limit holds", text: "Every agent can start when it has work.", href: "#/agents", linkText: "Agents" };
 
@@ -179,7 +182,11 @@ export function RightNow({ lines, paused, companyId, loading, onResume }: { line
 
 /** The tag and button words for one of the owner's items. */
 export function needsKind(d: Pick<Decision, "kind" | "options" | "context">): { tag: string; button: string } {
-  if (d.kind === "signoff" || d.context?.type === "risk_review") return { tag: "Sign-off", button: "Sign off" };
+  if (d.kind === "signoff" || d.context?.type === "risk_review") {
+    // BOS-4017: a project with no code repo has nothing to merge; its sign-off card offers "Approve".
+    if (d.options.includes("Approve") && !d.options.includes("Approve and merge")) return { tag: "Sign-off", button: "Approve" };
+    return { tag: "Sign-off", button: "Sign off" };
+  }
   if (d.options.includes("Approve plan")) return { tag: "Review", button: "Review" };
   return { tag: "Card", button: "Answer" };
 }
