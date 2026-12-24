@@ -19,6 +19,7 @@ import type { deployWaitService } from "../services/deploy-wait.js";
 import type { selfDeployService } from "../services/self-deploy.js";
 import { InstallError, type releaseWatchService } from "../services/release-watch.js";
 import type { ActiveWait } from "../services/update-waits.js";
+import type { UpdateImpactDay } from "../services/update-impact.js";
 
 const Uuid = z.string().uuid();
 const IdParam = z.object({ id: Uuid });
@@ -39,6 +40,8 @@ export function serverAdminRoutes(
     cancelRun: (runId: string) => Promise<unknown>;
     /** BOS-2058: every update wait that is on, from update-waits.ts (the same list server_status shows the CEO). */
     activeWaits: () => Promise<ActiveWait[]>;
+    /** BOS-3729: the last 14 UTC days of updates, held start minutes and restarted merges for one company (update-impact.ts). */
+    updateImpact: (companyId: string) => Promise<UpdateImpactDay[]>;
     /** BOS-2663: the new-release watch of an install from the published images. */
     releaseWatch: ReturnType<typeof releaseWatchService>;
     /**
@@ -48,7 +51,7 @@ export function serverAdminRoutes(
     approveRunnerCard: (decisionId: string, req: FastifyRequest) => Promise<unknown>;
   },
 ) {
-  const { db, scheduler, maintenance, runnerReport, launch, companyDelete, selfDeploy, deployWait, deploysSvc, cancelRun, activeWaits, releaseWatch, approveRunnerCard } = deps;
+  const { db, scheduler, maintenance, runnerReport, launch, companyDelete, selfDeploy, deployWait, deploysSvc, cancelRun, activeWaits, updateImpact, releaseWatch, approveRunnerCard } = deps;
   // The Updates panel's "new release" line and its two switches. An install that isn't from the images answers { active: false }.
   owner.get("/api/release-watch", async () => releaseWatch.status());
   owner.put("/api/release-watch", async (req) => releaseWatch.setOptions(z.object({ enabled: z.boolean().optional(), ntfy: z.boolean().optional() }).strict().parse(req.body ?? {})));
@@ -110,6 +113,16 @@ export function serverAdminRoutes(
   owner.get("/api/maintenance", async () => maintenance.status());
   // BOS-2408: each past update wait, kept in the database (start, swap tries, notable moments, how it ended).
   owner.get("/api/maintenance/history", async (req) => ({ holds: await maintenance.history(z.coerce.number().int().min(1).max(100).catch(20).parse((req.query as { limit?: string }).limit)) }));
+  // BOS-3729: updates per UTC day beside the minutes new run starts were held and merges restarted by a switch, so
+  // frequent updates can be judged by their price. The owner's System page reads this; server_status reads the same rows.
+  owner.get("/api/maintenance/update-impact", async (req) => {
+    const { companyId } = z.object({ companyId: Uuid.optional() }).parse(req.query);
+    const [company] = companyId
+      ? await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId))
+      : await db.select({ id: companies.id }).from(companies).limit(1);
+    if (!company) return { days: [] };
+    return { days: await updateImpact(company.id).catch(() => []) };
+  });
   // The Settings → Runner update panel: the live state first, then the last update as history (BOS-465).
   owner.get("/api/runner-report", async () => runnerReport.updatePanel());
   owner.post("/api/maintenance/start", async (req, reply) => {

@@ -18,7 +18,7 @@ import { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settin
 import { Watchdog } from "./settings/Watchdog";
 import { CeoApprovals, CompanyPause, GoalCheck,StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
 import { FenceSetting, SecondOpinionSetting, NudgeCap, RunTimeLimit } from "./settings/Permissions";
-import { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, MainCiSetting, PrivateDetails, StopAllWork, SelfDeploy, ServerHealth } from "./settings/System";
+import { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, MainCiSetting, PrivateDetails, StopAllWork, SelfDeploy, ServerHealth, UpdateImpact } from "./settings/System";
 import { ServerPanel, ThisHost, NetguardAllow } from "./settings/ThisHost";
 import { ServerCompany } from "./settings/ServerCompany";
 import { Devices } from "./settings/Devices";
@@ -36,7 +36,7 @@ export { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settin
 export { Watchdog } from "./settings/Watchdog";
 export { GoalCheck, StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
 export { FenceSetting, SecondOpinionSetting, NudgeCap, RunTimeLimit } from "./settings/Permissions";
-export { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, PrivateDetails, StopAllWork, SelfDeploy, TrialLines, useNow } from "./settings/System";
+export { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, PrivateDetails, StopAllWork, SelfDeploy, TrialLines, useNow, UpdateImpact } from "./settings/System";
 export { ServerPanel, ThisHost, NetguardAllow, deployerScriptLine } from "./settings/ThisHost";
 export { Devices } from "./settings/Devices";
 export { Account } from "./settings/Account";
@@ -417,6 +417,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       <>
         <SelfDeploy go={go} />
         <StopAllWork />
+        <UpdateImpact companyId={company?.id} />
         <ServerHealth />
       </>
     ),
