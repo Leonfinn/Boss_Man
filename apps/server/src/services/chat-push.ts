@@ -135,7 +135,8 @@ export function chatPushService(
         // The urgent line is quoted when there is one, so a push in quiet hours shows why it came.
         const body = firstLine((urgent ?? group[group.length - 1]!).text) || "Open Boss Man to read it.";
         const link = linkOf(first.companyId, first.agentId);
-        const flag = () => deps.notes.notify({ companyId: first.companyId, agentId: first.agentId, level: "flag", title, body, link });
+        // No agentId: chat notices must not use up the agent's hourly cap and turn its next page into a note.
+        const flag = () => deps.notes.notify({ companyId: first.companyId, level: "flag", title, body, link });
         try {
           const s = await deps.notes.getSettings();
           // No ntfy set up: the existing browser notification (a flag in the feed) is the fallback.

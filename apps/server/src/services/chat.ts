@@ -534,9 +534,11 @@ export function chatService(
         .update(ownerChatMessages)
         .set({ runId })
         .where(and(mine, eq(ownerChatMessages.runId, cut.id), notExists(db.select({ id: paAnswers.id }).from(paAnswers).where(eq(paAnswers.chatMessageId, ownerChatMessages.id)))))
-        .returning({ id: ownerChatMessages.id });
-      // What the cut-off run posted was said in reply, and stays that way now its owner message has moved.
-      if (moved.length) await db.update(ownerChatMessages).set({ pushHandledAt: now() }).where(and(eq(ownerChatMessages.runId, cut.id), ne(ownerChatMessages.role, "owner"), isNull(ownerChatMessages.pushHandledAt)));
+        .returning({ createdAt: ownerChatMessages.createdAt });
+      if (!moved.length) return;
+      // What the cut-off run said in reply stays a reply now its owner message has moved.
+      const asked = new Date(Math.min(...moved.map((m) => m.createdAt.getTime())));
+      await db.update(ownerChatMessages).set({ pushHandledAt: now() }).where(and(eq(ownerChatMessages.runId, cut.id), ne(ownerChatMessages.role, "owner"), gte(ownerChatMessages.createdAt, asked), isNull(ownerChatMessages.pushHandledAt)));
     },
 
     /**

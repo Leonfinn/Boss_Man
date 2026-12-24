@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, notifications, ownerChatMessages, runs } from "../src/db/schema.js";
+import { agents, notifications, ownerChatMessages, runs, wakes } from "../src/db/schema.js";
 import { CHAT_PUSH_MAX_TRIES, chatPushService } from "../src/services/chat-push.js";
 import { chatService } from "../src/services/chat.js";
 import { signedInOwner } from "./helpers/owner-session.js";
@@ -111,10 +111,40 @@ describe("owner chat pushes (BOS-3866)", () => {
     await c.message({ role: "owner", text: "And BOS-8?", runId: run!.id, createdAt: new Date("2026-10-17T12:00:30Z") });
     const chat = chatService(c.db, { notify: async () => {}, workspaceRoot: "/ws" });
     await chat.onRunEnded(run!.id, "the model stopped answering");
-    c.setClock(new Date("2030-01-01T12:00:00Z"));
+    // The failure line is stamped by the database's real clock; move it onto the test's.
+    await c.db.update(ownerChatMessages).set({ createdAt: new Date("2026-10-17T12:00:40Z") }).where(eq(ownerChatMessages.role, "system"));
+    c.setClock(new Date("2026-10-17T12:03:00Z"));
 
     expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1 });
     expect(c.pushed.map((p) => p.body.message)).toEqual(["BOS-7 is finished: the export button works."]);
+  });
+
+  it("still pushes what a run said before a passed-in message when a restart cuts that run off", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", SETTINGS);
+    const chatRun = { companyId: c.company.id, agentId: c.ceo.id, purpose: "chat" } as const;
+    const [cut] = await c.db.insert(runs).values({ ...chatRun, outcome: "interrupted" }).returning();
+    await c.message({ text: "BOS-7 is finished: the export button works.", runId: cut!.id });
+    await c.message({ role: "owner", text: "And BOS-8?", runId: cut!.id, createdAt: new Date("2026-10-17T12:00:30Z") });
+    await c.message({ text: "BOS-8 is still in review.", runId: cut!.id, createdAt: new Date("2026-10-17T12:00:50Z") });
+    const [next] = await c.db.insert(runs).values(chatRun).returning();
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: "chat", runId: next!.id, causedByRunId: cut!.id });
+    await chatService(c.db, { notify: async () => {}, workspaceRoot: "/ws" }).claim(c.company.id, c.ceo.id, next!.id);
+    c.setClock(new Date("2026-10-17T12:03:00Z"));
+
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1 });
+    expect(c.pushed.map((p) => p.body.message)).toEqual(["BOS-7 is finished: the export button works."]);
+  });
+
+  it("doesn't use up the agent's hourly cap with chat notices, so its next page stays a page", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, ntfy: null, agentHourlyCap: 1 });
+    await c.message({ text: "Boss Man: a ticket finished." });
+    c.setClock(new Date("2026-10-17T12:03:00Z"));
+    await c.chatPush.sweep();
+
+    const page = await c.notes.notify({ companyId: c.company.id, agentId: c.ceo.id, level: "page", title: "The disk is nearly full", link: "#/notifications" });
+    expect(page).toMatchObject({ level: "page", demotedBy: null });
   });
 
   it("holds pushes from 00:00 to 08:00 when the owner set no quiet hours of their own", async () => {
