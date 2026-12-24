@@ -25,6 +25,7 @@ import type { alertClearing } from "./alert-clearing.js";
 import { raiseDueGoalChecks } from "./goal-check.js";
 import { raiseHeldPortalCards } from "./feature-portal.js";
 import { record } from "./activity.js";
+import { planLiveNote, notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { agentWipHold, awaitingPlanApprovalSql, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, nothingToDoFor, readWipLimits, ticketIsBlocked, wasStarted, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { blockedHolds, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
 import { checkPriority } from "./check-gate.js";
@@ -58,6 +59,7 @@ import { BANNER_FAULT_KINDS } from "./line-faults.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { startForRegularJobs } from "./stuck-ledger.js";
+import { shareHeldAgentIds } from "./share-holds.js";
 
 export type SweepLimits = {
   staleAfterMs: number;
@@ -237,9 +239,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
 
   async function withdraw(ids: string[]) {
     if (!ids.length) return;
-    await db.update(decisions).set({ status: "withdrawn", dedupeKey: null }).where(and(inArray(decisions.id, ids), eq(decisions.status, "open")));
+    const closed = await db.update(decisions).set({ status: "withdrawn", answeredAt: now(), dedupeKey: null }).where(and(inArray(decisions.id, ids), eq(decisions.status, "open"))).returning({ id: decisions.id, companyId: decisions.companyId });
     // Withdrawn without an answer: their notifications are read now (BOS-413).
     await db.update(notifications).set({ readAt: now() }).where(and(inArray(notifications.decisionId, ids), isNull(notifications.readAt)));
+    for (const c of closed) await notifyCeoPlansCardClosed(db, c.companyId, c.id, { how: "closed by Boss Man", detail: "the condition it was raised for no longer applies" });
   }
 
   /** Tells the company's CEO once, as a ticketless decision wake (one per raised card). */
@@ -1703,6 +1706,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     let raised = 0;
     for (const { ticket, agent } of rows) {
       const planAt = ticket.ceoPlanDeadline!;
+      // BOS-3953: the live note goes after the 300-character cut so a closed card the plan names is never cut off.
+      const planLive = await planLiveNote(db, ticket.companyId, ticket.ceoPlan);
       const row = await opts.alert({
         companyId: ticket.companyId,
         kind: "looks_stuck",
@@ -1710,7 +1715,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         duty: true,
         ticketId: ticket.id,
         about: ticket.assigneeAgentId ? [ticket.assigneeAgentId] : [],
-        question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed. The ticket is ${ticket.systemState.replace("_", " ")}${agent ? `, assigned to ${agent}` : ""}. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}`,
+        question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed. The ticket is ${ticket.systemState.replace("_", " ")}${agent ? `, assigned to ${agent}` : ""}. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
         options: [REASSIGN, "Got it"],
         recommended: "Got it",
         dedupeKey: `missed:${ticket.id}:plan:${planAt.getTime()}`,
@@ -1750,9 +1755,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         ),
       );
     const busy = await busyAgents();
+    // Held by the company's share (DR-099): it starts by itself, so it isn't forgotten and must not end in a "looks stuck" card.
+    const shareHeld = await shareHeldAgentIds(db);
     // Most important objective first (a lower number is more important; no objective goes last), then idle longest.
     const rank = (c: (typeof rows)[number]) => Math.min(c.krPriority ?? 99, c.msPriority ?? 99);
-    const candidates = rows.filter((c) => !busy.has(c.ticket.assigneeAgentId!)).sort((a, b) => rank(a) - rank(b) || a.ticket.lastActivityAt.getTime() - b.ticket.lastActivityAt.getTime());
+    const candidates = rows.filter((c) => !busy.has(c.ticket.assigneeAgentId!) && (c.ticket.urgent || !shareHeld.has(c.ticket.assigneeAgentId!))).sort((a, b) => rank(a) - rank(b) || a.ticket.lastActivityAt.getTime() - b.ticket.lastActivityAt.getTime());
     const result = { woken: 0, gaveUp: planCards };
     const done = new Set<string>();
     for (const { ticket, agent } of candidates) {
@@ -1785,6 +1792,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const planAt = ticket.ceoPlanDeadline;
       if (planAt && planHoldsAlerts(ticket, t, limits.planGraceMs) && recent.length >= MISSED_NUDGES_PER_DAY) continue;
       if (planAt && t.getTime() >= planAt.getTime() + limits.planGraceMs && !ticket.ceoPlanAlertedAt && recent.length >= MISSED_NUDGES_PER_DAY) {
+        // BOS-3953: the live note goes after the 300-character cut so a closed card the plan names is never cut off.
+        const planLive = await planLiveNote(db, ticket.companyId, ticket.ceoPlan);
         const row = await opts.alert({
             companyId: ticket.companyId,
             kind: "looks_stuck",
@@ -1792,7 +1801,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             duty: true,
             ticketId: ticket.id,
             about: [agentId],
-            question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed with nothing moving. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}`,
+            question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed with nothing moving. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
             options: [REASSIGN, "Got it"],
             recommended: REASSIGN,
             dedupeKey: `missed:${ticket.id}:plan:${planAt.getTime()}`,
@@ -1949,8 +1958,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       );
     const busy = await busyAgents();
     const rank = (c: (typeof rows)[number]) => Math.min(c.krPriority ?? 99, c.msPriority ?? 99);
+    const shareHeld = await shareHeldAgentIds(db); // A free slot is no use to work that waits for its company's share.
     const candidates = rows
-      .filter((c) => !busy.has(c.ticket.assigneeAgentId!))
+      .filter((c) => !busy.has(c.ticket.assigneeAgentId!) && (c.ticket.urgent || !shareHeld.has(c.ticket.assigneeAgentId!)))
       .sort((a, b) => Number(b.ticket.urgent) - Number(a.ticket.urgent) || rank(a) - rank(b) || a.ticket.lastActivityAt.getTime() - b.ticket.lastActivityAt.getTime());
     const room = new Map<string, number>();
     for (const { ticket } of candidates) {
@@ -2082,8 +2092,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         ),
       );
     const rank = (c: (typeof rows)[number]) => Math.min(c.krPriority ?? 99, c.msPriority ?? 99);
+    const shareHeld = await shareHeldAgentIds(db); // A free slot is no use to work that waits for its company's share.
     const candidates = rows
-      .filter((c) => !busy.has(c.ticket.assigneeAgentId!))
+      .filter((c) => !busy.has(c.ticket.assigneeAgentId!) && (c.ticket.urgent || !shareHeld.has(c.ticket.assigneeAgentId!)))
       .sort((a, b) => Number(b.ticket.urgent) - Number(a.ticket.urgent) || rank(a) - rank(b) || a.ticket.createdAt.getTime() - b.ticket.createdAt.getTime());
     let woken = 0;
     for (const { ticket } of candidates) {
@@ -2161,7 +2172,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       )
       .orderBy(asc(agents.name));
     const byCompany = new Map<string, typeof idle>();
-    for (const a of idle) if (!busy.has(a.id)) byCompany.set(a.companyId, [...(byCompany.get(a.companyId) ?? []), a]);
+    const shareHeld = await shareHeldAgentIds(db);
+    for (const a of idle) if (!busy.has(a.id) && !shareHeld.has(a.id)) byCompany.set(a.companyId, [...(byCompany.get(a.companyId) ?? []), a]);
     let asked = 0;
     // Companies whose "nothing can start" clock keeps running (or wasn't judged this pass); every other clock is reset below (BOS-1662).
     const stuckOrUnjudged = new Set<string>();
@@ -2587,10 +2599,12 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // BOS-3889: a priority ticket sent back for a clash keeps its place for up to 4 hours; past that (or once it is back in
       // the line, or gone for another reason) its pending mark ends here, before the left holds below are let go.
       if (!held) await step("end re-merge pending", () => endRemergePending(db, tellCeo, () => t), 0);
-      if (!held && opts.releaseUnblocked) await step("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t), 0);
+      // BOS-4573: a release can wait minutes on the runner's trial merge, past this step's time limit, so neither hold step is
+      // started again while its earlier run is still going.
+      if (!held && opts.releaseUnblocked) await step("release left overlap holds", alone("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t)), 0);
       // BOS-3884: finished work held before review waits in Review, not Blocked: one an older server parked in Blocked moves
       // there, and one whose hold lifted with no merge signal seen is released.
-      if (!held && opts.releaseUnblocked) await step("held before review", () => settleHeldBeforeReview(db, opts.releaseUnblocked!, () => t), { moved: 0, released: 0 });
+      if (!held && opts.releaseUnblocked) await step("held before review", alone("held before review", () => settleHeldBeforeReview(db, opts.releaseUnblocked!, () => t)), { moved: 0, released: 0 });
       // BOS-4470: once a project's runner can try a merge, today's same-files holds are tried again; the clean ones are released.
       if (!held && opts.releaseUnblocked && opts.trialRunners)
         await step("overlap re-test", alone("overlap re-test", () => retestOverlapHolds(db, { trial: opts.trialRunners!, release: opts.releaseUnblocked!, tellCeo, now: () => t })), { projects: 0, tested: 0, released: 0, stillHeld: 0, noAnswer: 0 });

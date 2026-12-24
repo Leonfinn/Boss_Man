@@ -12,6 +12,7 @@ import { agents, decisions, features, fundingSources, reviewHolds, reviewRequest
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { signoffClearedReason } from "./signoff.js";
 import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
 import { runnerImageCommit } from "./runner-image.js";
@@ -642,6 +643,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       // Named on that ticket's activity too, so the owner reads there that it's done.
       const ticketId = freed.find((f) => f.ticketId)?.ticketId;
       await record(db, { companyId: row.companyId, ...(ticketId ? { ticketId } : {}), kind: "decision_withdrawn", summary: `Boss Man closed "${done.question.slice(0, 120)}" by itself: ${note}`, at: t });
+      await notifyCeoPlansCardClosed(db, row.companyId, row.id, { how: "closed by Boss Man", detail: note });
     }
     return closed;
   }
