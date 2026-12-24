@@ -39,8 +39,27 @@ async function setup(diff: object = DIFF) {
       reply(c.phase === "prepare" ? { status: "prepared" } : { status: "merged", commit: MERGE });
       return true;
     }
+    if (c.type === "workspace.trialMerge") {
+      void db.select({ id: tickets.id, files: tickets.diffFiles }).from(tickets).then((rows) => {
+        const filesOf = new Map(rows.map((r) => [r.id, r.files ?? []]));
+        reply({
+          done: true,
+          fetched: c.fetch,
+          items: c.items.map((i: any) => ({
+            ticketId: i.ticketId,
+            head: HEAD,
+            mainClash: [],
+            ahead: i.ahead.map((a: any) => {
+              const shared = (filesOf.get(i.ticketId) ?? []).filter((f: string) => (filesOf.get(a.ticketId) ?? []).includes(f));
+              return shared.length ? { ticketId: a.ticketId, result: "clash", files: shared } : { ticketId: a.ticketId, result: "clean", files: [] };
+            }),
+          })),
+        });
+      });
+      return true;
+    }
     return true;
-  }, ["carried-check"]);
+  }, ["carried-check", "trial-merge"]);
   const mk = async (title: string, over: Partial<typeof tickets.$inferInsert> = {}) =>
     (await db.insert(tickets).values({ companyId: co.company.id, projectId: project.id, title, assigneeAgentId: dev.id, systemState: "review", ...over }).returning())[0]!;
   const row = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
@@ -159,8 +178,8 @@ describe("BOS-4612: record the merge before releasing held tickets", () => {
       { timeout: 10_000 },
     );
     expect((await ctx.row(a.id)).mergeCommit).toBe(MERGE);
-    // Recorded once, and found on main: no second merge or push.
+    // Recorded once, and found on main: no second merge or push (a release's read-only "prepare" try is not a merge).
     expect(await ctx.mergedRows(a.id)).toHaveLength(1);
-    expect(ctx.state.mergeCalls).toEqual([]);
+    expect(ctx.state.mergeCalls.filter((phase) => phase !== "prepare")).toEqual([]);
   });
 });
