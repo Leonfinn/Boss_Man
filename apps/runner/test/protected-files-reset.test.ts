@@ -134,6 +134,40 @@ describe.each(modes)("config planted in the working copy ($where)", ({ fenced })
   }, 60_000);
 });
 
+// These still work until the run that planted them ends (BOS-4725); this is what the next run finds.
+describe.each(modes)("git settings that run a program ($where)", ({ fenced }) => {
+  it.skipIf(needsFence(fenced))("planted in the copy's .git/config: each is gone at the next run, and the copy's own settings are not", async () => {
+    const p = await project(fenced);
+    const settings = () => git(p.cwd, "config", "--local", "--includes", "--list").split("\n").sort();
+    const before = settings();
+    const ran = path.join(p.outside, "ran");
+    const planted = [
+      "filter.evil.clean",
+      "filter.evil.smudge",
+      "filter.evil.process",
+      "diff.external",
+      "diff.evil.command",
+      "diff.evil.textconv",
+      "merge.evil.driver",
+      "alias.st",
+      "core.sshCommand",
+      "core.editor",
+      "core.pager",
+      "gpg.program",
+      "core.hooksPath",
+      "core.fsmonitor",
+      "credential.helper",
+    ];
+    for (const key of planted) git(p.cwd, "config", key, `!touch ${ran}`);
+    const included = path.join(p.cwd, ".git", "more-config");
+    writeFileSync(included, `[diff]\n\texternal = touch ${ran}\n`);
+    git(p.cwd, "config", "include.path", included);
+    expect(settings()).toHaveLength(before.length + planted.length + 2);
+    await p.run();
+    expect(settings()).toEqual(before);
+  }, 60_000);
+});
+
 describe("the project's own config stays", () => {
   it("keeps the version the ticket started from and the one on main now, and leaves a deleted file deleted", async () => {
     const p = await project(false);
