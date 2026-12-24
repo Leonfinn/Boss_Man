@@ -235,7 +235,7 @@ export function dataHealthService(
     const extraValues: Partial<typeof serverSizeReadings.$inferInsert> = { ...dockerValues };
     if (wsBytes !== null) extraValues.workspacesBytes = wsBytes;
     // BOS-3455: the runner's folders on this disk and the daily backups, kept per day under their keys for the 7-day change.
-    const { here: folders, elsewhereBytes } = d ? foldersOnThisDisk(await runnerFolders().catch(() => []), d.totalBytes) : { here: [], elsewhereBytes: 0 };
+    const { here: folders, elsewhereBytes, opencode } = d ? foldersOnThisDisk(await runnerFolders().catch(() => []), d.totalBytes) : { here: [], elsewhereBytes: 0, opencode: undefined };
     const backups = await backupsBytes().catch(() => null);
     const bkReport = await backupsReport().catch(() => null);
     const parts: Record<string, number> = Object.fromEntries(folders.map((f) => [f.key, f.bytes]));
@@ -307,6 +307,7 @@ export function dataHealthService(
           backupsCeilingBytes: backupsLimit(bkReport),
           databaseBytes: bytes,
           weekAgoParts: weekRow?.parts ?? null,
+          ...(opencode ? { opencode } : {}),
         })
       : null;
     return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, bkReport, backupsWeekAgo, weekAgoTables: weekRow?.tables ?? null };
