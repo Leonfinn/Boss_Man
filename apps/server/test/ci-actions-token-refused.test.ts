@@ -117,6 +117,12 @@ describe("BOS-4254: reading a refused push from the runner's error text", () => 
     ["authentication failed", `${PUSH}fatal: Authentication failed for 'https://example.com/acme/app.git/'`, { status: 401 }, "stopped"],
     ["invalid username or password", `${PUSH}remote: Invalid username or password.\nfatal: Authentication failed`, { status: 401 }, "stopped"],
     ["a 401 line", `${PUSH}fatal: unable to access 'https://example.com/acme/app.git/': The requested URL returned error: 401`, { status: 401 }, "stopped"],
+    ["a 401 line with no 'fatal:' before it", `${PUSH}The requested URL returned error: 401`, { status: 401 }, "stopped"],
+    ["git's RPC failed line with a 401", `${PUSH}error: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401\nfatal: the remote end hung up unexpectedly`, { status: 401 }, "stopped"],
+    // BOS-4688: GitHub's warnings quote the branch's file names, which can hold the words of git's status line.
+    ["a large-file warning naming a file 'returned error: 401.txt'", `${PUSH}remote: warning: File returned error: 401.txt is 60.00 MB\nfatal: the remote end hung up unexpectedly`, null, null],
+    ["a large-file warning naming a file with git's whole status words", `${PUSH}remote: warning: File The requested URL returned error: 401.txt is 60.00 MB\nfatal: the remote end hung up unexpectedly`, null, null],
+    ["an account line beside a file named for another status", `${PUSH}remote: warning: File returned error: 500.txt is 60.00 MB\nremote: Your account is suspended.`, { status: 403 }, "stopped"],
     ["a revoked token with no status line", `${PUSH}remote: This token has been revoked.`, { status: 403 }, "stopped"],
     ["a blocked account with no status line", `${PUSH}remote: The user account is blocked.`, { status: 403 }, "stopped"],
     ["a leading space or newline does not hide it", `\n  ${RECORDED}`, { status: 403 }, "stopped"],
@@ -197,7 +203,8 @@ describe("BOS-4254: a refused push through publishAndWait", () => {
     ["a non-fast-forward", `${PUSH}! [rejected] abc -> x (non-fast-forward)`],
     ["a 502", `${PUSH}The requested URL returned error: 502`],
     ["a network fault", `${PUSH}fatal: Could not resolve host: example.com`],
-    ["Boss Man's own secrets scan that quotes the words", "Not pushed to GitHub: the secrets scan found something in the branch.\nYour account is suspended"],
+    ["a large-file warning naming a file 'returned error: 401.txt'", `${PUSH}remote: warning: File returned error: 401.txt is 60.00 MB\nfatal: the remote end hung up unexpectedly`],
+    ["Boss Man's own secrets scan that quotes the words","Not pushed to GitHub: the secrets scan found something in the branch.\nYour account is suspended"],
   ])("%s is thrown unchanged, with no pause marked", async (_n, text) => {
     const g = fakeGate();
     await expect(wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, fakeGitHub(null, passed).hosts as never, refusing(text))).rejects.toThrow(text.slice(0, 30));
