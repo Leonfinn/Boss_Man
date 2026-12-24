@@ -10,12 +10,10 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
-import type { FolderCeilingKey } from "@boss-man/shared";
+import { topParts, type FolderCeilingKey, type InsidePart } from "@boss-man/shared";
 
 /** The folders this runner reports: one list with the server's ceilings (packages/shared/src/folder-ceilings.ts), so a new folder needs an entry there (BOS-3548). */
 export type FolderKey = FolderCeilingKey;
-/** One part of a folder: a name an owner can read (a file or folder name, or a short description) and its size. */
-export type InsidePart = { name: string; bytes: number };
 export type FolderReport = { key: FolderKey; bytes: number; inDockerVolume: boolean; /** BOS-3603: the folder in this list that holds this one, so its bytes are inside that one's figure. */ insideKey?: FolderKey; inside?: InsidePart[] };
 
 function realOrResolved(dir: string): string {
@@ -51,20 +49,10 @@ export function nestedFolders(paths: { key: FolderKey; dir: string }[], real: (d
   return inside;
 }
 
-/** How many named parts a folder reports; the rest are added up as one "N smaller" part so the parts still add up to the folder. */
-export const INSIDE_MAX = 8;
 const NAME_MAX = 60;
 
 /** A file or folder name made safe to show: only plain characters, cut short. */
 const plainName = (n: string) => n.replace(/[^\w .@+()-]/g, "?").slice(0, NAME_MAX);
-
-/** The biggest parts first, at most INSIDE_MAX, with the rest as one line; parts of 0 bytes are dropped. */
-export function topParts(parts: InsidePart[]): InsidePart[] {
-  const sorted = parts.filter((p) => p.bytes > 0).sort((a, b) => b.bytes - a.bytes);
-  if (sorted.length <= INSIDE_MAX) return sorted;
-  const rest = sorted.slice(INSIDE_MAX - 1);
-  return [...sorted.slice(0, INSIDE_MAX - 1), { name: `${rest.length} smaller`, bytes: rest.reduce((a, p) => a + p.bytes, 0) }];
-}
 
 export type StatSize = (st: { blocks?: number; size: number; isDirectory(): boolean }) => number;
 
@@ -147,12 +135,12 @@ const HOME_WAYPOINTS = new Set([".local", ".local/share"]);
  * download caches, the rest), because the review found ~38 GiB of the homes was not OpenCode and nobody had said what it was. One
  * walk per home with one shared `seen` set, so a hard-linked file is counted once and in exactly one part, and the parts add up to
  * the folder. Links are never followed: a folder is only walked into when lstat says it is a real folder. Null when there are no homes.
+ * The names don't say how many homes: the server adds two runners' parts up by name, and their numbers of homes differ.
  */
 async function splitAgentHomes(agentsDir: string, usage: (d: string) => Promise<number>, entryBytes: StatSize): Promise<{ parts: InsidePart[]; bytes: number } | null> {
   const homes = await readdir(agentsDir).catch(() => [] as string[]);
   if (!homes.length) return null;
   const sums: Record<HomeBucket, number> = { opencode: 0, claude: 0, caches: 0, rest: entryBytes(await lstat(agentsDir)) };
-  let databases = 0;
   const walkInto = async (abs: string, rel: string): Promise<void> => {
     const st = await lstat(abs).catch(() => null);
     if (!st) return;
@@ -162,24 +150,19 @@ async function splitAgentHomes(agentsDir: string, usage: (d: string) => Promise<
       const childRel = rel ? `${rel}/${n}` : n;
       const childAbs = path.join(abs, n);
       const bucket = HOME_BUCKETS[childRel];
-      if (bucket) {
-        const size = await usage(childAbs);
-        sums[bucket] += size;
-        if (bucket === "opencode" && size > 0) databases++;
-      } else if (HOME_WAYPOINTS.has(childRel)) await walkInto(childAbs, childRel);
+      if (bucket) sums[bucket] += await usage(childAbs);
+      else if (HOME_WAYPOINTS.has(childRel)) await walkInto(childAbs, childRel);
       else sums.rest += await usage(childAbs);
     }
   };
   for (const h of homes) await walkInto(path.join(agentsDir, h), "");
-  const n = homes.length;
-  const homesWord = `${n} agent home${n === 1 ? "" : "s"}`;
   return {
     bytes: sums.opencode + sums.claude + sums.caches + sums.rest,
     parts: [
-      { name: `OpenCode history inside ${databases} agent home${databases === 1 ? "" : "s"}`, bytes: sums.opencode },
-      { name: `Claude run history inside ${homesWord}`, bytes: sums.claude },
-      { name: `download caches inside ${homesWord}`, bytes: sums.caches },
-      { name: `the rest of ${homesWord}`, bytes: sums.rest },
+      { name: "OpenCode history in agent homes", bytes: sums.opencode },
+      { name: "Claude run history in agent homes", bytes: sums.claude },
+      { name: "download caches in agent homes", bytes: sums.caches },
+      { name: "the rest of the agent homes", bytes: sums.rest },
     ],
   };
 }

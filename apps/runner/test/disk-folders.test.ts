@@ -3,7 +3,8 @@ import { linkSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, write
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { FOLDER_REFRESH_MS, INSIDE_MAX, allocated, folderMeter, folderPaths, inDockerVolume, measureFolder, nestedFolders, topParts } from "../src/disk-folders.js";
+import { foldersOnThisDisk } from "@boss-man/shared";
+import { FOLDER_REFRESH_MS, allocated, folderMeter, folderPaths, inDockerVolume, measureFolder, nestedFolders } from "../src/disk-folders.js";
 import { diskUsage } from "../src/workspace.js";
 
 // BOS-3603: which folder sits inside which, from paths alone (made-up folders; `real` stands in for realpath).
@@ -158,10 +159,10 @@ describe("measureFolder (BOS-3475)", () => {
     symlinkSync(path.join(dir, "opencode-prune"), path.join(dir, "agents", "a3", ".cache"));
     const m = await measureFolder("runnerData", dir, undefined, logical);
     const by = Object.fromEntries(m.inside.map((p) => [p.name, p.bytes]));
-    expect(by["OpenCode history inside 2 agent homes"]).toBe(500_000);
-    expect(by["Claude run history inside 3 agent homes"]).toBe(50_000);
-    expect(by["download caches inside 3 agent homes"]).toBe(100_000 + lstatSync(path.join(dir, "agents", "a3", ".cache")).size);
-    expect(by["the rest of 3 agent homes"]).toBe(37_000);
+    expect(by["OpenCode history in agent homes"]).toBe(500_000);
+    expect(by["Claude run history in agent homes"]).toBe(50_000);
+    expect(by["download caches in agent homes"]).toBe(100_000 + lstatSync(path.join(dir, "agents", "a3", ".cache")).size);
+    expect(by["the rest of the agent homes"]).toBe(37_000);
     expect(by["opencode-prune"]).toBe(250_000);
     expect(m.inside.some((p) => p.name === "agents")).toBe(false);
     expect(m.inside.reduce((a, p) => a + p.bytes, 0)).toBe(m.bytes);
@@ -182,14 +183,37 @@ describe("measureFolder (BOS-3475)", () => {
     rmSync(dir, { recursive: true });
   });
 
-  it("keeps the biggest parts and adds the rest up as one line, and cleans odd names", () => {
-    const parts = Array.from({ length: 12 }, (_, i) => ({ name: `p${i}`, bytes: (i + 1) * 10 }));
-    const top = topParts(parts);
-    expect(top).toHaveLength(INSIDE_MAX);
-    expect(top[0]).toEqual({ name: "p11", bytes: 120 });
-    expect(top.at(-1)).toEqual({ name: "5 smaller", bytes: 10 + 20 + 30 + 40 + 50 });
-    expect(top.reduce((a, p) => a + p.bytes, 0)).toBe(parts.reduce((a, p) => a + p.bytes, 0));
-    expect(topParts([{ name: "empty", bytes: 0 }])).toEqual([]);
+  // Review round 4: two companies' runners on one disk. Measured for real here, so a part name that holds one runner's own figure fails.
+  it("two runners with different numbers of agent homes: the card lists each part once, and the parts add up to the folder", async () => {
+    const runner = (homes: number, others: number) => {
+      const dir = made();
+      for (let i = 0; i < homes; i++) {
+        const home = path.join(dir, "agents", `a${i}`);
+        put(path.join(home, ".local", "share", "opencode", "opencode.db"), 90_000);
+        put(path.join(home, ".claude", "x"), 70_000);
+        put(path.join(home, ".npm", "c"), 50_000);
+        put(path.join(home, "notes"), 40_000);
+      }
+      // Enough other folders, named differently on each runner, that both runners and the merged list have to cut theirs.
+      for (let i = 0; i < others; i++) put(path.join(dir, `r${homes}-other-${i}`), 1_000 + i);
+      return dir;
+    };
+    const dirs = [runner(3, 6), runner(1, 7)];
+    const measured = await Promise.all(dirs.map((d) => measureFolder("runnerData", d, undefined, logical)));
+    const reports = measured.map((m) => ({ totalBytes: 1_000_000_000, folders: [{ key: "runnerData" as const, bytes: m.bytes, inDockerVolume: false, inside: m.inside }] }));
+    const merged = foldersOnThisDisk(reports, 1_000_000_000).here[0]!;
+    const inside = merged.inside!;
+    expect(new Set(inside.map((p) => p.name)).size).toBe(inside.length);
+    expect(inside.slice(0, 4)).toEqual([
+      { name: "OpenCode history in agent homes", bytes: 360_000 },
+      { name: "Claude run history in agent homes", bytes: 280_000 },
+      { name: "download caches in agent homes", bytes: 200_000 },
+      { name: "the rest of the agent homes", bytes: 160_000 },
+    ]);
+    expect(inside.at(-1)!.name).toBe("smaller parts");
+    expect(merged.bytes).toBe(measured[0]!.bytes + measured[1]!.bytes);
+    expect(inside.reduce((a, p) => a + p.bytes, 0)).toBe(merged.bytes);
+    for (const d of dirs) rmSync(d, { recursive: true });
   });
 
   it("reports the parts of a folder with the folder, and nothing for one measured by a plain number", async () => {

@@ -17,7 +17,7 @@ export type FolderCeilingKey = (typeof FOLDER_KEYS)[number];
 export type FolderCeiling = {
   /** The code that cleans this folder up (a repo path and name), or null when nothing does yet. */
   cleanUp: string | null;
-  /** The most this whole folder is expected to hold, in bytes. Null: no ceiling set (the reason is in `note`). */
+  /** The most one runner's whole folder is expected to hold, in bytes. Null: no ceiling set (the reason is in `note`). */
   ceilingBytes: number | null;
   /** Why the ceiling is what it is, or why there is none. One plain line. */
   note: string;
@@ -44,9 +44,14 @@ export const FOLDER_CEILINGS: Record<FolderCeilingKey, FolderCeiling> = {
   claude: { cleanUp: null, ceilingBytes: null, note: "nothing cleans up Claude's run history yet, so no ceiling" },
 };
 
-/** The ceiling in bytes for a folder key, or null when it has none (also for a key this build does not know: a newer runner's folder). */
-export function ceilingFor(key: string): number | null {
-  return (FOLDER_CEILINGS as Record<string, FolderCeiling | undefined>)[key]?.ceilingBytes ?? null;
+/**
+ * The ceiling in bytes for a folder key, or null when it has none (also for a key this build does not know: a newer runner's folder).
+ * The card adds up the folders of every runner on the disk (one per company), and each runner's clean-up keeps only its own folder
+ * under the ceiling, so the sum of `runners` folders may be that many times as big (BOS-3475 review).
+ */
+export function ceilingFor(key: string, runners = 1): number | null {
+  const one = (FOLDER_CEILINGS as Record<string, FolderCeiling | undefined>)[key]?.ceilingBytes ?? null;
+  return one === null ? null : one * runners;
 }
 
 /** Days in a row a folder with no ceiling must grow before the server raises its fault (the growth rule needs one more reading than this). */

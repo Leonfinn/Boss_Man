@@ -221,7 +221,7 @@ describe("workspace clean-up and disk caps (R54)", () => {
       [],
       0,
       { freeBytes: 200 * GB, totalBytes: 500 * GB },
-      [{ key: "runnerData", bytes: 45 * GB, inDockerVolume: false, inside: [{ name: "OpenCode history inside 2 agent homes", bytes: 14 * GB }] }],
+      [{ key: "runnerData", bytes: 45 * GB, inDockerVolume: false, inside: [{ name: "OpenCode history in agent homes", bytes: 14 * GB }] }],
       [
         { agentId, bytes: 12 * GB, freeBytes: 2 * GB, incremental: true, sessions: 300, oldestSessionAgeMs: 4 * DAY },
         { agentId: null, bytes: 2 * GB, freeBytes: 1 * GB, incremental: false, sessions: 40, oldestSessionAgeMs: 2 * DAY },

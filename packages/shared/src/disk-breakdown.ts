@@ -9,13 +9,34 @@ import { ceilingFor, type FolderCeilingKey } from "./folder-ceilings.js";
 import type { OpencodeDatabaseReport } from "./protocol.js";
 
 export type FolderKey = FolderCeilingKey;
-/** BOS-3475: a part of a folder, by name. */
+/**
+ * BOS-3475: a part of a folder: a name an owner can read (a file or folder name, or a fixed description) and its size. Parts of two
+ * runners add up by name, so a name never holds a figure of one runner (a count of agent homes, say): it would then never match.
+ */
 export type InsidePart = { name: string; bytes: number };
+/** How many parts a folder lists, the last of them being everything smaller. */
+export const INSIDE_MAX = 8;
+/** The name of the part that holds everything too small to list. */
+export const SMALLER_PARTS = "smaller parts";
+
+/**
+ * The biggest parts first, at most INSIDE_MAX, with the rest added up as one last line, so the parts always come to the same total as
+ * what was passed in. The runner cuts its own list with this and the server cuts the merged list of all runners with it again: a
+ * "smaller parts" line already in the list goes into the new one. Parts of 0 bytes are dropped.
+ */
+export function topParts(parts: readonly InsidePart[]): InsidePart[] {
+  const named = parts.filter((p) => p.bytes > 0 && p.name !== SMALLER_PARTS).sort((a, b) => b.bytes - a.bytes);
+  const alreadySmaller = parts.reduce((a, p) => a + (p.name === SMALLER_PARTS ? p.bytes : 0), 0);
+  if (alreadySmaller === 0 && named.length <= INSIDE_MAX) return named;
+  const smaller = named.slice(INSIDE_MAX - 1).reduce((a, p) => a + p.bytes, alreadySmaller);
+  return [...named.slice(0, INSIDE_MAX - 1), { name: SMALLER_PARTS, bytes: smaller }];
+}
 /** BOS-3475: summary of a runner's OpenCode databases as of its last clean-up pass (derived from BOS-4049's per-database report). */
 export type OpencodeDatabases = { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
 // BOS-3603: `insideKey` is the folder whose figure already holds this one (the runner judges it by path), so the card can say "of which".
 export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey; inside?: InsidePart[] }[]; opencodeDatabases?: OpencodeDatabases };
-export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey; inside?: InsidePart[] };
+/** `runners`: how many runners' folders are added up in `bytes`, when more than one (each keeps to the folder's ceiling on its own). */
+export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey; inside?: InsidePart[]; runners?: number };
 /** The Docker figures the card adds (the server's DockerCategory carries more, such as reclaimableBytes; only these are read). */
 export type DiskDockerPart = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes?: number; weekAgoBytes: number | null };
 
@@ -79,7 +100,7 @@ const SAME_DISK_TOLERANCE = 0.02;
  */
 export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal: number): { here: Folder[]; elsewhereBytes: number; opencode?: OpencodeDatabases } {
   // not state: a local of this one call, built from the reports passed in and dropped when it returns.
-  const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean; insideKey?: FolderKey | null; inside: Map<string, number> }>();
+  const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean; insideKey?: FolderKey | null; inside: Map<string, number>; runners: number }>();
   let elsewhereBytes = 0;
   let opencode: OpencodeDatabases | undefined;
   for (const r of runnerReports) {
@@ -91,14 +112,14 @@ export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal:
     }
     for (const f of r.folders) {
       const cur = sum.get(f.key);
-      // Two runners' parts with the same name add up (the names are folder names and fixed descriptions, not ids).
+      // Two runners' parts with the same name add up (the names are folder names and fixed descriptions, never one runner's ids or counts).
       const inside = cur?.inside ?? new Map<string, number>();
       for (const p of f.inside ?? []) inside.set(p.name, (inside.get(p.name) ?? 0) + p.bytes);
       // A key is a Docker volume only when every runner's copy is: one host folder among them is outside Docker's figures.
       // BOS-3603: likewise inside another folder only when every runner's copy is inside the same one; a runner that says nothing
       // (an older one, or one where it is a folder of its own) keeps the whole figure as a line of its own, so the lines never undercount.
       const insideKey = cur ? (cur.insideKey === (f.insideKey ?? null) ? cur.insideKey : null) : (f.insideKey ?? null);
-      sum.set(f.key, { bytes: (cur?.bytes ?? 0) + f.bytes, inDockerVolume: (cur?.inDockerVolume ?? true) && f.inDockerVolume, insideKey, inside });
+      sum.set(f.key, { bytes: (cur?.bytes ?? 0) + f.bytes, inDockerVolume: (cur?.inDockerVolume ?? true) && f.inDockerVolume, insideKey, inside, runners: (cur?.runners ?? 0) + 1 });
     }
     const o = r.opencodeDatabases;
     if (o) {
@@ -118,8 +139,8 @@ export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal:
   const here = FOLDER_ORDER.flatMap((key) => {
     const s = sum.get(key);
     if (!s) return [];
-    const inside = [...s.inside].map(([name, bytes]) => ({ name, bytes })).sort((a, b) => b.bytes - a.bytes).slice(0, 8);
-    return [{ key, bytes: s.bytes, inDockerVolume: s.inDockerVolume, ...(s.insideKey ? { insideKey: s.insideKey } : {}), ...(inside.length ? { inside } : {}) }];
+    const inside = topParts([...s.inside].map(([name, bytes]) => ({ name, bytes })));
+    return [{ key, bytes: s.bytes, inDockerVolume: s.inDockerVolume, ...(s.insideKey ? { insideKey: s.insideKey } : {}), ...(inside.length ? { inside } : {}), ...(s.runners > 1 ? { runners: s.runners } : {}) }];
   });
   return { here, elsewhereBytes, ...(opencode ? { opencode } : {}) };
 }
@@ -168,7 +189,7 @@ export function diskBreakdown(input: DiskBreakdownInput): DiskBreakdown {
       label: meta.label,
       value: f.bytes,
       weekAgo: input.weekAgoParts?.[f.key] ?? null,
-      ceiling: ceilingFor(f.key),
+      ceiling: ceilingFor(f.key, f.runners),
       ...(holder ? { insideKey: holder } : {}),
       note: f.inDockerVolume
         ? `${detail}; this host keeps it in a Docker volume, so it is inside Docker volumes above`
