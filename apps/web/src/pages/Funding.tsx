@@ -964,7 +964,8 @@ function SharesBlock({ s }: { s: FundingStatus }) {
   const meter = pickSharesMeter(s);
   const main = meter?.main ?? null;
   const reset = resetShort(main ? (main.weekEndsAt ?? main.resetsAt) : null);
-  const disabledWindow = !!main && (s.source.quotaDisabledWindows ?? []).includes(main.window);
+  const windowOff = (window: string) => (s.source.quotaDisabledWindows ?? []).includes(window);
+  const disabledWindow = !!main && windowOff(main.window);
 
   const startEdit = () => {
     const next: Record<string, string> = {};
@@ -1005,13 +1006,17 @@ function SharesBlock({ s }: { s: FundingStatus }) {
   const noShareEdit = mode === "edit" ? all.filter((c) => !(proposed[c.companyId]! > 0)) : [];
   const remainder = Math.max(0, 100 - total);
   const canSave = mode === "edit" && !anyProblem && !over && total > 0 && !saving;
-  const previewMeters = mode === "edit" && !anyProblem && !over && Object.keys(proposed).length ? sharesMeters(s) : [];
+  const enabledMeters = sharesMeters(s).filter((w) => !windowOff(w.window));
+  const previewMeters = mode === "edit" && !anyProblem && !over && Object.keys(proposed).length ? enabledMeters : [];
   const warningLines: string[] = [];
   if (previewMeters.length) {
     const seen = new Set<string>();
+    const namedLimit = previewMeters.length > 1;
     for (const m of previewMeters) {
       const res = shareStandings(s, view, lend, proposed, m);
       const mReset = resetShort(m.weekEndsAt ?? m.resetsAt);
+      const lead = namedLimit ? `${windowLabel(m.window).name}: ` : "";
+      const thisWeek = namedLimit ? "" : " this week";
       const entries: Array<{ key: string; name: string; id: string; plural: boolean }> = [];
       for (const c of all) if (proposed[c.companyId]! > 0) entries.push({ key: c.companyId, name: c.name, id: c.companyId, plural: false });
       const noShareNow = all.filter((c) => !(proposed[c.companyId]! > 0));
@@ -1020,19 +1025,19 @@ function SharesBlock({ s }: { s: FundingStatus }) {
         const st = res.companies[e.id];
         if (!st || !(st.used > st.line + 1e-9)) continue;
         const waiting = st.mayStart === false;
-        const dedup = `${e.key}:${waiting ? `wait:${mReset}` : "borrow"}`;
+        const dedup = `${m.window}:${e.key}:${waiting ? `wait:${mReset}` : "borrow"}`;
         if (seen.has(dedup)) continue;
         seen.add(dedup);
         const its = e.plural ? "their" : "its";
         if (waiting) {
           warningLines.push(
             lend
-              ? `${e.name} already used more than ${its} new share this week, so ${e.plural ? "their" : "its"} routine work will wait for spare allowance, or until ${mReset}.`
-              : `${e.name} already used more than ${its} new share this week, so routine work will wait until ${mReset}.`,
+              ? `${lead}${e.name} already used more than ${its} new share${thisWeek}, so ${e.plural ? "their" : "its"} routine work will wait for spare allowance, or until ${mReset}.`
+              : `${lead}${e.name} already used more than ${its} new share${thisWeek}, so routine work will wait until ${mReset}.`,
           );
         } else {
           warningLines.push(
-            `${e.name} already used more than ${its} new share this week and ${e.plural ? "are" : "is"} borrowing from the others.`,
+            `${lead}${e.name} already used more than ${its} new share${thisWeek} and ${e.plural ? "are" : "is"} borrowing from the others.`,
           );
         }
       }
@@ -1048,7 +1053,7 @@ function SharesBlock({ s }: { s: FundingStatus }) {
       : total < 100
         ? lend
           ? `Shares add up to ${total}%. The other ${100 - total}% can be borrowed by any company.`
-          : `Shares add up to ${total}%. The other ${100 - total}% stays unused, because nothing is lent.`
+          : `Shares add up to ${total}%. Routine work won't use the other ${100 - total}%, because nothing is lent.`
         : total === 100 && !lend
           ? "Shares add up to 100%. A company you add later can't start routine work on this plan until you give it a share."
           : `Shares add up to ${total}%.`;
@@ -1132,16 +1137,17 @@ function SharesBlock({ s }: { s: FundingStatus }) {
   }
   const hiddenCompanyCount = hiddenRows.reduce((n, r) => n + r.companyIds.length, 0);
 
-  const renderRow = (row: ShareRow, prefix = "") => {
+  const renderRow = (row: ShareRow, prefix = "", disabled = disabledWindow) => {
     const st = row.standing;
     const line = st.line;
     const usedPct = line > 0 ? Math.round((st.used / line) * 100) : 0;
     const keptPct = line > 0 ? Math.max(0, Math.round((st.kept / line) * 100)) : 0;
+    const noOwnShare = row.percent <= 0;
     const isOver = st.used > line + 1e-9;
     const bluePct = Math.max(0, Math.min(100, isOver ? (st.used > 0 ? (line / st.used) * 100 : 0) : line > 0 ? (st.used / line) * 100 : 0));
     const borrowedPct = isOver ? Math.max(0, Math.min(100, st.used > 0 ? ((st.used - line) / st.used) * 100 : 0)) : 0;
-    const held = !st.mayStart && !disabledWindow;
-    const borrowing = st.why === "borrowing";
+    const held = !st.mayStart && !disabled;
+    const borrowing = st.why === "borrowing" && !(noOwnShare && st.used <= 0);
     const pill = held ? "Routine work held" : borrowing ? "Borrowing" : null;
     const their = row.together ? "their" : "its";
     const them = row.together ? "them" : "it";
@@ -1149,17 +1155,29 @@ function SharesBlock({ s }: { s: FundingStatus }) {
       ? st.why === "plan_full"
         ? `Whole plan at its hold line. Routine work waits until ${reset}.`
         : row.together
-          ? view.lending
-            ? "Waiting for spare allowance. Starts by itself when there is some."
-            : "No share left for them. Routine work can't start on this plan."
-          : view.lending
-            ? `Waiting for spare allowance. Starts by itself, or at ${reset}.`
-            : `None left. Routine work waits until ${reset}.`
+          ? noOwnShare
+            ? view.lending
+              ? "Waiting for spare allowance. Starts by itself when there is some."
+              : "No share left for them. Routine work can't start on this plan."
+            : view.lending
+              ? `Waiting for spare allowance. Starts by itself, or at ${reset}.`
+              : `None left. Routine work waits until ${reset}.`
+          : noOwnShare
+            ? view.lending
+              ? "Waiting for spare allowance. Starts by itself when there is some."
+              : "Its share is 0%. Routine work can't start on this plan."
+            : view.lending
+              ? `Waiting for spare allowance. Starts by itself, or at ${reset}.`
+              : `None left. Routine work waits until ${reset}.`
       : borrowing
-        ? `Used all of ${their} share, and borrowing from the others`
-        : view.lending
-          ? `${keptPct}% still kept for ${them}`
-          : `${keptPct}% left`;
+        ? noOwnShare
+          ? "Borrowing from the others"
+          : `Used all of ${their} share, and borrowing from the others`
+        : noOwnShare
+          ? "Can borrow what is spare"
+          : view.lending
+            ? `${keptPct}% still kept for ${them}`
+            : `${keptPct}% left`;
     const own = row.together ? (row.percent > 0 ? `${row.percent}% between them` : view.lending ? "can only borrow" : "no share") : `Share ${row.percent}%`;
     return (
       <div key={`${prefix}-${row.key}`} className="share-row" data-testid={`share-row-${prefix ? `${prefix}-` : ""}${row.key}`}>
@@ -1168,7 +1186,7 @@ function SharesBlock({ s }: { s: FundingStatus }) {
             {row.name}
             {pill && <span className="pill amber">{pill}</span>}
           </span>
-          <span className="mono share-used">{usedPct}% used</span>
+          <span className="mono share-used">{noOwnShare ? `${Math.round(st.used)}% of plan used` : `${usedPct}% used`}</span>
         </div>
         <div className="share-bar" aria-hidden="true">
           {bluePct > 0 && <span className="share-bar-used" style={{ width: `${bluePct}%` }} />}
@@ -1183,6 +1201,7 @@ function SharesBlock({ s }: { s: FundingStatus }) {
   };
 
   const wholePlan = main ? Math.round(main.total / 10) : 0;
+  const otherMeters = meter ? meter.others.filter((w) => !windowOff(w.window)) : [];
 
   return (
     <section className="shares-block" data-testid="funding-shares" aria-labelledby={`shares-h-${s.source.id}`}>
@@ -1308,16 +1327,16 @@ function SharesBlock({ s }: { s: FundingStatus }) {
                 </p>
               )}
               <p className="muted shares-note">Each bar is that company's own share. Worked out from each company's runs, so these are close estimates.</p>
-              {meter && meter.others.length > 0 && (
-                <Fold stateKey={fundingFoldKey(s.source.id, "shares-other")} label={`Other weekly limits (${meter.others.length})`}>
-                  {meter.others.map((w) => {
+              {meter && otherMeters.length > 0 && (
+                <Fold stateKey={fundingFoldKey(s.source.id, "shares-other")} label={`Other weekly limits (${otherMeters.length})`}>
+                  {otherMeters.map((w) => {
                     const res = shareStandings(s, view, view.lending, savedPercents(view), w);
                     return (
                       <div key={w.window} className="share-other">
                         <span className="share-other-title">
                           {windowLabel(w.window).name} · Whole plan {Math.round(w.total / 10)}% used
                         </span>
-                        <div className="share-rows">{shareRows(view, res).map((r) => renderRow(r, w.window))}</div>
+                        <div className="share-rows">{shareRows(view, res).map((r) => renderRow(r, w.window, windowOff(w.window)))}</div>
                       </div>
                     );
                   })}

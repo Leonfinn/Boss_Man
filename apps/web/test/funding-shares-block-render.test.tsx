@@ -188,19 +188,103 @@ describe("the Shares between companies block (BOS-4677)", () => {
     const borrowWeek = week({ window: "seven_day_overage_included", total: 500, steps: [{ weekLeft: 0, used: { a: 47.5, b: 30, c: 9.5, d: 5 } }], weekLeft: 0 });
     block(status({ weeklyShares: [waitWeek, borrowWeek] }));
     changeShares();
-    expect(screen.getByText(/^Acme already used more than its new share this week, so its routine work will wait for spare allowance, or until /)).toBeTruthy();
-    expect(screen.getByText("Birch already used more than its new share this week and is borrowing from the others.")).toBeTruthy();
+    expect(screen.getByText(/^This week: Acme already used more than its new share, so its routine work will wait for spare allowance, or until /)).toBeTruthy();
+    expect(screen.getByText("Fable (this week): Birch already used more than its new share and is borrowing from the others.")).toBeTruthy();
   });
 
-  it("no-share row when held follows the lending choice: waiting for spare allowance with lending on, and no start on this plan with lending off", () => {
+  it("no-share row under 100% when held waits for the reset with lending off, and for spare allowance or the reset with lending on", () => {
     const held = week({ steps: [{ weekLeft: 0, used: { a: 40, b: 25, c: 9, d: 20 } }], weekLeft: 0 });
     const on = block(status({ weeklyShares: [held] }))!;
     expect(row(on, "no-share").textContent).toContain("Routine work held");
-    expect(row(on, "no-share").textContent).toContain("Waiting for spare allowance. Starts by itself when there is some.");
+    expect(row(on, "no-share").textContent).toContain("Waiting for spare allowance. Starts by itself, or at ");
     cleanup();
     const off = block(status({ shares: sharesView({ lending: false }), weeklyShares: [held] }))!;
     expect(row(off, "no-share").textContent).toContain("Routine work held");
+    expect(row(off, "no-share").textContent).toContain("None left. Routine work waits until ");
+  });
+
+  it("no-share row at 100% when held shows use of the plan and says it can only borrow or cannot start; a 0% saved share says the same of its own share", () => {
+    const shares100 = sharesView({
+      total: 100,
+      shares: [
+        { companyId: "a", name: "Acme", percent: 50 },
+        { companyId: "b", name: "Birch", percent: 30 },
+        { companyId: "c", name: "Cedar", percent: 20 },
+      ],
+      noShare: [{ companyId: "d", name: "Dune" }],
+    });
+    const held100 = week({ steps: [{ weekLeft: 0, used: { a: 45, b: 26, c: 21, d: 2.5 } }], weekLeft: 0 });
+    const on = block(status({ shares: shares100, weeklyShares: [held100] }))!;
+    expect(row(on, "no-share").textContent).toContain("Routine work held");
+    expect(row(on, "no-share").textContent).toContain("Waiting for spare allowance. Starts by itself when there is some.");
+    expect(row(on, "no-share").textContent).toContain("3% of plan used");
+    expect(row(on, "no-share").textContent).not.toContain("0% used");
+    cleanup();
+    const off = block(status({ shares: sharesView({ ...shares100, lending: false }), weeklyShares: [held100] }))!;
+    expect(row(off, "no-share").textContent).toContain("Routine work held");
     expect(row(off, "no-share").textContent).toContain("No share left for them. Routine work can't start on this plan.");
+    cleanup();
+    const idle = block(status({ shares: shares100, weeklyShares: [week({ steps: [{ weekLeft: 0, used: { a: 20, b: 10, c: 10 } }], weekLeft: 0 })] }))!;
+    expect(row(idle, "no-share").textContent).not.toContain("Borrowing");
+    expect(row(idle, "no-share").textContent).toContain("Can borrow what is spare");
+    expect(row(idle, "no-share").textContent).toContain("0% of plan used");
+    cleanup();
+    const uses = block(status({ shares: shares100, weeklyShares: [week({ steps: [{ weekLeft: 0, used: { a: 20, b: 10, c: 10, d: 2 } }], weekLeft: 0 })] }))!;
+    expect(row(uses, "no-share").textContent).toContain("Borrowing");
+    expect(row(uses, "no-share").textContent).toContain("Borrowing from the others");
+    expect(row(uses, "no-share").textContent).toContain("2% of plan used");
+    cleanup();
+    const zeroView = sharesView({
+      total: 90,
+      shares: [
+        { companyId: "a", name: "Acme", percent: 0 },
+        { companyId: "b", name: "Birch", percent: 50 },
+        { companyId: "c", name: "Cedar", percent: 40 },
+      ],
+      noShare: [],
+    });
+    const zeroOff = block(status({ shares: sharesView({ ...zeroView, lending: false }), weeklyShares: [week({ steps: [{ weekLeft: 0, used: { a: 2, b: 30, c: 20 } }], weekLeft: 0 })] }))!;
+    expect(row(zeroOff, "a").textContent).toContain("Routine work held");
+    expect(row(zeroOff, "a").textContent).toContain("Its share is 0%. Routine work can't start on this plan.");
+    expect(row(zeroOff, "a").textContent).toContain("2% of plan used");
+    cleanup();
+    const zeroOn = block(status({ shares: zeroView, weeklyShares: [week({ steps: [{ weekLeft: 0, used: { a: 2, b: 30, c: 20 } }], weekLeft: 0 })] }))!;
+    expect(row(zeroOn, "a").textContent).toContain("Borrowing");
+    expect(row(zeroOn, "a").textContent).toContain("Borrowing from the others");
+  });
+
+  it("with lending off and every company given a share under 100%, says routine work won't use the rest", () => {
+    block(
+      status({
+        shares: sharesView({
+          lending: false,
+          total: 90,
+          shares: [
+            { companyId: "a", name: "Acme", percent: 50 },
+            { companyId: "b", name: "Birch", percent: 30 },
+            { companyId: "c", name: "Cedar", percent: 10 },
+          ],
+          noShare: [],
+        }),
+      }),
+    );
+    changeShares();
+    expect(screen.getByText("Shares add up to 90%. Routine work won't use the other 10%, because nothing is lent.")).toBeTruthy();
+  });
+
+  it("leaves out weekly limits switched off in Hold settings from warnings and other weekly limits", () => {
+    block(
+      status({
+        source: { quotaDisabledWindows: ["seven_day_overage_included"] },
+        weeklyShares: [week(), week({ window: "seven_day_overage_included", total: 100, parts: [], steps: [{ weekLeft: 0.5, used: { a: 10 } }] })],
+      }),
+    );
+    expect(screen.queryByText(/Other weekly limits/)).toBeNull();
+    cleanup();
+    const manyUse = week({ steps: [{ weekLeft: 0, used: { a: 60, b: 9, c: 4, d: 20 } }], weekLeft: 0 });
+    block(status({ source: { quotaDisabledWindows: ["seven_day"] }, weeklyShares: [manyUse] }));
+    changeShares();
+    expect(document.querySelectorAll(".share-warning")).toHaveLength(0);
   });
 
   it("state 5: over 100% shows the red line, says how much to take off, switches Save off and says nothing is left for companies with no share", () => {
