@@ -1160,7 +1160,7 @@ function SharesBlock({ s }: { s: FundingStatus }) {
         : view.lending
           ? `${keptPct}% still kept for ${them}`
           : `${keptPct}% left`;
-    const own = row.together ? (row.percent > 0 ? `${row.percent}% between them` : "can only borrow") : `Share ${row.percent}%`;
+    const own = row.together ? (row.percent > 0 ? `${row.percent}% between them` : view.lending ? "can only borrow" : "no share") : `Share ${row.percent}%`;
     return (
       <div key={`${prefix}-${row.key}`} className="share-row" data-testid={`share-row-${prefix ? `${prefix}-` : ""}${row.key}`}>
         <div className="share-row-top">
@@ -1221,7 +1221,9 @@ function SharesBlock({ s }: { s: FundingStatus }) {
               <summary>
                 <span className="share-noshares-label">
                   Companies with no share ({noShareEdit.length})
-                  <span className="muted">{remainder > 0 ? `${remainder}% between them` : "nothing left"}</span>
+                  {noShareEdit.length > 0 && (
+                    <span className="muted">{remainder > 0 ? `${remainder}% between them` : "nothing left"}</span>
+                  )}
                 </span>
               </summary>
               <div className="share-noshares-body">{foldCompanies.map((c) => boxRow(c))}</div>

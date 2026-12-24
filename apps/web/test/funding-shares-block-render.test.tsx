@@ -123,6 +123,10 @@ describe("the Shares between companies block (BOS-4677)", () => {
     // A no-share company can be given a share in the fold (Dune is one of the two).
     fireEvent.change(input("Dune"), { target: { value: "5" } });
     expect(screen.getByText("Shares add up to 95%. The other 5% goes to companies with no share.")).toBeTruthy();
+    fireEvent.change(input("Elm"), { target: { value: "5" } });
+    expect(screen.getByText("Companies with no share (0)")).toBeTruthy();
+    expect(screen.queryByText(/% between them/)).toBeNull();
+    expect(screen.queryByText("nothing left")).toBeNull();
   });
 
   it("state 1 to editing: with no shares saved, every company has a % box", () => {
