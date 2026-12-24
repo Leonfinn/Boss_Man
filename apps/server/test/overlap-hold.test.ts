@@ -414,6 +414,17 @@ describe("urgent work is never held behind non-urgent work (BOS-2968)", () => {
     expect((await notes(b.id)).some((n) => n.includes("lands first"))).toBe(false);
   });
 
+  it("urgent B in the merge queue but still waiting for its sign-off isn't ready: A, mid-check, lands first (BOS-4657)", async () => {
+    const a = await mk("Approved, checking", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    await mergeJob(a.id, "running");
+    const b = await mk("Urgent fix", { diffFiles: DEPLOYER, urgent: true, risk: "high" });
+    await ctx.db.insert(reviewRequests).values({ ticketId: b.id, kind: "code", reviewerAgentId: ctx.other.id, round: 1, seq: 0, status: "approved", decidedAt: new Date() });
+    await approve(b.id);
+    expect(await overlapHold(ctx.db, b.id, { trial: ctx.trial })).toMatchObject({ yielded: [], landsFirst: [a.id] });
+    expect(await deps(a.id)).toEqual([]);
+  });
+
   it("both urgent: the later one is held as usual", async () => {
     const a = await mk("Urgent A", { diffFiles: DEPLOYER, urgent: true, assigneeAgentId: ctx.other.id });
     await approve(a.id);

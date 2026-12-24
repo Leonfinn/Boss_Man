@@ -15,7 +15,9 @@
 //  - A only in progress, or in review and not approved: nothing held, the BOS-2179 note stays advisory.
 //  - B urgent (urgent flag or fixesLive) and A not: B is never held. A waits on B instead (it waits in review as
 //    "Passed, held" with its approvals kept, BOS-1509). BOS-4657: unless A's merge check is already running or passed
-//    and B is not itself approved in the merge queue: then A lands first, no link, and B gets one note saying so.
+//    and B is not itself ready to merge (readyToMerge: approved in the merge queue, signed off, nothing holding it): then
+//    A lands first, no link, and B gets one note saying so. When B's own merge starts, that is looked at again
+//    (takeTurnWhenReady): an A whose check hasn't passed by then waits for B after all, and its running check stops.
 //  - B already waits on A through a link the hold didn't make (the author's or the CEO's): nothing held; that link orders
 //    the merges and B waits in review as "Passed, held" (BOS-4384).
 //  - A leaves the line without merging (sent back): the sweep removes the link and releases B (releaseLeftOverlapHolds).
@@ -35,6 +37,8 @@ import { namedFiles, sharedWithOpenTickets, type BranchOverlap } from "./branch-
 import { closeWaits } from "./event-waits.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
 import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
+import { mergeHolds } from "./review-holds.js";
+import { derivedSignoff } from "./signoff.js";
 import { addTicketDependency, linkFinished, openBlockers, openCardIds, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 import { clearClashesOf, openClashFile, recordClashes } from "./branch-clashes.js";
@@ -175,8 +179,8 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
     const hold: typeof ahead = [];
     // BOS-4384: links this hold made earlier (a second move to review while A is still ahead) keep holding as before.
     const made = await overlapHoldBlockers(db, t.id);
-    // BOS-4657: whether this (urgent) ticket is approved and in the merge queue itself, read once and only when needed.
-    let meInLine: boolean | undefined;
+    // BOS-4657: whether this (urgent) ticket is ready to merge itself, read once and only when needed.
+    let meReady: boolean | undefined;
     for (const a of ahead) {
       if (isUrgent(t) && !urgentA.has(a.ticketId)) {
         // BOS-4470: a hold made before this ticket was urgent still has it waiting on A. That link is the hold's own, so it
@@ -189,12 +193,12 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
         }
         // BOS-4657: A's merge check is already running or has passed. A link now only bites when that check ends: the
         // passed check is thrown away and the checks stacked behind A restart (65 + 75 minutes of check slot on 23 Dec),
-        // while B, still before its reviews, could not have landed sooner anyway. So A lands first and B loses nothing:
-        // its reviews open now, so a hold made before it was urgent is lifted too. Only an urgent ticket that is itself
-        // approved and in the merge queue still takes A's turn.
+        // while B can't merge yet. So A keeps its slot and B's reviews open now; a hold made before B was urgent is lifted
+        // too. This has a price for B: when A lands first, B usually has to merge main in, and its reviews start again.
+        // So it isn't final: if B is ready while A's check still runs, takeTurnWhenReady gives B the turn after all.
         if (!(await linked(db, a.ticketId, t.id)) && (await mergeCheckUnderWay(db, a.ticketId))) {
-          meInLine ??= (await inMergeLine(db, t.id)).inLine;
-          if (!meInLine) {
+          meReady ??= await readyToMerge(db, t.id);
+          if (!meReady) {
             if (mine) await unlink(db, t.id, a.ticketId);
             await noteLandsFirst(db, t, me, a, at);
             (out.landsFirst ??= []).push(a.ticketId);
@@ -203,13 +207,7 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
         }
         // The hold goes the other way round: the approved, non-urgent ticket waits for this one.
         if (!(await linked(db, a.ticketId, t.id)) && (mine || !(await linked(db, t.id, a.ticketId)))) {
-          // Both or neither: a failure between the two would leave a real clash with no order at all.
-          await db.transaction(async (tx) => {
-            if (mine) await unlink(tx, t.id, a.ticketId);
-            await addTicketDependency(tx, { companyId: t.companyId, blockedTicketId: a.ticketId, blockerTicketId: t.id, until: "merged", actor: { type: "system" }, now: () => at });
-          });
-          await post(db, t.companyId, a.ticketId, overlapYieldNote(me, a.files), at);
-          await record(db, { companyId: t.companyId, ticketId: a.ticketId, kind: OVERLAP_HOLD_KIND, summary: `Waits for urgent ${me.ref ?? me.title} to land first`, detail: { blockerIds: [t.id], files: a.files, yieldTo: true }, at });
+          await yieldTo(db, t, me, a, at, { turnRound: mine });
         }
         out.yielded.push(a.ticketId);
         continue;
@@ -275,6 +273,95 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
 }
 
 /**
+ * Makes the approved ticket `a` wait for the urgent ticket `t` until it merges: the link, a note and the "yieldTo" row the merge
+ * round reads (urgentYieldBlockers). `turnRound` also removes the hold's own link the other way. With `unlessPassed`, nothing is
+ * written when `a`'s merge check has passed meanwhile. Returns whether it was written.
+ */
+async function yieldTo(db: Db, t: { id: string; companyId: string }, me: Named, a: { ticketId: string; files: string[] }, at: Date, o: { turnRound?: boolean; unlessPassed?: boolean } = {}): Promise<boolean> {
+  // All or nothing: a failure part-way would leave a real clash with no order, or a link the merge round can't tell from a person's.
+  return db.transaction(async (tx) => {
+    if (o.unlessPassed && (await mergeCheckPassed(tx, a.ticketId))) return false;
+    if (o.turnRound) await unlink(tx, t.id, a.ticketId);
+    await addTicketDependency(tx, { companyId: t.companyId, blockedTicketId: a.ticketId, blockerTicketId: t.id, until: "merged", actor: { type: "system" }, now: () => at });
+    await post(tx, t.companyId, a.ticketId, overlapYieldNote(me, a.files), at);
+    await record(tx, { companyId: t.companyId, ticketId: a.ticketId, kind: OVERLAP_HOLD_KIND, summary: `Waits for urgent ${me.ref ?? me.title} to land first`, detail: { blockerIds: [t.id], files: a.files, yieldTo: true }, at });
+    return true;
+  });
+}
+
+/**
+ * BOS-4657: could this ticket's merge go ahead now? Approved in the merge queue, signed off when its risk needs that, and
+ * nothing holding it (mergeHolds). "In the merge queue" alone isn't enough: the approval is recorded before the sign-off card
+ * is raised, so a ticket can sit in the queue for hours waiting for that answer.
+ */
+export async function readyToMerge(db: Db, ticketId: string): Promise<boolean> {
+  if (!(await inMergeLine(db, ticketId)).inLine) return false;
+  const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+  if (!t || t.systemState !== "review") return false;
+  const { state } = await derivedSignoff(db, t);
+  if (state !== "not_needed" && state !== "signed_off") return false;
+  return (await mergeHolds(db, ticketId)).length === 0;
+}
+
+/**
+ * BOS-4657: called as a ticket's own merge starts (landOnce), so after its approval, its sign-off, a lifted hold or a restart.
+ * An urgent ticket may have let same-files tickets land first because it wasn't ready then (noteLandsFirst). It is now, so each
+ * one that still clashes and whose merge check hasn't passed waits for it after all; the merge round then stops its running
+ * check (yieldsToUrgentIn). One whose check has passed is only being pushed and lands. Returns the tickets that now wait.
+ * Never throws: the merge itself must go on.
+ */
+export async function takeTurnWhenReady(db: Db, ticketId: string, o: { trial?: TrialRunners; now?: () => Date } = {}): Promise<string[]> {
+  const yielded: string[] = [];
+  try {
+    const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+    if (!t || !isUrgent(t)) return yielded;
+    const rows = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, LANDS_FIRST_KIND)));
+    const filesOf = new Map<string, string[]>();
+    for (const r of rows) {
+      const d = r.detail as { aheadId?: unknown; files?: unknown } | null;
+      if (typeof d?.aheadId === "string") filesOf.set(d.aheadId, Array.isArray(d.files) ? d.files.filter((f): f is string => typeof f === "string") : []);
+    }
+    if (!filesOf.size) return yielded;
+    const landed = await onMain(db, [...filesOf.keys()]);
+    const flags = await db.select({ id: tickets.id, urgent: tickets.urgent, fixesLive: tickets.fixesLive }).from(tickets).where(inArray(tickets.id, [...filesOf.keys()]));
+    const ahead: string[] = [];
+    for (const f of flags) {
+      // Urgent itself by now: two urgent tickets keep their order, as in overlapHold.
+      if (landed.has(f.id) || isUrgent(f)) continue;
+      if (!(await inMergeLine(db, f.id)).inLine || (await mergeCheckPassed(db, f.id))) continue;
+      if ((await linked(db, f.id, t.id)) || (await linked(db, t.id, f.id))) continue;
+      ahead.push(f.id);
+    }
+    if (!ahead.length || !(await readyToMerge(db, t.id))) return yielded;
+    // The branches may have changed since the clash was found. With no answer now, that earlier trial merge still stands.
+    const answer = o.trial ? await realClashes(db, o.trial, t, ahead) : null;
+    const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
+    const me = { ref: ticketRef(c?.prefix, t.number), title: t.title };
+    for (const id of ahead) {
+      if (answer?.clean.includes(id)) continue;
+      const files = answer?.clashes.find((x) => x.ticketId === id)?.files ?? filesOf.get(id)!;
+      if (await yieldTo(db, t, me, { ticketId: id, files }, (o.now ?? (() => new Date()))(), { unlessPassed: true })) yielded.push(id);
+    }
+  } catch (err) {
+    console.warn(`[overlap-hold] ${ticketId}: could not look again at the tickets let through first: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return yielded;
+}
+
+/** BOS-4657: the ticket's newest merge check for its current approval has passed (an older pass, before main moved, doesn't count). */
+async function mergeCheckPassed(db: Db, ticketId: string): Promise<boolean> {
+  const { inLine, approvedAt } = await inMergeLine(db, ticketId);
+  if (!inLine) return false;
+  const [job] = await db
+    .select({ state: checkJobs.state })
+    .from(checkJobs)
+    .where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), approvedAt ? gte(checkJobs.enqueuedAt, approvedAt) : undefined))
+    .orderBy(desc(checkJobs.enqueuedAt))
+    .limit(1);
+  return job?.state === "passed";
+}
+
+/**
  * BOS-4657: true when the ticket's merge check for its current approval is running or has passed (it has a merge slot and
  * the check's work is under way or done). A merge job only queued holds no slot, so yielding then throws nothing away. Jobs
  * enqueued before the latest approval belong to an earlier pass through the line and don't count. Read from check_jobs.
@@ -293,7 +380,7 @@ export async function mergeCheckUnderWay(db: Db, ticketId: string): Promise<bool
 export const LANDS_FIRST_KIND = "overlap_lands_first";
 
 export function landsFirstNote(ahead: Named, files: string[]): string {
-  return `${nameOf(ahead)} lands first, although this ticket is urgent: its merge check was already running or had passed when this ticket's reviews were due to open. A trial merge found the two clash in ${namedFiles(files)}. Making it wait now would throw that check away and restart the checks behind it, and this ticket can't merge before its own reviews pass anyway. This ticket isn't held: its reviews open as usual. Once the other is on main, merge main only if it still clashes.`;
+  return `${nameOf(ahead)} lands first, although this ticket is urgent: its merge check was already running or had passed when this ticket's reviews were due to open. A trial merge found the two clash in ${namedFiles(files)}. Making it wait now would throw that check away and restart the checks behind it. This ticket isn't held: its reviews open as usual. If it is ready to merge (approved, and signed off where that is needed) while the other's check still runs, that check is stopped and this ticket goes first after all. If the other lands first, merge main only if it still clashes; that is a new commit, so this ticket's reviews will probably start again.`;
 }
 
 /** BOS-4657: one note on the urgent ticket per ticket let land first (read from an activity row, so a re-run posts nothing). */

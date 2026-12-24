@@ -23,8 +23,7 @@ import { mainCiFailures } from "./main-ci.js";
 import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds, mergeWaits } from "./review-holds.js";
-import { urgentYieldBlockers } from "./overlap-hold.js";
-import { inMergeLine } from "./merge-line-conflicts.js";
+import { readyToMerge, urgentYieldBlockers } from "./overlap-hold.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -48,16 +47,18 @@ export const URGENT_YIELD_STOP_TEXT = "An approved urgent ticket that changes th
 
 /**
  * BOS-4657: true while the ticket's merge waits on an urgent ticket it yielded to (an open link from overlapHold's yield)
- * and that urgent ticket is itself approved in the merge queue, so it really lands first. A yield link to an urgent ticket
- * not yet approved (written before BOS-4657, or by hand) stops nothing: the check runs on, and a red result still sends
- * the ticket back (BOS-3747). One activity read per poll; the links are read only when such a yield was ever recorded.
+ * and that urgent ticket is itself ready to merge (approved, signed off where needed, nothing holding it), so it really lands
+ * first. A yield link to an urgent ticket that isn't ready (written before BOS-4657, or by hand) stops nothing: the check runs
+ * on, and a red result still sends the ticket back (BOS-3747). The open links are read first on each poll; most tickets have
+ * none, so the activity rows and the urgent ticket's own state are rarely read.
  */
 async function yieldsToUrgentIn(db: Parameters<typeof mergeWaits>[0], ticketId: string): Promise<boolean> {
-  const urgent = await urgentYieldBlockers(db, ticketId);
-  if (!urgent.size) return false;
   const [t] = await db.select({ id: tickets.id, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId));
   if (!t) return false;
-  for (const id of await mergeWaits(db, t)) if (urgent.has(id) && (await inMergeLine(db, id)).inLine) return true;
+  const waits = await mergeWaits(db, t);
+  if (!waits.length) return false;
+  const urgent = await urgentYieldBlockers(db, ticketId);
+  for (const id of waits) if (urgent.has(id) && (await readyToMerge(db, id))) return true;
   return false;
 }
 
@@ -454,7 +455,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             await refuseIfHeld(ticketId);
           }
           // BOS-4657: one exception to "a running check is left alone": this ticket now yields to an urgent same-files ticket
-          // (overlapHold adds that link mid-check only when the urgent one is itself approved in the merge line). The check
+          // (added mid-check only once the urgent one is ready to merge: overlapHold, takeTurnWhenReady). The check
           // can't land before the urgent merge moves main under it, so running it to the end, as on 23 Dec (65 minutes, then
           // held, and the two checks stacked behind it restarted), only holds the slot. It stops now and the ticket waits
           // in "Passed, held". A waits-on link a person added still waits for the push (heldBeforePush), as before.
