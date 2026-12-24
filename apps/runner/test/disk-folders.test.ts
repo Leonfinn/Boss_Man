@@ -1,5 +1,11 @@
+import { randomBytes } from "node:crypto";
+import { linkSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { FOLDER_REFRESH_MS, folderMeter, folderPaths, inDockerVolume, nestedFolders } from "../src/disk-folders.js";
+import { foldersOnThisDisk } from "@boss-man/shared";
+import { FOLDER_REFRESH_MS, allocated, folderMeter, folderPaths, inDockerVolume, measureFolder, nestedFolders } from "../src/disk-folders.js";
+import { diskUsage } from "../src/workspace.js";
 
 // BOS-3603: which folder sits inside which, from paths alone (made-up folders; `real` stands in for realpath).
 describe("nestedFolders (BOS-3603)", () => {
@@ -80,6 +86,142 @@ describe("folderPaths", () => {
       { key: "opencode", dir: "/home/example/.local/share/opencode" },
     ]);
     expect(folderPaths({ HOME: "/home/example", XDG_DATA_HOME: "/xdg" }, "/ws", "/data")[3]!.dir).toBe("/xdg/opencode");
+  });
+});
+
+describe("measureFolder (BOS-3475)", () => {
+  const made = () => mkdtempSync(path.join(tmpdir(), "bm-disk-folders-"));
+  // Logical file size for ordering and exact-byte assertions: on ZFS, delayed allocation leaves st.blocks at 1 (512 B)
+  // for newly written files until the next TXG sync (~5 s), regardless of file content, while st.size, st.ino and st.nlink
+  // are updated synchronously on every POSIX filesystem.
+  const logical = (st: { size: number; isDirectory(): boolean }) => (st.isDirectory() ? 0 : st.size);
+  const put = (file: string, bytes: number) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    // Random bytes, not a repeated one: a compressing filesystem (ZFS, btrfs) stores a file of one repeated byte in a few KB.
+    writeFileSync(file, randomBytes(bytes));
+  };
+
+  it("names the biggest parts of a folder, and uses allocated blocks by default", async () => {
+    const dir = made();
+    put(path.join(dir, "opencode.db"), 300_000);
+    put(path.join(dir, "snapshot", "p1", "pack"), 200_000);
+    put(path.join(dir, "log", "a.log"), 20_000);
+    const m = await measureFolder("opencode", dir, undefined, logical);
+    expect(m.bytes).toBe(520_000);
+    expect(m.inside).toEqual([
+      { name: "opencode.db", bytes: 300_000 },
+      { name: "snapshot", bytes: 200_000 },
+      { name: "log", bytes: 20_000 },
+    ]);
+    // Default walk (allocated blocks): monotonic against diskUsage even if ZFS flushes a TXG between walks.
+    const real = await measureFolder("opencode", dir);
+    expect(real.bytes).toBeGreaterThan(0);
+    expect(real.bytes).toBeLessThanOrEqual(await diskUsage(dir));
+    expect(real.inside.map((p) => p.name).sort()).toEqual(["log", "opencode.db", "snapshot"]);
+    expect(allocated({ blocks: 8, size: 100, isDirectory: () => false })).toBe(4096);
+    expect(allocated({ blocks: 0, size: 1_000_000, isDirectory: () => false })).toBe(0);
+    expect(allocated({ size: 123, isDirectory: () => false })).toBe(123);
+    rmSync(dir, { recursive: true });
+  });
+
+  it("counts a hard-linked file once, however many checkouts link it (the pnpm store and every node_modules)", async () => {
+    const dir = made();
+    const storeFile = path.join(dir, ".pnpm-store", "files", "aa");
+    put(storeFile, 1_000_000);
+    for (const t of ["t1", "t2", "t3"]) {
+      mkdirSync(path.join(dir, t, "node_modules"), { recursive: true });
+      linkSync(storeFile, path.join(dir, t, "node_modules", "pkg.js"));
+    }
+    put(path.join(dir, "t1", "own.txt"), 20_000);
+    const m = await measureFolder("workspaces", dir, undefined, logical);
+    expect(m.bytes).toBe(1_020_000);
+    // The parts still add up to the folder, with the file named once, under whichever part the walk met first.
+    expect(m.inside.reduce((a, p) => a + p.bytes, 0)).toBe(m.bytes);
+    // Default walk (allocated blocks): far below counting all 4 links. Not compared for equality with a second walk: with delayed
+    // allocation (ZFS) two walks of allocated blocks can differ.
+    const real = await measureFolder("workspaces", dir);
+    expect(real.bytes).toBeGreaterThan(0);
+    expect(real.bytes).toBeLessThan(2 * 1_000_000);
+    rmSync(dir, { recursive: true });
+  });
+
+  it("splits the agents' homes into OpenCode, Claude, download caches and the rest, without changing the total", async () => {
+    const dir = made();
+    put(path.join(dir, "agents", "a1", ".local", "share", "opencode", "opencode.db"), 400_000);
+    put(path.join(dir, "agents", "a1", ".local", "share", "other-tool", "f"), 7_000);
+    put(path.join(dir, "agents", "a1", ".claude", "x"), 50_000);
+    put(path.join(dir, "agents", "a1", ".npm", "_cacache", "c"), 60_000);
+    put(path.join(dir, "agents", "a2", ".cache", "pnpm", "p"), 40_000);
+    put(path.join(dir, "agents", "a2", ".local", "share", "opencode", "opencode.db"), 100_000);
+    put(path.join(dir, "agents", "a3", "notes"), 30_000);
+    put(path.join(dir, "opencode-prune", "backups", "k.db"), 250_000);
+    // A link to elsewhere is counted as a link, never walked through (an agent's home is the agent's own).
+    symlinkSync(path.join(dir, "opencode-prune"), path.join(dir, "agents", "a3", ".cache"));
+    const m = await measureFolder("runnerData", dir, undefined, logical);
+    const by = Object.fromEntries(m.inside.map((p) => [p.name, p.bytes]));
+    expect(by["OpenCode history in agent homes"]).toBe(500_000);
+    expect(by["Claude run history in agent homes"]).toBe(50_000);
+    expect(by["download caches in agent homes"]).toBe(100_000 + lstatSync(path.join(dir, "agents", "a3", ".cache")).size);
+    expect(by["the rest of the agent homes"]).toBe(37_000);
+    expect(by["opencode-prune"]).toBe(250_000);
+    expect(m.inside.some((p) => p.name === "agents")).toBe(false);
+    expect(m.inside.reduce((a, p) => a + p.bytes, 0)).toBe(m.bytes);
+    const real = await measureFolder("runnerData", dir);
+    expect(real.bytes).toBeGreaterThan(0);
+    rmSync(dir, { recursive: true });
+  });
+
+  it("counts a file hard-linked into two parts of a home once", async () => {
+    const dir = made();
+    const db = path.join(dir, "agents", "a1", ".local", "share", "opencode", "opencode.db");
+    put(db, 200_000);
+    mkdirSync(path.join(dir, "agents", "a1", ".cache"), { recursive: true });
+    linkSync(db, path.join(dir, "agents", "a1", ".cache", "same.db"));
+    const m = await measureFolder("runnerData", dir, undefined, logical);
+    expect(m.bytes).toBe(200_000);
+    expect(m.inside.reduce((a, p) => a + p.bytes, 0)).toBe(200_000);
+    rmSync(dir, { recursive: true });
+  });
+
+  // Review round 4: two companies' runners on one disk. Measured for real here, so a part name that holds one runner's own figure fails.
+  it("two runners with different numbers of agent homes: the card lists each part once, and the parts add up to the folder", async () => {
+    const runner = (homes: number, others: number) => {
+      const dir = made();
+      for (let i = 0; i < homes; i++) {
+        const home = path.join(dir, "agents", `a${i}`);
+        put(path.join(home, ".local", "share", "opencode", "opencode.db"), 90_000);
+        put(path.join(home, ".claude", "x"), 70_000);
+        put(path.join(home, ".npm", "c"), 50_000);
+        put(path.join(home, "notes"), 40_000);
+      }
+      // Enough other folders, named differently on each runner, that both runners and the merged list have to cut theirs.
+      for (let i = 0; i < others; i++) put(path.join(dir, `r${homes}-other-${i}`), 1_000 + i);
+      return dir;
+    };
+    const dirs = [runner(3, 6), runner(1, 7)];
+    const measured = await Promise.all(dirs.map((d) => measureFolder("runnerData", d, undefined, logical)));
+    const reports = measured.map((m) => ({ totalBytes: 1_000_000_000, folders: [{ key: "runnerData" as const, bytes: m.bytes, inDockerVolume: false, inside: m.inside }] }));
+    const merged = foldersOnThisDisk(reports, 1_000_000_000).here[0]!;
+    const inside = merged.inside!;
+    expect(new Set(inside.map((p) => p.name)).size).toBe(inside.length);
+    expect(inside.slice(0, 4)).toEqual([
+      { name: "OpenCode history in agent homes", bytes: 360_000 },
+      { name: "Claude run history in agent homes", bytes: 280_000 },
+      { name: "download caches in agent homes", bytes: 200_000 },
+      { name: "the rest of the agent homes", bytes: 160_000 },
+    ]);
+    expect(inside.at(-1)!.name).toBe("smaller parts");
+    expect(merged.bytes).toBe(measured[0]!.bytes + measured[1]!.bytes);
+    expect(inside.reduce((a, p) => a + p.bytes, 0)).toBe(merged.bytes);
+    for (const d of dirs) rmSync(d, { recursive: true });
+  });
+
+  it("reports the parts of a folder with the folder, and nothing for one measured by a plain number", async () => {
+    const paths = folderPaths({ HOME: "/home/node" }, "/ws", "/data");
+    const withParts = folderMeter({ paths, measure: async (key) => ({ bytes: 10, inside: key === "opencode" ? [{ name: "opencode.db", bytes: 9 }] : [] }), mountinfo: () => "" });
+    const got = await withParts.read();
+    expect(got.find((f) => f.key === "opencode")?.inside).toEqual([{ name: "opencode.db", bytes: 9 }]);
+    expect(got.find((f) => f.key === "workspaces")).not.toHaveProperty("inside");
   });
 });
 
