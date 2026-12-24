@@ -1250,8 +1250,20 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     ) : d.context?.type === "owner_setup" ? (
                       // The server's question repeats the steps as plain numbered text (raiseOwnerSetup), so any
                       // command block in them showed as raw ``` lines (BOS-550). The steps show once, as blocks, under
-                      // "What to do"; the heading is only the first line.
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
+                      // "What to do"; the heading and the why/if-skipped lines above them show here (BOS-4592).
+                      (() => {
+                        const paras = d.question.split("\n\n");
+                        const stepsAt = paras.findIndex((p) => p === "Steps:" || p === "Steps for them all:");
+                        const opening = stepsAt > 1 ? paras.slice(1, stepsAt) : [];
+                        return (
+                          <>
+                            <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={paras[0] ?? d.question} refs={d.refs} /></h2>
+                            {opening.map((p, i) => (
+                              <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} /></p>
+                            ))}
+                          </>
+                        );
+                      })()
                     ) : d.context?.type === "team_plan" ? (
                       <>
                         {/* BOS-2824: the heading, who covers what and the cost line in plain words; each hire is
