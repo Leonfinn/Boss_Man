@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -235,5 +235,175 @@ describe("BOS-4583: wakes steered into a stopping or ended run", () => {
     await c.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null });
     expect(await c.scheduler.requeueUnreceivedSteeredWakes(runId)).toEqual([]);
     expect(await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.reason, STATUS_REASON)))).toHaveLength(1);
+  });
+
+  const MIN = 60_000;
+  const told = (note: string, reason = "review") => `Message from Boss Man (${reason}): ${note}`;
+  /** What a runner reports for one delivered text: at most 4,000 characters, with the whole length beside it. */
+  const delivered = (runId: string, text: string): RunnerEvent => ({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length } });
+  type Ctx = Awaited<ReturnType<typeof setup>>;
+  const reviewRows = (c: Ctx, ticketId: string) => c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticketId), eq(wakes.reason, "review"))).orderBy(asc(wakes.createdAt));
+  async function steer(c: Ctx, ticketId: string, note: string) {
+    const w = await c.scheduler.notify(c.worker.id, { ticketId, reason: "review", note });
+    expect(w.outcome).toBe("steered");
+    return w;
+  }
+  /** Waits for the run-ended step to have dealt with every steered wake, then returns the ticket's review wakes. */
+  const settled = (c: Ctx, ticketId: string, runId: string) =>
+    vi.waitFor(async () => {
+      const rows = await reviewRows(c, ticketId);
+      expect(rows.filter((w) => w.statusReason === `delivered into run ${runId}`)).toHaveLength(0);
+      return rows;
+    }, WAIT);
+
+  // The runner joins what waits with a blank line and cuts the lot at 4,000 characters.
+  it.each([
+    ["the second starts past the cut", 4500, 300],
+    ["the cut falls inside the second", 3700, 900],
+    ["the cut falls in the second's first few characters", 3960, 300],
+  ])("requeues neither of two steered wakes delivered joined and cut: %s", async (_name, first, second) => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("Joined and cut");
+    const notes = ["a".repeat(first), "Second: " + "b".repeat(second)];
+    for (const n of notes) await steer(c, ticket.id, n);
+
+    await c.emit(delivered(runId, notes.map((n) => told(n)).join("\n\n")));
+    await c.emit({ type: "run.ended", runId, stopReason: "end_turn", error: null });
+
+    const rows = await settled(c, ticket.id, runId);
+    expect(rows.map((w) => w.statusReason)).toEqual([`read by run ${runId}`, `read by run ${runId}`]);
+    await c.scheduler.tick();
+    expect(c.starts()).toHaveLength(1);
+  });
+
+  it("requeues only the second wake when the report of a long first one has no room for it", async () => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("One report per message");
+    const first = "a".repeat(6000);
+    const second = "Second: handle the null branch.";
+    await steer(c, ticket.id, first);
+    await steer(c, ticket.id, second);
+
+    // A runner that reports each message by itself: the first alone reached the model.
+    await c.emit(delivered(runId, told(first)));
+    await c.emit({ type: "run.ended", runId, stopReason: "cancelled", error: null });
+
+    const rows = await settled(c, ticket.id, runId);
+    expect(rows).toHaveLength(3);
+    expect(rows[2]!.note).toBe(second);
+  });
+
+  it("requeues a wake steered after a long message was delivered: that report can't have held it", async () => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("Earlier long message");
+    await c.emit(delivered(runId, "An owner's long message. " + "o".repeat(9000)));
+    await steer(c, ticket.id, "Changes requested: rename the flag.");
+    await c.emit({ type: "run.ended", runId, stopReason: "cancelled", error: null });
+
+    const rows = await settled(c, ticket.id, runId);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]!.note).toBe("Changes requested: rename the flag.");
+  });
+
+  it("queues the wake when the runner can't be reached, and leaves no steered row behind", async () => {
+    const c = (ctx = await setup());
+    const { ticket } = await c.startRunOn("Runner gone");
+    vi.spyOn(c.runners, "send").mockReturnValue(false);
+    const w = await c.scheduler.notify(c.worker.id, { ticketId: ticket.id, reason: "review", note: "Changes requested." });
+    expect(w.outcome).toBe("queued");
+    expect((await reviewRows(c, ticket.id)).map((r) => r.status)).toEqual(["queued"]);
+  });
+
+  it("requeues the wake when an earlier run-ended step throws", async () => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("Broken step");
+    await steer(c, ticket.id, "Changes requested.");
+    const broken = vi.spyOn(c.deploys, "onRunEnded").mockRejectedValue(new Error("deploy step failed"));
+    await c.emit({ type: "run.ended", runId, stopReason: "cancelled", error: null });
+    expect(await settled(c, ticket.id, runId)).toHaveLength(2);
+    expect(broken).toHaveBeenCalled();
+  });
+
+  it("the sweep requeues, once, a wake the run-ended step never settled, and leaves old history alone", async () => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("Step never ran");
+    await steer(c, ticket.id, "Changes requested.");
+    // As after a server restart at the wrong moment: the run is ended and nothing followed.
+    const ended = (minAgo: number) => c.db.update(runs).set({ endedAt: new Date(Date.now() - minAgo * MIN) }).where(eq(runs.id, runId));
+
+    await ended(180);
+    await c.sweeps.run();
+    expect(await reviewRows(c, ticket.id)).toHaveLength(1);
+
+    await ended(5);
+    await c.sweeps.run();
+    await c.sweeps.run();
+    const rows = await reviewRows(c, ticket.id);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]!.note).toBe("Changes requested.");
+  });
+
+  it("a wake that can't be queued doesn't stop the next one, and is tried again", async () => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("Queue fails once");
+    await steer(c, ticket.id, "First.");
+    await steer(c, ticket.id, "Second.");
+    await c.db.update(runs).set({ endedAt: new Date() }).where(eq(runs.id, runId));
+    vi.spyOn(c.scheduler, "wake").mockRejectedValueOnce(new Error("database busy"));
+
+    expect(await c.scheduler.requeueUnreceivedSteeredWakes(runId)).toHaveLength(1);
+    expect(await c.scheduler.requeueUnreceivedSteeredWakes(runId)).toHaveLength(1);
+    expect(await c.scheduler.requeueUnreceivedSteeredWakes(runId)).toEqual([]);
+    expect((await reviewRows(c, ticket.id)).filter((w) => w.status !== "steered").map((w) => w.note).sort()).toEqual(["First.", "Second."]);
+  });
+
+  it("requeues and starts the wake when the runner never confirms the stop", async () => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("Unconfirmed stop");
+    await steer(c, ticket.id, "Changes requested: keep the lock.");
+    await c.runs.cancel(runId, undefined, "stopping");
+    await c.db.update(runs).set({ cancelRequestedAt: new Date(Date.now() - 2 * MIN) }).where(eq(runs.id, runId));
+
+    await c.sweeps.run();
+    const [run] = await c.db.select().from(runs).where(eq(runs.id, runId));
+    expect(run!.outcome).toBe("stopped: runner didn't confirm");
+    await settled(c, ticket.id, runId);
+    await vi.waitFor(async () => {
+      await c.scheduler.tick();
+      expect(c.starts()).toHaveLength(2);
+    }, WAIT);
+    expect(c.starts()[1]!.prompt).toContain("Changes requested: keep the lock.");
+  });
+
+  it("starts one run, the resume, with the unread note when the runner restarted", async () => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("Runner restarted");
+    await c.db.update(runs).set({ startedAt: new Date(Date.now() - 30 * MIN), lastEventAt: new Date(Date.now() - 20 * MIN) }).where(eq(runs.id, runId));
+    await steer(c, ticket.id, "Changes requested: close the socket.");
+    vi.spyOn(c.runners, "restartedAt").mockReturnValue(new Date(Date.now() - 10 * MIN));
+
+    await c.sweeps.run();
+    const [run] = await c.db.select().from(runs).where(eq(runs.id, runId));
+    expect(run!.outcome).toBe("lost: runner restarted");
+    expect(await settled(c, ticket.id, runId)).toHaveLength(1);
+    await vi.waitFor(async () => {
+      await c.scheduler.tick();
+      expect(c.starts()).toHaveLength(2);
+    }, WAIT);
+    expect(c.starts()[1]!.prompt).toContain("Changes requested: close the socket.");
+    const waiting = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), inArray(wakes.status, ["queued", "deferred"])));
+    expect(waiting).toHaveLength(0);
+  });
+
+  it("asks a silent run for a status, but not one that is being stopped", async () => {
+    const c = (ctx = await setup());
+    const { ticket, runId } = await c.startRunOn("Silent and stopping");
+    const asks = () => c.db.select().from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.reason, STATUS_REASON)));
+    await c.db.update(runs).set({ startedAt: new Date(Date.now() - 40 * MIN), lastEventAt: new Date(), cancelRequestedAt: new Date() }).where(eq(runs.id, runId));
+    await c.sweeps.run();
+    expect(await asks()).toHaveLength(0);
+    await c.db.update(runs).set({ cancelRequestedAt: null }).where(eq(runs.id, runId));
+    await c.sweeps.run();
+    expect(await asks()).toHaveLength(1);
   });
 });
