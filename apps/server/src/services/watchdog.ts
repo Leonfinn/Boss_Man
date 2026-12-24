@@ -16,6 +16,7 @@ import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-
 const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
 import { projectNames } from "./go-live-wait.js";
 import { openWorkflowReds } from "./ci-red-cards.js";
@@ -1436,6 +1437,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         .returning({ id: decisions.id });
       if (!closed.length) continue;
       await log({ companyId, kind: "alert_resolved", ticketId: ladder.ticketId, reason: note, after: { decisionId: d.id }, summary: `Boss Man settled the warning: ${note}` });
+      await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "closed by Boss Man", detail: note });
     }
   }
 
@@ -1813,9 +1815,14 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         case "raise_decision": {
           const [d] = await db.select().from(decisions).where(eq(decisions.id, after.decisionId!));
           if (!d || d.status !== "open") throw new WatchdogError(409, "The owner has already answered it (or it was withdrawn), so it can't be taken back.");
-          await db.update(decisions).set({ status: "withdrawn", dedupeKey: null }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+          const closed = await db
+            .update(decisions)
+            .set({ status: "withdrawn", answeredAt: now(), dedupeKey: null })
+            .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")))
+            .returning({ id: decisions.id });
           await markDecisionNotificationRead(db, d.id);
           await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, d.id));
+          if (closed.length) await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "withdrawn", detail: by.reason ? oneLine(by.reason) : "the owner undid the action that raised it" });
           // Back to where it was, if nothing else holds it now.
           const [t] = await db.select().from(tickets).where(eq(tickets.id, a.ticketId!));
           const held = (await openBlockers(db, a.ticketId!)).length > 0;

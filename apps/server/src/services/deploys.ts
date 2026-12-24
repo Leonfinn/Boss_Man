@@ -11,6 +11,7 @@ import { DEPLOY_REF, deployTagNameProblem, findCredential, parseRepoUrl, riskOf,
 import type { Db } from "../db/client.js";
 import { agents, decisions, deploys, deployTargets, projects, runners as runnersTable, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { olderThan } from "./list-page.js";
 import { readyUrgentFor } from "./priority-group.js";
 import type { AlertInput } from "./alert-ladder.js";
@@ -528,11 +529,17 @@ export function deploysService(
       const ids = past.map((d) => d.id);
       if (ids.length) {
         const at = now();
-        const open = await db.select({ id: decisions.id, context: decisions.context }).from(decisions).where(eq(decisions.status, "open"));
+        const note = "The deploy target was removed, so this deploy no longer exists.";
+        const open = await db.select({ id: decisions.id, companyId: decisions.companyId, context: decisions.context }).from(decisions).where(eq(decisions.status, "open"));
         for (const d of open) {
           const ctx = d.context as { type?: string; deployId?: string };
           if (ctx.type !== "deploy" || !ctx.deployId || !ids.includes(ctx.deployId)) continue;
-          await db.update(decisions).set({ status: "withdrawn", answeredAt: at, dedupeKey: null, context: sql`${decisions.context} || ${JSON.stringify({ withdrawn: { by: "system", note: "The deploy target was removed, so this deploy no longer exists.", at: at.toISOString() } })}::jsonb` }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+          const [closed] = await db
+            .update(decisions)
+            .set({ status: "withdrawn", answeredAt: at, dedupeKey: null, context: sql`${decisions.context} || ${JSON.stringify({ withdrawn: { by: "system", note, at: at.toISOString() } })}::jsonb` })
+            .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")))
+            .returning({ id: decisions.id });
+          if (closed) await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "closed by Boss Man", detail: note });
         }
       }
       const rows = await db.delete(deployTargets).where(eq(deployTargets.id, id)).returning({ id: deployTargets.id, companyId: deployTargets.companyId, name: deployTargets.name });
