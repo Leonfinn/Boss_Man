@@ -8,9 +8,10 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { reviewRequests, ticketImageOpens, ticketImages, ticketReviews, tickets } from "../src/db/schema.js";
+import { decisions, reviewRequests, ticketDependencies, ticketImageOpens, ticketImages, ticketReviews, tickets, ticketTransitions } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { siteCheckForMove } from "../src/services/site-shots-move.js";
+import { CHECK_AGAIN, CHECK_SEND_BACK } from "../src/services/card-check.js";
+import { siteCheckForMove, siteReviewCheck } from "../src/services/site-shots-move.js";
 
 const BASE: WorkspaceDiff = {
   baseCommit: "a".repeat(40),
@@ -353,6 +354,57 @@ describe("BOS-4147: pictures from before a send-back don't count for the next ro
     for (const id of old) expect(unopened).not.toContain(id);
     for (const id of fresh) await revClient.callTool({ name: "open_attachment", arguments: { id } });
     expect(await submit(revClient, t.id, "approved")).toContain("Approved");
+  });
+
+  // The owner's cards send a ticket back without a ticket_reviews row, so each card goes through the real answer route.
+  const ownerCard = async (card: "sign-off" | "question" | "stuck check", answer: string) => {
+    const t = await ctx.ticket({ state: "review" });
+    // An In progress move from before the pictures: without one the send-back itself would be the ticket's first start.
+    await ctx.db.insert(ticketTransitions).values({ companyId: ctx.co.company.id, ticketId: t.id, fromState: "ready", toState: "in_progress", at: new Date(Date.now() - 60_000) });
+    const old = await ctx.attachFour(t.id);
+    const revClient = await mcpClient(ctx.reviewer.id);
+    for (const id of old) await revClient.callTool({ name: "open_attachment", arguments: { id } });
+    const reads = { diff: async () => SITE_DIFF };
+    const ids = { ticketId: t.id, companyId: ctx.co.company.id };
+    const gates = async () => ({
+      move: (await siteCheckForMove(ctx.db, reads, ids)).refusal ?? null,
+      approval: await siteReviewCheck(ctx.db, reads, { ...ids, reviewerAgentId: ctx.reviewer.id }),
+    });
+    expect(await gates()).toEqual({ move: null, approval: null });
+
+    const values = {
+      "sign-off": { kind: "approval" as const, options: ["Approve and merge", "Send it back"], context: { type: "risk_review", ticketId: t.id, reviewer: "Reviewer" } },
+      question: { kind: "question" as const, options: ["Go ahead", "Send it back"], context: { type: "question" } },
+      "stuck check": { kind: "approval" as const, options: [CHECK_AGAIN, CHECK_SEND_BACK], context: { type: "check_stuck", ticketId: t.id, command: "pnpm test", output: "timed out" } },
+    }[card];
+    const [d] = await ctx.db
+      .insert(decisions)
+      .values({ companyId: ctx.co.company.id, question: "Is the new hero right?", recommendedOption: values.options[0]!, ...values, context: values.context as never, ...(card === "question" ? { raisedByAgentId: ctx.dev.id } : {}) })
+      .returning();
+    if (card === "question") await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: d!.id });
+    const res = await ctx.req("POST", `/api/decisions/${d!.id}/answer`, { answer, note: "The heading overlaps." });
+    expect(res.statusCode).toBe(200);
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+    return { t, old, gates };
+  };
+
+  it.each(["sign-off", "question"] as const)("needs new pictures, opened again, after the owner answers a %s card with Send it back", async (card) => {
+    const { t, gates } = await ownerCard(card, "Send it back");
+    const after = await gates();
+    expect(after.move).toContain("Missing: Chromium at laptop width; Chromium at phone width; WebKit at laptop width; WebKit at phone width");
+    expect(after.approval).toContain("missing required per-engine screenshots");
+    // It must not count towards the "review looks stuck" limit, which counts these rows.
+    expect(await ctx.db.select().from(ticketReviews).where(eq(ticketReviews.ticketId, t.id))).toEqual([]);
+
+    const fresh = await ctx.attachFour(t.id);
+    const next = await gates();
+    expect(next.move).toBeNull();
+    for (const id of fresh) expect(next.approval).toContain(`open_attachment id="${id}"`);
+  });
+
+  it("keeps the pictures when the owner sends back a check that couldn't finish, since nobody judged the page", async () => {
+    const { gates } = await ownerCard("stuck check", CHECK_SEND_BACK);
+    expect(await gates()).toEqual({ move: null, approval: null });
   });
 
   it("keeps the pictures when the changes asked for were overruled, since the same code goes on", async () => {

@@ -1,10 +1,11 @@
 // BOS-4147: DB and diff reads behind the apps/site/ per-engine screenshot gate at move-to-review, review diff, and
 // review approval; the pure rules live in site-shots-gate.ts. Mirrors render-check-move.ts: a project without a repo,
 // or a diff the runner cannot supply, skips cleanly so a runner outage cannot freeze moves or reviews.
-import { and, asc, desc, eq, inArray, like, min } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, like, min, notInArray, sql } from "drizzle-orm";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { projects, reviewRequests, ticketImageOpens, ticketImages, ticketReviews, tickets, ticketTransitions } from "../db/schema.js";
+import { APPROVE_MERGE, APPROVE_WORK } from "./decisions.js";
+import { activity, decisions, projects, reviewRequests, ticketImageOpens, ticketImages, ticketReviews, tickets, ticketTransitions } from "../db/schema.js";
 import {
   countingSiteShots,
   missingSiteSlots,
@@ -30,11 +31,46 @@ async function branchSiteFiles(review: DiffReads, ticketId: string, companyId: s
 }
 
 /**
- * When the ticket was last sent back for changes, or null. Read from ticket_reviews, which gets one row when a whole round
- * fails (or the owner sends it back), not from one reviewer's verdict: a colleague still reviewing the same round must be
- * able to approve on its pictures. A send-back whose changes were all overruled doesn't count, because the same code goes on.
+ * When the owner last sent the ticket back by answering a card, or null. Those answers write no ticket_reviews row (one
+ * would count towards the "review looks stuck" limit), so they are read from their own records: a sign-off card answered
+ * with anything but an approval (as priorSignoff in signoff.ts reads it), and the merge_stopped_by_answer line that
+ * decisions.ts writes when the owner refuses an agent's question card. Sending back a check that couldn't finish is left
+ * out: nobody judged the page.
  */
-async function lastSentBackAt(db: Db, ticketId: string): Promise<Date | null> {
+async function ownerCardSentBackAt(db: Db, ticketId: string, companyId: string, since: Date): Promise<Date | null> {
+  const [signoff] = await db
+    .select({ at: decisions.answeredAt })
+    .from(decisions)
+    .where(
+      and(
+        eq(decisions.companyId, companyId),
+        eq(decisions.status, "answered"),
+        sql`${decisions.context}->>'type' = 'risk_review'`,
+        sql`${decisions.context}->>'ticketId' = ${ticketId}`,
+        notInArray(decisions.answer, [APPROVE_MERGE, APPROVE_WORK]),
+        gte(decisions.answeredAt, since),
+      ),
+    )
+    .orderBy(desc(decisions.answeredAt))
+    .limit(1);
+  const [refused] = await db
+    .select({ at: activity.at })
+    .from(activity)
+    .where(and(eq(activity.companyId, companyId), eq(activity.ticketId, ticketId), eq(activity.kind, "merge_stopped_by_answer"), gte(activity.at, since)))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  return latest(signoff?.at, refused?.at);
+}
+
+const latest = (...dates: (Date | null | undefined)[]): Date | null => dates.reduce<Date | null>((a, b) => (b && (!a || b > a) ? b : a), null);
+
+/**
+ * When a review last sent the ticket back for changes, or null. Read from ticket_reviews, which gets one row when a whole
+ * round fails (or the owner requests changes on the ticket page), not from one reviewer's verdict: a colleague still
+ * reviewing the same round must be able to approve on its pictures. A send-back whose changes were all overruled doesn't
+ * count, because the same code goes on.
+ */
+async function reviewSentBackAt(db: Db, ticketId: string): Promise<Date | null> {
   const sentBack = await db
     .select({ at: ticketReviews.createdAt })
     .from(ticketReviews)
@@ -53,15 +89,14 @@ async function lastSentBackAt(db: Db, ticketId: string): Promise<Date | null> {
 
 async function loadSiteShots(db: Db, ticketId: string, companyId: string, ticketCreatedAt: Date): Promise<SiteShotFacts[]> {
   // The first in_progress transition (falling back to ticket creation), as in render-check-move.ts, or the last send-back
-  // if later: after one, the page may have changed and the old pictures no longer show it. A merge of main alone, or a
-  // failed check, moves neither, so it costs no new pictures.
+  // if later: after one, someone found the page wrong and it is about to change. Only a person's or reviewer's judgement
+  // counts, on purpose: a merge of main, a failed check or the owner dragging a stuck ticket on the board costs no new pictures.
   const [started] = await db
     .select({ at: min(ticketTransitions.at) })
     .from(ticketTransitions)
     .where(and(eq(ticketTransitions.ticketId, ticketId), eq(ticketTransitions.toState, "in_progress")));
   const start = started?.at ? new Date(started.at) : ticketCreatedAt;
-  const sentBack = await lastSentBackAt(db, ticketId);
-  const since = sentBack && sentBack > start ? sentBack : start;
+  const since = latest(start, await reviewSentBackAt(db, ticketId), await ownerCardSentBackAt(db, ticketId, companyId, start))!;
   const rows = await db
     .select({
       id: ticketImages.id,
