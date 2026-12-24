@@ -462,6 +462,38 @@ describe("a red main has its own answer, never 'merging, but slowly' (BOS-4671)"
     expect((await viewAt(c, 0, red)).line).toMatchObject({ state: "stuck", cause: "fix_stalled" });
   });
 
+  async function markedFix(c: Ctx) {
+    const fix = await approved(c, "Fix main", -90);
+    await c.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, fix));
+    return fix;
+  }
+
+  it.each([
+    ["is not red at 74 minutes while its check still writes", -74, -1, { state: "held_behind_fix", held: 3 }],
+    ["is stuck once its check has written nothing for 20 minutes", -74, -30, { state: "stuck", cause: "check_too_long", reason: expect.stringMatching(/looks hung/) }],
+    ["is stuck once its check runs past one and a half times the usual", -100, -1, { state: "stuck", cause: "check_too_long", reason: expect.stringMatching(/well over the usual time/) }],
+  ])("a fix for main %s", async (_name, startMin, outputMin, line) => {
+    const c = await redMain(-300);
+    await records(c, [44, 61, 75]);
+    await job(c, await markedFix(c), { state: "running", startMin, outputMin });
+    const view = await viewAt(c, 0, red);
+    expect(view.line).toMatchObject(line);
+    expectAgreement(view, 0);
+  });
+
+  it("an approved fix waiting 90 minutes for the only slot is not stalled while the check in it writes", async () => {
+    const c = await redMain(-300);
+    const fix = await markedFix(c);
+    await job(c, fix, { state: "queued", startMin: -90 });
+    const other = await job(c, await ticket(c, "Other", { systemState: "in_progress" }), { state: "running", startMin: -40, outputMin: -1 });
+    const deps = { ...red, mergeRoom: room(c, runnerOf(1)) };
+    const view = await viewAt(c, 0, deps);
+    expect(view.line).toMatchObject({ state: "held_behind_fix", held: 3 });
+    expectAgreement(view, 0);
+    await c.db.update(checkJobs).set({ state: "passed", endedAt: at(-30), lastOutputAt: at(-30) }).where(eq(checkJobs.id, other));
+    expect((await viewAt(c, 0, { ...deps, mergeRoom: async () => ({ free: false, fullAt: null, queued: new Map() }) })).line).toMatchObject({ state: "stuck", cause: "fix_stalled", reason: expect.stringMatching(/approved for 90 minutes and has not landed/) });
+  });
+
   it("knows a fix by its check queued as main's fix, without the mark", async () => {
     const c = await redMain(-300);
     const fix = await ticket(c, "Fix the red test", { systemState: "in_progress" });

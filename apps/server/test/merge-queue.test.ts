@@ -693,6 +693,8 @@ describe("merge queue screen in server mode (BOS-597)", () => {
           queueDetail: detail(0),
         }).get(c.company.id).then((v) => v.line);
       expect(await lineWith(20)).toMatchObject({ state: "held_behind_fix", fixes: [{ ticketId: fix, stateText: "waiting for GitHub CI, 20 min" }] });
+      // BOS-4671: an hour is still inside the limit a GitHub CI wait should end within.
+      expect(await lineWith(65)).toMatchObject({ state: "held_behind_fix" });
       expect(await lineWith(75)).toMatchObject({ state: "stuck", cause: "fix_stalled", reason: expect.stringMatching(/waiting for GitHub CI for 75 minutes with no result/) });
     });
 

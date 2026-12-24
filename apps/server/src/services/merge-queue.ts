@@ -20,6 +20,7 @@ import { mergeCheckStall, mergeLineHealth, startBrakeOff, type CheckStall, type 
 import { DEFAULT_NO_OUTPUT_MINUTES, type MergeRoom } from "./check-queue.js";
 import { openLineFaults } from "./line-faults.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
+import { CI_WAIT_OVER_MIN } from "./stuck-line-rules.js";
 import { goLiveWaitWords } from "@boss-man/shared";
 import { landingEtas, lineClearAt, turnOverdue, usualMergeCheck } from "./landing-turn-eta.js";
 import { companyReleaseWindows } from "./release-window.js";
@@ -110,8 +111,7 @@ export async function endedMergeAt(db: Db, ticketIds: string[]): Promise<Map<str
   return out;
 }
 
-/** A fix that has been landing this long with no result is stalled (R28). */
-export const FIX_LANDING_LIMIT_MIN = 60;
+const ciStall = (minutes: number) => ({ reason: `it has been waiting for GitHub CI for ${minutes} minutes with no result` });
 
 /**
  * R28: the approved rows held only by waits, narrowed to those waiting on a ticket marked as fixing the merge check.
@@ -121,7 +121,7 @@ async function heldBehindFixOf(
   db: Db,
   prefix: string | null | undefined,
   heldWaits: Map<string, { ids: string[]; since: string }>,
-  view: { running: RunningNow[]; waiting: WaitingRow[] },
+  view: { running: RunningNow[]; waiting: WaitingRow[]; moving: boolean },
   anyTicket = false,
 ): Promise<HeldBehindFix | null> {
   const all = [...new Set([...heldWaits.values()].flatMap((h) => h.ids))];
@@ -144,17 +144,17 @@ async function heldBehindFixOf(
     if (f.mergeCommit) stateText = goLive === "own" ? "merged, waiting for the CEO to mark it live" : goLive ? `merged, ${goLiveWaitWords(goLive).replace(/^waiting for go-live: /, "waiting for ")}` : "merged";
     else if (run) {
       stateText = `merge check running, ${run.minutes} min`;
-      // The time with no result: the wait for GitHub CI when there is one, else the check's own run.
-      const noResult = Math.max(run.minutes, run.ci?.minutes ?? 0);
-      if (noResult >= FIX_LANDING_LIMIT_MIN) stalled = { reason: `it has been ${run.ci ? "waiting for GitHub CI" : "landing"} for ${noResult} minutes with no result` };
+      // BOS-4671: a silent or late check is the check_too_long verdict, ahead of this one; only its GitHub wait is judged here.
+      if (run.ci && run.ci.minutes > CI_WAIT_OVER_MIN) stalled = ciStall(run.ci.minutes);
     } else if (wait?.state === "waiting_for_ci") {
       // BOS-1871: its check is over and the landing waits only for GitHub CI; `minutes` is that wait's own clock, not the approval's.
       stateText = `waiting for GitHub CI, ${wait.minutes} min`;
-      if (wait.minutes >= FIX_LANDING_LIMIT_MIN) stalled = { reason: `it has been waiting for GitHub CI for ${wait.minutes} minutes with no result` };
+      if (wait.minutes > CI_WAIT_OVER_MIN) stalled = ciStall(wait.minutes);
     } else if (wait) {
       stateText = `approved, waiting to land, ${wait.minutes} min`;
-      // Whoever owns the wait (Boss Man, the CEO, an agent), an approved fix that has not landed in an hour is stalled.
-      if (wait.minutes >= FIX_LANDING_LIMIT_MIN) stalled = { reason: `it has been approved for ${wait.minutes} minutes and has not landed` };
+      // BOS-4671: Boss Man's own wait is not stalled on time while merges are at work; a card's or an agent's still is.
+      const excused = wait.actor === "system" && view.moving;
+      if (!excused && wait.minutes >= WAITING_LIMIT_MS / 60_000) stalled = { reason: `it has been approved for ${wait.minutes} minutes and has not landed` };
     } else if (f.state === "review") stateText = "in review";
     else if (f.state === "in_progress") {
       // Sent back: its latest review round asked for changes. Nobody's review is moving it now, so the line is stuck on it.
@@ -188,7 +188,7 @@ async function heldBehindFixOf(
  * BOS-4671: the merges a red main holds and the open tickets fixing it: marked as fixing the merge check, with a check queued
  * as main's fix, or picked as it since main turned red (fix-first.ts). Null when main is red for none of them.
  */
-async function redMainHoldOf(db: Db, companyId: string, prefix: string | null | undefined, held: string[], view: { running: RunningNow[]; waiting: WaitingRow[] }): Promise<HeldBehindFix | null> {
+async function redMainHoldOf(db: Db, companyId: string, prefix: string | null | undefined, held: string[], view: { running: RunningNow[]; waiting: WaitingRow[]; moving: boolean }): Promise<HeldBehindFix | null> {
   if (!held.length) return null;
   const red = await db.select({ id: projects.id, since: projects.mainStateSince }).from(projects).where(and(eq(projects.companyId, companyId), eq(projects.mainState, "red")));
   if (!red.length) return null;
@@ -1319,8 +1319,8 @@ export function mergeQueueService(
       const slots = queue?.slots ?? limit;
       const emptySeatSince = deps.emptySeatSince ? await deps.emptySeatSince(companyId).catch(() => null) : null;
       const workerReady = deps.workerReady ? await deps.workerReady(companyId).catch(() => undefined) : undefined;
-      const heldBehindFix = await heldBehindFixOf(db, prefix, heldWaits, { running, waiting });
-      const mainRed = await redMainHoldOf(db, companyId, prefix, redHeld, { running, waiting });
+      const heldBehindFix = await heldBehindFixOf(db, prefix, heldWaits, { running, waiting, moving });
+      const mainRed = await redMainHoldOf(db, companyId, prefix, redHeld, { running, waiting, moving });
       // R44: a server update holding new checks is a deliberate pause: its own verdict, with the reason and the latest end.
       const pause = soft.on ? { reason: "a server update", since: softHoldReason(soft).since, until: softHoldReason(soft).until } : null;
       // BOS-2505: when the last one lands, from the same usual times as the landing estimates above (check time, GitHub wait).

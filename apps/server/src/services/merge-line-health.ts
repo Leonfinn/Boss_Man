@@ -61,7 +61,7 @@ export type HeldFix = {
   ownerUpdate: boolean;
   /** With ownerUpdate: the owner's open update card, to link; null when none is open (no new card is raised for this line). */
   updateCardId?: string | null;
-  /** The fix was sent back / parked, or has been landing for over an hour with no result (set by the caller). */
+  /** The fix was sent back or parked, is past GitHub CI's limit, or has waited over an hour with nothing moving it (set by the caller). */
   stalled: { reason: string } | null;
 };
 
