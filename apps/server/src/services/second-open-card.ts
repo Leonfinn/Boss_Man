@@ -22,7 +22,7 @@ export async function openQuestionCardsOnTicket(db: Db, companyId: string, agent
   return rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
 }
 
-export type MyOpenCard = OpenCard & { ref: string | null; ticketTitle: string | null; plan: boolean; forAgentId: string | null; recheck: string | null };
+export type MyOpenCard = OpenCard & { ref: string | null; ticketTitle: string | null; plan: boolean; forAgentId: string | null };
 
 /**
  * BOS-3182: every open card `agentId` raised that it can still take back (a question card from raise_decision, or a plan
@@ -31,7 +31,7 @@ export type MyOpenCard = OpenCard & { ref: string | null; ticketTitle: string | 
  */
 export async function myOpenCards(db: Db, companyId: string, agentId: string): Promise<MyOpenCard[]> {
   const rows = await db
-    .select({ id: decisions.id, question: decisions.question, tier: decisions.tier, createdAt: decisions.createdAt, context: decisions.context, kind: decisions.kind, forAgentId: decisions.forAgentId, recheckStage: decisions.recheckStage })
+    .select({ id: decisions.id, question: decisions.question, tier: decisions.tier, createdAt: decisions.createdAt, context: decisions.context, kind: decisions.kind, forAgentId: decisions.forAgentId })
     .from(decisions)
     .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), eq(decisions.raisedByAgentId, agentId)));
   const mine = rows.filter((r) => {
@@ -43,7 +43,7 @@ export async function myOpenCards(db: Db, companyId: string, agentId: string): P
   for (const r of mine) {
     const ticketId = (r.context as { ticketId?: string | null }).ticketId ?? null;
     const [t] = ticketId ? await db.select({ number: tickets.number, title: tickets.title }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, companyId))) : [];
-    out.push({ id: r.id, question: r.question, tier: r.tier, createdAt: r.createdAt, context: r.context, ref: t ? ticketRef(prefix, t.number) : null, ticketTitle: t?.title ?? null, plan: (r.context as { plan?: boolean }).plan === true, forAgentId: r.forAgentId, recheck: r.recheckStage });
+    out.push({ id: r.id, question: r.question, tier: r.tier, createdAt: r.createdAt, context: r.context, ref: t ? ticketRef(prefix, t.number) : null, ticketTitle: t?.title ?? null, plan: (r.context as { plan?: boolean }).plan === true, forAgentId: r.forAgentId });
   }
   return out.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
 }
@@ -55,8 +55,7 @@ export function myOpenCardsText(cards: MyOpenCard[], at: Date): string {
     const about = c.ref ? `${c.ref} "${c.ticketTitle ?? ""}"` : "no ticket";
     const kind = c.plan ? "plan card" : "question card";
     const place = c.plan && c.tier === "ceo" && c.forAgentId ? "with the plan approver" : whereItSits(c, at);
-    const recheck = c.recheck === "author" ? "; being re-checked: confirm or withdraw it" : c.recheck ? "; being re-checked by someone else" : "";
-    return `- ${c.id}: ${kind} about ${about}: "${firstLine(c.question)}" (${ageWords(Math.max(0, at.getTime() - c.createdAt.getTime()))} old, ${place}${recheck})`;
+    return `- ${c.id}: ${kind} about ${about}: "${firstLine(c.question)}" (${ageWords(Math.max(0, at.getTime() - c.createdAt.getTime()))} old, ${place})`;
   });
   return [`You have ${cards.length} open decision card${cards.length === 1 ? "" : "s"}:`, ...lines, "Reword a card with raise_decision replaces, never by raising another; take one back with withdraw_decision (action withdraw)."].join("\n");
 }

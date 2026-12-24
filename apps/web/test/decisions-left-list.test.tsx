@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
-// BOS-1691: a card that leaves the owner's list never leaves a silent gap. A card hidden for a re-check shows a line
-// in the main view (who, after what, back by when), a card closed in the last 2 hours says why outside the "Closed"
-// fold, and touching a card marks it opened so a later close or re-check also tells the owner's feed.
+// BOS-1691: a card that leaves the owner's list never leaves a silent gap. A card closed in the last 2 hours says why
+// outside the "Closed" fold, and touching a card marks it opened so a later close also tells the owner's feed.
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ClosedNoticeCard, Company, Decision } from "../src/api";
@@ -39,24 +38,14 @@ const stubFetch = () => {
 };
 
 describe("a card that leaves the list says why (BOS-1691)", () => {
-  it("a card hidden for a re-check shows a line in the main view, not in the folded waiting group, and not the empty state", () => {
+  it("a card with marks left from an old re-check is an ordinary card with its answer buttons and no re-check line (BOS-3984)", () => {
     stubFetch();
-    const backBy = "2026-11-16T21:18:00.000Z";
-    const d = decision({
-      staleAt: "2026-11-16T20:18:00.000Z",
-      staleReason: 'the owner answered "Sign off BOS-1641?"',
-      waiting: "Being re-checked by CEO",
-      rechecking: { by: "CEO", stage: "author", backBy, hidden: true },
-    });
-    render(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    const lines = screen.getByTestId("recheck-lines");
-    expect(lines.textContent).toContain("Which payment provider for the shop?");
-    expect(lines.textContent).toContain('Being re-checked by CEO after you answered "Sign off BOS-1641?".');
-    const hhmm = new Date(backBy).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-    expect(lines.textContent).toContain(`Back on your list by ${hhmm}`);
-    expect(lines.closest("details")).toBeNull();
-    expect(screen.queryByText("Nothing needs you")).toBeNull();
-    expect(screen.queryByText(/Waiting, nothing to do yet/)).toBeNull();
+    // What an older server put on such a card; the page has no field for any of it now.
+    const marks = { staleAt: new Date().toISOString(), staleReason: 'the owner answered "Sign off BOS-1641?"', recheckStage: "author", rechecking: { by: "CEO", stage: "author", hidden: true }, notRechecked: "Nobody confirmed it within the hour." };
+    render(<Decisions decisions={[decision(marks as Partial<Decision>)]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    expect(screen.getByRole("button", { name: /^Stripe/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "PayPal" })).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/re-checked/i);
   });
 
   it("a card closed in the last 2 hours says who and why outside the Closed fold", () => {
@@ -98,28 +87,6 @@ describe("a card that leaves the list says why (BOS-1691)", () => {
     fireEvent.click(less);
     expect(screen.getByRole("button", { name: "Show more" })).toBeTruthy();
     sh.mockRestore();
-  });
-
-  it("the re-check lines stay a real list: items are plain li and the live region is a wrapper (BOS-3628)", () => {
-    stubFetch();
-    const d = decision({
-      staleAt: new Date(Date.now() - 60_000).toISOString(),
-      staleReason: "the owner answered a related card",
-      waiting: "Being re-checked by CEO",
-      rechecking: { by: "CEO", stage: "author", backBy: new Date(Date.now() + 3_600_000).toISOString(), hidden: true },
-    });
-    render(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    const list = screen.getByTestId("recheck-lines");
-    expect(list.tagName).toBe("UL");
-    const items = Array.from(list.querySelectorAll(":scope > li"));
-    expect(items).toHaveLength(1);
-    // role="status" is not allowed on an li, and it removed the list role.
-    expect(items[0]!.getAttribute("role")).toBeNull();
-    expect(list.getAttribute("role")).toBeNull();
-    // The live region is a wrapper around the list, so the list itself keeps its structure.
-    const region = list.closest('[role="status"]');
-    expect(region).not.toBeNull();
-    expect(region).not.toBe(list);
   });
 
   it("touching a card marks it opened, once", () => {

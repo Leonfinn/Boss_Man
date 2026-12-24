@@ -86,9 +86,9 @@ export function approveGate(s: NotifySettings, ntfyToken: string | null): { on: 
 /**
  * Rule 1, a fail-closed allowlist: only an agent's own plain question, with no ticket, steps, to-do,
  * "still needed", advice or alert ladder, 2-4 options including the recommended one, and an
- * approveSummary. Anything else, including kinds and types added later, is not eligible. Three checks go
- * beyond the spec: it must be the owner's own card (not the CEO's or a plan approver's), not marked
- * possibly out of date by something the owner did (BOS-123), and not a go-live card (BOS-3682).
+ * approveSummary. Anything else, including kinds and types added later, is not eligible. Two checks go
+ * beyond the spec: it must be the owner's own card (not the CEO's or a plan approver's), and not a
+ * go-live card (BOS-3682).
  */
 export function phoneApprovable(d: Decision, isBlocker: boolean): boolean {
   const ctx = ctxOf(d);
@@ -108,7 +108,7 @@ export function phoneApprovable(d: Decision, isBlocker: boolean): boolean {
   if (optionNeeds(d.recommendedOption, ctx as OptionNeedFlags)) return false;
   const summary = summaryOf(d);
   if (!summary || cleanSummary(summary) !== summary || summary.length > SUMMARY_MAX) return false;
-  if (d.status !== "open" || d.tier !== "owner" || d.forAgentId || (d.staleAt && d.recheckStage !== "lapsed")) return false;
+  if (d.status !== "open" || d.tier !== "owner" || d.forAgentId) return false;
   return true;
 }
 

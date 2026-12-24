@@ -115,7 +115,6 @@ export function firstSentence(text: string): [string, string] {
 
 /** What the owner reads when an answer didn't go: what failed and what to do (BOS-1236). */
 export const sendFailed = (err: unknown) => `Couldn't send your answer: ${((err as Error).message ?? "").replace(/[.\s]+$/, "")}. Your note is kept; try again.`;
-const fromYou =(reason: string) => reason.replace(/\bthe owner\b/gi, "you");
 const agentOf = (d: Decision) => d.agentName ?? "The agent";
 
 /**
@@ -882,9 +881,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     pickProject(null);
     if (kindChoice) window.location.hash = queueViewHref({ kind: null, oldestFirst: queueView.oldestFirst });
   };
-  // (BOS-1691) A card folded away while its author re-checks it leaves a line in the main list, never a silent gap.
-  const recheckCards = shown.filter((d) => !!d.waiting && !!d.rechecking?.hidden);
-  const waitingCards = shown.filter((d) => !!d.waiting && !d.rechecking?.hidden);
+  const waitingCards = shown.filter((d) => !!d.waiting);
   // (BOS-1691) Cards that left the list in the last 2 hours say why in plain sight, not only inside the "Closed" fold.
   const recentNotices = shownNotices.filter((n) => Date.parse(n.notice.until) > Date.now());
   // (BOS-969, BOS-996) The heading takes both numbers from the server tally, the same figure the menu
@@ -1117,7 +1114,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         ? <p className="banner" role="alert">Couldn't load your decisions. It will try again shortly.</p>
         : <Loader label="Loading decisions" />)}
       {/* (BOS-3070) Cards hidden by a filter are still open: never say "Nothing needs you" over them. */}
-      {loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 ? (
+      {loaded && queueCards.length === 0 && waitingCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 ? (
         startBlock && startBlock.items.length > 0 ? (
           // BOS-2814: no agent can start yet, so no "Nothing needs you" and no celebration picture.
           <section className="state" data-testid="no-decisions-yet">
@@ -1178,7 +1175,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
               const checking = land?.state === "running" && !land.stale;
               const staleCheck = land?.state === "running" && !!land.stale;
               return (
-                // (BOS-1691) Touching or typing in a card counts as having it open, so a later close or re-check tells the feed.
+                // (BOS-1691) Touching or typing in a card counts as having it open, so a later close tells the feed.
                 <li className={`decision${d.id === linkedId ? " linked" : ""}`} id={`decision-${d.id}`} key={d.id} data-shortcut-card tabIndex={-1} onPointerDown={() => markOpened(d.id)} onFocusCapture={() => markOpened(d.id)} style={asking ? { opacity: 0.7 } : undefined} aria-busy={asking || undefined} aria-current={d.id === linkedId ? "true" : undefined}>
                   <div className="body">
                     <div className="head-line">
@@ -1309,18 +1306,6 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                           </>
                         );
                       })()
-                    )}
-                    {/* BOS-1193: a card the owner sees is valid or already closed. One kept in the list while it is re-checked
-                        (urgent, holding a live run, or a merge card) says who is checking it; one nobody re-checked in time says who failed to. */}
-                    {d.rechecking && !done && (
-                      <p role="status" className="strip amber" data-testid="rechecking-note">
-                        <strong>Being re-checked.</strong> {d.rechecking.by} is confirming this is still needed{d.staleReason ? `, because ${fromYou(d.staleReason)}` : ""}. If it isn't, the card closes by itself. You can still answer now.
-                      </p>
-                    )}
-                    {d.notRechecked && !done && (
-                      <p role="status" className="strip red" data-testid="not-rechecked-note">
-                        <strong>Not re-checked.</strong> {d.notRechecked}
-                      </p>
                     )}
                     {rule && (
                       <>
@@ -1955,29 +1940,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           {typeof banner === "function" ? banner(true) : null}
           </>
           )}
-          {recheckCards.length > 0 && (
-            // (BOS-1691) In place of each card being re-checked: who has it, after what, and when it is back at the latest.
-            // (BOS-3628) The live region is this wrapper, not the list items: role="status" is not allowed on an li
-            // and took the list role away, so screen readers lost the list structure.
-            <div role="status">
-              <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
-                {recheckCards.map((d) => (
-                  <li key={d.id} id={`decision-${d.id}`} className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
-                    <TicketRefs about={d.about} />
-                    <strong className="strip-title">{d.question.split("\n")[0]}</strong>
-                    <div style={{ fontSize: 13 }}>
-                      Being re-checked by {d.rechecking!.by}
-                      {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
-                      {d.rechecking!.backBy ? `Back on your list by ${atTime(d.rechecking!.backBy)}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this page says why.
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
           {waitingCards.length > 0 && (
-            // (BOS-551) Cards whose ticket is back with an agent, or that the agent is re-checking: not the
-            // owner's to do yet. Folded at the bottom so they never sit beside the cards that are ready.
+            // (BOS-551) Cards whose ticket is back with an agent: not the owner's to do yet. Folded at the bottom so they never sit beside the cards that are ready.
             // A link to one of these (BOS-1159) opens the fold and marks the card, so it is never hidden behind a closed group.
             <details className="sub" open={waitingCards.some((d) => d.id === linkedId) || undefined}>
               <summary>{figureText("decisions.withTeam", waitingCards.length)}, nothing to do yet</summary>

@@ -140,7 +140,7 @@ describe("an option that promises a screenshot (BOS-2742)", () => {
   });
 
   it("a card whose recommended option needs a screenshot gets no phone Approve", async () => {
-    const card = { kind: "question", context: { type: "question", approveSummary: "Mark the live test done" }, options: [DONE_SHOT, "It failed"], recommendedOption: DONE_SHOT, raisedByAgentId: randomUUID(), status: "open", tier: "owner", forAgentId: null, staleAt: null, recheckStage: null } as unknown as Parameters<typeof phoneApprovable>[0];
+    const card = { kind: "question", context: { type: "question", approveSummary: "Mark the live test done" }, options: [DONE_SHOT, "It failed"], recommendedOption: DONE_SHOT, raisedByAgentId: randomUUID(), status: "open", tier: "owner", forAgentId: null } as unknown as Parameters<typeof phoneApprovable>[0];
     expect(phoneApprovable(card, false)).toBe(false);
     expect(phoneApprovable({ ...card, options: ["Done", "It failed"], recommendedOption: "Done" }, false)).toBe(true);
   });
