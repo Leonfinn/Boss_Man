@@ -109,6 +109,8 @@ export type LauncherConfig = {
   cpuLanes?: "on";
   /** PNPM_STORE_DIR: the shared pnpm store inside the runner, a folder under the workspaces volume (default: its .pnpm-store). */
   pnpmStoreDir?: string;
+  /** BOSSMAN_PACKAGE_IMPORT_METHOD: how pnpm puts package files into each ticket's copy on the runner (BOS-3938). Unset = the runner's default (hardlink); auto = pnpm chooses. */
+  packageImportMethod?: PackageImportMethod;
   /** How long to wait for a new guard to load its rules (default 20 s). */
   guardReadyMs?: number;
   /** BOSSMAN_RUNNER_IMAGE (BOS-974): the runner image to start, e.g. ghcr.io/<owner>/boss-man-runner@sha256:... Unset = boss-man-runner:current, built on this host. */
@@ -584,6 +586,8 @@ export function containerSpec(cfg: LauncherConfig, slug: string, image?: string,
       ...(cfg.opencodeMaxDbGb !== undefined ? [`BOSSMAN_OPENCODE_MAX_DB_GB=${cfg.opencodeMaxDbGb}`] : []),
       ...(cfg.cpuLanes === "on" ? ["BOSSMAN_CHECK_CPU_LANES=on"] : []),
       ...(cfg.pnpmStoreDir ? [`PNPM_STORE_DIR=${cfg.pnpmStoreDir}`] : []),
+      // BOS-3938: the runner keeps a method already set (storeEnv in apps/runner/src/store.ts), so this is the hard links' off switch.
+      ...(cfg.packageImportMethod ? [`npm_config_package_import_method=${cfg.packageImportMethod}`] : []),
       // BOS-4032: the owner's per-agent ceiling; unset, the runner works it out from its own memory limit (run-mem-guard.ts).
       ...(cfg.agentMemoryBytes !== undefined ? [`BOSSMAN_AGENT_MEMORY=${cfg.agentMemoryBytes}`] : []),
       // The runner has no Docker socket; it reports these with its kernel as the platform fingerprint (DR-049 point 1).
@@ -660,6 +664,19 @@ export function parseOpencodeMaxDbGb(v: string | undefined): number | undefined 
   if (!v || v.trim() === "") return undefined;
   if (!/^\d{1,4}$/.test(v.trim()) || Number(v) > 1024) throw new Error(`BOSSMAN_OPENCODE_MAX_DB_GB should be a whole number of GB from 0 to 1024, not ${v}`);
   return Number(v);
+}
+
+/** The values pnpm accepts for package-import-method. */
+export const PACKAGE_IMPORT_METHODS = ["auto", "hardlink", "copy", "clone", "clone-or-copy"] as const;
+export type PackageImportMethod = (typeof PACKAGE_IMPORT_METHODS)[number];
+
+/** BOSSMAN_PACKAGE_IMPORT_METHOD: one of pnpm's own methods; unset or empty = the runner's default (hardlink). Anything else is refused, so a typo is not read as "off". */
+export function parsePackageImportMethod(v: string | undefined): PackageImportMethod | undefined {
+  const s = (v ?? "").trim().toLowerCase();
+  if (s === "") return undefined;
+  const method = PACKAGE_IMPORT_METHODS.find((m) => m === s);
+  if (!method) throw new Error(`BOSSMAN_PACKAGE_IMPORT_METHOD should be one of ${PACKAGE_IMPORT_METHODS.join(", ")}, not ${v}`);
+  return method;
 }
 
 /** BOSSMAN_CHECK_CPU_LANES for the company runner: "on" turns lanes on; unset, empty or "off" leaves them off. Anything else is refused, so a typo is not read as off. */

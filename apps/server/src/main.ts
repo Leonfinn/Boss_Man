@@ -67,6 +67,8 @@ const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, rele
   deployerDir: env.BOSSMAN_DEPLOYER_DIR,
   portalUrl: env.BOSSMAN_PORTAL_URL,
   drainMinutes: env.BOSSMAN_DRAIN_MINUTES ? Number(env.BOSSMAN_DRAIN_MINUTES) : undefined,
+  // BOS-3938: a merged ticket's working copy is freed after a quiet spell; BOSSMAN_RELEASE_MERGED_WORKSPACES=0 keeps it for the usual 7 days after done.
+  diskLimits: env.BOSSMAN_RELEASE_MERGED_WORKSPACES === "0" ? { releaseMerged: false } : undefined,
   // The runner launcher (R55): starts each company's runner, so no tokens are copied by hand.
   launcher: env.BOSSMAN_LAUNCHER === "1" ? { url: env.BOSSMAN_LAUNCHER_URL ?? "http://launcher:3105", keyFile: env.BOSSMAN_LAUNCHER_KEY_FILE ?? "/run/launcher/key" } : undefined,
   sweepLimits: {

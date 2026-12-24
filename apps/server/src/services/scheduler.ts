@@ -295,7 +295,7 @@ const outcomeOf = (row: typeof wakes.$inferSelect, merged = false): WakeResult =
 const wakeClassOf = (w: { reason: string; causedByRunId?: string | null }): WakeClass => (fromOwner(w) ? "waiting" : w.reason === "message" ? "agent" : wakeClass(w.reason));
 
 /** A live run doing a ticket's work: not a chat, a short reply or a watch. It gets the wrap-up message when the ticket is done (BOS-2309) and keeps the ticket's working copy until it ends (BOS-4305). */
-export const liveWorkRun = () => and(isNull(runs.endedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), or(isNull(runs.origin), ne(runs.origin, WATCH_REASON)));
+const liveWorkRun = () => and(isNull(runs.endedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), or(isNull(runs.origin), ne(runs.origin, WATCH_REASON)));
 
 /** Runs still going that an update waits for: not the owner's chat, the CEO's reply lane (BOS-349) or a run that passed the hold (BOS-2088). */
 const liveWorkRuns = async (db: Db) => (await db.select({ id: runs.id }).from(runs).where(and(isNull(runs.endedAt), updateWaitCountsRun()))).length;

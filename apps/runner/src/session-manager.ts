@@ -28,8 +28,10 @@ import { MessageBlocks } from "./message-blocks.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 import { PlainGitError } from "./git-config-guard.js";
+import { storeEnv } from "./store.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
+type ReleaseCommand = Extract<RunnerCommand, { type: "workspace.release" }>;
 
 /**
  * A merge request's step. A step named without what it needs is "invalid" and refused: before BOS-1070 a "finish" with
@@ -582,8 +584,8 @@ export class SessionManager {
   private readonly reportedModels = new Map<string, string>();
   /** BOS-4305: the ticket whose copy each run uses (by run id), from its start command until its agent has exited: deleting a copy under a run breaks it for good (a fenced run can't be given a rebuilt one). */
   private readonly copyUsers = new Map<string, { ticketId: string; agentStarted: boolean }>();
-  /** BOS-4305: releases that arrived while a run was still using the ticket's copy, sent out once the last such run has left it. */
-  private readonly pendingReleases = new Map<string, { projectId: string; ticketId: string }>();
+  /** BOS-4305: releases that arrived while a run was still using the ticket's copy, sent out as they came (keepScratch too) once the last such run has left it. */
+  private readonly pendingReleases = new Map<string, ReleaseCommand>();
 
   constructor(private readonly opts: SessionManagerOptions) {}
 
@@ -603,10 +605,10 @@ export class SessionManager {
     this.releaseWorkspaceNow(held);
   }
 
-  private releaseWorkspaceNow(spec: { projectId: string; ticketId: string }) {
+  private releaseWorkspaceNow({ projectId, ticketId, keepScratch }: ReleaseCommand) {
     void this.opts.workspaces
-      ?.release(spec)
-      .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${spec.ticketId}: ${String((err as Error)?.message ?? err)}` }));
+      ?.release({ projectId, ticketId }, { keepScratch })
+      .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${ticketId}: ${String((err as Error)?.message ?? err)}` }));
   }
 
   /**
@@ -914,7 +916,7 @@ export class SessionManager {
         if (command.workspace) {
           this.copyUsers.set(command.runId, { ticketId: command.workspace.ticketId, agentStarted: false });
           // BOS-4305: a new run takes the ticket up, so a release still held for the older ones no longer applies. If the
-          // ticket is done, the server asks again when this run ends.
+          // ticket is done, the server asks again when this run ends; if it is only merged, the hourly clean-up does.
           this.pendingReleases.delete(command.workspace.ticketId);
         }
         void this.start(command).finally(() => {
@@ -977,11 +979,11 @@ export class SessionManager {
       case "workspace.release":
         // BOS-4305: never delete a working folder a live run is using; keep the release for when that run ends.
         if (this.copyInUse(command.ticketId)) {
-          this.pendingReleases.set(command.ticketId, { projectId: command.projectId, ticketId: command.ticketId });
+          this.pendingReleases.set(command.ticketId, command);
           return;
         }
         this.pendingReleases.delete(command.ticketId);
-        this.releaseWorkspaceNow({ projectId: command.projectId, ticketId: command.ticketId });
+        this.releaseWorkspaceNow(command);
         return;
       case "workspace.file": {
         const reply = this.opts.reply ?? (() => {});
@@ -1474,7 +1476,7 @@ export class SessionManager {
     if (fence.pnpmStore) {
       // pnpm keeps the store's location in HOME's config; without this it starts a new store in the worktree.
       mkdirSync(fence.pnpmStore, { recursive: true });
-      env.npm_config_store_dir = fence.pnpmStore;
+      Object.assign(env, storeEnv(fence.pnpmStore));
       readWrite.push(fence.pnpmStore);
     }
     // The ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): the agent writes its proofs and logs there, and

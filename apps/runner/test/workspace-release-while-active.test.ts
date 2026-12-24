@@ -57,7 +57,7 @@ function runner(onEvent: (e: RunnerEvent) => void = () => {}) {
   open = manager;
 
   const spec = (ticketId: string) => ({ projectId, ticketId, repoUrl: repo, baseRef: "main" });
-  const release = (ticketId: string) => manager.handle({ type: "workspace.release", projectId, ticketId });
+  const release = (ticketId: string, keepScratch?: boolean) => manager.handle({ type: "workspace.release", projectId, ticketId, keepScratch });
   const hasCopy = (ticketId: string) => existsSync(path.join(workspaces.ticketDir(ticketId), ".git"));
 
   /** `secrets` stands in for the server's answer, the first thing a starting run waits for. */
@@ -147,6 +147,19 @@ describe("a release waits for the runs that use the ticket's copy (BOS-4305)", (
 
     run.endTurn();
     await waitFor(() => !existsSync(r.workspaces.ticketDir(ticket)));
+  }, 90_000);
+
+  // BOS-3938: a merged ticket's release asks to keep the scratch folder for its watch; being held must not lose that.
+  it("still keeps the ticket's scratch when the held release asked for it", async () => {
+    const r = runner();
+    const ticket = randomUUID();
+    const run = r.run(ticket);
+    await run.working();
+    r.release(ticket, true);
+    expect(r.manager.releasesHeldBack()).toEqual([ticket]);
+    run.endTurn();
+    await waitFor(() => !existsSync(r.workspaces.ticketDir(ticket)));
+    expect(existsSync(path.join(r.workspaces.root, "scratch-keep", ticket))).toBe(true);
   }, 90_000);
 
   it("holds a release for a run that is still starting, and lets it go if that run never gets to its agent", async () => {
