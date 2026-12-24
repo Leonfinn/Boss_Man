@@ -162,18 +162,34 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     /** BOS-3603: `insideKey` names the folder in this list that holds this one on the runner's disk (OpenCode's history under the runner's
      * working data, when the agents' home is set there), so its bytes are already in that folder's figure. Absent: not inside another one,
      * or an older runner that does not say. */
-    folders: z.array(z.object({ key: z.enum(FOLDER_KEYS), bytes: z.number().nonnegative(), inDockerVolume: z.boolean(), insideKey: z.enum(FOLDER_KEYS).optional() })).max(8).optional(),
+    folders: z
+      .array(
+        z.object({
+          key: z.enum(FOLDER_KEYS),
+          bytes: z.number().nonnegative(),
+          inDockerVolume: z.boolean(),
+          insideKey: z.enum(FOLDER_KEYS).optional(),
+          /** BOS-3475: the folder's biggest parts by name (at most 8, the rest added up as one), so the card says what the space is made of. */
+          inside: z.array(z.object({ name: z.string().max(120), bytes: z.number().nonnegative() })).max(8).optional(),
+        }),
+      )
+      .max(8)
+      .optional(),
     /** True when the runner is holding new runs and checks for lack of space. */
     holding: z.boolean().optional(),
     /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */
     releaseFailures: z.array(z.object({ ticketId: z.string(), reason: z.string() })).optional(),
-    /** BOS-4049: per-database OpenCode session DB size, session count, oldest session age and consecutive prune failures; absent from an older runner. */
+    /** BOS-4049, BOS-3475: per-database OpenCode session DB size, empty pages, incremental-vacuum state, session count, oldest session age and consecutive prune failures; absent from an older runner. */
     opencodeDatabases: z
       .array(
         z.object({
           /** Fenced agent folder name (typically the agent UUID), or null for the runner's own OpenCode DB. */
           agentId: z.string().max(120).nullable(),
           bytes: z.number().nonnegative(),
+          /** BOS-3475: empty pages inside the file (freelist_count * page_size); absent from an older runner. */
+          freeBytes: z.number().nonnegative().optional(),
+          /** BOS-3475: true when auto_vacuum is incremental (mode 2); absent from an older runner. */
+          incremental: z.boolean().optional(),
           sessions: z.number().int().nonnegative(),
           oldestSessionAgeMs: z.number().int().nonnegative().nullable(),
           consecutiveFailures: z.number().int().nonnegative().optional(),
