@@ -114,6 +114,89 @@ describe("silent working run", () => {
     await ctx.sweeps.run();
     expect(await ctx.statusWakes(id)).toHaveLength(0);
   });
+
+  it("closes an open without-posting alert with a plain reason once its run posts on the ticket (BOS-4652)", async () => {
+    ctx = await setup();
+    const id = await ctx.ticket("Long job");
+    const run = await ctx.liveRun(id, 61);
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const [card] = await ctx.cards(`silent:${run.id}`);
+    expect(card!.status).toBe("open");
+    // The alert was raised a minute ago, and the agent has now posted on the ticket.
+    await ctx.db.update(decisions).set({ createdAt: new Date(Date.now() - MIN) }).where(eq(decisions.id, card!.id));
+    await ctx.ticketChat.agentSays({ companyId: ctx.company.id, ticketId: id, agentId: ctx.worker.id, runId: run.id, text: "Status: halfway." });
+    await ctx.sweeps.run();
+    const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(after!.status).toBe("withdrawn");
+    expect((after!.context as { withdrawn?: { by: string; note: string } }).withdrawn?.by).toBe("system");
+    expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toMatch(/posted/i);
+  });
+
+  it("closes an open without-posting alert with a plain reason once its run ends (BOS-4652)", async () => {
+    ctx = await setup();
+    const id = await ctx.ticket("Long job");
+    const run = await ctx.liveRun(id, 61);
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const [card] = await ctx.cards(`silent:${run.id}`);
+    expect(card!.status).toBe("open");
+    await ctx.db.update(runs).set({ endedAt: new Date(), outcome: "end_turn" }).where(eq(runs.id, run.id));
+    await ctx.sweeps.run();
+    const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(after!.status).toBe("withdrawn");
+    expect((after!.context as { withdrawn?: { by: string; note: string } }).withdrawn?.by).toBe("system");
+    expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toMatch(/ended/i);
+  });
+
+  it("closes an open without-posting alert with a plain reason once its ticket is done (BOS-4652)", async () => {
+    ctx = await setup();
+    const id = await ctx.ticket("Long job");
+    const run = await ctx.liveRun(id, 61);
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const [card] = await ctx.cards(`silent:${run.id}`);
+    expect(card!.status).toBe("open");
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, id));
+    await ctx.sweeps.run();
+    const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(after!.status).toBe("withdrawn");
+    expect((after!.context as { withdrawn?: { by: string; note: string } }).withdrawn?.by).toBe("system");
+    expect((after!.context as { withdrawn?: { note: string } }).withdrawn?.note).toMatch(/finished/i);
+  });
+
+  it("keeps an open without-posting alert open while the run keeps having new events but still has not posted (BOS-4652)", async () => {
+    ctx = await setup();
+    const id = await ctx.ticket("Still working");
+    const run = await ctx.liveRun(id, 61);
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const [card] = await ctx.cards(`silent:${run.id}`);
+    expect(card!.status).toBe("open");
+    // A busy run keeps sending events; that is not a post on the ticket.
+    await ctx.db.update(decisions).set({ createdAt: new Date(Date.now() - MIN) }).where(eq(decisions.id, card!.id));
+    await ctx.db.update(runs).set({ lastEventAt: new Date() }).where(eq(runs.id, run.id));
+    await ctx.sweeps.run();
+    const [after] = await ctx.db.select().from(decisions).where(eq(decisions.id, card!.id));
+    expect(after!.status).toBe("open");
+    expect(await ctx.cards(`silent:${run.id}`)).toHaveLength(1);
+  });
+
+  it("raises a fresh without-posting alert when a run posts and then goes quiet for the flag time again (BOS-4652)", async () => {
+    ctx = await setup();
+    const id = await ctx.ticket("Quiet again");
+    const run = await ctx.liveRun(id, 61);
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const [first] = await ctx.cards(`silent:${run.id}`);
+    await ctx.db.update(decisions).set({ createdAt: new Date(Date.now() - MIN) }).where(eq(decisions.id, first!.id));
+    await ctx.ticketChat.agentSays({ companyId: ctx.company.id, ticketId: id, agentId: ctx.worker.id, runId: run.id, text: "Status: halfway." });
+    await ctx.sweeps.run();
+    expect((await ctx.db.select().from(decisions).where(eq(decisions.id, first!.id)))[0]!.status).toBe("withdrawn");
+    // No alert while the post is recent, then quiet again for longer than the flag time.
+    expect(await ctx.cards(`silent:${run.id}`)).toHaveLength(0);
+    await ctx.db.update(runs).set({ lastPostAt: new Date(Date.now() - 61 * MIN) }).where(eq(runs.id, run.id));
+    expect(await ctx.sweeps.run()).toMatchObject({ progress: { flagged: 1 } });
+    const fresh = await ctx.cards(`silent:${run.id}`);
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]!.id).not.toBe(first!.id);
+    expect(fresh[0]!.status).toBe("open");
+  });
 });
 
 describe("a review that ends without a verdict twice", () => {

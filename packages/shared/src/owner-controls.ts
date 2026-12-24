@@ -317,6 +317,8 @@ export const OWNER_FIELDS = {
   Settings: ["Find a setting"],
   Setup: [
     "Company name", "What it's for", "Project name", "The CEO", "Title", "Description", "Give it to",
+    // The company step's own run time limit (BOS-3666).
+    "Longest an agent may work in one go (minutes)",
     // The connect step's value box (BOS-2815); each key's box takes the provider's name, so it is not one fixed label.
     "The setup token",
     // The git-token step's box (BOS-2823), then the funding panel Setup shares with Settings and Projects. Since
@@ -539,7 +541,7 @@ export const OWNER_SECTIONS = {
   ],
   Watchdog: ["Watchdog"],
   Permissions: ["Permission rules", "Advice on permission cards", "Second opinion", "Second opinion from a model (optional)", "Agent fence", "Setting up a host", "Try a command"],
-  Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Stop all work", "Server health", "What the host said"],
+  Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Updates and held starts", "Stop all work", "Server health", "What the host said"],
   "Limits and checks": ["Agents at once", "Tickets in progress", "Checks", "Check workers"],
   Runner: ["Runner", "Add-ons", "Workspace disk"],
   Email: ["Outgoing email", "Main's CI"],

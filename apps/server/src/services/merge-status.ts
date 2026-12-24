@@ -3,13 +3,13 @@
 // pull request upkeep, the bossman-ci branch sweep and the merge settings' setters. Each is a review service method moved
 // out whole: it takes the service as `this` (so calls to other methods go through the assembled object, where tests spy
 // on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job.js";
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { ciBranchFor, gatesMerges, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, runsBeforeReview,ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
-import { agents, checkResults, companies, decisions, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
+import { ciBranchFor, gatesMerges, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, runsBeforeReview, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
+import { agents, checkJobs, checkResults, companies, decisions, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
 import { ciBudgetWaitWords } from "./github-write-limiter.js";
@@ -21,45 +21,75 @@ import { clearPauseDates, pendingPreflight } from "./review-holds.js";
 import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
-import { LANDING_END_MS, landingsThatCount } from "./update-waits.js";
+import { justPassedLandings, LANDING_END_MS, landingsThatCount, PASS_TO_PUSH_MS } from "./update-waits.js";
 import { landingTurns } from "./landing-turn.js";
 import { checkEndWords, endedMergeAt, runningCheckJobs, turnWaitWords, type MergeCheckEnd, type TurnWait } from "./merge-queue.js";
+import { sendBackDetail } from "./boss-man-moves.js";
 
 /** BOS-2479: when the landing's push call began (merge-rounds.ts whilePushing); undefined when it isn't pushing. */
 function pushStartMs(ctx: Pick<ReviewCtx, "landings" | "pushing">, id: string): number | undefined {
   return ctx.landings.get(id)?.state === "running" ? ctx.pushing.get(id) : undefined;
 }
 
+type CountedLanding = { id: string; /** "pushing": its push is going. "passed": its merge check has just passed. */ kind: "pushing" | "passed"; /** When that began, and when it stops holding the swap at the latest (ms). */ since: number; endsAt: number };
+
 /**
- * BOS-1951: the tickets whose merge a runner swap waits on, so the banner can name them (see landingMergesByCompany).
- * BOS-2479: only a merge whose push to main is going (landingsThatCount). The "merging" phase is set at the start of every
- * merge round, long before the push, so counting it held the swap for merges waiting on a train seat, a check or GitHub CI,
- * which the swap's own hold stalls (history in landingsThatCount). A landing whose ticket stopped beating is dropped as well
- * (BOS-2058): DR-014, a restart fails an in-flight merge at once and the gate retries it.
+ * The running landings a runner swap waits on, and the one place that decides it: the drain (landingMergesByCompany), the
+ * banner and CEO wake (landingMergeIds) and the go-ahead time and server_status (landingWaitFacts) all read this list.
+ *  - BOS-2479: a merge whose push to main is going (landingsThatCount). Never the "merging" phase, which is set long before
+ *    the push and so also covers waits the swap's own hold stalls (history in landingsThatCount).
+ *  - BOS-4360: a merge whose check passed in the last PASS_TO_PUSH_MS, read from check_jobs (the row the check's end writes),
+ *    so a swap that looks between the pass and the gate's next read of it still sees the merge.
+ * A landing whose ticket stopped beating is dropped (BOS-2058): DR-014, a restart fails an in-flight merge at once and the
+ * gate retries it.
  */
-export async function landingMergeIds(this: ReviewSelf, ctx: Pick<ReviewCtx, "landings" | "pushing" | "landingStale">): Promise<string[]> {
-  const { landings, landingStale } = ctx;
-  const running = [...landings.entries()].filter(([, l]) => l.state === "running").map(([id]) => id);
-  const live: string[] = [];
-  for (const id of landingsThatCount(running, { pushingSince: (id) => pushStartMs(ctx, id), now: Date.now() })) {
-    if (await landingStale(id)) continue;
-    live.push(id);
+export async function countedLandings(ctx: Pick<ReviewCtx, "db" | "landings" | "pushing" | "landingStale">, now = Date.now()): Promise<CountedLanding[]> {
+  const running = [...ctx.landings.entries()].filter(([, l]) => l.state === "running").map(([id]) => id);
+  if (!running.length) return [];
+  const pushing = new Set(landingsThatCount(running, { pushingSince: (id) => pushStartMs(ctx, id), now }));
+  // A push past its own cap no longer counts, so its pass (older still) can't bring it back.
+  const waiting = running.filter((id) => pushStartMs(ctx, id) === undefined);
+  const rows = waiting.length
+    ? await ctx.db
+        .select({ ticketId: checkJobs.ticketId, endedAt: checkJobs.endedAt })
+        .from(checkJobs)
+        .where(and(inArray(checkJobs.ticketId, waiting), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), gte(checkJobs.endedAt, new Date(now - PASS_TO_PUSH_MS))))
+    : [];
+  const passedAt = new Map<string, number>(); // not state: local to this call
+  for (const r of rows) if (r.endedAt) passedAt.set(r.ticketId, Math.max(passedAt.get(r.ticketId) ?? 0, r.endedAt.getTime()));
+  const passed = new Set(justPassedLandings(waiting, { passedAt: (id) => passedAt.get(id), now }));
+  const out: CountedLanding[] = [];
+  for (const id of running) {
+    const kind = pushing.has(id) ? "pushing" : passed.has(id) ? "passed" : null;
+    if (!kind || (await ctx.landingStale(id))) continue;
+    // The push may have ended during the reads above; its start then falls back to now.
+    const since = kind === "pushing" ? (pushStartMs(ctx, id) ?? now) : passedAt.get(id)!;
+    out.push({ id, kind, since, endsAt: since + (kind === "pushing" ? LANDING_END_MS : PASS_TO_PUSH_MS) });
   }
-  return live;
+  return out;
+}
+
+/** BOS-1951: the tickets whose merge a runner swap waits on (countedLandings), so the banner can name them. */
+export async function landingMergeIds(this: ReviewSelf, ctx: Pick<ReviewCtx, "db" | "landings" | "pushing" | "landingStale">): Promise<string[]> {
+  return (await countedLandings(ctx)).map((l) => l.id);
 }
 
 /**
- * BOS-2058: the live landings the swap waits on with when the oldest push began, for the one list of waits (update-waits.ts).
- * BOS-2479: named by ticket reference (BOS-2408), not by id, so server_status reads like the banner.
+ * BOS-2058: the landings the swap waits on (countedLandings) with when the oldest began, for the one list of waits
+ * (update-waits.ts). BOS-2479: named by ticket reference (BOS-2408), not by id, so server_status reads like the banner.
  */
 export async function landingWaitFacts(this: ReviewSelf, ctx: ReviewCtx): Promise<{ since: string | null; ids: string[]; names: string[]; endsAt: string | null }> {
-  const ids = await this.landingMergeIds();
-  const starts = ids.map((id) => pushStartMs(ctx, id)).filter((n): n is number => n !== undefined);
+  const counted = await countedLandings(ctx);
+  const ids = counted.map((l) => l.id);
   const named = ids.length ? await ctx.namedTickets(ids) : [];
   const names = ids.map((id) => named.find((n) => n.ticketId === id)?.ref ?? id.slice(0, 8));
-  // When the last counted push stops holding the swap at the latest (landingsThatCount's cap), for the banner's go-ahead time.
-  const endsAt = starts.length ? new Date(Math.max(...starts) + LANDING_END_MS).toISOString() : null;
-  return { since: starts.length ? new Date(Math.min(...starts)).toISOString() : null, ids, names, endsAt };
+  // endsAt: when the last of them stops holding the swap at the latest, for the banner's go-ahead time.
+  return {
+    since: counted.length ? new Date(Math.min(...counted.map((l) => l.since))).toISOString() : null,
+    ids,
+    names,
+    endsAt: counted.length ? new Date(Math.max(...counted.map((l) => l.endsAt))).toISOString() : null,
+  };
 }
 
 /** BOS-2479: when each counted push began, for the Merges tab's "Running now" and the banner's go-ahead time. */
@@ -351,12 +381,12 @@ export async function landingTurnStatus(this: ReviewSelf, ctx: ReviewCtx, compan
 }
 
 /**
- * BOS-1645: merges in their "merging" phase (past the check: pushing, then recording), per company. A runner swap waits
- * for these: cutting the runner off between push and record leaves main with a merge its ticket doesn't know about.
+ * BOS-1645: the merges a runner swap waits on (countedLandings), per company: cutting the runner off between push and record
+ * leaves main with a merge its ticket doesn't know about, and between pass and push costs the merge its checked place.
  */
 export async function landingMergesByCompany(this: ReviewSelf, ctx: ReviewCtx): Promise<Map<string, number>> {
   const { db } = ctx;
-  const ids = await this.landingMergeIds();
+  const ids = (await countedLandings(ctx)).map((l) => l.id);
   const out = new Map<string, number>(); // not state: local to this call
   if (!ids.length) return out;
   const rows = await db.select({ companyId: tickets.companyId }).from(tickets).where(inArray(tickets.id, ids));
@@ -578,7 +608,7 @@ export async function notifyChecks(this: ReviewSelf, ctx: ReviewCtx, ticketId: s
   await db.update(tickets).set({ pullRequestCi: key }).where(eq(tickets.id, ticketId));
   await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: t.pullRequestHead, kind: "ci", passed: c.state === "passed", detail: c.state === "failed" ? c.failing.join(", ") || null : null });
   if (c.state === "failed" && t.assigneeAgentId) {
-    await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+    await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true, moveReason: "Boss Man sent this back: pull request checks failed", moveDetail: sendBackDetail("pull request checks failed") });
     await tellAgent({ ...t, systemState: "in_progress" }, `The checks on your pull request ${t.pullRequestUrl ?? ""} failed: ${c.failing.join(", ") || "see the host"}. Fix them, push, then move the ticket back to review.`, "ci failed");
   }
   if (c.state === "passed") {

@@ -2,9 +2,13 @@
 // routes/settings-limits.ts. They are still owner routes registered on the owner scope, so each one
 // answers 401 without a session, exactly as before the move.
 import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
+import { notifications, updateHolds } from "../src/db/schema.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -42,6 +46,46 @@ describe("the moved settings and limits routes are still owner only (BOS-1051)",
       expect(res.statusCode, `${method} ${url}`).toBe(401);
       expect(res.json(), `${method} ${url}`).toEqual({ error: "not_signed_in" });
     }
+  });
+});
+
+// BOS-4360: on 17 Dec a setting-change recreate cut off a passed merge and nothing said who asked for it or what had changed. A
+// recreate the owner's own save causes now says both, in the hold's record and in the notice.
+describe("saving Limits and checks that changes a runner says why it is recreated (BOS-4360)", () => {
+  async function withLauncher() {
+    const dir = await mkdtemp(path.join(tmpdir(), "bm-limits-"));
+    await mkdir(path.join(dir, "inbox"));
+    await mkdir(path.join(dir, "outbox"));
+    await writeFile(path.join(dir, "key"), `${"k".repeat(43)}\n`);
+    let slots = 1;
+    const GB = 1024 ** 3;
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const { pathname } = new URL(String(input));
+      const json = (status: number, b: unknown) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
+      if (pathname === "/checks" && init?.method === "PUT") slots = (JSON.parse(String(init.body)) as { slots: number }).slots;
+      // The runner was made with one slot; what it should have follows the setting.
+      if (pathname === "/checks") return json(200, { requested: slots, slots, memoryBytes: 8 * GB, runners: [{ slug: "app-co", slots: 1, memoryBytes: 8 * GB }] });
+      if (pathname === "/runners") return json(200, [{ slug: "app-co", state: "running", status: "Up", image: "boss-man-runner:current", current: true }]);
+      return json(404, { error: "unknown" });
+    }) as typeof globalThis.fetch;
+    const { db, close } = await openPglite();
+    const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch, deployerDir: dir, launcher: { url: "http://launcher:3105", keyFile: path.join(dir, "key") } });
+    return { ...built, db, close: async () => (await close(), await rm(dir, { recursive: true, force: true })) };
+  }
+
+  it("names the save and the value that moved; a save that changes no runner starts nothing", async () => {
+    const c = (ctx = await withLauncher());
+    const cookie = await signedInOwner(c.db);
+    const save = (slots: number) => c.app.inject({ method: "PUT", url: "/api/settings/check-queue", headers: { cookie }, payload: { slots } });
+    expect((await save(1)).json()).toMatchObject({ applying: false });
+    expect(await c.db.select().from(updateHolds)).toEqual([]);
+
+    expect((await save(2)).json()).toMatchObject({ slots: 2, applying: true });
+    const why = "Why: you saved Limits and checks, and the runner launcher's plan differs from what this runner was made with (app-co: check slots 1 → 2).";
+    const [hold] = await c.db.select().from(updateHolds);
+    expect(JSON.stringify(hold)).toContain(why);
+    const told = await c.db.select({ body: notifications.body }).from(notifications);
+    expect(told.map((n) => n.body).filter((b) => b?.includes(why))).toHaveLength(1);
   });
 });
 
