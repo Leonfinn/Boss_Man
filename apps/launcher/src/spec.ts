@@ -750,6 +750,8 @@ export function netguardSpec(cfg: LauncherConfig, slug: string, runnerId: string
       ReadonlyRootfs: true,
       PidsLimit: 32,
       Memory: NETGUARD_MEMORY_BYTES,
+      // BOS-4100: a guard fault can repeat a line every 15 seconds; Docker's default log would grow with it.
+      LogConfig: LOG_CONFIG,
       RestartPolicy: { Name: "no" },
     },
   };

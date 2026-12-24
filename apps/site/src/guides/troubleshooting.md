@@ -141,6 +141,18 @@ Open its ticket and choose the red **Stop** button, or open the run from **Runs*
 
 From: [Stopping work](/guides/stopping-work#example-one-agent-is-doing-the-wrong-thing).
 
+### A run failed and I want to know why.
+
+Open the run from **Activity → Runs**. Its reason starts with a plain sentence that says what happened, and often what to do. The technical text follows after "Details:". Include that part if you ask for help. If a reason has only technical text, your runner may be older than this change: see [How updates work](/guides/how-updates-work).
+
+From: [How updates work](/guides/how-updates-work).
+
+### Google agents are waiting, and signing in again doesn't help.
+
+Boss Man stopped them because it couldn't confirm that Google's tool keeps other programs away from your sign-in. The Google card on **Settings → Funding** gives the reason. Your other agents carry on. The work starts again by itself once the check passes. If you can't wait, move the agents to another model.
+
+From: [Agents and models](/guides/agents-and-models#google-ai-subscription-antigravity).
+
 ### An agent didn't answer my chat message.
 
 You do not need to resend it. If an agent's chat run ends without a reply, the chat says so and why it stopped, and the agent is asked again once, straight away. If that run also ends without a reply, the chat says your message is kept, and you get a notification. The agent's next chat run answers it; sending another message starts one.
@@ -184,6 +196,12 @@ From: [The board and Decisions](/guides/board-and-decisions) and [Reviews and th
 The ticket went round in circles: the same review finding came back three times, it had more than three review rounds, or the same failure happened three times in two hours. Boss Man first asks the CEO or the Scrum Master. If they do not settle it, a card comes to you. Read the card on **Decisions** and choose an option, such as **Send it back anyway** or **Stop work on it**.
 
 From: [Reviews and the merge queue](/guides/reviews-and-merge-queue).
+
+### A finished ticket sits in In review marked "Held".
+
+It changes the same files as approved work in the merge queue. Its reviews open by themselves when that work merges. You do not need to do anything.
+
+From: [The board and Decisions](/guides/board-and-decisions#held-in-review).
 
 ## Notifications
 
@@ -311,6 +329,12 @@ Lock them down by running the same command with `-exec chmod 600 {} +` in place 
 From: [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md), Troubleshooting.
 
 ## Add-ons
+
+### Penpot says "stopped on purpose".
+
+This is for a build-from-source install. Someone took Penpot down by hand with `docker compose down`, so Boss Man shows no warning and sends no alert. Your designs are kept, unless `-v` was added to that command. To start Penpot again, run the start command shown under **Settings → Server and runner → This server**, in **This host**. If Penpot crashes, Boss Man still warns you.
+
+From: [Add-ons](/guides/add-ons#penpot-a-design-tool-for-your-designer-agents).
 
 ### I cannot make a Penpot account.
 

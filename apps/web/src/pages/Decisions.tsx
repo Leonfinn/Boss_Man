@@ -135,6 +135,8 @@ export function effectOf(d: Decision, option: string, alwaysWho = "any agent"): 
   }
   if (type === "risk_review") {
     const builder = d.context?.builder ?? "the builder";
+    // BOS-4017: a ticket in a project with no code repo has nothing to merge, so its card says "Approve".
+    if (option === "Approve" && !d.options.includes("Approve and merge")) return `Boss Man finishes the work in the same press. It has no code to merge.`;
     if (option === "Approve and merge") return `Boss Man runs the full check and merges it. If the check fails, it goes back to ${builder}, not to you.`;
     if (option === "Send it back") return `It goes back to ${builder} with your note. The reviews start again when it comes back.`;
   }
@@ -1210,6 +1212,18 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       <div data-testid="plan-owner-summary" className="plan-owner-summary" style={{ margin: "0 0 8px", padding: "8px 12px", borderRadius: 8, background: "var(--surface-2, rgba(127,127,127,0.1))", fontSize: 15 }}>
                         <p style={{ margin: 0, fontWeight: 600 }}>What it does for you</p>
                         <p style={{ margin: "2px 0 0", whiteSpace: "pre-wrap" }}>{d.context.ownerSummary}</p>
+                        {d.context.outcomeLine && (
+                          <p data-testid="plan-outcome-line" style={{ margin: "6px 0 0", fontSize: 14, whiteSpace: "pre-wrap" }}>
+                            <strong>Outcome:</strong> {d.context.outcomeLine}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    {/* BOS-4428: warn the approver when the plan's Outcome line looks like a report (card, message, alert, or manual button). */}
+                    {d.context?.outcomeWarning && (
+                      <div data-testid="plan-outcome-warning" className="plan-outcome-warning" style={{ margin: "0 0 8px", padding: "8px 12px", borderRadius: 8, background: "var(--amber-soft, rgba(217,119,6,0.14))", color: "var(--amber-ink, inherit)", fontSize: 14 }}>
+                        <p style={{ margin: 0, fontWeight: 600 }}>Outcome check</p>
+                        <p style={{ margin: "2px 0 0", whiteSpace: "pre-wrap" }}>{d.context.outcomeWarning}</p>
                       </div>
                     )}
                     {/* BOS-3766: what work of this size has cost lately, from finished tickets. Shown only when there is enough history. */}
@@ -1236,8 +1250,20 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     ) : d.context?.type === "owner_setup" ? (
                       // The server's question repeats the steps as plain numbered text (raiseOwnerSetup), so any
                       // command block in them showed as raw ``` lines (BOS-550). The steps show once, as blocks, under
-                      // "What to do"; the heading is only the first line.
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
+                      // "What to do"; the heading and the why/if-skipped lines above them show here (BOS-4592).
+                      (() => {
+                        const paras = d.question.split("\n\n");
+                        const stepsAt = paras.findIndex((p) => p === "Steps:" || p === "Steps for them all:");
+                        const opening = stepsAt > 1 ? paras.slice(1, stepsAt) : [];
+                        return (
+                          <>
+                            <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={paras[0] ?? d.question} refs={d.refs} /></h2>
+                            {opening.map((p, i) => (
+                              <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} /></p>
+                            ))}
+                          </>
+                        );
+                      })()
                     ) : d.context?.type === "team_plan" ? (
                       <>
                         {/* BOS-2824: the heading, who covers what and the cost line in plain words; each hire is

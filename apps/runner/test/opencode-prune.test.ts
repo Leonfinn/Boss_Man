@@ -259,8 +259,10 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main], stateDir, bin: path.join(root, "no-such-opencode"), now: NOW, log: (m) => logs.push(m) })).toMatchObject({ databases: 1, deleted: 0, failed: 0 });
     expect(logs).toEqual([]);
     fakeControl(main, { listFail: true });
-    expect(await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main], stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, log: (m) => logs.push(m) })).toMatchObject({ databases: 1, deleted: 0, failed: 1 });
+    const failures: OpencodePruneFailureState = new Map();
+    expect(await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main], stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures, log: (m) => logs.push(m) })).toMatchObject({ databases: 1, deleted: 0, failed: 1 });
     expect(logs.join("\n")).toMatch(/couldn't list old sessions .*database is locked/);
+    expect([...failures.values()][0]!.reason).toBe("couldn't list sessions: database is locked");
     expect(left(main)).toEqual(["ses_a"]);
     expect(backups(stateDir)).toEqual([]);
   });
@@ -658,11 +660,11 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(snap).toHaveLength(2);
     expect(snap[0]).toMatchObject({ agentId: null, sessions: 2, oldestSessionAgeMs: 5 * DAY, consecutiveFailures: 0 });
     expect(snap[0]!.bytes).toBeGreaterThan(0);
-    expect(snap[1]).toMatchObject({ agentId, sessions: 1, oldestSessionAgeMs: 10 * DAY, consecutiveFailures: 1, lastFailure: "database is locked" });
+    expect(snap[1]).toMatchObject({ agentId, sessions: 1, oldestSessionAgeMs: 10 * DAY, consecutiveFailures: 1, lastFailure: "couldn't list sessions: database is locked" });
 
     await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures });
     snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures });
-    expect(snap[1]).toMatchObject({ agentId, consecutiveFailures: 2, lastFailure: "database is locked" });
+    expect(snap[1]).toMatchObject({ agentId, consecutiveFailures: 2, lastFailure: "couldn't list sessions: database is locked" });
 
     // Clear the fault -> next clean pass resets consecutiveFailures back to 0.
     fakeControl(agentHome, {});
@@ -911,6 +913,39 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(vacLogs.join("\n")).toMatch(/yielded to a waiting OpenCode run/);
   });
 
+  it("returns freed pages one incremental_vacuum step per slice by default (BOS-4644)", async () => {
+    const { root, bin, stateDir } = setup();
+    const home = dataHome(root, "vac-one-step", { ses_recent: 1 });
+    const file = path.join(home, "opencode", "opencode.db");
+    {
+      const db = new DatabaseSync(file);
+      db.exec("pragma auto_vacuum = 2; vacuum; pragma journal_mode = wal; create table junk (id integer primary key, data text)");
+      const ins = db.prepare("insert into junk (id, data) values (?, ?)");
+      db.exec("begin");
+      for (let i = 0; i < 1500; i++) ins.run(i, "y".repeat(4096));
+      db.exec("commit");
+      db.exec("delete from junk");
+      db.close();
+    }
+    const freelistBefore = Number(one(file, "pragma freelist_count"));
+    expect(freelistBefore).toBeGreaterThan(1000);
+    const r = await pruneOpencodeSessions({
+      keepDays: 3,
+      dataHomes: [home],
+      stateDir,
+      stepPages: 100,
+      maxSteps: 20,
+      whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => Number(one(file, "pragma freelist_count")) < freelistBefore }),
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+    });
+    const freelistAfter = Number(one(file, "pragma freelist_count"));
+    expect(r).toMatchObject({ databases: 1, deleted: 0, failed: 0, deferred: 1, deferredDataHomes: [home] });
+    expect(freelistBefore - freelistAfter).toBeGreaterThan(0);
+    expect(freelistBefore - freelistAfter).toBeLessThanOrEqual(2 * 100); // one step was freed, not eight
+  });
+
   it("skips whileDatabaseIdle on an already-clean database with nothing to delete or reclaim (BOS-4515)", async () => {
     const { root, bin, stateDir } = setup();
     const clean = dataHome(root, "clean", { ses_new: 0.5 });
@@ -934,5 +969,47 @@ describe("OpenCode session prune (BOS-616)", () => {
     });
     expect(r).toMatchObject({ databases: 1, deleted: 0, failed: 0, deferred: 0, deferredDataHomes: [] });
     expect(holdCalls).toBe(0);
+  });
+
+  it("counts deferrals, forces one bounded window after N, and counts a window that cannot start as a failure (BOS-4519)", async () => {
+    const { root, bin, stateDir } = setup();
+    const agents = path.join(root, "agents");
+    const georgeId = "11111111-1111-4111-8111-111111111111";
+    const georgeHome = dataHome(path.join(agents, georgeId, ".local"), "share", { ses_gOld: 10, ses_gNew: 1 });
+    const failures: OpencodePruneFailureState = new Map();
+    const deferrals = new Map<string, number>();
+    const calls: Array<{ bounded: boolean }> = [];
+    const logs: string[] = [];
+    const base = { keepDays: 3, dataHomes: [georgeHome], agentsRoot: agents, stateDir, failureCounts: failures, deferralCounts: deferrals, boundedAfterDeferrals: 3, bin, now: NOW, env: { PATH: process.env.PATH }, log: (m: string) => logs.push(m) };
+    // The agent is always busy: the plain hold is refused, and so is the bounded one (the run never ends in time).
+    const busy = <T,>(_a: string | null, _fn: unknown, bounded?: unknown): Promise<T | null> => {
+      calls.push({ bounded: Boolean(bounded) });
+      return Promise.resolve(null);
+    };
+    for (let pass = 1; pass <= 2; pass++) {
+      await pruneOpencodeSessions({ ...base, whileDatabaseIdle: busy as never });
+      expect([...deferrals.values()]).toEqual([pass]);
+      expect(failures.size).toBe(0); // a deferral alone is not a failure
+    }
+    expect(calls.every((c) => !c.bounded)).toBe(true);
+    // Third deferral in a row: one bounded window is tried, it cannot start, so it is a failure and the count starts again.
+    const r3 = await pruneOpencodeSessions({ ...base, whileDatabaseIdle: busy as never });
+    expect(calls.at(-1)).toEqual({ bounded: true });
+    expect(r3.deferredDataHomes).toEqual([georgeHome]);
+    expect([...failures.values()][0]).toMatchObject({ count: 1 });
+    expect([...failures.values()][0]!.reason).toMatch(/kept running/);
+    expect(deferrals.size).toBe(0);
+    expect(logs.join("\n")).toMatch(/deferred 3 times in a row/);
+
+    // After three more deferrals, the bounded window runs: the work is done and both counts clear.
+    for (let pass = 0; pass < 2; pass++) await pruneOpencodeSessions({ ...base, whileDatabaseIdle: busy as never });
+    const r6 = await pruneOpencodeSessions({
+      ...base,
+      whileDatabaseIdle: ((_a: string | null, fn: (c: { shouldYield: () => boolean }) => Promise<unknown>, bounded?: unknown) => (bounded ? fn({ shouldYield: () => false }) : Promise.resolve(null))) as never,
+    });
+    expect(r6).toMatchObject({ deleted: 1, failed: 0 });
+    expect(left(georgeHome)).toEqual(["ses_gNew"]);
+    expect(deferrals.size).toBe(0);
+    expect(failures.size).toBe(0);
   });
 });

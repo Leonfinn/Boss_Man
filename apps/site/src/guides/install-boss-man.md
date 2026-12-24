@@ -1,7 +1,7 @@
 ---
 title: Install Boss Man
 seoTitle: Install Boss Man: self-hosted AI agents with Docker
-description: Download two release files and run three Docker commands. Pick your machine (Linux, Proxmox or TrueNAS) and follow its page.
+description: Install Boss Man from ready-made Docker images. Pick your machine (Linux, Proxmox or TrueNAS) and follow its page.
 group: Start here
 order: 2
 lead: Pick the machine you are installing on. Each choice opens one page with only that machine's steps, from an empty machine to the Boss Man web page in your browser.
@@ -16,11 +16,11 @@ Still deciding? [What can go wrong with AI agent teams](/what-can-go-wrong) matc
 
 Coming from Paperclip? Install Boss Man first, then follow [Moving a company from Paperclip](/guides/move-from-paperclip) to bring your company, its tickets and its wiki pages across.
 
-![What you install: the Boss Man server, its database, a launcher and one runner per company. Runners connect out to the server, so nothing needs an open port.](/img/what-you-install.svg =1160x800 narrow=/img/what-you-install-narrow.svg:360x1530 "What you are installing. Everything runs on one machine, and the runners dial out, so you open no ports for them.")
+![What you install: the Boss Man server, its database, a launcher and one runner per company. Runners connect out to the server, so you open no ports for them. A network guard checks what agents try to reach, a master key encrypts your secrets, and add-ons are optional.](/img/what-you-install.svg =1160x800 narrow=/img/what-you-install-narrow.svg:360x1530 "What you are installing. Everything runs on one machine, and the runners dial out, so you open no ports for them.")
 
 ## Which machine are you installing on?
 
-- **[TrueNAS SCALE](/guides/install-on-truenas).** You manage your disks in a TrueNAS web page, and it already runs Docker apps. Version 24.10 or newer.
+- **[TrueNAS SCALE](/guides/install-on-truenas).** You manage your disks in a TrueNAS web page, and it already runs Docker apps. Boss Man goes in as an app on its Apps screen (not yet confirmed on a real machine). Version 24.10 or newer.
 - **[Proxmox](/guides/install-on-proxmox).** You log in to a Proxmox VE web page (it opens on port 8006) and make virtual machines there. Boss Man goes in a new virtual machine. A container that shares the Proxmox machine's own system (an LXC container) also works, with two settings turned on (not yet confirmed on a real machine).
 - **[Any other Linux machine with Docker](/guides/install-on-linux).** A server, a mini PC, a cloud server or a virtual machine you made some other way, running Ubuntu, Debian or another 64-bit Linux.
 
@@ -129,22 +129,34 @@ touch $B/src/secrets/runner-app-co.token && chown 1000:1000 $B/src/secrets/runne
 
 ### 4. Write the settings file
 
-Replace `<host-ip>` with the machine's address on your home network, for example `192.168.1.20`. Then run:
+The command fills in the machine's own address for you (the first one `hostname -I` prints), so you can paste it as it is:
 
-```sh Run on the Linux machine, as root, with <host-ip> filled in
+```sh Run on the Linux machine, as root
 cat > $B/src/.env <<EOF
 COMPOSE_PROFILES=launcher
 BOSSMAN_LAUNCHER=1
 BOSSMAN_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
 BOSSMAN_DATA=$B/data
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
-BOSSMAN_BIND=<host-ip>
+BOSSMAN_BIND=$(hostname -I | cut -d ' ' -f 1)
 BOSSMAN_HOST_PORT=3100
 BOSSMAN_INSECURE_COOKIES=1
 BOSSMAN_DEPLOYER=$B/deployer
 EOF
 chmod 600 $B/src/.env
 ```
+
+Check the address it chose:
+
+```sh Run on the Linux machine, as root
+grep '^BOSSMAN_BIND=' $B/src/.env
+```
+
+:::worked
+It prints the address you will open in the browser, for example `BOSSMAN_BIND=192.168.1.20`.
+
+If that is not the machine's address on your home network (a machine with Docker or a VPN can list one of its own addresses first), open the file with `nano $B/src/.env`, change the address on that line, and save with Ctrl+O, Enter, then Ctrl+X.
+:::
 
 What the settings do:
 
@@ -165,15 +177,21 @@ scripts/update-runner.sh
 
 `update-runner.sh` builds the runner image, runs a safety check on it with networking off, and then starts everything. On a first install it says no launcher is running. That is expected.
 
+Check the server answers. The command reads the address and port from your `.env`:
+
+```sh Run on the Linux machine, in $B/src
+BIND=$(grep -s '^BOSSMAN_BIND=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -sS "http://${BIND:-127.0.0.1}:${PORT:-3100}/api/health"
+```
+
 :::worked
-`docker compose ps` shows `db`, `server` and `launcher` running, and `curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health` prints a short line of JSON. For example, `curl -sS http://192.168.1.20:3100/api/health`.
+`docker compose ps` shows `db`, `server` and `launcher` running, and the check prints a short line of JSON.
 
 If you see `Connection refused`, the server has not started yet or the port is wrong. Wait a minute and run the command again, and check that the port matches `BOSSMAN_HOST_PORT` in your `.env`. If it still fails after a few minutes, run `docker compose ps` and `docker compose logs server` to see why the server is not running.
 :::
 
 ### 6. Make the owner account
 
-Open `http://<host-ip>:3100` in your browser. Type a username and a password of at least 12 characters, and choose **Create owner account**.
+In your browser, open `http://`, the address from step 4 and `:3100`, for example `http://192.168.1.20:3100`. Type a username and a password of at least 12 characters, and choose **Create owner account**.
 
 There is only one owner account, and it controls every company on the server. The setup wizard opens next. Carry on with [Your first company and task](/guides/first-company-and-ticket).
 

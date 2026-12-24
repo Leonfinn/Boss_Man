@@ -137,9 +137,10 @@ function claudePackAdapterVersion(): string | undefined {
   }
 }
 // BOS-3379: Google's agy tool. Nothing is downloaded and no reading is taken until the owner signs in to Google from
-// Settings → Funding; after that it is read every 10 minutes. A run folder left by a crash holds an old run token: cleared.
+// Settings → Funding; after that it is read every 10 minutes, and a new pinned version installs by itself (BOS-4616). A run folder left by a crash holds an old run token: cleared.
 const antigravity = new Antigravity({
   root: path.join(dataDir, "antigravity"),
+  fence: sandbox.level,
   emit: (reading) => connection.emit(reading),
   emitModels: (models) => connection.emit({ type: "runner.models", agentKind: "antigravity", models }),
   // BOS-3995: agy is installed by the first Google sign-in, after hello. Send the tool-version list again so the
@@ -207,7 +208,7 @@ connection = new RunnerConnection({
 const interrupted = sessions.recoverInterrupted();
 if (interrupted.length) log(`reported ${interrupted.length} interrupted run(s) for recovery`);
 connection.start();
-if (antigravity.installed()) antigravity.startTimer();
+antigravity.startTimer(); // does nothing until agy was installed here once
 // The network guard proves itself: a connect to our own gateway must be refused at once (DR-049 point 2).
 // Reported with the sandbox report at start and every 5 minutes.
 // BOS-1362: the launcher connects the runner's network only after the guard loads, so the first probe waits
@@ -290,6 +291,7 @@ setInterval(() => {
 const opencodeKeepDays = keepDaysFrom(env.BOSSMAN_OPENCODE_SESSION_DAYS, log);
 const opencodeMaxDbBytes = maxDbBytesFrom(env.BOSSMAN_OPENCODE_MAX_DB_GB, log);
 const opencodeFailures: OpencodePruneFailureState = new Map();
+const opencodeDeferrals = new Map<string, number>(); // BOS-4519: consecutive deferrals per database
 let pruning = false;
 let deferredOpencodeHomes = new Set<string>();
 let vacuumRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -327,7 +329,8 @@ const pruneOpencode = async (deferredRetry = false) => {
         // BOS-4515: per-database idle hold so deletes and incremental_vacuum never contend with a live
         // OpenCode run on the same opencode.db (OpenCode's busy_timeout is 5 s). Yields immediately
         // when a new run for that agent arrives, without holding other OpenCode agents.
-        whileDatabaseIdle: (agentId, fn) => sessions.whileOpencodeDatabaseIdle(agentId, fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
+        whileDatabaseIdle: (agentId, fn, bounded) => sessions.whileOpencodeDatabaseIdle(agentId, fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000, bounded),
+        deferralCounts: opencodeDeferrals,
         // The prune kills its VACUUM at 30 minutes (BOS-622); the hold lets go 5 minutes later whatever happens.
         whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
         onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),

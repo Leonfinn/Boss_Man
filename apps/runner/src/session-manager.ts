@@ -11,15 +11,18 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
+import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv } from "./command-env.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
+import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
 import { addonList, checkAddons } from "./addons.js";
+import { AGY_SERVER_ENV_NAME, hideAgyToken, newAgyServerToken } from "./agy-server-check.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { MessageBlocks } from "./message-blocks.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
@@ -557,6 +560,13 @@ export class SessionManager {
     this.sessionCosts.set(sessionId, costMicros);
     if (this.sessionCosts.size > 500) this.sessionCosts.delete(this.sessionCosts.keys().next().value as string);
   }
+  /** The last OpenCode token total counted per session id (BOS-4505): a resumed run counts from here. Capped, oldest dropped. */
+  private readonly sessionTokens = new Map<string, OpencodeTokens>();
+  private rememberSessionTokens(sessionId: string, tokens: OpencodeTokens) {
+    this.sessionTokens.delete(sessionId);
+    this.sessionTokens.set(sessionId, tokens);
+    if (this.sessionTokens.size > 500) this.sessionTokens.delete(this.sessionTokens.keys().next().value as string);
+  }
   /** Short names of the temp folders live fenced runs use (BOS-1087), so two runs never share one and the sweep spares them. */
   private readonly liveTmpNames = new Set<string>();
   /** The model list last reported per agent kind, so it's sent only when it changes. */
@@ -710,13 +720,21 @@ export class SessionManager {
     agentId: string | null,
     fn: (ctx: { shouldYield: () => boolean }) => Promise<T>,
     maxHoldMs?: number,
+    /**
+     * BOS-4519: a bounded window for a database whose agent never goes idle by itself. The hold goes on at once (new runs
+     * for that database wait), the live run is given up to `waitMs` to end, then fn runs and shouldYield turns true after
+     * `workMs` (not when a run waits, since runs are already waiting by design). Resolves null, with the hold let go, when
+     * the live run did not end in time.
+     */
+    bounded?: { waitMs: number; workMs: number; pollMs?: number },
   ): Promise<T | null> {
     if (this.opencodeHeld) return null;
-    if (agentId !== null) {
-      if (this.opencodeAgentHolds.has(agentId) || [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)) return null;
-    } else {
-      if (this.opencodeSharedHold || [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced)) return null;
-    }
+    const live = () =>
+      agentId !== null
+        ? [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)
+        : [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced);
+    if (agentId !== null ? this.opencodeAgentHolds.has(agentId) : this.opencodeSharedHold) return null;
+    if (!bounded && live()) return null;
     let release = () => {};
     const hold = { promise: new Promise<void>((r) => (release = r)), waiting: false };
     if (agentId !== null) this.opencodeAgentHolds.set(agentId, hold);
@@ -731,6 +749,15 @@ export class SessionManager {
     };
     const backstop = maxHoldMs === undefined ? null : setTimeout(letGo, maxHoldMs);
     try {
+      if (bounded) {
+        const deadline = Date.now() + bounded.waitMs;
+        while (live()) {
+          if (Date.now() >= deadline) return null;
+          await new Promise((r) => setTimeout(r, bounded.pollMs ?? 1000));
+        }
+        const workEnds = Date.now() + bounded.workMs;
+        return await fn({ shouldYield: () => Date.now() >= workEnds });
+      }
       return await fn({ shouldYield: () => hold.waiting });
     } finally {
       if (backstop) clearTimeout(backstop);
@@ -1000,6 +1027,22 @@ export class SessionManager {
           );
         return;
       }
+      case "workspace.trialMerge": {
+        // BOS-4470: the read-only trial merge the same-files hold asks before it holds anything.
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
+          .then((secrets) => ws.trialMerge(command.projectId, command.target, command.items, command.fetch, secrets))
+          .then(
+            (data) => reply(command.requestId, { ok: true, data }),
+            (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+          );
+        return;
+      }
       case "workspace.mainLog": {
         const reply = this.opts.reply ?? (() => {});
         const ws = this.opts.workspaces;
@@ -1141,7 +1184,8 @@ export class SessionManager {
         const reply = this.opts.reply ?? (() => {});
         (this.opts.resolveCompanyEnv?.("check") ?? Promise.resolve({} as Record<string, string>))
           .then(async (env) => {
-            while (command.agentKind === "opencode" && this.opencodeHeld) await this.opencodeHeld.promise; // BOS-616
+            // BOS-616, BOS-4519: the probe opens an OpenCode database too (the shared one), so it waits for that hold as well.
+            for (let h = this.opencodeHeld ?? this.opencodeSharedHold; command.agentKind === "opencode" && h; h = this.opencodeHeld ?? this.opencodeSharedHold) await h.promise;
             return env;
           })
           .then((env) => probeModels(command.agentKind, env, { baseEnv: this.opts.baseEnv, adapterBin: this.opts.adapterBins?.[command.agentKind] }))
@@ -1256,6 +1300,10 @@ export class SessionManager {
     // The git credential stays with the daemon, which pushes and fetches itself (BOS-322): the session gets
     // every other granted secret, and a push from inside it fails fast instead of prompting.
     Object.assign(env, withoutGitCredentials(secrets), { GIT_TERMINAL_PROMPT: "0", DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
+    // BOS-4439: a tool server's login is never in the program's start-up environment, which every command inherits and which a
+    // command can read from /proc. The program gets it as a header from the runner's own copy of the secret (session set-up).
+    const toolLogins = leaveToolLoginsOut(env, cmd.agentKind, cmd.mcpServers);
+    for (const name of toolLogins.kept) this.opts.log?.(`run ${cmd.runId}: tool-server login ${name} is also this agent's own model login, so it stays in the program's environment`);
     if (cmd.agentKind === "claude" && cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
       // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
       env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
@@ -1264,12 +1312,18 @@ export class SessionManager {
       // Codex's default mode sends approvals to its own reviewer instead of Boss Man (spike S2).
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
-      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}) });
+      // BOS-4439: Codex keeps its own model login in the commands it runs unless its shell environment policy says otherwise.
+      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}), shell_environment_policy: codexShellPolicy(existing.shell_environment_policy) });
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
-    if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
+    if (cmd.agentKind === "opencode") {
+      Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
+      // BOS-4439: OpenCode starts its commands through $SHELL, so the wrapper takes the model login names out of them.
+      Object.assign(env, openCodeShellEnv(base.SHELL));
+    }
     // BOS-3379: Google's agy never updates itself; a new version is a reviewed change to agy-pin.ts.
-    if (cmd.agentKind === "antigravity") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+    // BOS-4616: and its local server answers only a caller with this run's own token. Both after the secrets, so none overrides them.
+    if (cmd.agentKind === "antigravity") Object.assign(env, { AGY_CLI_DISABLE_AUTO_UPDATE: "true", [AGY_SERVER_ENV_NAME]: newAgyServerToken() });
     if (this.opts.coordDir) Object.assign(env, checkQueueEnv(this.opts.coordDir, base.BOSSMAN_CHECK_SLOT));
     // Kept scratch (BOS-592): proofs and check logs that /tmp loses on every restart. Made here so a command
     // that only wants to write into it never has to, and reported as a warning when it can't be made.
@@ -1288,6 +1342,13 @@ export class SessionManager {
         env.BOSSMAN_SCRATCH = dir;
       } catch (err) {
         this.opts.log?.(`couldn't make the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
+      }
+    } else if (!cmd.workspace && cmd.scratchId && typeof this.opts.workspaces?.openNoCheckoutScratch === "function") {
+      // BOS-4472: a run with no checkout (a no-repo ticket, or no ticket) had no BOSSMAN_SCRATCH at all, and the fence refuses /tmp.
+      try {
+        env.BOSSMAN_SCRATCH = this.opts.workspaces.openNoCheckoutScratch(cmd.scratchId);
+      } catch (err) {
+        this.opts.log?.(`couldn't make the kept scratch ${cmd.scratchId}: ${String((err as Error)?.message ?? err)}`);
       }
     }
     // Which ticket this run is for, so a check script that can't write the scratch itself (a fenced run) leaves its log
@@ -1487,9 +1548,10 @@ export class SessionManager {
       if (cmd.agentKind === "opencode" && secrets.SYNTHETIC_API_KEY) await refreshSyntheticModels();
       env = this.launchEnv(cmd, secrets);
     } catch (err) {
-      // The keys arrived; what failed is the agent's own settings: the OpenCode settings text says what to fix, and any
+      // BOS-4439: a tool-server list the strip can't read ends the run here, in its own words; it never starts with the login passed on.
+      // Otherwise the keys arrived and what failed is the agent's own settings: the OpenCode settings text says what to fix, and any
       // other fault (a bad CODEX_CONFIG in the runner's environment) gets a plain sentence before its raw message.
-      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: agentSettingsError(err) });
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: err instanceof CommandEnvError ? `This run was not started: ${err.message}.` : agentSettingsError(err) });
       return;
     }
 
@@ -1578,8 +1640,19 @@ export class SessionManager {
       mkdirSync(cmd.cwd, { recursive: true });
       if (cmd.agentKind === "antigravity") {
         const agy = this.opts.antigravity;
-        if (!agy?.installed()) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
+        if (!agy || (!agy.installed() && !agy.updateDue())) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
         bin = agy.binPath();
+        // BOS-4616: before the sign-in is copied anywhere, this agy must be known to keep other programs out of its local server.
+        const blocked = await agy.blocked(AGY_RUN_STOPPED);
+        if (this.cancelledEarly.delete(cmd.runId)) {
+          dropSkills();
+          emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
+          return;
+        }
+        if (blocked) {
+          agy.reportStop(); // before run.ended, so the server holds the put-back work with the reason instead of starting it again
+          throw new Error(blocked);
+        }
         agyDir = agy.runDir(cmd.runId);
         // agy reads its tool servers from its own config file, not from session/new (it advertises no MCP capability).
         const set = agy.launch(agyDir, antigravityServers(this.opts.mcpUrl, cmd, secrets, (m) => emit({ type: "runner.log", level: "warn", message: m })));
@@ -1695,7 +1768,7 @@ export class SessionManager {
     }
     let stderr = "";
     child.stderr?.on("data", (d) => {
-      stderr = (stderr + String(d)).slice(-4000);
+      stderr = hideAgyToken(stderr + String(d), env).slice(-4000);
     });
 
     const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
@@ -1869,17 +1942,55 @@ export class SessionManager {
     const agent = connection.agent;
 
     // Token use over the run's turns, from each PromptResponse.usage (ACP marks it unstable) (R67).
-    let usage: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number } | undefined;
-    const countTokens = (response: unknown) => {
+    type RunUsage = { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number };
+    let usage: RunUsage | undefined;
+    const addUsage = (a: RunUsage | undefined, b: RunUsage) => ({
+      inputTokens: (a?.inputTokens ?? 0) + b.inputTokens,
+      outputTokens: (a?.outputTokens ?? 0) + b.outputTokens,
+      cachedReadTokens: (a?.cachedReadTokens ?? 0) + b.cachedReadTokens,
+      cachedWriteTokens: (a?.cachedWriteTokens ?? 0) + b.cachedWriteTokens,
+    });
+    /** The reply's own figure: what the agent says this turn used (OpenCode 1.x: only its last model call). */
+    const replyUsage = (response: unknown): RunUsage | undefined => {
       const u = (response as { usage?: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number | null; cachedWriteTokens?: number | null } | null } | null)?.usage;
-      if (!u || typeof u.inputTokens !== "number" || typeof u.outputTokens !== "number") return;
+      if (!u || typeof u.inputTokens !== "number" || typeof u.outputTokens !== "number") return undefined;
       const n = (v: number | null | undefined) => (typeof v === "number" && v > 0 ? Math.round(v) : 0);
-      usage = {
-        inputTokens: (usage?.inputTokens ?? 0) + n(u.inputTokens),
-        outputTokens: (usage?.outputTokens ?? 0) + n(u.outputTokens),
-        cachedReadTokens: (usage?.cachedReadTokens ?? 0) + n(u.cachedReadTokens),
-        cachedWriteTokens: (usage?.cachedWriteTokens ?? 0) + n(u.cachedWriteTokens),
-      };
+      return { inputTokens: n(u.inputTokens), outputTokens: n(u.outputTokens), cachedReadTokens: n(u.cachedReadTokens), cachedWriteTokens: n(u.cachedWriteTokens) };
+    };
+    // OpenCode (BOS-4505): the reply carries only the turn's last call, so the run's tokens are the growth of the session's
+    // running total in OpenCode's own store (opencode-usage.ts). `storeTokens` is the last total counted; null means there is
+    // none yet (a reopened session this runner has no figure for, and the baseline read at open failed): the next reading is
+    // then only a baseline. `unreadUsage` holds the reply figures of turns the store could not be read for; the next good reading
+    // covers those turns, so they count only if the run ends without one.
+    let storeTokens: OpencodeTokens | null = null;
+    let unreadUsage: RunUsage | undefined;
+    const readStore = async () => {
+      if (cmd.agentKind !== "opencode" || !state.sessionId) return null;
+      const dataHome = opencodeDataHomeOf(env);
+      if (!dataHome) return null;
+      const r = await readOpencodeSessionTokens({ dataHome, agentsRoot: this.opts.fence?.agentsRoot ?? null, sessionId: state.sessionId });
+      if ("why" in r) {
+        this.opts.log?.(`run ${cmd.runId}: couldn't read the session's tokens from OpenCode's store (${r.why}); counting the reply's figure`);
+        return null;
+      }
+      return r.tokens;
+    };
+    const countTokens = async (response: unknown) => {
+      const reply = replyUsage(response);
+      if (cmd.agentKind !== "opencode") {
+        if (reply) usage = addUsage(usage, reply);
+        return;
+      }
+      const now = await readStore();
+      if (!now) {
+        if (reply) unreadUsage = addUsage(unreadUsage, reply);
+        return;
+      }
+      unreadUsage = undefined;
+      if (storeTokens) usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
+      else if (reply) usage = addUsage(usage, reply);
+      storeTokens = now;
+      if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
@@ -1891,7 +2002,8 @@ export class SessionManager {
       for (const settle of state.pendingPermissions.values()) settle("deny");
       const reply = message.update();
       if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(usage ? { usage } : {}) });
+      const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
+      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}) });
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();
@@ -2055,6 +2167,16 @@ export class SessionManager {
         return { ...(fresh as { sessionId: string; configOptions?: unknown[] | null }), resumed: false };
       };
       const session = await this.setupStep(cmd.runId, "session open", openSession);
+      // BOS-4616: agy's local server is up now and nothing has been asked of it yet. It must refuse a caller without the token.
+      if (cmd.agentKind === "antigravity") {
+        const open = await this.setupStep(cmd.runId, "session open", () => this.opts.antigravity!.checkRun(child.pid!, agyDir!, () => this.runs.has(cmd.runId)));
+        if (!this.runs.has(cmd.runId)) return;
+        if (open) {
+          killGroup(child, 0, mark); // at once: finish() gives a well-behaved agent 5 s, and this one is answering strangers
+          finish(null, open);
+          return;
+        }
+      }
       // Claude Code has read the file by now. Production runs are unfenced and share one user, so don't leave the token readable for the whole run (BOS-553 review).
       if (cmd.agentKind === "claude") dropMcp();
       state.sessionId = session.sessionId;
@@ -2062,6 +2184,14 @@ export class SessionManager {
         const earlier = this.sessionCosts.get(session.sessionId);
         if (earlier === undefined) costBaselineNeeded = true;
         else lastCostMicros = earlier;
+      }
+      // BOS-4505: where this session's token total stands before the first prompt, so a turn counts only what it added.
+      // A session the run just made holds nothing yet. A reopened one starts from the figure this runner last counted, or,
+      // after a runner restart, from a reading taken now (before any turn, so no turn is lost, and the history is never
+      // counted again); if that read fails the first reading after a turn is the baseline instead.
+      if (cmd.agentKind === "opencode") {
+        if (!session.resumed) storeTokens = NO_OPENCODE_TOKENS;
+        else storeTokens = this.sessionTokens.get(session.sessionId) ?? (await readStore());
       }
       state.cancel = () => void agent.notify(methods.agent.session.cancel, { sessionId: session.sessionId });
       // Steering (BOS-1016): claude-agent-acp and codex-acp advertise it; OpenCode doesn't, so its messages wait for the turn to end.
@@ -2144,7 +2274,7 @@ export class SessionManager {
       };
       let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: first }] });
       turnEnded();
-      countTokens(result);
+      await countTokens(result);
       await checkpoint("after a turn");
       // Messages that arrived during the turn continue the same session (R37).
       while (state.queued.length && this.runs.has(cmd.runId)) {
@@ -2155,14 +2285,14 @@ export class SessionManager {
         message.split();
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
         turnEnded();
-        countTokens(result);
+        await countTokens(result);
         await checkpoint("after a turn");
       }
       finish(result.stopReason, null);
     } catch (err) {
       // A dying agent shows first as "ACP connection closed"; wait briefly so its exit message (with stderr) is reported instead.
       if (child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 2000));
-      let message = String((err as Error)?.message ?? err);
+      let message = hideAgyToken(String((err as Error)?.message ?? err), env);
       if (cmd.agentKind === "antigravity") {
         // BOS-3379: any failure of a Google run gets a fresh reading at once (a used-up window or a lapsed sign-in
         // shows there; what agy says when a window runs out was never seen). agy's -32000 "Authentication required"
@@ -2171,6 +2301,9 @@ export class SessionManager {
         const code = (err as { code?: unknown })?.code;
         if (code === -32000 || /authentication required/i.test(message)) message = `${AGY_SIGNIN_NEEDED} ${message}`.slice(0, 500);
       }
+      // BOS-4505: a turn that failed (the provider refused a call, the agent died) still ran the calls before it, and
+      // OpenCode's store holds them; the reply that would have carried a figure never came.
+      if (cmd.agentKind === "opencode" && this.runs.has(cmd.runId)) await countTokens(undefined);
       if (this.runs.has(cmd.runId)) finish(null, sessionError(cmd.agentKind, message));
     }
   }

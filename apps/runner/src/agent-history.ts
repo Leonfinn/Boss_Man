@@ -1,7 +1,7 @@
 // BOS-3475: Claude keeps a transcript of every run it ever made in the agent's own home
-// (`<home>/.claude/projects/<project>/<session>.jsonl`, plus a folder of tool results beside it) and never deletes any. A fenced
-// agent's home is under the runner's data folder, so on a busy runner this is a folder that only grows. This removes transcripts
-// nobody has touched for a while.
+// (`<home>/.claude/projects/<project>/<session>.jsonl`, plus a folder of tool results beside it). Claude Code has its own clean-up
+// (`cleanupPeriodDays`, 30 days), but whether it runs for the runs Boss Man starts has not been checked, so nothing here relies on
+// it. A fenced agent's home is under the runner's data folder. This removes transcripts nobody has touched for a while.
 //
 // Safe by construction:
 // - Only files named `<anything>.jsonl` directly in a project folder, and session folders named with a UUID, are removed. The

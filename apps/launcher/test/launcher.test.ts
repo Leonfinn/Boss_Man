@@ -397,6 +397,7 @@ describe("the runner launcher (R55)", () => {
         PidsLimit: 32,
         Memory: 67108864,
         RestartPolicy: { Name: "no" },
+        LogConfig: { Type: "json-file", Config: { "max-size": "10m", "max-file": "3" } },
       },
     });
     expect(netguardSpec({ ...cfgFixed, guardAllow: ["crawl:8000", "192.168.1.5:9"] }, "app-co", "abc").Env).toEqual(["NETGUARD_ALLOW=server:3100", "NETGUARD_EXTRA=crawl:8000 192.168.1.5:9"]);
