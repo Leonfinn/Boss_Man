@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -378,6 +378,37 @@ describe("the runner launcher (R55)", () => {
       expect((await s.call("POST", "/runners/app-co/purge")).status).toBe(409);
       expect(s.containers.get("boss-man-runner-app-co")!.id).toBe("theirs");
       expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/workspaces"))).toBe(true);
+    });
+
+    it("removes a folder holding a read-only directory (a package cache), and reports a purge as running then done", async () => {
+      const s = await serve();
+      await s.call("PUT", "/runners/app-co", { token: TOKEN });
+      const dir = path.join(s.cfg.dataRoot, "companies/app-co");
+      const ro = path.join(dir, "workspaces", "cache");
+      mkdirSync(ro, { recursive: true });
+      writeFileSync(path.join(ro, "mod.go"), "x".repeat(50));
+      chmodSync(ro, 0o555);
+      const res = await s.call("POST", "/runners/app-co/purge");
+      expect(res.status).toBe(200);
+      expect(existsSync(dir)).toBe(false);
+      // The status endpoint reports the finished purge; a wrong method is still refused.
+      const status = (await (await s.call("GET", "/runners/app-co/purge")).json()) as { state: string; freedBytes: number };
+      expect(status.state).toBe("done");
+      expect(status.freedBytes).toBeGreaterThanOrEqual(50);
+      expect((await s.call("DELETE", "/runners/app-co/purge")).status).toBe(405);
+    });
+
+    it("a late allow-list push behind a purge does not recreate the folder; starting the slug again clears that and allows it", async () => {
+      const s = await serve();
+      await s.call("PUT", "/runners/app-co", { token: TOKEN });
+      const dir = path.join(s.cfg.dataRoot, "companies/app-co");
+      // In flight together, purge first: the allow push waits behind it and must not make netguard/ again.
+      await Promise.all([s.call("POST", "/runners/app-co/purge"), s.call("PUT", "/runners/app-co/allow", { allow: ["example.com:443"] })]);
+      expect(existsSync(dir)).toBe(false);
+      // A put starts the runner again (a new company may get the same slug): its allow list is written again.
+      await s.call("PUT", "/runners/app-co", { token: TOKEN });
+      expect((await s.call("PUT", "/runners/app-co/allow", { allow: ["example.com:443"] })).status).toBe(200);
+      expect(existsSync(path.join(dir, "netguard", "allow"))).toBe(true);
     });
 
     it("leaves another install's installer container alone", async () => {

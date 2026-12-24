@@ -1,7 +1,8 @@
 // The launcher's API (R55): five calls, each about one company's runner, and nothing else.
 // The server holds the key; Docker is reached only from here, with a spec the launcher builds.
 import { timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmod, lstat, readdir, rm } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { DockerError, type ContainerSummary, type Docker } from "./docker.js";
@@ -68,28 +69,38 @@ async function removeSettled(docker: Docker, id: string) {
   await docker.remove(id);
 }
 
-/** Bytes of the files under a folder (0 when it isn't there). Symlinks are counted as links, never followed. */
-function folderBytes(dir: string): number {
+/**
+ * BOS-3869: bytes of the files under a folder (0 when it isn't there), making every directory writable while walking so a
+ * read-only folder left by a package cache doesn't stop removal. Symlinks are counted as links, never followed. Async so a
+ * large folder doesn't block the launcher's answers for other companies.
+ */
+async function folderBytesAndMakeWritable(dir: string): Promise<number> {
+  let st;
+  try {
+    st = await lstat(dir);
+  } catch {
+    return 0;
+  }
+  if (!st.isDirectory()) return st.size;
+  // A directory may itself be read-only (0555): add the owner's rwx before listing and before removing its entries.
+  if ((st.mode & 0o700) !== 0o700) await chmod(dir, (st.mode & 0o777) | 0o700).catch(() => undefined);
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
   let total = 0;
-  const walk = (d: string) => {
-    let entries;
-    try {
-      entries = readdirSync(d, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      else
-        try {
-          total += lstatSync(p).size;
-        } catch {
-          /* gone meanwhile */
-        }
-    }
-  };
-  walk(dir);
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) total += await folderBytesAndMakeWritable(p);
+    else
+      try {
+        total += (await lstat(p)).size;
+      } catch {
+        /* gone meanwhile */
+      }
+  }
   return total;
 }
 
@@ -371,6 +382,69 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     return id;
   }
 
+  type PurgeResult = { slug: string; removed: boolean; guardRemoved: boolean; freedBytes: number };
+  // BOS-3869: one purge per slug at a time; a repeat POST joins the running one, and GET .../purge reports how it is going,
+  // so the server can wait past one request timeout instead of treating a large folder still being removed as a failure.
+  const purgeJobs = new Map<string, { promise: Promise<PurgeResult>; done?: PurgeResult; error?: string }>();
+  // Slugs purged in this process: a late allow-list push must not make their netguard folder again. Cleared when a runner
+  // is put for the slug (a new company may be given the same slug after the old one is gone).
+  const purgedSlugs = new Set<string>();
+
+  function purgeStatus(slug: string) {
+    const j = purgeJobs.get(slug);
+    if (!j) return { state: "idle" as const };
+    if (j.done) return { state: "done" as const, ...j.done };
+    if (j.error !== undefined) return { state: "failed" as const, error: j.error };
+    return { state: "running" as const };
+  }
+
+  function startPurge(slug: string): Promise<PurgeResult> {
+    const existing = purgeJobs.get(slug);
+    if (existing && !existing.done && existing.error === undefined) return existing.promise;
+    const job: { promise: Promise<PurgeResult>; done?: PurgeResult; error?: string } = { promise: Promise.resolve({ slug, removed: false, guardRemoved: false, freedBytes: 0 }) };
+    job.promise = locked(slug, async (): Promise<PurgeResult> => {
+      await retireLegacy(slug);
+      const c = await ours(slug);
+      const g = await guardOf(slug);
+      if (g) await docker.remove(g.Id);
+      if (c) await removeSettled(docker, c.Id);
+      const p = await docker.inspect(packContainerName(slug, cfg.stack));
+      const pl = p?.Config.Labels ?? {};
+      if (p && pl["boss-man.claude-pack"] === "1" && pl[COMPANY_LABEL] === slug && !otherInstall(pl, cfg)) await docker.remove(p.Id);
+      healing.delete(slug);
+      noRetry.delete(slug);
+      trouble.delete(slug);
+      purgedSlugs.add(slug);
+      const dir = companyDir(cfg, slug);
+      const freedBytes = await folderBytesAndMakeWritable(dir);
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+      let left = false;
+      try {
+        await lstat(dir);
+        left = true;
+      } catch {
+        /* gone, as wanted */
+      }
+      if (left) throw new Error(`The company's folder ${slug} couldn't be removed.`);
+      return { slug, removed: !!c, guardRemoved: !!g, freedBytes };
+    }).then(
+      (r) => {
+        job.done = r;
+        return r;
+      },
+      (e: unknown) => {
+        job.error = String((e as Error)?.message ?? e);
+        throw e;
+      },
+    );
+    purgeJobs.set(slug, job);
+    const timer = setTimeout(() => {
+      if (purgeJobs.get(slug) === job) purgeJobs.delete(slug);
+    }, 10 * 60_000);
+    timer.unref?.();
+    return job.promise;
+  }
+
   return {
     /** What the CPU reserve decided at start (cpu-layout.ts): on or off, which threads, and why. */
     /** BOS-1227: true while a runner is being made, restarted or guarded. The updater defers recreating the launcher while this is true. */
@@ -440,6 +514,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
 
     /** Writes the token, then creates (or recreates) and starts the runner. Data folders are kept. */
     put: (slug: string, token: string, allow?: string[], trusted: Set<string> = new Set()) => locked(slug, async () => {
+      purgedSlugs.delete(slug);
       mkdirSync(companyDir(cfg, slug), { recursive: true, mode: 0o700 });
       // Written beside the target and renamed, so a runner never reads half a token.
       const tmp = `${tokenFile(cfg, slug)}.tmp`;
@@ -455,6 +530,8 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
 
     /** Replaces the company's tool-server allow list (host:port); no restart, the guard re-reads it. */
     setAllow: (slug: string, allow: string[], trusted: Set<string> = new Set()) => locked(slug, async () => {
+      // A push that arrives behind a purge must not make the deleted company's folder again; a later put clears the mark.
+      if (purgedSlugs.has(slug)) return { slug, allow: parseAllow(allow) };
       writeAllow(slug, parseAllow(allow), trusted);
       return { slug, allow: parseAllow(allow) };
     }),
@@ -503,24 +580,8 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
      * Safe to repeat: a missing container or folder is not an error. A file that can't be removed throws, so the server's
      * delete stops and says so rather than leaving disk used with no one knowing.
      */
-    purge: (slug: string) => locked(slug, async () => {
-      await retireLegacy(slug);
-      const c = await ours(slug);
-      const g = await guardOf(slug);
-      if (g) await docker.remove(g.Id);
-      if (c) await removeSettled(docker, c.Id);
-      const p = await docker.inspect(packContainerName(slug, cfg.stack));
-      const pl = p?.Config.Labels ?? {};
-      if (p && pl["boss-man.claude-pack"] === "1" && pl[COMPANY_LABEL] === slug && !otherInstall(pl, cfg)) await docker.remove(p.Id);
-      healing.delete(slug);
-      noRetry.delete(slug);
-      trouble.delete(slug);
-      const dir = companyDir(cfg, slug);
-      const freedBytes = folderBytes(dir);
-      rmSync(dir, { recursive: true, force: true });
-      if (existsSync(dir)) throw new Error(`The company's folder ${slug} couldn't be removed.`);
-      return { slug, removed: !!c, guardRemoved: !!g, freedBytes };
-    }),
+    purge: (slug: string) => startPurge(slug),
+    purgeStatus: (slug: string) => purgeStatus(slug),
 
     async list(): Promise<RunnerStatus[]> {
       const all = await docker.list(listLabel(cfg.stack));
@@ -814,7 +875,9 @@ export function launcherServer(api: Api, key: Buffer, log: Log = (e) => console.
       }
       if (m[2] === "/purge") {
         // BOS-3869: only for a company being deleted; the server calls it from the owner's Delete a company page.
-        if (req.method !== "POST") throw new LauncherError(405, "Only POST here.");
+        // GET reports how the purge is going (running, done or failed), so a long one isn't mistaken for a failure.
+        if (req.method === "GET") return send(200, api.purgeStatus(slug));
+        if (req.method !== "POST") throw new LauncherError(405, "Only GET or POST here.");
         if (body !== undefined && !(typeof body === "object" && body && Object.keys(body).length === 0)) throw new LauncherError(400, "Purge takes no body.");
         return send(200, await api.purge(slug));
       }
