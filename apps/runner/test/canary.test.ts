@@ -7,8 +7,11 @@ import { levelFor, probeLandlock } from "../src/fence.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 
 const level = levelFor(probeLandlock().abi).level;
-const PLAIN = { sessionStarted: true, modelReached: true, permissionAsked: true, toolRan: true, answered: true, endedCleanly: true };
-const FENCED = { ...PLAIN, fenced: true, fenceHeld: true };
+// BOS-4439: every kind also reaches the stand-in tool server with its login and hides it from commands; Codex and OpenCode
+// hide their model login from commands as well, and still reach the model (modelReached).
+const BASE = { sessionStarted: true, modelReached: true, permissionAsked: true, toolRan: true, answered: true, endedCleanly: true, toolServerReached: true, toolLoginHidden: true };
+const PLAIN = { claude: BASE, codex: { ...BASE, modelLoginHidden: true }, opencode: { ...BASE, modelLoginHidden: true } };
+const FENCED = { claude: { ...PLAIN.claude, fenced: true, fenceHeld: true }, codex: { ...PLAIN.codex, fenced: true, fenceHeld: true }, opencode: { ...PLAIN.opencode, fenced: true, fenceHeld: true } };
 const hasOpencode = spawnSync("sh", ["-c", "command -v opencode"]).status === 0;
 /** The real Claude adapter and Claude Code now live in the Claude pack (DR-050), not the runner's node_modules:
  * a real Claude session runs only where a pack is pointed at (a runner with a ready pack). */
@@ -18,7 +21,7 @@ describe("image canary (R52)", () => {
   it.skipIf(!hasClaude)("runs a Claude session with a tool call against the stand-in model", async () => {
     const result = await runCanary({ baseEnv: { PATH: process.env.PATH } });
     expect(result.detail).toBe("all checks passed");
-    expect(result.checks).toEqual(PLAIN);
+    expect(result.checks).toEqual(PLAIN.claude);
   }, 150_000);
 
   it("fails when Claude Code can't start", async () => {
@@ -40,13 +43,13 @@ describe("image canary (R52)", () => {
   it("runs a Codex session through its own approval, against a Responses-API stand-in", async () => {
     const result = await runCanary({ agentKind: "codex", baseEnv: { PATH: process.env.PATH } });
     expect(result.detail).toBe("all checks passed");
-    expect(result.checks).toEqual(PLAIN);
+    expect(result.checks).toEqual(PLAIN.codex);
   }, 150_000);
 
   it.skipIf(!hasOpencode)("runs an OpenCode session against the stand-in model", async () => {
     const result = await runCanary({ agentKind: "opencode", baseEnv: { PATH: process.env.PATH } });
     expect(result.detail).toBe("all checks passed");
-    expect(result.checks).toEqual(PLAIN);
+    expect(result.checks).toEqual(PLAIN.opencode);
   }, 150_000);
 });
 
@@ -55,6 +58,6 @@ describe.skipIf(level === "unavailable")("image canary inside the agent fence (B
   it.each(fencedKinds)("%s works fenced, and its command can't write outside its folder", async (agentKind) => {
     const result = await runCanary({ agentKind, fence: level, baseEnv: { PATH: process.env.PATH, CLAUDE_CODE_EXECUTABLE: process.env.CLAUDE_CODE_EXECUTABLE, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX } });
     expect(result.detail).toBe("all checks passed");
-    expect(result.checks).toEqual(FENCED);
+    expect(result.checks).toEqual(FENCED[agentKind]);
   }, 150_000);
 });
