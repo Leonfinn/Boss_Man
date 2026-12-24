@@ -20,9 +20,48 @@ describe("a sentence restating a criterion: its own verdict words are not a verd
     expect(failedAfterMerge([WATCH], failed)).toEqual([WATCH.text]);
     // A fail word the criterion doesn't use counts too ("failing"; the criterion has "fails" and "failed").
     expect(verdict("Over the 3 days two GitHub runs were failing on a guard, compose or shell test that the queued quick check passed (GitHub failed-runs list)")).toBe("fail");
+    // A fail word the criterion doesn't use counts too ("broken"; the criterion has "fails" and "failed").
+    expect(verdict("Over the 3 days two GitHub runs were broken on a guard, compose or shell test that the queued quick check passed (GitHub failed-runs list)")).toBe("fail");
     // The limit: an author's "failed" is the criterion's own "failed" (failed-runs), so it is not reported.
     // That refuses the close and asks for a verdict; it never reads as a pass.
     expect(verdict("Over the 3 days two GitHub runs failed on a guard, compose or shell test that the queued quick check passed, from the list")).toBeNull();
+  });
+
+  // BOS-4665: BOS-4550's old state note restated criterion 4's "fails" as "failing"; the restatement was read as
+  // a failed after-merge check as soon as the ticket went live.
+  it("treats inflections of a criterion's own verdict words as its own, while a real fail still fails", () => {
+    const LIVE = {
+      text: "After go-live, the next time a seated member fails while waiting on the ticket ahead, no new ticket is seated behind it (quoted from merge_line_records)",
+      after: "merge" as const,
+    };
+    const NOTE = "Criterion 4 waits for go-live and the next seated member failing while waiting on the ticket ahead, quoted from merge_line_records.";
+    expect(verdict(NOTE, LIVE)).toBeNull();
+    expect(missingVerdicts([LIVE], NOTE)).toEqual([LIVE.text]);
+    expect(readVerdicts(["One", "Two", "Three", LIVE], "1 pass; 2 pass; 3 pass; 4 fail: a new ticket was seated behind it")[3]!.verdict).toBe("fail");
+    expect(verdict(`${NOTE.replace(/\.$/, "")}: fail, it happened`, LIVE)).toBe("fail");
+    expect(verdict(`${NOTE.replace(/\.$/, "")}: pass`, LIVE)).toBe("pass");
+  });
+
+  it("never reads a past-tense report in the criterion's phrase as a restatement or a pass", () => {
+    const GUARD = { text: "No GitHub run fails on a guard after go-live", after: "merge" as const };
+    expect(verdict("After go-live one GitHub run failed on a guard", GUARD)).toBe("fail");
+    expect(verdict("After go-live one GitHub run failed on a guard, the rest passed", GUARD)).toBe("fail");
+    expect(verdict("After go-live one GitHub run failed on a guard, ok", GUARD)).toBe("fail");
+    const WAKE = { text: "When a test fails on main the CEO is woken within a minute", after: "merge" as const };
+    expect(verdict("A test failed on main and the CEO was not woken within a minute", WAKE)).toBe("fail");
+    const LIVE = {
+      text: "After go-live, the next time a seated member fails while waiting on the ticket ahead, no new ticket is seated behind it",
+      after: "merge" as const,
+    };
+    expect(verdict("The next seated member failed while waiting on the ticket ahead and a new ticket was seated behind it, ok", LIVE)).toBe("fail");
+    // A present-participle report beside another verdict word is a real observation too, never a pass.
+    expect(verdict("After go-live one GitHub run failing on a guard, the rest passed", GUARD)).toBe("fail");
+  });
+
+  it("treats inflections of a criterion's own pass words as its own too", () => {
+    const C = { text: "The script passes on the server when the build passes and no test fails on main", after: "merge" as const };
+    expect(verdict("The script passing on the server when the build passing and no test failing on main", C)).toBeNull();
+    expect(verdict("The script passing on the server when the build passing and no test failing on main: failing twice", C)).toBe("fail");
   });
 
   it("a bare restatement is not reported, never a pass or a fail", () => {
