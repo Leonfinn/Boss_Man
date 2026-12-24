@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { ADDRESS_OPEN_ALLOWS, ADDRESS_SSH_ALLOWS, ADDRESS_WHILE_GUARD_OPEN } from "@boss-man/shared";
+import { ADDRESS_GUARD_UNPROVEN, ADDRESS_OPEN_ALLOWS, ADDRESS_SSH_ALLOWS, ADDRESS_WHILE_GUARD_OPEN } from "@boss-man/shared";
 import { NetguardAllow } from "../src/pages/Settings";
 import { stubFetchByUrl } from "./stub-fetch";
 
@@ -105,7 +105,7 @@ describe("Extra addresses for a company", () => {
     expect(field.getAttribute("aria-describedby")).toBe("netguard-extra-address-hint");
   });
 
-  it("says an added address changes nothing while the guard is off or a runner cannot load it, and keeps the line above the lists (BOS-4438)", async () => {
+  it("says an added address changes nothing while the guard is off, and keeps the line above the lists (BOS-4438)", async () => {
     stubFetchByUrl({
       "/api/netguard-allow": { report: { ...report.report, mode: "off" } },
       "/api/netguard-extras": { extras: [], companies: COMPANIES, limits: LIMITS },
@@ -113,13 +113,23 @@ describe("Extra addresses for a company", () => {
     render(<NetguardAllow />);
     expect((await screen.findByTestId("netguard-extras-guard-open")).textContent).toBe(ADDRESS_WHILE_GUARD_OPEN);
     expect(screen.getByText("The network guard is turned off (BOSSMAN_NETGUARD=off), so these lists aren't used.")).toBeTruthy();
-    cleanup();
+  });
+
+  it("goes by the picked company's own runner: one guarded, one with no proven guard (BOS-4438)", async () => {
     stubFetchByUrl({
-      "/api/netguard-allow": { report: { ...report.report, mode: "auto", guardUnavailable: true } },
+      "/api/netguard-allow": { report: { ...report.report, mode: "auto", guardUnavailable: ["c2"] } },
       "/api/netguard-extras": { extras: [], companies: COMPANIES, limits: LIMITS },
     });
     render(<NetguardAllow />);
-    expect((await screen.findByTestId("netguard-extras-guard-open")).textContent).toBe(ADDRESS_WHILE_GUARD_OPEN);
+    await screen.findByTestId("netguard-extras-empty");
+    const company = screen.getByLabelText("Company");
+    // Stainbeck (c1) is picked first and its runner is guarded, so an added address does open something there.
+    expect((company as HTMLSelectElement).value).toBe("c1");
+    expect(screen.queryByTestId("netguard-extras-guard-open")).toBeNull();
+    fireEvent.change(company, { target: { value: "c2" } });
+    expect(screen.getByTestId("netguard-extras-guard-open").textContent).toBe(ADDRESS_GUARD_UNPROVEN);
+    fireEvent.change(company, { target: { value: "c1" } });
+    expect(screen.queryByTestId("netguard-extras-guard-open")).toBeNull();
   });
 
   it("removes an address and says it closes within about 15 seconds", async () => {

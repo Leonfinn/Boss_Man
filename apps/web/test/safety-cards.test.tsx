@@ -2,7 +2,7 @@
 // Settings → Server and runner: one card per safety feature the runner hasn't proven, with two buttons (DR-049 point 1, BOS-938).
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { GUARD_OFF_LINE } from "@boss-man/shared";
+import { FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION, GUARD_OFF_LINE } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Runner } from "../src/pages/Settings";
 
@@ -48,8 +48,14 @@ describe("the safety cards", () => {
   it("shows one card per missing feature, the fence one with its own button", async () => {
     const posts = stub({ fingerprint, fence: { proven: false, runWithout: false }, guard: { proven: false, runWithout: false, reason: null } });
     render(<Runner company={company} />);
-    expect(await screen.findByTestId("safety-card-guard")).toBeTruthy();
-    expect(screen.getByTestId("safety-card-fence")).toBeTruthy();
+    const guard = await screen.findByTestId("safety-card-guard");
+    const fence = screen.getByTestId("safety-card-fence");
+    // Each card says what its own "Run agents without …" button means, and not the other one's (BOS-4438).
+    expect(fence.textContent).toContain(FENCE_OFF_CONSEQUENCE);
+    expect(fence.textContent).toContain(FENCE_OFF_ISOLATION);
+    expect(fence.textContent).toMatch(/can read other agents' keys/);
+    expect(fence.textContent).not.toContain(GUARD_OFF_LINE);
+    expect(guard.textContent).not.toContain(FENCE_OFF_CONSEQUENCE);
     fireEvent.click(screen.getByText("Run agents without the fence"));
     await waitFor(() => expect(posts).toEqual([{ feature: "fence", run: true }]));
   });

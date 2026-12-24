@@ -64,11 +64,16 @@ The **Agent fence** keeps agents away from the runner's key and the company's gi
 
 ## Keys and other machines
 
-The address you open and the key you give are what protect another machine, not a permission card. {{addressOpenAllows}} {{addressSshAllows}} {{addressWhileGuardOpen}} If you choose to run agents without the network guard: {{guardOffLine}}
+The address you open and the key you give are what protect another machine, not a permission card. {{addressOpenAllows}} {{addressSshAllows}} {{addressWhileGuardOpen}} {{addressGuardUnproven}} {{guardOffLine}}
 
-A key under **Settings → Secrets** goes to the agents it is granted to. {{keyAccessLine}}
+Under **Settings → Secrets**, the line under each key says who can use it:
 
-{{noRouteToHost}} {{askForAddress}}
+- **Most keys** go to the agents they are granted to. {{keyAccessLine}}
+- **Git, code-host and package logins.** {{keyRunnerOnlyLine}}
+- **The GitHub watcher token.** {{keyServerOnlyLine}}
+- **A tool server's login.** {{keyToolServerLine}}
+
+The agents' built-in rules say: {{noRouteToHost}} {{askForAddress}}
 
 ## Standing rules
 

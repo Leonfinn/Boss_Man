@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { KEY_ACCESS_LINE } from "@boss-man/shared";
+import { KEY_ACCESS_LINES, type KeyAccess } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Secrets } from "../src/pages/Secrets";
 import { Credentials } from "../src/pages/Settings";
 import { waitMs } from "./load-scaled-wait";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -21,7 +22,7 @@ describe("secrets page", () => {
       "fetch",
       vi.fn(async (url: string) =>
         url === "/api/companies/c1/grants"
-          ? json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secret: "Boss Man Github token", hint: "Y1S4", deployTargetId: null, agentIds: [] }])
+          ? json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secret: "Boss Man Github token", hint: "Y1S4", deployTargetId: null, agentIds: [], access: "runner" }])
           : url === "/api/secrets"
             ? json([{ id: "s1", name: "Boss Man Github token", kind: "generic", hint: "Y1S4", version: 1, createdAt: "2026-10-19T17:22:00Z", updatedAt: "2026-10-19T17:22:00Z" }])
             : json([]),
@@ -83,7 +84,7 @@ describe("secrets page", () => {
         url === "/api/companies/c1/grants"
           ? fail
             ? new Response(JSON.stringify({ error: "boom" }), { status: 500, headers: { "content-type": "application/json" } })
-            : json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secretName: "Token", hint: null, deployTargetId: null, agentIds: [] }])
+            : json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secretName: "Token", hint: null, deployTargetId: null, agentIds: [], access: "runner" }])
           : json([]),
       ),
     );
@@ -126,7 +127,7 @@ describe("secrets page", () => {
   });
 
   it("names the deploy target a secret is limited to, and falls back when it is unknown", async () => {
-    const grant = (id: string, target: string) => ({ id, secretId: "s1", envName: `VAR_${id}`, secretName: "Token", hint: null, deployTargetId: target, agentIds: [] });
+    const grant = (id: string, target: string) => ({ id, secretId: "s1", envName: `VAR_${id}`, secretName: "Token", hint: null, deployTargetId: target, agentIds: [], access: "commands" });
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) =>
@@ -146,7 +147,7 @@ describe("secrets page", () => {
       vi.fn(async (url: string, init?: RequestInit) => {
         calls.push(`${init?.method ?? "GET"} ${url}`);
         return url === "/api/companies/c1/grants"
-          ? json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secretName: "Boss Man Github token", hint: "Y1S4", deployTargetId: null, agentIds: [] }])
+          ? json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secretName: "Boss Man Github token", hint: "Y1S4", deployTargetId: null, agentIds: [], access: "runner" }])
           : json([]);
       }),
     );
@@ -158,19 +159,27 @@ describe("secrets page", () => {
 });
 
 describe("agents per key", () => {
-  it("says on every key's Every agent / Only … line what the key lets those agents do (BOS-4438)", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) =>
-        url === "/api/companies/c1/grants" ? json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secretName: "Token", hint: "Y1S4", deployTargetId: null, agentIds: [] }]) : json([]),
-      ),
-    );
-    render(<Secrets companies={[company]} companyId="c1" />);
-    const line = await screen.findByTestId("grant-access-line-GIT_TOKEN");
-    expect(line.textContent).toBe(KEY_ACCESS_LINE);
+  it("says under every key who can really use it, and the any-command line only where a command can (BOS-4438)", async () => {
+    const grant = (envName: string, access: KeyAccess) => ({ id: envName, secretId: envName, envName, secretName: "Token", hint: "Y1S4", deployTargetId: null, agentIds: [], expiresAt: null, access });
+    stubFetchByUrl({
+      "/api/companies/c1/grants": [grant("NAS_KEY", "commands"), grant("GIT_TOKEN", "runner"), grant("GITHUB_WATCH_TOKEN", "server"), grant("SCRAPLING_MCP_TOKEN", "toolServer")],
+      "/api/companies/c1/deploy-targets": [],
+      "/api/secrets": [],
+    });
+    render(<Credentials company={company} />);
+    const line = await screen.findByTestId("grant-access-line-NAS_KEY");
+    expect(line.textContent).toBe(KEY_ACCESS_LINES.commands);
     expect(line.textContent).toMatch(/any command or script/);
     expect(line.textContent).toMatch(/cannot see or limit what it does on the other machine/);
     expect(line.textContent).toMatch(/only to the agents that need it/);
+    for (const [envName, access] of [["GIT_TOKEN", "runner"], ["GITHUB_WATCH_TOKEN", "server"], ["SCRAPLING_MCP_TOKEN", "toolServer"]] as const) {
+      const own = screen.getByTestId(`grant-access-line-${envName}`).textContent;
+      expect(own).toBe(KEY_ACCESS_LINES[access]);
+      expect(own).not.toMatch(/any command or script/);
+    }
+    // The line sits under its key in a row of its own, across the whole table, not squeezed into the Agents column.
+    expect(line.closest("td")?.colSpan).toBe(6);
+    expect(line.closest("tr")?.previousElementSibling?.textContent).toContain("NAS_KEY");
   });
 
   it("saves which agents get a key", async () => {
@@ -181,7 +190,7 @@ describe("agents per key", () => {
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
         calls.push(`${init?.method ?? "GET"} ${url} ${init?.body ?? ""}`);
-        return url === "/api/companies/c1/grants" ? json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secretName: "Token", hint: "Y1S4", deployTargetId: null, agentIds: [] }]) : json([]);
+        return url === "/api/companies/c1/grants" ? json([{ id: "g1", secretId: "s1", envName: "GIT_TOKEN", secretName: "Token", hint: "Y1S4", deployTargetId: null, agentIds: [], access: "runner" }]) : json([]);
       }),
     );
     render(<Secrets companies={[co]} companyId="c1" />);

@@ -40,7 +40,7 @@ describe("Agent fence in Settings", () => {
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining(FENCE_OFF_CONSEQUENCE));
     expect(FENCE_OFF_CONSEQUENCE).toContain("agents can read the runner's key and this company's git login");
     expect(FENCE_OFF_CONSEQUENCE).toContain("other agents' keys");
-    expect(FENCE_OFF_ISOLATION).toContain("other agents' keys");
+    expect(FENCE_OFF_ISOLATION).toContain("another run's memory");
     await new Promise((r) => setTimeout(r, 20));
     expect(patches(calls)).toHaveLength(0);
   });
@@ -89,6 +89,5 @@ describe("Agent fence in Settings", () => {
     render(<FenceSetting company={company({ fenceMode: "off", fenceModeChosenAt: "2026-11-09T10:00:00Z" })} onChanged={() => {}} />);
     expect(await screen.findByText(`You chose Off. ${FENCE_OFF_CONSEQUENCE}`)).toBeTruthy();
     expect(screen.getByText(FENCE_OFF_ISOLATION)).toBeTruthy();
-    expect(screen.getByText(FENCE_OFF_ISOLATION).textContent).toContain("other agents' keys");
   });
 });

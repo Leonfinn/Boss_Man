@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from "react";
-import { defaultEndsOn, endsOnDay, KEY_ACCESS_LINE } from "@boss-man/shared";
+import { Fragment, useState, type FormEvent } from "react";
+import { defaultEndsOn, endsOnDay, KEY_ACCESS_LINES, type KeyAccess } from "@boss-man/shared";
 import { api, type Agent, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
@@ -21,7 +21,7 @@ const CREDENTIALS = [
   { kind: "generic", label: "Other", env: "", help: "Any other value an agent needs, under the variable name you choose. The one exception is GITHUB_WATCH_TOKEN, the GitHub watcher's token: only the server reads it and no agent run ever gets it." },
 ] as const;
 
-type Grant = { id: string; envName: string; secretId: string; secretName: string; hint: string | null; deployTargetId: string | null; agentIds: string[]; expiresAt: string | null };
+type Grant = { id: string; envName: string; secretId: string; secretName: string; hint: string | null; deployTargetId: string | null; agentIds: string[]; expiresAt: string | null; access: KeyAccess };
 type Secret = { id: string; name: string; kind: string; hint: string | null; expiresAt: string | null };
 
 /** A setup-token can only be proved by Claude Code, so its check runs on the runner (R58). */
@@ -47,9 +47,6 @@ function GrantAgents({ grant, agents, busy, onSave }: { grant: Grant; agents: Ag
         </fieldset>
         <SaveButton dirty={[...picked].sort().join() !== [...grant.agentIds].sort().join()} saved={false} busy={busy} onClick={() => onSave(picked)} ariaLabel={`Save agents for ${grant.envName}`} />
       </details>
-      <p className="muted" style={{ fontSize: 13, margin: "4px 0 0", maxWidth: 190 }} data-testid={`grant-access-line-${grant.envName}`}>
-        {KEY_ACCESS_LINE}
-      </p>
     </div>
   );
 }
@@ -136,17 +133,17 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
       grants.reload();
       secrets.reload();
       onChanged?.();
-      return `Saved. ${company.name}'s agents now get it as ${env}.${warnings.length ? ` Note: ${warnings.join(" ")}` : ""}`;
+      return `Saved for ${company.name} as ${env}.${warnings.length ? ` Note: ${warnings.join(" ")}` : ""}`;
     });
   };
 
   return (
     <Section id="creds-h" title={title}>
       <p className="muted" style={{ fontSize: 14 }}>
-        Values are encrypted on the server and never shown again; agents get them as environment variables. Each value is checked when saved, e.g. for stray spaces.
+        Values are encrypted on the server and never shown again. The line under each key says who can use it. Each value is checked when saved, e.g. for stray spaces.
       </p>
       {grants.data?.length ? (
-        <div className="table-wrap">
+        <div className="table-wrap" style={{ containerType: "inline-size" }}>
           <table>
             <thead>
               <tr>
@@ -162,23 +159,33 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
             </thead>
             <tbody>
               {grants.data.map((g) => (
-                <tr key={g.id}>
-                  <td className="mono">{g.envName}</td>
-                  <td>{g.secretName}</td>
-                  <td className="mono muted">{g.expiresAt ? endsOnDay(g.expiresAt) : "No date"}</td>
-                  <td>{g.deployTargetId ? (targets.data?.find((t) => t.id === g.deployTargetId)?.name ?? "One deploy target") : "Every run"}</td>
-                  <td>
-                    <GrantAgents key={g.agentIds.join()} grant={g} agents={company.agents} busy={act.busy} onSave={(ids) => setAgents(g, ids)} />
-                  </td>
-                  <td>
-                    <button type="button" className="btn small" disabled={act.busy} onClick={() => checkSaved(g)} style={{ whiteSpace: "nowrap" }} title={g.envName === CLAUDE_TOKEN_ENV ? "Runs one tiny prompt on the company's runner, using a little of the subscription allowance" : undefined}>
-                      {g.envName === CLAUDE_TOKEN_ENV ? "Check with Claude" : "Check"}
-                    </button>{" "}
-                    <button type="button" className="btn small" disabled={act.busy} onClick={() => remove(g)} aria-label={`Remove ${g.envName} from ${company.name}`}>
-                      Remove
-                    </button>
-                  </td>
-                </tr>
+                <Fragment key={g.id}>
+                  <tr>
+                    <td className="mono">{g.envName}</td>
+                    <td>{g.secretName}</td>
+                    <td className="mono muted">{g.expiresAt ? endsOnDay(g.expiresAt) : "No date"}</td>
+                    <td>{g.deployTargetId ? (targets.data?.find((t) => t.id === g.deployTargetId)?.name ?? "One deploy target") : "Every run"}</td>
+                    <td>
+                      <GrantAgents key={g.agentIds.join()} grant={g} agents={company.agents} busy={act.busy} onSave={(ids) => setAgents(g, ids)} />
+                    </td>
+                    <td>
+                      <button type="button" className="btn small" disabled={act.busy} onClick={() => checkSaved(g)} style={{ whiteSpace: "nowrap" }} title={g.envName === CLAUDE_TOKEN_ENV ? "Runs one tiny prompt on the company's runner, using a little of the subscription allowance" : undefined}>
+                        {g.envName === CLAUDE_TOKEN_ENV ? "Check with Claude" : "Check"}
+                      </button>{" "}
+                      <button type="button" className="btn small" disabled={act.busy} onClick={() => remove(g)} aria-label={`Remove ${g.envName} from ${company.name}`}>
+                        Remove
+                      </button>
+                    </td>
+                  </tr>
+                  {/* Who can really use this key (BOS-4438): a full-width line under its row, never wider than the visible part of the table (100cqw, less the cell's padding), so a phone reads it without scrolling sideways. */}
+                  <tr style={{ borderTop: 0 }}>
+                    <td colSpan={6} style={{ paddingTop: 0 }}>
+                      <p className="muted" style={{ fontSize: 13, margin: 0, maxWidth: "min(110ch, calc(100cqw - 32px))" }} data-testid={`grant-access-line-${g.envName}`}>
+                        {KEY_ACCESS_LINES[g.access]}
+                      </p>
+                    </td>
+                  </tr>
+                </Fragment>
               ))}
             </tbody>
           </table>

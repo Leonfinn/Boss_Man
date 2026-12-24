@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { KEY_ACCESS_LINE } from "@boss-man/shared";
+import { KEY_ACCESS_LINES } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Credentials } from "../src/pages/settings/Credentials";
 
@@ -18,9 +18,9 @@ const company: Company = { id: "c1", name: "App Co", mission: null, paused: fals
 
 // A long secret name and two dates, so the cell must fit "27 Nov 2027" and "No date" without pushing the row around.
 const grants = [
-  { id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude setup-token for the whole team", hint: "••••1234", deployTargetId: null, agentIds: [], expiresAt: "2027-11-27" },
-  { id: "g2", envName: "GIT_TOKEN", secretId: "s2", secretName: "App Co git token", hint: "••••5678", deployTargetId: null, agentIds: [], expiresAt: null },
-  { id: "g3", envName: "GITHUB_WATCH_TOKEN", secretId: "s3", secretName: "App Co GitHub watcher", hint: "••••9012", deployTargetId: null, agentIds: [], expiresAt: "2027-02-05" },
+  { id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude setup-token for the whole team", hint: "••••1234", deployTargetId: null, agentIds: [], expiresAt: "2027-11-27", access: "commands" },
+  { id: "g2", envName: "GIT_TOKEN", secretId: "s2", secretName: "App Co git token", hint: "••••5678", deployTargetId: null, agentIds: [], expiresAt: null, access: "runner" },
+  { id: "g3", envName: "GITHUB_WATCH_TOKEN", secretId: "s3", secretName: "App Co GitHub watcher", hint: "••••9012", deployTargetId: null, agentIds: [], expiresAt: "2027-02-05", access: "server" },
 ];
 const secretsList = [
   { id: "s1", name: "App Co Claude setup-token for the whole team", kind: "claude_oauth_token", hint: "••••1234", expiresAt: "2027-11-27" },
@@ -100,7 +100,13 @@ const read = () => {
   const txt = (el: Element | null) => (el?.textContent ?? "").trim();
   const headers = [...document.querySelectorAll("table thead th")].map(txt);
   const endsIdx = headers.findIndex((h) => h === "Ends in");
-  const cells = [...document.querySelectorAll("table tbody tr")].map((tr) => {
+  // The full-width line under each key (BOS-4438) is a row of one cell; the key rows are the others.
+  const wrap = (document.querySelector(".table-wrap") as HTMLElement).getBoundingClientRect();
+  const accessLines = [...document.querySelectorAll('[data-testid^="grant-access-line-"]')].map((p) => {
+    const r = p.getBoundingClientRect();
+    return { width: r.width, wrapWidth: wrap.width, lines: Math.round(r.height / parseFloat(getComputedStyle(p).lineHeight)), inside: r.width > 0 && r.left >= 0 && r.right <= Math.min(window.innerWidth, wrap.right) + 0.5 };
+  });
+  const cells = [...document.querySelectorAll("table tbody tr")].filter((tr) => tr.children.length > 1).map((tr) => {
     const td = tr.querySelectorAll("td")[endsIdx] as HTMLElement | undefined;
     const row = tr.getBoundingClientRect();
     const r = td?.getBoundingClientRect();
@@ -125,6 +131,7 @@ const read = () => {
   return {
     headers,
     cells,
+    accessLines,
     looksLikeDate: cells.map((c) => /^\d{1,2} [A-Z][a-z]{2} \d{4}$/.test(c.text) || c.text === "No date"),
     dateFieldShown: !!ib && ib.width > 0 && ib.height > 0,
     dateFieldLabel: txt(dateField?.querySelector("label") ?? null),
@@ -147,8 +154,10 @@ describe.skipIf(!browser)("Credentials end date renders on the real page (BOS-28
     expect(html).toContain("27 Nov 2027");
     expect(html).toContain("No date");
     expect(html).toContain("cred-ends");
-    // BOS-4438: every key row shows the shared line about what the key lets its agents do.
-    expect(html).toContain(KEY_ACCESS_LINE);
+    // BOS-4438: every key shows the shared line for who can really use it.
+    expect(html).toContain(KEY_ACCESS_LINES.commands);
+    expect(html).toContain(KEY_ACCESS_LINES.runner);
+    expect(html).toContain(KEY_ACCESS_LINES.server);
     expect(html.match(/grant-access-line-/g)?.length).toBe(3);
   });
 
@@ -170,6 +179,14 @@ describe.skipIf(!browser)("Credentials end date renders on the real page (BOS-28
         // On the owner's desktop screens the date is one line per row; on a phone the table scrolls in its wrap, so a
         // short wrap of the date is allowed there, never an overlap or a cell running off the page.
         if (d.name !== "phone-390") for (const c of m.cells) expect(c.oneLine).toBe(true);
+        // BOS-4438: the line under each key reads without scrolling the table sideways, and is a wide line or two on a
+        // desktop, not the narrow nine-line column it first was.
+        expect(m.accessLines).toHaveLength(3);
+        for (const l of m.accessLines) {
+          expect(l.inside).toBe(true);
+          if (d.name !== "phone-390") expect(l.lines).toBeLessThanOrEqual(3);
+          else expect(l.width).toBeGreaterThan(d.viewport.width * 0.6);
+        }
         // The new date field is drawn, labelled, empty (the owner has not picked a kind's default here), and inside the form.
         expect(m.dateFieldShown).toBe(true);
         expect(m.dateFieldLabel).toBe("Ends on");

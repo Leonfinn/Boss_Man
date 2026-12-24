@@ -15,6 +15,8 @@ describe("built-in rules", () => {
 
   it("tells agents what No route to host means on a guarded runner and how to ask for an address (BOS-4438)", () => {
     expect(text).toContain(NO_ROUTE_TO_HOST);
+    // An address that is open can answer the same way when the machine is off or gone, so the rule must not blame the guard alone.
+    expect(text).toMatch(/the guard refused it or, if it is open, the machine is down/);
     expect(text).toContain(ASK_FOR_ADDRESS);
     expect(text).toMatch(/decision card/);
     expect(text).toMatch(/ssh opens what it reaches/);

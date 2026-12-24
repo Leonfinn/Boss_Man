@@ -1,9 +1,10 @@
 import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { checkSecretFormat, isInfiniteModel, normaliseSecret, parseEndsOn, secretHint, type SecretKind } from "@boss-man/shared";
+import { checkSecretFormat, isDaemonOnlySecret, isInfiniteModel, normaliseSecret, parseEndsOn, secretHint, type KeyAccess, type SecretKind } from "@boss-man/shared";
 import { decryptSecret, encryptSecret, type MasterKey } from "../crypto.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
-import { agents, companies, deploys, deployTargets, fundingSources, runs, secretAccessLog, secretGrantAgents, secretGrants, secrets } from "../db/schema.js";
+import { KIND_CREDENTIALS } from "./model-probe.js";
+import { agents, companies, deploys, deployTargets, fundingSources, mcpServers, runs, secretAccessLog, secretGrantAgents, secretGrants, secrets } from "../db/schema.js";
 
 /** A live check against the provider, e.g. a cheap authenticated call. */
 export type LiveValidator = (kind: SecretKind, value: string) => Promise<{ ok: boolean; message: string } | null>;
@@ -42,6 +43,20 @@ async function prepare(kind: SecretKind, raw: string, opts: { acceptUnusualForma
 /** Env names only the server may read, and the one purpose that may read them. Agent runs and runner jobs never get them. */
 const SERVER_ONLY_ENV_NAMES = new Set(["GITHUB_WATCH_TOKEN"]);
 const SERVER_ONLY_PURPOSES = new Set(["github_watch"]);
+
+const MODEL_LOGINS = new Set(Object.values(KIND_CREDENTIALS).flat());
+
+/**
+ * Who can use a key granted under this name, for the line under it in Settings → Secrets (BOS-4438). It follows what the runner
+ * does with the name: the git login never reaches a run (isDaemonOnlySecret), a tool server's login is left out of the agent
+ * program's environment (command-env.ts), unless the program needs that name as its own model login.
+ */
+export function keyAccess(envName: string, toolLogins: ReadonlySet<string | null>): KeyAccess {
+  if (SERVER_ONLY_ENV_NAMES.has(envName)) return "server";
+  if (isDaemonOnlySecret(envName)) return "runner";
+  if (toolLogins.has(envName) && !MODEL_LOGINS.has(envName)) return "toolServer";
+  return "commands";
+}
 
 /** Told which company grants changed (granted, revoked, re-valued or deleted with their secret), by env name. */
 export type GrantChangeListener = (change: { companyId: string; envName: string }) => void;
@@ -262,7 +277,9 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
         .where(eq(secretGrants.companyId, companyId))
         .orderBy(secretGrants.envName);
       const limited = await agentsByGrant(rows.map((r) => r.id));
-      return rows.map((r) => ({ ...r, agentIds: limited.get(r.id) ?? [] }));
+      const logins = await db.select({ env: mcpServers.secretEnv }).from(mcpServers).where(and(eq(mcpServers.companyId, companyId), isNotNull(mcpServers.secretEnv)));
+      const toolLogins = new Set(logins.map((l) => l.env));
+      return rows.map((r) => ({ ...r, agentIds: limited.get(r.id) ?? [], access: keyAccess(r.envName, toolLogins) }));
     },
 
     /** Limits a grant to these agents of its company; none means every agent. Refuses an unknown grant or an agent from another company. */

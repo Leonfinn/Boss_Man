@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { GUARD_OFF_LINE, RUNNER_ADDONS, type AddonReport } from "@boss-man/shared";
+import { FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION, GUARD_OFF_LINE, RUNNER_ADDONS, type AddonReport } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { copyMessage, copyText } from "../../clipboard";
 import { usePoll } from "../../hooks";
@@ -271,11 +271,9 @@ export function SafetyCards({ companyId, safety, connected, onChanged }: { compa
             <strong>This runner has no proven {f.name}.</strong> The {f.name} {f.what}. {f.note}{" "}
             {f.state.runWithout ? "You chose to run agents without it on this host." : "Agents are stopped until it works or you choose otherwise."}
           </p>
-          {f.feature === "guard" && (
-            <p style={{ fontSize: 14 }} data-testid="guard-choice-line">
-              {GUARD_OFF_LINE}
-            </p>
-          )}
+          <p style={{ fontSize: 14 }} data-testid={`${f.feature}-choice-line`}>
+            {f.feature === "guard" ? GUARD_OFF_LINE : `${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION}`}
+          </p>
           <p className="muted" style={{ fontSize: 13 }}>
             Your choice is kept for this host{safety.fingerprint ? ` (${safety.fingerprint})` : ""}; a new host or kernel asks again.
           </p>

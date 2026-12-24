@@ -152,6 +152,32 @@ describe("tool servers (MCP)", () => {
     expect(start.prompt).not.toContain("Extra tools on this run");
   });
 
+  it("says for each granted key who can really use it, so Settings doesn't claim a command can use the git login (BOS-4438)", async () => {
+    const c = (ctx = await setup());
+    await c.req("POST", `/api/companies/${c.company.id}/mcp-servers`, good);
+    // A tool server that takes a model's own login: the agent program still needs it, so commands can still read it.
+    await c.req("POST", `/api/companies/${c.company.id}/mcp-servers`, { name: "models", url: "http://192.168.1.50:30302/mcp", transport: "http", secretEnv: "OPENROUTER_API_KEY" });
+    const grants = `/api/companies/${c.company.id}/grants`;
+    for (const envName of ["GIT_TOKEN", "GITHUB_WATCH_TOKEN", "SCRAPLING_MCP_TOKEN", "OPENROUTER_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "NAS_KEY"]) {
+      const made = (await c.req("POST", "/api/secrets", { name: envName, kind: "generic", value: `${envName}-value` })).json() as { secret: { id: string } };
+      expect((await c.req("POST", `/api/secrets/${made.secret.id}/grants`, { companyId: c.company.id, envName })).statusCode).toBe(201);
+    }
+    const rows = (await c.req("GET", grants)).json() as Array<{ envName: string; access: string }>;
+    expect(Object.fromEntries(rows.map((r) => [r.envName, r.access]))).toEqual({
+      GIT_TOKEN: "runner",
+      GITHUB_WATCH_TOKEN: "server",
+      SCRAPLING_MCP_TOKEN: "toolServer",
+      OPENROUTER_API_KEY: "commands",
+      CLAUDE_CODE_OAUTH_TOKEN: "commands",
+      NAS_KEY: "commands",
+    });
+    // Another company's tool server changes nothing here: only this company's own list decides.
+    const { company: other } = (await c.req("POST", "/api/companies", { name: "Shop Co" })).json() as { company: { id: string } };
+    await c.req("POST", `/api/companies/${other.id}/mcp-servers`, { ...good, secretEnv: "NAS_KEY" });
+    const again = (await c.req("GET", grants)).json() as Array<{ envName: string; access: string }>;
+    expect(again.find((r) => r.envName === "NAS_KEY")?.access).toBe("commands");
+  });
+
   it("names in the prompt only the servers this agent gets, and says how to find and when to prefer them", async () => {
     const c = (ctx = await setup());
     await c.req("POST", `/api/companies/${c.company.id}/mcp-servers`, good);

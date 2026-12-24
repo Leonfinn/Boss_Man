@@ -871,14 +871,13 @@ export async function buildApp(opts: AppOptions) {
       launch.netguardConfig(),
       hostFacts.netguardEnv().catch(() => null),
       db
-        .select({ id: runnersTable.id })
+        .select({ companyId: runnersTable.companyId })
         .from(runnersTable)
         .where(sql`${runnersTable.sandbox}->'guard'->>'state' = 'absent'`)
-        .limit(1)
         .catch(() => []),
     ]);
     if (!launcher && !env) return null;
-    return netguardAllowReport({ launcher, env, ...(await launch.ownAllows()), guardUnavailable: unavailable.length > 0 });
+    return netguardAllowReport({ launcher, env, ...(await launch.ownAllows()), guardUnavailable: unavailable.map((r) => r.companyId) });
   };
   // BOS-3477: the merge line's "last one expected by" time against what really landed (merge-estimates.ts).
   const mergeEstimates = mergeEstimateService(db);

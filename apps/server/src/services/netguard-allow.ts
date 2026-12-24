@@ -56,8 +56,8 @@ export type NetguardAllowReport = {
   env: { lines: string[][]; reportedAt: string; envFound: boolean } | null;
   /** Plain-words warnings: a duplicate line, entries a duplicate hides, or a launcher that hasn't read .env since it changed. */
   warnings: string[];
-  /** True when a runner reports it cannot load the network guard, so an address added here changes nothing (BOS-4438). */
-  guardUnavailable: boolean;
+  /** The ids of the companies whose runner reports it has not proven the network guard, where an address added may change nothing (BOS-4438). */
+  guardUnavailable: string[];
 };
 
 const key = (e: string) => e.toLowerCase();
@@ -88,8 +88,8 @@ export function netguardAllowReport(input: {
   automatic?: AutomaticEntry[] | null;
   /** The owner's per-company extra addresses (BOS-3267). */
   extras?: ExtraEntry[];
-  /** A runner reports it cannot load the guard (BOS-4438). */
-  guardUnavailable?: boolean;
+  /** The companies whose runner reports its guard as not proven (BOS-4438). */
+  guardUnavailable?: string[];
 }): NetguardAllowReport {
   const extras = input.extras ?? [];
   const sets: [CoveredBy, Set<string>][] = [
@@ -137,5 +137,5 @@ export function netguardAllowReport(input: {
         return by;
       }, new Map<string, AutomaticEntry>()).values()].sort((a, b) => a.address.localeCompare(b.address) || (a.company ?? "").localeCompare(b.company ?? ""))
     : input.automatic ?? null;
-  return { mode: input.launcher?.mode ?? null, entries, lineCanGo: !!entries?.length && entries.every((e) => e.coveredBy.length > 0), automatic, extras, env: input.env, warnings, guardUnavailable: input.guardUnavailable ?? false };
+  return { mode: input.launcher?.mode ?? null, entries, lineCanGo: !!entries?.length && entries.every((e) => e.coveredBy.length > 0), automatic, extras, env: input.env, warnings, guardUnavailable: input.guardUnavailable ?? [] };
 }
