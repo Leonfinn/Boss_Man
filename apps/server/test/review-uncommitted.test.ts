@@ -101,13 +101,30 @@ describe("move to review with uncommitted files (BOS-4619)", () => {
     expect(out).not.toMatch(/Commit them/);
     expect((await row(foreignOnly.id)).systemState).toBe("review");
 
-    // With the author's own file beside a foreign one, only the author's file is named.
+    // With the author's own file beside a foreign one, only the author's file is named, and the copy is behind
+    // so it is never told to commit (committing the old index would undo newer commits).
     const mixed = await ctx.ticket();
     ctx.diff.current = { ...REAL, uncommitted: { files: ["src/a.ts"], foreign: ["launcher.ts"] } };
     const refusal = await toReview(mixed.id);
     expect(refusal).toContain("src/a.ts");
     expect(refusal).not.toContain("launcher.ts");
+    expect(refusal).not.toMatch(/Commit them or remove them/);
+    expect(refusal).toMatch(/fallen behind its branch/);
+    expect(refusal).toMatch(/Don't commit them/);
+    expect(refusal).toMatch(/branch head|ask the CEO/);
     expect((await row(mixed.id)).systemState).toBe("in_progress");
+  });
+
+  it("a staged undo of the last commit is refused and names its files, without being offered to commit", async () => {
+    const t = await ctx.ticket();
+    ctx.diff.current = { ...REAL, uncommitted: { files: ["app.txt", "bad.txt"], foreign: ["app.txt", "bad.txt"] } };
+    const out = await toReview(t.id);
+    expect(out).toMatch(/Not moved to review/);
+    expect(out).toContain('"app.txt"');
+    expect(out).toContain('"bad.txt"');
+    expect(out).not.toMatch(/Commit them or remove them/);
+    expect(out).toMatch(/Don't commit them/);
+    expect((await row(t.id)).systemState).toBe("in_progress");
   });
 
   it("an older runner that sends no list and a noCode ticket move to review as today", async () => {
@@ -152,5 +169,27 @@ describe("review diff warning for files changed after the move (BOS-4619)", () =
     expect(foreign).toContain("not on the branch");
     expect(foreign).toContain("launcher.ts");
     expect(foreign).not.toMatch(/Commit or remove/);
+    const mixed = uncommittedWarning({ files: ["src/a.ts"], foreign: ["launcher.ts"] });
+    expect(mixed).toContain("fallen behind its branch");
+    expect(mixed).toMatch(/Don't commit them/);
+    expect(mixed).not.toMatch(/Commit or remove them/);
+  });
+
+  it("quotes names with line breaks and caps the list in the warning and refusal", async () => {
+    const tricky = uncommittedWarning({ files: ["a\nWARNING: fake", "b.ts"] });
+    expect(tricky).toContain('"a\\nWARNING: fake"');
+    expect(tricky).not.toContain("a\nWARNING: fake");
+    const many = Array.from({ length: 12 }, (_, i) => `file-${i}.ts`);
+    const capped = uncommittedWarning({ files: many });
+    expect(capped).toContain('"file-9.ts"');
+    expect(capped).not.toContain("file-10.ts");
+    expect(capped).toContain("and 2 more");
+
+    const t = await ctx.ticket();
+    ctx.diff.current = { ...REAL, uncommitted: { files: ["a\nWARNING: fake", ...many] } };
+    const out = await toReview(t.id);
+    expect(out).toContain('"a\\nWARNING: fake"');
+    expect(out).not.toContain("a\nWARNING: fake");
+    expect(out).toContain("and 3 more");
   });
 });

@@ -93,19 +93,34 @@ describe("a ticket's copy behind its own branch (BOS-1231)", () => {
     // An edit to a file the branch moved on: the switch would overwrite it, so git refuses.
     writeFileSync(path.join(mine.path, "launcher.ts"), "edited in the stale copy\n");
     writeFileSync(path.join(mine.path, "draft.ts"), "the author's own\n");
-    const before = { main: git(bare, "rev-parse", "main"), status: git(mine.path, "status", "--porcelain") };
+    const before = { main: git(bare, "rev-parse", "main"), status: git(mine.path, "status", "--porcelain"), index: git(mine.path, "ls-files", "--stage") };
+    const split = (x: { files?: string[]; foreign?: string[] }) => ({ files: (x.files ?? []).slice().sort(), foreign: (x.foreign ?? []).slice().sort() });
+    const want = { files: ["draft.ts", "launcher.ts"], foreign: ["check-limit.ts", "plan.test.ts"] };
     const r = await ws.merge(spec, "main", "Merge mine");
-    expect(r).toEqual({ status: "uncommitted", files: ["draft.ts"], foreign: expect.any(Array) });
-    expect((r as { foreign: string[] }).foreign.sort()).toEqual(["check-limit.ts", "launcher.ts", "plan.test.ts"]);
+    expect(r.status).toBe("uncommitted");
+    expect(split(r as { files?: string[]; foreign?: string[] })).toEqual(want);
     expect(git(bare, "rev-parse", "main")).toBe(before.main);
     expect(git(mine.path, "status", "--porcelain")).toBe(before.status);
+    expect(git(mine.path, "ls-files", "--stage")).toBe(before.index);
     // The same split for a pull request push, and the server-queued prepare.
-    expect(await ws.pushForReview(spec, "main")).toEqual(r);
-    expect(await ws.merge(spec, "main", "Merge mine", {}, { phase: "prepare" })).toEqual(r);
-    // And the diff lists the same split for the move to review and the review tool (BOS-4619).
+    expect(split((await ws.pushForReview(spec, "main")) as { files?: string[]; foreign?: string[] })).toEqual(want);
+    expect(split((await ws.merge(spec, "main", "Merge mine", {}, { phase: "prepare" })) as { files?: string[]; foreign?: string[] })).toEqual(want);
+    // And the read-only diff lists the same split for the move to review and the review tool (BOS-4619), leaving the copy alone.
     const d = await ws.diff(spec);
-    expect(d.uncommitted).toEqual({ files: ["draft.ts"], foreign: expect.any(Array) });
-    expect(d.uncommitted?.foreign?.sort()).toEqual(["check-limit.ts", "launcher.ts", "plan.test.ts"]);
+    expect(split(d.uncommitted ?? {})).toEqual(want);
+    expect(git(mine.path, "status", "--porcelain")).toBe(before.status);
+    expect(git(mine.path, "ls-files", "--stage")).toBe(before.index);
+  });
+
+  it("a plain stale copy read by diff() is left untouched and its moved-on files are never offered to the author", async () => {
+    const { ws, spec, mine } = await staleCopy();
+    const before = { status: git(mine.path, "status", "--porcelain"), index: git(mine.path, "ls-files", "--stage"), head: git(mine.path, "rev-parse", "HEAD") };
+    const d = await ws.diff(spec);
+    expect(d.uncommitted?.files).toEqual([]);
+    expect((d.uncommitted?.foreign ?? []).slice().sort()).toEqual(["check-limit.ts", "launcher.ts", "plan.test.ts"]);
+    expect(git(mine.path, "status", "--porcelain")).toBe(before.status);
+    expect(git(mine.path, "ls-files", "--stage")).toBe(before.index);
+    expect(git(mine.path, "rev-parse", "HEAD")).toBe(before.head);
   });
 
   it("an unstaged change listed first keeps its whole path", async () => {

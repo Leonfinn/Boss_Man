@@ -1028,6 +1028,45 @@ export class Workspaces {
       .map((e) => (e[2] === " " ? e.slice(3) : e.slice(2)));
   }
 
+  /** `git status` without taking the copy's index lock, so a read can't block an author's `git add`. */
+  private async statusReadOnly(repo: string, dir: string): Promise<string[]> {
+    return Workspaces.statusPaths(
+      await this.git(["--no-optional-locks", "status", "--porcelain", "-z", "--no-renames"], { cwd: dir, repo, env: { GIT_OPTIONAL_LOCKS: "0" } }),
+    );
+  }
+
+  /** Whether the working copy of `file` still has exactly the content it has in `commit`. */
+  private async sameAsCommit(repo: string, dir: string, commit: string, file: string): Promise<boolean> {
+    return (await this.gitCode(["diff", "--quiet", "--no-ext-diff", "--no-textconv", commit, "--", `:(literal)${file}`], { cwd: dir, repo })).code === 0;
+  }
+
+  /**
+   * Splits the copy's status files when its index is still an older commit `behind`: a moved-on file whose working
+   * content still equals `behind` differs only because the branch moved, so it is `foreign` (BOS-1231). A moved-on file
+   * the author has edited is theirs. When `behind` is HEAD's own parent, a stale copy and a staged undo of HEAD have
+   * exactly the same index and files, so the file is named as both: the move to review refuses it, and it is never
+   * offered to commit as if the copy had simply fallen behind.
+   */
+  private async classifyBehind(repo: string, dir: string, files: string[], behind: string, ambiguous: boolean): Promise<Uncommitted> {
+    const movedOn = new Set((await this.git(["diff", "--name-only", "--no-renames", "-z", behind, "HEAD"], { cwd: dir, repo })).split("\0").filter(Boolean));
+    const author: string[] = [];
+    const foreign: string[] = [];
+    for (const f of files) {
+      if (!movedOn.has(f)) author.push(f);
+      else if (!(await this.sameAsCommit(repo, dir, behind, f))) author.push(f);
+      else if (ambiguous) {
+        author.push(f);
+        foreign.push(f);
+      } else foreign.push(f);
+    }
+    return { status: "uncommitted", files: author, ...(foreign.length ? { foreign } : {}) };
+  }
+
+  /** The first parent of HEAD, or null for a root commit. */
+  private async firstParent(repo: string, dir: string): Promise<string | null> {
+    return (await this.git(["log", "-1", "--format=%P", "HEAD"], { cwd: dir, repo })).split(" ").filter(Boolean)[0] ?? null;
+  }
+
   /**
    * What in the ticket's copy isn't on its branch, or null when nothing is (BOS-1231). Callers hold the repo lock.
    *
@@ -1046,26 +1085,51 @@ export class Workspaces {
    * The ticket's own commits made elsewhere count as moved-on too: their content is on the branch already.
    */
   private async uncommitted(repo: string, dir: string): Promise<Uncommitted | null> {
-    const status = async () => Workspaces.statusPaths(await this.git(["status", "--porcelain", "-z", "--no-renames"], { cwd: dir, repo }));
-    const files = await status();
+    const files = await this.statusReadOnly(repo, dir);
     if (!files.length) return null;
     const behind = await this.staleAt(repo, dir);
     if (!behind) return { status: "uncommitted", files };
+    // A staged undo of HEAD's last commit has this same index and files. Never move the copy up for that shape (the
+    // switch would silently drop the undo); classify it read-only and leave the author to sort it out.
+    if (behind === (await this.firstParent(repo, dir))) return this.classifyBehind(repo, dir, files, behind, true);
     const moved = await this.gitCode(["read-tree", "-m", "-u", behind, "HEAD"], { cwd: dir, repo });
     if (moved.code === 0) {
       console.warn(`[runner] ticket copy ${dir} was behind its own branch (at ${behind.slice(0, 8)}); moved it to the branch head (BOS-1231)`);
-      const left = await status();
+      const left = await this.statusReadOnly(repo, dir);
       return left.length ? { status: "uncommitted", files: left } : null;
     }
-    const movedOn = new Set((await this.git(["diff", "--name-only", "--no-renames", "-z", behind, "HEAD"], { cwd: dir, repo })).split("\0").filter(Boolean));
-    const foreign = files.filter((f) => movedOn.has(f));
-    return { status: "uncommitted", files: files.filter((f) => !movedOn.has(f)), foreign };
+    return this.classifyBehind(repo, dir, files, behind, false);
+  }
+
+  /**
+   * BOS-4619: the same classification as uncommitted(), without moving the copy or touching its index, for diff().
+   * A diff runs at any time, including while the author works, so it is strictly read-only: status takes no index lock,
+   * write-tree runs on a copy of the index, and no read-tree -u ever runs here.
+   */
+  private async uncommittedReadOnly(repo: string, dir: string): Promise<Uncommitted | null> {
+    const files = await this.statusReadOnly(repo, dir);
+    if (!files.length) return null;
+    const behind = await this.staleAt(repo, dir);
+    if (!behind) return { status: "uncommitted", files };
+    return this.classifyBehind(repo, dir, files, behind, behind === (await this.firstParent(repo, dir)));
   }
 
   /** The older commit on the branch's first-parent line whose tree the copy's index still is, or null (BOS-1231). */
   private async staleAt(repo: string, dir: string): Promise<string | null> {
-    // write-tree only adds tree objects; it fails with unmerged entries, which is never a stale copy.
-    const index = await this.gitCode(["write-tree"], { cwd: dir, repo });
+    // write-tree runs on a copy of the index, never the live one: it only adds tree objects, but must not take
+    // index.lock while an author's `git add` or commit runs. It fails with unmerged entries, never a stale copy.
+    const live = path.join(dir, ".git", "index");
+    if (!existsSync(live)) return null;
+    const scratch = this.scratch(`${path.basename(dir)}.index`);
+    let index: { code: number; stdout: string };
+    try {
+      const copy = path.join(scratch, "index");
+      copyFileSync(live, copy);
+      const r = await this.gitCode(["write-tree"], { cwd: dir, repo, env: { GIT_INDEX_FILE: copy, GIT_OPTIONAL_LOCKS: "0" } });
+      index = { code: r.code, stdout: r.stdout };
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
     if (index.code !== 0 || !index.stdout) return null;
     const line = await this.git(["log", "--first-parent", "--max-count=2000", "--format=%H %T", "HEAD"], { cwd: dir, repo });
     const [head, ...older] = line.split("\n").map((l) => l.split(" "));
@@ -1246,8 +1310,8 @@ export class Workspaces {
           unsynced = `commit ${head.slice(0, 12)} isn't in the runner's shared repo: ${why}`;
         }
       }
-      // BOS-4619: the same rule the merge uses, so the review gate and the merge never disagree on what is uncommitted.
-      const dirty = await this.uncommitted(repo, dir);
+      // BOS-4619: the merge's rule, read-only: diff() must never move the author's copy or touch its index/files.
+      const dirty = await this.uncommittedReadOnly(repo, dir);
       return { ...(await this.reviewBase(repo, dir, head, recorded, baseRef, secrets)), unsynced, dirty };
     });
     // The tree is read from the same commit as head, before the slow steps: a commit landing

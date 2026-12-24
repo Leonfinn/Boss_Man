@@ -20,6 +20,7 @@ import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
 import { conflictNote } from "./merge-line-conflicts.js";
 import { openHold } from "./review-holds.js";
+import { quoteFileList } from "./review-diff-page.js";
 import { ReviewError, ReviewHeldError, SignoffPendingError, when, type HoldInput } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -154,8 +155,12 @@ export async function uncommittedRefusal(this: ReviewSelf, ctx: ReviewCtx, ticke
   if (!repoUrl || t.noCode || !t.branch) return null;
   const d = await this.diff(ticketId, companyId).catch(() => null);
   const files = d?.uncommitted?.files ?? [];
+  const foreign = d?.uncommitted?.foreign ?? [];
   if (!files.length) return null;
-  return `Not moved to review: these files in the ticket's copy aren't on its branch because they aren't committed: ${files.join(", ")}. Commit them or remove them, then move the ticket to review again.`;
+  if (foreign.length) {
+    return `Not moved to review: the ticket's copy has fallen behind its branch (its index is at an older commit), and these files in it aren't on its branch: ${quoteFileList(files)}. Don't commit them: committing would undo newer commits on the branch. Get the copy back to its branch head (or ask the CEO if you're unsure how), then move the ticket to review again.`;
+  }
+  return `Not moved to review: these files in the ticket's copy aren't on its branch because they aren't committed: ${quoteFileList(files)}. Commit them or remove them, then move the ticket to review again.`;
 }
 
 /** One file of a ticket's work, from the runner that holds its repo (R77). */

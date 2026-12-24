@@ -5,6 +5,13 @@ import type { UncommittedFiles } from "@boss-man/shared";
 
 export const DIFF_PAGE_CHARS = 60_000;
 
+/** Quotes file names for a warning or refusal so a newline can't start a line of its own, and caps the list. */
+export function quoteFileList(files: string[], max = 10): string {
+  const shown = files.slice(0, max).map((f) => JSON.stringify(f));
+  const rest = files.length - shown.length;
+  return rest > 0 ? `${shown.join(", ")} and ${rest} more` : shown.join(", ");
+}
+
 /**
  * BOS-4619: the warning that heads a review diff when the ticket's copy has files that aren't on its branch. The diff
  * includes them, so without this a reviewer would read uncommitted code as if it were on the branch. Empty when clean,
@@ -15,8 +22,15 @@ export function uncommittedWarning(uncommitted: UncommittedFiles | undefined): s
   const files = uncommitted.files ?? [];
   const foreign = uncommitted.foreign ?? [];
   const parts: string[] = [];
-  if (files.length) parts.push(`WARNING: these files in the ticket's copy are not on the branch (uncommitted changes): ${files.join(", ")}. The diff below includes them; don't approve code that isn't committed. Commit or remove them, then move the ticket to review again.`);
-  if (foreign.length) parts.push(`WARNING: these files in the ticket's copy are not on the branch (the copy fell behind its branch): ${foreign.join(", ")}. They aren't this ticket's work.`);
+  if (files.length) {
+    if (foreign.length) {
+      parts.push(`WARNING: the ticket's copy has fallen behind its branch (its index is at an older commit), and these files in it are not on the branch: ${quoteFileList(files)}. The diff below includes them; don't approve code that isn't committed. Don't commit them: committing would undo newer commits on the branch. Get the copy back to its branch head (or ask the CEO if you're unsure how), then move the ticket to review again.`);
+    } else {
+      parts.push(`WARNING: these files in the ticket's copy are not on the branch (uncommitted changes): ${quoteFileList(files)}. The diff below includes them; don't approve code that isn't committed. Commit or remove them, then move the ticket to review again.`);
+    }
+  }
+  const otherForeign = foreign.filter((f) => !files.includes(f));
+  if (otherForeign.length) parts.push(`WARNING: these files in the ticket's copy are not on the branch (the copy fell behind its branch): ${quoteFileList(otherForeign)}. They aren't this ticket's work.`);
   return parts.length ? `${parts.join("\n\n")}\n\n` : "";
 }
 

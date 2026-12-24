@@ -617,7 +617,11 @@ export type WorkerMessage = z.infer<typeof WorkerMessage>;
 export const WorkerCommand = z.discriminatedUnion("type", [CheckRunCommand, CheckCancelCommand, CheckAckCommand]);
 export type WorkerCommand = z.infer<typeof WorkerCommand>;
 
-/** The ticket's copy holds changes its branch doesn't: `files` are the author's to commit, `foreign` (BOS-1231) are not. */
+/**
+ * The ticket's copy holds changes its branch doesn't: `files` are the author's to commit, `foreign` (BOS-1231) are not.
+ * BOS-4619: when the behind commit is HEAD's parent, a staged undo looks exactly like a copy one commit behind, so its
+ * files appear in both lists: refused as uncommitted, and never offered to commit as foreign.
+ */
 export type UncommittedFiles = { files: string[]; foreign?: string[] };
 
 /** What a ticket changed against its base (R39). */
