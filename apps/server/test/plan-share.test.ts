@@ -3,11 +3,13 @@
 // Every time is counted back from now, so no date is fixed here.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, gt, gte, notExists, sql, type SQL } from "drizzle-orm";
+import { shareLending } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, costEvents, engagements, quotaSamples, runs } from "../src/db/schema.js";
 import { planShareAccuracy, uncostedRuns, weeklyShares, type WeeklyShare } from "../src/services/plan-share.js";
+import { servedBy } from "../src/services/served-account.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -27,7 +29,7 @@ async function setup() {
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, workspaceRoot: "/ws" });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const source = async (name: string, provider = "anthropic", kind = "subscription") => ({ provider, ...((await req("POST", "/api/funding-sources", { name, kind, provider })).json() as { id: string }) });
   const company = async (name: string) => ((await req("POST", "/api/companies", { name })).json() as { company: { id: string } }).company.id;
   const agent = async (companyId: string, name: string, paidFrom: string) => {
@@ -100,6 +102,51 @@ describe("each company's part of the weekly reading (BOS-4674)", () => {
     expect(Math.abs(got.Acme! - got.Cedar!)).toBeLessThanOrEqual(0.1);
   });
 
+  it("puts the saved shares and the hourly stretches on the card's status, so the page and the hold read shareLending on one set of figures (BOS-4677)", async () => {
+    const c = (ctx = await setup());
+    const max = await c.source("Claude Max");
+    const [a, b] = [await c.company("Acme"), await c.company("Birch")];
+    const [ada, ben] = [await c.agent(a, "Ada", max.id), await c.agent(b, "Ben", max.id)];
+    await c.run({ on: max.id, co: a, agent: ada, hoursAgo: 20, usd: 60 });
+    await c.run({ on: max.id, co: b, agent: ben, hoursAgo: 10, usd: 20 });
+    await c.reading(max.id, 40, 0.1);
+    const saved = await c.req("PUT", `/api/funding-sources/${max.id}/shares`, {
+      shares: [
+        { companyId: a, percent: 50 },
+        { companyId: b, percent: 40 },
+      ],
+      lending: true,
+    });
+    expect(saved.statusCode).toBe(200);
+    const s = (await c.req("GET", `/api/funding-sources/${max.id}/status?tz=UTC`)).json() as {
+      shares: { lending: boolean; total: number; shares: Array<{ companyId: string; percent: number }>; noShare: Array<{ companyId: string }> };
+      weeklyShares: WeeklyShare[];
+    };
+    expect(s.shares).toEqual({
+      lending: true,
+      total: 90,
+      shares: [
+        { companyId: a, name: "Acme", percent: 50 },
+        { companyId: b, name: "Birch", percent: 40 },
+      ],
+      noShare: [],
+    });
+    const w = s.weeklyShares[0]!;
+    expect(w.steps?.length).toBeGreaterThan(0);
+    expect(w.weekLeft).toBeGreaterThan(0);
+    expect(w.weekEndsAt).toBe(w.resetsAt);
+    const stepTotal = (w.steps ?? []).reduce((n, st) => n + Object.values(st.used).reduce((x, y) => x + y, 0) + (st.outside ?? 0), 0);
+    expect(stepTotal).toBeCloseTo(w.total / 10, 1);
+    const standing = shareLending({ holdAt: 95, lending: true, shares: { [a]: 50, [b]: 40 }, companies: [a, b], steps: w.steps ?? [], weekLeft: w.weekLeft ?? 0 });
+    expect(standing.companies[a]!.used).toBeCloseTo(30, 0);
+    expect(standing.companies[b]!.used).toBeCloseTo(10, 0);
+    expect(standing.companies[a]!.line).toBeCloseTo(47.5, 3);
+    expect(standing.companies[b]!.kept).toBeGreaterThan(0);
+    // The card takes the row figures and "held" from the hold's own rule (BOS-4676), not from its own sum.
+    expect(w.standing?.[a]).toMatchObject({ used: 30, line: 47.5, mayStart: true, held: null, inside: true });
+    expect(w.standing?.[b]).toMatchObject({ used: 10, mayStart: true, held: null, inside: true });
+  });
+
   it("moves an old reading forward by the runs since, and starts everyone again after the weekly reset with nobody doing anything", async () => {
     const c = (ctx = await setup());
     const max = await c.source("Claude Max");
@@ -130,8 +177,15 @@ describe("each company's part of the weekly reading (BOS-4674)", () => {
     await c.reading(max.id, 30, 0.1);
     const before = (await c.status(max.id)).weeklyShares;
     const again = await buildApp({ db: c.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, workspaceRoot: "/ws" });
+    // The clock moves a few milliseconds between the two reads, so compare the time left to a ten-thousandth, not to the millisecond.
+    const rounded = (list: WeeklyShare[]) =>
+      list.map((w) => ({
+        ...w,
+        ...(w.weekLeft === undefined ? {} : { weekLeft: Math.round(w.weekLeft * 1e4) }),
+        ...(w.steps ? { steps: w.steps.map((st) => ({ ...st, weekLeft: Math.round(st.weekLeft * 1e4) })) } : {}),
+      }));
     try {
-      expect(await weeklyShares(c.db, max, new Date())).toEqual(before);
+      expect(rounded(await weeklyShares(c.db, max, new Date()))).toEqual(rounded(before));
     } finally {
       await again.app.close();
     }
@@ -217,6 +271,75 @@ describe("on a busy or failing database (BOS-4674)", () => {
       expect((await query).reduce((n, r) => n + Number(r.input), 0)).toBe(600);
     } finally {
       await c.db.execute(sql`reset work_mem`); // the test database's one connection is kept for the next test
+    }
+  });
+
+  it("finds the same runs as the query it replaced, whichever account, booking or time a run has (BOS-4698)", async () => {
+    const c = (ctx = await setup());
+    const [mine, other] = [await c.source("Claude Max"), await c.source("Claude Max 2")];
+    const a = await c.company("Acme");
+    const ada = await c.agent(a, "Ada", mine.id);
+    const [since, now] = [ago(30 * 24), NOW];
+    const accounts = { mine: mine.id, other: other.id, none: null };
+    const bookings: Record<string, Array<{ on: string; usd: number; late?: boolean }>> = {
+      "no booking": [],
+      "zero on mine": [{ on: mine.id, usd: 0 }],
+      "zero on other": [{ on: other.id, usd: 0 }],
+      "zero on both": [{ on: mine.id, usd: 0 }, { on: other.id, usd: 0 }],
+      "cost on mine": [{ on: mine.id, usd: 1 }],
+      "cost on other": [{ on: other.id, usd: 1 }],
+      "zero on mine, cost on other": [{ on: mine.id, usd: 0 }, { on: other.id, usd: 1 }],
+      // A cost row from before the range the query reads is not seen, by either query.
+      "cost on mine, booked too early": [{ on: mine.id, usd: 1, late: true }],
+    };
+    // [started, ended] in hours ago; null: still running.
+    const times: Record<string, [number, number | null]> = {
+      recent: [20.2, 20],
+      "still running": [5, null],
+      "started before the range, ended in it": [30 * 24 + 2, 30 * 24 - 2],
+      "started over a day before the range": [32 * 24, 30 * 24 - 2],
+      "ended before the range": [30 * 24 + 3, 30 * 24 + 2],
+      "ends after now": [1, -1],
+    };
+    let n = 0;
+    for (const [account, fundingSourceId] of Object.entries(accounts))
+      for (const [booking, rows] of Object.entries(bookings))
+        for (const [time, [started, ended]] of Object.entries(times)) {
+          // The case's name goes in as the model, which the query groups by: each run comes back as a line of its own.
+          const model = `${account} / ${booking} / ${time}`;
+          const [run] = await c.db.insert(runs).values({ companyId: a, agentId: ada, fundingSourceId, model, startedAt: ago(started), endedAt: ended === null ? null : ago(ended), inputTokens: ++n, outputTokens: 2 * n, cachedReadTokens: 3 * n, cachedWriteTokens: 4 * n }).returning();
+          for (const b of rows) await c.db.insert(costEvents).values({ fundingSourceId: b.on, companyId: a, agentId: ada, runId: run!.id, model, costMicros: b.usd * 1e6, occurredAt: b.late ? ago(33 * 24) : ago(ended ?? started) });
+        }
+
+    // The query as it was before BOS-4698: every condition asked together.
+    const done = sql`coalesce(${runs.endedAt}, ${runs.startedAt})`;
+    const costed = c.db.select({ one: sql`1` }).from(costEvents).where(and(eq(costEvents.runId, runs.id), gt(costEvents.costMicros, 0), gte(costEvents.occurredAt, new Date(since.getTime() - 48 * HOUR))));
+    const before = (id: string) =>
+      c.db
+        .select({
+          at: sql<number>`(extract(epoch from max(${done})) * 1000)::float8`,
+          companyId: runs.companyId,
+          model: runs.model,
+          input: sql<number>`coalesce(sum(${runs.inputTokens}), 0)::float8`,
+          output: sql<number>`coalesce(sum(${runs.outputTokens}), 0)::float8`,
+          cacheRead: sql<number>`coalesce(sum(${runs.cachedReadTokens}), 0)::float8`,
+          cacheWrite: sql<number>`coalesce(sum(${runs.cachedWriteTokens}), 0)::float8`,
+        })
+        .from(runs)
+        .where(and(gte(runs.startedAt, new Date(since.getTime() - 24 * HOUR)), sql`${done} >= ${since.toISOString()}::timestamptz`, sql`${done} <= ${now.toISOString()}::timestamptz`, servedBy(id), notExists(costed)))
+        .groupBy(sql`date_bin('15 minutes', ${done}, 'epoch'::timestamptz)`, runs.companyId, runs.model);
+    const byCase = <T extends { model: string | null }>(rows: T[]) => [...rows].sort((x, y) => (x.model! < y.model! ? -1 : 1));
+
+    for (const id of [mine.id, other.id]) {
+      const got = byCase(await uncostedRuns(c.db, id, since, now));
+      expect(got).toEqual(byCase(await before(id)));
+      // Not two empty lists: three times are in range, and both kinds of run are found, its own and one known by its booking.
+      const found = got.map((r) => r.model);
+      const [own, booked] = id === mine.id ? ["mine", "zero on mine"] : ["other", "zero on other"];
+      expect(found).toContain(`${own} / no booking / still running`);
+      expect(found).toContain(`none / ${booked} / recent`);
+      expect(found).not.toContain("none / no booking / recent");
+      expect(new Set(found.map((m) => m!.split(" / ")[2]))).toEqual(new Set(["recent", "still running", "started before the range, ended in it"]));
     }
   });
 

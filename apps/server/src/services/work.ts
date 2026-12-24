@@ -132,6 +132,8 @@ type TicketPatch = {
   reviewRound?: "new" | "keep";
   /** Why it moved, for the one history line (the owner's move says "Owner moved it to Done"). Defaults to the state note. */
   moveReason?: string;
+  /** Structured detail for the state history row (BOS-4636: Boss Man's own send-back mark). */
+  moveDetail?: Record<string, unknown>;
   /** Boss Man's own move (a review sent back, a landing): not an agent starting work, so the start check (BOS-254) does not apply. */
   internal?: boolean;
   /** Write only if the ticket is still at this version (R81, BOS-897): checked in the UPDATE itself, so a change landing after the caller's read is not overwritten. */
@@ -944,7 +946,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (patch.milestoneId) await assertLinkInCompany("milestone", patch.milestoneId, t.companyId);
       if (patch.keyResultId) await assertLinkInCompany("keyResult", patch.keyResultId, t.companyId);
       if (patch.featureId) await assertFeatureInCompany(patch.featureId, t.companyId);
-      const { overLimit: _ignored, internal: _internal, reviewRound: _round, moveReason: _why, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
+      const { overLimit: _ignored, internal: _internal, reviewRound: _round, moveReason: _why, moveDetail: _detail, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
       const dest = patch.projectId && patch.projectId !== t.projectId ? await project(patch.projectId) : null;
       const kids = dest || newParent ? await db.select().from(tickets).where(eq(tickets.parentTicketId, t.id)) : [];
       if (dest) {
@@ -1041,6 +1043,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         expectedVersion: expected,
         outcome: patch.outcome,
         note: patch.moveReason ?? patch.stateNote,
+        detail: patch.moveDetail,
         // A move to another project keeps the state in that board's column and never stops at a limit.
         overLimit: patch.overLimit,
         internal: patch.internal,
