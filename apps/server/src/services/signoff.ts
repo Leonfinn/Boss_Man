@@ -8,10 +8,12 @@ import { RISK_TIERS, riskOf, ruleFor, type RiskTier } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, projects, reviewHolds, reviewRequests, ticketDependencies, ticketReviews, tickets } from "../db/schema.js";
 import { APPROVE_MERGE, APPROVE_WORK, SIGNOFF_SEND_BACK, signoffWords, supersedeSignoffs } from "./decisions.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { evaluate, hasInconsistentApprovedHeads, latestRows } from "./review-kinds.js";
 import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
+import { TRIAL_STEP_BUDGET_MS, trialWithin, type TrialRunners } from "./trial-clash.js";
 import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
@@ -177,6 +179,7 @@ export async function signoffHistory(db: Db, ticketId: string, limit = 5): Promi
 export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string; reviewerAgentId: string | null; head?: string | null; /** How many files the branch changes at that head (BOS-1236); kept on the card so listing it needs no runner call. */ files?: number; earlier?: SignedOff | null; /** Why this replaces an earlier card for older code (BOS-734). */ changed?: string; /** Why the owner has to approve this one whatever its risk (BOS-1094), e.g. it changes scripts/check-all.sh. */ because?: string; /** A real conflict with a branch ahead in the merge line (BOS-1411): one line on the card, never a hold. */ conflictsBecause?: string; /** BOS-2582: the whole question, for a ticket no agent can review (the default says a reviewer approved it). */ question?: string; /** BOS-2582: what closes the card, when it isn't "the ticket stops waiting on a sign-off". */ clearWhen?: Array<{ kind: string; [k: string]: unknown }>; /** BOS-4017: the approve/send-back words; the default promises a merge. */ options?: string[] }): Promise<string> {
   const earlier = o.earlier ? `\n\nYou approved an earlier version (${o.earlier.head.slice(0, 8)}) on ${hhmm(new Date(o.earlier.at))}; the code has changed since.` : o.changed ? `\n\nThis replaces an earlier card: since then the branch changed (${o.changed}).` : "";
   const conflict = o.conflictsBecause ? `\n\n${o.conflictsBecause}` : "";
+  const deferred: Array<{ id: string; companyId: string; note: string }> = [];
   // BOS-4017: when the caller gives no wording of its own, a project with no code repo has nothing to merge, so the
   // default "Merge ..." question and "Approve and merge" option become "Approve this work? ..." and "Approve". Every
   // caller that raises the card by default path (a reviewer's approval under the owner-signoff policy, a lost card the
@@ -186,9 +189,9 @@ export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string;
   const question = o.question ?? (words && words.noRepo
     ? `${words.question(t.title)} ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`
     : `Merge "${t.title}"? ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`);
-  return db.transaction(async (txn) => {
+  const id = await db.transaction(async (txn) => {
     const tx = txn as unknown as Db;
-    await supersedeSignoffs(tx, t.id, { by: "system", note: "Replaced by a newer sign-off card after a new review round.", at: new Date().toISOString() });
+    await supersedeSignoffs(tx, t.id, { by: "system", note: "Replaced by a newer sign-off card after a new review round.", at: new Date().toISOString() }, deferred);
     const [d] = await tx
       .insert(decisions)
       .values({
@@ -206,6 +209,8 @@ export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string;
     await addTicketDependency(tx, { companyId: t.companyId, blockedTicketId: t.id, blockerDecisionId: d!.id, actor: { type: "system" } });
     return d!.id;
   });
+  for (const c of deferred) await notifyCeoPlansCardClosed(db, c.companyId, c.id, { how: "closed by Boss Man", detail: c.note });
+  return id;
 }
 
 /**
@@ -270,12 +275,16 @@ async function closeExtraCards(db: Db, ticketId: string) {
     .orderBy(desc(decisions.createdAt));
   for (const extra of open.slice(1)) {
     const at = new Date().toISOString();
+    const note = "A second sign-off card for the same ticket; the newer one stays open.";
     const [done] = await db
       .update(decisions)
-      .set({ status: "withdrawn", answeredAt: new Date(at), dedupeKey: null, context: mergeContext({ withdrawn: { by: "system", note: "A second sign-off card for the same ticket; the newer one stays open.", at } }) })
+      .set({ status: "withdrawn", answeredAt: new Date(at), dedupeKey: null, context: mergeContext({ withdrawn: { by: "system", note, at } }) })
       .where(and(eq(decisions.id, extra.id), eq(decisions.status, "open")))
-      .returning({ id: decisions.id });
-    if (done) await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, extra.id));
+      .returning({ id: decisions.id, companyId: decisions.companyId });
+    if (done) {
+      await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, extra.id));
+      await notifyCeoPlansCardClosed(db, done.companyId, done.id, { how: "closed by Boss Man", detail: note });
+    }
   }
 }
 
@@ -384,7 +393,7 @@ export function ownerReviewsPhrase(kinds: string[]): string | null {
  * 10-minute grace, so the moment between a move to review and its reviews opening raises nothing. The card closes when
  * the ticket leaves review. Returns the card's id, or null when none was needed.
  */
-export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new Date(), headOf?: (ticketId: string) => Promise<string | null>): Promise<string | null> {
+export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new Date(), headOf?: (ticketId: string) => Promise<string | null>, trial?: TrialRunners): Promise<string | null> {
   // BOS-3884: held before review (same files) has no review open on purpose, like "Being checked": not the owner's.
   if (t.systemState !== "review" || t.checkHoldAt || t.reviewHeldAt) return null;
   if (await openSignoffCard(db, t.id)) return null;
@@ -415,7 +424,7 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
     if (open || (await derivedSignoff(db, t)).state === "waiting") return null;
     // BOS-3893: no review is open, so the same-files hold (which runs just before reviews open) may still be due: run it before
     // any card. A ticket it parks in Blocked needs no owner card.
-    if ((await overlapHold(db, t.id, { now: () => now })).held) return null;
+    if ((await overlapHold(db, t.id, { now: () => now, trial })).held) return null;
   }
   // The runner is asked for the head only now, for a ticket that really gets a card, so the card follows the head rules.
   const head = headOf ? await headOf(t.id).catch(() => null) : null;
@@ -441,15 +450,20 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
 }
 
 /** BOS-2582 sweep: every ticket in review that no agent can review gets its card, once. Paused companies are left alone. */
-export async function sweepNoReviewerCards(db: Db, tellCeo?: (companyId: string, note: string) => Promise<unknown>, headOf?: (ticketId: string) => Promise<string | null>): Promise<number> {
+export async function sweepNoReviewerCards(db: Db, tellCeo?: (companyId: string, note: string) => Promise<unknown>, headOf?: (ticketId: string) => Promise<string | null>, trial?: TrialRunners): Promise<number> {
   const rows = await db
     .select({ t: tickets })
     .from(tickets)
     .innerJoin(companies, eq(companies.id, tickets.companyId))
     .where(and(eq(tickets.systemState, "review"), eq(companies.paused, false)));
   let raised = 0;
+  // BOS-4470: one time budget for every trial merge of the step, under the sweep's step limit. On its last fifth the rest
+  // waits for the next pass, so no trial is started with next to no time to answer. A trial that was given fair time and
+  // still got no answer holds nothing, and the ticket then gets its owner card as it would without a trial.
+  const within = trial && trialWithin(trial);
   for (const { t } of rows) {
-    const id = await restoreNoReviewerCard(db, t, new Date(), headOf);
+    if (within && within.left() < TRIAL_STEP_BUDGET_MS / 5) break;
+    const id = await restoreNoReviewerCard(db, t, new Date(), headOf, within);
     if (!id) continue;
     raised++;
     await tellCeo?.(t.companyId, `"${t.title}" (${t.id}) is in review and no agent can review it, so it waited on the owner with no card. Boss Man raised one (card ${id}); it is in the owner's Decisions. Nothing to do unless it stays unanswered.`).catch(() => undefined);

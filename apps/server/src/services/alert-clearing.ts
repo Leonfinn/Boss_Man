@@ -12,6 +12,7 @@ import { agents, decisions, features, fundingSources, reviewHolds, reviewRequest
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { signoffClearedReason } from "./signoff.js";
 import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
 import { runnerImageCommit } from "./runner-image.js";
@@ -34,6 +35,11 @@ import type { ActiveWait } from "./update-waits.js";
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
 export type ClearWhen =
   | { kind: "runActive"; runId: string }
+  /**
+   * A silent-run card (BOS-4652): the run ended, or posted on its ticket after the card was raised.
+   * Unlike runActive this ignores lastEventAt, so a busy run that still has not posted keeps its card.
+   */
+  | { kind: "runPostedOrEnded"; runId: string }
   | { kind: "agentRanOk"; agentId: string }
   | { kind: "ticketDone"; ticketId: string }
   | { kind: "ticketLeft"; ticketId: string; state: string }
@@ -97,6 +103,10 @@ export type ClearWhen =
   | { kind: "costRepairReleased"; companyId: string }
   /** The Google sign-in card (BOS-3379): agy on the company's runner (any runner, on an older card) says it is signed in again. */
   | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string }
+  /** The Google-agents-stopped card (BOS-4616): the company's runner starts agy again (or there is no Google source or runner any more). */
+  | { kind: "googleAgyStarts"; companyId: string }
+  /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
+  | { kind: "ceoCanAct"; companyId: string }
   /** The idle-slots alert's card (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
   | { kind: "idleSlotsGone"; companyId: string }
   /** The daily-backup card (BOS-2176): a new automatic backup was saved, so the newest is under 36 hours old. */
@@ -156,6 +166,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
     switch (c.kind) {
       case "runActive":
         if (typeof c.runId === "string") out.push({ kind: "runActive", runId: c.runId });
+        break;
+      case "runPostedOrEnded":
+        if (typeof c.runId === "string") out.push({ kind: "runPostedOrEnded", runId: c.runId });
         break;
       case "agentRanOk":
         if (typeof c.agentId === "string") out.push({ kind: "agentRanOk", agentId: c.agentId });
@@ -225,6 +238,12 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "googleSignedIn":
         if (typeof c.fundingSourceId === "string") out.push({ kind: "googleSignedIn", fundingSourceId: c.fundingSourceId, ...(typeof c.companyId === "string" ? { companyId: c.companyId } : {}) });
+        break;
+      case "googleAgyStarts":
+        if (typeof c.companyId === "string") out.push({ kind: "googleAgyStarts", companyId: c.companyId });
+        break;
+      case "ceoCanAct":
+        if (typeof c.companyId === "string") out.push({ kind: "ceoCanAct", companyId: c.companyId });
         break;
       case "idleSlotsGone":
         if (typeof c.companyId === "string") out.push({ kind: "idleSlotsGone", companyId: c.companyId });
@@ -333,6 +352,8 @@ export type AlertClearingDeps = {
   serverCalm?: (rule: "memory" | "freezes") => string | null;
   /** How many more work runs the company could start now (the scheduler's `freeSlots`). No longer read by the "nothing is running" card's closer (BOS-2358). */
   freeSlots?: (companyId: string) => Promise<number>;
+  /** BOS-4616: whether the company's CEO can act on a card now (google-stopped-card.ts stuckCeo); without it that condition never clears. */
+  ceoCanAct?: (companyId: string) => Promise<boolean>;
   /** BOS-2359: whether the ticket still holds a landing turn in the company; without it the landing-turn-late card stays open. */
   landingTurnHeld?: (companyId: string, ticketId: string) => Promise<boolean>;
   /** The commit this server was built from (BOSSMAN_COMMIT); without it a "server has commit" condition never clears. */
@@ -357,6 +378,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!r) return "the run is no longer on record";
         if (r.endedAt) return `the run ended${(r.outcome ?? "").match(/^(error:|lost:|interrupted)/) ? "" : " normally"} at ${hhmm(r.endedAt)}`;
         if (r.lastEventAt && r.lastEventAt.getTime() > card.createdAt.getTime()) return "the run is active again";
+        return null;
+      }
+      case "runPostedOrEnded": {
+        const [r] = await db.select({ endedAt: runs.endedAt, lastPostAt: runs.lastPostAt, outcome: runs.outcome }).from(runs).where(eq(runs.id, c.runId));
+        if (!r) return "the run is no longer on record";
+        if (r.endedAt) return `the run ended${(r.outcome ?? "").match(/^(error:|lost:|interrupted)/) ? "" : " normally"} at ${hhmm(r.endedAt)}`;
+        if (r.lastPostAt && r.lastPostAt.getTime() > card.createdAt.getTime()) return `the agent posted on the ticket at ${hhmm(r.lastPostAt)}`;
         return null;
       }
       case "agentRanOk": {
@@ -488,6 +516,15 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         }
         return s.state === "signed_in" ? "Google's agy on the runner is signed in again" : null;
       }
+      case "googleAgyStarts": {
+        const [s] = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
+        if (!s) return "the Google subscription was removed";
+        const [r] = await db.select({ stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, c.companyId));
+        if (!r) return "the company's runner was removed";
+        return r.stop ? null : "the company's runner no longer holds Google agents back";
+      }
+      case "ceoCanAct":
+        return (await deps.ceoCanAct?.(c.companyId)) ? "the CEO can work again and deals with it from here" : null;
       case "idleSlotsGone":
         return idleSlotsGoneReason(db, c.companyId, (deps.now ?? (() => new Date()))());
       case "sweepStepOk":
@@ -606,6 +643,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       // Named on that ticket's activity too, so the owner reads there that it's done.
       const ticketId = freed.find((f) => f.ticketId)?.ticketId;
       await record(db, { companyId: row.companyId, ...(ticketId ? { ticketId } : {}), kind: "decision_withdrawn", summary: `Boss Man closed "${done.question.slice(0, 120)}" by itself: ${note}`, at: t });
+      await notifyCeoPlansCardClosed(db, row.companyId, row.id, { how: "closed by Boss Man", detail: note });
     }
     return closed;
   }

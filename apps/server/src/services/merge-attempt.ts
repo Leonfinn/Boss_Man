@@ -33,6 +33,7 @@ import { redCovers } from "./main-rot.js";
 import { mergeRounds } from "./merge-rounds.js";
 import { recordTicketMerge } from "./ticket-merges.js";
 import { markRemergePending } from "./remerge-pending.js";
+import { sendBackDetail } from "./boss-man-moves.js";
 
 type TicketRepo = Awaited<ReturnType<ReviewCtx["ticketWithRepo"]>>;
 /**
@@ -158,7 +159,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // to In progress and the agent is woken as before.
   const sendBack = async (text: string, reason: string, what?: string, checkFailed?: string) => {
     const held = checkFailed ? await holdAtLimit(checkFailed) : null;
-    if (!held) await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+    // BOS-4636: record that Boss Man itself made this move and why, so the stuck-work ledger's backwards-move rule
+    // recognises every merge-gate send-back structurally (not by summary wording) and never raises a false alarm.
+    if (!held) await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true, moveReason: `Boss Man sent this back: ${reason}`, moveDetail: sendBackDetail(reason) });
     // BOS-3889: a priority ticket sent back only for a clash with main keeps its place in the line for up to 4 hours.
     await markRemergePending(db, ticketId, reason);
     const delivered = held ? "not woken now: its assignee is at the limit of In progress tickets, so it waits in Ready and the assignee is woken with it when a slot frees" : await tellAgent({ ...t, systemState: "in_progress" }, text, reason, causedByRunId);

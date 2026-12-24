@@ -31,7 +31,8 @@ import { promisify } from "node:util";
 import { createStepWatch, stepLimitMs } from "./check-clock.js";
 import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
-import type { SecretScanResult } from "@boss-man/shared";
+import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
+import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX } from "@boss-man/shared";
 import { GitConfigGuard, PlainGitError } from "./git-config-guard.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { CpuLanes, withCpuLane } from "./cpu-lanes.js";
@@ -39,6 +40,7 @@ import { checkMigrations, journalAt, journalProblems, rebaseMigrations } from ".
 import { carryVerdict, nameList } from "./merge-carry.js";
 import { trackCheckGroup, untrackCheckGroup } from "./cpu-sampler.js";
 import { checkSignoffCovers, type SignoffCover } from "./signoff-covers.js";
+import { storeEnv } from "./store.js";
 
 const run = promisify(execFile);
 
@@ -60,6 +62,8 @@ export const RUN_START_FETCH_TIMEOUT_MS = 60_000;
  * nothing saying it was git. The fetch runs in its own process group, so its transport helper goes with it too.
  */
 export const FETCH_TIMEOUT_MS = 60_000;
+/** A trial merge's fetch (BOS-4470): short, because the server's sweep step waits for the answer and can do without a newer main. */
+export const TRIAL_FETCH_TIMEOUT_MS = 10_000;
 
 /** Runs a command in its own process group, killed whole at the timeout; output kept to the last 4 KB. Never rejects on exit. */
 function runGroup(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ code: number | null; timedOut: boolean; output: string }> {
@@ -196,28 +200,37 @@ function copyProject(dir: string): string | null {
 }
 
 /**
- * Bytes on disk under a path, without following symlinks. A file with more than one hard link (pnpm's store links
- * every package file into each copy's node_modules) is counted once, like `du`: BOS-4189, a tickets folder that
- * really held 47 GB read 136 GB when every name was counted. `seen` carries the dev:ino pairs already counted:
- * pass one set to several calls and a shared file is counted in the first call that meets it (the copy that
- * "carries" it) and not again in the others, so the calls add up to the real use. Without it each call counts
- * on its own. The ids are bigint, so a large inode number is never rounded into another file's.
+ * Bytes on disk under a path, without following symlinks, and without counting a hard-linked file more than once
+ * (BOS-3938, BOS-4189). pnpm hard-links every installed package file from the shared store into each checkout, so
+ * one file used by 170 checkouts is 170 names for one block run. Adding up every name reported ~1 GB per ticket
+ * and 152 GB in all. The ids are bigint, so a large inode number is never rounded into another file's.
+ *
+ * Each file counts once however many of its names are under `target`, like `du`. Pass a `Set<string>` (or `{ seen }`)
+ * to share one count across several calls: a shared file is counted in the first call that meets it and not again in
+ * the others, so the calls add up to the real use. housekeeping() walks the pnpm stores first with one shared set, so
+ * a ticket's figure then leaves out the package files the store holds (what freeing the copy would give back).
  */
-export async function diskUsage(target: string, seen: Set<string> = new Set()): Promise<number> {
+export async function diskUsage(target: string, seenOrOpts?: Set<string> | { seen?: Set<string> }): Promise<number> {
+  const opts = seenOrOpts instanceof Set ? { seen: seenOrOpts } : (seenOrOpts ?? {});
   let total = 0;
+  const seen = opts.seen ?? new Set<string>();
   const walk = async (p: string): Promise<void> => {
     const st = await lstat(p, { bigint: true }).catch(() => null);
     if (!st) return;
-    if (!st.isDirectory() && st.nlink > 1n) {
-      const id = `${st.dev}:${st.ino}`;
-      if (seen.has(id)) return;
-      seen.add(id);
-    }
     // Allocated blocks where the platform reports them, so sparse files aren't overcounted.
-    total += typeof st.blocks === "bigint" ? Number(st.blocks) * 512 : Number(st.size);
-    if (!st.isDirectory()) return;
-    const names = await readdir(p).catch(() => [] as string[]);
-    for (const n of names) await walk(path.join(p, n));
+    const bytes = typeof st.blocks === "bigint" ? Number(st.blocks) * 512 : Number(st.size);
+    if (st.isDirectory()) {
+      total += bytes;
+      const entries = await readdir(p).catch(() => [] as string[]);
+      for (const n of entries) await walk(path.join(p, n));
+      return;
+    }
+    if (st.nlink > 1n && st.ino > 0n) {
+      const key = `${st.dev}:${st.ino}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+    }
+    total += bytes;
   };
   await walk(target);
   return total;
@@ -386,6 +399,12 @@ export class Workspaces {
   /** How long every other upstream fetch may take (BOS-893); see FETCH_TIMEOUT_MS. */
   fetchTimeoutMs = FETCH_TIMEOUT_MS;
 
+  /** How long one workspace.trialMerge call may keep starting items under the repo lock (BOS-4470); tests shorten it. */
+  trialBudgetMs = TRIAL_MERGE_BUDGET_MS;
+
+  /** When each shared repo last fetched, or a trial merge last tried to, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
+  private lastFetchAt = new Map<string, number>();
+
   /**
    * Where a fenced merge check lives (BOS-323), set at start-up when the runner can fence: its own
    * home, shared by every fenced check (caches, harness state), and the pnpm store it installs from.
@@ -489,6 +508,7 @@ export class Workspaces {
    */
   private async fetchOrigin(repo: string, auth: Record<string, string>, timeoutMs: number, tags = false) {
     await this.git(["fetch", "--quiet", "--prune", await this.remoteUrl(repo), "+refs/heads/*:refs/remotes/origin/*", ...(tags ? ["+refs/tags/*:refs/tags/*"] : [])], { cwd: repo, env: auth, timeoutMs });
+    this.lastFetchAt.set(repo, Date.now());
     // Every fetch keeps the agents' view current; a failure there never fails the caller (a merge, a check).
     await this.writeOriginView(repo).catch((err: unknown) => console.warn(`[runner] couldn't update ${repo}'s origin view (BOS-853): ${firstLine(err)}`));
   }
@@ -1076,10 +1096,17 @@ export class Workspaces {
   /**
    * Frees the ticket's copy. Uncommitted work, tracked or not, is saved as a patch first and put
    * back the next time the ticket's workspace is made. The branch and its commits stay.
+   * `keepScratch` (BOS-3938): a merged ticket still being watched. Its scratch folder is not dropped 6 hours after the
+   * release, as a finished ticket's is: a marker keeps it until a week without a write, like a ticket's that is still open.
    */
-  async release(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<{ savedPatch: boolean }> {
+  async release(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, opts: { keepScratch?: boolean } = {}): Promise<{ savedPatch: boolean }> {
     try {
-      const result = await this.releaseCopy(spec);
+      const marker = this.scratchKeepMarker(spec.ticketId);
+      if (opts.keepScratch) {
+        mkdirSync(path.dirname(marker), { recursive: true });
+        writeFileSync(marker, `${new Date().toISOString()}\n`);
+      } else rmSync(marker, { force: true });
+      const result = await this.releaseCopy(spec, opts);
       this.releaseFailures.delete(spec.ticketId);
       return result;
     } catch (err) {
@@ -1092,7 +1119,10 @@ export class Workspaces {
   /** Releases that failed and haven't worked since (BOS-3062). */
   private readonly releaseFailures = new Map<string, string>();
 
-  private async releaseCopy(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<{ savedPatch: boolean }> {
+  /** BOS-3938: its presence keeps a released ticket's scratch past the 6-hour rule (a merged ticket still being watched). */
+  private scratchKeepMarker = (ticketId: string) => path.join(this.root, "scratch-keep", ticketId);
+
+  private async releaseCopy(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, opts: { keepScratch?: boolean } = {}): Promise<{ savedPatch: boolean }> {
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       const dir = this.ticketDir(spec.ticketId);
@@ -1118,7 +1148,7 @@ export class Workspaces {
       // The server confirms that by itself (a ticket done, or a week past), so a stray release can't remove it first.
       const scratch = this.scratchDir(spec.ticketId);
       const age = Date.now() - (statSync(scratch, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-      if (age > RELEASED_SCRATCH_KEEP_MS) rmSync(scratch, { recursive: true, force: true });
+      if (age > RELEASED_SCRATCH_KEEP_MS && !opts.keepScratch) rmSync(scratch, { recursive: true, force: true });
       // Turn checkpoints only matter while the ticket is being worked on.
       for (const c of await this.checkpoints(spec.projectId, spec.ticketId)) await this.git(["update-ref", "-d", c.ref], { cwd: repo });
       return { savedPatch };
@@ -1215,11 +1245,16 @@ export class Workspaces {
     return { base: recorded, staleBase };
   }
 
-  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceDiff> {
+  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}, pin?: { baseCommit: string; head: string }): Promise<WorkspaceDiff> {
     const repo = this.repoDir(spec.projectId);
     const dir = await this.reopen(spec);
     const recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
     const head = await this.git(["rev-parse", "HEAD"], { cwd: dir, repo });
+    // BOS-4656: a later page of one review diff must stay on the base and head page 1 read. A moved branch is refused
+    // here rather than served from another diff, so the reviewer starts again from page 1.
+    if (pin && head !== pin.head) {
+      throw new Error(`The branch moved since the first page of this diff (page 1 read ${pin.head.slice(0, 12)}, it is now ${head.slice(0, 12)}). Call review action diff again with no offset and no path to start again from the first page.`);
+    }
     // Fetches under the repo lock, like every other git call that touches the shared refs.
     const { base: baseCommit, tip, staleBase, unsynced } = await this.withRepoLock(spec.projectId, async () => {
       // BOS-1544: a clone's commits reach the shared repo only by syncBranch, which otherwise runs at turn checkpoints, and
@@ -1245,6 +1280,14 @@ export class Workspaces {
                 : (failed ?? "the ticket's branch moved while it was being copied over; ask again");
           unsynced = `commit ${head.slice(0, 12)} isn't in the runner's shared repo: ${why}`;
         }
+      }
+      // BOS-4656: a pinned page diffs exactly the base page 1 used: no fetch and no merge-base, which could drift
+      // when main moves or a fetch fails. If that base commit is gone, refuse rather than serve another diff.
+      if (pin) {
+        if ((await this.gitCode(["cat-file", "-e", `${pin.baseCommit}^{commit}`], { cwd: dir, repo })).code !== 0) {
+          throw new Error(`The base commit of this diff (${pin.baseCommit.slice(0, 12)}) can no longer be read, so this page cannot come from the same diff. Call review action diff again with no offset and no path to start again from the first page.`);
+        }
+        return { base: pin.baseCommit, unsynced };
       }
       return { ...(await this.reviewBase(repo, dir, head, recorded, baseRef, secrets)), unsynced };
     });
@@ -1779,7 +1822,7 @@ export class Workspaces {
     const readWrite: string[] = [];
     if (this.jobFence?.pnpmStore) {
       mkdirSync(this.jobFence.pnpmStore, { recursive: true });
-      env.npm_config_store_dir = this.jobFence.pnpmStore;
+      Object.assign(env, storeEnv(this.jobFence.pnpmStore, this.baseEnv));
       readWrite.push(this.jobFence.pnpmStore);
     }
     // BOS-1095: the web tests find Playwright through NODE_PATH (a global npm tool) and its browsers through
@@ -1838,14 +1881,14 @@ export class Workspaces {
       // A merge check gets this.pnpmStore (its own gate store); a fenced job gets job.fence.env (the shared store);
       // a job on a runner that can't fence falls back to the shared job store, never this.pnpmStore (the gate's), so it
       // doesn't start a store in HOME either (BOS-568 review).
-      const storeEnv = job ? (job.fence ? job.fence.env : this.jobFence?.pnpmStore ? { npm_config_store_dir: this.jobFence.pnpmStore } : {}) : this.pnpmStore ? { npm_config_store_dir: this.pnpmStore } : {};
+      const storeVars = job ? (job.fence ? job.fence.env : this.jobFence?.pnpmStore ? storeEnv(this.jobFence.pnpmStore, this.baseEnv) : {}) : this.pnpmStore ? storeEnv(this.pnpmStore, this.baseEnv) : {};
       // BOS-805: a job also takes a runner slot from the same coord dir (the server's slot orders jobs, the runner's slots are the
       // machine's real limit, shared with hand-run checks and the vitest guard). Only the lock, the slot count (proof) and the
       // runner's slot script are passed on: the job keeps its own result store ("off" in its fence env).
       const queueEnv = this.coordDir ? checkQueueEnv(this.coordDir, this.baseEnv.BOSSMAN_CHECK_SLOT) : null;
       const jobTakesSlot = !!job && !!queueEnv?.BOSSMAN_CHECK_SLOT && existsSync(path.join(dir, "scripts", "check-all.sh"));
       const jobQueueEnv = jobTakesSlot && queueEnv ? { CHECK_ALL_LOCK: queueEnv.CHECK_ALL_LOCK, CHECK_ALL_PAIR_PROOF: queueEnv.CHECK_ALL_PAIR_PROOF, BOSSMAN_CHECK_SLOT: queueEnv.BOSSMAN_CHECK_SLOT } : { BOSSMAN_CHECK_NO_LOCK: "1" };
-      let env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, CI: "1", BOSSMAN_MERGE_CHECK: "1", ...this.browserToolEnv(), ...(job ? jobQueueEnv : queueEnv ?? {}), ...storeEnv } as NodeJS.ProcessEnv;
+      let env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, CI: "1", BOSSMAN_MERGE_CHECK: "1", ...this.browserToolEnv(), ...(job ? jobQueueEnv : queueEnv ?? {}), ...storeVars } as NodeJS.ProcessEnv;
       // BOS-614: a tree that takes part in the check line (it has scripts/check-all.sh) waits for its slot through the runner's
       // own check-slot.sh, not through the branch's copy of the queue rules: a branch based on older main brought older rules,
       // and old and new waiters jammed with both slots free. Inside, the branch's script gets a private lock and goes straight on.
@@ -1953,7 +1996,8 @@ export class Workspaces {
         if (tmp) rmSync(tmp, { recursive: true, force: true });
         // Only a log that is going to be kept is cut and redacted (a pass is not stored); a stop by the server adds its own line after.
         const fullLog = job && !(exitCode === 0 && !timedOut) ? prepareFullLog(logHead + (logCut ? `\n[... ${logCut} characters cut from the middle of the log ...]\n` : "") + logRest).log : undefined;
-        resolve({ ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...fenced, ...(fullLog !== undefined ? { fullLog } : {}), ...(job ? { stages: stageTracker.result().stages, ranFull: stageTracker.result().full } : {}) });
+        const tracked = job ? stageTracker.result() : null;
+        resolve({ ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...fenced, ...(fullLog !== undefined ? { fullLog } : {}), ...(tracked ? { stages: tracked.stages, ranFull: tracked.full, ...(tracked.squeeze.length ? { squeeze: tracked.squeeze } : {}) } : {}) });
       };
       let timer: NodeJS.Timeout;
       const arm = (ms: number) => {
@@ -1996,7 +2040,7 @@ export class Workspaces {
     if (pnpmStore) {
       mkdirSync(pnpmStore, { recursive: true });
       // pnpm keeps the store's location in HOME's config; without this it starts a new store in the copy.
-      out.npm_config_store_dir = pnpmStore;
+      Object.assign(out, storeEnv(pnpmStore, this.baseEnv));
       readWrite.push(pnpmStore);
     } else delete out.npm_config_store_dir; // never the gate's own store (BOS-568): the fence doesn't grant it
     if (this.baseEnv.NPM_CONFIG_PREFIX) out.NPM_CONFIG_PREFIX = this.baseEnv.NPM_CONFIG_PREFIX;
@@ -2418,6 +2462,122 @@ export class Workspaces {
   }
 
   /**
+   * The trial merge (BOS-4470, BOS-4433 section 5): for each held ticket B, the files it clashes in with main alone, and
+   * for each approved ticket A ahead of it, whether B really clashes with main once A is merged onto it (what the merge
+   * queue will build: A first, then B). If A can't merge onto main by itself, the pair A and B is tried instead.
+   * A real clash leaves out B's own clashes with main and migration bookkeeping (realClashFiles).
+   *
+   * Read-only, as mergeLineConflicts: merge-tree and commit-tree write only unreferenced objects, no ref moves, nothing
+   * is pushed, and no branch code runs (merge-tree runs no hooks, and merge drivers come from the runner's own config).
+   * Only exit codes and conflicted file names are read. One repo lock per call; after `trialBudgetMs` no new item starts
+   * (at least one always does, so every call makes progress) and the answer says `done: false`. A fetch happens only when
+   * the caller asks (a pass's first batch) and the repo's last fetch is older than TRIAL_MERGE_FETCH_FRESH_MS; one that
+   * fails doesn't fail the trial.
+   */
+  async trialMerge(projectId: string, target: string, items: Array<{ ticketId: string; ahead: Array<{ ticketId: string; branch: string }> }>, fetch: boolean, secrets: Record<string, string | undefined> = {}): Promise<TrialMergeResult> {
+    const auth = gitAuthEnv(secrets);
+    return this.withRepoLock(projectId, async () => {
+      const repo = this.repoDir(projectId);
+      if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      let fetched = false;
+      if (fetch && Date.now() - (this.lastFetchAt.get(repo) ?? 0) > TRIAL_MERGE_FETCH_FRESH_MS) {
+        // The attempt counts, not only a success: with the remote not answering, the next batch must not wait for it again
+        // while it holds the repo lock. The trial then uses the refs already here; the merge queue tests on main as it is.
+        this.lastFetchAt.set(repo, Date.now());
+        try {
+          await this.fetchOrigin(repo, auth, Math.min(this.fetchTimeoutMs, TRIAL_FETCH_TIMEOUT_MS));
+          fetched = true;
+        } catch (err) {
+          console.warn(`[runner] trial merge: couldn't fetch main, using the copy already here: ${firstLine(err)}`);
+        }
+      }
+      const started = Date.now();
+      const g =(args: string[]) => this.gitCode(args, { cwd: repo });
+      const sha = async (ref: string) => {
+        const r = await g(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+        return r.code === 0 ? r.stdout.trim() : null;
+      };
+      const isAncestor = async (a: string, b: string) => (await g(["merge-base", "--is-ancestor", a, b])).code === 0;
+      // merge-tree's answer: 0 clean (first line the tree), 1 conflicts (the files follow the tree line), anything else unreadable.
+      const tryMerge = async (ours: string, theirs: string): Promise<{ code: 0; tree: string } | { code: 1; files: string[] } | null> => {
+        const r = await g(["merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs]);
+        const lines = r.stdout.split("\n");
+        if (r.code === 0) return { code: 0, tree: (lines[0] ?? "").trim() };
+        if (r.code === 1) return { code: 1, files: [...new Set(lines.slice(1).filter(Boolean))].slice(0, TRIAL_MERGE_FILES_MAX * 5) };
+        return null;
+      };
+      const who = { GIT_AUTHOR_NAME: "Boss Man", GIT_AUTHOR_EMAIL: "bossman@localhost", GIT_COMMITTER_NAME: "Boss Man", GIT_COMMITTER_EMAIL: "bossman@localhost" };
+      const main = await sha(`refs/remotes/origin/${target}`);
+      // Main with A merged onto it, by A's commit: shared across this call's items. null: A clashes with main by itself.
+      const withAhead = new Map<string, string | null | "unreadable">();
+      const mainPlus = async (a: string): Promise<string | null | "unreadable"> => {
+        const known = withAhead.get(a);
+        if (known !== undefined) return known;
+        let out: string | null | "unreadable" = "unreadable";
+        const t = await tryMerge(main!, a);
+        if (t?.code === 1) out = null;
+        else if (t?.code === 0 && /^[0-9a-f]{40,64}$/.test(t.tree)) {
+          const c = await this.gitCode(["commit-tree", t.tree, "-p", main!, "-p", a, "-m", "trial merge (BOS-4470), never referenced"], { cwd: repo, env: who });
+          if (c.code === 0) out = c.stdout.trim();
+        }
+        withAhead.set(a, out);
+        return out;
+      };
+      const done: TrialMergeItem[] = [];
+      for (const item of items) {
+        if (done.length > 0 && Date.now() - started > this.trialBudgetMs) return { items: done, done: false, fetched };
+        const answer: TrialMergeItem = { ticketId: item.ticketId, head: null, mainClash: [], ahead: [] };
+        try {
+          // A clone's branch reaches the shared repo only when it's synced (BOS-343), as for mergeLineConflicts.
+          const dir = this.ticketDir(item.ticketId);
+          if (isClone(dir)) await this.syncBranch(repo, dir, item.ticketId);
+          const mine = await sha(`refs/heads/${branchFor(item.ticketId)}`);
+          const onMain = main && mine ? await tryMerge(main, mine) : null;
+          if (!main || !mine || !onMain) {
+            done.push(answer);
+            continue;
+          }
+          answer.head = mine;
+          answer.mainClash = onMain.code === 1 ? onMain.files.slice(0, TRIAL_MERGE_FILES_MAX).map((f) => f.slice(0, TRIAL_MERGE_PATH_MAX)) : [];
+          const mainClashAll = onMain.code === 1 ? onMain.files : [];
+          for (const a of item.ahead) {
+            if (a.ticketId === item.ticketId || a.branch === branchFor(item.ticketId)) continue;
+            const result = (r: TrialMergeAhead["result"], files: string[] = []) => answer.ahead.push({ ticketId: a.ticketId, result: r, files });
+            const theirs = await sha(`refs/heads/${a.branch}`);
+            if (!theirs) {
+              result("unreadable");
+              continue;
+            }
+            // Already on main, or already inside B: merging it says nothing new.
+            if ((await isAncestor(theirs, main)) || (await isAncestor(theirs, mine))) {
+              result("clean");
+              continue;
+            }
+            const base = await mainPlus(theirs);
+            if (base === "unreadable") {
+              result("unreadable");
+              continue;
+            }
+            const tried = await tryMerge(base ?? theirs, mine);
+            if (!tried) result("unreadable");
+            else if (tried.code === 0) result("clean");
+            else {
+              const files = realClashFiles(tried.files, mainClashAll);
+              result(files.length ? "clash" : "clean", files);
+            }
+          }
+        } catch (err) {
+          console.warn(`[runner] trial merge of ${item.ticketId} couldn't be read: ${firstLine(err)}`);
+          answer.head = null;
+          answer.ahead = [];
+        }
+        done.push(answer);
+      }
+      return { items: done, done: true, fetched };
+    });
+  }
+
+  /**
    * Whether the owner's sign-off on `signed` still covers the ticket's branch head (BOS-734, DR-038): only
    * clean automatic merges of the target came in since. Fails closed: any git doubt says "does not cover".
    */
@@ -2716,9 +2876,15 @@ export class Workspaces {
     const ticketsDir = path.join(this.root, "tickets");
     const list = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
 
-    // BOS-4189: one set for the whole report, so a hard-linked file (pnpm's store) is counted once however many
-    // copies hold it. A ticket's bytes are its own: a shared file sits in the first copy that meets it.
+    // BOS-3938 / BOS-4189: one set for the whole report, starting with the shared pnpm stores so every hard-linked
+    // package file is counted once inside `storeBytes` and never billed to any ticket's copy (not even the first
+    // ticket visited). Any non-store file hard-linked between folders is still counted once in the first folder
+    // that meets it, so the parts always add up to the real disk use.
     const seen = new Set<string>();
+    let storeBytes = 0;
+    for (const store of new Set([this.jobFence?.pnpmStore, this.pnpmStore, this.checkFence?.pnpmStore].filter((s): s is string => !!s))) {
+      if (existsSync(store)) storeBytes += await diskUsage(store, seen);
+    }
     const tickets: DiskReport["tickets"] = [];
     for (const ticketId of list(ticketsDir)) {
       const dir = path.join(ticketsDir, ticketId);
@@ -2748,15 +2914,27 @@ export class Workspaces {
       // Only a per-ticket folder is ever touched: nothing here can reach another folder of the volume.
       if (!UUID.test(ticketId)) continue;
       const dir = path.join(scratchRoot, ticketId);
+      // BOS-3938: a merged ticket still being watched had its copy released but keeps its scratch (a week without a write ends it, as for any open ticket).
+      const kept = existsSync(this.scratchKeepMarker(ticketId));
       // A no-checkout scratch (BOS-4472) is never "released": it has no checkout, so only the week without a write ends it.
-      const released = !existsSync(this.ticketDir(ticketId)) && !existsSync(path.join(this.root, "reviews", ticketId)) && !existsSync(path.join(dir, NO_CHECKOUT_SCRATCH_MARK));
+      const released =
+        !kept &&
+        !existsSync(this.ticketDir(ticketId)) &&
+        !existsSync(path.join(this.root, "reviews", ticketId)) &&
+        !existsSync(path.join(dir, NO_CHECKOUT_SCRATCH_MARK));
       const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
       if ((released && age > RELEASED_SCRATCH_KEEP_MS) || age > SCRATCH_KEEP_MS) {
+        rmSync(this.scratchKeepMarker(ticketId), { force: true });
         rmSync(dir, { recursive: true, force: true });
         removed.push(ticketId);
         continue;
       }
       scratch.push({ ticketId, bytes: await diskUsage(dir, seen) });
+    }
+
+    // A keep marker whose scratch is gone has nothing left to keep.
+    for (const ticketId of list(path.join(this.root, "scratch-keep"))) {
+      if (!existsSync(path.join(scratchRoot, ticketId))) rmSync(this.scratchKeepMarker(ticketId), { force: true });
     }
 
     // A review copy git no longer knows about (its repo pruned it) is only clutter.
@@ -2794,9 +2972,13 @@ export class Workspaces {
     const repos = await Promise.all(list(reposDir).filter((n) => n.endsWith(".git")).map(async (n) => ({ projectId: n.slice(0, -4), bytes: await diskUsage(path.join(reposDir, n), seen) })));
     const patchesBytes = await diskUsage(path.join(this.root, "patches"), seen);
     const scratchBytes = scratch.reduce((a, s) => a + s.bytes, 0);
-    const usedBytes = tickets.reduce((a, t) => a + t.bytes, 0) + repos.reduce((a, r) => a + r.bytes, 0) + patchesBytes + scratchBytes;
+    const usedBytes = tickets.reduce((a, t) => a + t.bytes, 0) + repos.reduce((a, r) => a + r.bytes, 0) + patchesBytes + scratchBytes + storeBytes;
     const releaseFailures = [...this.releaseFailures].map(([ticketId, reason]) => ({ ticketId, reason }));
-    return { usedBytes, tickets, repos, scratch, releaseFailures, removed };
+    // pnpm hard-links only within one disk: a store on another disk means every copy holds its own full set of packages (about 1 GB each).
+    const storeDev = this.jobFence?.pnpmStore ? statSync(this.jobFence.pnpmStore, { throwIfNoEntry: false })?.dev : undefined;
+    const ticketsDev = statSync(ticketsDir, { throwIfNoEntry: false })?.dev;
+    const storeOnOtherDisk = storeDev !== undefined && ticketsDev !== undefined && storeDev !== ticketsDev;
+    return { usedBytes, storeBytes, ...(storeOnOtherDisk ? { storeOnOtherDisk } : {}), tickets, repos, scratch, releaseFailures, removed };
   }
 
   /**
