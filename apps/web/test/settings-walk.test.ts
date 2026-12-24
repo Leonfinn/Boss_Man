@@ -48,6 +48,7 @@ const api = urlStub({
   "/api/kill-switch": { paused: false },
   "/api/maintenance": { on: false, last: null },
   "/api/maintenance/history": { holds: [] },
+  "/api/maintenance/update-impact": { days: [] },
   "/api/runner-report": { live: [], update: null },
   "/api/release-watch": { active: false },
   "/api/self-deploy": { enabled: true, status: null, available: null },

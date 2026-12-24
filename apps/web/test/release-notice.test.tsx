@@ -82,6 +82,42 @@ describe("ReleaseNotice", () => {
     await waitFor(() => expect(posts).toEqual(["ack"]));
   });
 
+  // BOS-4610: an unread report is shown while the updater's stage is idle too (the self-update and reconnect notices).
+  it("shows an unread notice when the updater's stage is idle, and Got it clears it", async () => {
+    const posts: string[] = [];
+    const text = "The updater updated to 0.1.0-beta.3. Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed.";
+    stubFetchByUrl({
+      "/api/release-watch": { ...base, available: null, install: { linked: true, updater: { stage: "idle", version: "0.1.0-beta.3", error: null, report: { level: "problem", text, acknowledged: false } } } },
+      "/api/release-watch/ack": () => {
+        posts.push("ack");
+        return {};
+      },
+    });
+    render(<ReleaseNotice />);
+    expect((await screen.findByRole("alert")).textContent).toContain(text);
+    fireEvent.click(screen.getByRole("button", { name: "Got it" }));
+    await waitFor(() => expect(posts).toEqual(["ack"]));
+  });
+
+  it("shows the updater-updated line when it is left unread while idle", async () => {
+    stubFetchByUrl({
+      "/api/release-watch": { ...base, available: null, install: { linked: true, updater: { stage: "idle", version: "0.1.0-beta.3", error: null, report: { level: "info", text: "The updater itself was updated to 0.1.0-beta.3.", acknowledged: false } } } },
+    });
+    render(<ReleaseNotice />);
+    expect(await screen.findByText(/The updater itself was updated to 0\.1\.0-beta\.3/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("does not show an acknowledged report left while idle", async () => {
+    stubFetchByUrl({
+      "/api/release-watch": { ...base, available: null, install: { linked: true, updater: { stage: "idle", version: "0.1.0-beta.3", error: null, report: { level: "info", text: "The updater itself was updated to 0.1.0-beta.3.", acknowledged: true } } } },
+    });
+    render(<ReleaseNotice />);
+    expect(await screen.findByText(/You run 0\.1\.0-beta\.2/)).toBeTruthy();
+    expect(screen.queryByText(/The updater itself was updated/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Got it" })).toBeNull();
+  });
+
   it("turns the daily check off, and the phone push on", async () => {
     const puts: unknown[] = [];
     stubFetchByUrl({

@@ -607,6 +607,17 @@ export function buildTitle(b: BuildResult): string {
   return b.state === "failed" && b.failing.length ? `Failing: ${b.failing.join(", ")}` : buildWords(b);
 }
 
+/** BOS-4470: the server's line for a held ticket, with the clashing file's folders left out: "clashes with BOS-12 in app.ts". */
+export function heldWords(line: string): string {
+  return line.replace(/^(clashes with .+ in )(?:.*\/)([^/]+)$/, "$1$2");
+}
+
+/** The tag's tooltip: what the hold is, with the file's full path. A hold from before the trial merge has no clash to name. */
+export function heldTitle(line: string): string {
+  const why = line.startsWith("clashes with ") ? `Boss Man tried the merge, and this branch ${line}` : `this ticket ${line}`;
+  return `Finished, and held before review: ${why}. Its reviews open after that merges.`;
+}
+
 /** The Board's "Download CSV": one row per ticket shown, in the order the lanes show them. */
 export function boardToCsv(rows: Array<{ t: BoardTicket; column: string; assignee: string; ref: string; waiting?: number }>): string {
   return buildCsv(
@@ -747,8 +758,8 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
         {t.reviewStage === "checking" && <span className="tag" title={reviewStageWords("checking")}>Being checked</span>}
         {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
-          <span className="tag amber" title="Finished, and held before review: approved work in the merge queue changes the same files. Its reviews open after that merges.">
-            Held · {t.heldBeforeReview}
+          <span className="tag amber wraps" title={heldTitle(t.heldBeforeReview)}>
+            Held · {heldWords(t.heldBeforeReview)}
           </span>
         )}
         {t.systemState === "review" && t.build && (

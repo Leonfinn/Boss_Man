@@ -214,7 +214,14 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
           resolve("error");
           throw e;
         }
-        state.update({ stage: "idle", nextUpdater: null, pending, ...(pending ? {} : { report: { level: "info", text: `The updater itself was updated to ${release.version}.`, at: new Date().toISOString(), acknowledged: false } }) });
+        // BOS-4610: keep the end-of-release report (a launcher or add-ons note) instead of replacing it with this line.
+        const prior = state.get().report;
+        const selfUpdated = `The updater itself was updated to ${release.version}.`;
+        const report =
+          prior && !prior.acknowledged
+            ? { level: prior.level, text: prior.text.includes(selfUpdated) ? prior.text : `${prior.text} ${selfUpdated}`, at: new Date().toISOString(), acknowledged: false }
+            : { level: "info" as const, text: selfUpdated, at: new Date().toISOString(), acknowledged: false };
+        state.update({ stage: "idle", nextUpdater: null, pending, ...(pending ? {} : { report }) });
         // Send the 200 handover reply BEFORE touching selfNetwork (BOS-4285): POST /handover arrived over selfNetwork,
         // so disconnecting `self` before sending 200 severs the live TCP socket and leaves updater-next retrying until timeout.
         // After 200 goes out, the new updater is the sole writer of state.json: log only on failure here; the new updater

@@ -92,7 +92,7 @@ beforeAll(() => {
   r.unmount();
 });
 
-const html = () => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app">${sidebarHtml}<main><div class="chat-page">chat</div></main></div></body></html>`;
+const html = (extraCss = "") => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}${extraCss}</style></head><body><div class="app">${sidebarHtml}<main><div class="chat-page">chat</div></main></div></body></html>`;
 
 const measure = () => {
   const menu = document.querySelector(".switcher-menu") as HTMLElement;
@@ -182,4 +182,16 @@ describe.skipIf(!browser)("the create-company form fits and works in its switche
       }
     });
   }
+
+  // BOS-4648: a wider fallback font must not push the card labels past the panel or card content edges.
+  it("wider card labels still stay inside the panel and their cards (BOS-4648)", async () => {
+    const p = await browser!.newPage({ viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 });
+    try {
+      await p.setContent(html(".switcher-purpose strong { font-size: 17px; }"), { waitUntil: "load" });
+      expect(await p.evaluate(contentEdgeProblems, { boxSelector: ".switcher-menu" })).toEqual([]);
+      expect(await p.evaluate(contentEdgeProblems, { boxSelector: ".switcher-purpose" })).toEqual([]);
+    } finally {
+      await p.close();
+    }
+  });
 });
