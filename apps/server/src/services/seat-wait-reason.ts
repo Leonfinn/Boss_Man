@@ -1,12 +1,12 @@
-// BOS-4217: why a merge waits for a place in the merge line, from live state. The Merge queue page shows it beside a waiting
+// BOS-4217: why a merge waits for a place in the merge queue, from live state. The Merge queue page shows it beside a waiting
 // ticket, and a reading (merge_line_records) reads the reason the landing recorded when the hold started. Read here so both go
 // through one rule: the newest seat hold's own reason first (it is what the line recorded at the moment), otherwise it is worked
-// out now from the train, the update hold and the restart mark.
+// out now from the update hold and the train.
 import type { Db } from "../db/client.js";
 import { tickets } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import type { SeatWaitWhy } from "./merge-line.js";
-import { newestSeatHold, restartedSinceStart } from "./merge-line.js";
+import { newestSeatHold } from "./merge-line.js";
 import { trainView } from "./merge-train.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
 
@@ -18,13 +18,13 @@ export async function seatWaitReasonFor(db: Db, ticketId: string): Promise<SeatW
   if (held) return { why: (held.reason as SeatWaitWhy) ?? "other", detail: held.detail };
   const [tk] = await db.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId)).catch(() => []);
   if (!tk) return null;
-  const w = trainView(tk.projectId)?.waitingWhy(ticketId) ?? null;
   const hold = await currentUpdateHold(db);
-  if (hold) return { why: "update_hold", detail: hold };
-  if (await restartedSinceStart(db, ticketId).catch(() => false)) return { why: "interrupted", detail: null };
+  if (hold !== null) return { why: "update_hold", detail: hold || null };
+  const w = trainView(tk.projectId)?.waitingWhy(ticketId) ?? null;
   if (w === "fix") return { why: "other", detail: "the fix for a broken main is landing first" };
-  if (w === "failed_ahead") return { why: "other", detail: "a merge ahead failed its check and is waiting on the ticket ahead, so nothing new is seated behind it" };
-  if (w === "seeding") return { why: "other", detail: "places are held for the merges that were in line before the server restarted" };
+  if (w === "failed_ahead") return { why: "other", detail: "a merge ahead failed its check and is waiting on the ticket ahead, so nothing new takes a place behind it" };
+  if (w === "seeding") return { why: "other", detail: "places are held for the merges that were in the queue before the server restarted" };
+  if (w === "cap") return { why: "check_slots_full", detail: null };
   return { why: "slots_full", detail: null };
 }
 

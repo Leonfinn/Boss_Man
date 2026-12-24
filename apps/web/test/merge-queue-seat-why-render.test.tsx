@@ -52,8 +52,8 @@ const rows = [
     ref: "BOS-7401",
     title: "A long ticket title that could easily wrap on a phone",
     state: "waiting_for_seat" as const,
-    label: "waiting for a place in the merge line (2 ahead)",
-    statusLine: { step: "waiting for a place in the merge line (2 ahead)", since, next: base.next, blocker: "Every place in the merge line is taken.", message: "waiting for a place in the merge line: the server restarted during its merge, and only a few restarted merges go at once after an update" },
+    label: "waiting for a place in the merge queue (2 ahead)",
+    statusLine: { step: "waiting for a place in the merge queue (2 ahead)", since, next: base.next, blocker: "Only a few restarted merges go at once after a server update.", message: "the server restarted during its merge, so it is starting again" },
   },
   {
     ...base,
@@ -61,8 +61,8 @@ const rows = [
     ref: "BOS-7402",
     title: "Another waiting merge",
     state: "waiting_for_seat" as const,
-    label: "waiting for a place in the merge line (next up)",
-    statusLine: { step: "waiting for a place in the merge line (next up)", since, next: base.next, blocker: "Every place in the merge line is taken.", message: "waiting for a place in the merge line: a server or runner update is holding new checks, so the line is not starting new merges" },
+    label: "waiting for a place in the merge queue (next up)",
+    statusLine: { step: "waiting for a place in the merge queue (next up)", since, next: base.next, blocker: "A server or runner update is holding new checks.", message: "no new merge starts while a server or runner update holds new checks" },
   },
 ];
 
@@ -98,7 +98,7 @@ describe.skipIf(!browser)("merge queue seat-wait reasons in a real browser (BOS-
         expect(got).toHaveLength(2);
         expect(got[0]!.whyVisible).toBe(true);
         expect(got[0]!.whyText).toMatch(/the server restarted during its merge/);
-        expect(got[1]!.whyText).toMatch(/a server or runner update is holding new checks/);
+        expect(got[1]!.whyText).toMatch(/a server or runner update holds new checks/);
         for (const r of got) {
           expect(r.inside).toBe(true);
           expect(r.overflow).toBeLessThanOrEqual(1);

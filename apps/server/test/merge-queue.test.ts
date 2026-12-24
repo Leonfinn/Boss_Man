@@ -33,25 +33,31 @@ const approve = (c: Awaited<ReturnType<typeof setup>>, ticketId: string, status 
   c.db.insert(reviewRequests).values({ ticketId, kind: "code", round: 1, status });
 
 describe("merge queue screen (BOS-587)", () => {
-  // BOS-4217: each reason a merge waits for a place has its own plain words, and the step stays the "waiting for a place" line
-  // so the place count is added to it as before. Never "seat" or "train" (BOS-3642).
-  it("words each seat-wait reason in the owner's terms, without 'seat' or 'train'", () => {
-    const expected: Record<string, RegExp> = {
-      slots_full: /^waiting for a place in the merge line: every place in the merge line is taken$/,
-      check_slots_full: /^waiting for a place in the merge line: the line is holding a free place open because every check slot is busy/,
-      update_hold: /^waiting for a place in the merge line: a server or runner update is holding new checks/,
-      interrupted: /^waiting for a place in the merge line: the server restarted during its merge/,
-      queue_off: /^waiting for a place in the merge line: the merge line is turned off/,
-      other: /^waiting for a place in the merge line: another cause the merge record does not name$/,
+  // BOS-4217: each reason a merge waits for a place has its own plain words and blocker, and the step stays the "waiting for a
+  // place" line so the place count is added to it as before. The cause is shown alone after "Why:". Never "merge line", "seat"
+  // or "train" (BOS-3642, BOS-4217 round 2).
+  it("words each seat-wait reason in the owner's terms, without 'merge line', 'seat' or 'train'", () => {
+    const expected: Record<string, { cause: RegExp; blocker: string }> = {
+      slots_full: { cause: /^every place in the merge queue is taken$/, blocker: "Every place in the merge queue is taken." },
+      check_slots_full: { cause: /^the merge queue is holding a free place open for it because every check place is busy$/, blocker: "Every check place is busy." },
+      update_hold: { cause: /^no new merge starts while a server or runner update holds new checks$/, blocker: "A server or runner update is holding new checks." },
+      interrupted: { cause: /^the server restarted during its merge, so it is starting again$/, blocker: "Only a few restarted merges go at once after a server update." },
+      queue_off: { cause: /^the merge queue is turned off, so it waits in the older one-at-a-time way$/, blocker: "The merge queue is turned off." },
+      other: { cause: /^another cause the merge record does not name$/, blocker: "Another cause is holding it." },
     };
     for (const [reason, re] of Object.entries(expected)) {
       const copy = seatWaitCopy(reason as Parameters<typeof seatWaitCopy>[0], null);
-      expect(copy.message).toMatch(re);
-      expect(copy.step).toBe("waiting for a place in the merge line");
-      expect(copy.message).not.toMatch(/\bseat\b|\btrain\b/);
+      expect(copy.message).toMatch(re.cause);
+      expect(copy.blocker).toBe(re.blocker);
+      expect(copy.step).toBe("waiting for a place in the merge queue");
+      // The cause never repeats the step, and no owner-facing word says "merge line", "seat" or "train".
+      expect(copy.message).not.toContain("waiting for a place");
+      for (const s of [copy.step, copy.message, copy.blocker]) expect(s).not.toMatch(/merge line|\bseats?\b|\btrain\b/i);
     }
-    // "other" uses the named detail when there is one.
-    expect(seatWaitCopy("other", "the fix for a broken main is landing first").message).toBe("waiting for a place in the merge line: the fix for a broken main is landing first");
+    // "other" uses the named detail when there is one, and keeps its own blocker.
+    const other = seatWaitCopy("other", "the fix for a broken main is landing first");
+    expect(other.message).toBe("the fix for a broken main is landing first");
+    expect(other.blocker).toBe("Another cause is holding it.");
   });
 
   it("reads a failing step in one plain line", () => {
@@ -529,15 +535,15 @@ describe("merge queue screen in server mode (BOS-597)", () => {
     });
 
     // BOS-1517: a merge waiting for a train seat is not waiting for a check slot, and every row carries one status line.
-    it("says waiting for a place in the merge line (no queue count) for a merge the train holds back, with its status line", async () => {
+    it("says waiting for a place in the merge queue (no queue count) for a merge the train holds back, with its status line", async () => {
       const c = (ctx = await setup());
       const id = await waitingMerge(c);
       const seat = async () => ({ slots: 2, busy: [{ ref: "APP-1", title: "A", kind: "merge check" }, { ref: "APP-2", title: "B", kind: "merge check" }], mainRed: false, fixRef: null, seatWait: [id] });
       const row = await labelOf(c, id, { queueStatus: async () => ({ mode: "server", slots: 2, running: 2, waiting: 21 }), queueDetail: seat });
-      expect(row).toMatchObject({ state: "waiting_for_seat", label: "waiting for a place in the merge line" });
+      expect(row).toMatchObject({ state: "waiting_for_seat", label: "waiting for a place in the merge queue" });
       expect(row.label).not.toMatch(/check slot|ahead/);
-      // BOS-3642: with every place taken, the why line and the next line say "place in the merge line", never "seat" or "train".
-      expect(row.statusLine).toMatchObject({ step: "waiting for a place in the merge line", blocker: "Every place in the merge line is taken." });
+      // BOS-3642 / BOS-4217: with every place taken, the step and blocker say "merge queue", never "merge line", "seat" or "train".
+      expect(row.statusLine).toMatchObject({ step: "waiting for a place in the merge queue", blocker: "Every place in the merge queue is taken.", message: "every place in the merge queue is taken" });
       expect(row.statusLine!.next).toBe("It gets a place as soon as one frees; its check then starts by itself.");
       // A merge not named in seatWait still waits for a slot, and its line names what holds the slots.
       const other = await labelOf(c, id, { queueStatus: async () => ({ mode: "server", slots: 2, running: 2, waiting: 3 }), queueDetail: async () => ({ ...(await seat()), seatWait: [] }) });
@@ -546,25 +552,46 @@ describe("merge queue screen in server mode (BOS-597)", () => {
       expect(other.statusLine!.blocker).toMatch(/Every slot is busy: slot 1: APP-1/);
     });
 
-    // BOS-4217: a seat wait names why it is happening in plain words, taken from the reason on the ticket's merge line.
-    it("says why a merge waits for a place: every place taken, an update hold, or an interruption", async () => {
+    // BOS-4217: a seat wait names why it is happening in plain words, taken from the reason on the ticket's merge line; the
+    // cause follows "Why:" alone and the blocker comes from the same reason (never always "every place is taken").
+    it("says why a merge waits for a place: every place taken, check places busy, an update hold, an interruption or another cause", async () => {
       const c = (ctx = await setup());
       const id = await waitingMerge(c);
       const seat = async () => ({ slots: 2, busy: [{ ref: "APP-1", title: "A", kind: "merge check" }, { ref: "APP-2", title: "B", kind: "merge check" }], mainRed: false, fixRef: null, seatWait: [id] });
-      const why = (reason: "slots_full" | "update_hold" | "interrupted" | "other", detail: string | null = null) => ({ seatWaitReason: async () => ({ reason, detail }) });
+      const why = (reason: "slots_full" | "check_slots_full" | "update_hold" | "interrupted" | "queue_off" | "other", detail: string | null = null) => ({ seatWaitReason: async () => ({ reason, detail }) });
       const full = await labelOf(c, id, { queueDetail: seat, ...why("slots_full") });
-      expect(full.statusLine!.message).toBe("waiting for a place in the merge line: every place in the merge line is taken");
-      expect(full.statusLine!.step).toBe("waiting for a place in the merge line");
+      expect(full.statusLine!.message).toBe("every place in the merge queue is taken");
+      expect(full.statusLine!.blocker).toBe("Every place in the merge queue is taken.");
+      expect(full.statusLine!.step).toBe("waiting for a place in the merge queue");
+      const check = await labelOf(c, id, { queueDetail: seat, ...why("check_slots_full") });
+      expect(check.statusLine!.message).toMatch(/every check place is busy/);
+      expect(check.statusLine!.blocker).toBe("Every check place is busy.");
       const update = await labelOf(c, id, { queueDetail: seat, ...why("update_hold") });
-      expect(update.statusLine!.message).toMatch(/a server or runner update is holding new checks/);
-      expect(update.statusLine!.step).toBe("waiting for a place in the merge line");
+      expect(update.statusLine!.message).toMatch(/no new merge starts while a server or runner update holds new checks/);
+      expect(update.statusLine!.blocker).toBe("A server or runner update is holding new checks.");
+      expect(update.statusLine!.step).toBe("waiting for a place in the merge queue");
       const restart = await labelOf(c, id, { queueDetail: seat, ...why("interrupted") });
       expect(restart.statusLine!.message).toMatch(/the server restarted during its merge/);
+      expect(restart.statusLine!.blocker).toBe("Only a few restarted merges go at once after a server update.");
+      const off = await labelOf(c, id, { queueDetail: seat, ...why("queue_off") });
+      expect(off.statusLine!.message).toMatch(/the merge queue is turned off/);
+      expect(off.statusLine!.blocker).toBe("The merge queue is turned off.");
       const other = await labelOf(c, id, { queueDetail: seat, ...why("other", "the fix for a broken main is landing first") });
-      expect(other.statusLine!.message).toBe("waiting for a place in the merge line: the fix for a broken main is landing first");
+      expect(other.statusLine!.message).toBe("the fix for a broken main is landing first");
+      expect(other.statusLine!.blocker).toBe("Another cause is holding it.");
       // No reason recorded and no lookup: it says every place is taken rather than nothing.
       const none = await labelOf(c, id, { queueDetail: seat });
-      expect(none.statusLine!.message).toBe("waiting for a place in the merge line: every place in the merge line is taken");
+      expect(none.statusLine!.message).toBe("every place in the merge queue is taken");
+    });
+
+    // BOS-4217: the restart cap's own waiting row carries the interruption reason too, so the page shows it beside the ticket.
+    it("shows the interruption reason on a merge the restart cap holds after a server update", async () => {
+      const c = (ctx = await setup());
+      const id = await waitingMerge(c);
+      const row = await labelOf(c, id, { restartCapHeld: () => ({ since: Date.now() - 60_000, limitMs: 60 * 60_000 }) });
+      expect(row.statusLine!.message).toMatch(/the server restarted during its merge/);
+      expect(row.statusLine!.blocker).toBe("Merges that restarted after the server update go first, a few at a time.");
+      expect(row.label).toMatch(/waiting for its place in the merge queue/);
     });
 
     // BOS-1803: a seat waiter says how many wait ahead for a seat, and a lane merge says so, on the row and the ticket's status line.
@@ -574,11 +601,11 @@ describe("merge queue screen in server mode (BOS-597)", () => {
       const seat = async () => ({ slots: 2, busy: [], mainRed: false, fixRef: null, seatWait: [id] });
       const lane = "background work: newer ordinary work goes first for up to 40 min more";
       const row = await labelOf(c, id, { queueDetail: seat, places: async () => new Map([[id, { place: null, why: null, seatPlace: 3, lane }]]) });
-      expect(row).toMatchObject({ state: "waiting_for_seat", label: `waiting for a place in the merge line (2 ahead); ${lane}` });
+      expect(row).toMatchObject({ state: "waiting_for_seat", label: `waiting for a place in the merge queue (2 ahead); ${lane}` });
       expect(row.place ?? null).toBeNull(); // a seat waiter has no check-queue place yet
-      expect(row.statusLine!.step).toBe(`waiting for a place in the merge line (2 ahead); ${lane}`);
+      expect(row.statusLine!.step).toBe(`waiting for a place in the merge queue (2 ahead); ${lane}`);
       const next = await labelOf(c, id, { queueDetail: seat, places: async () => new Map([[id, { place: null, why: null, seatPlace: 1, lane: null }]]) });
-      expect(next.label).toBe("waiting for a place in the merge line (next up)");
+      expect(next.label).toBe("waiting for a place in the merge queue (next up)");
       // Waiting for a check slot: its place counts as before and the lane is added after it.
       const busy = await labelOf(c, id, { queueStatus: async () => ({ mode: "server", slots: 2, running: 2, waiting: 5 }), queueDetail: detail(2), places: async () => new Map([[id, { place: 4, why: null, lane }]]) });
       expect(busy.statusLine!.step).toBe(`waiting for a check slot (3 ahead); ${lane}`);
@@ -606,8 +633,8 @@ describe("merge queue screen in server mode (BOS-597)", () => {
         seatPlaces: async () => new Map([[seat1, 1], [seat2, 2]]),
         places: async () => new Map([[queued, { place: 3, why: null }]]),
       });
-      expect(labels[seat1]).toBe("waiting for a place in the merge line (next up)");
-      expect(labels[seat2]).toBe("waiting for a place in the merge line (1 ahead)");
+      expect(labels[seat1]).toBe("waiting for a place in the merge queue (next up)");
+      expect(labels[seat2]).toBe("waiting for a place in the merge queue (1 ahead)");
       expect(labels[queued]).toBe("waiting for a check slot (2 ahead)");
       for (const l of Object.values(labels)) expect(l).not.toMatch(/10 ahead/);
       // A merge with no place at all says what the number counts.
@@ -623,7 +650,7 @@ describe("merge queue screen in server mode (BOS-597)", () => {
       const row = await labelOf(c, id, { queueStatus: async () => ({ mode: "server", slots: 2, running: 1, waiting: 3 }), queueDetail: detail });
       expect(row).toMatchObject({ state: "waiting_for_seat", label: "waiting to land on main alone: it clashed with APP-1471 in 4 files (a.ts, b.ts, c.ts, …)" });
       expect(row.heldAlone).toEqual({ clashWith: ["APP-1471"], files: ["a.ts", "b.ts", "c.ts", "d.ts"], since: "2026-11-14T20:14:35.000Z", holdsLine: true });
-      expect(row.statusLine).toMatchObject({ step: row.label, blocker: "The tickets ahead of it in the merge line haven't merged yet." });
+      expect(row.statusLine).toMatchObject({ step: row.label, blocker: "The tickets ahead of it in the merge queue haven't merged yet." });
       expect(row.statusLine!.next).toMatch(/others wait behind it until then\. It is sent back at once if the clash reaches main\./);
     });
 

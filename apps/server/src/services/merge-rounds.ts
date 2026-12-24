@@ -13,7 +13,7 @@ import { RunnerGone } from "./runners.js";
 import { clearMergeCards } from "./decisions.js";
 import { FIX_FIRST_TEXT, MACHINE_RUNNER, MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
-import { lastLandingAt, lineEvent, markRestarted, restartedSinceStart, TRAIN_CLASH_FILES, type SeatWaitWhy } from "./merge-line.js";
+import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES, type SeatWaitWhy } from "./merge-line.js";
 import { classifyGitPushError } from "./github-calls.js";
 import { parseGitPushRateLimitUntil } from "./github-rate-limit.js";
 import { mainGen, setTrainSpare, trainFor, trainView, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
@@ -1038,28 +1038,23 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     try {
       /**
        * BOS-4217: why this ticket waits for a place, worked out from live state when the hold starts, so the next reading can
-       * tell a full line from an update hold or a restart. The train's own answer first (every seat taken, or the unproven cap
-       * keeping it out of a free one); then the reasons that hold the line itself. Read only here, so a failed lookup can't
+       * tell a full queue from an update hold or a restart. Holds that stop new merges are read first; then the train's own
+       * answer (every place taken, or the unproven cap keeping it out of a free one). Read only here, so a failed lookup can't
        * stop the landing.
        */
       const seatWaitReason = async (): Promise<{ why: SeatWaitWhy; whyText?: string }> => {
-        const view = trainView(t.projectId);
-        const w = view?.waitingWhy(ticketId) ?? null;
-        if (w === "cap" && capacity > 0) {
-          // The train keeps it out because it is at its unproven cap while every check slot is busy: say so, as BOS-4014's
-          // reading could not tell that from slots that looked free.
-          const spare = await queue.spareSlots(t.companyId, capacity).catch(() => 0);
-          if (spare < 1) return { why: "check_slots_full" };
-        }
         const updateHold = await currentUpdateHold(db);
         if (updateHold !== null) return { why: "update_hold", whyText: updateHold || undefined };
-        if (await restartedSinceStart(db, ticketId).catch(() => false)) return { why: "interrupted" };
         if (!(await queue.train())) return { why: "queue_off" };
+        const view = trainView(t.projectId);
+        const w = view?.waitingWhy(ticketId) ?? null;
         if (w === "fix") return { why: "other", whyText: "the fix for a broken main is landing first" };
-        if (w === "failed_ahead") return { why: "other", whyText: "a merge ahead failed its check and is waiting on the ticket ahead, so nothing new is seated behind it" };
-        if (w === "seeding") return { why: "other", whyText: "seats are held for the merges that were in line before the server restarted" };
-        if (w === "cap") return { why: "slots_full" };
-        return { why: "other", whyText: "the merge line had not seated it yet" };
+        if (w === "failed_ahead") return { why: "other", whyText: "a merge ahead failed its check and is waiting on the ticket ahead, so nothing new takes a place behind it" };
+        if (w === "seeding") return { why: "other", whyText: "places are held for the merges that were in the queue before the server restarted" };
+        if (w === "full") return { why: "slots_full" };
+        // A free place kept open by the unproven cap: every check place is busy or already claimed.
+        if (w === "cap") return { why: "check_slots_full" };
+        return { why: "other", whyText: "the merge queue had not given it a place yet" };
       };
       seat: for (;;) {
         // BOS-4336: only the first join may take over a place another attempt holds; back here later, a newer attempt's place is not taken back.
@@ -1081,7 +1076,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           const seatWhy = await seatWaitReason();
           if (!holdWhy || holdWhy.why !== seatWhy.why || holdWhy.whyText !== seatWhy.whyText) {
             holdWhy = seatWhy;
-            await lineEvent(db, t, { event: "hold_started", hold: "train", ...seatWhy, note: headOnly ? "waiting to land on main alone, after the merge train ahead" : "waiting for a place in the merge train" });
+            await lineEvent(db, t, { event: "hold_started", hold: "train", ...seatWhy, note: headOnly ? "waiting to land on main alone, after the merges ahead in the merge queue" : "waiting for a place in the merge queue" });
           }
           await pause();
           await refreshSpare();

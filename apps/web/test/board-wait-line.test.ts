@@ -11,4 +11,18 @@ describe("statusLineText", () => {
   it("leaves out the in-the-way part when nothing is", () => {
     expect(statusLineText({ step: "running the merge check", since: "2026-11-15T09:10:00Z", next: "", blocker: null })).not.toContain("In the way");
   });
+
+  // BOS-4217: the Board card shows the same seat-wait reason beside the ticket, and the blocker matches that reason.
+  it("shows why a merge waits for a place, with the blocker from the same reason", () => {
+    const text = statusLineText({
+      step: "waiting for a place in the merge queue (2 ahead)",
+      since: "2026-11-15T09:10:00Z",
+      next: "It gets a place as soon as one frees; its check then starts by itself.",
+      blocker: "Only a few restarted merges go at once after a server update.",
+      message: "the server restarted during its merge, so it is starting again",
+    });
+    expect(text).toContain("Why: the server restarted during its merge, so it is starting again.");
+    expect(text).toContain("In the way: Only a few restarted merges go at once after a server update.");
+    expect(text).not.toMatch(/merge line|\bseat\b|\btrain\b/i);
+  });
 });

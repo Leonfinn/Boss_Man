@@ -50,9 +50,9 @@
 // lookup off the company-wide range), so it survives a server restart. Recording never fails the merge it
 // describes: a write error is swallowed. The rows carry no agent, so the brief and "what did this run do"
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { activity, checkJobs, companies, mergeRestartHolds, settings, tickets } from "../db/schema.js";
+import { activity, checkJobs, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 
 export const MERGE_LINE_KIND = "merge_line";
@@ -62,14 +62,14 @@ export const CANCELLED = "cancelled";
 export type HoldReason = "carried" | "sign_off" | "card" | "review_hold" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check" | "release_window";
 
 /**
- * BOS-4217: why a merge waits for a place in the merge line (hold "train", and "turn" where known). The merge line used to
- * say only "waiting for a place in the merge train", so a reading could not tell a full line from a server update or a
+ * BOS-4217: why a merge waits for a place in the merge queue (hold "train" only). The merge line used to
+ * say only "waiting for a place in the merge train", so a reading could not tell a full queue from a server update or a
  * restart holding it (BOS-4014: 233 min of waits with slots looking free). "other" always carries its `whyText`.
- *   slots_full       every seat in the line is taken
- *   check_slots_full the unproven cap keeps it out of a free seat because the check slots are all busy
+ *   slots_full       every place in the merge queue is taken
+ *   check_slots_full every check place is busy, so the unproven cap keeps it out of a free place
  *   update_hold      a server update or runner update is holding new checks
- *   interrupted      the server restarted during its merge, and only a few merges restart at once
- *   queue_off        the owner turned the merge line off, so it waits for its landing turn in the old way
+ *   interrupted      the server restarted during its merge, and the restart cap is holding it back
+ *   queue_off        the owner turned the merge queue off, so it waits for its landing turn in the old way
  *   other            anything else, named in `whyText`
  */
 export type SeatWaitWhy = "slots_full" | "check_slots_full" | "update_hold" | "interrupted" | "queue_off" | "other";
@@ -86,7 +86,7 @@ export type MergeLineEvent =
   /** ranOn (BOS-1435): "company runner" or the check worker's name, for a queued check. */
   | { event: "check_started"; check: string; way: CheckWay; jobId?: string; ranOn?: string }
   | { event: "check_ended"; check: string; way: CheckWay; jobId?: string; passed: boolean | null; why?: string }
-  /** BOS-4217: `why`/`whyText` say why a "train" or "turn" wait for a place is happening (see SeatWaitWhy). */
+  /** BOS-4217: `why`/`whyText` say why a "train" wait for a place is happening (see SeatWaitWhy). */
   | { event: "hold_started"; hold: HoldReason; note?: string; why?: SeatWaitWhy; whyText?: string; carried?: Array<{ ticketId: string; title: string }>; decisionId?: string | null }
   | { event: "hold_ended"; hold: HoldReason; since: string; heldMs: number }
   | { event: "merged"; commit: string | null }
@@ -498,30 +498,6 @@ export async function newestSeatHold(db: Db, ticketId: string): Promise<{ reason
   if (!d || d.event !== "hold_started" || d.hold !== "train") return null;
   const reason = typeof d.why === "string" ? d.why : null;
   return { reason: reason ?? "other", detail: typeof d.whyText === "string" ? d.whyText : null, at: row!.at };
-}
-
-/**
- * BOS-4217: records that this ticket's merge was started again after a server takeover (the restart cap's own count), so a wait
- * for a place reads as "interrupted" rather than "slots full". Best effort: a failure only loses the reason.
- */
-export async function markRestarted(db: Db, ticketId: string): Promise<void> {
-  await db.insert(mergeRestartHolds).values({ ticketId }).onConflictDoUpdate({ target: mergeRestartHolds.ticketId, set: { since: new Date() } }).catch(() => undefined);
-}
-
-/** BOS-4217: whether this ticket's merge was restarted after a takeover and has not passed a check since; false on a failed read. */
-export async function restartedSinceStart(db: Db, ticketId: string): Promise<boolean> {
-  const [row] = await db.select({ since: mergeRestartHolds.since }).from(mergeRestartHolds).where(eq(mergeRestartHolds.ticketId, ticketId)).catch(() => []);
-  return !!row;
-}
-
-/** BOS-4217: drops a ticket's restart mark (its check passed, or it left the approved list); best effort. */
-export async function clearRestarted(db: Db, ticketId: string): Promise<void> {
-  await db.delete(mergeRestartHolds).where(eq(mergeRestartHolds.ticketId, ticketId)).catch(() => undefined);
-}
-
-/** BOS-4217: drops restart marks older than a day (a merge that never finished leaves a row behind); best effort. */
-export async function pruneRestartHolds(db: Db, now = new Date()): Promise<void> {
-  await db.delete(mergeRestartHolds).where(lt(mergeRestartHolds.since, new Date(now.getTime() - LAST_LANDING_LOOKBACK_MS))).catch(() => undefined);
 }
 
 /**

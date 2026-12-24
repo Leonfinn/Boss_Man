@@ -1154,13 +1154,17 @@ describe("merge train: idle slots are counted once (BOS-4013)", () => {
 // BOS-4217: why a ticket waits for a place, told apart (every seat taken, the unproven cap keeping it out of a free one, the
 // seed after a restart, the fix for a red main holding the line), so a reading can tell a cap wait from an update or a restart.
 describe("merge train: why a ticket waits for a seat (BOS-4217)", () => {
-  it("every seat taken reads as the cap's own hold (slots full)", () => {
-    const tr = train(1);
-    tr.join("a", { priority: 1, place: 1 });
-    tr.join("b", { priority: 1, place: 2 });
-    expect(tr.seated("a")).toBe(true);
-    expect(tr.seated("b")).toBe(false);
-    expect(tr.waitWhy()).toBe("cap");
+  it("every seat taken reads as full (slots full), not as the unproven cap, at 1, 3 and 5 slots", () => {
+    for (const seats of [1, 3, 5]) {
+      const tr = train(seats);
+      for (let i = 0; i < seats; i++) {
+        tr.join(`s${i}`, { priority: 1, place: i + 1 });
+        expect(tr.seated(`s${i}`)).toBe(true);
+      }
+      tr.join("waiter", { priority: 1, place: seats + 1 });
+      expect(tr.seated("waiter")).toBe(false);
+      expect(tr.waitWhy()).toBe("full");
+    }
   });
 
   it("a free seat kept in by the unproven cap also reads as the cap", () => {

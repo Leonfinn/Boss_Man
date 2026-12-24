@@ -452,16 +452,16 @@ export class MergeTrain {
   }
 
   /**
-   * BOS-4217: why a ticket waiting for a seat is not seated yet: "cap" (every seat taken, or an empty seat the unproven cap
-   * keeps it out of), "seeding" (seats are held for the tickets that were in the line before a restart), "fix" (the fix for a
-   * red main holds the line alone), "failed_ahead" (a seated merge's check failed and it waits on the ticket ahead), or
+   * BOS-4217: why a ticket waiting for a seat is not seated yet: "full" (every seat taken), "cap" (an empty seat the unproven
+   * cap keeps it out of), "seeding" (seats are held for the tickets that were in the line before a restart), "fix" (the fix
+   * for a red main holds the line alone), "failed_ahead" (a seated merge's check failed and it waits on the ticket ahead), or
    * "none" (free, about to be seated). Read the same way as admit and track.
    */
-  waitWhy(): "cap" | "seeding" | "fix" | "failed_ahead" | "none" {
+  waitWhy(): "full" | "cap" | "seeding" | "fix" | "failed_ahead" | "none" {
     const seats = Math.max(1, this.opts.seats());
     if (this.fix !== null) return "fix";
     if (this.seeding()) return "seeding";
-    if (this.members.length >= seats) return "cap";
+    if (this.members.length >= seats) return "full";
     if (this.members.some((m) => this.failedWaiting(m))) {
       if ([...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly)) return "none";
       return "failed_ahead";
@@ -997,7 +997,7 @@ export function frontWaiting(ticketId: string): boolean {
  * hold back. Null when this server has no train for the project (a standby copy, or no landing since it started): then the
  * queue serves as it did before. Runners connect only to the server in charge, so the queue's pump runs beside the trains.
  */
-export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean; waitingWhy: (ticketId: string) => "cap" | "seeding" | "fix" | "failed_ahead" | "none" | null } | null {
+export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean; waitingWhy: (ticketId: string) => "full" | "cap" | "seeding" | "fix" | "failed_ahead" | "none" | null } | null {
   const train = trains.get(projectId);
   return train ? { seated: train.seatedIds(), waiting: train.queue(), withheld: (id) => train.withheld(id), waitingWhy: (id) => (train.isWaiting(id) ? train.waitWhy() : null) } : null;
 }

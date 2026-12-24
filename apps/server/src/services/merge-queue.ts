@@ -260,32 +260,32 @@ export type LandingTurnView = {
   line: Array<{ ticketId: string; ref: string | null; title: string | null; landsAt: string | null }>;
 };
 
-/** The label of a merge waiting for a place in the merge line; the place count is added to this same text, so both use the one constant. */
-const PLACE_WAIT_LABEL = "waiting for a place in the merge line";
+/** The label of a merge waiting for a place in the merge queue; the place count is added to this same text, so both use the one constant. */
+const PLACE_WAIT_LABEL = "waiting for a place in the merge queue";
 
 /**
- * BOS-4217: why a merge that is NOT seated waits for a place, in plain words, and how long it is expected to last. `rank` is the
- * order the reason is read at the moment the wait is recorded (merge-rounds.ts seatWaitReason), so the first matching fact wins.
- * "slots_full" starts the row's own step (every place taken), so its message carries the "waiting for a place" prefix.
+ * BOS-4217: why a merge that is NOT seated waits for a place, in plain words, and what stands in its way. The step is always the
+ * "waiting for a place in the merge queue" label, so the place count is added to it as before; `message` is the cause alone
+ * (shown after "Why:"), and `blocker` is what is in the way for that same reason. Never "merge line", "seats" or "train".
  */
 export type SeatWaitReason = "slots_full" | "check_slots_full" | "update_hold" | "interrupted" | "queue_off" | "other";
-export const SEAT_WAIT_WORDS: Record<SeatWaitReason, { prefix?: string; words: string }> = {
-  slots_full: { prefix: PLACE_WAIT_LABEL, words: "every place in the merge line is taken" },
-  check_slots_full: { words: "the line is holding a free place open because every check slot is busy, so it has nowhere to run its check" },
-  update_hold: { words: "a server or runner update is holding new checks, so the line is not starting new merges" },
-  interrupted: { words: "the server restarted during its merge, and only a few restarted merges go at once after an update" },
-  queue_off: { words: "the merge line is turned off, so it waits in the older one-at-a-time way" },
-  other: { words: "another cause the merge record does not name" },
+export const SEAT_WAIT_WORDS: Record<SeatWaitReason, { words: string; blocker: string }> = {
+  slots_full: { words: "every place in the merge queue is taken", blocker: "Every place in the merge queue is taken." },
+  check_slots_full: { words: "the merge queue is holding a free place open for it because every check place is busy", blocker: "Every check place is busy." },
+  update_hold: { words: "no new merge starts while a server or runner update holds new checks", blocker: "A server or runner update is holding new checks." },
+  interrupted: { words: "the server restarted during its merge, so it is starting again", blocker: "Only a few restarted merges go at once after a server update." },
+  queue_off: { words: "the merge queue is turned off, so it waits in the older one-at-a-time way", blocker: "The merge queue is turned off." },
+  other: { words: "another cause the merge record does not name", blocker: "Another cause is holding it." },
 };
 
 /**
- * BOS-4217: the row's step and message for a seat wait, from the reason recorded on its merge line (or worked out now when there
- * is none yet). The message is what the Merge queue page shows beside the waiting ticket in plain words.
+ * BOS-4217: the row's step, cause and blocker for a seat wait, from the reason recorded on its merge line (or worked out now when
+ * there is none yet). The cause is what the Merge queue page shows beside the waiting ticket in plain words.
  */
-export function seatWaitCopy(reason: SeatWaitReason, detail: string | null): { step: string; message: string } {
+export function seatWaitCopy(reason: SeatWaitReason, detail: string | null): { step: string; message: string; blocker: string } {
   const r = SEAT_WAIT_WORDS[reason] ?? SEAT_WAIT_WORDS.other;
-  const body = reason === "slots_full" ? r.words : reason === "other" && detail ? detail : r.words;
-  return { step: r.prefix ?? PLACE_WAIT_LABEL, message: `${r.prefix ?? PLACE_WAIT_LABEL}: ${body}` };
+  const body = reason === "other" && detail ? detail : r.words;
+  return { step: PLACE_WAIT_LABEL, message: body, blocker: r.blocker };
 }
 
 /**
@@ -1144,11 +1144,12 @@ export function mergeQueueService(
           waiting.push({
             ...base,
             state: "waiting_for_slot",
-            label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them is waiting for its place in the merge line or has passed its check, within an hour at most`,
+            label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them is waiting for its place in the merge queue or has passed its check, within an hour at most`,
             stuck: capStuck,
             next: capStuck ? "It has waited past the restart limit's hour and did not start by itself. Retry the merge on the ticket to start it now." : "Boss Man starts it by itself; nothing to do.",
             actor: "system",
             decisionId: null,
+            seatWhy: seatWaitCopy("interrupted", null).message,
           });
           continue;
         }
@@ -1158,7 +1159,7 @@ export function mergeQueueService(
         if (alone) {
           // BOS-1515: held to land on main alone. Say who it clashed with and in which files, and what happens next.
           const clash = clashWords(alone.clashWith, alone.files);
-          blockerOf.set(r.id, "The tickets ahead of it in the merge line haven't merged yet.");
+          blockerOf.set(r.id, "The tickets ahead of it in the merge queue haven't merged yet.");
           waiting.push({
             ...base,
             state: "waiting_for_seat",
@@ -1177,7 +1178,7 @@ export function mergeQueueService(
           // BOS-4217: say why it waits for a place, from the reason on its merge line (or worked out now when it has none yet).
           const r0 = await deps.seatWaitReason?.(r.id).catch(() => null);
           const copy = seatWaitCopy(r0?.reason ?? "slots_full", r0?.detail ?? null);
-          blockerOf.set(r.id, "Every place in the merge line is taken.");
+          blockerOf.set(r.id, copy.blocker);
           waiting.push({ ...base, state: "waiting_for_seat", label: `${copy.step}${why}`, stuck: overAnHour, next: "It gets a place as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null, seatWhy: copy.message });
           continue;
         }

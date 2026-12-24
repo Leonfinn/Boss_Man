@@ -177,7 +177,7 @@ export function landingTurnText(t: LandingTurn): string {
   return `${who} holds the landing turn since ${clockText(h.since)}, ${wait}.${usual}${lands}`;
 }
 
-/** "Waiting for a place in the merge line · since 20:39 (12m). Next: …. In the way: …." */
+/** "Waiting for a place in the merge queue · since 20:39 (12m). Why: …. Next: …. In the way: …." */
 export function StatusLineView({ line }: { line: StatusLine }) {
   return (
     <>
@@ -190,7 +190,6 @@ export function StatusLineView({ line }: { line: StatusLine }) {
       </p>
       {line.ci ? <CiRestarts ci={line.ci} /> : null}
     </>
-
   );
 }
 
