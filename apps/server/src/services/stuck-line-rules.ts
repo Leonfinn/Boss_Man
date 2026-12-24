@@ -26,7 +26,7 @@ import { MERGE_LINE_KIND, lastLandingAt, openCiWaits, openCiWaitSince, passedChe
 import { overdueQuickChecks, queueGrowthOverReason } from "./queue-growth.js";
 import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 import { activeWaits, blocksClass, readUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
-import { usualMergeCheck } from "./landing-turn-eta.js";
+import { usualFullMergeCheck } from "./landing-turn-eta.js";
 
 export const LINE_KINDS = [
   "seat-no-check",
@@ -198,7 +198,7 @@ const EMPTY_SLOT_PROGRESS_EVENTS = ["check_started", "check_ended", "restacked",
 
 /** BOS-4499: the expected length of a really-full merge check, from passed merge checks already recorded. */
 export async function expectedMergeCheckMs(db: Db, companyId: string, now: Date): Promise<number> {
-  const usual = await usualMergeCheck(db, companyId, now).catch(() => null);
+  const usual = await usualFullMergeCheck(db, companyId, now).catch(() => null);
   return usual?.ms ?? SLOT_EXPECTED_FALLBACK_MS;
 }
 

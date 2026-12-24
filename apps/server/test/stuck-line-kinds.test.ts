@@ -1746,8 +1746,8 @@ describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () 
     await ctx.ticket("Infra's work", { systemState: "in_progress", assigneeAgentId: ctx.infra.id });
   };
   /**
-   * Seed passed merge checks of `minutes` each, so usualMergeCheck gives that as the expected check time. Only passed jobs
-   * with ranFull true count; `ranFull` defaults to true for "full" scope so a quick-only pass stored as "full" can be seeded.
+   * Seed passed merge checks of `minutes` each, so expectedMergeCheckMs gives that as the expected check time. Only passed
+   * jobs with ranFull true count; `ranFull` defaults to true for "full" scope so a quick-only pass stored as "full" can be seeded.
    */
   const seedUsual = async (minutes: number, scope: "quick" | "full" = "full", count = 3, ranFull = scope === "full") => {
     for (let i = 0; i < count; i++) {
@@ -2027,8 +2027,6 @@ describe("replay: 24 hours of live merge-line rows through the ledger (BOS-4020)
     for (let ms = start; ms <= end + 5 * MIN; ms += 5 * MIN) {
       clock = new Date(ms);
       for (; i < rows.length && Date.parse(rows[i]!.at) <= ms; i++) await apply(rows[i]!);
-      // The recorded rows have no check output times: a running check is working, so give it output at this pass.
-      await ctx.db.update(checkJobs).set({ lastOutputAt: clock }).where(eq(checkJobs.state, "running"));
       await ctx.built.ledger.pass();
       for (const c of await ctx.faultCards("no-landing")) {
         if (known.has(c.id)) continue;

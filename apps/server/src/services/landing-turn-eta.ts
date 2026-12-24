@@ -47,14 +47,34 @@ export async function usualCiWait(db: Db, companyId: string, now: Date): Promise
 
 /**
  * The usual length of a passed merge check: the median of recent passed merge jobs' run time; null with too few.
- * BOS-4499: only jobs that really ran the full check count. Every merge job is recorded with scope "full", so quick-only
- * passes would otherwise drag the median down to the quick-check time and a slow full check would look late.
+ * Counts every passed merge job, quick-only ones included, because the merge line's estimate is mostly quick checks.
  */
 export async function usualMergeCheck(db: Db, companyId: string, now: Date): Promise<{ ms: number; samples: number } | null> {
+  return passedMergeCheckTime(db, companyId, now, false);
+}
+
+/**
+ * BOS-4499: the usual length of a really-full passed merge check: the median over jobs with ranFull true only; null
+ * with too few. Every merge job is recorded with scope "full", so quick-only passes would otherwise drag the median down
+ * to the quick-check time and a slow full check would look late.
+ */
+export async function usualFullMergeCheck(db: Db, companyId: string, now: Date): Promise<{ ms: number; samples: number } | null> {
+  return passedMergeCheckTime(db, companyId, now, true);
+}
+
+async function passedMergeCheckTime(db: Db, companyId: string, now: Date, fullOnly: boolean): Promise<{ ms: number; samples: number } | null> {
   const rows = await db
     .select({ started: checkJobs.startedAt, ended: checkJobs.endedAt })
     .from(checkJobs)
-    .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), eq(checkJobs.ranFull, true), gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS))))
+    .where(
+      and(
+        eq(checkJobs.companyId, companyId),
+        eq(checkJobs.kind, "merge"),
+        eq(checkJobs.state, "passed"),
+        ...(fullOnly ? [eq(checkJobs.ranFull, true)] : []),
+        gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS)),
+      ),
+    )
     .orderBy(desc(checkJobs.endedAt))
     .limit(CI_WAIT_SAMPLES);
   const runs = rows.flatMap((r) => (r.started && r.ended ? [r.ended.getTime() - r.started.getTime()] : [])).filter((n) => n > 0);
