@@ -1050,6 +1050,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
   const list = usePoll((signal) => (company ? api<AgentRow[]>(`/api/companies/${company.id}/agents`, { signal }) : Promise.resolve([])), 15_000, `agents-${company?.id ?? "none"}`);
   const templates = usePoll((signal) => api<{ templates: Template[]; ceo?: Omit<Template, "role"> }>("/api/agent-templates", { signal }), 3_600_000, "agent-templates");
   const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 60_000, "sources");
+  const usableSources = usePoll((signal) => (company ? api<FundingSource[]>(`/api/companies/${company.id}/funding-sources`, { signal }) : Promise.resolve([])), 60_000, `usable-sources-${company?.id ?? "none"}`);
   const models = usePoll((signal) => (company ? api<ModelLists>(`/api/companies/${company.id}/models`, { signal }) : Promise.resolve(null)), 300_000, `models-${company?.id ?? "none"}`);
   const reviewPolicy = usePoll((signal) => (company ? api<ReviewPolicy>(`/api/companies/${company.id}/review-policy`, { signal }) : Promise.resolve(null)), 60_000, `agent-reviews-${company?.id ?? "none"}`);
   const [hiring, setHiring] = useState(false);
@@ -1097,6 +1098,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
   const active = rows.filter((a) => !a.retiredAt);
   const retired = rows.filter((a) => a.retiredAt);
   const srcs = sources.data ?? [];
+  const usable = usableSources.data ?? [];
   const row = (a: AgentRow) => {
     const [label, tone] = STATUS[a.status];
     // A subscription shows tokens; otherwise the month's money with its coverage (BOS-3381), so an unpriced model's
@@ -1196,7 +1198,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
               )}
             </div>
             <div className="muted agent-stats">
-              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ?? (srcs.length > 0 ? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <button type="button" className="linkish" onClick={() => setOpen(a.id)}>Choose one</button></span> : <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>)} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
+              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ?? (usable.length > 0 ? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <button type="button" className="linkish" onClick={() => setOpen(a.id)}>Choose one</button></span> : <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>)} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
             </div>
             {a.offUntil && !a.retiredAt && (
               <div className="muted agent-stats" data-testid={`off-until-${a.id}`}>
@@ -1214,7 +1216,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
         {a.role === "ceo" && !a.retiredAt && <CeoNotes agentId={a.id} />}
         {open === a.id && (
           <div id={`agent-panel-${a.id}`}>
-            <Edit a={a} sources={srcs} lists={models.data} refresh={refreshModels} onSaved={() => changed()} template={a.role === "ceo" ? templates.data?.ceo : templates.data?.templates.find((t) => t.id === a.template)} policy={reviewPolicy.data && company ? { rules: reviewPolicy.data, companyId: company.id } : null} />
+            <Edit a={a} sources={usable} lists={models.data} refresh={refreshModels} onSaved={() => changed()} template={a.role === "ceo" ? templates.data?.ceo : templates.data?.templates.find((t) => t.id === a.template)} policy={reviewPolicy.data && company ? { rules: reviewPolicy.data, companyId: company.id } : null} />
           </div>
         )}
       </li>
@@ -1261,7 +1263,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
           companyId={company.id}
           templates={templates.data.templates}
           rolesFirst={rolesFirstOf(company)}
-          sources={srcs}
+          sources={usable}
           lists={models.data}
           refresh={refreshModels}
           onDone={(name) => {

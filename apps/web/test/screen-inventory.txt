@@ -32,6 +32,7 @@ reads:
   - /api/agents/:id/record
   - /api/companies/:id/agent-records
   - /api/companies/:id/agents
+  - /api/companies/:id/funding-sources
   - /api/companies/:id/models
   - /api/companies/:id/review-policy
   - /api/funding-sources

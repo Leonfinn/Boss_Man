@@ -17,13 +17,13 @@ const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
 const source = (id: string, name: string, provider: string, extra: object = {}) => ({ id, name, kind: "subscription", provider, monthlyGrantMicros: null, ...extra });
 const agent = (over: object) => ({ id: "a1", companyId: "c1", name: "Ada", role: "worker", agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: null, paused: false, starred: false, duty: null, title: "Engineer", template: null, instructions: "", funding: null, fundingKind: null, retiredAt: null, status: "idle", current: null, openTickets: 0, pa: null, month: { costMicros: 0, runs: 0, tokens: 0 }, ...over });
 
-function stub(agents: unknown, sources: unknown) {
+function stub(agents: unknown, sources: unknown, usable: unknown = sources) {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       if (url.includes("agent-templates")) return json({ templates: [] });
       if (url.includes("/models")) return json({ runner: {}, api: [] });
-      if (url.includes("/funding-sources")) return json(sources);
+      if (url.includes("/funding-sources")) return json(url.includes("/companies/") ? usable : sources);
       if (url.includes("/history")) return json([]);
       if (url.includes("/record")) return json({ days: 30, finished: 0, passedFirstTime: 0, sendBacks: 0, medianMergeMs: null, costPerFinishedMicros: null, recent: [] });
       if (url.includes("/notes")) return json({ items: [], limits: { count: 20, title: 80, text: 500, why: 300 } });
@@ -134,6 +134,58 @@ describe("paid from follows the model (BOS-3335)", () => {
     const link = warning.querySelector("a")!;
     expect(link.getAttribute("href")).toBe("#/setup");
     expect(link.textContent).toContain("Connect one");
+  });
+
+  it("a second company's Hire and Edit never pick another company's account, sending none when it has no usable one (BOS-3586 review)", async () => {
+    const beta: Company = { ...company, id: "c2", name: "Beta Co" };
+    const alphaPlan = source("alpha", "Alpha Anthropic", "anthropic");
+    stub([agent({ id: "b1", companyId: "c2", name: "Ada", model: "claude-opus-4-5", agentKind: "claude", fundingSourceId: null, funding: null })], [alphaPlan], []);
+    const fetchMock = vi.mocked(fetch);
+    render(<Agents company={beta} onChanged={() => {}} />);
+    // The install list has Alpha's plan, but Beta cannot use it: the Hire form shows no account and posts none.
+    fireEvent.click(await screen.findByRole("button", { name: /hire/i }));
+    expect(screen.queryByText(/Alpha Anthropic/)).toBeNull();
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Beta Hire" } });
+    fireEvent.click(screen.getByRole("button", { name: "Hire Beta Hire" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u, i]) => String(u).includes("/agents") && (i as RequestInit)?.method === "POST")).toBe(true));
+    const post = fetchMock.mock.calls.find(([u, i]) => String(u).includes("/agents") && (i as RequestInit)?.method === "POST")!;
+    expect(JSON.parse(String((post[1] as RequestInit).body)).fundingSourceId ?? null).toBeNull();
+    // A routine Edit save on Beta's unpaid agent also sends none, never Alpha's account.
+    fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
+    fireEvent.change(await screen.findByLabelText("Job title"), { target: { value: "Lead Engineer" } });
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    await waitFor(() => expect(save.disabled).toBe(false));
+    fireEvent.click(save);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")!;
+    expect(JSON.parse(String((patch[1] as RequestInit).body)).fundingSourceId ?? null).toBeNull();
+  });
+
+  it("a second company with its own account preselects and saves that account, never another company's (BOS-3586 review)", async () => {
+    const beta: Company = { ...company, id: "c2", name: "Beta Co" };
+    const alphaPlan = source("alpha", "Alpha Anthropic", "anthropic");
+    const betaPlan = source("beta", "Beta Anthropic", "anthropic");
+    stub([agent({ id: "b1", companyId: "c2", name: "Ada", model: null, agentKind: "claude", fundingSourceId: null, funding: null })], [alphaPlan, betaPlan], [betaPlan]);
+    const fetchMock = vi.mocked(fetch);
+    render(<Agents company={beta} onChanged={() => {}} />);
+    // Hire on Default offers only Beta's usable account and posts it.
+    fireEvent.click(await screen.findByRole("button", { name: /hire/i }));
+    expect(await screen.findByText("Paid from: Beta Anthropic, the only source for this agent's default model.")).toBeTruthy();
+    expect(screen.queryByText(/Alpha Anthropic/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Beta Hire" } });
+    fireEvent.click(screen.getByRole("button", { name: "Hire Beta Hire" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u, i]) => String(u).includes("/agents") && (i as RequestInit)?.method === "POST")).toBe(true));
+    const post = fetchMock.mock.calls.find(([u, i]) => String(u).includes("/agents") && (i as RequestInit)?.method === "POST")!;
+    expect(JSON.parse(String((post[1] as RequestInit).body))).toMatchObject({ model: null, fundingSourceId: "beta" });
+    // Edit's routine save sends Beta's account too.
+    fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
+    fireEvent.change(await screen.findByLabelText("Job title"), { target: { value: "Lead Engineer" } });
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    await waitFor(() => expect(save.disabled).toBe(false));
+    fireEvent.click(save);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")!;
+    expect(JSON.parse(String((patch[1] as RequestInit).body))).toMatchObject({ fundingSourceId: "beta" });
   });
 
   it("still lets the owner save a default-model agent when no connected account can run its harness (BOS-3586)", async () => {

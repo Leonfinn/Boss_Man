@@ -17,7 +17,7 @@ import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
-import { fittingSubscriptionForCompany } from "./services/company-funding.js";
+import { fittingSubscriptionForCompany, usableFundingSources } from "./services/company-funding.js";
 import { planShareAccuracy } from "./services/plan-share.js";
 import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
 import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, linkUnpaidDefaultAgents } from "./services/agents.js";
@@ -2636,6 +2636,8 @@ export async function buildApp(opts: AppOptions) {
     });
 
     owner.get("/api/funding-sources", async () => funding.list());
+    // BOS-3586 review: the funding sources a company can actually use, for the Agents page's Paid from forms.
+    owner.get("/api/companies/:id/funding-sources", async (req) => usableFundingSources(db, IdParam.parse(req.params).id, await funding.list()));
 
     /**
      * BOS-3609: a read-only view of the run-source repair, so the owner and Data & Analytics can read which runs were

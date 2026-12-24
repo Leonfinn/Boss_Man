@@ -63,6 +63,7 @@ const api: Record<string, unknown> = {
   "/api/release-watch": { active: false },
   "/api/devices": [],
   "/api/funding-sources": [],
+  "/api/companies/c1/funding-sources": [],
   "/api/companies/c1/projects": [],
   "/api/companies/c1/grants": [],
   "/api/companies/c1/deploy-targets": [],

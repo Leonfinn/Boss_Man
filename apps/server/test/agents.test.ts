@@ -442,6 +442,9 @@ describe("the Agents tab (R62)", () => {
     // App Co's account sorts first alphabetically; Other Co has its own too, so an unscoped pick would choose App Co's.
     const appAccount = await account(c.company.id, "A App Co Claude");
     const otherAccount = await account(later.company.id, "Z Other Co Claude");
+    // The company-scoped list the Agents forms read contains only accounts that company can use.
+    expect(((await c.req("GET", `/api/companies/${c.company.id}/funding-sources`)).json() as Array<{ id: string }>).map((s) => s.id)).toEqual([appAccount.id]);
+    expect(((await c.req("GET", `/api/companies/${later.company.id}/funding-sources`)).json() as Array<{ id: string }>).map((s) => s.id)).toEqual([otherAccount.id]);
     // Hire on the default model without naming an account: Other Co's own account, never App Co's.
     const hired = (await c.req("POST", `/api/companies/${later.company.id}/agents`, { name: "Default Dev", template: "engineer", agentKind: "claude", model: null })).json() as { id: string; fundingSourceId: string | null };
     expect(hired.fundingSourceId).toBe(otherAccount.id);

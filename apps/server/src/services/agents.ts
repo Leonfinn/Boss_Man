@@ -256,7 +256,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
    * fits. `currentId` may be null; `rows` may be given when the caller already read them.
    */
   async function fittingSources(companyId: string, harness: string, model: string, currentId: string | null, rows?: FundingRow[]): Promise<FundingFit[]> {
-    const all = rows ?? (await db.select().from(fundingSources));
+    // BOS-3586 review: every automatic pick or derivation only considers accounts this company can use.
+    const all = await usableFundingSources(db, companyId, rows);
     let catalog: ModelCatalog | null = null;
     try {
       catalog = opts.catalog ? await opts.catalog(companyId) : null;
@@ -283,8 +284,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
    * says which provider serves it (BOS-3335), naming Settings → Funding to add one.
    */
   async function pickFundingSource(companyId: string, harness: string, provider: string, model: string): Promise<string> {
-    const all = await db.select().from(fundingSources);
-    const fits = await fittingSources(companyId, harness, model, null, all);
+    const fits = await fittingSources(companyId, harness, model, null);
     // Nothing can pay for the model: one plain refusal naming Settings → Funding, whichever provider was named.
     if (!fits.length) throw noSourceForModel(model, harness);
     // The provider's own source comes first when it fits, else the first that can pay (a gateway listing the model).
@@ -298,7 +298,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
    * model, else a source of the provider. Refuses plainly when nothing fits.
    */
   async function deriveFundingSource(companyId: string, harness: string, provider: string, model: string, currentId: string | null): Promise<string> {
-    const all = await db.select().from(fundingSources);
+    const all = await usableFundingSources(db, companyId);
     const byProvider = all.filter((s) => s.provider === provider);
     const current = currentId ? all.find((s) => s.id === currentId) : undefined;
     const fits = await fittingSources(companyId, harness, model, currentId, all);
