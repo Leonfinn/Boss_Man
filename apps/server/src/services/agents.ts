@@ -59,9 +59,10 @@ export const WIKI_MAINTAINER_HARNESS = "claude";
  * any subscription that can run the harness pays for it at no extra cost. An agent with a named model is left as it is
  * (the owner chose no saved source could pay it), so a real model is never moved onto an account nobody chose - least of
  * all a pay-as-you-go one (BOS-3335's confirm). `onlyCompanyId` narrows it to one company (a new company, or the
- * company whose plan was just connected). Returns how many agents it linked. Never throws.
+ * company whose plan was just connected). Returns how many agents it linked, or null when linking could not run
+ * (a database error), so the one-time start-up pass knows not to mark itself done. Never throws.
  */
-export async function linkUnpaidDefaultAgents(db: Db, onlyCompanyId?: string, log: (message: string) => void = (m) => console.warn(m)): Promise<number> {
+export async function linkUnpaidDefaultAgents(db: Db, onlyCompanyId?: string, log: (message: string) => void = (m) => console.warn(m)): Promise<number | null> {
   try {
     const sources = await db.select().from(fundingSources);
     if (!sources.some((s) => s.kind === "subscription")) return 0;
@@ -78,7 +79,7 @@ export async function linkUnpaidDefaultAgents(db: Db, onlyCompanyId?: string, lo
     return linked;
   } catch (err) {
     log(`unpaid-agent link (BOS-3586) failed: ${err instanceof Error ? err.message : String(err)}`);
-    return 0;
+    return null;
   }
 }
 
@@ -94,6 +95,8 @@ export async function linkUnpaidDefaultAgentsOnce(db: Db, log: (message: string)
     const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, UNPAID_AGENT_BACKFILL_DONE));
     if (done) return { applied: false, linked: 0 };
     const linked = await linkUnpaidDefaultAgents(db, undefined, log);
+    // A failed link leaves the guard unset, so the pass is tried again on the next start instead of being lost.
+    if (linked === null) return { applied: false, linked: 0 };
     await db.insert(settings).values({ key: UNPAID_AGENT_BACKFILL_DONE, value: { at: new Date().toISOString(), linked } }).onConflictDoNothing();
     return { applied: true, linked };
   } catch (err) {

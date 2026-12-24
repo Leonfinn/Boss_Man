@@ -300,6 +300,38 @@ describe("the Agents tab (R62)", () => {
     expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]!.fundingSourceId).toBeNull();
   });
 
+  it("retries the start-up backfill after a failure instead of marking it done (BOS-3586)", async () => {
+    // Rod's must-fix: if the link throws, the guard must stay unset so the next start tries again. The first select
+    // reads the guard; the second (funding sources, inside linkUnpaidDefaultAgents) is made to fail.
+    const c = (ctx = await setup());
+    await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" });
+    const [wiki] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.duty, "wiki")));
+    expect(wiki!.fundingSourceId).toBeNull();
+    let selects = 0;
+    const flaky = new Proxy(c.db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return (...args: unknown[]) => {
+            selects += 1;
+            if (selects === 2) throw new Error("database is busy");
+            return (target.select as (...a: unknown[]) => unknown)(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    }) as typeof c.db;
+    const first = await linkUnpaidDefaultAgentsOnce(flaky, () => {});
+    expect(first).toEqual({ applied: false, linked: 0 });
+    expect(await c.db.select().from(settings).where(eq(settings.key, UNPAID_AGENT_BACKFILL_DONE))).toHaveLength(0);
+    // The next start runs it again and links the plan.
+    const second = await linkUnpaidDefaultAgentsOnce(c.db, () => {});
+    expect(second.applied).toBe(true);
+    expect(second.linked).toBeGreaterThan(0);
+    expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]!.fundingSourceId).toBe(
+      (await c.db.select().from(fundingSources))[0]!.id,
+    );
+  });
+
   it("links a later company's default-model agent when the plan is already connected at creation (BOS-3586)", async () => {
     // Rod's must-fix (Criterion 4): a company created while a Claude plan is already connected gets its Wiki
     // Maintainer linked at creation, without waiting for a restart and without touching the one-time guard. This is

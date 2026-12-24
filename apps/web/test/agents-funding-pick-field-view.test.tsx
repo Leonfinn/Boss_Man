@@ -136,6 +136,39 @@ describe("paid from follows the model (BOS-3335)", () => {
     expect(link.textContent).toContain("Connect one");
   });
 
+  it("still lets the owner save a default-model agent when no connected account can run its harness (BOS-3586)", async () => {
+    // Rod's must-fix: a company running Claude agents on its default login, with only an OpenAI account connected,
+    // must still be able to edit them. Save stays available and sends no funding source rather than a wrong one.
+    stub([agent({ model: null, agentKind: "claude", fundingSourceId: null, funding: null })], [source("openai", "OpenAI", "openai")]);
+    const fetchMock = vi.mocked(fetch);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
+    fireEvent.change(screen.getByLabelText("Job title"), { target: { value: "Lead Engineer" } });
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    await waitFor(() => expect(save.disabled).toBe(false));
+    fireEvent.click(save);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")!;
+    const body = JSON.parse(String((patch[1] as RequestInit).body));
+    expect(body.fundingSourceId ?? null).toBeNull();
+  });
+
+  it("still lets the owner hire on Default when no connected account can run the harness (BOS-3586)", async () => {
+    stub([], [source("openai", "OpenAI", "openai")]);
+    const fetchMock = vi.mocked(fetch);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: /hire/i }));
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Ada" } });
+    const hire = screen.getByRole("button", { name: "Hire Ada" }) as HTMLButtonElement;
+    expect(hire.disabled).toBe(false);
+    fireEvent.click(hire);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([u, i]) => String(u).includes("/agents") && (i as RequestInit)?.method === "POST")).toBe(true));
+    const post = fetchMock.mock.calls.find(([u, i]) => String(u).includes("/agents") && (i as RequestInit)?.method === "POST")!;
+    const body = JSON.parse(String((post[1] as RequestInit).body));
+    expect(body).toMatchObject({ model: null, agentKind: "claude" });
+    expect(body.fundingSourceId ?? null).toBeNull();
+  });
+
   it("says no source can pay for the model and blocks saving", async () => {
     stub([agent({ model: "synthetic/model-x", agentKind: "opencode" })], [source("c", "Claude Max", "anthropic")]);
     render(<Agents company={company} onChanged={() => {}} />);

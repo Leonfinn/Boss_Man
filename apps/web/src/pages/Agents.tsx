@@ -422,9 +422,10 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
   const fits = fundingFits(sources, lists);
   const nowFits = fitsFundingSources(form.agentKind, form.model, fits, form.fundingSourceId || null);
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
-  // No source can pay: only when the company has sources to judge by. Without any, a hire is left as it was (BOS-3335).
-  // A blank model is the harness's default and fits any account that can run the harness (BOS-3586).
-  const noSource = fits.length > 0 && !picked;
+  // No source can pay for a named model: only when the company has sources to judge by. Without any, a hire is left
+  // as it was (BOS-3335). A blank model is the harness's default (BOS-3586): with no account that can run the
+  // harness the agent still saves on the company's own login, so only a named model is blocked here.
+  const noSource = fits.length > 0 && !!form.model.trim() && !picked;
   // The instructions box is kept in this browser as it is typed (DR-045); it goes once the hire goes
   // through, and Cancel/the sheet closing keeps it on purpose.
   const instructionsKey = `hire-instructions/${companyId}`;
@@ -448,7 +449,7 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
           instructions: form.instructions.trim() || null,
           model: form.model.trim() || null,
           thinking: form.thinking || null,
-          fundingSourceId: picked?.id ?? (form.fundingSourceId || null),
+          fundingSourceId: picked?.id ?? (fits.length ? null : form.fundingSourceId || null),
           agentKind: form.agentKind,
         },
       });
@@ -662,9 +663,10 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
   const beforeFit = a.fundingSourceId ? (fits.find((s) => s.id === a.fundingSourceId) ?? null) : null;
   const needsPayg = movesToPayAsYouGo(beforeFit, picked);
-  // No source can pay: only when the company has sources to judge by (BOS-3335). A blank model is the harness's
-  // default and fits any account that can run the harness (BOS-3586).
-  const noSource = fits.length > 0 && !picked;
+  // No source can pay for a named model: only when the company has sources to judge by (BOS-3335). A blank model
+  // is the harness's default (BOS-3586): with no account that can run the harness the agent still saves on the
+  // company's own login, so only a named model is blocked here.
+  const noSource = fits.length > 0 && !!form.model.trim() && !picked;
   const run = async (fn: () => Promise<unknown>, done: string) => {
     try {
       await fn();
@@ -682,7 +684,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
     // The model's fitting source is sent, so changing the model re-picks "paid from" on the same rule (BOS-3335).
     // A routine save on an agent stored with none still sets the one the model fits, so "paid from" follows the
     // model without a second step; an agent whose source still fits keeps the one it has.
-    const nextSource = picked?.id ?? (form.fundingSourceId || null);
+    const nextSource = picked?.id ?? (fits.length ? null : form.fundingSourceId || null);
     const body = { name: form.name.trim(), title: form.title.trim() || null, instructions: form.instructions.trim() || null, model: form.model.trim() || null, thinking: form.thinking || null, ...(nextSource !== (a.fundingSourceId ?? null) ? { fundingSourceId: nextSource } : {}), agentKind: form.agentKind, workingHours: form.hours.on ? { days: [...form.hours.days].sort(), start: form.hours.start, end: form.hours.end, timeZone: form.hours.timeZone.trim() } : null };
     if (form.hours.on && !form.hours.days.length) {
       setNote({ ok: false, text: "Choose at least one day for the working hours." });
