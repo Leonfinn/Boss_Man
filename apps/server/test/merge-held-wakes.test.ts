@@ -193,7 +193,7 @@ describe("a wake that asks someone to act still starts a run on that same ticket
     }
     const note = await unblockedNote(ctx.db, t.id, { question: "Which limit should uploads have?", answer: "60 a minute", raisedByAgentId: ctx.other.id });
     expect(note).toContain(`${CARD_ANSWER}60 a minute`);
-    await queue(t.id, "unblocked", note);
+    await queue(t.id, "unblocked", note!);
     expect((await startsOne(t.id)).reason).toBe("unblocked");
   });
 
