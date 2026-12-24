@@ -4416,6 +4416,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         } catch (err) {
           // Nothing changed, so leave the card open for another try, with its pre-answer context.
           await db.update(decisions).set({ status: "open", answer: null, answeredAt: null, context: d.context as object }).where(eq(decisions.id, id));
+          // The date moved, or the milestone went, while the card was open: another try can't succeed, so the card is closed (as BOS-3824).
+          if ((err as { staleCard?: boolean }).staleCard) {
+            const reason = (err as Error).message;
+            await closeCardBySystem(db, d, reason, { markRead: (cid, when) => markDecisionNotificationRead(db, cid, when), release: (tid) => releaseIfFree(tid), now, notify: feed });
+            throw new AnswerError(`Nothing was changed, because ${reason}. Boss Man closed this card, and there is nothing more for you to do.`);
+          }
           throw err instanceof AnswerError ? err : new AnswerError((err as Error).message);
         }
       } else if (ctx.type === "hire" || ctx.type === "instructions" || ctx.type === "rename" || ctx.type === "standing_rules") {

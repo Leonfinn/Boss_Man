@@ -1269,7 +1269,7 @@ export async function buildApp(opts: AppOptions) {
     }
   });
   // BOS-3745: the owner's answer to a proposed milestone date changes the date itself (or keeps it) and tells the PM.
-  const milestoneDates = milestoneDateService(db, { planning: roadmapPlanning, wake: (agentId, input) => scheduler.notify(agentId, { ...input, priority: 2 }), now: opts.now });
+  const milestoneDates = milestoneDateService(db, { wake: (agentId, input) => scheduler.notify(agentId, { ...input, priority: 2 }), now: opts.now });
   decisionsSvc.setMilestoneDateHook((ctx, companyId, answer, card) => milestoneDates.answered(ctx, companyId, answer, card));
   // A limit or auth failure closes into one card per account (DR-017 B, BOS-469 point 3): the agent's own
   // funding source, or the one the run used when it says so.
