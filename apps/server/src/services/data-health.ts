@@ -7,6 +7,7 @@ import { agents, companies, decisions, runners, serverSizeReadings, settings, ti
 import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
+import type { OwnerRoutesLastDay } from "./owner-route-timing.js";
 import { SCRATCH_TICKET_CEILING_BYTES } from "@boss-man/shared";
 import { DEFAULT_GITHUB_WRITES_PER_HOUR, readGithubWriteHealth, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
 import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
@@ -128,6 +129,8 @@ export type DataHealth = {
   /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on and until when). Empty when none. */
   githubRateLimits: { repo: string; until: string; tokenName: string; status: number }[];
   warnings: string[];
+  /** BOS-3623: each owner screen's typical and slowest load over the last day (route patterns only). Null: not measured. */
+  screenSpeed: OwnerRoutesLastDay | null;
 };
 
 const DOCKER_NAMES: Record<DockerCategory["key"], string> = { images: "Docker images", buildCache: "Rebuild leftovers", volumes: "Volumes", containers: "Containers" };
@@ -158,6 +161,8 @@ export function dataHealthService(
     containers?: () => Promise<ContainerReading[] | null>;
     /** BOS-4108: true on an install from ready-made images (BOSSMAN_IMAGE_INSTALL=1), which has no host report yet. */
     imageInstall?: () => boolean;
+    /** BOS-3623: each owner screen's typical and slowest load over the last day (owner-route-timing.ts). Absent: not shown. */
+    screenSpeed?: () => OwnerRoutesLastDay;
     /** BOS-4053: all database backup folder sizes as the host last reported them (null when none was reported). */
     backupsReport?: () => Promise<BackupsReport | null>;
     /** BOS-4241: the server's GitHub write limiter, for the last 24 hours' write counts per kind and token. */
@@ -551,6 +556,8 @@ export function dataHealthService(
         slowQueries: await slowQueries(),
         githubRateLimits: await githubRateLimits().catch(() => []),
         warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown, bkReport, backupsWeekAgo),
+        // BOS-3623: what the owner came to see on this page: how long each screen takes over the last day.
+        screenSpeed: deps.screenSpeed ? deps.screenSpeed() : null,
       };
     },
 
