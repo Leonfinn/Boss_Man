@@ -153,17 +153,17 @@ function Detail({ secret, onChanged }: { secret: Secret; onChanged: () => void }
           <input id={`rotate-${secret.id}`} type="password" autoComplete="off" spellCheck={false} required value={value} onChange={(e) => setValue(e.target.value)} />
         </div>
         {canExpire && (
-          <div className="field">
+          <div className="field" style={{ alignSelf: "flex-start" }}>
             <label style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 400 }}>
               <input type="checkbox" id={`rotate-expires-${secret.id}`} aria-describedby={`rotate-ends-hint-${secret.id}`} checked={expires} onChange={(e) => setExpires(e.target.checked)} />
               The new value expires
             </label>
-            {expires && (
-              <>
-                <label htmlFor={`rotate-ends-${secret.id}`}>Ends on</label>
-                <input id={`rotate-ends-${secret.id}`} type="date" aria-describedby={`rotate-ends-hint-${secret.id}`} value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
-              </>
-            )}
+          </div>
+        )}
+        {canExpire && expires && (
+          <div className="field">
+            <label htmlFor={`rotate-ends-${secret.id}`}>Ends on</label>
+            <input id={`rotate-ends-${secret.id}`} type="date" aria-describedby={`rotate-ends-hint-${secret.id}`} value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
           </div>
         )}
         <button className="btn primary" type="submit">
@@ -192,18 +192,18 @@ function Detail({ secret, onChanged }: { secret: Secret; onChanged: () => void }
       )}
       {canExpire && (
         <form onSubmit={saveEndsOn} style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "flex-end" }}>
-          <div className="field">
+          <div className="field" style={{ alignSelf: "flex-start" }}>
             <label style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 400 }}>
               <input type="checkbox" id={`edit-expires-${secret.id}`} checked={editExpires} onChange={(e) => setEditExpires(e.target.checked)} />
               This secret expires
             </label>
-            {editExpires && (
-              <>
-                <label htmlFor={`edit-ends-${secret.id}`}>Ends on</label>
-                <input id={`edit-ends-${secret.id}`} type="date" value={editEndsOn} onChange={(e) => setEditEndsOn(e.target.value)} />
-              </>
-            )}
           </div>
+          {editExpires && (
+            <div className="field">
+              <label htmlFor={`edit-ends-${secret.id}`}>Ends on</label>
+              <input id={`edit-ends-${secret.id}`} type="date" value={editEndsOn} onChange={(e) => setEditEndsOn(e.target.value)} />
+            </div>
+          )}
           <button className="btn" type="submit">
             Save end date
           </button>

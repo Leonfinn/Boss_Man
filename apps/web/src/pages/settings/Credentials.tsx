@@ -258,17 +258,17 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
           <input id="cred-env" className="mono" autoComplete="off" required pattern="[A-Z_][A-Z0-9_]*" value={env} onChange={(e) => setEnv(e.target.value.toUpperCase())} />
         </div>
         {!existing && c && defaultTokenLifeDays(c.kind) !== null && (
-          <div className="field">
+          <div className="field" style={{ alignSelf: "start" }}>
             <label htmlFor="cred-expires" style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 400 }}>
               <input type="checkbox" id="cred-expires" aria-describedby="cred-ends-hint" checked={expires} onChange={(e) => setExpires(e.target.checked)} />
               This secret expires
             </label>
-            {expires && (
-              <>
-                <label htmlFor="cred-ends">Ends on</label>
-                <input id="cred-ends" type="date" aria-describedby="cred-ends-hint" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
-              </>
-            )}
+          </div>
+        )}
+        {!existing && c && expires && defaultTokenLifeDays(c.kind) !== null && (
+          <div className="field">
+            <label htmlFor="cred-ends">Ends on</label>
+            <input id="cred-ends" type="date" aria-describedby="cred-ends-hint" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
           </div>
         )}
         <div style={{ display: "flex", gap: 8 }}>

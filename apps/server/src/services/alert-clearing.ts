@@ -149,6 +149,13 @@ type Card = { id: string; companyId: string; status: string; createdAt: Date; qu
 export function clearWhenOf(context: unknown): ClearWhen[] {
   const raw = (context as { clearWhen?: unknown } | null)?.clearWhen;
   if (!Array.isArray(raw)) return [];
+  // Cards raised before BOS-4012 keep the token's date only in tokenExpiry.expiresAt; fall back to it so clearing or
+  // moving the stored date still closes them.
+  const tokenExpiry = (context as { tokenExpiry?: unknown } | null)?.tokenExpiry;
+  const raisedExpiresAt =
+    tokenExpiry && typeof tokenExpiry === "object" && typeof (tokenExpiry as Record<string, unknown>).expiresAt === "string"
+      ? ((tokenExpiry as Record<string, unknown>).expiresAt as string)
+      : undefined;
   const out: ClearWhen[] = [];
   for (const x of raw) {
     if (!x || typeof x !== "object") continue;
@@ -236,13 +243,15 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         if (typeof c.decisionId === "string") out.push({ kind: "ceoCardAnswered", decisionId: c.decisionId });
         break;
       case "secretReplaced":
-        if (typeof c.secretId === "string" && typeof c.version === "number")
+        if (typeof c.secretId === "string" && typeof c.version === "number") {
+          const expiresAt = typeof c.expiresAt === "string" || c.expiresAt === null ? c.expiresAt : raisedExpiresAt;
           out.push({
             kind: "secretReplaced",
             secretId: c.secretId,
             version: c.version,
-            ...(typeof c.expiresAt === "string" || c.expiresAt === null ? { expiresAt: c.expiresAt } : {}),
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
           });
+        }
         break;
       case "sweepStepOk":
         if (typeof c.step === "string") out.push({ kind: "sweepStepOk", step: c.step });

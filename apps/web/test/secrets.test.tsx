@@ -6,6 +6,7 @@ import type { Company } from "../src/api";
 import { Secrets } from "../src/pages/Secrets";
 import { Credentials } from "../src/pages/Settings";
 import { waitMs } from "./load-scaled-wait";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -245,13 +246,18 @@ describe("adding a credential", () => {  it("starts with no kind chosen and poin
 describe("end date is opt-in (BOS-4012)", () => {
   const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
   const stub = () =>
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: RequestInit) => {
-        if (init?.method === "POST") posts.push({ url, body: JSON.parse(String(init.body)) });
-        return json(init?.method === "POST" && url === "/api/secrets" ? { secret: { id: "s9" }, warnings: [] } : init?.method === "POST" ? {} : []);
-      }),
-    );
+    stubFetchByUrl({
+      "/api/companies/c1/grants": [],
+      "/api/companies/c1/deploy-targets": [],
+      "/api/secrets/s9/grants": {},
+      "/api/secrets": (_url, init) => {
+        if (init?.method === "POST") {
+          posts.push({ url: "/api/secrets", body: JSON.parse(String(init.body)) as Record<string, unknown> });
+          return { secret: { id: "s9" }, warnings: [] };
+        }
+        return [];
+      },
+    });
   afterEach(() => posts.splice(0));
 
   const fillClaudeToken = async () => {
@@ -310,34 +316,37 @@ describe("editing a stored secret's end date (BOS-4012)", () => {
       { id: "s2", name: "Never ends", kind: "claude_oauth_token", hint: "5678", version: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z", expiresAt: null },
     ];
   };
+  const log = { entries: [], summary: { total: 0, byCompany: [], byPurpose: { run: 0, deploy: 0, merge: 0, other: 0 }, perDay: new Array(30).fill(0) } };
+  const write = (id: string) => (url: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    calls.push({ url, method, body });
+    const row = list.find((s) => s.id === id)!;
+    if (method === "PATCH") {
+      row.expiresAt = (body.endsOn as string | null) ?? null;
+      return { secret: row };
+    }
+    row.version += 1;
+    row.expiresAt = (body.endsOn as string | null) ?? null;
+    row.updatedAt = new Date().toISOString();
+    return { secret: row, warnings: [] };
+  };
   const stub = () => {
     calls.splice(0);
     resetList();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: RequestInit) => {
-        const method = init?.method ?? "GET";
-        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
-        if (method !== "GET") calls.push({ url, method, body });
-        if (method === "PATCH" && url.startsWith("/api/secrets/")) {
-          const row = list.find((s) => s.id === url.split("/").pop());
-          if (row) row.expiresAt = (body.endsOn as string | null) ?? null;
-          return json({ secret: row });
-        }
-        if (method === "PUT" && url.endsWith("/value")) {
-          const row = list.find((s) => s.id === url.split("/")[3]);
-          if (row) {
-            row.version += 1;
-            row.expiresAt = (body.endsOn as string | null) ?? null;
-            row.updatedAt = new Date().toISOString();
-          }
-          return json({ secret: row, warnings: [] });
-        }
-        if (url === "/api/secrets") return json(list);
-        if (url.includes("/access-log")) return json({ entries: [], summary: { total: 0, byCompany: [], byPurpose: { run: 0, deploy: 0, merge: 0, other: 0 }, perDay: new Array(30).fill(0) } });
-        return json([]);
-      }),
-    );
+    stubFetchByUrl({
+      "/api/companies/c1/grants": [],
+      "/api/companies/c1/deploy-targets": [],
+      "/api/secrets": () => list,
+      "/api/secrets/s1": write("s1"),
+      "/api/secrets/s2": write("s2"),
+      "/api/secrets/s1/value": write("s1"),
+      "/api/secrets/s2/value": write("s2"),
+      "/api/secrets/s1/grants": [],
+      "/api/secrets/s2/grants": [],
+      "/api/secrets/s1/access-log": log,
+      "/api/secrets/s2/access-log": log,
+    });
   };
   afterEach(() => calls.splice(0));
 

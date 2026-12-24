@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Secrets } from "../src/pages/Secrets";
 import { Credentials } from "../src/pages/settings/Credentials";
+import { stubFetchByUrl } from "./stub-fetch";
 
 const css = readFileSync(path.resolve(process.cwd(), "src/styles.css"), "utf8");
 
@@ -23,16 +24,17 @@ const secretsList = [
   { id: "s2", name: "App Co git token", kind: "generic", hint: "••••5678", version: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z", expiresAt: null },
 ];
 
-const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { "content-type": "application/json" } });
+const accessLog = { entries: [], summary: { total: 0, byCompany: [], byPurpose: { run: 0, deploy: 0, merge: 0, other: 0 }, perDay: new Array(30).fill(0) } };
 const stub = () =>
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url: string) => {
-      if (url === "/api/secrets") return json(secretsList);
-      if (url.includes("/access-log")) return json({ entries: [], summary: { total: 0, byCompany: [], byPurpose: { run: 0, deploy: 0, merge: 0, other: 0 }, perDay: new Array(30).fill(0) } });
-      return json([]);
-    }),
-  );
+  stubFetchByUrl({
+    "/api/secrets": secretsList,
+    "/api/companies/c1/grants": [],
+    "/api/companies/c1/deploy-targets": [],
+    "/api/secrets/s1/grants": [],
+    "/api/secrets/s2/grants": [],
+    "/api/secrets/s1/access-log": accessLog,
+    "/api/secrets/s2/access-log": accessLog,
+  });
 
 type State = { name: string; html: string };
 
@@ -74,7 +76,7 @@ beforeAll(async () => {
   rtl.fireEvent.click(heads[0]!); // App Co Claude token (ends)
   await rtl.waitFor(() => expect(list.container.querySelector("#edit-expires-s1")).toBeTruthy());
   states.push({ name: "edit-ticked", html: checkedIn(list.container.innerHTML, ["edit-expires-s1"]) });
-  rtl.fireEvent.click(heads[1]!); // App Co git token (no end date) — but head index changed after opening; re-query below
+  rtl.fireEvent.click(heads[1]!); // App Co git token (no end date)
   await rtl.waitFor(() => expect(list.container.querySelector("#edit-expires-s2")).toBeTruthy());
   states.push({ name: "edit-unticked", html: list.container.innerHTML });
   list.unmount();

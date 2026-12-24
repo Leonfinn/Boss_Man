@@ -156,6 +156,26 @@ describe("token end dates (BOS-2825)", () => {
     expect((fresh!.context as { tokenExpiry?: { expiresAt?: string } }).tokenExpiry?.expiresAt).toBe(later);
   });
 
+  it("closes an expiry card raised before this change, whose clearWhen has no expiresAt (BOS-4012)", async () => {
+    const at = new Date("2026-11-27T09:00:00Z");
+    const now = { at };
+    const c = (ctx = await setup(now));
+    const ends = day(at, 4);
+    const first = (await c.save({ name: "Old card token", kind: "generic", value: GIT_TOKEN, endsOn: ends })).json() as { secret: { id: string } };
+    expect(await pass(c)).toEqual([first.secret.id]);
+    const [card] = await openCards(c);
+    // The old shape: clearWhen has no expiresAt, but context.tokenExpiry.expiresAt records the date.
+    const oldContext = { ...(card!.context as Record<string, unknown>), clearWhen: [{ kind: "secretReplaced", secretId: first.secret.id, version: 1 }] };
+    await c.db.update(decisions).set({ context: oldContext }).where(eq(decisions.id, card!.id));
+    expect(clearWhenOf(oldContext)).toEqual([{ kind: "secretReplaced", secretId: first.secret.id, version: 1, expiresAt: ends }]);
+    await c.req("PATCH", `/api/secrets/${first.secret.id}`, { endsOn: null });
+    await c.alerts.sweep();
+    expect(await openCards(c)).toHaveLength(0);
+    const [closed] = await allCards(c);
+    expect(closed!.status).toBe("withdrawn");
+    expect((closed!.context as { withdrawn?: { note?: string } }).withdrawn?.note).toMatch(/end date was removed from Old card token/);
+  });
+
   it("raises no reminder for a token saved before this change, which has no date", async () => {
     const c = (ctx = await setup());
     // An old row as the migration left it: no date at all.
