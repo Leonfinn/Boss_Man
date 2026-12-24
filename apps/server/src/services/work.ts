@@ -24,11 +24,11 @@ import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
-import { heldBeforeReviewBy, heldBeforeReviewLabel } from "./overlap-hold.js";
+import { heldBeforeReviewLine } from "./overlap-hold.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
@@ -132,6 +132,8 @@ type TicketPatch = {
   reviewRound?: "new" | "keep";
   /** Why it moved, for the one history line (the owner's move says "Owner moved it to Done"). Defaults to the state note. */
   moveReason?: string;
+  /** Structured detail for the state history row (BOS-4636: Boss Man's own send-back mark). */
+  moveDetail?: Record<string, unknown>;
   /** Boss Man's own move (a review sent back, a landing): not an agent starting work, so the start check (BOS-254) does not apply. */
   internal?: boolean;
   /** Write only if the ticket is still at this version (R81, BOS-897): checked in the UPDATE itself, so a change landing after the caller's read is not overwritten. */
@@ -438,8 +440,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         ];
         const [co] = marked.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
         for (const t of marked) {
-          const by = await heldBeforeReviewBy(db, t.id);
-          if (by.length) heldBeforeReview.set(t.id, heldBeforeReviewLabel(co?.prefix, by));
+          const line = await heldBeforeReviewLine(db, t.id, co?.prefix);
+          if (line) heldBeforeReview.set(t.id, line);
         }
       }
       // BOS-1910: the watchdog's open flag per ticket is the "Looks stuck" verdict (the same flag that goes to the Scrum Master).
@@ -654,6 +656,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // The agent re-checking a card this ticket waits on (BOS-1193): the board says so instead of asking the owner to answer it.
         recheckingBy: [...rechecking].find(([cardId]) => deps.some((d) => d.blockedTicketId === t.id && d.blockerDecisionId === cardId))?.[1] ?? null,
         noReviewer: unreviewed.has(t.id),
+        // BOS-4017: its project has no code repo, so there is nothing to merge; the card says "approve", not "merge".
+        ...(!p.repoUrl ? { noRepo: true } : {}),
         build: t.systemState === "review" ? (builds.get(t.id) ?? null) : null,
         reviewWait: waits.get(t.id) ?? null,
         waitingDecisionId,
@@ -942,7 +946,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (patch.milestoneId) await assertLinkInCompany("milestone", patch.milestoneId, t.companyId);
       if (patch.keyResultId) await assertLinkInCompany("keyResult", patch.keyResultId, t.companyId);
       if (patch.featureId) await assertFeatureInCompany(patch.featureId, t.companyId);
-      const { overLimit: _ignored, internal: _internal, reviewRound: _round, moveReason: _why, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
+      const { overLimit: _ignored, internal: _internal, reviewRound: _round, moveReason: _why, moveDetail: _detail, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
       const dest = patch.projectId && patch.projectId !== t.projectId ? await project(patch.projectId) : null;
       const kids = dest || newParent ? await db.select().from(tickets).where(eq(tickets.parentTicketId, t.id)) : [];
       if (dest) {
@@ -1039,6 +1043,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         expectedVersion: expected,
         outcome: patch.outcome,
         note: patch.moveReason ?? patch.stateNote,
+        detail: patch.moveDetail,
         // A move to another project keeps the state in that board's column and never stops at a limit.
         overLimit: patch.overLimit,
         internal: patch.internal,
@@ -1071,7 +1076,17 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (reparent) {
         // The old parent no longer waits on it; the new one does while it is open.
         if (t.parentTicketId) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t.parentTicketId), eq(ticketDependencies.blockerTicketId, t.id)));
-        if (parent && updated!.systemState !== "done") await this.waitOnSubtask(parent, t.id, actor);
+        if (parent && updated!.systemState !== "done") {
+          // BOS-4565: reparenting a check ticket under its own unmerged build must not block the build before merge;
+          // replace any build -> check wait with check -> build (until merged). Only for a build that will get a merge
+          // commit (checkWaitsOnBuildMerge): a noCode or no-repo build never does, so it keeps the sub-task wait.
+          if (updated!.checksTicketId === parent.id && (await checkWaitsOnBuildMerge(db, parent))) {
+            await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, parent.id), eq(ticketDependencies.blockerTicketId, t.id)));
+            await this.addDependency(t.id, { ticketId: parent.id, until: "merged" }, actor);
+          } else {
+            await this.waitOnSubtask(parent, t.id, actor);
+          }
+        }
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "parent", summary: parent ? `Now a sub-task of "${parent.title}"` : "No longer a sub-task", at: now() });
       }
       // BOS-2682: the reason for joining a released (baselined) feature is kept on the ticket.

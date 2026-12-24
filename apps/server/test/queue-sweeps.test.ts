@@ -73,6 +73,9 @@ async function setup() {
   const cookie = await signedInOwner(rawDb);
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+  // This suite uses very long clock jumps to test stalls and the queue. A new company now starts with a run time
+  // limit (BOS-3666); clear it so runs here are judged only by the stall rules these tests are about.
+  await req("PATCH", `/api/companies/${company.id}`, { maxRunMinutes: null });
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
@@ -609,6 +612,36 @@ describe("stale blockers (R21)", () => {
     const [card] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
     expect(card!.question).toContain('"Point DNS"');
     expect(card!.question).toContain('"Renew cert"');
+  });
+
+  it("raises no card for a blocker parked in backlog with a re-check date still ahead, and flags it once that date passes (BOS-4588)", async () => {
+    ctx = await setup();
+    const blocker = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
+    const tls = await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id });
+    await ctx.req("POST", `/api/tickets/${tls.id}/dependencies`, { ticketId: blocker.id });
+    await ctx.db.update(tickets).set({ systemState: "backlog", blockedUntil: new Date(ctx.clock().getTime() + 30 * HOUR) }).where(eq(tickets.id, blocker.id));
+
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+
+    // Once the re-check date has passed, the usual idle rule applies again.
+    ctx.advance(6 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [row] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    expect(row!.question).toContain('"Buy domain"');
+  });
+
+  it("withdraws an open stale-blocker card when its blocker is parked in backlog with a future re-check date (BOS-4588)", async () => {
+    ctx = await setup();
+    const { domain } = await blockedPair(ctx.ceo.id);
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [card] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+
+    await ctx.db.update(tickets).set({ systemState: "backlog", blockedUntil: new Date(ctx.clock().getTime() + 48 * HOUR) }).where(eq(tickets.id, domain.id));
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    const [row] = await ctx.db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, card!.id));
+    expect(row!.status).toBe("withdrawn");
   });
 
   it("raises no card for a blocker merged and only in its after-merge watch, and frees its until-done links (BOS-4056)", async () => {
@@ -1282,9 +1315,10 @@ describe("stalled runs (R32)", () => {
       await ctx.db.update(runners).set({ lastSeenAt: ctx.clock() });
       expect((await ctx.sweep()).stalledRuns.raised).toBe(0);
     }
-    // The idle-slots alert (BOS-1881) wakes the CEO, and a wake left unrun for an hour lets the no-progress card
-    // appear in this test's long clock jumps; this test is about stalled-run cards only.
-    const stalledCards = async () => (await ctx.alerts()).filter((d) => !/no_progress/.test(JSON.stringify(d)));
+    // The idle-slots alert (BOS-1881) wakes the CEO, a wake left unrun for an hour lets the no-progress card
+    // appear in this test's long clock jumps, and the run time limit (BOS-3666) now stops this company's run once its
+    // clock passes 90 minutes; this test is about stalled-run cards only.
+    const stalledCards = async () => (await ctx.alerts()).filter((d) => !/no_progress/.test(JSON.stringify(d)) && !/run_time_limit/.test(JSON.stringify(d)));
     expect(await stalledCards()).toEqual([]);
     ctx.advance(29 * 60_000);
     await ctx.db.update(runners).set({ lastSeenAt: ctx.clock() });

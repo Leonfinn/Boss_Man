@@ -12,8 +12,8 @@ import { activity, costEvents, decisions, runners } from "../src/db/schema.js";
 // The rules judge allows this (it stays in its own folder); the older text rule says Deny.
 // Made-up keys are joined at run time so this file holds no key-shaped line for the secret scans (BOS-1932).
 const JUDGE_ALLOWS = 'rm -rf shots && git status --porcelain && echo "done" # token ' + ["sk-or-v1", "0123456789abcdef0123456789"].join("-");
-// The rules judge denies this (prints environment values).
-const JUDGE_DENIES = "rm -rf dist && env";
+// The rules judge denies this (reads a password file). Not `env`: that is refused before any card (BOS-4569).
+const JUDGE_DENIES = "rm -rf dist && cat ~/.netrc";
 
 type Win = { answered: number; denied: number; fellBack: number; reasons: Array<{ reason: string; count: number }>; perDay: Array<{ day: string; cards: number }> };
 type Call = { url: string; init: RequestInit };

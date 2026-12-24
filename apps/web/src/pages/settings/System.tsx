@@ -124,6 +124,94 @@ export type GithubWriteHealthView = {
 };
 type DiskBreakdownView = BreakdownData;
 const healthGb = (b: number | null) => (b === null ? "not available" : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(1)} GB`);
+
+/** BOS-3729: one UTC day of updates against the price of them, from the settings route (update-impact.ts). */
+export type UpdateImpactDay = { day: string; serverUpdates: number; runnerUpdates: number; heldMinutes: number; restartedMerges: number };
+
+/** Minutes as the owner reads them: "0", "32m" or "2h 05m". */
+export function heldTimeWords(minutes: number): string {
+  if (!(minutes > 0)) return "0";
+  if (minutes < 60) return `${minutes}m`;
+  return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A UTC day in the short form the table uses ("24 Nov"), so it stays on one line on a phone. */
+export function shortDay(day: string): string {
+  const [, m, d] = day.split("-");
+  const month = MONTHS[Number(m) - 1];
+  return month && d ? `${Number(d)} ${month}` : day;
+}
+
+const impactHead = { padding: "4px 8px 4px 0", fontWeight: 600, verticalAlign: "bottom" as const };
+const impactCell = { padding: "4px 8px 4px 0", whiteSpace: "nowrap" as const };
+
+/**
+ * BOS-3729: the table itself, split from the fetching so a render test can drive it with fixed days. It shows the
+ * price of frequent updates beside the updates themselves, and nothing here changes what Boss Man does.
+ */
+export function UpdateImpactTable({ days }: { days: UpdateImpactDay[] }) {
+  const totalUpdates = days.reduce((n, d) => n + d.serverUpdates + d.runnerUpdates, 0);
+  const totalHeld = days.reduce((n, d) => n + d.heldMinutes, 0);
+  return (
+    <>
+      <p className="muted" style={{ fontSize: 14 }}>
+        The price of keeping Boss Man up to date, per day for the last 14 days: how many times the server was updated or restarted and the runners were updated, how long new runs and checks were kept from starting while an update waited, and how many merges a new server had to start again. Over 14 days that is {totalUpdates} update{totalUpdates === 1 ? "" : "s"} and {heldTimeWords(totalHeld)} of held starts. Nothing here changes what Boss Man does; it only makes the cost of frequent updates visible so it can be judged.
+      </p>
+      <div style={{ overflowX: "auto" }} data-testid="update-impact">
+        <table style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
+          <thead>
+            <tr className="muted" style={{ textAlign: "left" }}>
+              <th style={impactHead}>Day</th>
+              <th style={impactHead}>Server updates</th>
+              <th style={impactHead}>Runner updates</th>
+              <th style={impactHead}>Held starts</th>
+              <th style={impactHead}>Merges restarted</th>
+            </tr>
+          </thead>
+          <tbody>
+            {days.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="muted">Nothing recorded yet; the days fill in as updates happen.</td>
+              </tr>
+            ) : (
+              days.map((d) => (
+                <tr key={d.day}>
+                  <td style={impactCell} title={d.day}>{shortDay(d.day)}</td>
+                  <td style={impactCell}>{d.serverUpdates}</td>
+                  <td style={impactCell}>{d.runnerUpdates}</td>
+                  <td style={impactCell}>{heldTimeWords(d.heldMinutes)}</td>
+                  <td style={{ padding: "4px 0", whiteSpace: "nowrap" }}>{d.restartedMerges}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+/**
+ * BOS-3729: the last 14 UTC days of server and runner updates beside how long new run starts were held for an
+ * update and how many merges a switch restarted. It only measures the price of frequent updates so it can be
+ * judged; nothing here changes what Boss Man does. Read-only, and it fills in by itself as records accumulate.
+ */
+export function UpdateImpact({ companyId }: { companyId?: string }) {
+  const query = companyId ? `?companyId=${encodeURIComponent(companyId)}` : "";
+  const view = usePoll((signal) => api<{ days: UpdateImpactDay[] }>(`/api/maintenance/update-impact${query}`, { signal }), 60_000, `update-impact:${companyId ?? "default"}`);
+  const days = view.data?.days ?? [];
+  return (
+    <Section id="update-impact-h" title="Updates and held starts">
+      {view.error ? (
+        <LoadError what="the update figures" message={view.error.message} onRetry={view.reload} />
+      ) : (
+        <UpdateImpactTable days={days} />
+      )}
+    </Section>
+  );
+}
 const healthChange = (diff: number) => `${diff < 0 ? "−" : "+"}${healthGb(Math.abs(diff))}`;
 const formatUtcUntil = (iso: string) => {
   const ms = Date.parse(iso);

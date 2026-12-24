@@ -85,6 +85,10 @@ case "$*" in
       abc123def459) printf '/var/lib/docker/containers/abc123def459/log|json-file|10m|0|-|-|-|-|-\n' ;;
     esac ;;
   "ps --filter label=com.docker.compose.service=ntfy --format {{.Names}}") echo bm-ntfy-1 ;;
+  # BOS-4512: this project's launchers: the staging stack's (labelled) built from one commit, this install's from another.
+  "ps --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=launcher --format "*) printf 'staging %s\n- %s\n' "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" ;;
+  # ...and every project's, where a second install's launcher comes first: it must not close this install's step.
+  "ps --filter label=com.docker.compose.service=launcher --format "*) printf -- '- %s\n' "$(printf 'c%.0s' {1..40})" ;;
   "ps --filter label=com.docker.compose.service=server --format {{.ID}}") echo abc123def456 ;;
   "ps --filter label=com.docker.compose.service=server-"*) ;;
   "ps -a --filter label=com.docker.compose.service=tailscale --format {{.ID}} {{.State}}") echo 'fedcba987654 running' ;;
@@ -292,6 +296,12 @@ hasnt "$IM/handed.json" '"container_memory"'
 # By hand, with no root, the memory, memory limit, log limit and labels still show; log sizes come only from root's stat.
 (cd "$IM/src" && FAKE_LOGS="$IM/logs" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$IM/by-hand.json" 2>"$IM/err") || { cat "$IM/err"; fail "the reporter failed by hand on the image install (BOS-4108)"; }
 has "$IM/by-hand.json" '"boss-man-server-blue": {"memoryBytes": 314572800, "memoryLimitBytes": 2147483648, "logLimitBytes": 10485760, "install": "boss-man"}'
+# BOS-4512: the launcher image's source commit (its image label) is in the report, by hand and handed root's read; the staging
+# stack's launcher (carrying boss-man.stack) is never taken for this install's.
+LAUNCHER_B="$(printf 'b%.0s' {1..40})"
+has "$K/by-hand.json" "\"launcher\": {\"imageCommit\": \"$LAUNCHER_B\"}"
+has "$K/handed.json" "\"launcher\": {\"imageCommit\": \"$LAUNCHER_B\"}"
+! grep -qF -- "$(printf 'a%.0s' {1..40})" "$K/by-hand.json" || fail "the staging stack's launcher commit was reported as this install's"
 # 2c. BOS-2919: Docker's disk use from `docker system df`. The fake reports all four types with sizes and reclaimable; the
 # section names each with its size and reclaimable in bytes (40.5GB -> 40500000000, 12GB (29%) -> 12000000000). By hand
 # (docker itself) and handed root's read, the section is the same, so it is part of the parity above.
