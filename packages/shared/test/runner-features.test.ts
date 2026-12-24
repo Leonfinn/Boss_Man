@@ -27,10 +27,12 @@ const KNOWN_FEATURES = [
   "branch-head",
   "migration-adopt",
   "antigravity",
+  // BOS-4470 adds "trial-merge" (23): the runner answers workspace.trialMerge, the same-files hold's clash test.
+  "trial-merge",
 ] as const;
 
 describe("RUNNER_FEATURES", () => {
-  it("lists exactly the 22 capability names the server and runner agree on", () => {
+  it("lists exactly the 23 capability names the server and runner agree on", () => {
     expect(RUNNER_FEATURES).toEqual([...KNOWN_FEATURES]);
   });
 

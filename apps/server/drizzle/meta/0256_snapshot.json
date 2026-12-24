@@ -1,5 +1,5 @@
 {
-  "id": "54c58c20-850e-4fca-8b4b-5c2acc0ffe7f",
+  "id": "027c51ed-4e37-4433-97a6-49a2c185e0b6",
   "prevId": "911d6c28-4f2c-43fa-9a70-e341867778f1",
   "version": "7",
   "dialect": "postgresql",
@@ -5591,6 +5591,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "signin_stop_reason": {
+          "name": "signin_stop_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "used_up_until": {
           "name": "used_up_until",
           "type": "timestamp with time zone",
@@ -5718,84 +5724,6 @@
             "funding_source_id",
             "window",
             "resets_at"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.github_account_checks": {
-      "name": "github_account_checks",
-      "schema": "",
-      "columns": {
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "day": {
-          "name": "day",
-          "type": "date",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "login": {
-          "name": "login",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "answer": {
-          "name": "answer",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "status": {
-          "name": "status",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "checked_at": {
-          "name": "checked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "alerted": {
-          "name": "alerted",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "github_account_checks_company_id_companies_id_fk": {
-          "name": "github_account_checks_company_id_companies_id_fk",
-          "tableFrom": "github_account_checks",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "github_account_checks_company_id_day_pk": {
-          "name": "github_account_checks_company_id_day_pk",
-          "columns": [
-            "company_id",
-            "day"
           ]
         }
       },
@@ -10556,6 +10484,12 @@
         "agy_signin_checked_at": {
           "name": "agy_signin_checked_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agy_stop_reason": {
+          "name": "agy_stop_reason",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
