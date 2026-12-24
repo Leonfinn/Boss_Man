@@ -170,8 +170,15 @@ describe("test 11: the updater hands over to the next updater", () => {
 
   test("the new updater crashes on start: it is removed and the old one carries on", async () => {
     const s = await start();
-    s.daemon.failCall = (c) => (c.path.includes("/containers/id") && c.path.endsWith("/start") && s.daemon.find("updater-next") ? { status: 500, body: Buffer.from('{"message":"exec format error"}') } : undefined);
+    let refused = 0;
+    s.daemon.failCall = (c) => {
+      if (c.path !== "/containers/updater-next/start") return undefined;
+      refused++;
+      return { status: 500, body: Buffer.from('{"message":"exec format error"}') };
+    };
     await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
+    // Without this the test can pass by waiting out the hand-over call, which is the test above (BOS-4698).
+    expect(refused).toBe(1);
     expect(s.daemon.find("updater-next")).toBeUndefined();
     expect(s.daemon.find("updater")).toMatchObject({ running: true });
     expect(s.state.get().report?.text).toMatch(/Updater update failed/);
