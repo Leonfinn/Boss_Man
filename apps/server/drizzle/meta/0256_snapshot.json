@@ -1,5 +1,5 @@
 {
-  "id": "53e2f7c9-b997-4636-9fcd-153cda38efb2",
+  "id": "027c51ed-4e37-4433-97a6-49a2c185e0b6",
   "prevId": "911d6c28-4f2c-43fa-9a70-e341867778f1",
   "version": "7",
   "dialect": "postgresql",
@@ -3035,12 +3035,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "recommended_why": {
-          "name": "recommended_why",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "raised_by_agent_id": {
           "name": "raised_by_agent_id",
           "type": "uuid",
@@ -5594,6 +5588,12 @@
         "signin_checked_at": {
           "name": "signin_checked_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "signin_stop_reason": {
+          "name": "signin_stop_reason",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -10484,6 +10484,12 @@
         "agy_signin_checked_at": {
           "name": "agy_signin_checked_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agy_stop_reason": {
+          "name": "agy_stop_reason",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
