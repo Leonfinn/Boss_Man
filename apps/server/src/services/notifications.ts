@@ -536,17 +536,29 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
       return true;
     },
 
-    /** One phone notice for a pile of due reminders, under the old flag push rules, with no extra feed row (BOS-3724). */
-    async pushReminderSummary(n: { title: string; body: string; link: string }): Promise<boolean> {
+    /**
+     * One phone notice for a pile of due reminders, under the old flag push rules, with no extra feed row (BOS-3724).
+     * The attempt is recorded on one of the reminded card rows (pushAttemptedAt, and pushError on a refusal) so ntfy
+     * health and the weekly figures see it. pushedAt is deliberately not set: the summary has no sequence id, so
+     * answering the card cannot clear it.
+     */
+    async pushReminderSummary(n: { title: string; body: string; link: string; decisionId?: string }): Promise<boolean> {
       const s = await getSettings();
       const quiet = inQuietHours(now(), s.quietHours);
       const flagsToPhone = s.pushLevels?.includes("flag") ?? false;
       if (!s.ntfy || !flagsToPhone || quiet) return false;
+      const record = async (pushError: string | null) => {
+        if (!n.decisionId) return;
+        await db.update(notifications).set({ pushAttemptedAt: now(), pushError }).where(eq(notifications.decisionId, n.decisionId));
+      };
       try {
         await push(s, { title: n.title, body: n.body, link: n.link, level: "flag", urgent: false });
+        await record(null);
         return true;
       } catch (err) {
-        deps.log?.(`phone push failed: ${(err as Error).message}`);
+        const msg = (err as Error).message;
+        deps.log?.(`phone push failed: ${msg}`);
+        await record(msg.slice(0, 500));
         return false;
       }
     },

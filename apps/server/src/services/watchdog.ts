@@ -96,7 +96,7 @@ export type WatchdogDeps = {
   /** BOS-3724: a reminder about an open card updates the card's own Notifications row; false when it has none to update (the reminder is then a flag). */
   remindCard?: (decisionId: string, opts?: { push?: boolean }) => Promise<boolean>;
   /** BOS-3724: one phone notice for more due reminders than MAX_OWNER_REMINDERS, with no extra feed row. */
-  pushReminderSummary?: (n: { title: string; body: string; link: string }) => Promise<boolean>;
+  pushReminderSummary?: (n: { title: string; body: string; link: string; decisionId?: string }) => Promise<boolean>;
   /** BOS-3724: the "holding up N tickets" page goes on the card's own Notifications row (one raised only if there is none). */
   holdUpCard?: (decisionId: string, n: { companyId: string; title: string; body: string; link: string }) => Promise<boolean>;
   now?: () => Date;
@@ -1115,7 +1115,12 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const link = `#/tickets/${reminders[0]!.f.ticketId}`;
       // Flags with no card row keep their one feed note; when every unit is a card row, the phone gets one push and the feed adds nothing.
       if (flagged.length > 0) await deps.notifyOwner({ companyId: c.id, level: "flag", title, body, link });
-      else if (deps.pushReminderSummary) await deps.pushReminderSummary({ title, body, link });
+      else if (deps.pushReminderSummary) {
+        // Record the summary push's outcome on the longest-waiting reminded card, so its health and weekly failure are visible.
+        const longest = reminders.reduce((a, b) => (b.idle > a.idle ? b : a));
+        const decisionId = decisionIdOf(longest) ?? cardDecisions[0];
+        await deps.pushReminderSummary({ title, body, link, ...(decisionId ? { decisionId } : {}) });
+      }
     }
     for (const { f, info, idle } of reminders) {
       const reason = `waiting ${ago(idle)} on the owner's decision`;

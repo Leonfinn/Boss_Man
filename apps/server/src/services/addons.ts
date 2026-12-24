@@ -100,9 +100,7 @@ export function addonsService(db: Db, deps: { trustedProxies: string[]; notifySe
           ? { state: "unknown", since: null, source: "ntfy is set up but no phone push has been sent yet" }
           : last.pushError
             ? { state: "stopped", since: attemptedAt!.toISOString(), source: "the last phone push failed", detail: last.pushError }
-            : last.pushedAt
-              ? { state: "running", since: attemptedAt!.toISOString(), source: "ntfy accepted the last push, which doesn't show the phone got it" }
-              : { state: "unknown", since: null, source: "ntfy is set up but no phone push has been sent yet" };
+            : { state: "running", since: attemptedAt!.toISOString(), source: "ntfy accepted the last push, which doesn't show the phone got it" };
         const test = deps.phoneTest ? await deps.phoneTest().catch(() => null) : null;
         ntfy.phone = { testSentAt: test?.sentAt ?? null, confirmedAt: test?.confirmedAt ?? null, ...(test?.url ? { testedUrl: test.url } : {}) };
         ntfy.phoneType = s.phoneType ?? "unknown";

@@ -473,9 +473,9 @@ describe("notification ladder (R44)", () => {
     expect(rows[0]!.pushedAt).not.toBeNull();
   });
 
-  // BOS-3724: more due cards than the flood limit update every card row, but send one phone notice and add no feed row.
-  it("more than 3 cards due for a reminder send one phone push and update every card row (BOS-3724)", async () => {
-    const c = await setup();
+  // BOS-3724: ten open cards each holding a ticket, all due for a reminder together, with the phone set to push flags.
+  async function tenCardsDue(pushStatus: number) {
+    const c = await setup({ pushStatus });
     await c.req("PUT", "/api/notification-settings", { ...SETTINGS, phonePush: undefined, pushLevels: ["flag"] });
     const sm = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Scrum Master" })).json();
     const project = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Site" })).json();
@@ -496,11 +496,36 @@ describe("notification ladder (R44)", () => {
     c.setClock(new Date(t0.getTime() + 600 * 60_000));
     c.pushed.length = 0;
     await c.watchdog.run();
+    const addons = addonsService(c.db, { trustedProxies: [], notifySettings: () => c.notes.getSettings(), now: () => new Date() });
+    return { c, cards, addons };
+  }
+
+  // BOS-3724: more due cards than the flood limit update every card row, but send one phone notice and add no feed row.
+  it("more than 3 cards due for a reminder send one phone push, update every card row and record the accepted attempt (BOS-3724)", async () => {
+    const { c, cards, addons } = await tenCardsDue(200);
     expect(c.pushed).toHaveLength(1);
+    expect(c.pushed[0]!.body).toMatchObject({ title: "10 tickets are waiting for your decision" });
+    expect(c.pushed[0]!.body.sequence_id).toBeUndefined();
     const rows = await c.db.select().from(notifications).where(inArray(notifications.decisionId, cards));
     expect(rows).toHaveLength(10);
     expect(rows.every((r) => r.remindedCount === 1 && r.remindedAt !== null)).toBe(true);
     expect(await c.db.select().from(notifications).where(like(notifications.title, "%waiting for your decision%"))).toHaveLength(0);
+    // The accepted summary is recorded on one reminded card row, without pushedAt (it has no sequence id to clear).
+    const attempted = rows.filter((r) => r.pushAttemptedAt !== null);
+    expect(attempted).toHaveLength(1);
+    expect(attempted[0]).toMatchObject({ pushError: null, pushedAt: null });
+    expect((await addons.facts()).ntfy.state).toBe("running");
+  });
+
+  it("a refused flood summary records the error on a card row and ntfy reads stopped (BOS-3724)", async () => {
+    const { c, cards, addons } = await tenCardsDue(403);
+    expect(c.pushed).toHaveLength(1);
+    const rows = await c.db.select().from(notifications).where(inArray(notifications.decisionId, cards));
+    const failed = rows.filter((r) => r.pushError !== null);
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ pushError: "ntfy answered 403", pushedAt: null });
+    expect(failed[0]!.pushAttemptedAt).not.toBeNull();
+    expect((await addons.facts()).ntfy).toMatchObject({ state: "stopped", detail: "ntfy answered 403", since: failed[0]!.pushAttemptedAt!.toISOString() });
   });
 
   // BOS-3724: a row's latest attempt decides ntfy health, even when a reminder re-pushes the row that was pushed before.
