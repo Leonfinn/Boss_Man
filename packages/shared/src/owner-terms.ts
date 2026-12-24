@@ -136,6 +136,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\brelease window\b/i,
   },
   {
+    // BOS-4157: the Release window line and why text name the CHANGELOG.md record line.
+    id: "docs-check-line",
+    term: "Docs-check line",
+    meaning: "The line in the changelog that records which docs check a Release can use. Changing it while a Release window is open waits until the window closes, like a workflow-file change.",
+    pattern: /\bdocs-check line\b/i,
+  },
+  {
     // BOS-3256: the Company settings page. A purpose is only a starting point the owner can change.
     id: "purpose",
     term: "Purpose",
