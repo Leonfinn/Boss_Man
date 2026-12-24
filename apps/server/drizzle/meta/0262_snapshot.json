@@ -1,5 +1,5 @@
 {
-  "id": "0894e9c7-ce52-42c4-95fd-aa96f8329c0c",
+  "id": "1ee06cd9-b6a6-419c-a3b1-ad8887cb1141",
   "prevId": "18c730bc-4847-492a-8c09-05d2bd637d26",
   "version": "7",
   "dialect": "postgresql",
@@ -10731,6 +10731,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "disk_scratch": {
+          "name": "disk_scratch",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "addons": {
           "name": "addons",
           "type": "jsonb",
@@ -14915,13 +14921,6 @@
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
-        },
-        "company_lessons": {
-          "name": "company_lessons",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
         },
         "updated_by_agent_id": {
           "name": "updated_by_agent_id",
