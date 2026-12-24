@@ -53,6 +53,9 @@ export const sameFile = (a: string, b: string) => a === b || a.endsWith(`/${b}`)
 /** Every one of `files` is among `of` (by sameFile). False for an empty list: no file named, nothing to pin on main. */
 export const allWithin = (files: string[], of: string[]) => files.length > 0 && files.every((f) => of.some((o) => sameFile(o, f)));
 
+/** BOS-4520: whether main's new commits touched any failing test file (by sameFile, so package-relative log paths match). */
+export const mainTouchesTests = (mainFiles: readonly string[], tests: readonly string[]): boolean => mainFiles.some((f) => tests.some((t) => sameFile(f, t)));
+
 /**
  * The failing test files a check log names, as repo paths where the log says which package ran them. vitest prints a file relative
  * to its package (`FAIL  test/a.test.ts > …`); check-quick and check-all name the package in the failed step's label

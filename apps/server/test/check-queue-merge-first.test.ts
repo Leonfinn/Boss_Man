@@ -160,16 +160,17 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
     expect(await s.waiting()).toEqual([fix, starvedMerge]);
   });
 
-  it("counts the idle check slots: capacity less running jobs less the checks a slot could start now", async () => {
+  it("counts the idle check slots: capacity less running jobs less the checks a slot could start now, less the kept quick slot (BOS-4581)", async () => {
     const s = await setup(5);
-    expect(await s.q.spareSlots(s.co.id, 5)).toBe(5);
+    // One of the 5 slots is kept open for incoming quick checks, so it is not spare capacity for merges.
+    expect(await s.q.spareSlots(s.co.id, 5)).toBe(4);
     const a = await s.ticket();
     await s.job(a, { kind: "pre_review", minutesAgo: 5 });
     await s.running(a);
-    expect(await s.q.spareSlots(s.co.id, 5)).toBe(4);
+    expect(await s.q.spareSlots(s.co.id, 5)).toBe(3);
     const b = await s.ticket();
     await s.job(b, { kind: "pre_review", minutesAgo: 3 });
-    expect(await s.q.spareSlots(s.co.id, 5)).toBe(3);
+    expect(await s.q.spareSlots(s.co.id, 5)).toBe(2);
     // Never below zero, even when more checks wait than there are free slots.
     for (let i = 0; i < 6; i++) await s.job(await s.ticket(), { kind: "pre_review", minutesAgo: 1 });
     expect(await s.q.spareSlots(s.co.id, 5)).toBe(0);

@@ -19,7 +19,8 @@ describe("TOTALS_CARDS", () => {
       expect(b.sum + b.remainder).toBe(b.total);
       // A negative leftover is an overlap, never clipped to 0.
       expect(b.overlap).toBe(b.remainder < 0 ? -b.remainder : 0);
-      expect(b.remainderLabel).toBe("Not itemised");
+      // A plan's own reading also holds use outside Boss Man, which the card says in the same line (BOS-4674).
+      expect(b.remainderLabel).toBe(c.key === "funding-week-by-company" ? "Outside Boss Man or not itemised" : "Not itemised");
     });
   }
 
