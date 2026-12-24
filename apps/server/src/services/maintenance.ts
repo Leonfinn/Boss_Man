@@ -597,7 +597,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
   async function withdrawQuestion() {
     const closed = await db
       .update(decisions)
-      .set({ status: "withdrawn", dedupeKey: null })
+      .set({ status: "withdrawn", answeredAt: now(), dedupeKey: null })
       .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'maintenance'`))
       .returning({ id: decisions.id, companyId: decisions.companyId });
     for (const c of closed) await notifyCeoPlansCardClosed(db, c.companyId, c.id, { how: "closed by Boss Man", detail: "the maintenance question no longer applies" });

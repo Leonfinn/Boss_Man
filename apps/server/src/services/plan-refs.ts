@@ -61,8 +61,8 @@ async function companyPrefix(db: Db, companyId: string): Promise<string | null> 
 
 async function ticketsNamed(db: Db, companyId: string, prefix: string | null, numbers: number[]): Promise<TicketLive[]> {
   if (!numbers.length) return [];
-  const rows = await db.select({ number: tickets.number, state: tickets.systemState }).from(tickets).where(and(eq(tickets.companyId, companyId), inArray(tickets.number, numbers), isNotNull(tickets.number)));
-  return rows.map((r) => ({ number: r.number!, ref: `${prefix || "T"}-${r.number}`, state: r.state }));
+  const rows = await db.select({ number: tickets.number, state: tickets.systemState, outcome: tickets.outcome }).from(tickets).where(and(eq(tickets.companyId, companyId), inArray(tickets.number, numbers), isNotNull(tickets.number)));
+  return rows.map((r) => ({ number: r.number!, ref: `${prefix || "T"}-${r.number}`, state: r.state === "done" && r.outcome === "cancelled" ? "cancelled" : r.state }));
 }
 
 /** The refusal a plan naming a closed card is given; the wording of waitsOn addCards, plus the way out. */
@@ -81,8 +81,8 @@ export async function planSaveCheck(db: Db, companyId: string, text: string): Pr
   const refs = planRefs(text, prefix);
   const closed = (await cardsNamed(db, companyId, refs.cards)).filter((c) => c.status !== "open");
   if (closed.length) return { refusal: closedCardRefusal(closed), warning: "" };
-  const done = (await ticketsNamed(db, companyId, prefix, refs.tickets)).filter((t) => t.state === "done");
-  return { refusal: null, warning: done.length ? ` Heads-up: ${done.map((t) => t.ref).join(", ")} ${done.length === 1 ? "is" : "are"} already done, so the plan should not say ${done.length === 1 ? "it is" : "they are"} still open.` : "" };
+  const done = (await ticketsNamed(db, companyId, prefix, refs.tickets)).filter((t) => t.state === "done" || t.state === "cancelled");
+  return { refusal: null, warning: done.length ? ` Heads-up: ${done.map((t) => `${t.ref} is ${t.state === "cancelled" ? "already cancelled" : "already done"}`).join(", ")}, so the plan should not say ${done.length === 1 ? "it is" : "they are"} still open.` : "" };
 }
 
 /**

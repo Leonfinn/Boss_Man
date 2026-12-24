@@ -4207,8 +4207,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-3558: the CEO's queued or held wakes that were only for this card would start a run for nothing.
       await dropSettledCardWakes(db, d.companyId, id, now).catch((err) => log(`answering decision ${id} was saved, but dropping the CEO's wakes for it failed: ${(err as Error).message}`));
       // BOS-3953: a CEO plan (a milestone's or a ticket's) that names this card is now out of date: the CEO is told once to rewrite or clear it.
-      // A permission card is answered all day and no plan is about one, so only the other kinds are looked up.
-      if (ctx.type !== "permission") {
+      // A plain permission card is answered all day and no plan is about one; a plan card (permission with plan: true,
+      // ExitPlanMode's shape) can be named, so it counts.
+      if (ctx.type !== "permission" || ctx.plan) {
         await notifyCeoPlansCardClosed(db, d.companyId, id, { how: "answered", detail: answer }, { wake, log });
       }
 

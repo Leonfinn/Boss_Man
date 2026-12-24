@@ -67,7 +67,7 @@ export function runnerWatchService(db: Db, deps: RunnerWatchDeps) {
   async function clear(runnerId: string, name: string, back = true) {
     const cleared = await db
       .update(decisions)
-      .set({ status: "withdrawn", dedupeKey: null })
+      .set({ status: "withdrawn", answeredAt: now(), dedupeKey: null })
       .where(and(eq(decisions.dedupeKey, runnerOfflineKey(runnerId)), eq(decisions.status, "open")))
       .returning({ id: decisions.id, companyId: decisions.companyId });
     for (const c of cleared) await notifyCeoPlansCardClosed(db, c.companyId, c.id, { how: "closed by Boss Man", detail: "the runner came back" });

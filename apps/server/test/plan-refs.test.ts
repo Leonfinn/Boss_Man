@@ -13,7 +13,7 @@ import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { issueRunToken } from "../src/mcp.js";
-import { decisions, milestones, tickets as ticketsTable, wakes } from "../src/db/schema.js";
+import { decisions, milestones, tickets as ticketsTable, wakes, watchdogActions } from "../src/db/schema.js";
 import { planRefs } from "../src/services/plan-refs.js";
 import { closeCardBySystem } from "../src/services/card-validity.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
@@ -182,6 +182,18 @@ describe("a plan is shown against what it names (BOS-3953)", () => {
     await ctx.db.update(ticketsTable).set({ systemState: "in_progress" }).where(eq(ticketsTable.id, ctx.ticket.id));
     expect(await milestonePlan()).toBe(`Starts once ${ref} is done. (Now: ${ref} in progress.)`);
   });
+
+  it("a cancelled ticket a plan names reads cancelled, not done", async () => {
+    await ctx.db.update(ticketsTable).set({ systemState: "done", outcome: "cancelled" }).where(eq(ticketsTable.id, ctx.ticket.id));
+    const ref = ((await ctx.req("GET", `/api/tickets/${ctx.ticket.id}`)).json() as { ref: string }).ref;
+    await ctx.db.update(milestones).set({ ceoPlan: `Needs ${ref} first.` }).where(eq(milestones.id, ctx.milestone.id));
+    expect(await milestonePlan()).toBe(`Needs ${ref} first. (Now: ${ref} cancelled.)`);
+    const c = await ceoClient();
+    const res = await setPlan(c, `Needs ${ref} first.`);
+    expect(res.isError).not.toBe(true);
+    expect(textOf(res)).toContain(`${ref} is already cancelled`);
+    await c.close();
+  });
 });
 
 describe("a card named in a plan closing wakes the CEO once (BOS-3953)", () => {
@@ -220,6 +232,45 @@ describe("a card named in a plan closing wakes the CEO once (BOS-3953)", () => {
     // Withdrawing it again closes nothing, so there is no second wake.
     expect(await ctx.decisions.withdraw(d.id, { agentId: ctx.worker.id }, "Again")).toBeNull();
     expect(await ceoWakes()).toHaveLength(1);
+  });
+
+  it("answering an ExitPlanMode plan card named in a plan wakes the CEO once", async () => {
+    const [d] = await ctx.db
+      .insert(decisions)
+      .values({
+        companyId: ctx.company.id,
+        kind: "approval",
+        question: "Approve Brian's plan for \"Install guide\"?",
+        options: ["Approve plan", "Keep planning"],
+        recommendedOption: "Approve plan",
+        raisedByAgentId: ctx.worker.id,
+        context: { type: "permission", runnerId: randomUUID(), runId: randomUUID(), requestId: randomUUID(), plan: true, ticketId: ctx.ticket.id, planText: "Write the install guide." },
+      })
+      .returning();
+    const plan = `Waiting on plan card ${d!.id.slice(0, 8)}.`;
+    await ctx.db.update(milestones).set({ ceoPlan: plan }).where(eq(milestones.id, ctx.milestone.id));
+    await ctx.decisions.answer(d!.id, "Keep planning", { note: "Not yet." });
+    const woken = await ceoWakes();
+    expect(woken).toHaveLength(1);
+    expect(woken[0]!.note ?? "").toContain(`names card ${d!.id.slice(0, 8)}, which just closed (answered: Keep planning)`);
+  });
+
+  it("undoing a watchdog question withdraws the card and wakes the CEO once, with a closing date", async () => {
+    const d = await openCard();
+    const plan = `Waiting on card ${d.id.slice(0, 8)}.`;
+    await ctx.db.update(milestones).set({ ceoPlan: plan }).where(eq(milestones.id, ctx.milestone.id));
+    const [a] = await ctx.db
+      .insert(watchdogActions)
+      .values({ companyId: ctx.company.id, kind: "raise_decision", ticketId: ctx.ticket.id, actorAgentId: ctx.worker.id, reason: "Only the owner can decide.", before: { state: "ready" }, after: { decisionId: d.id }, undoable: true })
+      .returning();
+    const undone = await ctx.watchdog.undo(ctx.company.id, a!.id, { reason: "Not needed after all." });
+    expect(undone.what).toBe("withdrew the decision");
+    const [row] = await ctx.db.select().from(decisions).where(eq(decisions.id, d.id));
+    expect(row!.status).toBe("withdrawn");
+    expect(row!.answeredAt).toBeInstanceOf(Date);
+    const woken = await ceoWakes();
+    expect(woken).toHaveLength(1);
+    expect(woken[0]!.note ?? "").toContain(`names card ${d.id.slice(0, 8)}, which just closed (withdrawn: Not needed after all.)`);
   });
 
   it("a card Boss Man closes itself wakes the CEO once, saying Boss Man closed it", async () => {
