@@ -109,6 +109,16 @@ export async function commitIsLive(
 }
 
 /**
+ * BOS-4512: whether an image other than the runners' (the launcher's) was built from `commit` or a later merge, given the
+ * commit it says it was built from. The same rule and merge order as commitIsLive's "runner" side; false when either commit
+ * can't be placed.
+ */
+export async function builtCommitIsLive(db: Db, companyId: string | null, built: string | null, commit: string | null | undefined): Promise<boolean> {
+  if (!built || !commit) return false;
+  return imageContains(built, commit, companyId ? await allMergeOrder(db, companyId) : []);
+}
+
+/**
  * BOS-3681: the go-live facts of a merged ticket that every reader needs (liveMarkedAt is required so no caller can forget
  * it). `laterCommits` is the runner's answer about the ticket's branch: true when it has commits past the recorded merge
  * that aren't merged (a reopened ticket whose new work hasn't merged, BOS-3415), false when it hasn't, null when it can't
