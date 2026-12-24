@@ -29,6 +29,7 @@ let withNothing = "";
 let withPicked = "";
 let penpotNothing = "";
 let penpotPicked = "";
+let gitToken = "";
 const unset = { set: false, hint: null, secretName: null };
 beforeAll(async () => {
   const penpot = { configured: false, url: null, urlHint: null, guardAddress: null, guardTrustsPrivate: false, token: unset, email: unset, password: unset, agentIds: [], exportAgentIds: [] };
@@ -41,6 +42,10 @@ beforeAll(async () => {
   fireEvent.click(screen.getByRole("radio", { name: "Only the agents I tick" }));
   fireEvent.click(screen.getByRole("checkbox", { name: /^A very long agent name/ }));
   withPicked = first.container.innerHTML;
+  fireEvent.change(kind, { target: { value: String([...kind.options].findIndex((o) => o.textContent === "Git token (GitHub or Gitea)") - 1) } });
+  // innerHTML drops a picked option unless it is marked in the markup.
+  kind.options[kind.selectedIndex]!.setAttribute("selected", "");
+  gitToken = first.container.innerHTML;
   cleanup();
   const second = render(<PenpotSettings company={company} />);
   fireEvent.click(await screen.findByRole("button", { name: "Set up Penpot" }));
@@ -166,6 +171,36 @@ describe.skipIf(!browser)("the Add form asks which agents get a key, on the real
         }
       });
     }
+  }
+});
+
+describe.skipIf(!browser)("the Add form asks nothing for a key no agent is handed, on the real page (BOS-4444)", () => {
+  for (const d of devices) {
+    it(`${d.name}: the line that replaces the question fits inside the form and the page does not scroll sideways`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(doc(gitToken), { waitUntil: "load" });
+        const m = await page.evaluate((_: null) => {
+          const form = document.querySelector("form") as HTMLElement;
+          const line = [...form.querySelectorAll("p")].find((p) => p.textContent?.includes("No agent is handed a key saved as GIT_TOKEN"))!.getBoundingClientRect();
+          const save = [...form.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Save")!.getBoundingClientRect();
+          const fb = form.getBoundingClientRect();
+          return {
+            lineInside: line.height > 0 && line.left >= fb.left - 0.5 && line.right <= fb.right + 0.5,
+            questions: form.querySelectorAll('input[type="radio"]').length,
+            saveBelow: save.top >= line.bottom - 0.5,
+            pageScroll: document.documentElement.scrollWidth - window.innerWidth,
+          };
+        }, null);
+        expect(m.lineInside).toBe(true);
+        expect(m.questions).toBe(0);
+        expect(m.saveBelow).toBe(true);
+        expect(m.pageScroll).toBeLessThanOrEqual(1);
+        if (scratch) await page.screenshot({ path: join(scratch, `credentials-git-token-${d.name}.png`), fullPage: true });
+      } finally {
+        await page.close();
+      }
+    });
   }
 });
 
