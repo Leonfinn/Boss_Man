@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { agents, runners as runnersTable, tickets } from "../src/db/schema.js";
+import { agents, companies, runners as runnersTable, tickets } from "../src/db/schema.js";
+import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -206,5 +207,30 @@ describe("the setup wizard (R56)", () => {
     const { secret } = (await c.req("POST", "/api/secrets", { name: "Gitea", kind: "generic", value: "gitea-token" })).json();
     await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
     expect((await c.req("POST", `/api/projects/${project.id}/check-git-token`)).json()).toMatchObject({ ok: true, canPush: false });
+  });
+
+  it("BOS-3666: a company created through the wizard starts with the default run time limit, and the owner can clear it", async () => {
+    const c = (ctx = await setup());
+    const { company } = (await c.req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
+    const read = async () => (await c.db.select({ v: companies.maxRunMinutes }).from(companies).where(eq(companies.id, company.id)))[0]!.v;
+    // The shared default, picked from the runs history (see run-time-limit.ts); not "no limit" as before.
+    expect(await read()).toBe(DEFAULT_MAX_RUN_MINUTES);
+    // Editable on the step: the owner can set a different number.
+    await c.req("PATCH", `/api/companies/${company.id}`, { maxRunMinutes: 120 });
+    expect(await read()).toBe(120);
+    // Or clear it, and clearing stays cleared.
+    await c.req("PATCH", `/api/companies/${company.id}`, { maxRunMinutes: null });
+    expect(await read()).toBeNull();
+  });
+
+  it("BOS-3666: a company that already exists keeps its run time limit when a new company is made", async () => {
+    const c = (ctx = await setup());
+    // An existing company: created before this default, so no limit. Insert it directly as a past row would be.
+    const [old] = await c.db.insert(companies).values({ name: "Old Co", ticketPrefix: "OLD" }).returning();
+    expect(old!.maxRunMinutes).toBeNull();
+    // Making a new company through the wizard must not touch the old one.
+    await c.req("POST", "/api/companies", { name: "New Co" });
+    const [after] = await c.db.select({ v: companies.maxRunMinutes }).from(companies).where(eq(companies.id, old!.id));
+    expect(after!.v).toBeNull();
   });
 });
