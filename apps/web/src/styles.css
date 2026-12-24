@@ -482,6 +482,8 @@ p { margin: 0; }
 @media (prefers-reduced-motion: reduce) { .ticket .row .icon-btn svg { transition: none; } }
 .ticket .top { gap: 4px; }
 .ticket .top .tag, .ticket .top .type { white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+/* The held-before-review tag names a ticket and a file (BOS-4470): on a narrow card it wraps, so the file is never cut off. */
+.ticket .top .tag.wraps { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .ticket .top .ref { margin-left: auto; font-size: 12px; }
 .ticket .clamp2, .done-list .clamp2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .ticket .clamp1 { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -524,7 +526,7 @@ select.fill { width: 100%; min-width: 0; min-height: 40px; padding: 6px 8px; bor
 .window-hold input { margin-top: 3px; }
 .window-hold .pct { white-space: nowrap; }
 .by-company { font-size: 13px; }
-.by-company ul { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+ul.by-company { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .by-company li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
 /* The figures keep their width; the name takes what is left, and only drops to its own line when it can't fit in one. */
 .by-company li > span:first-child { flex: 1 1 12ch; min-width: 0; }
@@ -560,6 +562,8 @@ details.funding-roll-up > .body { display: flex; flex-direction: column; gap: 8p
   .window-hold { grid-template-columns: auto minmax(0, 1fr); }
   .window-hold .pct { grid-column: 2; }
   .by-company li > span:first-child { flex-basis: 100%; }
+  /* One short percentage fits beside the name (BOS-4674). */
+  .by-company.week-parts li > span:first-child { flex-basis: 12ch; }
 }
 /* Visually hidden text in a scrolling table is placed inside it, not against the page, so it can't widen the page. */
 .table-wrap { position: relative; overflow-x: auto; overflow-y: hidden; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
@@ -1081,7 +1085,7 @@ button.preset-card { cursor: pointer; }
 
 /* ---------- Roadmap cards (Now / Next / Later) ---------- */
 .rm-cards { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
-.rm-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--line); border-left: 4px solid var(--c); border-radius: 8px; background: var(--card); }
+.rm-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow-wrap: anywhere; padding: 12px 14px; border: 1px solid var(--line); border-left: 4px solid var(--c); border-radius: 8px; background: var(--card); }
 .rm-card-title { display: flex; gap: 8px; align-items: flex-start; padding: 0; border: 0; background: none; color: var(--ink); text-align: left; font-size: 15px; }
 .rm-card-title a { color: var(--ink); text-decoration: none; }
 .rm-card-title a:hover { text-decoration: underline; }
@@ -1091,9 +1095,11 @@ button.preset-card { cursor: pointer; }
 .rm-card-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; }
 .rm-pin select { width: 100%; min-height: 40px; padding: 4px 8px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--field); color: var(--ink); font-size: 13px; }
 .rm-milestones { list-style: none; margin: 0; padding: 8px 0 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
-.rm-milestones li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.rm-milestones li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
+.rm-milestones li > span { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .rm-milestones .rm-pin { margin-left: auto; }
 .rm-milestones .rm-pin select { min-height: 30px; font-size: 12px; }
+.rm-milestones .rm-progress { flex-basis: 100%; font-size: 12px; }
 .rm-grid { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .rm-grid-head, .rm-grid-row { display: grid; grid-template-columns: minmax(140px, 1fr) repeat(3, minmax(160px, 1.2fr)); }
 .rm-grid-head { background: var(--ground); font-size: 13px; font-weight: 600; }
@@ -1493,15 +1499,38 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .switcher-button { width: 100%; display: flex; gap: 10px; align-items: center; background: var(--side-raised); border: 1px solid #33404f; color: #fff; border-radius: 10px; padding: 8px 12px; text-align: left; font-size: 14px; cursor: pointer; }
 .switcher-name { flex: 1; min-width: 0; display: flex; flex-direction: column; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .switcher-name small { font-weight: 400; font-size: 12px; color: var(--side-muted); }
-.switcher-menu { position: absolute; z-index: 20; left: 0; right: 0; top: calc(100% + 6px); background: var(--side-raised); border: 1px solid #33404f; border-radius: 10px; padding: 6px; box-shadow: 0 10px 30px rgb(0 0 0 / 0.35); display: flex; flex-direction: column; gap: 4px; }
+/* BOS-4648: the search button beside the switcher leaves it narrower than the sidebar, squashing the purpose cards;
+   use the sidebar's full inner width instead. */
+.switcher-menu { position: absolute; z-index: 20; left: 0; right: 0; top: calc(100% + 6px); background: var(--side-raised); border: 1px solid #33404f; border-radius: 10px; padding: 6px; box-shadow: 0 10px 30px rgb(0 0 0 / 0.35); display: flex; flex-direction: column; gap: 4px; max-height: calc(100dvh - 180px); overflow-y: auto; min-width: calc(var(--side-width) - 32px); }
 .switcher-menu ul { gap: 2px; }
 .switcher-menu li button, .switcher-add { width: 100%; display: flex; gap: 10px; align-items: center; background: none; border: 0; color: var(--side-text); border-radius: 8px; padding: 8px 10px; text-align: left; font-size: 14px; cursor: pointer; }
 .switcher-menu li button:hover, .switcher-add:hover, .switcher-menu li button[aria-current="true"] { background: var(--side-active); color: #fff; }
-.switcher-new { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px; }
-/* Exempt on purpose: this box sits on the dark sidebar, so it keeps the sidebar colours and its small size. */
-.switcher-new input { flex: 1; min-width: 0; padding: 6px 8px; border-radius: 6px; border: 1px solid #33404f; background: var(--side); color: #fff; font: inherit; }
-.switcher-new button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 6px 10px; font: inherit; }
-.switcher-new small { width: 100%; color: #ffb4b4; }
+/* BOS-3864: the create-company form is a short two-step panel: a labelled, full-width name field, the four purpose
+   cards (optional) and one clear Create button. It used to be a tiny cut-off text box in a row. */
+/* BOS-4648: break long words in the narrow panel rather than letting them cross its edge on wider fallback fonts. */
+.switcher-new { display: flex; flex-direction: column; gap: 10px; padding: 8px; min-width: 0; overflow-wrap: anywhere; }
+.switcher-new .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.switcher-new .field label { font-size: 13px; font-weight: 600; color: var(--side-text); }
+/* The box spans the panel: on the dark sidebar it keeps the sidebar colours and fills the width. */
+.switcher-new input#new-company { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px; border: 1px solid #33404f; background: var(--side); color: #fff; font: inherit; }
+/* The fieldset keeps its default min-content width unless told otherwise, which pushed the purpose cards out of the panel. */
+.switcher-new-purpose { min-width: 0; }
+.switcher-new-purpose legend { font-size: 13px; color: var(--side-text); padding: 0; margin-bottom: 6px; max-width: 100%; }
+.switcher-new-purpose legend .muted { font-weight: 400; }
+/* One column: the switcher panel is about 200px wide, so two columns clip the second column at the sidebar edge. */
+.switcher-purpose-cards { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.switcher-purpose { display: flex; gap: 6px; align-items: flex-start; padding: 6px 8px; border: 1px solid #33404f; border-radius: 6px; cursor: pointer; font-size: 13px; min-width: 0; }
+.switcher-purpose input { flex: none; margin-top: 3px; }
+.switcher-purpose.picked { border-color: var(--link); }
+.switcher-purpose span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.switcher-purpose small { color: var(--side-muted); line-height: 1.25; }
+.switcher-new-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.switcher-new-actions button[type="submit"] { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font: inherit; cursor: pointer; }
+.switcher-new-actions button[type="submit"]:disabled { opacity: 0.6; cursor: default; }
+.switcher-new small { color: var(--side-muted); }
+.switcher-new small[role="alert"] { color: #ffb4b4; }
+@media (max-width: 640px) { .side .switcher-menu { max-height: calc(100dvh - 72px); } }
+@media (pointer: coarse) { .switcher-new-actions button { min-height: 44px; } .switcher-purpose { min-height: 44px; } }
 @media (max-width: 640px) {
   /* One header row: the mark, the company picker and a menu button (BOS-245). */
   /* The bar takes its natural height on every page; the full-height rule is for the side menu only (BOS-1213). */
@@ -1778,8 +1807,11 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .rec-row { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
 .rec-text { display: flex; flex-direction: column; gap: 4px; flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
 .rec-row > .btn { flex: none; }
+/* BOS-3864: the button and, beside it when the button is disabled, the reason it can't be pressed. */
+.rec-action { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex: none; max-width: min(300px, 100%); }
+.rec-blocked { color: var(--muted); font-size: 13px; text-align: right; }
 .rec-lines { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
-@media (max-width: 520px) { .rec-row > .btn { width: 100%; justify-content: center; text-align: center; } }
+@media (max-width: 520px) { .rec-row > .btn, .rec-action { width: 100%; justify-content: center; text-align: center; align-items: center; } .rec-blocked { text-align: center; } }
 .checklist li > span[aria-hidden] { display: inline-block; width: 1.2em; color: var(--muted); }
 .checklist li.done { color: var(--muted); }
 .checklist li.done > span[aria-hidden] { color: var(--green-ink); }
