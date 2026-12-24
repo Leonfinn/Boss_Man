@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
@@ -52,8 +52,17 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
       repos: [{ projectId: project.id, bytes: extra }],
       removed: [],
     };
-    await built.runners.ingest(runnerRow!, { seq: ++seq, at: clock.toISOString(), event });
-    await new Promise((r) => setTimeout(r, 50));
+    await sendAndWait({ seq: ++seq, at: clock.toISOString(), event });
+  };
+  // The server handles a disk report in the background, after the ingest returns. Waiting for that very handling (not
+  // for a fixed time) is what makes "nothing was released" mean the handler ran and released nothing. A handler that
+  // throws fails the test here; one that was never started fails the count.
+  const onReport = vi.spyOn(built.disk, "onReport");
+  const sendAndWait = async (entry: { seq: number; at: string; event: RunnerEvent }) => {
+    const before = onReport.mock.results.length;
+    await built.runners.ingest(runnerRow!, entry);
+    expect(onReport.mock.results.length, "the server handled the disk report").toBe(before + 1);
+    await onReport.mock.results[before]!.value;
   };
   // A report from a runner built with BOS-3938 (it sends storeBytes).
   const reportNew = (tickets: Array<{ ticketId: string; bytes: number }>) => report(tickets, 0, undefined, undefined, undefined, 500);
