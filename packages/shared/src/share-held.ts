@@ -51,11 +51,11 @@ export function readShareHold(reason: string | null | undefined): ShareHold | nu
 }
 
 /** The ticket page's words: who waits, why, what ends it, and what the owner can do meanwhile. `until` is already in words. */
-export function shareHoldBanner(h: ShareHold, agent: string | null, until: string | null): string {
+export function shareHoldBanner(h: ShareHold, agent: string | null, until: string | null): { headline: string; detail: string } {
   const who = agent ?? "Its agent";
-  const start = h.lending ? `${who} is waiting for spare allowance.` : `${who} is paused until ${until ?? "the weekly reset"}.`;
+  const headline = h.lending ? `${who} is waiting for spare allowance.` : `${who} is paused until ${until ?? "the weekly reset"}.`;
   const ends = h.lending ? ` This starts by itself when there is, or at the reset${until ? ` on ${until}` : ""}.` : "";
-  return `${start} ${sentence(h)}${ends} Run this one now, mark it urgent, or give ${h.company} a ${h.why === "no_share" ? "" : "bigger "}share in Settings.`;
+  return { headline, detail: `${sentence(h)}${ends} Run this one now, mark it urgent, or give ${h.company} a ${h.why === "no_share" ? "" : "bigger "}share in Settings.` };
 }
 
 /** The Board card's line. */

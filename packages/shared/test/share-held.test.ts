@@ -4,7 +4,7 @@ import { isShareHeldReason, readShareHold, shareHeldReason, shareHoldBanner, sha
 
 const hold = (h: Partial<ShareHold> = {}): ShareHold => ({ company: "Acme", plan: "Claude Max", why: "over_share", lending: false, ...h });
 const UNTIL = "Sat 26 Dec at 22:00 UTC";
-const banner = (h: ShareHold) => shareHoldBanner(readShareHold(shareHeldReason(h))!, "Robin", UNTIL);
+const banner = (h: ShareHold) => Object.values(shareHoldBanner(readShareHold(shareHeldReason(h))!, "Robin", UNTIL)).join(" ");
 
 describe("a hold by a company's share, in words", () => {
   it("with lending off, says the reset ends it", () => {
