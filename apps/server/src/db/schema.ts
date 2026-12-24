@@ -953,6 +953,13 @@ export const runs = pgTable("runs", {
    * are a ticket reply, a chat answer or a state note, which counts as look-only. Null when the run has no reading.
    */
   changeKind: text("change_kind"),
+  /**
+   * BOS-4735: whether the run's ticket was held when the run started, and by which kind of hold (merge-held-wakes.ts HoldKind):
+   * "none", "before_review" (behind a same-files merge) or "waiting_to_merge" (approved). Null: no ticket, or started before this was kept.
+   */
+  holdAtStart: text("hold_at_start"),
+  /** The hold in plain words ("waits on BOS-12"); null when it wasn't held. */
+  holdDetail: text("hold_detail"),
   /** The ticket the run was about, when it wasn't formally on it (a nudge naming one). */
   runTicketId: uuid("run_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
   /** The CEO chapter this run belongs to, if any. */

@@ -1702,6 +1702,13 @@
       "when": 1798095357837,
       "tag": "0261_uneven_blade",
       "breakpoints": true
+    },
+    {
+      "idx": 262,
+      "version": "7",
+      "when": 1798141974969,
+      "tag": "0262_windy_arachne",
+      "breakpoints": true
     }
   ]
 }
