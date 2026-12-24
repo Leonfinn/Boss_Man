@@ -261,6 +261,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "How many times a new server had to start a merge attempt again after it took charge, because that attempt was in the middle of landing.",
     pattern: /\bmerges restarted\b/i,
   },
+  {
+    // BOS-3726: the "A cheaper model for look-only wakes" section on Settings → Team and CEO.
+    id: "look-only-wake",
+    term: "Look-only wake",
+    meaning: "A run Boss Man starts by itself, such as a scheduled re-check or a nudge, that only reads what is going on and passes it on (replying, nudging or moving a ticket), without writing code or other real work.",
+    pattern: /\blook-only wake/i,
+  },
 ];
 
 /**

@@ -4,7 +4,7 @@
 // record), so the owner can see which kinds are worth stepping down. Models come from model_options (the same choices
 // the Agents page shows), so a pick is always payable by a funding source the company has.
 import { useEffect, useMemo, useState } from "react";
-import { fitsFundingSources, harnessProviderProblem } from "@boss-man/shared";
+import { fitsFundingSources, harnessProviderProblem, ownerTerm } from "@boss-man/shared";
 import { api, usd, type Company } from "../../api";
 import { LoadError } from "../../components/LoadError";
 import { usePoll } from "../../hooks";
@@ -138,7 +138,7 @@ export function WakeModels({ company }: { company: Company }) {
   return (
     <Section id="wake-models-h" title="A cheaper model for look-only wakes">
       <p className="muted" style={{ fontSize: 14 }}>
-        Off by default: every wake runs on the agent's own model. Here you can pick a cheaper model for a kind of wake that mostly only looks and routes (reads state, replies, nudges, moves a ticket). If that cheaper run turns out to do real work on a ticket, the next run on that ticket goes back to the agent's own model. The share and cost are the last 7 days' runs. Only models a funding source you have can pay for are offered.
+        {ownerTerm("look-only-wake")?.meaning} Off by default: every wake runs on the agent's own model. Here you can pick a cheaper model for a kind of wake that mostly only looks and routes (reads state, replies, nudges, moves a ticket). If that cheaper run turns out to do real work on a ticket, the next run on that ticket goes back to the agent's own model. The share and cost are the last 7 days' runs. Only models a funding source you have can pay for are offered.
       </p>
       {view ? (
         <WakeModelsTable company={company} view={view} onSaved={cur.reload} />
