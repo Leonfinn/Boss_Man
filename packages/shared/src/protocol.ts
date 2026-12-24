@@ -139,6 +139,12 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     error: z.string().max(300).optional(),
     /** The owner pressed Sign out on this runner and hasn't signed in since: not signed in is expected, not a lapse. */
     ownerSignedOut: z.boolean().optional(),
+    /**
+     * BOS-4616: the runner is not starting agy at all, whatever its sign-in, and why, in the words the owner reads. `sure`: this
+     * agy was seen to answer other programs, so only a new version helps; false: it may pass by itself (couldn't be checked, or a
+     * new version is being installed). `signedIn` is then "unknown". Left out by a runner from before BOS-4616.
+     */
+    stopped: z.object({ reason: z.string().min(1).max(700), sure: z.boolean() }).optional(),
   }),
   // The models an agent kind offers, from its ACP session's model option (R60).
   z.object({
@@ -336,6 +342,21 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * above this one in the line, oldest first; nothing is built, pushed or linked.
    */
   z.object({ type: z.literal("workspace.mergeLine"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), branches: z.array(z.object({ ticketId: Uuid, branch: z.string().min(1) })).max(500) }),
+  /**
+   * The trial merge (BOS-4470): for each held ticket, does its branch really clash with main, and with each approved
+   * ticket ahead of it once that one is merged onto main? Read-only (merge-tree, commit-tree of unreferenced objects):
+   * no ref moves and nothing is pushed. `fetch`: the server sets it on a pass's first batch only, and the runner then
+   * fetches only when its last fetch of that repo is older than TRIAL_MERGE_FETCH_FRESH_MS. Up to TRIAL_MERGE_BATCH
+   * items per call, under one repo lock; the runner stops early after its time budget and says `done: false`.
+   */
+  z.object({
+    type: z.literal("workspace.trialMerge"),
+    requestId: z.string(),
+    projectId: Uuid,
+    target: z.string().min(1),
+    fetch: z.boolean(),
+    items: z.array(z.object({ ticketId: Uuid, ahead: z.array(z.object({ ticketId: Uuid, branch: z.string().min(1) })).max(100) })).min(1).max(5),
+  }),
   /**
    * The target's newest first-parent commits after a fetch (BOS-1645): what landed on main, so the server can record a merge
    * whose answer it never got. `filesFor`: commits (from an earlier answer) whose changed files to list too. Read-only.
@@ -568,8 +589,8 @@ export type RunSetupStep = Extract<RunnerMessage, { type: "run.setup" }>["step"]
 /** BOS-4404: how often a run still setting up repeats its step. */
 export const RUN_SETUP_REPEAT_MS = 30_000;
 
-/** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. */
-export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity"] as const;
+/** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. */
+export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity", "trial-merge"] as const;
 /** BOS-3379: the server sends Google sign-ins, readings and Google runs only to a runner whose hello lists this. */
 export const ANTIGRAVITY_FEATURE = "antigravity";
 
@@ -780,6 +801,51 @@ export type MergeLineConflict = { ticketId: string; branch: string; ahead: boole
 
 /** The answer to workspace.mergeLine (BOS-1411): only the branches that really conflict, with their files. */
 export type MergeLineConflictsResult = { conflicts: MergeLineConflict[] };
+
+/** Most held tickets in one workspace.trialMerge call (BOS-4470): one repo lock each, so run starts and checks go between. */
+export const TRIAL_MERGE_BATCH = 5;
+/** A trial-merge call stops starting new items after this long under the repo lock (a starting figure, BOS-4433 point 2). */
+export const TRIAL_MERGE_BUDGET_MS = 2_000;
+/** A pass's first batch fetches only when the runner's last fetch of the repo is older than this (BOS-4433 point 1). */
+export const TRIAL_MERGE_FETCH_FRESH_MS = 5 * 60_000;
+/** At most this many clash files are kept per pair, each cut to TRIAL_MERGE_PATH_MAX characters (the clash records' ceiling). */
+export const TRIAL_MERGE_FILES_MAX = 20;
+export const TRIAL_MERGE_PATH_MAX = 240;
+
+/**
+ * Migration bookkeeping (drizzle's meta/ folder): every two branches that add a migration clash there, and the merge
+ * gate renumbers that case by itself (BOS-690), so it is never a real clash.
+ */
+export const isMigrationBookkeeping = (file: string) => /(^|\/)drizzle\/meta\//.test(file);
+
+/**
+ * The clash files that are really between the two tickets (BOS-4465's rule): not ones the held branch already has with
+ * main alone (its author must catch up with main anyway, whoever is ahead), and not migration bookkeeping. Sorted, capped.
+ */
+export function realClashFiles(files: readonly string[], mainClash: readonly string[]): string[] {
+  const own = new Set(mainClash);
+  return [...new Set(files)]
+    .filter((f) => f && !own.has(f) && !isMigrationBookkeeping(f))
+    .sort()
+    .slice(0, TRIAL_MERGE_FILES_MAX)
+    .map((f) => f.slice(0, TRIAL_MERGE_PATH_MAX));
+}
+
+/**
+ * One approved ticket ahead, tried against the held branch (BOS-4470). "clean": no real clash. "clash": `files` are the
+ * real clash files (realClashFiles). "unreadable": its branch or a git step couldn't be read here, never called clean.
+ */
+export type TrialMergeAhead = { ticketId: string; result: "clean" | "clash" | "unreadable"; files: string[] };
+/**
+ * One held ticket's answer. `head`: the branch commit tested, or null when the branch can't be read (then `ahead` is
+ * empty and the server treats it as no answer). `mainClash`: files it clashes in with main alone (raw, capped).
+ */
+export type TrialMergeItem = { ticketId: string; head: string | null; mainClash: string[]; ahead: TrialMergeAhead[] };
+/**
+ * The answer to workspace.trialMerge. `items` in the order asked, only those finished; `done: false` when the time budget
+ * ran out first (the server sends the rest again). `fetched`: whether this call fetched (the fake-remote test counts it).
+ */
+export type TrialMergeResult = { items: TrialMergeItem[]; done: boolean; fetched: boolean };
 
 /**
  * The answer to workspace.mainLog (BOS-1645): newest first. `at` is the committer time (ISO 8601); `files` only for the

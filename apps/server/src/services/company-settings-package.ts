@@ -26,6 +26,8 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   account: "an alert marker per funding source",
   "quota-held": "an alert marker per funding source",
   "google-signin": "an alert marker per funding source (BOS-3379: the Google sign-in card); the sign-in itself stays in agy on the runner",
+  "google-agy-stopped": "a card dedupe key for a runner that isn't starting Google's agy, not a setting (BOS-4616)",
+  "google-agy-stopped-owner": "the owner's card dedupe key for the same stop, not a setting (BOS-4616)",
   "used-up": "an alert card's group key per funding source, not a setting (BOS-3701)",
   "used-up-owner": "an alert card's group key per funding source, not a setting (BOS-3701)",
   "no-serving-source-repair": "an alert card's group key per funding source, not a setting (BOS-3609)",
@@ -59,6 +61,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   idea: "a portal rate counter, not a setting",
   mail: "a portal rate counter, not a setting",
   portal: "a portal rate counter, not a setting",
+  "ci-token-fallback": "a database lock name, not a setting (BOS-4598)",
   "spend-reconcile": "a card dedupe key, not a setting",
   "cost-out-of-band": "a card dedupe key, not a setting",
   fault: "a stuck-work fault card's group key, not a setting",
@@ -70,6 +73,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "queue-growing": "a stuck-work ledger expectation key, not a setting",
   "quick-check-overdue": "a stuck-work ledger expectation key, not a setting",
   "github-rate-limited": "a card dedupe key for a GitHub rate-limit refusal alert, not a setting (BOS-4319)",
+  "ci-branch-sweep": "a card dedupe key for the leftover CI branch sweep alert, not a setting (BOS-4308)",
 };
 
 /**
