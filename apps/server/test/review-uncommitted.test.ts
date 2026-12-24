@@ -115,7 +115,7 @@ describe("move to review with uncommitted files (BOS-4619)", () => {
     expect((await row(mixed.id)).systemState).toBe("in_progress");
   });
 
-  it("a staged undo of the last commit is refused and names its files, without being offered to commit", async () => {
+  it("a staged undo (or an unclear older index) is refused, names each file once and explains both ways out", async () => {
     const t = await ctx.ticket();
     ctx.diff.current = { ...REAL, uncommitted: { files: ["app.txt", "bad.txt"], foreign: ["app.txt", "bad.txt"] } };
     const out = await toReview(t.id);
@@ -124,6 +124,11 @@ describe("move to review with uncommitted files (BOS-4619)", () => {
     expect(out).toContain('"bad.txt"');
     expect(out).not.toMatch(/Commit them or remove them/);
     expect(out).toMatch(/Don't commit them/);
+    expect(out).toMatch(/staged undo/);
+    expect(out).toMatch(/look before restoring/);
+    expect(out).not.toMatch(/aren't this ticket's work/);
+    expect(out.split('"app.txt"').length - 1).toBe(1);
+    expect(out.split('"bad.txt"').length - 1).toBe(1);
     expect((await row(t.id)).systemState).toBe("in_progress");
   });
 
@@ -173,6 +178,12 @@ describe("review diff warning for files changed after the move (BOS-4619)", () =
     expect(mixed).toContain("fallen behind its branch");
     expect(mixed).toMatch(/Don't commit them/);
     expect(mixed).not.toMatch(/Commit or remove them/);
+    const overlap = uncommittedWarning({ files: ["app.txt", "bad.txt"], foreign: ["app.txt", "bad.txt"] });
+    expect(overlap).toMatch(/staged undo/);
+    expect(overlap).toMatch(/look before restoring/);
+    expect(overlap).not.toMatch(/aren't this ticket's work/);
+    expect(overlap.split('"app.txt"').length - 1).toBe(1);
+    expect(overlap.split('"bad.txt"').length - 1).toBe(1);
   });
 
   it("quotes names with line breaks and caps the list in the warning and refusal", async () => {

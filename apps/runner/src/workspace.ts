@@ -45,6 +45,9 @@ const run = promisify(execFile);
 /** BOS-4472: the file the runner leaves in a kept scratch that belongs to a run with no checkout (see openNoCheckoutScratch). */
 export const NO_CHECKOUT_SCRATCH_MARK = ".no-checkout";
 
+/** BOS-4619: what a copy whose index sits at an older commit is: holding a staged undo, fallen behind (BOS-1231), or unclear. */
+type BehindKind = "undo" | "stale" | "ambiguous";
+
 const VERIFY_KILL_GRACE_MS = 2000;
 /** A review copy's install (BOS-693): seconds from a warm store; a cold one on a slow link can take a few minutes. */
 export const REVIEW_INSTALL_TIMEOUT_MS = 5 * 60_000;
@@ -1041,20 +1044,21 @@ export class Workspaces {
   }
 
   /**
-   * Splits the copy's status files when its index is still an older commit `behind`: a moved-on file whose working
-   * content still equals `behind` differs only because the branch moved, so it is `foreign` (BOS-1231). A moved-on file
-   * the author has edited is theirs. When `behind` is HEAD's own parent, a stale copy and a staged undo of HEAD have
-   * exactly the same index and files, so the file is named as both: the move to review refuses it, and it is never
-   * offered to commit as if the copy had simply fallen behind.
+   * Splits the copy's status files when its index is still an older commit `behind`. An undo of the copy's own commits
+   * (`kind === "undo"`) is all the author's: they may commit it or restore the copy. Otherwise a moved-on file whose
+   * working content still equals `behind` differs only because the branch moved, so it is `foreign` (BOS-1231); a
+   * moved-on file the author has edited is theirs. When the reflogs can't tell an undo from a stale copy (`ambiguous`),
+   * such a file is named as both: the move to review refuses it, and it is never offered to commit as if the copy had
+   * simply fallen behind.
    */
-  private async classifyBehind(repo: string, dir: string, files: string[], behind: string, ambiguous: boolean): Promise<Uncommitted> {
+  private async classifyBehind(repo: string, dir: string, files: string[], behind: string, kind: BehindKind): Promise<Uncommitted> {
+    if (kind === "undo") return { status: "uncommitted", files };
     const movedOn = new Set((await this.git(["diff", "--name-only", "--no-renames", "-z", behind, "HEAD"], { cwd: dir, repo })).split("\0").filter(Boolean));
     const author: string[] = [];
     const foreign: string[] = [];
     for (const f of files) {
-      if (!movedOn.has(f)) author.push(f);
-      else if (!(await this.sameAsCommit(repo, dir, behind, f))) author.push(f);
-      else if (ambiguous) {
+      if (!movedOn.has(f) || !(await this.sameAsCommit(repo, dir, behind, f))) author.push(f);
+      else if (kind === "ambiguous") {
         author.push(f);
         foreign.push(f);
       } else foreign.push(f);
@@ -1062,9 +1066,43 @@ export class Workspaces {
     return { status: "uncommitted", files: author, ...(foreign.length ? { foreign } : {}) };
   }
 
-  /** The first parent of HEAD, or null for a root commit. */
-  private async firstParent(repo: string, dir: string): Promise<string | null> {
-    return (await this.git(["log", "-1", "--format=%P", "HEAD"], { cwd: dir, repo })).split(" ").filter(Boolean)[0] ?? null;
+  /**
+   * BOS-4619: whether a copy whose index is at `behind` holds a staged undo of commits made in this folder, or fell
+   * behind its branch (BOS-1231), read from the copy's own reflogs. Git records every commit made here with a
+   * "commit: ..." entry; a branch moved from elsewhere has no such entry and leaves the new tip in the reflog from an
+   * outside move (fetch, reset, update-ref with no message). If every commit in behind..HEAD was made here it is an
+   * undo; if none was made here and the tip moved externally it is a stale copy; anything else (missing, amended or
+   * rebased history included) is ambiguous and refused rather than guessed.
+   */
+  private async behindKind(repo: string, dir: string, behind: string): Promise<BehindKind> {
+    const range = await this.gitCode(["rev-list", "--first-parent", `${behind}..HEAD`], { cwd: dir, repo });
+    if (range.code !== 0) return "ambiguous";
+    const commits = range.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (!commits.length) return "ambiguous";
+    const refs = new Set<string>(["HEAD"]);
+    const branch = await this.gitCode(["symbolic-ref", "--quiet", "HEAD"], { cwd: dir, repo });
+    if (branch.code === 0 && branch.stdout.trim()) refs.add(branch.stdout.trim());
+    const entries = new Map<string, string[]>();
+    for (const ref of refs) {
+      const log = await this.gitCode(["reflog", "show", "--format=%H%x09%gs", ref], { cwd: dir, repo });
+      if (log.code !== 0) continue;
+      for (const line of log.stdout.split("\n")) {
+        if (!line) continue;
+        const tab = line.indexOf("\t");
+        const sha = (tab >= 0 ? line.slice(0, tab) : line).trim();
+        const gs = (tab >= 0 ? line.slice(tab + 1) : "").trim();
+        if (!/^[0-9a-f]{40}$/.test(sha)) continue;
+        entries.set(sha, [...(entries.get(sha) ?? []), gs]);
+      }
+    }
+    const madeHere = (sha: string) => (entries.get(sha) ?? []).some((gs) => /^commit(?: \((?:merge|cherry-pick)\))?: /.test(gs));
+    // A branch moved from outside (fetch, reset, checkout, update-ref with no message) leaves the new tip in the reflog
+    // without a commit entry; amend and rebase entries are the author's own history and stay unclear.
+    const movedExternally = (gs: string) => gs === "" || /^(fetch|pull|merge|reset|branch|checkout|update|clone)/i.test(gs);
+    if (commits.every(madeHere)) return "undo";
+    const headEntries = entries.get(commits[0]!) ?? [];
+    if (!commits.some(madeHere) && headEntries.some(movedExternally)) return "stale";
+    return "ambiguous";
   }
 
   /**
@@ -1075,12 +1113,15 @@ export class Workspaces {
    * `git status` here then shows everything since as uncommitted: the target's newer files, and the agent's own commits
    * undone. The merge told the author to commit all of it, which is other tickets' code.
    *
-   * The sign is the copy's index: it is still exactly an older commit on the branch's first-parent line (a commit
-   * made in this folder would have moved it along). Then the folder is moved from that commit to the branch head
-   * with git's own two-tree switch (`read-tree -m -u`, what `git checkout` does): files the author changed and the
-   * branch didn't are kept, and it refuses rather than overwrite one that clashes. Whatever is still uncommitted after
-   * that is the author's own. If the switch refuses, the files that differ only because the branch moved on are
-   * `foreign`: never offered to the author, who would be committing other tickets' code.
+   * The sign is the copy's index: it is still exactly an older commit on the branch's first-parent line. BOS-4619 adds
+   * the reflogs: if the commits since then were made in this folder it is a staged undo, never moved up (the switch
+   * would silently drop it), and its files are the author's to commit or restore. Only a copy whose newer commits were
+   * made elsewhere is moved from that commit to the branch head with git's own two-tree switch (`read-tree -m -u`,
+   * what `git checkout` does): files the author changed and the branch didn't are kept, and it refuses rather than
+   * overwrite one that clashes. Whatever is still uncommitted after that is the author's own. If the switch refuses,
+   * the files that differ only because the branch moved on are `foreign`: never offered to the author, who would be
+   * committing other tickets' code. When the reflogs can't tell an undo from a stale copy, nothing is moved and the
+   * moved-on files are listed as both.
    *
    * The ticket's own commits made elsewhere count as moved-on too: their content is on the branch already.
    */
@@ -1089,16 +1130,17 @@ export class Workspaces {
     if (!files.length) return null;
     const behind = await this.staleAt(repo, dir);
     if (!behind) return { status: "uncommitted", files };
-    // A staged undo of HEAD's last commit has this same index and files. Never move the copy up for that shape (the
-    // switch would silently drop the undo); classify it read-only and leave the author to sort it out.
-    if (behind === (await this.firstParent(repo, dir))) return this.classifyBehind(repo, dir, files, behind, true);
+    const kind = await this.behindKind(repo, dir, behind);
+    // A staged undo (or a shape the reflog can't settle) must never be moved up: the switch would silently drop the
+    // undo. Classify it read-only and leave the author to sort it out.
+    if (kind !== "stale") return this.classifyBehind(repo, dir, files, behind, kind);
     const moved = await this.gitCode(["read-tree", "-m", "-u", behind, "HEAD"], { cwd: dir, repo });
     if (moved.code === 0) {
       console.warn(`[runner] ticket copy ${dir} was behind its own branch (at ${behind.slice(0, 8)}); moved it to the branch head (BOS-1231)`);
       const left = await this.statusReadOnly(repo, dir);
       return left.length ? { status: "uncommitted", files: left } : null;
     }
-    return this.classifyBehind(repo, dir, files, behind, false);
+    return this.classifyBehind(repo, dir, files, behind, "stale");
   }
 
   /**
@@ -1111,7 +1153,7 @@ export class Workspaces {
     if (!files.length) return null;
     const behind = await this.staleAt(repo, dir);
     if (!behind) return { status: "uncommitted", files };
-    return this.classifyBehind(repo, dir, files, behind, behind === (await this.firstParent(repo, dir)));
+    return this.classifyBehind(repo, dir, files, behind, await this.behindKind(repo, dir, behind));
   }
 
   /** The older commit on the branch's first-parent line whose tree the copy's index still is, or null (BOS-1231). */

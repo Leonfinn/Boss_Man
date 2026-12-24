@@ -20,7 +20,7 @@ import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
 import { conflictNote } from "./merge-line-conflicts.js";
 import { openHold } from "./review-holds.js";
-import { quoteFileList } from "./review-diff-page.js";
+import { overlappingFiles, quoteFileList } from "./review-diff-page.js";
 import { ReviewError, ReviewHeldError, SignoffPendingError, when, type HoldInput } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -157,6 +157,9 @@ export async function uncommittedRefusal(this: ReviewSelf, ctx: ReviewCtx, ticke
   const files = d?.uncommitted?.files ?? [];
   const foreign = d?.uncommitted?.foreign ?? [];
   if (!files.length) return null;
+  if (overlappingFiles({ files, foreign }).length) {
+    return `Not moved to review: the ticket's copy is at an older commit: it may have fallen behind its branch, or hold a staged undo of the last commit. These files in it aren't on the branch: ${quoteFileList(files)}. Don't commit them unless you staged an undo on purpose (then commit it); otherwise restore the copy to its branch head (or ask the CEO if you're unsure how), and look before restoring, since restoring discards an intended undo. Then move the ticket to review again.`;
+  }
   if (foreign.length) {
     return `Not moved to review: the ticket's copy has fallen behind its branch (its index is at an older commit), and these files in it aren't on its branch: ${quoteFileList(files)}. Don't commit them: committing would undo newer commits on the branch. Get the copy back to its branch head (or ask the CEO if you're unsure how), then move the ticket to review again.`;
   }

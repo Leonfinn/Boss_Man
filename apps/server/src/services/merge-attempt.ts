@@ -25,6 +25,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { ciStep } from "./merge-ci-step.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
+import { overlappingFiles } from "./review-diff-page.js";
 import { ensureSystemHold, failedQuickCheck } from "./review-holds.js";
 import { agentLimitHold } from "./agent-wip.js";
 import { holdInReady } from "./ready-hold-send-back.js";
@@ -504,6 +505,17 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // code on this branch and reset its approvals. The ticket stays in review with the reason; the CEO hears once per reason,
   // and the sweep's merge-stuck card carries it after its one retry.
   if (m.status === "uncommitted" && m.foreign?.length) {
+    const overlap = overlappingFiles(m);
+    if (overlap.length) {
+      const all = [...new Set([...m.files, ...m.foreign])];
+      const note = `Not merged: the ticket's copy on the runner is at an older commit: it may have fallen behind its branch, or hold a staged undo of the last commit. These files in it aren't on the branch: ${all.slice(0, 10).join(", ")}${all.length > 10 ? ", …" : ""}. Don't commit them unless the author staged an undo on purpose (then commit it); otherwise have them restore the copy to its branch head without committing, and look before restoring, since restoring discards an intended undo. The branch itself is unchanged.`;
+      if (note !== t.pullRequestNote) {
+        await db.update(tickets).set({ pullRequestNote: note }).where(eq(tickets.id, ticketId));
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: note });
+        await tellCeo(t, "copy not clean", `${note} Have the author commit the undo if they meant it, or put the copy back to its branch head; look before restoring, since restoring discards an intended undo. Then retry the merge.`).catch(() => undefined);
+      }
+      return { outcome: "uncommitted", delivered: null, detail: m };
+    }
     const note = `Not merged: the ticket's copy on the runner has changes to ${m.foreign.length} file${m.foreign.length > 1 ? "s" : ""} that ${defaultBranch} changed and this branch never touched (${m.foreign.slice(0, 10).join(", ")}${m.foreign.length > 10 ? ", …" : ""})${m.files.length ? `, besides its own uncommitted ${m.files.join(", ")}` : ""}. They aren't this ticket's work, so the author wasn't asked to commit them. The branch itself is unchanged.`;
     if (note !== t.pullRequestNote) {
       await db.update(tickets).set({ pullRequestNote: note }).where(eq(tickets.id, ticketId));

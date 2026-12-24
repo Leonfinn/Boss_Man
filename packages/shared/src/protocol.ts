@@ -619,8 +619,8 @@ export type WorkerCommand = z.infer<typeof WorkerCommand>;
 
 /**
  * The ticket's copy holds changes its branch doesn't: `files` are the author's to commit, `foreign` (BOS-1231) are not.
- * BOS-4619: when the behind commit is HEAD's parent, a staged undo looks exactly like a copy one commit behind, so its
- * files appear in both lists: refused as uncommitted, and never offered to commit as foreign.
+ * BOS-4619: a staged undo of the copy's own commits is listed in `files` (never moved). When the reflogs can't tell an
+ * undo from a copy that fell behind, its files appear in both lists: refused as uncommitted, and never offered to commit.
  */
 export type UncommittedFiles = { files: string[]; foreign?: string[] };
 
