@@ -1,5 +1,5 @@
 {
-  "id": "2611e0e0-d579-4f09-9624-084ef4ebe249",
+  "id": "cdb9e85a-5110-4e11-a350-8df0a6ad0211",
   "prevId": "99d9168e-bfda-4a84-bb69-1c1bba47d3b0",
   "version": "7",
   "dialect": "postgresql",
@@ -1863,6 +1863,12 @@
         },
         "stages": {
           "name": "stages",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "squeeze": {
+          "name": "squeeze",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -10721,12 +10727,6 @@
         },
         "disk_folders": {
           "name": "disk_folders",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "disk_scratch": {
-          "name": "disk_scratch",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
