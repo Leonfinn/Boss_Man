@@ -50,6 +50,8 @@ const api = urlStub({
   "/api/kill-switch": { paused: false },
   "/api/maintenance": { on: false, last: null },
   "/api/maintenance/history": { holds: [] },
+  // Settings → Server and runner → Updates: the last 14 days of updates and held starts (BOS-3729).
+  "/api/maintenance/update-impact": { days: [] },
   "/api/runner-report": { live: [], update: null },
   "/api/release-watch": { active: false },
   "/api/companies/c1/agents": [agent],
