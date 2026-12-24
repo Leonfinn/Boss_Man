@@ -18,6 +18,7 @@ import type { ModelChoice } from "./models.js";
 import { getStandingRules, normalizeStandingRules, setStandingRules, standingRulesError, StandingRulesError } from "./standing-rules.js";
 import { coverageFromRows, type PricedCoverage } from "./cost-check.js";
 import { servedByKind } from "./served-account.js";
+import { usableFundingSources } from "./funding.js";
 
 export class AgentError extends Error {
   constructor(
@@ -64,13 +65,20 @@ export const WIKI_MAINTAINER_HARNESS = "claude";
  */
 export async function linkUnpaidDefaultAgents(db: Db, onlyCompanyId?: string, log: (message: string) => void = (m) => console.warn(m)): Promise<number | null> {
   try {
-    const sources = await db.select().from(fundingSources);
-    if (!sources.some((s) => s.kind === "subscription")) return 0;
+    const plans = (await db.select().from(fundingSources)).filter((s) => s.kind === "subscription");
+    if (!plans.length) return 0;
     const where = and(isNull(agents.retiredAt), isNull(agents.fundingSourceId), sql`coalesce(${agents.model}, '') = ''`, ...(onlyCompanyId ? [eq(agents.companyId, onlyCompanyId)] : []));
-    const unpaid = await db.select({ id: agents.id, agentKind: agents.agentKind }).from(agents).where(where);
+    const unpaid = await db.select({ id: agents.id, agentKind: agents.agentKind, companyId: agents.companyId }).from(agents).where(where);
+    const usableByCompany = new Map<string, typeof plans>();
     let linked = 0;
     for (const a of unpaid) {
-      const pick = fittingSubscriptionFor(a.agentKind, sources);
+      // BOS-3586 review: judged by each agent's own company, so a company's plan never pays for another company's agents.
+      let usable = usableByCompany.get(a.companyId);
+      if (!usable) {
+        usable = await usableFundingSources(db, a.companyId, plans);
+        usableByCompany.set(a.companyId, usable);
+      }
+      const pick = fittingSubscriptionFor(a.agentKind, usable);
       if (!pick) continue;
       await db.update(agents).set({ fundingSourceId: pick.id }).where(eq(agents.id, a.id));
       linked += 1;
@@ -966,10 +974,15 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       // without one isn't left with none (only when there is a source to pick from). BOS-3586: a blank model is
       // the harness's default, so it fits any account that can run the harness and is picked the same way.
       let fundingSourceId = input.fundingSourceId ?? null;
-      if (!fundingSourceId && (await db.select({ id: fundingSources.id }).from(fundingSources)).length) {
-        const pick = (await fittingSources(companyId, agentKind, input.model ?? "", null))[0];
-        if (input.model?.trim() && !pick) throw noSourceForModel(input.model, agentKind);
-        fundingSourceId = pick?.id ?? null;
+      if (!fundingSourceId) {
+        const all = await db.select({ id: fundingSources.id }).from(fundingSources);
+        if (all.length) {
+          // BOS-3586 review: an automatic pick only considers accounts this company can use, never another company's.
+          const usable = await usableFundingSources(db, companyId);
+          const pick = (await fittingSources(companyId, agentKind, input.model ?? "", null, usable))[0];
+          if (input.model?.trim() && !pick) throw noSourceForModel(input.model, agentKind);
+          fundingSourceId = pick?.id ?? null;
+        }
       }
       const [a] = await db
         .insert(agents)
@@ -1018,7 +1031,9 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       if (opts2.deriveFunding && patch.fundingSourceId === undefined && (modelChanged || harnessChanged)) {
         const harness = patch.agentKind ?? before.agentKind;
         const model = patch.model !== undefined ? (patch.model ?? "") : (before.model ?? "");
-        const fits = await fittingSources(before.companyId, harness, model, before.fundingSourceId);
+        // BOS-3586 review: an automatic re-pick only considers accounts this agent's company can use.
+        const usable = await usableFundingSources(db, before.companyId);
+        const fits = await fittingSources(before.companyId, harness, model, before.fundingSourceId, usable);
         const stillFits = !!before.fundingSourceId && fits.some((f) => f.id === before.fundingSourceId);
         if (!stillFits) {
           const pick = fits[0];

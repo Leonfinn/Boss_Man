@@ -11,12 +11,12 @@ import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHori
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
-import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, usesGithubCi, fittingSubscriptionFor } from "@boss-man/shared";
+import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, usesGithubCi } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
-import { fundingService } from "./services/funding.js";
+import { fundingService, fittingSubscriptionForCompany } from "./services/funding.js";
 import { planShareAccuracy } from "./services/plan-share.js";
 import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
 import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, linkUnpaidDefaultAgents } from "./services/agents.js";
@@ -2226,11 +2226,12 @@ export async function buildApp(opts: AppOptions) {
         // BOS-3666: a new company starts with a run time limit, so its first runaway run has a stop. The owner can
         // change or clear it on the setup step or in Settings; existing companies keep whatever they had (null = none).
         const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name), maxRunMinutes: DEFAULT_MAX_RUN_MINUTES, ...(body.purpose && purposePicked ? { purpose: body.purpose, purposeToggles: purposePicked.purposeToggles } : {}) }).returning();
-        const fundingRows = await tx.select({ id: fundingSources.id, name: fundingSources.name, kind: fundingSources.kind, provider: fundingSources.provider, fallbackRank: fundingSources.fallbackRank }).from(fundingSources);
+        const fundingRows = await tx.select().from(fundingSources);
         // BOS-3586: a new company's CEO and Wiki Maintainer are saved paid from a plan that can run them when one is
         // already connected, so neither starts unpaid. Only a subscription is linked automatically; without one they
         // stay unpaid until the owner picks an account or connects a plan (which links them then).
-        const ceoFunding = fittingSubscriptionFor(body.ceo.agentKind, fundingRows, body.ceo.model ?? "")?.id ?? null;
+        // BOS-3586 review: only an account this company can use is linked, never another company's.
+        const ceoFunding = (await fittingSubscriptionForCompany(tx, company!.id, body.ceo.agentKind, body.ceo.model ?? "", fundingRows))?.id ?? null;
         const [ceo] = await tx
           .insert(agents)
           .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, instructions: CEO_TEMPLATE.instructions, fundingSourceId: ceoFunding })
@@ -2238,7 +2239,7 @@ export async function buildApp(opts: AppOptions) {
         // The wiki maintainer starts paused: the owner gives it a model and starts it (R73). It has no model (a blank
         // model is the harness's default), so link it now to a plan that can run it, when one is already connected
         // (BOS-3586 Criterion 4). Without one it stays unpaid until the owner connects a plan, which links it then.
-        const wikiFunding = fittingSubscriptionFor(WIKI_MAINTAINER_HARNESS, fundingRows)?.id ?? null;
+        const wikiFunding = (await fittingSubscriptionForCompany(tx, company!.id, WIKI_MAINTAINER_HARNESS, "", fundingRows))?.id ?? null;
         await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: WIKI_MAINTAINER_HARNESS, paused: true, duty: "wiki", fundingSourceId: wikiFunding });
         return { company: company!, ceo: ceo! };
       });

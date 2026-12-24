@@ -5,7 +5,7 @@
 import { eq } from "drizzle-orm";
 import { strFromU8, unzipSync } from "fflate";
 import { z } from "zod";
-import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, fittingSubscriptionFor, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
+import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { endpointProblem } from "./deploys.js";
 import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
@@ -16,6 +16,7 @@ import { cleanPath, LIMITS, needsLine, noInstructionsReason, normalise, parseSki
 import { sha256 } from "./skill-files.js";
 import { allowsPrivate, gitHostAddress, reachesStack, sendableAddress } from "./launcher.js";
 import { normalizeStandingRules, standingRulesError } from "./standing-rules.js";
+import { fittingSubscriptionForCompany } from "./funding.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { applySettings, PackageSettings, screenSettings } from "./company-settings-package.js";
 import { AGENT_NOTES_FILE, applyNotes, notesLine, screenNotes, screenWatchdog } from "./company-way-of-working.js";
@@ -720,10 +721,11 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
 
     // BOS-3586: when the owner names no account for the import, each imported agent is saved paid from a
     // subscription that can run it when one is connected, so none starts unpaid. A named account is kept as given;
-    // a pay-as-you-go account is never linked automatically.
-    const fundingRows = opts.fundingSourceId ? [] : await tx.select({ id: fundingSources.id, name: fundingSources.name, kind: fundingSources.kind, provider: fundingSources.provider, fallbackRank: fundingSources.fallbackRank }).from(fundingSources);
+    // a pay-as-you-go account is never linked automatically. BOS-3586 review: only an account the imported company
+    // can use is linked (the import grants no secrets, so a source with another company's secret is not usable).
+    const fundingRows = opts.fundingSourceId ? [] : await tx.select().from(fundingSources);
     for (const { a, templateId } of plans) {
-      const fundingSourceId = opts.fundingSourceId ?? fittingSubscriptionFor(a.agentKind, fundingRows, a.model ?? "")?.id ?? null;
+      const fundingSourceId = opts.fundingSourceId ?? (await fittingSubscriptionForCompany(tx, companyId, a.agentKind, a.model ?? "", fundingRows))?.id ?? null;
       const [row] = await tx
         .insert(agents)
         .values({ companyId, name: a.name, role: a.role, title: a.title ?? null, template: templateId ?? a.template ?? null, duty: a.duty ?? null, agentKind: a.agentKind, model: a.model ?? null, thinking: a.thinking ?? null, instructions: (templateId && templateInstructions(templateId)) || (a.instructions ?? null), fundingSourceId, paused: true, avatarAt: a.avatar ? new Date() : null })

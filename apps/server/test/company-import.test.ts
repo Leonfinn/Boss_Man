@@ -115,6 +115,29 @@ describe("company import (docs/11, step 2)", () => {
     for (const a of imported) expect(a.fundingSourceId).toBe(plan.id);
   });
 
+  // BOS-3586 review: an import links only an account the new company can use, never another company's.
+  it("does not link imported agents to another company's account, only to a shared plan (BOS-3586 review)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Source Co" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    // Source Co's own plan: its secret is granted to Source Co only.
+    const { secret } = (await req("POST", "/api/secrets", { name: "Source Co Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-source-co-token" })).json();
+    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const own = (await db.insert(fundingSources).values({ name: "A Source Co Claude", kind: "subscription", provider: "anthropic", secretId: secret.id }).returning())[0]!;
+    // A plan with no stored secret can pay for any company, including the imported one.
+    const shared = (await req("POST", "/api/funding-sources", { name: "Z Shared Claude", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Imported Co" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const imported = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(imported.length).toBeGreaterThan(0);
+    for (const a of imported) {
+      expect(a.fundingSourceId).toBe(shared.id);
+      expect(a.fundingSourceId).not.toBe(own.id);
+    }
+  });
+
   // BOS-763: standing rules travel as plain text and the checklist lists them.
   it("carries standing rules through export and import as plain text", async () => {
     const { req } = await setup();

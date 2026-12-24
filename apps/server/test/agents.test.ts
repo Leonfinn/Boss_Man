@@ -373,6 +373,80 @@ describe("the Agents tab (R62)", () => {
     expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]!.fundingSourceId).toBeNull();
   });
 
+  it("a new company links a shared plan, never another company's account (BOS-3586 review)", async () => {
+    const c = (ctx = await setup());
+    // App Co's own Claude plan: its secret is granted to App Co only.
+    const { secret: ownSecret } = (await c.req("POST", "/api/secrets", { name: "App Co Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-app-co-token" })).json();
+    await c.req("POST", `/api/secrets/${ownSecret.id}/grants`, { companyId: c.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const own = (await c.db.insert(fundingSources).values({ name: "A Claude Max", kind: "subscription", provider: "anthropic", secretId: ownSecret.id }).returning())[0]!;
+    // A plan with no stored secret (signed in on the runner) can pay for any company.
+    const shared = (await c.db.insert(fundingSources).values({ name: "Z Shared Claude", kind: "subscription", provider: "anthropic" }).returning())[0]!;
+    const made = (await c.req("POST", "/api/companies", { name: "Later Co" })).json() as { company: { id: string } };
+    const team = await c.db.select().from(agents).where(eq(agents.companyId, made.company.id));
+    expect(team.find((a) => a.role === "ceo")!.fundingSourceId).toBe(shared.id);
+    expect(team.find((a) => a.duty === "wiki")!.fundingSourceId).toBe(shared.id);
+    expect(own.id).not.toBe(shared.id);
+  });
+
+  it("connecting an account or starting up links only agents in companies that can use it (BOS-3586 review)", async () => {
+    const c = (ctx = await setup());
+    // Both companies start with unpaid CEOs and Wiki Maintainers.
+    const later = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const teamOf = async (companyId: string) => (await c.db.select().from(agents).where(eq(agents.companyId, companyId))).filter((a) => a.role === "ceo" || a.duty === "wiki");
+    expect((await teamOf(c.company.id)).every((a) => a.fundingSourceId === null)).toBe(true);
+    expect((await teamOf(later.company.id)).every((a) => a.fundingSourceId === null)).toBe(true);
+    // App Co connects its own Claude plan through the real route: the POST /api/funding-sources hook runs.
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "App Co Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-app-co-token" })).json();
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: c.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const own = (await c.req("POST", "/api/funding-sources", { name: "A Claude Max", kind: "subscription", provider: "anthropic", secretId: secret.id })).json() as { id: string };
+    // App Co's unpaid default-model agents are linked; Other Co's are not.
+    expect((await teamOf(c.company.id)).every((a) => a.fundingSourceId === own.id)).toBe(true);
+    expect((await teamOf(later.company.id)).every((a) => a.fundingSourceId === null)).toBe(true);
+    // A plan whose secret is granted to both companies can pay for both: the start-up pass links Other Co to it.
+    const { secret: bothSecret } = (await c.req("POST", "/api/secrets", { name: "Shared Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-shared-token" })).json();
+    for (const companyId of [c.company.id, later.company.id]) await c.req("POST", `/api/secrets/${bothSecret.id}/grants`, { companyId, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const shared = (await c.db.insert(fundingSources).values({ name: "Z Shared Claude", kind: "subscription", provider: "anthropic", secretId: bothSecret.id }).returning())[0]!;
+    await c.db.delete(settings).where(eq(settings.key, UNPAID_AGENT_BACKFILL_DONE));
+    const pass = await linkUnpaidDefaultAgentsOnce(c.db, () => {});
+    expect(pass.applied).toBe(true);
+    expect((await teamOf(later.company.id)).every((a) => a.fundingSourceId === shared.id)).toBe(true);
+    expect((await teamOf(c.company.id)).every((a) => a.fundingSourceId === own.id)).toBe(true);
+  });
+
+  it("a hire or edit on the default model picks only an account the company can use (BOS-3586 review)", async () => {
+    const c = (ctx = await setup());
+    const later = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const account = async (companyId: string, name: string) => {
+      const { secret } = (await c.req("POST", "/api/secrets", { name: `${name} secret`, kind: "claude_oauth_token", value: `sk-ant-oat01-${name.replace(/\s+/g, "-").toLowerCase()}` })).json();
+      await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+      return (await c.db.insert(fundingSources).values({ name, kind: "subscription", provider: "anthropic", secretId: secret.id }).returning())[0]!;
+    };
+    // App Co's account sorts first alphabetically; Other Co has its own too, so an unscoped pick would choose App Co's.
+    const appAccount = await account(c.company.id, "A App Co Claude");
+    const otherAccount = await account(later.company.id, "Z Other Co Claude");
+    // Hire on the default model without naming an account: Other Co's own account, never App Co's.
+    const hired = (await c.req("POST", `/api/companies/${later.company.id}/agents`, { name: "Default Dev", template: "engineer", agentKind: "claude", model: null })).json() as { id: string; fundingSourceId: string | null };
+    expect(hired.fundingSourceId).toBe(otherAccount.id);
+    expect(hired.fundingSourceId).not.toBe(appAccount.id);
+    // Edit to the default model without naming an account: again Other Co's own account.
+    const [eng] = await c.db
+      .insert(agents)
+      .values({ companyId: later.company.id, name: "Edit Dev", role: "worker", agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: null })
+      .returning();
+    expect((await c.req("PATCH", `/api/agents/${eng!.id}`, { model: null })).statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng!.id)))[0]).toMatchObject({ model: null, fundingSourceId: otherAccount.id });
+    // A company with no usable account keeps the agent unpaid ("Choose one"), even though App Co's account exists.
+    const third = (await c.req("POST", "/api/companies", { name: "Third Co" })).json() as { company: { id: string } };
+    const lone = (await c.req("POST", `/api/companies/${third.company.id}/agents`, { name: "Lone Dev", template: "engineer", agentKind: "claude", model: null })).json() as { id: string; fundingSourceId: string | null };
+    expect(lone.fundingSourceId).toBeNull();
+    const [edit] = await c.db
+      .insert(agents)
+      .values({ companyId: third.company.id, name: "Edit Lone", role: "worker", agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: null })
+      .returning();
+    expect((await c.req("PATCH", `/api/agents/${edit!.id}`, { model: null })).statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, edit!.id)))[0]).toMatchObject({ model: null, fundingSourceId: null });
+  });
+
   it("drops a stale source when a direct save changes the harness and clears the model (BOS-3586 review)", async () => {
     // Rod's optional note: a direct PATCH that changes agentKind and sets model: null with no source named used to
     // leave the old, now-incompatible source attached. It must re-pick a source that can run the new harness, or drop
