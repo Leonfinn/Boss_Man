@@ -130,15 +130,16 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
 
   it("transitive merge/done behind an urgent yieldTo or manual blocker does not wake the held-before-review ticket", async () => {
     // Shape seen 9-10 Dec (BOS-4010 -> BOS-3889 -> BOS-4026/3475; BOS-4073 -> BOS-3603 -> BOS-3708):
-    // A is approved, urgent U makes A yield (yieldTo: true), and B is held before review behind A.
+    // A is approved and B is held before review behind A; then urgent U makes A yield (yieldTo: true). BOS-4383 releases a
+    // hold whose blocker is itself blocked (A now waits on U) on the next sweep; this test only checks the wake path.
     const a = await mk("Approved A", { diffFiles: FILES, assigneeAgentId: ctx.other.id, stateNote: "Approved and waiting to merge." });
     await approve(a.id);
-    const u = await mk("Urgent U", { diffFiles: FILES, urgent: true, assigneeAgentId: ctx.other.id });
-    await ctx.scheduler.onTicketReview(u.id, null);
     const b = await mk("Held B", { diffFiles: FILES });
     await ctx.scheduler.onTicketReview(b.id, null);
     expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    const u = await mk("Urgent U", { diffFiles: FILES, urgent: true, assigneeAgentId: ctx.other.id });
+    await ctx.scheduler.onTicketReview(u.id, null);
     await ctx.db.delete(wakes);
 
     // U merges, then closes: neither A (yielded to U) nor B (held behind A) gets a stale-note wake.

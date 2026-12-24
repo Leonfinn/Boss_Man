@@ -208,6 +208,12 @@ export async function blockedHolds(db: Db, ticketId: string, opts: { now?: Date;
 /** Who is asking for the link: an agent's run, or the system acting on its own (loop guards, risk sign-off). */
 export type LinkActor = { type: "agent"; agentId: string | null } | { type: "system" };
 
+/** BOS-4383: who made a waits-on link. Only Boss Man's own hold origins are ever cleaned up by the hold sweeps. */
+export const LINK_ORIGIN_MANUAL = "manual";
+export const LINK_ORIGIN_OVERLAP_HOLD = "overlap_hold";
+export const LINK_ORIGIN_REMERGE_HOLD = "remerge_hold";
+export type TicketLinkOrigin = typeof LINK_ORIGIN_MANUAL | typeof LINK_ORIGIN_OVERLAP_HOLD | typeof LINK_ORIGIN_REMERGE_HOLD;
+
 export type DependencyWrite = {
   companyId: string;
   blockedTicketId: string;
@@ -221,6 +227,8 @@ export type DependencyWrite = {
   untilReason?: string | null;
   /** Move the blocked ticket to blocked in the same call (a decision or a loop guard holding it). */
   hold?: boolean;
+  /** BOS-4383: who made the link; default manual (a person or agent), unless a hold names its own origin. */
+  origin?: TicketLinkOrigin;
   now?: () => Date;
 };
 
@@ -267,6 +275,7 @@ export async function addTicketDependency(db: Db, input: DependencyWrite) {
     if (!b) throw new WorkError(422, "The blocking ticket must be in the same company. Use an engagement to wait on another company.");
   }
   await assertLinkAllowed(db, input);
+  const now = input.now ?? (() => new Date());
   const [dep] = await db
     .insert(ticketDependencies)
     .values({
@@ -276,6 +285,8 @@ export async function addTicketDependency(db: Db, input: DependencyWrite) {
       blockerEngagementId: input.blockerEngagementId ?? null,
       until: input.blockerTicketId ? (input.until ?? "merged") : "done",
       untilReason: input.blockerTicketId && input.until === "done" ? (input.untilReason?.trim() || null) : null,
+      origin: input.origin ?? LINK_ORIGIN_MANUAL,
+      createdAt: now(),
     })
     .returning();
   if (input.hold) {

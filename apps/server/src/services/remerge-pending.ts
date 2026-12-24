@@ -25,7 +25,7 @@ import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
 import { OVERLAP_HOLD_KIND } from "./overlap-hold.js";
 import { priorSignoff } from "./signoff.js";
-import { addTicketDependency, ticketBlockerFinished } from "./ticket-links.js";
+import { addTicketDependency, LINK_ORIGIN_REMERGE_HOLD, ticketBlockerFinished } from "./ticket-links.js";
 
 export const REMERGE_PENDING_KIND = "remerge_pending";
 export const REMERGE_ENDED_KIND = "remerge_pending_ended";
@@ -92,7 +92,7 @@ export async function markRemergePending(db: Db, ticketId: string, reason: strin
       // Already linked either way (a second clash keeps the first clash's yield link): nothing new. A kept yield ends with the
       // newest mark, through releaseStrandedRemergeYields, not through this mark's `yielded` list.
       if (either) continue;
-      await addTicketDependency(db, { companyId: t.companyId, blockedTicketId: b.ticketId, blockerTicketId: t.id, until: "merged", actor: { type: "system" }, now: () => at });
+      await addTicketDependency(db, { companyId: t.companyId, blockedTicketId: b.ticketId, blockerTicketId: t.id, until: "merged", actor: { type: "system" }, origin: LINK_ORIGIN_REMERGE_HOLD, now: () => at });
       await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId: b.ticketId, author: "system", text: remergeYieldNote(me, b.files) });
       // The same row an urgent yield writes, so the link reads as ordering only (overlapLinkBlockers) and is never swept as a hold.
       await record(db, { companyId: t.companyId, ticketId: b.ticketId, kind: OVERLAP_HOLD_KIND, summary: `Waits for ${me.ref ?? me.title} to land first (sent back for a clash, keeps its place)`, detail: { blockerIds: [t.id], files: b.files, yieldTo: true, remerge: true }, at });
@@ -210,10 +210,14 @@ export function remergeYieldReleasedNote(a: Named): string {
  */
 export async function releaseStrandedRemergeYields(db: Db, at: Date = new Date()): Promise<number> {
   // Only the rows whose link still exists, on the partial index activity_remerge_yield: a released yield costs nothing later.
+  // BOS-4383: only the link this clash wait made itself; a link a person added (origin manual) or one with no maker recorded (null) is kept.
   const links = await db
     .selectDistinct({ id: ticketDependencies.id, blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until, companyId: tickets.companyId, number: tickets.number, title: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit })
     .from(activity)
-    .innerJoin(ticketDependencies, and(eq(ticketDependencies.blockedTicketId, activity.ticketId), sql`(${activity.detail}->'blockerIds') @> jsonb_build_array(${ticketDependencies.blockerTicketId}::text)`))
+    .innerJoin(
+      ticketDependencies,
+      and(eq(ticketDependencies.blockedTicketId, activity.ticketId), eq(ticketDependencies.origin, LINK_ORIGIN_REMERGE_HOLD), sql`(${activity.detail}->'blockerIds') @> jsonb_build_array(${ticketDependencies.blockerTicketId}::text)`),
+    )
     .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .where(and(eq(activity.kind, OVERLAP_HOLD_KIND), sql`${activity.detail}->>'remerge' = 'true'`));
   let removed = 0;

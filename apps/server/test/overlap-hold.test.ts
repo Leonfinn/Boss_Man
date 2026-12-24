@@ -13,6 +13,9 @@ import { sweepNoReviewerCards } from "../src/services/signoff.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
 import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
+import { createHold } from "../src/services/review-holds.js";
+import { REMERGE_PENDING_MS, endRemergePending, markRemergePending } from "../src/services/remerge-pending.js";
+import { addTicketDependency } from "../src/services/ticket-links.js";
 import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -498,5 +501,207 @@ describe('no "no agent can review" card for a ticket the same-files hold is abou
     await ctx.db.update(activity).set({ at: new Date(Date.now() - 20 * 60_000) }).where(eq(activity.ticketId, fresh.id));
     expect(await sweepNoReviewerCards(ctx.db)).toBe(1);
     expect(await openCards()).toHaveLength(1);
+  });
+});
+
+// BOS-4383: a ticket held on a real clash does not wait with no end behind a ticket that is itself blocked; and a
+// waits-on link added by a person is never removed by Boss Man's hold cleanups.
+describe("BOS-4383: blocked ticket ahead, and hand-made links", () => {
+  const origins = async (blocked: string) => (await deps(blocked)).map((d) => [d.blockerTicketId, d.origin]);
+
+  it("B held for a real clash behind A is released within one sweep once A gets a waits-on link to C", async () => {
+    const a = await mk("Approved A", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect(await origins(b.id)).toEqual([[a.id, "overlap_hold"]]);
+
+    const c = await mk("Blocker C", { systemState: "in_progress", assigneeAgentId: ctx.other.id });
+    await ctx.work.addDependency(a.id, { ticketId: c.id, until: "merged" }, null);
+
+    await ctx.sweeps.run();
+
+    expect(await deps(b.id)).toEqual([]);
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    expect((await row(b.id)).systemState).toBe("ready");
+    const last = (await notes(b.id)).at(-1)!;
+    expect(last).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (has an open waits-on link)`);
+    expect((await row(a.id)).systemState).toBe("review");
+    expect((await deps(a.id)).map((d) => d.blockerTicketId)).toEqual([c.id]);
+  });
+
+  it("a held B stays held while A can move, even with a harmless open question card or a normal sign-off card on A", async () => {
+    const a = await mk("Approved A", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+
+    // A harmless open question: linked to A, but it does not hold A's merge.
+    const [question] = await ctx.db
+      .insert(decisions)
+      .values({ companyId: ctx.co.company.id, kind: "question", question: "Clarify behaviour?", options: ["Yes", "No"], recommendedOption: "Yes", status: "open", tier: "owner", context: { type: "question", ticketId: a.id } })
+      .returning();
+    await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: a.id, blockerDecisionId: question!.id, actor: { type: "system" } });
+    // A normal owner sign-off card waits for the owner, not another ticket: it does not make A blocked either.
+    await ctx.db.insert(decisions).values({ companyId: ctx.co.company.id, kind: "question", question: "Approve merge?", options: ["Approve", "Send back"], recommendedOption: "Approve", status: "open", tier: "owner", context: { type: "risk_review", ticketId: a.id } });
+
+    // A new ticket moving to review is still held behind A, and the sweep leaves B held.
+    const d = await mk("New B", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(d.id, null);
+    expect((await row(d.id)).reviewHeldAt).not.toBeNull();
+    expect(await origins(d.id)).toEqual([[a.id, "overlap_hold"]]);
+
+    await ctx.sweeps.run();
+    expect(await origins(b.id)).toEqual([[a.id, "overlap_hold"]]);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect((await row(b.id)).systemState).toBe("review");
+    expect(await reviews(b.id)).toEqual([]);
+  });
+
+  it("an open card that holds A's merge releases B with that reason", async () => {
+    const files = ["src/held-card.ts"];
+    const a = await mk("Approved A with card", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    const [card] = await ctx.db
+      .insert(decisions)
+      .values({ companyId: ctx.co.company.id, kind: "question", question: "Must answer first?", options: ["Yes"], recommendedOption: "Yes", status: "open", tier: "owner", context: { type: "question", ticketId: a.id, holdsMerge: true } })
+      .returning();
+    await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: a.id, blockerDecisionId: card!.id, actor: { type: "system" } });
+
+    await ctx.sweeps.run();
+    expect(await deps(b.id)).toEqual([]);
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (has an open card that holds its merge)`);
+  });
+
+  it("a reviewer's hold on A releases B with that reason", async () => {
+    const files = ["src/held-reviewer.ts"];
+    const a = await mk("Approved A on reviewer hold", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    await createHold(ctx.db, { ticketId: a.id, reviewRequestId: null, reviewerAgentId: ctx.other.id, reason: "Waiting for an outside fix", releaseAt: null, waits: [] });
+
+    await ctx.sweeps.run();
+    expect(await deps(b.id)).toEqual([]);
+    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (its merge is held by a reviewer)`);
+  });
+
+  it("a clean trial merge keeps a waits-on link added by hand after an old hold record, and the ticket stays in Review (not Ready)", async () => {
+    const files = ["src/head-hand-clean.ts"];
+    const a = await mk("Once held ahead", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Once held", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect(await origins(b.id)).toEqual([[a.id, "overlap_hold"]]);
+    // The hold is lifted by hand, then a waits-on link is added by hand between the same two tickets. The old overlap_hold row stays.
+    await ctx.db.delete(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, b.id));
+    await ctx.db.update(tickets).set({ reviewHeldAt: null }).where(eq(tickets.id, b.id));
+    await ctx.work.addDependency(b.id, { ticketId: a.id, until: "merged" }, null);
+    ctx.trial.setRule(() => []);
+
+    const r = await overlapHold(ctx.db, b.id, { trial: ctx.trial });
+    expect(r).toMatchObject({ held: false, tested: "clean" });
+    expect(await origins(b.id)).toEqual([[a.id, "manual"]]);
+    await ctx.sweeps.run();
+    expect(await origins(b.id)).toEqual([[a.id, "manual"]]);
+    expect((await row(b.id)).systemState).toBe("review");
+  });
+
+  it("adding a hand link to a pair the hold already linked makes it the person's link, kept on a clean trial merge", async () => {
+    const files = ["src/head-hand-same-row.ts"];
+    const a = await mk("Hold ahead", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect(await origins(b.id)).toEqual([[a.id, "overlap_hold"]]);
+    await ctx.work.addDependency(b.id, { ticketId: a.id, until: "merged" }, null);
+    expect(await origins(b.id)).toEqual([[a.id, "manual"]]);
+    ctx.trial.setRule(() => []);
+
+    await ctx.scheduler.onTicketReview(b.id, null);
+
+    expect(await origins(b.id)).toEqual([[a.id, "manual"]]);
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    expect((await row(b.id)).systemState).toBe("review");
+  });
+
+  it("a clean trial merge still removes the hold's own link and releases the held ticket", async () => {
+    const files = ["src/head-own-clean.ts"];
+    const a = await mk("Approved A", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect(await origins(b.id)).toEqual([[a.id, "overlap_hold"]]);
+    ctx.trial.setRule(() => []);
+
+    await ctx.scheduler.onTicketReview(b.id, null);
+
+    expect(await deps(b.id)).toEqual([]);
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    expect((await row(b.id)).systemState).toBe("review");
+    expect((await reviews(b.id)).length).toBeGreaterThan(0);
+  });
+
+  /** An urgent A approved in the line, and B approved on the same files; the gate sends A back for a clash with main. */
+  const sentBackForClash = async (files: string[]) => {
+    const a = await mk("Urgent clash ahead", { diffFiles: files, urgent: true, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Approved same files", { diffFiles: files });
+    await approve(b.id);
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
+    expect(await markRemergePending(ctx.db, a.id, "merge conflicts")).toBe(true);
+    expect(await origins(b.id)).toEqual([[a.id, "remerge_hold"]]);
+    return { a, b };
+  };
+
+  it("when the clash wait lapses, a waits-on link added by hand stays and the ticket does not move to Ready", async () => {
+    const { a, b } = await sentBackForClash(["src/head-lapse-hand.ts"]);
+    await ctx.work.addDependency(b.id, { ticketId: a.id, until: "merged" }, null);
+    expect(await origins(b.id)).toEqual([[a.id, "manual"]]);
+    await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
+    const later = new Date(Date.now() + REMERGE_PENDING_MS + 60_000);
+
+    expect(await endRemergePending(ctx.db, async () => undefined, () => later)).toBe(1);
+
+    expect(await origins(b.id)).toEqual([[a.id, "manual"]]);
+    expect((await notes(b.id)).some((n) => n.includes("No longer waits"))).toBe(false);
+    expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(false);
+    expect((await row(b.id)).systemState).toBe("blocked");
+  });
+
+  it("when the clash wait lapses, the wait Boss Man made itself is still removed and the ticket released", async () => {
+    const { b } = await sentBackForClash(["src/head-lapse-own.ts"]);
+    await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
+    const later = new Date(Date.now() + REMERGE_PENDING_MS + 60_000);
+
+    expect(await endRemergePending(ctx.db, async () => undefined, () => later)).toBe(1);
+
+    expect(await deps(b.id)).toEqual([]);
+    expect((await notes(b.id)).at(-1)).toContain("No longer waits");
+    expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(true);
+    expect((await row(b.id)).systemState).toBe("ready");
+  });
+
+  it("keeps an older link that has no maker recorded when a hold cleanup runs", async () => {
+    const files = ["src/head-legacy.ts"];
+    const a = await mk("Approved A", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B legacy", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    // Simulate a link written before the origin column existed: no maker recorded.
+    await ctx.db.update(ticketDependencies).set({ origin: null, createdAt: null }).where(eq(ticketDependencies.blockedTicketId, b.id));
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
+
+    expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(0);
+    expect((await deps(b.id)).map((d) => [d.blockerTicketId, d.origin])).toEqual([[a.id, null]]);
   });
 });

@@ -168,7 +168,7 @@ describe("tickets an older server held in Blocked move to Review with their hold
   /** What the hold wrote before this change: Blocked, a waits-on link, an overlap_hold row. */
   const heldTheOldWay = async (blocker: string, over: Partial<typeof tickets.$inferInsert> = {}) => {
     const b = await mk("Held the old way", { systemState: "blocked", diffFiles: DEPLOYER, stateNote: "Held before review: waits for APP-1 to merge (same files). Its reviews open after that.", ...over });
-    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: blocker, until: "merged" });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: blocker, until: "merged", origin: "overlap_hold" });
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "Held before review", detail: { blockerIds: [blocker], files: DEPLOYER } });
     return b;
   };
