@@ -482,6 +482,8 @@ p { margin: 0; }
 @media (prefers-reduced-motion: reduce) { .ticket .row .icon-btn svg { transition: none; } }
 .ticket .top { gap: 4px; }
 .ticket .top .tag, .ticket .top .type { white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+/* The held-before-review tag names a ticket and a file (BOS-4470): on a narrow card it wraps, so the file is never cut off. */
+.ticket .top .tag.wraps { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .ticket .top .ref { margin-left: auto; font-size: 12px; }
 .ticket .clamp2, .done-list .clamp2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .ticket .clamp1 { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -524,7 +526,7 @@ select.fill { width: 100%; min-width: 0; min-height: 40px; padding: 6px 8px; bor
 .window-hold input { margin-top: 3px; }
 .window-hold .pct { white-space: nowrap; }
 .by-company { font-size: 13px; }
-.by-company ul { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+ul.by-company { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .by-company li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
 /* The figures keep their width; the name takes what is left, and only drops to its own line when it can't fit in one. */
 .by-company li > span:first-child { flex: 1 1 12ch; min-width: 0; }
@@ -560,6 +562,8 @@ details.funding-roll-up > .body { display: flex; flex-direction: column; gap: 8p
   .window-hold { grid-template-columns: auto minmax(0, 1fr); }
   .window-hold .pct { grid-column: 2; }
   .by-company li > span:first-child { flex-basis: 100%; }
+  /* One short percentage fits beside the name (BOS-4674). */
+  .by-company.week-parts li > span:first-child { flex-basis: 12ch; }
 }
 /* Visually hidden text in a scrolling table is placed inside it, not against the page, so it can't widen the page. */
 .table-wrap { position: relative; overflow-x: auto; overflow-y: hidden; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
