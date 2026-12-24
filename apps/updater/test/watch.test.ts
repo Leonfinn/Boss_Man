@@ -503,6 +503,35 @@ describe("updater watchman (BOS-4040)", () => {
     expect(t.fake.calls.some((c) => c.method === "POST" && c.path === "/networks/boss-man_egress/connect")).toBe(true);
   });
 
+  test("BOS-4610: selfUpdate keeps an unread end-of-release report and appends the updater-updated line", async () => {
+    const t = makeEnv();
+    t.fake.addPlain("updater", { [LABEL]: "test" }, `ghcr.io/leonfinn/boss-man-updater@${sha("1")}`);
+    const priorText = "Updated to 0.2.0. The launcher is still waiting to move.";
+    t.state.update({ report: { level: "problem", text: priorText, at: "2026-12-09T02:59:00.000Z", acknowledged: false } });
+    const gate = newGate();
+    const release = {
+      version: "0.2.0",
+      commit: "a".repeat(40),
+      registries: ["ghcr.io/leonfinn"],
+      images: { "boss-man-updater": { name: "boss-man-updater" as const, digest: sha("2"), platformDigest: sha("2") } },
+      missing: [],
+      packHash: null,
+      installLayout: 1,
+    };
+    t.fake.onStart = (name) => {
+      if (name !== "updater-next") return;
+      void (async () => {
+        for (let i = 0; i < 1000 && !gate.expecting; i++) await new Promise((r) => setImmediate(r));
+        await gate.expecting?.run().catch(() => undefined);
+      })();
+    };
+    expect(await selfUpdate({ cfg: t.cfg, docker: t.docker, state: t.state, gate }, release, null)).toBe("handed-over");
+    expect(t.state.get().stage).toBe("idle");
+    expect(t.state.get().report).toMatchObject({ level: "problem", acknowledged: false });
+    expect(t.state.get().report?.text).toContain(priorText);
+    expect(t.state.get().report?.text).toContain("The updater itself was updated to 0.2.0.");
+  });
+
   test("helpers: redactEvidence, parseAlertRoute, and resolveLiveColour handle edge cases", () => {
     const fakeNtfy = ["tk", "abcdefghijklmnopqrstuvwxyz123"].join("_");
     expect(redactEvidence(`Bearer abc123 token=xyz ${fakeNtfy} https://u:p@example.com/a`)).toBe(

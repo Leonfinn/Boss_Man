@@ -10,7 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, companies, decisions, projects, reviewHolds, settings, ticketDependencies, tickets } from "../src/db/schema.js";
 import { checkQueue, QUICK_STARVE_MS } from "../src/services/check-queue.js";
 import { resetTrains } from "../src/services/merge-train.js";
-import { createHold, mergeHolds } from "../src/services/review-holds.js";
+import { createHold, mergeHolds, mergeWaits } from "../src/services/review-holds.js";
 import { isSignoffPending, ReviewHeldError } from "../src/services/review-common.js";
 import { reviewContext, type ReviewDeps } from "../src/services/review-ctx.js";
 import { RELEASE_WINDOW_LIMIT_MS, releaseWindowKey, type ReleaseWindowState } from "../src/services/release-window.js";
@@ -258,6 +258,130 @@ describe("24h live hold & takeover replay through refuseIfHeld beforePush (BOS-3
     // Clear every hold and confirm refuseIfHeld beforePush now allows each ticket to push.
     for (const h of heldTickets) {
       await h.clear();
+      await expect(rctx.refuseIfHeld(h.id, { beforePush: true })).resolves.toBeUndefined();
+    }
+  });
+});
+
+// Anonymised 24h live merge_line hold/takeover window (21-22 Dec 2026) exported via merge_line_records for BOS-4565.
+// Ticket IDs are replaced with letters (A..E); agent names, titles and commit SHAs are omitted.
+const DEC22_HOLD_EVENTS = [
+  // test-clock-ok: recorded replay timestamps, never compared with the real clock
+  { at: "2026-12-21T20:51:32.859Z", event: "takeover" as const }, // test-clock-ok: replay timestamp
+  { who: "A", at: "2026-12-22T06:06:09.068Z", event: "hold_started" as const, hold: "sign_off" as const }, // test-clock-ok: replay timestamp
+  { who: "B", at: "2026-12-22T07:13:33.536Z", event: "hold_started" as const, hold: "quick_check" as const }, // test-clock-ok: replay timestamp
+  { at: "2026-12-22T10:21:23.729Z", event: "takeover" as const }, // test-clock-ok: replay timestamp
+  { who: "C", at: "2026-12-22T11:24:34.956Z", event: "hold_started" as const, hold: "sign_off" as const }, // test-clock-ok: replay timestamp
+  { who: "C", at: "2026-12-22T12:21:28.789Z", event: "hold_started" as const, hold: "waits_on" as const }, // test-clock-ok: replay timestamp
+  { who: "D", at: "2026-12-22T14:01:20.192Z", event: "hold_started" as const, hold: "quick_check" as const }, // test-clock-ok: replay timestamp
+  { who: "E", at: "2026-12-22T14:20:10.943Z", event: "hold_started" as const, hold: "quick_check" as const }, // test-clock-ok: replay timestamp
+  { at: "2026-12-22T16:02:31.505Z", event: "takeover" as const }, // test-clock-ok: replay timestamp
+];
+
+describe("BOS-4565 / BOS-3955: recent merge-line replay and own-check exception across server restarts", () => {
+  it("replays the 21-22 Dec 2026 holds and takeovers, and keeps the own-check exception across restarts while a normal wait is open", async () => {
+    const { db } = await shared;
+    await db.delete(checkJobs);
+    await db.delete(settings);
+    const [co] = await db.insert(companies).values({ name: "BOS-4565 Replay Co" }).returning();
+    const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Main" }).returning();
+    const [dev] = await db.insert(agents).values({ companyId: co!.id, name: "Dev", role: "worker", agentKind: "claude", title: "Developer" }).returning();
+
+    const makeCtx = () => reviewContext(db, {} as ReviewDeps);
+    let rctx = makeCtx();
+
+    const [blocker] = await db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: p!.id, title: "Normal prerequisite", number: 950, assigneeAgentId: dev!.id, systemState: "in_progress" })
+      .returning();
+
+    let seq = 1;
+    const heldTickets: Array<{ id: string; kind: string; ownCheckId?: string; clear: () => Promise<void> }> = [];
+    let takeovers = 0;
+
+    for (const ev of DEC22_HOLD_EVENTS) {
+      if (ev.event === "takeover") {
+        // Simulate server restart/takeover: reset in-memory trains and build a fresh context on the same DB.
+        resetTrains();
+        rctx = makeCtx();
+        takeovers++;
+        for (const h of heldTickets) {
+          const holds = await mergeHolds(db, h.id);
+          expect(holds.length).toBeGreaterThan(0);
+          if (h.ownCheckId) {
+            // Own-check exception holds after restart: only the normal wait is reported, never the own check.
+            expect(await mergeWaits(db, { id: h.id, projectId: p!.id, fixesMergeCheck: false })).toEqual([blocker!.id]);
+            expect(holds.filter((x) => x.kind === "waits")).toEqual([{ kind: "waits", ids: [blocker!.id] }]);
+            expect(await rctx.refuseIfHeld(h.id, { beforePush: true }).catch((e) => e)).toBeInstanceOf(ReviewHeldError);
+          }
+        }
+        continue;
+      }
+
+      const [t] = await db
+        .insert(tickets)
+        .values({ companyId: co!.id, projectId: p!.id, title: `Recent ${ev.who}-${seq}`, number: seq++, assigneeAgentId: dev!.id, systemState: "review", diffFiles: ["src/a.ts"] })
+        .returning();
+      await db.insert(activity).values({ companyId: co!.id, ticketId: t!.id, kind: "merge_line", summary: "Merge line: approved", detail: { event: "approved", by: "Reviewer" } });
+
+      let clear: () => Promise<void>;
+      let ownCheckId: string | undefined;
+      if (ev.hold === "sign_off") {
+        const [card] = await db
+          .insert(decisions)
+          .values({ companyId: co!.id, kind: "question", raisedByAgentId: null, question: "Merge it?", options: ["Approve and merge", "Send it back"], recommendedOption: "Approve and merge", context: { type: "risk_review", ticketId: t!.id, head: "a".repeat(40) } })
+          .returning();
+        clear = async () => {
+          await db.update(decisions).set({ status: "answered", answer: "Approve and merge" }).where(eq(decisions.id, card!.id));
+        };
+      } else if (ev.hold === "quick_check") {
+        const [job] = await db
+          .insert(checkJobs)
+          .values({ companyId: co!.id, projectId: p!.id, ticketId: t!.id, kind: "pre_review", scope: "quick", commit: "d".repeat(40), tree: `tree-dec22-${seq}`, state: "running", requestedBy: dev!.id })
+          .returning();
+        clear = async () => {
+          await db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.id, job!.id));
+          await db.update(reviewHolds).set({ status: "released", closedAt: new Date(), closedBy: "Boss Man" }).where(and(eq(reviewHolds.ticketId, t!.id), eq(reviewHolds.status, "open")));
+        };
+      } else {
+        // Attach BOTH a normal wait and a legacy own-check wait (checksTicketId = t.id) to prove the own-check is ignored
+        // before and after server restarts while the normal wait still holds.
+        const [ownCheck] = await db
+          .insert(tickets)
+          .values({ companyId: co!.id, projectId: p!.id, title: `Own check for ${ev.who}`, number: seq++, assigneeAgentId: dev!.id, systemState: "backlog", noCode: true, checksTicketId: t!.id, checksCriterion: 2 })
+          .returning();
+        ownCheckId = ownCheck!.id;
+        await db.insert(ticketDependencies).values([
+          { blockedTicketId: t!.id, blockerTicketId: blocker!.id, until: "merged" },
+          { blockedTicketId: t!.id, blockerTicketId: ownCheck!.id, until: "done" },
+        ]);
+        expect(await mergeWaits(db, { id: t!.id, projectId: p!.id, fixesMergeCheck: false })).toEqual([blocker!.id]);
+        clear = async () => {
+          // Clear ONLY the normal blocker; leave the own-check open and linked to prove it does not hold the merge.
+          await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t!.id), eq(ticketDependencies.blockerTicketId, blocker!.id)));
+          await db.update(reviewHolds).set({ status: "released", closedAt: new Date(), closedBy: "Boss Man" }).where(and(eq(reviewHolds.ticketId, t!.id), eq(reviewHolds.status, "open")));
+        };
+      }
+
+      const err = await rctx.refuseIfHeld(t!.id, { beforePush: true }).catch((e) => e);
+      if (ev.hold === "sign_off") {
+        expect(isSignoffPending(err)).toBe(true);
+      } else {
+        expect(err).toBeInstanceOf(ReviewHeldError);
+      }
+      heldTickets.push({ id: t!.id, kind: ev.hold, ownCheckId, clear });
+    }
+
+    expect(takeovers).toBe(3);
+    expect(heldTickets.length).toBe(6);
+
+    // Clear every real hold (leaving the own-check open and linked) and confirm refuseIfHeld beforePush allows each ticket to push.
+    for (const h of heldTickets) {
+      await h.clear();
+      if (h.ownCheckId) {
+        expect(await mergeWaits(db, { id: h.id, projectId: p!.id, fixesMergeCheck: false })).toEqual([]);
+        expect(await mergeHolds(db, h.id)).toEqual([]);
+      }
       await expect(rctx.refuseIfHeld(h.id, { beforePush: true })).resolves.toBeUndefined();
     }
   });

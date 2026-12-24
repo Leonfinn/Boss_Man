@@ -179,7 +179,11 @@ export function RightNow({ lines, paused, companyId, loading, onResume }: { line
 
 /** The tag and button words for one of the owner's items. */
 export function needsKind(d: Pick<Decision, "kind" | "options" | "context">): { tag: string; button: string } {
-  if (d.kind === "signoff" || d.context?.type === "risk_review") return { tag: "Sign-off", button: "Sign off" };
+  if (d.kind === "signoff" || d.context?.type === "risk_review") {
+    // BOS-4017: a project with no code repo has nothing to merge; its sign-off card offers "Approve".
+    if (d.options.includes("Approve") && !d.options.includes("Approve and merge")) return { tag: "Sign-off", button: "Approve" };
+    return { tag: "Sign-off", button: "Sign off" };
+  }
   if (d.options.includes("Approve plan")) return { tag: "Review", button: "Review" };
   return { tag: "Card", button: "Answer" };
 }

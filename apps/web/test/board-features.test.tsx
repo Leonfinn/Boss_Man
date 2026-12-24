@@ -172,6 +172,16 @@ describe("board lanes", () => {
     columns.pop();
   });
 
+  it("BOS-4017: a no-code-repo ticket needing your approval says it finishes it, never says merge", async () => {
+    columns.push({ id: "c3", name: "Review", systemState: "review", wipLimit: null, tickets: [card({ id: "t9", title: "Run & maintain job", risk: "low", waitingOnOwner: true, waitingDecisionId: "d2", approvedBy: "Senior Developer", noRepo: true })] });
+    withColumns([]);
+    render(<Board companies={[{ ...company, agents: [dev] } as unknown as Company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
+    const mine = await screen.findByRole("region", { name: "Your review" });
+    expect(within(mine).getByText("Senior Developer approved. Needs your approval to finish it.")).toBeTruthy();
+    expect(within(mine).queryByText(/Needs your sign-off to merge\./)).toBeNull();
+    columns.pop();
+  });
+
   // BOS-1565: approved tickets Boss Man holds until another ticket is live sat in a "Passed, held" lane off screen,
   // while "Approved, merging" said 0 and gave no pointer.
   it("says what held approved tickets wait for, and points to them from the empty merging lane", async () => {

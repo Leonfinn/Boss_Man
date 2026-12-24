@@ -65,6 +65,8 @@ export type ServerStatusDeps = {
   syntheticUsage?: (companyId: string) => Promise<unknown>;
   /** Each Claude subscription's newest stored quota reports, window by window, read-only (funding.claudeQuotaReports, BOS-2676). */
   claudeQuota?: () => Promise<unknown>;
+  /** How far the Funding card's split of a plan's week between companies is from the plan's own meter; names no company (plan-share.ts, BOS-4674). */
+  planShares?: () => Promise<unknown>;
   /** Which add-ons are running (addons.ts, DR-023): server-wide, like commit. Absent: null. */
   addons?: () => Promise<AddonFacts>;
   /** The host's settings record (host-facts.ts, BOS-419): each fact's value, source and any conflict. Absent: null. */
@@ -443,6 +445,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         syntheticUsage: deps.syntheticUsage ? await deps.syntheticUsage(companyId).catch(() => []) : [],
         // The newest stored reports per Claude account (BOS-2676): which windows each real report carried, to tell "Anthropic stopped reporting a limit" from "one report carries only some".
         claudeQuota: deps.claudeQuota ? await deps.claudeQuota().catch(() => []) : [],
+        planShares: deps.planShares ? await deps.planShares().catch(() => []) : [],
         // ntfy, Tailscale and Penpot: state (not_set_up, taken_down, stopped, needs_login, running, unknown), since and source (DR-023).
         // Only "running" means the add-on is up; "taken_down" is set up before and stopped on purpose; never tell the owner otherwise.
         addons: deps.addons ? await deps.addons() : null,
