@@ -27,9 +27,9 @@ export function waitingFor(m: { runs: number; companies: number; checks?: number
   const agents = `${plural(n, "run", "runs")} in ${plural(m.companies, "company", "companies")} to finish`;
   const list = (m.checksList ?? []).map(checkSentence).join("; ");
   const checks = `${plural(k, "check", "checks")} to finish before swapping the runners${list ? `: ${list}` : ""}`;
-  // BOS-1951: a merge being pushed to main holds the swap too (a few seconds normally), named by ticket.
+  // BOS-1951: a merge being pushed to main, or whose check has just passed (BOS-4360), holds the swap too, named by ticket.
   const names = (m.mergesList ?? []).map((x) => x.ticket).filter((t): t is string => !!t).join(", ");
-  const merges = `${plural(g, "merge", "merges")} being pushed to main${names ? ` (${names})` : ""}`;
+  const merges = `${plural(g, "merge", "merges")} going into main${names ? ` (${names})` : ""}`;
   const parts = [...(n > 0 ? [agents] : []), ...(k > 0 ? [checks] : []), ...(g > 0 ? [merges] : [])];
   if (parts.length) return `waiting for ${parts.join(", and for ")}`;
   if (m.unknownWait) return "waiting on something Boss Man cannot name (no agent run, check or merge is going)";
