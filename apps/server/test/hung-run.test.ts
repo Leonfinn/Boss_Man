@@ -41,12 +41,12 @@ async function setup(opts: { listen?: boolean } = {}) {
   const [ticket] = await db.insert(tickets).values({ companyId: company.id, projectId: project.id, title: "Export the designs", systemState: "review", assigneeAgentId: ceo.id }).returning();
   await db.delete(wakes);
   /** A run on the ticket that started from a wake and last said something `silentMin` minutes ago. */
-  const startRun = async (silentMin: number, o: { model?: string; note?: string; ticketId?: string | null } = {}) => {
+  const startRun = async (silentMin: number, o: { model?: string; note?: string; ticketId?: string | null; wake?: Partial<typeof wakes.$inferInsert> } = {}) => {
     const id = randomUUID();
     const at = new Date(clock().getTime() - silentMin * MIN);
     const ticketId = o.ticketId === undefined ? ticket!.id : o.ticketId;
     await db.insert(runs).values({ id, companyId: company.id, agentId: worker.id, ticketId, startedAt: new Date(at.getTime() - MIN), lastEventAt: at, acpSessionId: "s", model: o.model ?? null });
-    await db.insert(wakes).values({ agentId: worker.id, companyId: company.id, ticketId, reason: "review", note: o.note ?? "Review this ticket.", priority: 2, status: "launched", runId: id });
+    await db.insert(wakes).values({ agentId: worker.id, companyId: company.id, ticketId, reason: "review", note: o.note ?? "Review this ticket.", priority: 2, status: "launched", runId: id, ...o.wake });
     return id;
   };
   const row = async (id: string) => (await db.select().from(runs).where(eq(runs.id, id)))[0]!;
@@ -54,7 +54,7 @@ async function setup(opts: { listen?: boolean } = {}) {
   const starts = () => sent.filter((c) => c.type === "run.start");
   const hungCards = async () => (await db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("hung-run:"));
   // The run's own wake queued again (other sweeps, a status check say, may queue wakes of their own).
-  const queuedAgain = async () => (await db.select().from(wakes).where(eq(wakes.agentId, worker.id))).filter((w) => w.reason === "review" && w.status !== "launched");
+  const queuedAgain = async (reason = "review") => (await db.select().from(wakes).where(eq(wakes.agentId, worker.id))).filter((w) => w.reason === reason && w.status !== "launched");
   const startHold = () =>
     db.insert(settings).values({ key: MAINTENANCE_KEY, value: { reason: "runner update", kind: "update", since: clock().toISOString(), deadline: new Date(clock().getTime() + 30 * MIN).toISOString(), minutes: 30 } });
   const liftHold = () => db.delete(settings).where(eq(settings.key, MAINTENANCE_KEY));
@@ -133,6 +133,18 @@ describe("hung runs (BOS-3363)", () => {
     await c.sweeps.run();
     expect(c.cancels()).toEqual([quiet]);
     expect(await c.hungCards()).toHaveLength(1);
+  });
+
+  it.each([
+    { reason: "check due", waitKind: "time-only" as const, waitOutside: "The registry's review queue" },
+    { reason: "event arrived", waitKind: "event" as const, waitOutside: null },
+  ])("a hung $waitKind check queued again keeps its wait kind and outside reason (BOS-4173)", async (wait) => {
+    const c = (ctx = await setup());
+    const hung = await c.startRun(31, { wake: wait });
+    await c.sweeps.run();
+    expect(c.cancels()).toEqual([hung]);
+    const again = (await c.queuedAgain(wait.reason)).filter((w) => w.note?.includes("stopped as hung"));
+    expect(again).toEqual([expect.objectContaining(wait)]);
   });
 
   it("a run that hangs again after its one retry is stopped but not queued a third time", async () => {

@@ -562,7 +562,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     }
     const note = (w.note ?? "").replace(RETRY_MARK, "");
     const mark = `[Boss Man started this again: the earlier start never began (retry ${tries + 1} of ${limits.neverStartedRetries})]`;
-    await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, note: note ? `${note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: w.resumeRunId, causedByRunId: null });
+    await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, waitKind: w.waitKind, waitOutside: w.waitOutside, note: note ? `${note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: w.resumeRunId, causedByRunId: null });
     return true;
   }
 
@@ -796,7 +796,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (w && ticketOpen && !retried && !w.deployId && opts.requeue) {
         const mark = `[Boss Man started this again: the earlier run sent nothing for ${ago(idle)} and was stopped as hung]`;
         // Queued, never launched past an update hold: the scheduler holds it like any work wake until the swap.
-        await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, note: w.note ? `${w.note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: null, causedByRunId: null });
+        await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, waitKind: w.waitKind, waitOutside: w.waitOutside, note: w.note ? `${w.note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: null, causedByRunId: null });
         again = true;
       }
       const who = r.agentName ?? "An agent";
