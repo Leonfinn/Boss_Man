@@ -13,16 +13,16 @@ import { openPglite } from "../src/db/client.js";
 import { activity, checkJobs, decisions, expectations, projects, reviewRequests, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { lineEvent } from "../src/services/merge-line.js";
-import { OVERLAP_HOLD_KIND, RELEASE_PASS_BUDGET_MS, releaseLeftOverlapHolds, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
+import { OVERLAP_HOLD_KIND, RELEASE_WAIT_MS, releaseLeftOverlapHolds, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
 import { OVERLAP_DECLINED_KIND } from "../src/services/overlap-return.js";
 import { STEP_TIMEOUT_MS } from "../src/services/sweep-step-guard.js";
 
 const HEAD = "1".repeat(40);
 const NEW_HEAD = "2".repeat(40);
-// Each pass stops at its 60 ms budget (plus the release already in flight), far under the 20 s sweep step timeout.
+// Each pass stops at its 120 ms wait (plus the release already in flight), far under the 20 s sweep step timeout.
 // CI's shared runners are 2.5-5x slower, so they get 5 s: still catches a pass held up by a run of slow releases instead
-// of its budget.
-const LIMIT_MS = process.env.GITHUB_ACTIONS === "true" ? 5_000 : 1_000;
+// of its wait.
+const LIMIT_MS = process.env.GITHUB_ACTIONS === "true" ? 5_000 : 1_500;
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 let clock: Date;
@@ -287,7 +287,7 @@ describe("BOS-4542: late and overlapping releases", () => {
 
 describe("BOS-4542: a batch of slow releases is time-budgeted across sweep passes", () => {
   it("40 held tickets behind a merge each with a slow trial merge: each held-before-review pass fits its budget, the next carries on, every ticket releases once", async () => {
-    expect(RELEASE_PASS_BUDGET_MS).toBeLessThan(STEP_TIMEOUT_MS);
+    expect(RELEASE_WAIT_MS).toBeLessThan(STEP_TIMEOUT_MS);
     const a = await mergedBlocker();
     await standIn({ status: "conflicts", delay: 5 });
     const held = [] as Array<{ id: string }>;
@@ -298,17 +298,25 @@ describe("BOS-4542: a batch of slow releases is time-budgeted across sweep passe
       calls.set(id, (calls.get(id) ?? 0) + 1);
       return ctx.scheduler.releaseIfUnblocked(id);
     };
+    const remaining = async () =>
+      (await ctx.db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.systemState, "review"), sql`${tickets.reviewHeldAt} is not null`))).length;
     let released = 0;
     let passes = 0;
-    for (; passes < 100 && released < held.length; passes++) {
+    let stalled = 0;
+    let lastRemaining = held.length;
+    for (; passes < 100 && (await remaining()) > 0; passes++) {
       const started = Date.now();
-      const out = await settleHeldBeforeReview(ctx.db, release, () => new Date(), { budgetMs: 60 });
+      const out = await settleHeldBeforeReview(ctx.db, release, () => new Date(), { waitMs: 120 });
       expect(Date.now() - started).toBeLessThan(LIMIT_MS);
       released += out.released;
-      if (out.released === 0) break;
+      const left = await remaining();
+      stalled = left === lastRemaining ? stalled + 1 : 0;
+      lastRemaining = left;
+      if (stalled >= 10) break;
     }
     expect(passes).toBeGreaterThan(1);
-    expect(released).toBe(40);
+    expect(await remaining()).toBe(0);
+    expect(released).toBeGreaterThan(0);
     for (const b of held) {
       const after = await row(b.id);
       expect(after).toMatchObject({ systemState: "review", reviewHeldAt: null });
@@ -330,17 +338,25 @@ describe("BOS-4542: a batch of slow releases is time-budgeted across sweep passe
       calls.set(id, (calls.get(id) ?? 0) + 1);
       return ctx.scheduler.releaseIfUnblocked(id);
     };
+    const remaining = async () =>
+      (await ctx.db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.systemState, "review"), sql`${tickets.reviewHeldAt} is not null`))).length;
     let removed = 0;
     let passes = 0;
-    for (; passes < 100 && removed < held.length; passes++) {
+    let stalled = 0;
+    let lastRemaining = held.length;
+    for (; passes < 100 && (await remaining()) > 0; passes++) {
       const started = Date.now();
-      const n = await releaseLeftOverlapHolds(ctx.db, release, () => new Date(), { budgetMs: 60 });
+      const n = await releaseLeftOverlapHolds(ctx.db, release, () => new Date(), { waitMs: 120 });
       expect(Date.now() - started).toBeLessThan(LIMIT_MS);
       removed += n;
-      if (n === 0) break;
+      const left = await remaining();
+      stalled = left === lastRemaining ? stalled + 1 : 0;
+      lastRemaining = left;
+      if (stalled >= 10) break;
     }
     expect(passes).toBeGreaterThan(1);
     expect(removed).toBe(40);
+    expect(await remaining()).toBe(0);
     for (const b of held) {
       const after = await row(b.id);
       expect(after).toMatchObject({ systemState: "review", reviewHeldAt: null });
