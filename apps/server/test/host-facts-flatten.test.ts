@@ -49,6 +49,15 @@ describe("flattenHostRecord: value length", () => {
   });
 });
 
+// BOS-4512: the commit the running launcher image was built from, so a by-hand update's launcher step closes on evidence.
+describe("flattenHostRecord: launcher image commit", () => {
+  it("keeps a 40-hex commit and leaves out an empty one", () => {
+    expect(flattenHostRecord({ ...base(), launcher: { imageCommit: "ab".repeat(20) } })["launcher.imageCommit"]).toBe("ab".repeat(20));
+    expect(flattenHostRecord({ ...base(), launcher: { imageCommit: "" } })["launcher.imageCommit"]).toBeUndefined();
+    expect(flattenHostRecord(base())["launcher.imageCommit"]).toBeUndefined();
+  });
+});
+
 describe("flattenHostRecord: deployer fingerprints", () => {
   it("leaves out an empty scriptSha and repoSha", () => {
     const flat = flattenHostRecord({ ...base(), deployer: { scriptSha: "", repoSha: "" } });

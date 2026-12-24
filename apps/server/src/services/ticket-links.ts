@@ -4,7 +4,7 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { SYSTEM_STATES, criterionText, longWatchIndexes, readCriteria, readVerdicts, unreportedAfterMerge, watchPhrase } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { decisions, engagements, tickets, ticketDependencies } from "../db/schema.js";
+import { decisions, engagements, projects, tickets, ticketDependencies } from "../db/schema.js";
 import { remergePending } from "./merge-line-conflicts.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
 import { systemMoveTicket } from "./ticket-transition.js";
@@ -26,6 +26,19 @@ export class WorkError extends Error {
  */
 export function ticketBlockerFinished(d: { ticketState: string | null; mergeCommit: string | null; until: string }): boolean {
   return d.ticketState === "done" || (d.until === "merged" && !!d.mergeCommit);
+}
+
+/**
+ * BOS-4565: whether a check ticket made for this unmerged build should wait on the build's merge, instead of the build
+ * waiting on the check. Only a build that will get a merge commit: a noCode ticket, or one in a project with no repo,
+ * closes its after-merge step with none (merge-attempt closeAfterMerge(t, null)), so a check -> build "until merged"
+ * link would never clear while the build can't close before the check reports. Those keep build -> check until done;
+ * mergeWaits ignores that link, so it never holds a merge either way.
+ */
+export async function checkWaitsOnBuildMerge(db: Db, build: { mergeCommit: string | null; noCode: boolean; projectId: string }): Promise<boolean> {
+  if (build.mergeCommit || build.noCode) return false;
+  const [p] = await db.select({ repoUrl: projects.repoUrl }).from(projects).where(eq(projects.id, build.projectId));
+  return !!p?.repoUrl;
 }
 
 /**
