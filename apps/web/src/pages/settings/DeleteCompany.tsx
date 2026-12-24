@@ -4,10 +4,12 @@ import { usePoll } from "../../hooks";
 import { Section, useAction } from "./shared";
 
 /** A delete that started and stopped before the end (BOS-3869): the server keeps where it stopped and why. */
-type PendingDelete = { companyId: string; name: string; startedAt: string; step: string; error: string | null };
+type PendingDelete = { companyId: string; name: string; startedAt: string; step: string; error: string | null; running: boolean };
 type DeleteResult = { name: string; freedBytes: number; folderLeft: boolean };
 
 const size = (bytes: number) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : bytes >= 1024 ** 2 ? `${Math.round(bytes / 1024 ** 2)} MB` : `${Math.round(bytes / 1024)} KB`);
+/** A sentence from the server's reason, ending with a full stop so it doesn't run into the next sentence. */
+const sentence = (text: string) => (/[.!?]["')\]]?$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
 
 function done(r: DeleteResult) {
   const freed = r.freedBytes > 0 ? ` ${size(r.freedBytes)} of disk was freed.` : "";
@@ -19,26 +21,44 @@ function done(r: DeleteResult) {
  * BOS-3869: Settings → Delete a company. Offers only the other companies (never the one you're in, never the last one);
  * the server checks the typed name and the last company again. It says what goes and what stays before anything happens.
  */
-export function DeleteCompany({ companies, current, onChanged, initialPick = "" }: { companies: Company[]; current: Company | undefined; onChanged: () => void; /** The company chosen when the page opens (the render test shows the confirmation with it). */ initialPick?: string }) {
+export function DeleteCompany({ companies, current, onChanged, initialPick = "", initialPending = [] }: { companies: Company[]; current: Company | undefined; onChanged: () => void; /** The company chosen when the page opens and deletes the render test seeds (before polling answers). */ initialPick?: string; initialPending?: PendingDelete[] }) {
   const others = companies.filter((c) => c.id !== current?.id);
   const [pickedId, setPickedId] = useState(initialPick);
   const [typed, setTyped] = useState("");
+  const [working, setWorking] = useState<string | null>(null);
   const del = useAction();
+  const keep = useAction();
   const pending = usePoll((signal) => api<{ pending: PendingDelete[] }>("/api/company-deletes", { signal }), 10_000, "company-deletes");
   const picked = others.find((c) => c.id === pickedId);
   const ready = !!picked && typed.trim() === picked.name;
-  const blocked = !ready || del.busy;
-  const why = del.busy ? `Deleting ${picked?.name ?? "the company"}…` : !picked ? "Choose a company first." : !ready ? `Type ${picked.name} exactly to confirm.` : "";
+  const blocked = !ready || del.busy || keep.busy;
+  const why = del.busy ? `Deleting ${picked?.name ?? "the company"}…` : keep.busy ? "Keeping the company…" : !picked ? "Choose a company first." : !ready ? `Type ${picked.name} exactly to confirm.` : "";
   // Only deletes whose company is still listed: one whose company is gone has nothing left for the owner to do.
-  const stuck = (pending.data?.pending ?? []).filter((p) => others.some((c) => c.id === p.companyId));
+  const mine = (pending.data?.pending ?? initialPending).filter((p) => others.some((c) => c.id === p.companyId));
+  const running = mine.filter((p) => p.running || p.companyId === working);
+  const stuck = mine.filter((p) => !p.running && p.companyId !== working);
 
-  const remove = (id: string, name: string) =>
-    del.run(async () => {
+  const remove = (id: string, name: string) => {
+    setWorking(id);
+    return del.run(async () => {
       try {
         const r = await api<DeleteResult>(`/api/companies/${id}`, { method: "DELETE", body: { name } });
         setPickedId("");
         setTyped("");
         return done(r);
+      } finally {
+        setWorking(null);
+        pending.reload();
+        onChanged();
+      }
+    });
+  };
+
+  const keepCompany = (id: string, name: string) =>
+    keep.run(async () => {
+      try {
+        await api(`/api/companies/${id}/pause`, { method: "POST", body: { paused: false } });
+        return `${name} is kept and resumed. Its delete was cancelled.`;
       } finally {
         pending.reload();
         onChanged();
@@ -47,20 +67,31 @@ export function DeleteCompany({ companies, current, onChanged, initialPick = "" 
 
   return (
     <>
+      {running.map((p) => (
+        <Section key={p.companyId} id={`delete-running-${p.companyId}-h`} title={`Deleting ${p.name}…`}>
+          <p style={{ fontSize: 14 }}>
+            It is at: {p.step}. This can take a few minutes for a large company. You can leave this page; Boss Man carries on in the background.
+          </p>
+        </Section>
+      ))}
       {stuck.map((p) => (
         <Section key={p.companyId} id={`delete-stuck-${p.companyId}-h`} title={`Deleting ${p.name} didn't finish`}>
           <p style={{ fontSize: 14 }}>
             It stopped at {p.step}
-            {p.error ? `: ${p.error}` : "."} The company is paused meanwhile, and Boss Man tries again when the server next starts.
+            {p.error ? `: ${sentence(p.error)}` : "."} The company is paused meanwhile. Boss Man tries again by itself every few minutes, and tells you if it is still stuck after 15 minutes.
           </p>
           <p className="muted" style={{ fontSize: 14 }}>
-            Changed your mind? Resume it on Settings → Team and CEO. If its runner was already removed, it is made again with empty folders.
+            Changed your mind? Keep this company (or resume it on Settings → Team and CEO). If its runner was already removed, it is made again with empty folders.
           </p>
-          <div>
-            <button type="button" className="btn" disabled={del.busy} onClick={() => void remove(p.companyId, p.name)}>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <button type="button" className="btn" disabled={del.busy || keep.busy} onClick={() => void remove(p.companyId, p.name)}>
               Try again
             </button>
+            <button type="button" className="btn" disabled={del.busy || keep.busy} onClick={() => void keepCompany(p.companyId, p.name)}>
+              Keep this company
+            </button>
           </div>
+          {keep.view}
         </Section>
       ))}
       <Section id="delete-company-h" title="Delete a company">
@@ -73,7 +104,7 @@ export function DeleteCompany({ companies, current, onChanged, initialPick = "" 
             style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 560 }}
             onSubmit={(e) => {
               e.preventDefault();
-              if (del.busy) return;
+              if (del.busy || keep.busy) return;
               if (!ready) {
                 document.getElementById(picked ? "delete-company-name" : "delete-company-pick")?.focus();
                 return;

@@ -57,9 +57,13 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 const here = { id: "c1", name: "Main Co" } as Company;
 const trial = { id: "c2", name: "Trial company for the BOS-3266 throwaway install with a long name" } as Company;
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="set-page">${renderToStaticMarkup(
-  <DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} initialPick="c2" />,
-)}</div></main></body></html>`;
+const pageHtml = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="set-page">${body}</div></main></body></html>`;
+const html = pageHtml(renderToStaticMarkup(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} initialPick="c2" />));
+const stuckPending = [{ companyId: "c2", name: trial.name, startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher", running: false }];
+const runningPending = [{ companyId: "c2", name: trial.name, startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: null, running: true }];
+const htmlStuck = pageHtml(renderToStaticMarkup(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} initialPending={stuckPending} />));
+const htmlRunning = pageHtml(renderToStaticMarkup(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} initialPending={runningPending} />));
+const htmlEmpty = pageHtml(renderToStaticMarkup(<DeleteCompany companies={[here]} current={here} onChanged={() => {}} />));
 
 const read = () => {
   const card = document.querySelector("section.card") as HTMLElement;
@@ -116,6 +120,47 @@ describe.skipIf(!browser)("Delete a company in a real browser (BOS-3869)", () =>
         expect(await page.evaluate(contentEdgeProblems, { boxSelector: "section.card" })).toEqual([]);
         const path = await shotPath(d.name);
         if (path) await page.screenshot({ path, fullPage: true });
+      } finally {
+        await page.close();
+      }
+    });
+
+    it(`${d.name}: the failed, running and empty states stay inside their cards`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        for (const [state, source, needle, shot] of [
+          ["stuck", htmlStuck, "It stopped at removing its runner and its folder on the server: Couldn't reach the launcher. The company is paused meanwhile.", "stuck"],
+          ["running", htmlRunning, "It is at: removing its runner and its folder on the server.", "running"],
+          ["empty", htmlEmpty, "This is the only company, so there is nothing to delete.", "empty"],
+        ] as const) {
+          await page.setContent(source, { waitUntil: "load" });
+          const got = await page.evaluate(() => {
+            const cards = [...document.querySelectorAll("section.card")] as HTMLElement[];
+            return {
+              text: cards.map((c) => c.innerText).join("\n"),
+              overflow: cards.map((c) => c.scrollWidth - c.clientWidth),
+              buttonsInCard: cards.every((c) => [...c.querySelectorAll("button")].every((b) => {
+                const br = b.getBoundingClientRect();
+                const cr = c.getBoundingClientRect();
+                return br.width > 0 && br.height > 0 && br.left >= cr.left - 0.5 && br.right <= cr.right + 0.5;
+              })),
+            };
+          });
+          expect(got.text, state).toContain(needle);
+          expect(got.overflow.every((n) => n <= 1), state).toBe(true);
+          expect(got.buttonsInCard, state).toBe(true);
+          // The failed state offers both ways forward.
+          if (state === "stuck") {
+            expect(got.text).toContain("Try again");
+            expect(got.text).toContain("Keep this company");
+          } else {
+            expect(got.text).not.toContain("Try again");
+          }
+          await page.evaluate(() => document.querySelectorAll(".sr-only").forEach((e) => e.remove()));
+          expect(await page.evaluate(contentEdgeProblems, { boxSelector: "section.card" }), state).toEqual([]);
+          const path = await shotPath(`${state}-${d.name}`);
+          if (path) await page.screenshot({ path, fullPage: true });
+        }
       } finally {
         await page.close();
       }

@@ -249,6 +249,7 @@ reads:
 sections: 
   - Delete a company
   - Deleting … didn't finish
+  - Deleting ……
 reads: 
   - /api/company-deletes
 

@@ -283,8 +283,8 @@ export const OWNER_CONTROLS = {
   // The Scrum Master's watchdog: its limits, its record-only rehearsal and its safety cap.
   Watchdog: ["Switch off", "Switch back on", "Switch on", "Run the test", "Download CSV"],
   "Import and export": ["Check name", "Import as a new company", "Open …"],
-  // BOS-3869: pick another company, type its name, delete it; Try again finishes a delete that stopped halfway.
-  "Delete a company": ["Delete", "Deleting", "Try again"],
+  // BOS-3869: pick another company, type its name, delete it; Try again finishes a delete that stopped halfway; Keep this company backs out.
+  "Delete a company": ["Delete", "Deleting", "Try again", "Keep this company"],
   Account: ["Change password", "Sign out other devices"],
   // Spend, the hold and the Claude accounts' order, and adding or editing a funding source.
   // A Google subscription's card signs in to Google's agy on the runner (BOS-3379).

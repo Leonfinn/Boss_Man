@@ -63,15 +63,43 @@ describe("Delete a company", () => {
   it("shows a delete that stopped halfway with its step and reason, and Try again sends it again", async () => {
     let tries = 0;
     stubFetchByUrl({
-      "/api/company-deletes": () => ({ pending: tries ? [] : [{ companyId: "c2", name: "Trial Co", startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher" }] }),
+      "/api/company-deletes": () => ({ pending: tries ? [] : [{ companyId: "c2", name: "Trial Co", startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher", running: false }] }),
       "/api/companies/c2": () => (tries++, json({ name: "Trial Co", freedBytes: 0, folderLeft: true })),
     });
     render(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Deleting Trial Co didn't finish" })).toBeTruthy());
-    expect(screen.getByText(/It stopped at removing its runner and its folder on the server: Couldn't reach the launcher/)).toBeTruthy();
+    expect(screen.getByText(/It stopped at removing its runner and its folder on the server: Couldn't reach the launcher\. The company is paused meanwhile/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Keep this company" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/^Trial Co is deleted\. Its folder on the server is removed when the launcher is next updated/));
     expect(tries).toBe(1);
+  });
+
+  it("shows a delete that is still running as progress, not as failed, and offers no Try again", async () => {
+    stubFetchByUrl({
+      "/api/company-deletes": { pending: [{ companyId: "c2", name: "Trial Co", startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: null, running: true }] },
+    });
+    render(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} />);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Deleting Trial Co…" })).toBeTruthy());
+    expect(screen.getByText(/It is at: removing its runner and its folder on the server\./)).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Deleting Trial Co didn't finish" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("Keep this company resumes the company and cancels its delete", async () => {
+    const urls: Array<{ url: string; body: unknown }> = [];
+    stubFetchByUrl({
+      "/api/company-deletes": { pending: [{ companyId: "c2", name: "Trial Co", startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher", running: false }] },
+      "/api/companies/c2/pause": (url: string, init?: RequestInit) => {
+        urls.push({ url, body: JSON.parse(String(init?.body)) });
+        return json({ paused: false });
+      },
+    });
+    render(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Keep this company" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Keep this company" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Trial Co is kept and resumed. Its delete was cancelled."));
+    expect(urls).toEqual([{ url: "/api/companies/c2/pause", body: { paused: false } }]);
   });
 
   it("shows the server's refusal", async () => {
