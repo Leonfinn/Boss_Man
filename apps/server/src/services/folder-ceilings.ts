@@ -65,14 +65,17 @@ export function growthRun(key: string, rows: readonly DayParts[], at: Date): { d
   return { days, bytes };
 }
 
+/** A folder as the disk pass measured it; `runners` is how many runners' folders its bytes add up (left out: one). */
+type MeasuredFolder = { key: string; bytes: number; runners?: number };
+
 /** The new watch, from the old one and what was just measured. Pure. A folder not measured this time keeps its entry for 3 days. */
-export function nextWatch(prev: Watch, folders: readonly { key: string; bytes: number }[], rows: readonly DayParts[], at: Date, ceilingOf: (key: string) => number | null = ceilingFor): Watch {
+export function nextWatch(prev: Watch, folders: readonly MeasuredFolder[], rows: readonly DayParts[], at: Date, ceilingOf: (key: string, runners?: number) => number | null = ceilingFor): Watch {
   const out: Watch = {};
   for (const [key, w] of Object.entries(prev)) {
     if (at.getTime() - Date.parse(w.seenAt) < GONE_AFTER_MS) out[key] = w;
   }
   for (const f of folders) {
-    const ceiling = ceilingOf(f.key);
+    const ceiling = ceilingOf(f.key, f.runners);
     const old = prev[f.key];
     const above = ceiling !== null && f.bytes > ceiling;
     // The same stretch above a ceiling goes on even when the ceiling was moved; a folder that had none starts a new stretch.
@@ -108,7 +111,7 @@ export async function readWatch(db: Db): Promise<Watch> {
 }
 
 /** Called by the disk pass with the folders it just measured and the daily rows: keeps the watch up to date. No folders: nothing to record. */
-export async function trackFolders(db: Db, folders: readonly { key: string; bytes: number }[], rows: readonly DayParts[], at: Date, ceilingOf?: (key: string) => number | null): Promise<void> {
+export async function trackFolders(db: Db, folders: readonly MeasuredFolder[], rows: readonly DayParts[], at: Date, ceilingOf?: (key: string, runners?: number) => number | null): Promise<void> {
   if (!folders.length) return;
   const prev = await readWatch(db);
   const next = nextWatch(prev, folders, rows, at, ceilingOf);

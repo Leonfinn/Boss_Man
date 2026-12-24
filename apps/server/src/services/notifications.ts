@@ -478,8 +478,8 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
             gt(decisions.createdAt, new Date(now().getTime() - 7 * 86_400_000)),
             // Boss Man's own alerts (BOS-64) reach the owner only once they climb to them.
             sql`coalesce(${decisions.context}->'ladder'->>'rung', 'owner') = 'owner'`,
-            // Lesson decisions are the CEO's (BOS-105); the owner hears the outcome in the feed.
-            sql`coalesce(${decisions.context}->>'type', '') not in ('lesson', 'lesson_replace')`,
+            // Lesson decisions and stale-blocker alerts are the CEO's alone (BOS-105, BOS-4286); never notify the owner.
+            sql`coalesce(${decisions.context}->>'type', '') not in ('lesson', 'lesson_replace', 'stale_blocker')`,
           ),
         )
         .orderBy(decisions.createdAt)
