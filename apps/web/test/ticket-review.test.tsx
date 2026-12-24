@@ -67,6 +67,8 @@ describe("ticket in review", () => {
     expect(words.textContent).toContain("Quick check passed, held for GitHub CI:");
     expect(words.textContent).toContain("BOS-4230");
     expect(words.textContent).not.toBe(reviewStageWords("checking"));
+    expect(screen.getByText(/Its quick check has passed and it is held for GitHub CI:/)).toBeTruthy();
+    expect(screen.queryByText(/its quick check is queued or running/)).toBeNull();
   });
 
   it("BOS-3076: approved by every reviewer with no sign-off owed, says Boss Man merges it", async () => {

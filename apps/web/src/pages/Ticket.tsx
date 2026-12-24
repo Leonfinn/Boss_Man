@@ -1278,7 +1278,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 <>
                   <p>
                     {beingChecked
-                      ? "Its quick check is queued or running. Reviewers are woken when it passes, so nothing is needed from you now."
+                      ? t.checkDeferred
+                        ? `Its quick check has passed and it is held for GitHub CI: ${checkDeferredReason(t.checkDeferred)}. ${checkDeferredStarts(t.checkDeferred)} Nothing is needed from you now.`
+                        : "Its quick check is queued or running. Reviewers are woken when it passes, so nothing is needed from you now."
                       : "Every reviewer approved. Boss Man checks and merges it itself, so nothing is needed from you."}
                   </p>
                   <details>
