@@ -11,7 +11,7 @@ import { parseRepoUrl, type MergeResult, type PushResult, VERIFY_ASK_TIMEOUT_MS 
 import { checkJobs, checkResults, checkWorkers, projects, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { clearMergeCards } from "./decisions.js";
-import { FIX_FIRST_TEXT, MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
+import { FIX_FIRST_TEXT, MACHINE_RUNNER, MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
 import { classifyGitPushError } from "./github-calls.js";
@@ -20,6 +20,8 @@ import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, typ
 import { landingTurns } from "./landing-turn.js";
 import { ciRedFix, fixFirstReason } from "./fix-first.js";
 import { mainCiFailures } from "./main-ci.js";
+import { mainGainedFilesSince } from "./main-rot.js";
+import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds } from "./review-holds.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
@@ -94,7 +96,7 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
   const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, stopped, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
   const { ciNow, ciWantedNow, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
   const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId) : null;
@@ -105,7 +107,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   phases.set(ticketId, "merging");
   type Stuck = { status: "job_stuck"; command: string; reason: string; output: string };
   type Prepared = Extract<MergeResult, { status: "prepared" }>;
-  type CheckFailed = Extract<MergeResult, { status: "check_failed" }>;
+  type CheckFailed = Extract<MergeResult, { status: "check_failed" }> & { checkSince?: Date | null };
   // "stopped": GitHub CI failed while the round's job ran (BOS-1070); CI's verdict is the attempt's answer.
   // "refreshed" (BOS-1820): with CI gating, the queued job took a new merge (`prep`) the old one's pass couldn't be carried onto.
   type RoundEnd = { status: "passed" } | { status: "stopped" } | { status: "branch_moved"; head: string; pinned: string } | { status: "restack"; why: RestackWhy } | Stuck | { status: "job_superseded" } | { status: "left_review" } | { status: "handed_over" } | CheckFailed | { status: "refreshed"; prep: Prepared };
@@ -344,6 +346,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         // would hold the very fix for it. BOS-3569 rule D: a ticket whose branch changes one of main's red files is main's fix too.
         // BOS-3983: read the mark now, not from `t` (read when the landing started): a mark set after it joined lets claimFix seat
         // it alone, and a job queued without the mark would then be held by the red for good.
+        // BOS-4223: a merge stopped while it was being prepared queues no check: cancelMerge found no job to stop then, and
+        // nobody would wait for one queued now.
+        if (await stopped()) return { status: "left_review" };
         const fixesMain = !!(await fixFirstReason(db, { ...t, fixesMergeCheck: await markedFix() }).catch(() => null));
         const { job, reused } = await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
         // BOS-1289: a merge that starts again after a restart has no waiter on the old process's job. It was adopted above when
@@ -406,7 +411,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // review: one already back in review gets a new landing, which reuses this job on the same tree (enqueue's "live")
           // and keeps its place, so cancelling it here would fail that landing with "job stuck".
           if ((cur.state === "queued" || cur.state === "running") && (await (o.leftReview ?? leftReview)())) {
-            if (!(await inReview())) await deps.cancelCheck?.(cur.id, "The ticket left review, so its merge check was stopped.").catch(() => undefined);
+            // BOS-4223: a stopped attempt (cancel_merge) keeps the ticket in review, but no new landing reuses its job, so it is
+            // cancelled too. This covers a stop that came while the landing was still preparing, before the job was queued.
+            if (await stopped()) await deps.cancelCheck?.(cur.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => undefined);
+            else if (!(await inReview())) await deps.cancelCheck?.(cur.id, "The ticket left review, so its merge check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the ticket left review" });
             return { status: "left_review" };
           }
@@ -484,6 +492,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           await clearMergeCards(db, ticketId, { by: "system", note: "The merge check has now passed, so this retry card is no longer needed.", at: new Date().toISOString() });
         }
         if (cur.state === "cancelled" && cur.reason === SUPERSEDED_TEXT) return { status: "job_superseded" };
+        // BOS-4223: the CEO or the owner stopped this merge attempt and cancelMerge stopped its check with it: the attempt ends
+        // as stopped (the same as the left-review end above), not as a stuck check with a merge card.
+        if (cur.state === "cancelled" && cur.reason === MERGE_CANCELLED_CHECK_TEXT) return { status: "left_review" };
         if (cur.state === "stuck" || cur.state === "cancelled") return { status: "job_stuck", command, reason: cur.reason ?? `The check job was ${cur.state}.`, output: cur.logTail ?? "" };
         // BOS-2218: a test process lost to the kernel's out-of-memory kill is the machine's fault, not the code's. Once, the check
         // runs again keeping its place, off that machine while another is up (the queue falls back to it when none is), before
@@ -496,7 +507,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         }
         if (cur.state === "failed") {
           const chars = await queue.logChars(cur.id).catch(() => null);
-          return { status: "check_failed", command, result: { ok: false, exitCode: cur.exitCode, timedOut: /timed out/i.test(cur.reason ?? ""), output: cur.logTail ?? "", ms: cur.startedAt && cur.endedAt ? cur.endedAt.getTime() - cur.startedAt.getTime() : 0, ...(chars ? { keptLog: { jobId: cur.id, chars, ticketId } } : {}) } };
+          return { status: "check_failed", command, result: { ok: false, exitCode: cur.exitCode, timedOut: /timed out/i.test(cur.reason ?? ""), output: cur.logTail ?? "", ms: cur.startedAt && cur.endedAt ? cur.endedAt.getTime() - cur.startedAt.getTime() : 0, ...(chars ? { keptLog: { jobId: cur.id, chars, ticketId } } : {}) }, checkSince: cur.queuedAt ?? cur.startedAt };
         }
         // BOS-4388: read after each passed check, so the project's full check is queued next when its setting changed meanwhile.
         await addFullCheckIfSwitched();
@@ -1180,6 +1191,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             if (stop) return stop;
           }
           if (r.status === "check_failed") {
+            // Killed, timed out or unanswered keep today's handling; anything else may be a real test failure.
+            const infra = r.result.timedOut || (r.result as { noAnswer?: boolean }).noAnswer || checkNeverFinished(r.result) !== null;
             train.failed(ticketId);
             let verdict = train.failure(ticketId);
             while (verdict === "wait") {
@@ -1197,13 +1210,40 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               if (!(await restack(train.stale(ticketId) ?? "ahead_changed"))) return { status: "main_moved" };
               continue;
             }
-            // The failure stands. Killed, timed out or unanswered keep today's handling; anything else runs once more.
-            const infra = r.result.timedOut || (r.result as { noAnswer?: boolean }).noAnswer || checkNeverFinished(r.result) !== null;
+            // The failure stands: every member ahead has passed (or this member is the head), so the failure is its own.
+            // BOS-4520: when no commit main gained since this check was queued (its tree was built no later than then) touched
+            // a failing test, a re-run on the newer main
+            // cannot fix it. Send it back at once without the one automatic flaky re-run (DR-059 answer 3b, amended on purpose
+            // for an untouched test), so the tickets stacked behind restack and check again straight away. A touched test, a
+            // stale member, an unknown reading (no "main-log", a failed read, more than 20 new main commits, no failed test file
+            // named) or an infra failure keeps today's handling; main's red rule (BOS-3983) still holds it in checkFailed.
             {
               const stop = notMine() ? await goneOrCi() : null;
               if (stop) return stop;
             }
             if (infra) return settle(r);
+            if (!train.stale(ticketId)) {
+              const kept = r.result.keptLog;
+              const whole = kept ? ((await queue.readLog(t.companyId, ticketId, kept.jobId).catch(() => null))?.log ?? null) : null;
+              const tests = failingTestFiles(whole ?? r.result.output, kept?.jobId);
+              let mainFiles: string[] | null = null;
+              if (tests.length) {
+                const since = r.checkSince ?? null;
+                mainFiles = since ? await mainGainedFilesSince(deps.runners, runner.id, t.projectId, defaultBranch, since) : null;
+              }
+              // BOS-4336: the reads above awaited (the log read and a main-log call, up to 15 s behind the runner's repo lock):
+              // a cancel, hand-over, newer attempt or fix-first move meanwhile decides this attempt, before any send-back.
+              {
+                const stop = await goneOrCi();
+                if (stop) return stop;
+              }
+              const staleNow = train.stale(ticketId);
+              if (staleNow) {
+                if (!(await restack(staleNow))) return { status: "main_moved" };
+                continue;
+              }
+              if (mainFiles !== null && tests.length && !mainTouchesTests(mainFiles, tests)) return settle(r);
+            }
             // BOS-4356: the in-memory train.rerun flag is lost on a server restart. Read the failed merge jobs already recorded
             // for this tree and command (non-infra): this failure makes two, so that tree already had its one automatic re-run
             // (or was checked twice across a restart) and is never run again automatically.

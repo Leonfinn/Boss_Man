@@ -12,6 +12,11 @@
 #   NETGUARD_DNS         optional, space-separated resolver addresses (default: read from /etc/resolv.conf)
 #   NETGUARD_RESOLV      optional, the resolv.conf to read (default /etc/resolv.conf; for tests)
 #   NETGUARD_EVERY      seconds between re-resolving the allowed addresses (default 15); a USR1 does it at once
+#   NETGUARD_MODE       "runner" (default) or "tool-server" (BOS-4445). A tool server that fetches pages runs on its
+#                       own and is called by the runner, so its replies must get out: this mode also accepts packets
+#                       of connections that were opened TO it, and needs no server address (NETGUARD_ALLOW). New
+#                       connections FROM it to a private range, or to the cloud metadata address (inside
+#                       169.254.0.0/16), are refused whatever name or redirect led there. See deploy/tool-servers.yml.
 # It loads a "hold" table first (private networks blocked, no lookups), so it is healthy even while the
 # launcher keeps the runner off its network; the full table (with the allowed addresses) replaces it.
 # Exit code 3 means nf_tables itself doesn't work here (a probe table can't be made): the
@@ -27,6 +32,15 @@ TABLE=bossman_netguard
 V4_BLOCK="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15"
 V6_BLOCK="::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, fc00::/7, fe80::/10, 2001:db8::/32"
 ALLOW_FILE="${NETGUARD_ALLOW_FILE:-/etc/netguard/allow}"
+MODE="${NETGUARD_MODE:-runner}"
+case "$MODE" in
+  runner | tool-server) ;;
+  *) echo "network guard: NETGUARD_MODE must be runner or tool-server (it is '$MODE')." >&2; exit 2 ;;
+esac
+# The runner's guard needs the server's address; a tool server's guard has none (nothing there calls the server).
+require_allow() {
+  if [ "$MODE" = tool-server ]; then NETGUARD_ALLOW="${NETGUARD_ALLOW:-}"; else : "${NETGUARD_ALLOW:?set NETGUARD_ALLOW to host:port}"; fi
+}
 
 resolve() {
   # IPv4 and IPv6 addresses of a name, or the address itself; one per line, no duplicates.
@@ -131,7 +145,8 @@ ruleset() {
   if [ "${1:-}" = hold ]; then allow=""; dns=""; rules_text; return; fi
   # The server's own address and the owner's extra setting are trusted to be private addresses they meant
   # (the server lives on the stack network; a LAN host is the owner's own choice).
-  allow="$(allow_rules "$NETGUARD_ALLOW" private)"
+  allow=""
+  if [ -n "${NETGUARD_ALLOW:-}" ]; then allow="$(allow_rules "$NETGUARD_ALLOW" private)"; fi
   for e in ${NETGUARD_EXTRA:-}; do allow="$allow
 $(allow_rules "$e" private)"; done
   if [ -r "$ALLOW_FILE" ]; then
@@ -158,15 +173,21 @@ $(allow_rules "$e" "$mark")"
 # The table for the current $allow and $dns lines.
 rules_text() {
   # add + delete + add in one file replaces the table atomically and is safe to run twice.
-  # No "established, accept" line: a connection opened before the guard loaded (a runner restart
-  # leaves a short gap) must be cut off by the rejects below, not kept alive.
+  # The runner's table has no "established, accept" line: a connection opened before the guard loaded (a runner
+  # restart leaves a short gap) must be cut off by the rejects below, not kept alive. A tool server's table has
+  # one (BOS-4445), because the runner opens connections TO it and its replies leave through this same chain; the
+  # rejects below still stop every new connection FROM it, which is what a hostile page can make it open. Its guard
+  # owns the network namespace and loads before the tool server starts, so no connection predates it.
+  est=""
+  if [ "$MODE" = tool-server ]; then est="
+    ct state established,related accept"; fi
   cat <<RULES
 add table inet $TABLE
 delete table inet $TABLE
 table inet $TABLE {
   chain out {
     type filter hook output priority 0; policy accept;
-    oifname "lo" accept
+    oifname "lo" accept$est
 $allow$dns
     ip daddr { $V4_BLOCK } reject with icmp type admin-prohibited
     ip6 daddr { $V6_BLOCK } reject with icmpv6 type admin-prohibited
@@ -177,10 +198,10 @@ RULES
 
 case "${1:-}" in
   --build-only) exit 0 ;;
-  --print) : "${NETGUARD_ALLOW:?set NETGUARD_ALLOW to host:port}"; ruleset; exit 0 ;;
+  --print) require_allow; ruleset; exit 0 ;;
   --print-hold) ruleset hold; exit 0 ;;
 esac
-: "${NETGUARD_ALLOW:?set NETGUARD_ALLOW to host:port}"
+require_allow
 
 trap 'exit 0' TERM INT
 # USR1 (sent by the launcher once it has connected the runner's network): look the names up again now, not in 15 s.
@@ -205,7 +226,7 @@ while :; do
   if [ "$rules" != "$last" ]; then
     if printf '%s\n' "$rules" | nft -f -; then
       last="$rules"
-      echo "network guard: rules applied for $NETGUARD_ALLOW"
+      echo "network guard: rules applied for ${NETGUARD_ALLOW:-this tool server}"
     elif [ -z "$last" ]; then
       # The full rules never loaded. The hold table stays (nothing private is reachable); stop, so the launcher sees it.
       echo "network guard: the machine refused the firewall rules, so the guard stopped and the runner stays paused." >&2

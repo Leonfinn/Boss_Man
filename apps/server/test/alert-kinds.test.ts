@@ -51,6 +51,7 @@ const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
   { file: "services/github-calls.ts", kind: "github_calls_refused", why: "more than 5 GitHub calls refused in one hour (BOS-4245)" },
   { file: "services/github-calls.ts", kind: "github_calls_table_size", why: "github_call_counts over its 20 MB ceiling after daily prune (BOS-4245)" },
   { file: "services/github-rate-limit.ts", kind: "github_rate_limited", why: "GitHub answered a call with a rate-limit refusal (BOS-4319)" },
+  { file: "services/merge-status.ts", kind: "ci_branch_sweep", why: "CI branch sweep saw > 25 live branches or > 5 consecutive delete failures (BOS-4308)" },
 ];
 
 /**
@@ -137,7 +138,7 @@ describe("the alert kinds table (DR-017 A, BOS-469)", () => {
       expect(["scrum_master", "ceo", "owner"]).toContain(row.topRung);
     }
     // The alert kinds that must stop at the CEO (DR-017 A).
-    for (const kind of ["stalled_run", "self_wake", "chain_loop", "ticketless_limit", "nudge_loop", "could_not_start", "repeated_failure", "review_loop", "review_no_verdict", "review_stall", "silent_run", "unproven_cause", "ticketless_run", "looks_stuck", "watchdog_trip", "runner_boot", "quota_held", "opencode_vacuum_cut", "idle_slots"] as const) {
+    for (const kind of ["stalled_run", "self_wake", "chain_loop", "ticketless_limit", "nudge_loop", "could_not_start", "repeated_failure", "review_loop", "review_no_verdict", "review_stall", "silent_run", "unproven_cause", "ticketless_run", "looks_stuck", "watchdog_trip", "runner_boot", "quota_held", "opencode_vacuum_cut", "idle_slots", "ci_branch_sweep"] as const) {
       expect(kindCeiling(kind, undefined), kind).toBe("ceo");
       expect(kindRow(kind, undefined).topRung, kind).toBe("ceo");
     }

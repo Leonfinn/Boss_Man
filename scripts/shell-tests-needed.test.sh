@@ -46,9 +46,10 @@ cd "$here/.."
 # barrel of its shared-consumer cases, BOS-2334; apps/server/src/db/schema.ts as a fan-out file, BOS-3145; apps/site/scripts/commands.mjs
 # and apps/site/src/pages/index.html as the changed files of its site-gate cases, BOS-4138; apps/web/src/styles.css and
 # apps/web/vitest.config.ts as the changed style sheet and web config of its browser-pick cases, BOS-4294; apps/site/src/guides/known-issues.md
-# is built in the temp repo of release-docs-gate.test.sh, BOS-4397). A web change must not run
+# is built in the temp repo of release-docs-gate.test.sh, BOS-4397; apps/web/src/App.tsx is the changed .tsx of check-quick.test.sh's
+# owner-controls case, BOS-4539). A web change must not run
 # the shell tests, so they stay off the list.
-ok_unlisted=$'README.md\napps/server/package.json\napps/server/src/db/schema.ts\napps/server/src/mcp.ts\napps/server/src/services/wake-classes.ts\napps/web/src/styles.css\napps/web/vitest.config.ts\npackages/shared/src/index.ts\npackages/shared/src/owner-controls.ts\napps/site/scripts/commands.mjs\napps/site/src/pages/index.html\napps/site/src/guides/known-issues.md\n'
+ok_unlisted=$'README.md\napps/server/package.json\napps/server/src/db/schema.ts\napps/server/src/mcp.ts\napps/server/src/services/wake-classes.ts\napps/web/src/App.tsx\napps/web/src/styles.css\napps/web/vitest.config.ts\npackages/shared/src/index.ts\npackages/shared/src/owner-controls.ts\napps/site/scripts/commands.mjs\napps/site/src/pages/index.html\napps/site/src/guides/known-issues.md\n'
 git ls-files | sort -u >"$t/tracked"
 git ls-files '*.test.sh' | while IFS= read -r f; do grep -oE '[A-Za-z0-9_./-]+' "$f"; done | sed 's|^\./||' | sort -u >"$t/tokens"
 missed=""

@@ -38,11 +38,12 @@ export function agentSettingReads(text: string): number {
  */
 const ABOUT_THE_AGENT: Record<string, { reads: number; why: string }> = {
   "services/account-used-up.ts": { reads: 2, why: "BOS-3701: which agents' NEXT runs wait on a used-up account (the hold, and the companies its card goes to); no run is counted by it" },
-  "app.ts": { reads: 1, why: "the held-ticket banner names the account the assignee will be paid from; no run is counted by it" },
+  "app.ts": { reads: 2, why: "the held-ticket banner names the account the assignee will be paid from, and the card for a runner that isn't starting Google's tool names the agents whose NEXT runs wait on it (BOS-4616); no run is counted by either" },
   "services/agents.ts": { reads: 1, why: "the Agents page and the agent card show the account the agent is set to pay from; their month figures are per agent, not per account (BOS-4237: the list's own read is now in currentAgents)" },
   "services/agent-setup.ts": { reads: 1, why: "BOS-3921: the 'paid from' line of a colleague's setup is the account the agent is set to pay from now; its runs' bookings come from runOriginQuery (the run's own account), not from this column" },
   "services/dashboard.ts": { reads: 2, why: "a held wake names the account its agent waits on; the team list shows each agent's own setting; no run is counted by it" },
   "services/funding.ts": { reads: 2, why: "the 'not recorded' line names the agent's source only for runs with NO cost event (a tokens-only run), never for runs whose cost rows book them elsewhere, and deleting a source counts the agents still set to it. The paid-agent lists now come from currentAgents (BOS-4237), and the 'no price known' line reads pricedCoverage over servedBy(id) (BOS-3381)" },
+  "services/google-stopped-card.ts": { reads: 1, why: "BOS-4616: whether the CEO's NEXT run is held because it is set to pay from Google, which picks who gets the card; no run is counted by it" },
   "services/import-checklist.ts": { reads: 1, why: "the import checklist checks each imported agent has an account set" },
   "services/run-source-repair.ts": { reads: 1, why: "BOS-3609: the repair report names the agent's CURRENT setting only to say why a past run sat on a source that can't serve its model (its own setting vs the account switch); the run is moved by its own source and cost rows, never counted by this read" },
   "services/scheduler.ts": { reads: 3, why: "choosing the account for the NEXT run: infinite-model sources, the CEO's own setting, and which Google model groups the agents set on a Google source will use (BOS-3379 per-group hold)" },
