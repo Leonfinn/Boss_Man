@@ -57,6 +57,12 @@ on:
       - "docker-compose.cloudflared.images.yml"
       - "deploy/penpot.yml"
       - "CHANGELOG.md"
+  # BOS-4571: and after "Publish images" finishes on main, when the commit it published has its docs checked. The push that
+  # records the check or the labels has no images yet when its push rehearsal runs; this one has them. Always a rehearsal.
+  workflow_run:
+    workflows: ["Publish images"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -77,7 +83,8 @@ on:
 permissions: {}
 
 # BOS-4148, THE REHEARSAL: the same workflow, the same steps, with the writes switched off, started by a push to main that
-# touches the release files (the paths above), by the daily line above, or by pressing Run workflow with "rehearsal" ticked.
+# touches the release files (the paths above), by the daily line above, by a finished "Publish images" run (the `published`
+# job below says whether there is anything to rehearse), or by pressing Run workflow with "rehearsal" ticked.
 # It picks the commit and the version, runs the docs and label gates, checks every image's signature, SBOM and provenance in
 # every registry, signs release.json and the install files and checks the signatures, builds the install files (install-images.sh
 # too), writes the release notes and, in place of the public release, makes a throwaway DRAFT release with all the files and
@@ -87,7 +94,7 @@ permissions: {}
 # first press proves. A run is a rehearsal unless it is a weekly line or a Run workflow press without the tick, so a
 # mistake in the condition can only ever rehearse, never release. Boss Man's main-CI watcher reads a red rehearsal as the
 # workflow "Release rehearsal" (the run name below) and opens a ticket for the CEO, like any red main run.
-# A push or daily rehearsal is not red just because nothing is ready: with nothing to release it ends green as "not run"
+# A rehearsal nobody pressed is not red just because nothing is ready: with nothing to release it ends green as "not run"
 # (a pushed workflow change has no images yet; the daily run takes it), and before the docs check or the What's new labels
 # it runs every step and ends "not ready". Neither prints the PASSED line. A rehearsal someone presses is strict.
 run-name: ${{ ((github.event_name == 'schedule' && contains(fromJSON('["23 10 * * 2","41 3 * * 3,4,5"]'), github.event.schedule)) || (github.event_name == 'workflow_dispatch' && !inputs.rehearsal)) && 'Release' || 'Release rehearsal' }}
@@ -97,8 +104,10 @@ run-name: ${{ ((github.event_name == 'schedule' && contains(fromJSON('["23 10 * 
 # below fails loudly, saying what to wait for, when the commit's images are not there yet.
 # BOS-4148: a rehearsal has its own group, so it can never push out a waiting press; a newer push replaces a rehearsal that
 # is still running (cancel-in-progress is true only for a push).
+# BOS-4571: a run started by a publish has a group of its own. Most of them do nothing, and in a shared group one of those
+# could push out a waiting rehearsal. So rehearsals can overlap: release-publish.sh leaves a running one's draft alone.
 concurrency:
-  group: ${{ ((github.event_name == 'schedule' && contains(fromJSON('["23 10 * * 2","41 3 * * 3,4,5"]'), github.event.schedule)) || (github.event_name == 'workflow_dispatch' && !inputs.rehearsal)) && 'release-images' || 'release-rehearsal' }}
+  group: ${{ ((github.event_name == 'schedule' && contains(fromJSON('["23 10 * * 2","41 3 * * 3,4,5"]'), github.event.schedule)) || (github.event_name == 'workflow_dispatch' && !inputs.rehearsal)) && 'release-images' || github.event_name == 'workflow_run' && format('release-rehearsal-{0}', github.event.workflow_run.id) || 'release-rehearsal' }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 # BOS-2935: three jobs. `resolve` picks and checks the commit (everything that can refuse a release, before any build time is
@@ -106,9 +115,51 @@ concurrency:
 # with the sha); it may fail without stopping the release, which then leaves the image out of release.json. `release` is the
 # rest: it tags, signs and publishes what the registries hold.
 jobs:
+  # BOS-4571: Publish images runs after every merge (about 30 a day), and a rehearsal only adds something when the commit it
+  # published can be released: one a docs check covers, as the push that records the check or the labels is. This job says
+  # which. It runs for every way of starting and answers "go" at once for the others, so that no job of a real release sits
+  # behind a skipped one (GitHub would then skip later jobs such as `addons`). A "no" ends the run green, nothing rehearsed.
+  published:
+    name: published (is this publish worth rehearsing?)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the Publish run's step names
+    outputs:
+      go: ${{ steps.gate.outputs.go }}
+    steps:
+      - uses: actions/checkout@v7
+        if: ${{ github.event_name == 'workflow_run' }}
+        with:
+          fetch-depth: 0 # the docs check reads main's history
+      - name: Say whether to go on
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_RUN_ID: ${{ github.event.workflow_run.id }}
+          PUBLISH_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          PUBLISH_EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          set -euo pipefail
+          stop() { echo "go=false" >> "$GITHUB_OUTPUT"; echo "::$1 title=No rehearsal for this publish::$2"; exit 0; }
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            # Publish images is itself started by CI's workflow_run; a run started any other way is not ours.
+            if [ "$PUBLISH_CONCLUSION" != success ] || [ "$PUBLISH_EVENT" != workflow_run ]; then
+              stop notice "Publish images run $PUBLISH_RUN_ID ended '$PUBLISH_CONCLUSION' (started by $PUBLISH_EVENT): nothing new to rehearse."
+            fi
+            # The event's head_sha is main's tip when that run started, not what it published: publish.yml names a step after that.
+            names="$(scripts/retry-external.sh --label "read the Publish run's jobs" -- gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PUBLISH_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "settings") | .steps[].name')"
+            sha="$(printf '%s\n' "$names" | sed -nE 's/^Publishing commit ([0-9a-f]{40})$/\1/p')"
+            [ -n "$sha" ] || stop warning "Publish images run $PUBLISH_RUN_ID does not say which commit it published."
+            why="$(scripts/release-docs-gate.sh covered "$sha" 2>&1)" || stop notice "Commit ${sha:0:12} cannot be released yet: $why"
+          fi
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
   resolve:
+    needs: published
     # The signature names this workflow on main, and the updater trusts only that.
-    if: ${{ github.ref == 'refs/heads/main' }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.published.outputs.go == 'true' }}
     runs-on: ubuntu-24.04
     outputs:
       skip: ${{ steps.out.outputs.skip }}
@@ -180,8 +231,8 @@ jobs:
             echo "ghcr=$(if echo "$prefixes" | grep -q '^ghcr.io/'; then echo true; else echo false; fi)"
             echo "hub=$(if echo "$prefixes" | grep -q '^docker.io/'; then echo true; else echo false; fi)"
           } >> "$GITHUB_OUTPUT"
-          # Only a pressed run has a typed version. A scheduled run, and a rehearsal started by a push or the daily line,
-          # have none: "Pick the commit and the version" below decides it.
+          # Only a pressed run has a typed version. A scheduled run, and a rehearsal nobody pressed, have none: "Pick the
+          # commit and the version" below decides it.
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             # The typed version goes into $GITHUB_ENV: a newline in it would add env lines (RELEASE_SHA, BASH_ENV), so
             # refuse anything but a plain one-line version first.
@@ -205,7 +256,7 @@ jobs:
           DOCKER_LOGIN_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKER_LOGIN_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
         run: scripts/docker-login.sh
-      - name: Pick the commit and the version (weekly runs and rehearsals started by a push or the daily line; a weekly skip ends the run green with its reason)
+      - name: Pick the commit and the version (weekly runs and rehearsals nobody pressed; a weekly skip ends the run green with its reason)
         if: ${{ github.event_name != 'workflow_dispatch' }}
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -445,6 +496,7 @@ jobs:
       contents: write # the GitHub release that carries release.json
       packages: write
       id-token: write
+      actions: read # BOS-4571: whether the run that made a leftover rehearsal draft has ended
     env:
       IMAGE_PREFIXES: ${{ vars.IMAGE_PREFIXES }}
       PUBLISH_IMAGES: ${{ vars.PUBLISH_IMAGES }}
@@ -665,7 +717,7 @@ jobs:
   # these comments and opens the ticket. A separate job, because a step cannot read its own job's log. The same script is
   # used by publish.yml. GitHub-hosted, no secret of ours: only this run's own token, limited to what this job needs.
   report-failure:
-    needs: [resolve, addons, release]
+    needs: [published, resolve, addons, release]
     if: ${{ failure() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

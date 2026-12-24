@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { POINTS_EXPLAINED, TASK_SIZES, ticketRef, windowLabel } from "@boss-man/shared";
+import { POINTS_EXPLAINED, readShareHold, shareHoldBanner, TASK_SIZES, ticketRef, windowLabel } from "@boss-man/shared";
 import { api, ApiError, RISKS, type Company, type Risk, type TicketDetail, type WorkspaceDiff } from "../api";
 import { RiskLevels, useRiskTiers } from "../components/RiskHelp";
 import { FieldHelp } from "../components/FieldHelp";
@@ -460,6 +460,9 @@ function holdBanner(t: TicketDetail): { headline: string; detail: string } {
     ? new Date(t.quotaHeldUntil).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) +
       " UTC"
     : "when it resets";
+  // DR-099: held by the company's share. The words, and what ends it, are the shared ones the Board uses too.
+  const share = readShareHold(t.quotaHeldReason);
+  if (share) return shareHoldBanner(share, t.assignee, t.quotaHeldUntil ? reset.replace(", ", " at ") : null);
   const account = source ? `${agent} is paid from ${source}, whose ${limit} is nearly used up.` : `${agent}'s ${limit} is nearly used up.`;
   const paused = `Boss Man pauses their routine work until it resets on ${reset}.`;
   const choice = `Run this one now, mark it urgent, or move ${agent} to another account in Agents.`;

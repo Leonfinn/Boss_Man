@@ -154,9 +154,9 @@ export function ticketChatService(db: Db, deps: { runs: ReturnType<typeof runsSe
       // a run that received it and ended silently re-wakes its agent.
       await deps.replies?.opened({ companyId: t.companyId, ticketId, messageId: m!.id, agentId, delivery, runId });
       await record(db, { companyId: t.companyId, ticketId, kind: "message", summary: `Owner wrote: ${text}` });
-      // The owner acted: anything else we told them about this ticket may be out of date (BOS-123).
-      // The assignee is woken by the message already, so they get one note, not two.
-      await ownerActed(db, { companyId: t.companyId, ticketIds: [ticketId], reason: "the owner wrote on this ticket", skipAgents: [t.assigneeAgentId], wake: (input) => deps.notify(input.agentId, input as { ticketId: string; reason: string; note: string; priority?: number }) });
+      // The owner acted: state notes about this ticket (and what waits on it) may be out of date (BOS-123). Marked only,
+      // nobody woken (BOS-3682); the assignee is woken by the message itself.
+      await ownerActed(db, { companyId: t.companyId, ticketIds: [ticketId], reason: "the owner wrote on this ticket" });
       // One waiting run picks up every message sent before it starts: notify joins a waiting wake.
       if (delivery === "woken") {
         await deps.notify(agentId!, {
