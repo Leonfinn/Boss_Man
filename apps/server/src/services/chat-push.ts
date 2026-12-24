@@ -15,8 +15,8 @@ export const CHAT_BATCH_MS = 2 * 60_000;
 export const CHAT_SWEEP_MAX = 500;
 /** Held hours for chat pushes when the owner set no quiet hours of their own (the shipped default is none). */
 const DEFAULT_CHAT_QUIET = { start: "00:00", end: "08:00" };
-/** A message that says it is urgent itself goes through quiet hours (the ticket's one exception). */
-const URGENT_IN_TEXT = /\burgent\b/i;
+/** A message that opens with "Urgent" goes through quiet hours. A mention further in ("nothing urgent") does not. */
+const OPENS_URGENT = /^[\s*_#>-]*(?:boss man:)?[\s*_]*urgent\b/i;
 
 type ChatMessage = {
   id: string;
@@ -113,8 +113,7 @@ export function chatPushService(
       let held = 0;
       for (const group of groups.values()) {
         const first = group[0]!;
-        const latest = group[group.length - 1]!;
-        const urgent = group.some((r) => URGENT_IN_TEXT.test(r.text.slice(0, 200)));
+        const urgent = group.findLast((r) => OPENS_URGENT.test(firstLine(r.text)));
         if (holding && !urgent) {
           held += group.length;
           continue;
@@ -125,7 +124,8 @@ export function chatPushService(
         }
         const name = await nameOf(first.companyId, first.agentId);
         const title = group.length === 1 ? `New message from ${name}` : `${group.length} new messages from ${name}`;
-        const body = firstLine(latest.text) || "Open Boss Man to read it.";
+        // The urgent line is quoted when there is one, so a push in quiet hours shows why it came.
+        const body = firstLine((urgent ?? group[group.length - 1]!).text) || "Open Boss Man to read it.";
         const link = linkOf(first.companyId, first.agentId);
         try {
           const s = await deps.notes.getSettings();

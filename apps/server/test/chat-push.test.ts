@@ -128,6 +128,21 @@ describe("owner chat pushes (BOS-3866)", () => {
     expect(c.pushed[0]!.body.title).toBe(`New message from ${c.ceoName}`);
   });
 
+  it("lets through quiet hours only a message that opens by saying it is urgent", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, quietHours: QUIET });
+    c.setClock(new Date("2026-10-17T03:00:00Z"));
+    await c.message({ text: "Nothing urgent: BOS-3 merged overnight." });
+    await c.message({ text: "Boss Man: the fix is in, so this is no longer urgent." });
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0, held: 2 });
+    expect(c.pushed).toHaveLength(0);
+
+    await c.message({ text: "**Urgent:** the server's disk is nearly full." });
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1 });
+    expect(c.pushed).toHaveLength(1);
+    expect(c.pushed[0]!.body.message).toBe("**Urgent:** the server's disk is nearly full.");
+  });
+
   it("falls back to the existing browser notification when ntfy isn't set up", async () => {
     const c = await setup();
     // No ntfy in the saved settings.
