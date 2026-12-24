@@ -2,66 +2,65 @@
 // overlap-hold.test.ts against the real scheduler; this file pins the words themselves, with no database and no clock.
 // Every ref, title and file here is an example.
 import { describe, expect, it } from "vitest";
-import { overlapHoldNote, overlapReleasedLine, overlapYieldNote } from "../src/services/overlap-hold.js";
+import { heldBeforeReviewLabel, heldStateNote, overlapHoldNote, overlapReleasedLine, overlapYieldNote } from "../src/services/overlap-hold.js";
 
-const ticket = (ref: string | null, title: string) => ({ ref, title });
+const ticket = (ref: string | null, title: string, files: string[] = ["a.ts"]) => ({ ref, title, files });
 
-describe("overlapHoldNote", () => {
-  it("one approved ticket ahead: says is, it changes and it lands, and names the shared file", () => {
-    expect(overlapHoldNote([ticket("APP-12", "Deployer self-update")], ["scripts/host-deployer.sh"])).toBe(
-      'Held before review: APP-12 "Deployer self-update" is approved and in the merge line, and it changes the same files as this branch: scripts/host-deployer.sh. Reviewing now would be undone when it lands, so this ticket waits on it (until merged) and its reviews don\'t open yet. You\'ll be woken once it is on main: merge main only if it clashes (an unneeded merge is a new head and costs a new quick check), then move this ticket to review. A branch that is unchanged and merges cleanly goes back to review by itself.',
+describe("overlapHoldNote (BOS-4470: one ticket and one file, from the trial merge)", () => {
+  it("one approved ticket ahead with one clashing file: names both and says a trial merge found it", () => {
+    expect(overlapHoldNote([ticket("APP-12", "Deployer self-update", ["scripts/host-deployer.sh"])], ["scripts/host-deployer.sh"])).toBe(
+      'Held before review: this branch\'s changes clash with APP-12 "Deployer self-update" in scripts/host-deployer.sh. A trial merge found the clash, and APP-12 is approved and ahead in the merge queue. Reviewing now would be undone when it lands, so this ticket waits on it (until merged) and its reviews don\'t open yet. You\'ll be woken once it is on main: merge main only if it still clashes (an unneeded merge is a new head and costs a new quick check), settle the clash, then move this ticket to review. A branch that is unchanged and merges cleanly goes back to review by itself.',
     );
   });
 
   it("one approved ticket with no ref is named by its quoted title", () => {
-    const note = overlapHoldNote([ticket(null, "Deployer self-update")], ["scripts/host-deployer.sh"]);
-    expect(note).toContain('Held before review: "Deployer self-update" is approved');
+    const note = overlapHoldNote([ticket(null, "Deployer self-update")], ["a.ts"]);
+    expect(note).toContain('clash with "Deployer self-update" in a.ts');
+    expect(note).toContain("and that ticket is approved");
     expect(note).not.toContain('""');
   });
 
-  it("two tickets ahead: says are, they change and they land, and lists both with and", () => {
-    expect(overlapHoldNote([ticket("APP-12", "A"), ticket("APP-13", "B")], ["a.ts", "b.ts"])).toBe(
-      'Held before review: APP-12 "A" and APP-13 "B" are approved and in the merge line, and they change the same files as this branch: a.ts, b.ts. Reviewing now would be undone when they land, so this ticket waits on them (until merged) and its reviews don\'t open yet. You\'ll be woken once they are on main: merge main only if it clashes (an unneeded merge is a new head and costs a new quick check), then move this ticket to review. A branch that is unchanged and merges cleanly goes back to review by itself.',
-    );
+  it("several tickets and files: names only the first of each and counts the rest", () => {
+    const note = overlapHoldNote([ticket("APP-12", "A", ["a.ts", "b.ts"]), ticket("APP-13", "B", ["c.ts"])], ["a.ts", "b.ts", "c.ts"]);
+    expect(note).toContain('clash with APP-12 "A" in a.ts (1 other ticket and 2 other files too).');
+    expect(note).not.toContain("APP-13");
+    expect(note).not.toContain("merge line");
   });
 
-  it("three tickets ahead: commas up to the last, and the plural words", () => {
-    const note = overlapHoldNote([ticket("APP-1", "A"), ticket(null, "B"), ticket("APP-3", "C")], ["a.ts"]);
-    expect(note).toContain('Held before review: APP-1 "A", "B" and APP-3 "C" are approved');
-    expect(note).toContain("they change the same files as this branch: a.ts.");
-    expect(note).toContain("waits on them (until merged)");
-    expect(note).toContain("once they are on main");
+  it("a ticket ahead sent back only for a clash with main keeps its place", () => {
+    const note = overlapHoldNote([{ ...ticket("APP-12", "A"), pending: true }], ["a.ts"]);
+    expect(note).toContain("APP-12 is ahead in the merge queue (it was sent back only to fix a clash with main and keeps its place)");
+  });
+});
+
+describe("held state note and Board label (BOS-4470)", () => {
+  it("the state note names one ticket and one file", () => {
+    expect(heldStateNote("APP-12", "apps/server/src/app.ts")).toBe("Held: clashes with APP-12 in apps/server/src/app.ts. It stays in Review; its reviews open after APP-12 merges.");
   });
 
-  it("names up to five files and counts the rest", () => {
-    const files = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts"];
-    const note = overlapHoldNote([ticket("APP-1", "A")], files);
-    expect(note).toContain("this branch: a.ts, b.ts, c.ts, d.ts, e.ts and 2 more.");
-  });
-
-  it("five files exactly are all named, with no more", () => {
-    const note = overlapHoldNote([ticket("APP-1", "A")], ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"]);
-    expect(note).toContain("this branch: a.ts, b.ts, c.ts, d.ts, e.ts.");
-    expect(note).not.toContain("more");
+  it("the Board label reads the clash record, and a hold from before it keeps the old words", () => {
+    const by = [{ id: "a", number: 12, title: "A" }, { id: "b", number: 13, title: "B" }];
+    expect(heldBeforeReviewLabel("APP", by, { otherId: "b", file: "app.ts" })).toBe("clashes with APP-13 in app.ts");
+    expect(heldBeforeReviewLabel("APP", by, null)).toBe("waits on APP-12 and APP-13 (same files)");
   });
 });
 
 describe("overlapYieldNote", () => {
   it("names the urgent ticket by ref and title, names the files, and says the approvals are kept", () => {
     expect(overlapYieldNote(ticket("APP-7", "Urgent fix"), ["scripts/host-deployer.sh"])).toBe(
-      'Waits for urgent APP-7 "Urgent fix" to land first: it changes the same files (scripts/host-deployer.sh), and an urgent ticket is never held behind one that isn\'t. Your approvals are kept; this merges by itself once it has landed, unless the merge then clashes.',
+      'Waits for urgent APP-7 "Urgent fix" to land first: a trial merge found its changes clash with this branch\'s (scripts/host-deployer.sh), and an urgent ticket is never held behind one that isn\'t. Your approvals are kept; this merges by itself once it has landed, unless the merge then clashes.',
     );
   });
 
   it("an urgent ticket with no ref is named by its quoted title", () => {
     const note = overlapYieldNote(ticket(null, "Urgent fix"), ["a.ts", "b.ts"]);
     expect(note).toContain('Waits for urgent "Urgent fix" to land first');
-    expect(note).toContain("the same files (a.ts, b.ts)");
+    expect(note).toContain("this branch's (a.ts, b.ts)");
   });
 
   it("names up to five files and counts the rest", () => {
     const note = overlapYieldNote(ticket("APP-7", "Urgent fix"), ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts"]);
-    expect(note).toContain("the same files (a.ts, b.ts, c.ts, d.ts, e.ts and 1 more)");
+    expect(note).toContain("this branch's (a.ts, b.ts, c.ts, d.ts, e.ts and 1 more)");
   });
 });
 

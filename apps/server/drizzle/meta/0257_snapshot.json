@@ -1,5 +1,5 @@
 {
-  "id": "1ac536dd-9ab6-426f-adc4-4acc82b9cd58",
+  "id": "bee01939-170b-4afb-94a7-0013cceff066",
   "prevId": "027c51ed-4e37-4433-97a6-49a2c185e0b6",
   "version": "7",
   "dialect": "postgresql",
@@ -5488,6 +5488,93 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.funding_shares": {
+      "name": "funding_shares",
+      "schema": "",
+      "columns": {
+        "funding_source_id": {
+          "name": "funding_source_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "percent": {
+          "name": "percent",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "funding_shares_company_idx": {
+          "name": "funding_shares_company_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "funding_shares_funding_source_id_funding_sources_id_fk": {
+          "name": "funding_shares_funding_source_id_funding_sources_id_fk",
+          "tableFrom": "funding_shares",
+          "tableTo": "funding_sources",
+          "columnsFrom": [
+            "funding_source_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "funding_shares_company_id_companies_id_fk": {
+          "name": "funding_shares_company_id_companies_id_fk",
+          "tableFrom": "funding_shares",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "funding_shares_funding_source_id_company_id_pk": {
+          "name": "funding_shares_funding_source_id_company_id_pk",
+          "columns": [
+            "funding_source_id",
+            "company_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "funding_shares_percent": {
+          "name": "funding_shares_percent",
+          "value": "\"funding_shares\".\"percent\" between 0 and 100"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.funding_sources": {
       "name": "funding_sources",
       "schema": "",
@@ -5564,6 +5651,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'[]'::jsonb"
+        },
+        "lend_shares": {
+          "name": "lend_shares",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
         },
         "quota_held_notified": {
           "name": "quota_held_notified",
@@ -13491,12 +13585,6 @@
         },
         "review_held_at": {
           "name": "review_held_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "needs_main_merged_at": {
-          "name": "needs_main_merged_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
