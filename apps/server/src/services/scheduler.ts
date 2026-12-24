@@ -4,6 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
+import { isShareHeldReason, SHARE_HELD_LIKE } from "@boss-man/shared";
 import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
@@ -15,6 +16,7 @@ import type { Db } from "../db/client.js";
 import { linkedSlugs, liveWikiPage } from "./wiki.js";
 import { checkJobsByCompany, updateWaitCountsRun } from "./runner-busy.js";
 import { pickAccount } from "./claude-accounts.js";
+import { shareHoldOf, shareHolds, type ShareCheck } from "./share-holds.js";
 import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisions, engagements, fundingQuotaHolds, fundingSources, mcpServers, projects, nudges, quotaSamples, runners, runs, secretGrantAgents, secretGrants, settings, skillProposals, reviewRequests, ticketArtifacts, ticketDependencies, ticketMessages, tickets, wakes, wikiPages, workflowColumns } from "../db/schema.js";
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
@@ -200,8 +202,8 @@ async function ownCheckLive(db: Db, ticketId: string, agentId: string) {
 
 /** Wakes held for a full subscription window: re-checked every pass, so adding or reordering an account releases them (BOS-449). */
 const QUOTA_HOLD_LIKE = "subscription % nearly used up%";
-/** Held for a nearly used-up window or a used-up account (BOS-3701): both are looked at again every pass. */
-const quotaHeldSql = () => sql`(coalesce(${wakes.statusReason}, '') like ${QUOTA_HOLD_LIKE} or coalesce(${wakes.statusReason}, '') like ${USED_UP_LIKE})`;
+/** Held for a nearly used-up window, a used-up account (BOS-3701) or a company's share (DR-099): all are looked at again every pass. */
+const quotaHeldSql = () => sql`(coalesce(${wakes.statusReason}, '') like ${QUOTA_HOLD_LIKE} or coalesce(${wakes.statusReason}, '') like ${USED_UP_LIKE} or coalesce(${wakes.statusReason}, '') like ${SHARE_HELD_LIKE})`;
 
 /**
  * Why a closed ticket's wake is dropped (BOS-256). A wake that waited for a reason (quiet hours, the
@@ -402,6 +404,7 @@ export function schedulerService(
   };
   const now = deps.now ?? (() => new Date());
   const workspaceRoot = deps.workspaceRoot ?? "/home/node/workspaces";
+  const sharesPass = shareHolds(db, limits.quotaHoldAt, (m) => deps.log?.(m));
 
   /**
    * A launch puts a waiting ticket in progress, so the board shows what is being worked on (R81).
@@ -1293,7 +1296,9 @@ export function schedulerService(
     // Work put back after an account limit refused its run (BOS-1438, limit-requeue.ts) waits for the reset, which can be days: it is not stale.
     if (w.statusReason?.startsWith("subscription limit hit:")) return null;
     const waited = now().getTime() - w.createdAt.getTime();
-    if (waited > limits.staleWakeMs) return `it waited ${Math.round(waited / 3_600_000)} hours, so it is out of date`;
+    // Nor is a note its company's share held (DR-099): that can last days. Read from its own column, for once the hold ends
+    // another reason (a busy agent, a full company) takes the place of the share's while the note waits its turn.
+    if (waited > limits.staleWakeMs && !w.shareHeldAt) return `it waited ${Math.round(waited / 3_600_000)} hours, so it is out of date`;
     if (!w.note) return null;
     const [company] = knownPrefix !== undefined ? [{ prefix: knownPrefix }] : await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, w.companyId));
     const named: Array<{ systemState: string; stateChangedAt: Date | null }> = [];
@@ -1350,15 +1355,17 @@ export function schedulerService(
     }
   }
 
-  /** Whether the agent has a ready or in-progress ticket that hasn't started a run yet, so a ticketless wake must not take its slot (BOS-1136). */
-  async function hasWaitingTicket(agentId: string): Promise<boolean> {
-    const [row] = await db
-      .select({ id: wakes.id })
+  /**
+   * The wake of the agent's ready or in-progress ticket that hasn't started a run yet, so a ticketless wake must not take its
+   * slot (BOS-1136), or null. With several, one that its company's share doesn't hold comes first.
+   */
+  async function waitingTicketWake(agentId: string): Promise<{ statusReason: string | null; notBefore: Date | null } | null> {
+    const rows = await db
+      .select({ statusReason: wakes.statusReason, notBefore: wakes.notBefore })
       .from(wakes)
       .innerJoin(tickets, eq(tickets.id, wakes.ticketId))
-      .where(and(eq(wakes.agentId, agentId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), eq(tickets.assigneeAgentId, agentId), inArray(tickets.systemState, ["ready", "in_progress"])))
-      .limit(1);
-    return !!row;
+      .where(and(eq(wakes.agentId, agentId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), eq(tickets.assigneeAgentId, agentId), inArray(tickets.systemState, ["ready", "in_progress"])));
+    return rows.find((r) => !isShareHeldReason(r.statusReason)) ?? rows[0] ?? null;
   }
 
   /**
@@ -2565,6 +2572,7 @@ export function schedulerService(
       // first, so a busy company's steady stream of wakes can't hold it off the server for ever.
       // not state: this pass's closed-ticket drops (BOS-2172), so a wake dropped beside another isn't looked at again.
       const droppedClosed = new Set<string>();
+      const shares = sharesPass(t);
       for (const w of fairOrder(pass, (id) => !byCompany.get(id), (x) => x.reason === CHAT_REASON || isReplyLane(x.reason))) {
         const defer = async (reason: string, notBefore: Date | null) => {
           // A quota-held wake is looked at again every pass (BOS-449); only write when something changed.
@@ -2572,7 +2580,7 @@ export function schedulerService(
             result.deferred++;
             return;
           }
-          await db.update(wakes).set({ status: "deferred", statusReason: reason, notBefore }).where(eq(wakes.id, w.id));
+          await db.update(wakes).set({ status: "deferred", statusReason: reason, notBefore, ...(isShareHeldReason(reason) && !w.shareHeldAt ? { shareHeldAt: t } : {}) }).where(eq(wakes.id, w.id));
           result.deferred++;
         };
         const wait = async (reason: string) => {
@@ -2669,8 +2677,11 @@ export function schedulerService(
           continue;
         }
         // A ticketless wake an agent started doesn't take the slot its own assigned ticket is waiting for (BOS-1136).
-        if (!w.ticketId && wakeClassOf(w) === "agent" && (await hasWaitingTicket(w.agentId))) {
-          await wait(HELD_ASSIGNED_TICKET);
+        const ticketWake = !w.ticketId && wakeClassOf(w) === "agent" ? await waitingTicketWake(w.agentId) : null;
+        if (ticketWake) {
+          // Behind a ticket its company's share holds (DR-099), it waits for the share too, so it says so and isn't dropped for its age.
+          if (isShareHeldReason(ticketWake.statusReason)) await defer(ticketWake.statusReason!, ticketWake.notBefore);
+          else await wait(HELD_ASSIGNED_TICKET);
           continue;
         }
         // BOS-1555: finish first. A wake that would start the agent on a new ticket waits for its check result.
@@ -2817,6 +2828,7 @@ export function schedulerService(
         let usedUpProbe: HoldTarget | null = null;
         let usedUpBypass = false;
         let usedUpFallback = false;
+        let shareHold: { reason: string; until: Date | null } | null = null;
         const ownerBypass = w.priority >= OWNER_OVERRIDE_PRIORITY || (!!urgentTicket?.urgent && urgentTicket.assigneeAgentId === w.agentId);
         if (agent && (agent.fundingSourceId || onDefaultLogin(agent)) && !isChat && !isInfiniteModel(agent.model)) {
           let accounts: HoldTarget[] = [];
@@ -2884,7 +2896,7 @@ export function schedulerService(
             // An account after the first with no login (its secret was deleted) would silently run on the company's default token, so it counts as unavailable.
             const usable = pool.filter((a, i) => i === 0 || a.secretId);
             const accounts = usable.length ? usable : [source];
-            const checked: { source: typeof source; rank: number; passes: boolean; hasRoom: boolean; full: Awaited<ReturnType<typeof latestQuotaWindows>> }[] = [];
+            const checked: { source: typeof source; rank: number; passes: boolean; hasRoom: boolean; full: Awaited<ReturnType<typeof latestQuotaWindows>>; windows?: string[]; share?: "inside" | "borrow" | "held" }[] = [];
             for (const a of accounts) {
               // A used-up account (BOS-3701) can take no run of any kind: it is never picked.
               if (usedUpSkip.has(a.id)) {
@@ -2895,16 +2907,18 @@ export function schedulerService(
               const full = holdingWindows(a, samples, t);
               // Urgent work passes the threshold in every mode; only "urgent" and "all" let it past
               // the limit itself, so the default "pause" never spends unapproved extra usage.
-              checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: quotaPasses(a, full, samples, !!urgentTicket?.urgent), hasRoom: full.length === 0, full });
+              checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: quotaPasses(a, full, samples, !!urgentTicket?.urgent), hasRoom: full.length === 0, full, windows: samples.map((s) => s.window) });
             }
-            const picked = pickAccount(checked);
+            // The pick with no shares: it alone decides the whole-plan hold, so shares never change that one.
+            const planPick = pickAccount(checked);
             // A used-up account's probe (BOS-3701), or the owner's pass of the used-up hold (BOS-3730), is the test of the
             // account itself: BOS-463's made-up "full" reading from the refusal must not stop it. A refused account spends
             // no extra usage, so an urgent ticket passing here breaks no "pause" setting.
-            if (holdApplies && !usedUpProbe && !usedUpBypass && !picked) {
+            const fullUntil = (c: (typeof checked)[number]) => c.full.reduce<Date | null>((m, s) => (s.resetsAt && (!m || s.resetsAt > m) ? s.resetsAt : m), null);
+            const soonest = (resets: Array<Date | null>) => resets.reduce<Date | null>((m, r) => (r && (!m || r < m) ? r : m), null);
+            if (holdApplies && !usedUpProbe && !usedUpBypass && !planPick) {
               // Every account is full: wait for the one that frees up first.
-              const resets = checked.map((c) => c.full.reduce<Date | null>((m, s) => (s.resetsAt && (!m || s.resetsAt > m) ? s.resetsAt : m), null));
-              const until = resets.reduce<Date | null>((m, r) => (r && (!m || r < m) ? r : m), null);
+              const until = soonest(checked.map(fullUntil));
               const first = checked[0]!;
               const skipped = pool.filter((a) => !usable.includes(a));
               // An agent's own account with no order cannot switch to the ranked ones (BOS-449): say so.
@@ -2913,6 +2927,35 @@ export function schedulerService(
               await defer(`subscription ${first.full.map((s) => s.window).join(", ")} window nearly used up${unranked}${skipped.length ? ` (${skipped.map((a) => a.name).join(", ")} skipped: no login)` : ""}`, until);
               continue;
             }
+            // DR-099: a company over its share of an account waits there, unless this is work the whole-plan hold lets
+            // through or its ticket is urgent. Another account is tried first, against the company's share of that one.
+            let picked = planPick;
+            if (planPick && holdApplies && !urgentTicket?.urgent && !usedUpBypass) {
+              const held: Array<Extract<ShareCheck, { share: "held" }>> = [];
+              const waits: Array<Date | null> = [];
+              for (const c of checked) {
+                if (!c.passes) {
+                  // Full or used up: its own reset may end the wait before the shares do.
+                  waits.push(usedUpSkip.has(c.source.id) ? (c.source.usedUpResetKnown ? c.source.usedUpUntil : null) : fullUntil(c));
+                  continue;
+                }
+                const standing = await shares.check(c.source, c.windows ?? [], w.companyId, agent?.model ?? null);
+                c.share = standing?.share;
+                if (standing?.share !== "held") continue;
+                held.push(standing);
+                waits.push(standing.until);
+                await shares.note(c.source, w.companyId, standing);
+              }
+              picked = pickAccount(checked);
+              if (!picked) {
+                shareHold = { reason: shareHoldOf(held), until: soonest(waits) };
+                // A used-up account's probe is the test of that account: it goes ahead, and this waits only if another wake has it.
+                if (!usedUpProbe) {
+                  await defer(shareHold.reason, shareHold.until);
+                  continue;
+                }
+              }
+            }
             if (pool.length) {
               // High-priority work that skips the hold still lands on a account with room, else the agent's own.
               const chosenId = (picked ?? accounts.find((a) => !usedUpSkip.has(a.id)) ?? source).id;
@@ -2920,8 +2963,9 @@ export function schedulerService(
               usedUpFallback = !!picked || (!holdApplies && accounts.some((a) => !usedUpSkip.has(a.id)));
               // Only ordinary work says which account new runs use. An urgent ticket may pass a
               // threshold that holds everyone else, so it can land on a different account; letting it
-              // announce would flip the notice back and forth every pass (BOS-453).
-              if (!urgentTicket?.urgent && picked && !usedUpProbe) await noteActiveAccount(chosenId, pool);
+              // announce would flip the notice back and forth every pass (BOS-453). A company sent elsewhere by its share
+              // says nothing about the account either, so the notice goes by the pick with no shares.
+              if (!urgentTicket?.urgent && planPick && !usedUpProbe) await noteActiveAccount(planPick.id, pool);
             }
           }
         }
@@ -2938,6 +2982,9 @@ export function schedulerService(
           if (claimed) {
             // A default login's probe runs on the company's token, recorded as no funding source.
             if (!("defaultOf" in usedUpProbe)) onSource = usedUpProbe.id;
+          } else if (shareHold) {
+            await defer(shareHold.reason, shareHold.until);
+            continue;
           } else if (!usedUpFallback) {
             await defer(usedUpReason(usedUpProbe.name, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
             continue;
@@ -2959,6 +3006,7 @@ export function schedulerService(
           continue;
         }
         result.launched++;
+        shares.started(onSource ?? agent?.fundingSourceId);
         if (w.reason === CHECK_RESULT_REASON && resultFor.get(w.agentId) === w.ticketId) resultFor.delete(w.agentId);
         if (isReply) replying.add(w.agentId);
         else if (isChat) chatting.add(w.agentId);

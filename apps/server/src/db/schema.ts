@@ -261,7 +261,12 @@ export const runners = pgTable("runners", {
   diskCheckedAt: timestamp("disk_checked_at", { withTimezone: true }),
   /** BOS-3455: the whole size of each folder the runner keeps on the host's disk, from its last report that had them (null until then),
    * with the total size of the disk those folders are on, so the server counts them only when that is the server's own data disk. */
-  diskFolders: jsonb("disk_folders").$type<{ totalBytes: number | null; folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode" }[] }>(),
+  diskFolders: jsonb("disk_folders").$type<{
+    totalBytes: number | null;
+    folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode"; inside?: { name: string; bytes: number }[] }[];
+    /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
+    opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
+  }>(),
   /**
    * BOS-4051: each ticket's kept scratch size (BOSSMAN_SCRATCH) from the runner's last report that had them (null until then), so
    * the next run on a ticket over the ceiling is told how big its folder is. The whole list goes with the disk report.
@@ -880,6 +885,8 @@ export const wakes = pgTable(
     status: wakeStatus("status").notNull().default("queued"),
     statusReason: text("status_reason"),
     notBefore: timestamp("not_before", { withTimezone: true }),
+    /** DR-099: when its company's share of a subscription first held it; null when it never did. Kept whatever holds it next, so its note is never dropped as out of date. */
+    shareHeldAt: timestamp("share_held_at", { withTimezone: true }),
     runId: uuid("run_id"),
     /** Recovery (R42): the interrupted run this wake picks up from. */
     resumeRunId: uuid("resume_run_id"),
