@@ -11,7 +11,7 @@ import { agents, companies, decisions, reviewRequests, runs, tickets, wakes } fr
 import { record } from "./activity.js";
 import { USAGE_OR_AUTH_OUTCOME, type AlertInput } from "./alert-ladder.js";
 import { accountUsedUp, heldWords } from "./account-used-up.js";
-import { activeRows, endedNormallySql, latestRows, REVIEW_REASON, reviewAskPattern, roundStartedAt, wakeReviewers, type Notify } from "./review-kinds.js";
+import { activeRows, endedNormallySql, latestRows, REVIEW_REASON, reviewAskPattern, wakeReviewers, type Notify } from "./review-kinds.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 
 /** The reason on the note Boss Man steers into a silent run. */
@@ -113,10 +113,6 @@ export async function progressSweep(db: Db, t: Date, deps: ProgressDeps) {
   const notify: Notify = (agentId, input) => deps.wake({ agentId, ...input });
   for (const { ticket } of pending) {
     if (!active(ticket.companyId)) continue;
-    // Only this round's unanswered runs count (BOS-433): a reviewer who answered earlier rounds isn't
-    // reported for this one, and a run cut off by a restart (interrupted, or lost by the server) never
-    // got to answer, so it is not a missed verdict (DR-017, decision F).
-    const roundStart = (await roundStartedAt(db, ticket.id)) ?? ticket.createdAt;
     for (const r of activeRows(await latestRows(db, ticket.id))) {
       if (!r.reviewerAgentId) continue;
       // BOS-3701: a reviewer whose account is used up isn't withholding a verdict. The review waits for the reset, and
@@ -126,13 +122,17 @@ export async function progressSweep(db: Db, t: Date, deps: ProgressDeps) {
         await usedUp.noteHeld(ticket.companyId, hold, `"${ticket.title}": its ${r.kind} review waits because ${heldWords(hold)}.`);
         continue;
       }
-      // Runs that ended after the review was asked for, on a wake that named this ticket. A run the account refused for a
-      // usage limit or a login problem never got to look, so it isn't a missed verdict either (BOS-3701).
+      // Only runs since this review was last asked for count (BOS-433, BOS-4603): a reviewer who answered an
+      // earlier round isn't reported for this one, and neither is one who answered an earlier ask of this same
+      // row before the author resubmitted (the row's createdAt restarts when it is reopened). A run cut off by a
+      // restart (interrupted, or lost by the server) never got to answer, so it is not a missed verdict either
+      // (DR-017, decision F). A run the account refused for a usage limit or a login problem never got to look, so
+      // it isn't a missed verdict either (BOS-3701).
       const [silent] = await db
         .select({ n: sql<number>`count(distinct ${runs.id})::int` })
         .from(runs)
         .innerJoin(wakes, eq(wakes.runId, runs.id))
-        .where(and(eq(runs.agentId, r.reviewerAgentId), isNotNull(runs.endedAt), endedNormallySql(runs.outcome), sql`${runs.outcome} !~* ${USAGE_OR_AUTH_OUTCOME.source}`, sql`${runs.startedAt} >= ${roundStart}`, eq(wakes.reason, REVIEW_REASON), like(wakes.note, reviewAskPattern(ticket.id))));
+        .where(and(eq(runs.agentId, r.reviewerAgentId), isNotNull(runs.endedAt), endedNormallySql(runs.outcome), sql`${runs.outcome} !~* ${USAGE_OR_AUTH_OUTCOME.source}`, sql`${runs.startedAt} >= ${r.createdAt}`, eq(wakes.reason, REVIEW_REASON), like(wakes.note, reviewAskPattern(ticket.id))));
       if ((silent?.n ?? 0) < 2) continue;
       const [from] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, r.reviewerAgentId));
       const rule = ruleFor(await effectivePolicy(db, ticket), ticket.risk);

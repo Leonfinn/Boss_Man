@@ -2,11 +2,12 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, DOLLAR_KINDS, isInfiniteModel,recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
 import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
+import { fetchedPriceFor } from "./model-price-read.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
@@ -37,9 +38,23 @@ export class RunnerGone extends Error {
   }
 }
 
+/** BOS-4495: the runner did not answer within the wait (a silent runner, not an error reply about one request). */
+export class RunnerTimeout extends Error {
+  constructor(message = "The runner didn't answer in time.") {
+    super(message);
+    this.name = "RunnerTimeout";
+  }
+}
+
 export type CommandSender = (command: RunnerCommand) => boolean;
 
 export type PermissionHook = (runner: Runner, event: Extract<RunnerEvent, { type: "run.permission_request" }>) => Promise<unknown>;
+
+/**
+ * What a stored Google agy reading means for the cards. `lapsed`: the runner went from signed in to signed out unasked (BOS-3379).
+ * `stopped`: the runner isn't starting agy, and why; `wasStopped`: the reading before this one said so too (BOS-4616).
+ */
+export type GoogleReading = { signedIn: boolean | "unknown"; lapsed?: boolean; stopped?: { reason: string; sure: boolean }; wasStopped?: boolean; ownerSignedOut?: boolean };
 
 /** How long after a runner connects its queued runs are still starting up. */
 export const RUNNER_SETTLE_MS = 10 * 60_000;
@@ -50,7 +65,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
   // BOS-3485: reads the provider's price for a model with none, before the run's start or end is applied (never inside the transaction).
   let beforeRunEvent: ((ev: { type: "run.started" | "run.ended"; runId: string; model?: string | null }) => Promise<unknown>) | null = null;
-  let onGoogleSignin: ((companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) | null = null;
+  let onGoogleSignin: ((companyId: string, reading: GoogleReading) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -218,9 +233,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     try {
       const [run] = await tx.select().from(runs).where(eq(runs.id, runId));
       if (!run || !isUnpricedCheck(run.costCheck) || isInfiniteModel(run.model)) return;
-      const [src] = await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
+      const [src] = await tx.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
       const tokens = { input: run.inputTokens ?? 0, output: run.outputTokens ?? 0, cacheRead: run.cachedReadTokens ?? 0, cacheWrite: run.cachedWriteTokens ?? 0 };
-      const costMicros = standardCostMicros(run.model, tokens, src?.provider ?? null);
+      const fetched = src && DOLLAR_KINDS.includes(src.kind) ? await fetchedPriceFor(tx, src.provider, run.model) : null;
+      const costMicros = standardCostMicros(run.model, tokens, src?.provider ?? null, fetched);
       if (costMicros === null || costMicros <= 0) return;
       const existing = await tx.select({ id: costEvents.id, fundingSourceId: costEvents.fundingSourceId, costMicros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, runId));
       if (existing.some((e) => e.fundingSourceId === fundingSourceId && Number(e.costMicros) > 0)) {
@@ -475,7 +491,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "runner.antigravity": {
         // BOS-3379: the sign-in state and what is left; the lapse card (or its closing) follows after commit (app.ts).
         const r = await funding.recordAntigravity(runner.id, event, tx);
-        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, event.signedIn, r.lapsed)] : [];
+        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, { signedIn: event.signedIn, lapsed: r.lapsed, wasStopped: r.wasStopped, stopped: event.stopped, ownerSignedOut: event.ownerSignedOut })] : [];
       }
       case "run.permission_request":
         // Kept out of the transaction: it may send a verdict over the socket and wake the CEO. Its
@@ -796,7 +812,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(requestId);
-          reject(new Error("The runner didn't answer in time."));
+          reject(new RunnerTimeout());
         }, timeoutMs);
         pending.set(requestId, { resolve: resolve as (d: unknown) => void, reject, timer, runnerId });
         if (!connected.get(runnerId)?.(build(requestId))) {
@@ -859,8 +875,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
       onUnpricedAlert = hook;
     },
-    /** BOS-3379: a Google agy reading after it is stored; `lapsed` says the runner went from signed in to signed out unasked. */
-    setGoogleSigninHook(hook: (companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) {
+    /** BOS-3379: a Google agy reading after it is stored. */
+    setGoogleSigninHook(hook: (companyId: string, reading: GoogleReading) => Promise<unknown>) {
       onGoogleSignin = hook;
     },
     setPermissionHook(hook: PermissionHook) {

@@ -146,6 +146,17 @@ describe("a run on a model the built-in list lacks, when the provider's page can
     // 40,000 in at $1.00 + 2,000 out at $4.00 = $0.048.
     expect((await c.db.select().from(costEvents).where(eq(costEvents.runId, moved!.id))).map((r) => r.costMicros)).toEqual([48_000]);
   });
+
+  it("moves a cost already recorded on the old account to the one whose price was fetched", async () => {
+    const c = (ctx = await setup());
+    const [old] = await c.db.insert(fundingSources).values({ name: "Old", kind: "api_payg", provider: "openai" }).returning();
+    const [router] = await c.db.insert(fundingSources).values({ name: "OpenRouter", kind: "api_payg", provider: "openrouter" }).returning();
+    await c.db.insert(modelPrices).values({ provider: "openrouter", model: "acme/unlisted", status: "applied", inputPerM: 1, outputPerM: 4, sourceUrl: "https://openrouter.ai/api/v1/models", sourceKind: "api", fetchedAt: new Date(), lastCheckedAt: new Date() });
+    const [moved] = await c.db.insert(runs).values({ companyId: c.company.id, model: "openrouter/acme/unlisted", fundingSourceId: router!.id, startedAt: new Date(), costCheck: "skipped:no_list_price" }).returning();
+    await c.db.insert(costEvents).values({ runId: moved!.id, fundingSourceId: old!.id, companyId: c.company.id, model: "openrouter/acme/unlisted", costMicros: 48_000, basis: "list_estimate", occurredAt: new Date() });
+    await c.endRun(router!.id, "openrouter/acme/unlisted", moved!.id);
+    expect((await c.db.select().from(costEvents).where(eq(costEvents.runId, moved!.id))).map((r) => [r.fundingSourceId, r.costMicros])).toEqual([[router!.id, 48_000]]);
+  });
 });
 
 async function cookieOf(c: { app: { inject: (o: object) => Promise<{ cookies: Array<{ name: string; value: string }> }> } }): Promise<string> {
