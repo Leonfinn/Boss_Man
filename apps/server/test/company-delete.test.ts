@@ -7,7 +7,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, budgetPolicies, checkJobs, checkWorkers, companies, costEvents, engagements, fundingSources, projects, runs, secretGrants, secrets, settings, tickets, wikiPages } from "../src/db/schema.js";
+import { agents, budgetPolicies, checkJobs, checkWorkers, companies, costEvents, engagements, fundingSources, notifications, projects, runs, secretGrants, secrets, settings, tickets, wikiPages } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { companyDeleteService } from "../src/services/company-delete.js";
 
@@ -28,7 +28,8 @@ function fakeLauncher() {
   const calls: string[] = [];
   const running = new Set<string>();
   const purged: string[] = [];
-  const mode = { down: false, old: false };
+  const mode = { down: false, old: false, slowPurge: false, holdPurge: null as Promise<void> | null };
+  const slow = { started: false, polls: 0 };
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
@@ -37,11 +38,22 @@ function fakeLauncher() {
     if (mode.down) throw new Error("connect ECONNREFUSED");
     const slug = url.pathname.split("/")[2]!;
     if (method === "GET" && url.pathname === "/runners") return json(200, [...running].map((s) => ({ slug: s, state: "running", status: "Up", image: "boss-man-runner:current", guard: "on" })));
+    if (method === "GET" && url.pathname.endsWith("/purge")) {
+      slow.polls++;
+      if (mode.slowPurge && slow.polls === 1) return json(200, { state: "running" });
+      if (mode.slowPurge) purged.push(slug);
+      return json(200, { state: "done", slug, removed: running.delete(slug), guardRemoved: true, freedBytes: mode.slowPurge ? 7777 : 4096 });
+    }
     if (method === "GET") return json(200, []);
     if (method === "PUT") return running.add(slug), json(200, { slug, id: "abc" });
     if (method === "DELETE") return json(200, { slug, removed: running.delete(slug) });
     if (method === "POST" && url.pathname.endsWith("/purge")) {
       if (mode.old) return json(404, { error: "Unknown call." });
+      if (mode.holdPurge) await mode.holdPurge;
+      if (mode.slowPurge && !slow.started) {
+        slow.started = true;
+        throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+      }
       purged.push(slug);
       return json(200, { slug, removed: running.delete(slug), guardRemoved: true, freedBytes: 4096 });
     }
@@ -55,10 +67,10 @@ async function setup(options: { launcher?: boolean } = {}) {
   const keyFile = path.join(mkdtempSync(path.join(tmpdir(), "bm-key-")), "key");
   writeFileSync(keyFile, `${KEY}\n`);
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, fetch: fake.fetch, launcher: options.launcher === false ? undefined : { url: "http://launcher:3105", keyFile } });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, fetch: fake.fetch, launcherPurgePollMs: 1, launcher: options.launcher === false ? undefined : { url: "http://launcher:3105", keyFile } });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = (method: "GET" | "POST" | "DELETE", url: string, payload?: unknown, headers: Record<string, string> = { cookie }) => built.app.inject({ method, url, headers, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "DELETE" | "PATCH", url: string, payload?: unknown, headers: Record<string, string> = { cookie }) => built.app.inject({ method, url, headers, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const [source] = await db.insert(fundingSources).values({ name: "Shared key", kind: "api_payg", provider: "anthropic" }).returning();
   const [secret] = await db.insert(secrets).values({ name: "SHARED_TOKEN", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
   const [worker] = await db.insert(checkWorkers).values({ name: "Check box", tokenHash: randomUUID(), companyIds: [] }).returning();
@@ -144,6 +156,9 @@ describe("deleting a company (BOS-3869)", () => {
     expect(c.fake.running.has("main-co")).toBe(true);
     // A scheduler pass after the delete doesn't trip on the gone company.
     await c.scheduler.tickOnce();
+    // The cascade indexes on the tables linked through tickets are present (migration 0260).
+    const idx = (await c.db.execute(sql`select indexname from pg_indexes where indexname in ('activity_ticket', 'runs_run_ticket', 'wakes_ticket') order by 1`)) as unknown as { rows: Array<{ indexname: string }> };
+    expect(idx.rows.map((r) => r.indexname)).toEqual(["activity_ticket", "runs_run_ticket", "wakes_ticket"]);
   });
 
   it("refuses a wrong name, the last company and a company with open work with another company, and changes nothing", async () => {
@@ -247,6 +262,163 @@ describe("deleting a company (BOS-3869)", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ name: "Trial Co", freedBytes: 0, folderLeft: false });
     expect(c.fake.calls).toEqual([]);
+  });
+
+  it("resuming clears a stopped delete, so a later server start does not delete the resumed company", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    await c.seed("Main Co");
+    c.fake.mode.down = true;
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(502);
+    const resume = await c.req("POST", `/api/companies/${a.company.id}/pause`, { paused: false });
+    expect(resume.statusCode).toBe(200);
+    expect(((await c.req("GET", "/api/company-deletes")).json() as { pending: unknown[] }).pending).toEqual([]);
+    c.fake.mode.down = false;
+    await c.companyDelete.resumeAll();
+    const [kept] = await c.db.select().from(companies).where(eq(companies.id, a.company.id));
+    expect(kept?.paused).toBe(false);
+    expect(c.fake.purged).toEqual([]);
+  });
+
+  it("a company unpaused directly is not deleted by resumeAll, even if the other company is deleted first", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    const b = await c.seed("Main Co");
+    c.fake.mode.down = true;
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(502);
+    c.fake.mode.down = false;
+    await c.scheduler.setCompanyPause(a.company.id, false);
+    expect((await c.req("DELETE", `/api/companies/${b.company.id}`, { name: "Main Co" })).statusCode).toBe(200);
+    await c.companyDelete.resumeAll();
+    expect((await c.db.select().from(companies)).map((x) => x.id)).toEqual([a.company.id]);
+    expect(c.fake.purged).toEqual(["main-co"]);
+  });
+
+  it("renaming cancels a stopped delete and restores the company to unpaused; a restart does not delete it", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    await c.seed("Main Co");
+    c.fake.mode.down = true;
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(502);
+    c.fake.mode.down = false;
+    expect((await c.req("PATCH", `/api/companies/${a.company.id}`, { name: "Keep This One" })).statusCode).toBe(200);
+    expect(((await c.req("GET", "/api/company-deletes")).json() as { pending: unknown[] }).pending).toEqual([]);
+    await c.companyDelete.resumeAll();
+    const [kept] = await c.db.select().from(companies).where(eq(companies.id, a.company.id));
+    expect([kept?.name, kept?.paused]).toEqual(["Keep This One", false]);
+    expect(c.fake.purged).toEqual([]);
+  });
+
+  it("resumeAll refuses the last company and keeps the marker with the reason", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    const b = await c.seed("Main Co");
+    c.fake.mode.down = true;
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(502);
+    c.fake.mode.down = false;
+    expect((await c.req("DELETE", `/api/companies/${b.company.id}`, { name: "Main Co" })).statusCode).toBe(200);
+    await c.companyDelete.resumeAll();
+    expect((await c.db.select().from(companies)).map((x) => x.id)).toEqual([a.company.id]);
+    expect(c.fake.purged).toEqual(["main-co"]);
+    const pending = (await c.req("GET", "/api/company-deletes")).json() as { pending: Array<{ companyId: string; error: string | null; running: boolean }> };
+    expect(pending.pending).toEqual([expect.objectContaining({ companyId: a.company.id, error: "This is the only company, so it can't be deleted.", running: false })]);
+  });
+
+  it("resumeAll refuses a company that gained open work with another company, and leaves both alone", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    const b = await c.seed("Main Co");
+    c.fake.mode.down = true;
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(502);
+    c.fake.mode.down = false;
+    await c.db.insert(engagements).values({ requesterCompanyId: b.company.id, providerCompanyId: a.company.id, title: "Design the logo", scope: "logo", status: "in_progress" });
+    await c.companyDelete.resumeAll();
+    expect((await c.db.select().from(companies)).map((x) => x.id).sort()).toEqual([a.company.id, b.company.id].sort());
+    expect(await c.db.select().from(engagements)).toHaveLength(1);
+    expect(c.fake.purged).toEqual([]);
+    const pending = (await c.req("GET", "/api/company-deletes")).json() as { pending: Array<{ error: string | null }> };
+    expect(pending.pending[0]?.error).toContain("Design the logo");
+  });
+
+  it("two deletes at once: one goes through and the other is refused as the last company", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    const b = await c.seed("Main Co");
+    const [r1, r2] = await Promise.all([c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" }), c.req("DELETE", `/api/companies/${b.company.id}`, { name: "Main Co" })]);
+    expect([r1.statusCode, r2.statusCode].sort()).toEqual([200, 409]);
+    const refused = r1.statusCode === 409 ? r1 : r2;
+    expect(refused.json().error).toBe("last_company");
+    expect(await c.db.select().from(companies)).toHaveLength(1);
+    expect(c.fake.purged).toHaveLength(1);
+  });
+
+  it("a running delete is listed as running, refuses a second press and refuses to start its runner; syncAll never pushes an allow list after a purge", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    await c.seed("Main Co");
+    let release!: () => void;
+    c.fake.mode.holdPurge = new Promise<void>((r) => (release = r));
+    c.fake.calls.length = 0;
+    const first = c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" });
+    await vi.waitFor(async () => {
+      const p = (await c.req("GET", "/api/company-deletes")).json() as { pending: Array<{ running: boolean }> };
+      expect(p.pending[0]?.running).toBe(true);
+    });
+    const again = await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" });
+    expect([again.statusCode, again.json().error]).toEqual([409, "in_progress"]);
+    const start = await c.req("POST", `/api/companies/${a.company.id}/runner/launch`);
+    expect(start.statusCode).toBe(409);
+    expect(c.fake.calls.filter((x) => x.startsWith("PUT /runners/trial-co"))).toEqual([]);
+    release();
+    expect((await first).statusCode).toBe(200);
+    expect(((await c.req("GET", "/api/company-deletes")).json() as { pending: unknown[] }).pending).toEqual([]);
+  });
+
+  it("at restart syncAll and resumeAll together never push an allow list for the doomed company after its purge", async () => {
+    const c = (ctx = await setup());
+    const x = await c.seed("Trial Co");
+    await c.seed("Main Co");
+    c.fake.mode.down = true;
+    expect((await c.req("DELETE", `/api/companies/${x.company.id}`, { name: "Trial Co" })).statusCode).toBe(502);
+    c.fake.mode.down = false;
+    c.fake.calls.length = 0;
+    await Promise.all([c.launcher.syncAll(1), c.companyDelete.resumeAll()]);
+    expect(c.fake.calls).not.toContain("PUT /runners/trial-co/allow");
+    expect(c.fake.calls).toContain("POST /runners/trial-co/purge");
+    expect(await c.db.select().from(companies).where(eq(companies.id, x.company.id))).toEqual([]);
+  });
+
+  it("a purge that outlasts the launcher request timeout is polled until it finishes instead of failing", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    await c.seed("Main Co");
+    c.fake.mode.slowPurge = true;
+    const res = await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ name: "Trial Co", freedBytes: 7777, folderLeft: false });
+    expect(c.fake.calls.filter((x) => x === "GET /runners/trial-co/purge").length).toBe(2);
+    expect(await c.db.select().from(companies).where(eq(companies.id, a.company.id))).toEqual([]);
+  });
+
+  it("tells the owner once when a stopped delete stays stuck past the stated time", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    await c.seed("Main Co");
+    c.fake.mode.down = true;
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(502);
+    const old = new Date(Date.now() - 16 * 60_000).toISOString();
+    const key = `company-delete:${a.company.id}`;
+    const [row] = await c.db.select().from(settings).where(eq(settings.key, key));
+    await c.db.update(settings).set({ value: { ...(row!.value as object), startedAt: old } }).where(eq(settings.key, key));
+    await c.companyDelete.resumeAll();
+    const notes = await c.db.select().from(notifications).where(eq(notifications.companyId, a.company.id));
+    expect(notes.map((n) => n.title)).toEqual(["Deleting Trial Co is stuck"]);
+    expect(notes[0]!.level).toBe("flag");
+    expect(notes[0]!.link).toBe("#/settings/delete");
+    const [after] = await c.db.select().from(settings).where(eq(settings.key, key));
+    expect((after!.value as { notifiedAt?: string | null }).notifiedAt).toBeTruthy();
+    await c.companyDelete.resumeAll();
+    expect(await c.db.select().from(notifications).where(eq(notifications.companyId, a.company.id))).toHaveLength(1);
   });
 });
 

@@ -8,6 +8,7 @@ import { inV4Ranges, inV6Ranges, NON_PUBLIC_V4, NON_PUBLIC_V6 } from "@boss-man/
 import { and, eq, isNotNull, isNull, like } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { companies, companyNetworkExtras, mcpServers, projects, runners, settings } from "../db/schema.js";
+import { DELETE_MARK } from "./company-delete.js";
 import { DROPPED_PRIVATE, DROPPED_TIED_TO_SERVER, type AutomaticEntry, type ExtraEntry } from "./netguard-allow.js";
 import { markStopped } from "./runner-connections.js";
 import { expectRestart } from "./runner-restarts.js";
@@ -21,6 +22,8 @@ export class LauncherError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** The request was aborted by the 90 s call timeout (the launcher may still be working on it). */
+    readonly timedOut = false,
   ) {
     super(message);
   }
@@ -291,6 +294,8 @@ export function launcherService(
     lookup?: HostLookup;
     /** The company's PENPOT_URL grant value (BOS-1582), or null when it has none. Without it Penpot is not opened. */
     penpotUrl?: (companyId: string) => Promise<string | null>;
+    /** BOS-3869: how often to ask a launcher whether a long purge is still running (tests shorten it). */
+    purgePollMs?: number;
   },
 ) {
   const http = deps.fetch ?? fetch;
@@ -314,11 +319,18 @@ export function launcherService(
         signal: AbortSignal.timeout(90_000),
       });
     } catch (err) {
-      throw new LauncherError(503, `Couldn't reach the launcher: ${(err as Error).message}`);
+      const name = (err as { name?: string })?.name;
+      throw new LauncherError(503, `Couldn't reach the launcher: ${(err as Error).message}`, name === "TimeoutError" || name === "AbortError");
     }
     const json = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
     if (!res.ok) throw new LauncherError(res.status === 404 ? 404 : 502, json?.error ?? `The launcher answered ${res.status}.`);
     return json as T;
+  }
+
+  /** BOS-3869: a company with a delete marker is being deleted (or stopped halfway); its runner must not be started and its allow list must not be pushed. */
+  async function deleteMarked(companyId: string): Promise<boolean> {
+    const [m] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, `${DELETE_MARK}${companyId}`));
+    return !!m;
   }
 
   /** The company's slug, chosen once (from its name, made unique) and kept if it's renamed. */
@@ -342,13 +354,44 @@ export function launcherService(
    * `folderRemoved` is false, so the caller keeps the slug and tries again later. Any other failure throws.
    */
   async function purgeSlug(slug: string): Promise<{ folderRemoved: boolean; freedBytes: number }> {
+    const oldLauncher = async () => {
+      await call("DELETE", `/runners/${slug}`);
+      return { folderRemoved: false, freedBytes: 0 };
+    };
+    const poll = async (): Promise<{ folderRemoved: boolean; freedBytes: number }> => {
+      for (;;) {
+        let s: { state?: string; freedBytes?: number; error?: string };
+        try {
+          s = await call<{ state?: string; freedBytes?: number; error?: string }>("GET", `/runners/${slug}/purge`);
+        } catch (e) {
+          if (e instanceof LauncherError && e.status === 404) return oldLauncher();
+          throw e;
+        }
+        if (s.state === "done") return { folderRemoved: true, freedBytes: Number(s.freedBytes ?? 0) };
+        if (s.state === "failed") throw new LauncherError(502, s.error ?? "The launcher failed to remove the company's folder.");
+        if (s.state === "idle") {
+          // The launcher lost the job (it restarted): start it again.
+          try {
+            const r = await call<{ freedBytes?: number }>("POST", `/runners/${slug}/purge`);
+            return { folderRemoved: true, freedBytes: Number(r?.freedBytes ?? 0) };
+          } catch (e) {
+            if (e instanceof LauncherError && e.timedOut) continue;
+            if (e instanceof LauncherError && e.status === 404) return oldLauncher();
+            throw e;
+          }
+        }
+        await new Promise((r) => setTimeout(r, deps.purgePollMs ?? 2_000));
+      }
+    };
     try {
       const r = await call<{ freedBytes?: number }>("POST", `/runners/${slug}/purge`);
       return { folderRemoved: true, freedBytes: Number(r?.freedBytes ?? 0) };
     } catch (err) {
+      // A large folder may still be removing after the 90 s request limit: ask the launcher how it is going instead of
+      // calling it a failure. Any other failure (launcher down, its own error) is a real failure.
+      if (err instanceof LauncherError && err.timedOut) return poll();
       if (!(err instanceof LauncherError) || err.status !== 404) throw err;
-      await call("DELETE", `/runners/${slug}`);
-      return { folderRemoved: false, freedBytes: 0 };
+      return oldLauncher();
     }
   }
 
@@ -565,6 +608,7 @@ export function launcherService(
       // Read and send as one step, in order per company: the list a later call reads can't be overtaken by an earlier, slower send.
       return inAllowOrder(companyId, async () => {
         try {
+          if (await deleteMarked(companyId)) return "later";
           await call("PUT", `/runners/${await slugFor(companyId)}/allow`, await allowBody(companyId));
           return "sent";
         } catch {
@@ -593,9 +637,13 @@ export function launcherService(
       if (!opts) return;
       const rows = await db.select().from(settings).where(like(settings.key, `${SLUG_KEY}%`)).catch(() => []);
       const live = new Set((await db.select({ id: companies.id }).from(companies).catch(() => null))?.map((c) => c.id) ?? rows.map((r) => r.key.slice(SLUG_KEY.length)));
+      const marked = new Set((await db.select({ key: settings.key }).from(settings).where(like(settings.key, `${DELETE_MARK}%`)).catch(() => [])).map((r) => r.key.slice(DELETE_MARK.length)));
       for (const row of rows) {
         const companyId = row.key.slice(SLUG_KEY.length);
         const gone = !live.has(companyId);
+        // BOS-3869: a company being deleted (or stopped halfway) gets no allow-list push; otherwise a late PUT could make its
+        // netguard folder again behind the purge. A gone company's slug is purged below, as before.
+        if (!gone && marked.has(companyId)) continue;
         for (let i = 0; i < attempts; i++) {
           try {
             if (gone) {
@@ -615,6 +663,7 @@ export function launcherService(
 
     /** Starts the runner, or reconnects it: a new token, written by the launcher, and a fresh container. */
     async start(companyId: string) {
+      if (await deleteMarked(companyId)) throw new LauncherError(409, "This company is being deleted, so its runner can't be started.");
       const slug = await slugFor(companyId);
       // The launcher must answer before the token changes, or a working runner would be cut off for nothing.
       await call("GET", "/runners");
@@ -632,6 +681,7 @@ export function launcherService(
     },
 
     async restart(companyId: string) {
+      if (await deleteMarked(companyId)) throw new LauncherError(409, "This company is being deleted, so its runner can't be restarted.");
       const slug = await slugFor(companyId);
       await expectRestart(db, companyId, "owner restart");
       await call("POST", `/runners/${slug}/restart`);

@@ -11,6 +11,7 @@ import { record } from "../services/activity.js";
 import { AnswerError } from "../services/decisions.js";
 import { DeployError, type deploysService } from "../services/deploys.js";
 import type { launcherService } from "../services/launcher.js";
+import { CompanyDeleteError, type companyDeleteService } from "../services/company-delete.js";
 import type { maintenanceService } from "../services/maintenance.js";
 import type { runnerReportService } from "../services/runner-report.js";
 import type { schedulerService } from "../services/scheduler.js";
@@ -30,6 +31,7 @@ export function serverAdminRoutes(
     maintenance: ReturnType<typeof maintenanceService>;
     runnerReport: ReturnType<typeof runnerReportService>;
     launch: ReturnType<typeof launcherService>;
+    companyDelete: ReturnType<typeof companyDeleteService>;
     selfDeploy: ReturnType<typeof selfDeployService>;
     deployWait: ReturnType<typeof deployWaitService>;
     deploysSvc: ReturnType<typeof deploysService>;
@@ -46,7 +48,7 @@ export function serverAdminRoutes(
     approveRunnerCard: (decisionId: string, req: FastifyRequest) => Promise<unknown>;
   },
 ) {
-  const { db, scheduler, maintenance, runnerReport, launch, selfDeploy, deployWait, deploysSvc, cancelRun, activeWaits, releaseWatch, approveRunnerCard } = deps;
+  const { db, scheduler, maintenance, runnerReport, launch, companyDelete, selfDeploy, deployWait, deploysSvc, cancelRun, activeWaits, releaseWatch, approveRunnerCard } = deps;
   // The Updates panel's "new release" line and its two switches. An install that isn't from the images answers { active: false }.
   owner.get("/api/release-watch", async () => releaseWatch.status());
   owner.put("/api/release-watch", async (req) => releaseWatch.setOptions(z.object({ enabled: z.boolean().optional(), ntfy: z.boolean().optional() }).strict().parse(req.body ?? {})));
@@ -88,8 +90,19 @@ export function serverAdminRoutes(
     const { paused } = z.object({ paused: z.boolean() }).parse(req.body);
     const [company] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, id));
     if (!company) return reply.code(404).send({ error: "not_found" });
+    let cancelledDelete = false;
+    if (!paused) {
+      // BOS-3869: resuming (or "Keep this company") is backing out of a delete that stopped halfway, so its marker is
+      // cleared and the next server start or retry will not delete it. Refused while the delete is actually running.
+      try {
+        cancelledDelete = (await companyDelete.cancelPending(id)).cleared;
+      } catch (err) {
+        if (err instanceof CompanyDeleteError) return reply.code(err.status).send({ error: err.code, message: err.message });
+        throw err;
+      }
+    }
     await scheduler.setCompanyPause(id, paused);
-    await record(db, { companyId: id, kind: "settings", summary: paused ? "Owner paused this company" : "Owner resumed this company" });
+    await record(db, { companyId: id, kind: "settings", summary: paused ? "Owner paused this company" : cancelledDelete ? "Owner resumed this company and cancelled its delete" : "Owner resumed this company" });
     return { paused };
   });
 
