@@ -73,6 +73,9 @@ async function setup() {
   const cookie = await signedInOwner(rawDb);
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+  // This suite uses very long clock jumps to test stalls and the queue. A new company now starts with a run time
+  // limit (BOS-3666); clear it so runs here are judged only by the stall rules these tests are about.
+  await req("PATCH", `/api/companies/${company.id}`, { maxRunMinutes: null });
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
@@ -1312,9 +1315,10 @@ describe("stalled runs (R32)", () => {
       await ctx.db.update(runners).set({ lastSeenAt: ctx.clock() });
       expect((await ctx.sweep()).stalledRuns.raised).toBe(0);
     }
-    // The idle-slots alert (BOS-1881) wakes the CEO, and a wake left unrun for an hour lets the no-progress card
-    // appear in this test's long clock jumps; this test is about stalled-run cards only.
-    const stalledCards = async () => (await ctx.alerts()).filter((d) => !/no_progress/.test(JSON.stringify(d)));
+    // The idle-slots alert (BOS-1881) wakes the CEO, a wake left unrun for an hour lets the no-progress card
+    // appear in this test's long clock jumps, and the run time limit (BOS-3666) now stops this company's run once its
+    // clock passes 90 minutes; this test is about stalled-run cards only.
+    const stalledCards = async () => (await ctx.alerts()).filter((d) => !/no_progress/.test(JSON.stringify(d)) && !/run_time_limit/.test(JSON.stringify(d)));
     expect(await stalledCards()).toEqual([]);
     ctx.advance(29 * 60_000);
     await ctx.db.update(runners).set({ lastSeenAt: ctx.clock() });

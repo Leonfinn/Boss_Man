@@ -2,14 +2,19 @@
 // clean-up pass. Worktrees of tickets that have been done for a while, or that no longer
 // exist, are released (uncommitted work is kept as a patch and the branch stays), and the
 // owner hears once a day while a company is over its disk cap.
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { OPENCODE_DB_MAX_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, runners, settings, tickets } from "../db/schema.js";
+import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
 import { dataHealthService, type DockerDf } from "./data-health.js";
 
-export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number };
-export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3 };
+/**
+ * BOS-3938: `releaseMerged` frees a merged ticket's working copy once nothing has touched the ticket for `mergedGraceMs`
+ * (the copy is made again from its kept branch if the ticket is woken; its scratch folder stays). Off with
+ * BOSSMAN_RELEASE_MERGED_WORKSPACES=0 (docs/29-tune-and-troubleshoot.md).
+ */
+export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number; releaseMerged: boolean; mergedGraceMs: number };
+export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, releaseMerged: true, mergedGraceMs: 6 * 3_600_000 };
 
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -45,17 +50,28 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       // Release worktrees whose ticket is long done, or gone.
       const ids = report.tickets.map((t) => t.ticketId);
       const known = ids.length
-        ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt }).from(tickets).where(inArray(tickets.id, ids))
+        ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt, mergedAt: tickets.mergedAt }).from(tickets).where(inArray(tickets.id, ids))
         : [];
       const byId = new Map(known.map((t) => [t.id, t]));
       const cutoff = now().getTime() - limits.retentionDays * 86_400_000;
+      const mergedCutoff = now().getTime() - limits.mergedGraceMs;
+      // BOS-3938: tickets with a run still going keep their copy, whatever else is true of them. Only a runner that sends
+      // storeBytes (built with BOS-3938) honours keepScratch; an older one would drop a quiet ticket's scratch during the
+      // release itself, so a report without it frees no merged copy.
+      const runnerKeepsScratch = report.storeBytes !== undefined;
+      const mergedIds = limits.releaseMerged && runnerKeepsScratch ? known.filter((t) => t.companyId === runner.companyId && t.mergedAt && t.mergedAt.getTime() < mergedCutoff && t.lastActivityAt.getTime() < mergedCutoff && (t.state === "done" || t.state === "watching")).map((t) => t.id) : [];
+      const busy = mergedIds.length ? new Set((await db.select({ ticketId: runs.ticketId }).from(runs).where(and(inArray(runs.ticketId, mergedIds), isNull(runs.endedAt)))).map((r) => r.ticketId)) : new Set<string | null>();
+      const mergedFree = new Set(mergedIds.filter((id) => !busy.has(id)));
       const released: string[] = [];
       for (const w of report.tickets) {
         const t = byId.get(w.ticketId);
         // A ticket of another company is never touched: the report doesn't get to choose.
         if (t && t.companyId !== runner.companyId) continue;
-        if (t && !(t.state === "done" && t.lastActivityAt.getTime() < cutoff)) continue;
-        if (deps.send(runner.id, { type: "workspace.release", projectId: w.projectId, ticketId: w.ticketId })) released.push(w.ticketId);
+        const long = t && t.state === "done" && t.lastActivityAt.getTime() < cutoff;
+        if (t && !long && !mergedFree.has(w.ticketId)) continue;
+        // A ticket that is only merged (not done a week) keeps its scratch for its watch; a long-done or unknown ticket does not.
+        const keepScratch = !!t && !long;
+        if (deps.send(runner.id, { type: "workspace.release", projectId: w.projectId, ticketId: w.ticketId, ...(keepScratch ? { keepScratch: true } : {}) })) released.push(w.ticketId);
       }
 
       const [company] = await db.select({ name: companies.name, cap: companies.diskCapBytes }).from(companies).where(eq(companies.id, runner.companyId));
@@ -76,8 +92,9 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             question:
               `${company.name}'s workspaces use ${gb(report.usedBytes)}, over its ${gb(cap)} disk cap.` +
               (named.length ? ` The biggest ticket workspaces are ${named.join(", ")}.` : "") +
+              (report.storeOnOtherDisk ? ` The shared package store is on a different disk from the ticket workspaces, so each workspace holds its own full copy of its packages (about 1 GB); keeping the store on the workspaces disk shrinks every one.` : "") +
               ` This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current ${gb(cap)}; it takes effect at the next hourly clean-up.` +
-              ` Otherwise, finish or cancel tickets; the working files of tickets done more than ${limits.retentionDays} days ago are removed automatically.`,
+              ` Otherwise, finish or cancel tickets; the working files of tickets done more than ${limits.retentionDays} days ago${limits.releaseMerged ? ", and of tickets whose work has merged and gone quiet," : ""} are removed automatically.`,
             options: ["Got it"],
             recommendedOption: "Got it",
             // Once a day at most.
