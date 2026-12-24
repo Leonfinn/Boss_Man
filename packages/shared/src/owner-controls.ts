@@ -219,7 +219,7 @@ export const OWNER_CONTROLS = {
   // Settings itself: the tabs along the top (each tab is a screen of its own below, BOS-442).
   Settings: [
     // "Server and runner" is the name of the last group, not a page (BOS-1492); its pages are Updates … Devices and privacy.
-    "Purpose and toggles",
+    "Purpose and toggles", "Delete a company",
     "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
     "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
     "Server and runner",
@@ -283,6 +283,8 @@ export const OWNER_CONTROLS = {
   // The Scrum Master's watchdog: its limits, its record-only rehearsal and its safety cap.
   Watchdog: ["Switch off", "Switch back on", "Switch on", "Run the test", "Download CSV"],
   "Import and export": ["Check name", "Import as a new company", "Open …"],
+  // BOS-3869: pick another company, type its name, delete it; Try again finishes a delete that stopped halfway.
+  "Delete a company": ["Delete", "Deleting", "Try again"],
   Account: ["Change password", "Sign out other devices"],
   // Spend, the hold and the Claude accounts' order, and adding or editing a funding source.
   // A Google subscription's card signs in to Google's agy on the runner (BOS-3379).
@@ -492,6 +494,7 @@ export const OWNER_FIELDS = {
     // The import preview's opt-in for a tool server that reaches the stack or the private network (BOS-335 follow-up).
     "I understand this gives the runner a direct path to Boss Man's own services or your private network, and I want it anyway",
   ],
+  "Delete a company": ["Company to delete", "Type the company's name to confirm"],
   Funding: [
     // "I have top-up credit" is the same setting on a Synthetic plan's card (BOS-934).
     // BOS-4144 (design BOS-4131 4.2): the "Can trigger the hold:" prefix on each checkbox goes, since its legend says it.
@@ -519,7 +522,7 @@ export const OWNER_TABS = {
   Settings: [
     "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
     "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
-    "Purpose and toggles",
+    "Purpose and toggles", "Delete a company",
   ],
   Board: ["Kanban", "Budget", "Config"],
 } as const;
@@ -549,6 +552,7 @@ export const OWNER_SECTIONS = {
   "Devices and privacy": ["Your devices", "Private details to block"],
   "Purpose and toggles": ["Purpose", "Toggles", "Recommended setup", "Applied from this list"],
   "Import and export": ["Import a company"],
+  "Delete a company": ["Delete a company"],
   Account: ["Change password", "Keyboard shortcuts", "Sign out other devices"],
   Budget: ["Cap", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],
   // BOS-3680: the Projects page (a menu entry, not a tab), its Edit settings row form, a project's Kanban columns

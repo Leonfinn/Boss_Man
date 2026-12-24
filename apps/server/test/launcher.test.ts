@@ -23,6 +23,7 @@ function fakeLauncher() {
   const calls: Array<{ method: string; path: string; body: unknown; auth: string | null }> = [];
   const running = new Map<string, string>();
   let failing = false;
+  let oldLauncher = false;
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
@@ -37,10 +38,12 @@ function fakeLauncher() {
     if (method === "GET" && url.pathname === "/runners") return json(200, [...running.entries()].map(([s, state]) => ({ slug: s, state, status: "Up 2 seconds", image: "boss-man-runner:current", guard: "on" })));
     if (method === "PUT") return running.set(slug!, "running"), json(200, { slug, id: "abc" });
     if (method === "DELETE") return json(200, { slug, removed: running.delete(slug!) });
+    // BOS-3869: purge; an older launcher answers "Unknown call." (404).
+    if (method === "POST" && url.pathname.endsWith("/purge")) return oldLauncher ? json(404, { error: "Unknown call." }) : json(200, { slug, removed: running.delete(slug!), guardRemoved: false, freedBytes: 1234 });
     if (method === "POST" && url.pathname.endsWith("/restart")) return running.has(slug!) ? json(200, { slug }) : json(404, { error: "There's no runner for that company." });
     return json(404, { error: "unknown" });
   }) as typeof globalThis.fetch;
-  return { fetch, calls, running, fail: (v: boolean) => (failing = v) };
+  return { fetch, calls, running, fail: (v: boolean) => (failing = v), old: (v: boolean) => (oldLauncher = v) };
 }
 
 /** A made-up DNS: a name not in the table resolves public (93.184.216.34), so a test never depends on the real network. */
@@ -345,13 +348,31 @@ describe("runners through the launcher (R55)", () => {
     c.fake.running.set("gone-co", "exited");
     c.fake.calls.length = 0;
     await c.launcher.syncAll(1);
-    expect(c.fake.calls.map((x) => `${x.method} ${x.path}`).sort()).toEqual(["DELETE /runners/gone-co", "PUT /runners/app-co/allow"]);
+    // BOS-3869: its folder goes too (purge), not just the runner.
+    expect(c.fake.calls.map((x) => `${x.method} ${x.path}`).sort()).toEqual(["POST /runners/gone-co/purge", "PUT /runners/app-co/allow"]);
     expect(c.fake.running.has("gone-co")).toBe(false);
     expect((await c.db.select().from(settings)).some((s) => s.value === "gone-co")).toBe(false);
     // Nothing is left to retry on the next start.
     c.fake.calls.length = 0;
     await c.launcher.syncAll(1);
     expect(c.fake.calls.map((x) => `${x.method} ${x.path}`)).toEqual(["PUT /runners/app-co/allow"]);
+  });
+
+  it("BOS-3869: with an older launcher (no purge), a gone company's runner is removed and its slug kept, so the folder is purged once the launcher is updated", async () => {
+    const c = (ctx = await setup());
+    await c.db.insert(settings).values({ key: `runner-slug:${randomUUID()}`, value: "gone-co" });
+    c.fake.running.set("gone-co", "exited");
+    c.fake.old(true);
+    await c.launcher.syncAll(1);
+    expect(c.fake.calls.map((x) => `${x.method} ${x.path}`)).toEqual(["POST /runners/gone-co/purge", "DELETE /runners/gone-co"]);
+    expect(c.fake.running.has("gone-co")).toBe(false);
+    expect((await c.db.select().from(settings)).some((s) => s.value === "gone-co")).toBe(true);
+    // The launcher is updated: the next start purges it and forgets the slug.
+    c.fake.old(false);
+    c.fake.calls.length = 0;
+    await c.launcher.syncAll(1);
+    expect(c.fake.calls.map((x) => `${x.method} ${x.path}`)).toEqual(["POST /runners/gone-co/purge"]);
+    expect((await c.db.select().from(settings)).some((s) => s.value === "gone-co")).toBe(false);
   });
 
   it("resolvesStack tells a private name from a public one and a failed lookup (BOS-791)", async () => {
