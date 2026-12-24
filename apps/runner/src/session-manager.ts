@@ -4,7 +4,7 @@
 // and cost is reported as deltas (R34).
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -26,7 +26,7 @@ import { AGY_SERVER_ENV_NAME, hideAgyToken, newAgyServerToken } from "./agy-serv
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { MessageBlocks } from "./message-blocks.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
-import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
+import { gitAuthorEnv, isClone,RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 import { PlainGitError } from "./git-config-guard.js";
 import { storeEnv } from "./store.js";
 
@@ -1343,8 +1343,11 @@ export class SessionManager {
       try {
         mkdirSync(dir, { recursive: true });
         env.BOSSMAN_SCRATCH = dir;
+        // The sweep ages a scratch folder by its own mtime, so a run starting on it keeps it.
+        const now = new Date();
+        utimesSync(dir, now, now);
       } catch (err) {
-        this.opts.log?.(`couldn't make the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
+        this.opts.log?.(`couldn't make or refresh the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
       }
     } else if (!cmd.workspace && cmd.scratchId && typeof this.opts.workspaces?.openNoCheckoutScratch === "function") {
       // BOS-4472: a run with no checkout (a no-repo ticket, or no ticket) had no BOSSMAN_SCRATCH at all, and the fence refuses /tmp.
