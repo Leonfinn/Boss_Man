@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { commandRisks } from "../src/destructive.js";
-import { evaluatePermission, recommendedVerdict } from "../src/policy.js";
+import { commandRisks, isUncheckedInlineRisk, matchesDestructive } from "../src/destructive.js";
+import { ENV_PRINT_HINT, ENV_PRINT_RULE } from "../src/env-print.js";
+import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
 
 const exec = (command: string | string[]) => ({ title: typeof command === "string" ? command : command.join(" "), kind: "execute", rawInput: { command } });
 const destroys = (c: string | string[]) => commandRisks(c).some((r) => r.kind === "destroys");
@@ -1281,12 +1282,14 @@ describe("node -e that only prints Playwright's executablePath (BOS-3899)", () =
     // a function picked in a ternary and then called: the colon is not a label
     `node -e 'r=require("child"+"_process");(1?r.exec: 0)("id")'`,
     `node -e 'console.log("exec:");r=require("child"+"_process");(1?r.exec: 0)("id")'`,
-    // row 9: executablePath() beside code hidden from the reader
+    // row 9: executablePath() beside code hidden from the reader (tagged backtick and Perl/Ruby backticks stay owner-only; untagged JS template literal moved to CEO-first in BOS-4329)
     `node -e 'chromium.executablePath();eval("1")'`,
     `node -e 'chromium.executablePath();Function("1")()'`,
     `node -e 'chromium.executablePath();atob("YQ==")'`,
     `node -e 'chromium.executablePath();String.fromCharCode(1)'`,
-    "node -e 'chromium.executablePath();`x`'",
+    "node -e 'chromium.executablePath();tag`x`'",
+    "perl -e '`id`'",
+    "ruby -e '`id`'",
     // row 10: executablePath() beside a delete
     `node -e 'chromium.executablePath();require("fs").rmSync("x")'`,
     `node -e 'chromium.executablePath();require("fs").unlinkSync("x")'`,
@@ -1320,6 +1323,13 @@ describe("node -e that only prints Playwright's executablePath (BOS-3899)", () =
 
   it("recommends Allow for the live command", () => {
     expect(recommendedVerdict(exec(LIVE))).toBe("allow"); // row 14
+  });
+
+  it("routes untagged JS template literal beside executablePath() to CEO first, recommended Deny (BOS-4329)", () => {
+    const c = "node -e 'chromium.executablePath();`x`'";
+    expect(destroys(c)).toBe(true);
+    expect(evaluatePermission(exec(c), [])).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(exec(c))).toBe("deny");
   });
 });
 
@@ -1577,5 +1587,825 @@ describe("$BOSSMAN_SCRATCH as program word and as tar -C value (BOS-4027)", () =
   ])("still sends %j to the owner", (c) => {
     expect(destroys(c), c).toBe(true);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+});
+
+describe("$BOSSMAN_SCRATCH as a find path (BOS-4667)", () => {
+  // The literal-path forms (scratch folder written out; a made-up path) were already allowed before BOS-4667.
+  it.each([
+    "find /srv/scratch/0b7e1c2a-1111-4222-8333-444455556666 -type f -name 'sta3526*' -exec sha256sum {} +",
+    "find /srv/scratch/0b7e1c2a-1111-4222-8333-444455556666/new /srv/scratch/0b7e1c2a-1111-4222-8333-444455556666/final -type f -exec sha256sum {} +",
+    "find /srv/scratch/0b7e1c2a-1111-4222-8333-444455556666 /srv/runs/9f8e7d6c-1111-4222-8333-444455556666 -name 'sta3363*' -not -path '*/node_modules/*'",
+  ])("lets the literal form %j through", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // Each raised a destructive-guard owner card ("find with an option only known when it runs") before BOS-4667.
+  it.each([
+    `find "$BOSSMAN_SCRATCH" -type f -name 'sta3526*' -exec sha256sum {} +`,
+    `find "$BOSSMAN_SCRATCH/new" "$BOSSMAN_SCRATCH/final" -type f -exec sha256sum {} +`,
+    `find "$BOSSMAN_SCRATCH" /srv/runs/9f8e7d6c-1111-4222-8333-444455556666 -name 'sta3363*' -not -path '*/node_modules/*'`,
+    "find $BOSSMAN_SCRATCH -name x",
+    "find $BOSSMAN_SCRATCH/ -type f",
+    "find $BOSSMAN_SCRATCH/a/b.c -type f",
+    "find ${BOSSMAN_SCRATCH} -name x",
+    '"find" "${BOSSMAN_SCRATCH}/new" -name x',
+    "find ${BOSSMAN_SCRATCH:-/tmp} -name x",
+    "find ${BOSSMAN_SCRATCH:-/tmp}/new -name x",
+    "find . -newer $BOSSMAN_SCRATCH/stamp",
+    `cd /srv/x && find "$BOSSMAN_SCRATCH" -name x | sort`,
+    `find "$BOSSMAN_SCRATCH" -name x -exec grep -l y {} +`,
+    `bash -c 'find "$BOSSMAN_SCRATCH" -type f'`,
+    `timeout 30 find "$BOSSMAN_SCRATCH" -type f`,
+    `TMPDIR=$BOSSMAN_SCRATCH/t; find "$BOSSMAN_SCRATCH" -type f`,
+  ])("lets %j through without a destructive-guard card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it("lets the argv bash -lc form through", () => {
+    const argv = ["bash", "-lc", `find "$BOSSMAN_SCRATCH" -type f -exec sha256sum {} +`];
+    expect(commandRisks(argv)).toEqual([]);
+    expect(evaluatePermission({ title: argv.join(" "), kind: "execute", rawInput: { command: argv } }, []).outcome).toBe("allow");
+  });
+
+  it.each([
+    // Still destructive, whatever the path
+    `find "$BOSSMAN_SCRATCH" -delete`,
+    `find "$BOSSMAN_SCRATCH" -exec rm {} +`,
+    `find "$BOSSMAN_SCRATCH" -execdir shred {} +`,
+    `find "$BOSSMAN_SCRATCH" -execdir rm {} +`,
+    `find "$BOSSMAN_SCRATCH" -ok rm {} \\;`,
+    `find "$BOSSMAN_SCRATCH" -okdir rm {} \\;`,
+    `find "$BOSSMAN_SCRATCH" -exec shred -u {} +`,
+    `find "$BOSSMAN_SCRATCH" -exec truncate -s0 {} +`,
+    `find "$BOSSMAN_SCRATCH/new" -ok truncate -s0 {} \\;`,
+    `find "$BOSSMAN_SCRATCH" -exec sh -c 'rm -rf "$1"' _ {} \\;`,
+    `find "$BOSSMAN_SCRATCH" -type f -exec sha256sum {} + -delete`,
+    `find "$BOSSMAN_SCRATCH" -exec $X {} +`,
+    `find "$BOSSMAN_SCRATCH" $X`,
+    `find "$BOSSMAN_SCRATCH" -name x "$X"`,
+    // Other variables stay as they were
+    `find "$S" -name x`,
+    `find "$TMPDIR" -name x`,
+    `find "$TMPDIR/x" -name x`,
+    `find "$HOME" -name x`,
+    `find "$BOSSMAN_SCRATCH2" -name x`,
+    `find "$bossman_scratch" -name x`,
+    // Unsafe shapes
+    `find "$BOSSMAN_SCRATCH/.." -name x`,
+    `find "$BOSSMAN_SCRATCH/../x" -name x`,
+    `find "$BOSSMAN_SCRATCH/a/../b" -name x`,
+    `find "$BOSSMAN_SCRATCH"x -name y`,
+    `find "$BOSSMAN_SCRATCH""-delete"`,
+    "find $BOSSMAN_SCRATCH/* -name x",
+    "find $BOSSMAN_SCRATCH/{a,b} -name x",
+    "find $BOSSMAN_SCRATCH/$X -name x",
+    "find ${BOSSMAN_SCRATCH:-$HOME} -name x",
+    "find ${BOSSMAN_SCRATCH:-rel} -name x",
+    "find ${BOSSMAN_SCRATCH:=/tmp} -name x",
+    "find ${BOSSMAN_SCRATCH:-/tmp/..} -name x",
+    "find ${BOSSMAN_SCRATCH:--delete} -name x",
+    // Reassignment, IFS, escapes, container or remote
+    "BOSSMAN_SCRATCH=-delete; find $BOSSMAN_SCRATCH",
+    'BOSSMAN_SCRATCH="/tmp/a -delete "; find $BOSSMAN_SCRATCH',
+    "BOSSMAN_SCRATCH=/tmp/x find $BOSSMAN_SCRATCH -name x",
+    "export BOSSMAN_SCRATCH=-delete; find $BOSSMAN_SCRATCH",
+    "unset BOSSMAN_SCRATCH; find . $BOSSMAN_SCRATCH",
+    "read BOSSMAN_SCRATCH; find $BOSSMAN_SCRATCH",
+    "IFS=/; find $BOSSMAN_SCRATCH -name x",
+    `find $'\\x2e' "$BOSSMAN_SCRATCH" -name x`,
+    `docker exec c find "$BOSSMAN_SCRATCH" -name x -delete`,
+    `docker exec c find "$BOSSMAN_SCRATCH" -name x`,
+    `ssh host 'find "$BOSSMAN_SCRATCH" -name x'`,
+  ])("still sends %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+});
+
+describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal while real owner-tier actions stay with owner (BOS-4329)", () => {
+  const HOL_826 = `node --input-type=module -e 'import { chromium } from "@playwright/test"; import http from "node:http"; import fs from "node:fs"; const dir = "/home/node/workspaces/reviews/abc123"; const srv = http.createServer((req, res) => res.end(fs.readFileSync(dir + "/index.html"))); srv.listen(0, "127.0.0.1", async () => { const { port } = srv.address(); const b = await chromium.launch(); const page = await b.newPage(); await page.goto(\`http://127.0.0.1:\${port}/\`); console.log(await page.$eval("h1", e => e.textContent), await page.$$eval("li", els => els.length)); await b.close(); srv.close(); });'`;
+
+  it.each<string | string[]>([
+    // Row 1: HOL-826 shape (Playwright + node:http + template literal + $eval/$$eval)
+    HOL_826,
+    `cd /home/node/workspaces/reviews/abc123 && ${HOL_826}`,
+    // Row 2: benign DOM/CSS constructs inside inline node probe
+    `node --input-type=module -e 'el.classList.remove("hidden"); el.removeEventListener("click", fn); el.removeAttribute("disabled"); el.removeChild(c); el.style.removeProperty("color"); localStorage.removeItem("k"); const s = "system-ui text-truncate"; console.log(\`ok: \${s}\`);'`,
+    `node -e 'function f(p) { return \`http://127.0.0.1:\${p}/\`; } console.log(f(8080));'`,
+    // Row 3: Python inline with re.compile and backticks in raw/normal strings
+    `python3 -c 'import re; p = re.compile(r"\`x\`"); print(p.findall(open("a.md").read()))'`,
+    // Row 4: Python literal quoted heredoc with re.compile and backticks in string
+    "python3 - <<'EOF'\nimport re\np = re.compile(r\"x\")\nprint(\"`ok`\")\nEOF",
+    // Row 5: Codex argv shape and other JS runtimes / --eval / -p / --print spellings
+    ["bash", "-lc", "node --input-type=module -e 'console.log(`ok`)'"],
+    "node --eval 'console.log(`ok`)'",
+    "node --eval='console.log(`ok`)'",
+    "node -p '`hello ${1+1}`'",
+    "node -e '`ok`'",
+    "node --input-type=module -e '`ok`'",
+    "node --print '`ok`'",
+    "node --print='`ok`'",
+    "node -pe '`ok`'",
+    "node -ep '`ok`'",
+    `python3 -c'import re; re.compile(r"\`x\`")'`,
+    "bun -e 'console.log(`ok`)'",
+    "bun -p '`ok`'",
+    "deno eval 'console.log(`ok`)'",
+    "deno eval --ext=ts '`ok`'",
+    // Regex literals and division beside untagged template literals (Freddy adversarial review)
+    `node -e 'const r = /"/g; console.log(\`ok\`)'`,
+    `node -e 'const x = a / b; console.log(\`ok\`)'`,
+    `node -e 'const r = /https?:\\/\\//; console.log(\`ok\`)'`,
+    "node -e '// ok\r\nconsole.log(`ok`)'",
+  ])("flags %j as unchecked inline (CEO-first, recommended Deny, never owner)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, JSON.stringify(c)).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), JSON.stringify(c)).toBe(true);
+    expect(evaluatePermission(exec(c), []), JSON.stringify(c)).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(exec(c)), JSON.stringify(c)).toBe("deny");
+  });
+
+  it("handles OpenCode kind 'other' carrying a benign inline command (row 5)", () => {
+    const req = { title: "bash", kind: "other", rawInput: { command: HOL_826 } };
+    expect(evaluatePermission(req, [])).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(req)).toBe("deny");
+  });
+
+  it.each([
+    // Row 6: post-refusal script execution under $BOSSMAN_SCRATCH
+    "node $BOSSMAN_SCRATCH/probe.mjs",
+    "python3 $BOSSMAN_SCRATCH/probe.py",
+    // Row 13: plain safe one-liners with no risky words stay allowed
+    "node -e 'console.log(process.version)'",
+    "python3 -c 'print(1)'",
+    `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
+  ])("allows %j without a card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it.each<string | string[]>([
+    // Row 7: inline file deletes
+    `node -e 'require("fs").rmSync("/etc/passwd")'`,
+    `python3 -c 'import shutil; shutil.rmtree("/home/node/other")'`,
+    `node -e 'fs.unlinkSync("/etc/hosts")'`,
+    `node -e 'fs.truncateSync("/etc/hosts")'`,
+    `deno eval 'Deno.removeSync("/etc/hosts")'`,
+    `node -e 'el.classList.remove("x"); require("fs").rmSync("/etc/passwd")'`,
+    // Row 8: inline push to main / force push / publish / branch delete
+    `node -e 'require("child_process").execSync("git push origin main")'`,
+    `python3 -c 'import subprocess; subprocess.run(["git","push","--force","origin","main"])'`,
+    `node -e 'const c = "git push origin main"'`,
+    `node -e 'const c = "npm publish"'`,
+    `node -e 'const c = "docker push repo/img"'`,
+    `node -e 'const c = "gh pr merge 42"'`,
+    `node -e 'const c = "git branch -D main"'`,
+    `node -e 'const c = "git -C /repo --git-dir=.git --work-tree=. branch -f main --delete"'`,
+    `node -e 'const c = "git -C /repo push origin main"'`,
+    `node -e 'const c = "git -C /repo; git branch -d feat"'`,
+    `python3 -c 'cmd = ["git", "branch", "-D", "main"]'`,
+    `python3 -c 'cmd = ["git", "push", "origin", "main"]'`,
+    // Row 9: inline secrets and environment reads
+    `node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `node -e 'console.log(process["env"])'`,
+    `python3 -c 'import os; print(os.environ["API_KEY"])'`,
+    `python3 -c 'import os; print(os.getenv("DB_PASSWORD"))'`,
+    `deno eval 'console.log(Deno.env.get("X"))'`,
+    `bun -e 'console.log(Bun.env.X)'`,
+    `ruby -e 'puts ENV["X"]'`,
+    `php -r 'var_dump($_ENV["X"]);'`,
+    `node -e 'fs.readFileSync("/run/secrets/db")'`,
+    `node -e 'fs.readFileSync(".env")'`,
+    `node -e 'fs.readFileSync("/app/.env.local")'`,
+    `python3 -c 'open("/home/node/.ssh/id_rsa").read()'`,
+    `python3 -c 'open("/proc/self/environ").read()'`,
+    `node -e 'fetch("http://127.0.0.1/api/secrets")'`,
+    `node -e 'console.log(DATABASE_URL)'`,
+    // Row 10: benign backtick combined with secret / delete / push
+    "node -e 'console.log(`x`, process.env.SECRET)'",
+    "node -e 'fs.rmSync(`/etc/${\"passwd\"}`)'",
+    "node -e 'console.log(`x`, \"git push origin main\")'",
+    // Row 11: obfuscated / subprocess / tagged template literal / dynamic require/import / dynamic code / non-JS backticks / preload flags
+    "node -e 'zx.$`rm -rf /`'",
+    "node -e 'zx.$\n`id`'",
+    "node -e 'tag/* */`id`'",
+    "node -e 'zx.$ // !\n`id`'",
+    "node -e 'fn()`id`'",
+    "node -e 'fn()\n`id`'",
+    "node -e 'fn()/* */`id`'",
+    "node -e 'tag `id`'",
+    "node -e 'obj.return`id`'",
+    "node -e 'const of = fn; of`id`'",
+    "node -e 'const r = /\\//; zx.$`id`'",
+    "node -e 'if (x) /\\//.test(y); zx.$`id`'",
+    "node -e 'const r = /[//]/; zx.$`id`'",
+    // Line terminators ending `//` comments and `/` after `}` (Freddy adversarial review)
+    "node -e '// x\rzx.$`id`'",
+    "node -e '// x\u2028zx.$`id`'",
+    "node -e '// x\u2029zx.$`id`'",
+    "node -e '{} / 1 + tag`id` / 2'",
+    "node -e 'console.log(1)' -e 'fs.rmSync(\"/etc/passwd\")'",
+    "node -p 'eval(1)'",
+    "node --print 'eval(1)'",
+    "node -e 'import(`child_${\"process\"}`)'",
+    `node -e 'require("child" + "_process")'`,
+    `node -e 'require(mod)'`,
+    `node -e 'eval(atob("YQ=="))'`,
+    `node --eval 'eval("1")'`,
+    `deno eval 'eval("1")'`,
+    `node -e 'Function("1")()'`,
+    `node -e "$CODE"`,
+    `node --eval="$CODE"`,
+    `python3 -c "$CODE"`,
+    "perl -e '`id`'",
+    "ruby -e '`id`'",
+    "python3 -c 'print(`1`)'",
+    "node -e 'console.log(`unclosed)'",
+    `node --import 'data:text/javascript,console.log(\`x\`)' app.js`,
+    `node -e 'el.style.fontFamily = "system-ui"; system("id")'`,
+    `node -e 'page.$eval("h1", () => eval("1"))'`,
+    `python3 -c 'import re; re.compile("x"); compile("y", "z", "exec")'`,
+    // Row 12: container / remote / piped / unquoted heredoc / chained destructive or push
+    "docker exec c node -e 'console.log(`ok`)'",
+    "ssh host \"node -e 'console.log(\\`ok\\`)'\"",
+    `echo 'import re; re.compile("x")' | python3`,
+    "python3 - <<EOF\nprint(\"`id`\")\nEOF",
+    "node -e 'console.log(`ok`)' && rm -rf /etc",
+    "node -e 'console.log(`ok`)' && git push origin main",
+    ["bash", "-lc", "node -e 'console.log(process.env.GITHUB_TOKEN)'"],
+  ])("keeps owner-tier command %j on the owner", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, JSON.stringify(c)).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), JSON.stringify(c)).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, JSON.stringify(c)).toBe("owner");
+  });
+
+  it("reports specific owner-tier reasons for inline pushes, branch deletes and secrets", () => {
+    expect(commandRisks(`node -e 'const c = "git push origin main"'`)).toEqual([
+      expect.objectContaining({ kind: "pushes", why: "runs node code that pushes or publishes" }),
+    ]);
+    expect(commandRisks(`node -e 'const c = "git branch -D main"'`)).toEqual([
+      expect.objectContaining({ kind: "destroys", why: "runs node code that deletes a git branch" }),
+    ]);
+    expect(commandRisks(`node -e 'console.log(process.env.GITHUB_TOKEN)'`)).toEqual([
+      expect.objectContaining({ kind: "destroys", why: "runs node code that reads secrets or environment values" }),
+    ]);
+  });
+
+  // Jane security review & Dougal infra review (BOS-4329): CODE_BRANCH_DELETE previously backtracked
+  // cubically on spaces after `git branch` (2,000 spaces took >10 s; 20,000 spaces hangs).
+  // No wall-clock timing ratios here: if superlinear backtracking returns, the 20,000-char cases blow
+  // past vitest's test timeout instead of flaking on busy runners.
+  it.each([
+    [`node -e 'const s = "git branch ${" ".repeat(20_000)}x"'`, "allow", []],
+    [`node -e 'const s = "${"git branch ".repeat(2_000)}x"'`, "allow", []],
+    [`node -e 'const s = "git ${"-C git ".repeat(3_000)}x"'`, "allow", []],
+    [`node -e 'const s = "git branch ${" ".repeat(20_000)}-D main"'`, "owner", ["runs node code that deletes a git branch"]],
+    [`node -e 'const s = "${"TOKEN".repeat(4_000)}a"'`, "allow", []],
+    [`node -e '${'require("a");'.repeat(1_600)}'`, "allow", []],
+  ] as const)("classifies 20k-char inline pattern cleanly (%#)", (cmd, expectedOutcome, expectedWhys) => {
+    expect(cmd.length).toBeGreaterThanOrEqual(20_000);
+    expect(commandRisks(cmd).map((r) => r.why)).toEqual(expectedWhys);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
+  });
+
+  it("fails closed to owner on deeply nested JS template literals without overflowing the call stack", () => {
+    for (const depth of [80, 10_000]) {
+      const nested = `${"`${".repeat(depth)}1${"}`".repeat(depth)}`;
+      const cmd = `node -e 'console.log(${nested})'`;
+      const risks = commandRisks(cmd);
+      expect(risks).toEqual([expect.objectContaining({ kind: "destroys", why: "runs node code that deletes files or hides what it runs" })]);
+      expect(evaluatePermission(exec(cmd), []).outcome).toBe("owner");
+    }
+  });
+});
+
+describe("inline code hidden execution, secret reads and outside writes go to the owner (BOS-4419)", () => {
+  it.each([
+    // Kind A: eval / delete / subprocess through computed names or dynamic property access.
+    `node -e 'globalThis["ev"+"al"]("id")'`,
+    `node -e 'require("fs")["r"+"m"+"Sync"]("/etc/x")'`,
+    `node -e 'new (Object.getPrototypeOf(async()=>{}).constructor)("console.log(1)")()'`,
+    // Kind B: vm and module built-ins.
+    `node -e 'require("vm").runInNewContext("1")'`,
+    `node -e 'require("node:vm").runInThisContext("1")'`,
+    `node -e 'require("module")._load("child_"+"process")'`,
+    `node --input-type=module -e 'import { runInNewContext } from "node:vm"; runInNewContext("1")'`,
+    // Kind C: Python computed name without getattr.
+    `python3 -c 'import os; os.__dict__["sys"+"tem"]("id")'`,
+    // Kind D: environment reads without process.env.
+    `node -e 'const {env}=process; console.log(env.GH)'`,
+    `node -e 'console.log(process["e"+"nv"])'`,
+    `node -e 'console.log(Object.entries(process).find(([k])=>k==="env"))'`,
+    // BOS-4526: process as a value, Reflect and descriptors.
+    `node -e 'const p=process; console.log(p.env)'`,
+    `node -e 'console.log(Reflect.get(process, "en"+"v"))'`,
+    `node -e 'console.log(Reflect.get(globalThis.process, "e"+"nv"))'`,
+    `node -e 'console.log(Object.getOwnPropertyDescriptor(globalThis.process, "e"+"nv").value)'`,
+    `node -e 'console.log({...process}.env)'`,
+    `node -e 'console.log(Object.keys(globalThis.process))'`,
+    `python3 -c 'import os as o; print(o.environ)'`,
+    `python3 -c 'from os import environ as e; print(e)'`,
+    `python3 -c 'import os; print(getattr(os, "envi"+"ron"))'`,
+    // BOS-4535 A: process as a property of the global object, under any name for it.
+    `node -e 'const p=this.process; console.log(p.env)'`,
+    `node -e 'const g=globalThis; const p=g.process; console.log(p.env)'`,
+    `node -e 'const p=global.global.process; console.log(p.env)'`,
+    `node -e 'const {env:e}=this.process; console.log(e)'`,
+    `node -e 'const g=globalThis; console.log(g?.process["e"+"nv"])'`,
+    `node -e 'const g=globalThis; console.log(g["pro"+"cess"]["e"+"nv"])'`,
+    // BOS-4535 B: names spelled with escapes, in an identifier or in a string index.
+    `node -e 'console.log(proc\\u0065ss.env)'`,
+    `node -e 'const p=proc\\u0065ss; console.log(p.env)'`,
+    `node -e 'const p=proc\\u{65}ss; console.log(p.env)'`,
+    `node -e 'const p=globalThis["\\x70rocess"]; console.log(p.env)'`,
+    `node -e '\\u0065val("1")'`,
+    `node - <<'EOF'\nconst p=proc\\u0065ss; console.log(p.env)\nEOF`,
+    `node - <<EOF\nconst p=proc\\\\u0065ss; console.log(p.env, "$X")\nEOF`,
+    // BOS-4535 C: a module's names through vars().
+    `python3 -c 'import os; print(vars(os)["envi"+"ron"])'`,
+    `python3 -c 'import os as o; print(vars(o)["envi"+"ron"])'`,
+    `python3 -c 'import os; vars(os)["sys"+"tem"]("id")'`,
+    // Kind E: writes, renames, copies and moves to a literal path outside checkout, scratch or /tmp.
+    `node -e 'require("fs").writeFileSync("/etc/x", "y")'`,
+    `node -e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
+    `node -e 'require("fs").copyFileSync("/tmp/a", "/etc/b")'`,
+    `python3 -c 'open("/etc/hosts", "w").write("x")'`,
+    `python3 -c 'import pathlib; pathlib.Path("/etc/x").write_text("y")'`,
+  ])("routes %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    "node -e 'console.log(process.version)'",
+    "node -e 'console.log(process.platform, process.argv.length, process.cwd())'",
+    "node -e 'process.stdout.write(String(globalThis.process.pid)); process.exit(0)'",
+    "node -e 'console.log(1)'",
+    // BOS-4535: the same safe fields through the global object, a library's own process() method, escapes that spell no name.
+    "node -e 'console.log(this.process.version, global.process.platform, globalThis.process.argv.length)'",
+    `node -e 'require("postcss")([]).process("a{}").then((r) => console.log(r.css))'`,
+    `node -e 'console.log("\\u2713 done \\x1b[0m", /[\\u00a0-\\u00ff]/.test("x"))'`,
+    `node -e 'const m = {ab: 1}; console.log(m["ab"], ["a", "b"])'`,
+    `python3 -c 'import types; print(vars(types.SimpleNamespace(a=1))["a"])'`,
+    `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`,
+    `node -e 'const s = "git branch -a"; const t = "ls -d /tmp"'`,
+    `python3 -c 'print(1)'`,
+    `python3 -c 'import pathlib; pathlib.Path("notes.txt").write_text("y")'`,
+    `python3 -c 'open("/tmp/out", "w").write("x")'`,
+  ])("still allows existing probes and safe paths: %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
+describe("inline computed names, Python vars()/__dict__ and non-literal write targets go to the owner (BOS-4525)", () => {
+  it.each([
+    // Kind A: computed name reached through a local alias or any other object.
+    `node -e 'const f=require("fs"); f["r"+"mSync"](path)'`,
+    `node -e 'const f=require("fs"); f["r"+"mSync"]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f["r" + "m" + "Sync"]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f[ "r" + "mSync" ]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f[("r"+"mSync")]("/etc/x")'`,
+    `node -e 'const f=require("fs"); f["r"+("mSync")]("/etc/x")'`,
+    `node -e 'globalThis["ev"+"al"]("id")'`,
+    `node -e 'const o={ab:1}; console.log(o["a"+"b"])'`,
+    `node -e 'new Map([["a","b"]]).get("a"+"b")'`,
+    // Kind C: Python computed name through .get(), vars() or __dict__.
+    `python3 -c 'import os; os.__dict__.get("sys"+"tem")("id")'`,
+    `python3 -c 'import os; vars(os)["sys"+"tem"]("id")'`,
+    `python3 -c 'import os; vars(os).get("sys"+"tem")("id")'`,
+    `python3 -c 'import os; vars(os)[name]("id")'`,
+    `python3 -c 'import os; os.__dict__[name]("id")'`,
+    `python3 -c 'import os; os.__dict__["sys" "tem"]("id")'`,
+    `python3 -c 'import os as o; d = vars(o); d["system"]("id")'`,
+    `python3 -c 'import os as o; d = o.__dict__; d["system"]("id")'`,
+    `python3 -c 'import os; print(vars((os)))'`,
+    `python3 -c 'import os; print((os).__dict__)'`,
+    `python3 -c 'vars(obj)[name]("id")'`,
+    `python3 -c 'obj.__dict__.get(name)("id")'`,
+    `python3 -c 'vars(obj)["foo"]("id")'`,
+    `python3 -c 'obj.__dict__.get("foo")("id")'`,
+    `python3 -c 'import os; print(vars(os)["a"])'`,
+    // Kind E: write target that is not one plain literal, or is a literal outside checkout/scratch//tmp.
+    `node -e 'require("fs").writeFileSync("/et"+"c/x", "y")'`,
+    `node -e 'require("fs").writeFileSync("/et"+"c/x",\n"y")'`,
+    `node -e 'require("fs").writeFileSync(path.join("/tmp","x"), "y")'`,
+    `node -e 'const p="/tmp/x"; require("fs").writeFileSync(p, "y")'`,
+    "node -e 'require(\"fs\").writeFileSync(`/tmp/x`, \"y\")'",
+    "node -e 'require(\"fs\").writeFileSync(`/tmp/${\"x\"}`, \"y\")'",
+    `node -e 'require("fs").writeFileSync("/etc/x", "y")'`,
+    `node -e 'require("fs").renameSync("/tmp/a", "/et"+"c/b")'`,
+    `python3 -c 'open("/et"+"c/x","w").write("y")'`,
+    `python3 -c 'open("/et"+"c/x",\n"w").write("y")'`,
+    `python3 -c 'open(where,"w").write("y")'`,
+    `python3 -c 'open(where, mode="w").write("y")'`,
+    `python3 -c 'open(where, encoding="utf-8", mode="a").write("y")'`,
+    `python3 -c 'open(file="/etc/x", mode="w").write("y")'`,
+    `python3 -c 'open(where, **kw).write("y")'`,
+    `python3 -c 'import os; open(os.path.join(d, f), "w").write("y")'`,
+    `python3 -c 'import pathlib; pathlib.Path("/et"+"c/x").write_text("y")'`,
+    `python3 -c 'import pathlib; pathlib.Path(\n  "/et"+"c/x"\n).write_text("y")'`,
+    `python3 -c 'import shutil; shutil.copy("/tmp/a", "/et"+"c/b")'`,
+    `python3 -c 'import os; os.open(p, os.O_WRONLY | os.O_CREAT)'`,
+    `python3 -c 'import os; os.mkdir(d)'`,
+    // Review of 6133ee3d0: text the scanner may misread (a regex with a quote or slash, a comment ended by \r, a 3.12
+    // f-string reusing its quote, code held in a string) must never drop a card main's literal check gives.
+    `node -e 'const r=/"/; require("fs").renameSync("/tmp/a","/etc/x")'`,
+    `node -e 's.replace(/"/g, ""); require("fs").writeFileSync("/etc/x","y")'`,
+    `node -e 's.replace(/\\x27/g, "").split(/[/*]/); require("fs").writeFileSync("/etc/passwd","y")'`,
+    "node -e 'const r=/`/; require(\"fs\").writeFileSync(\"/etc/x\",\"y\")'",
+    `node -e 'const r=/\\//; require("fs").writeFileSync("/etc/x","y")'`,
+    `node -e 'const r=/[//]/; require("fs").writeFileSync("/etc/x","y")'`,
+    `node -e 'const r=/"/; require("fs").writeFileSync("/et"+"c/x","y")'`,
+    `node -e 'const r=/[/*]/; require("fs").writeFileSync(p,"y")'`,
+    `node -e '// note\rrequire("fs").writeFileSync("/etc/x","y")'`,
+    `node -e '// note\rrequire("fs").writeFileSync(p,"y")'`,
+    `python3 -c '# note\ropen("/etc/x","w").write("y")'`,
+    `python3 -c '# note\ropen(p,"w").write("y")'`,
+    `python3 -c 'print(f"{open("/etc/x","w")}")'`,
+    `python3 -c 'import timeit; timeit.timeit("""open("/etc/x","w").write("y")""", number=1)'`,
+    `python3 -c 'import code; code.InteractiveInterpreter().runsource("""open("/etc/x","w")""")'`,
+    "node -e 'setTimeout(`require(\"fs\").writeFileSync(\"/etc/x\",\"y\")`)'",
+  ])("routes %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    "node -e 'console.log(process.version)'",
+    "node -e 'console.log(1)'",
+    `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`,
+    `python3 -c 'print(1)'`,
+    `node -e 'require("fs").writeFileSync("notes.txt", "y")'`,
+    `node -e 'require("fs").writeFileSync("/tmp/out", "y")'`,
+    `node -e 'require("fs").writeFileSync(\n  "/tmp/out",\n  "y"\n)'`,
+    `node -e 'require("fs").mkdirSync("dist")'`,
+    `node -e 'require("fs").writeFileSync("/dev/null", "y")'`,
+    `node -e 'const m = new Map([["a","b"]]); console.log(m.get("a"))'`,
+    `node -e 'const o={ab:1}; console.log(o["ab"])'`,
+    `python3 -c 'import pathlib; pathlib.Path("notes.txt").write_text("y")'`,
+    `python3 -c 'open("/tmp/out", "w").write("x")'`,
+    `python3 -c 'open(\n  "/tmp/out",\n  "w"\n).write("x")'`,
+    `python3 -c 'open("notes.txt").read()'`,
+    `python3 -c 'import sys; print(open(sys.argv[1], encoding="utf-8").read())'`,
+    `python3 -c 'import glob\nfor f in glob.glob("*.txt"): print(open(f, encoding="utf-8").read())'`,
+    `python3 -c 'print(open(p, newline="").read())'`,
+    `python3 -c 'print(open(p, errors="ignore").read())'`,
+    `python3 -c 'print(open(p, mode="r").read())'`,
+    `python3 -c 'import os; print(open(os.path.join(d, f), encoding="utf-8").read())'`,
+    `python3 -c 'print(vars(args))'`,
+    `python3 -c 'print(vars(vars(args)))'`,
+    `python3 -c 'import json; print(json.dumps(obj.__dict__))'`,
+    `python3 -c 'print(a.__dict__.__dict__)'`,
+    `python3 -c 'print((a.__dict__).__dict__)'`,
+    `python3 -c 'print(obj.__dict__["a"])'`,
+    `python3 -c 'class A: pass\nprint(A().__dict__)'`,
+    // Review of 6133ee3d0: everyday safe commands that must not raise a card.
+    `python3 -c 'from pathlib import Path; Path("out").mkdir(exist_ok=True)'`,
+    `python3 -c 'from pathlib import Path; Path("/tmp/x").mkdir(parents=True, exist_ok=True)'`,
+    `python3 -c 'import pathlib; pathlib.Path("/tmp/out").mkdir(exist_ok=True)'`,
+    `python3 -c 'd.mkdir(parents=True)'`,
+    `python3 -c 'import pandas as pd; df = pd.DataFrame({"a": [1]}); print(df.rename(columns={"a": "b"}))'`,
+    `python3 -c 'import os; fd = os.open(p, os.O_RDONLY); print(os.read(fd, 10))'`,
+    `python3 -c 'open(r"/tmp/o", "w").write("x")'`,
+    `python3 -c 'open(u"notes.txt", "w").write("x")'`,
+    `node -e 'require("fs").writeFileSync("/tmp/x", String(1).replace(/"/g, ""))'`,
+    `node -e 'const a = 4, b = 2; console.log(a / b / 1); require("fs").writeFileSync("/tmp/x", "y")'`,
+    `node -e 'console.log(["Total: " + "x"])'`,
+    `python3 -c 'print(["a" "b"])'`,
+  ])("still allows existing probes and safe literal writes: %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // The limit is CPU time, not wall clock, so a busy machine does not trip it. A linear scan takes about 150 ms here, so a
+  // GitHub runner 5 times slower still passes; a quadratic scan of 100,000 characters takes many seconds and fails.
+  it("keeps BOS-4525 inline scanners linear on 100,000-character inputs", () => {
+    const cases: Array<[string, string, "allow" | "owner"]> = [
+      ["unclosed regex f(/[ x20k", `node -e '${"f(/[ ".repeat(20_000)}'`, "allow"],
+      ["open( x20k", `python3 -c '${"open(".repeat(20_000)}'`, "owner"],
+      ["open(Path( x10k", `python3 -c '${"open(Path(".repeat(10_000)}'`, "owner"],
+      ["writeFileSync( x7.1k", `node -e '${"writeFileSync(".repeat(7_143)}'`, "owner"],
+      [".__dict__ chain 100k", `python3 -c 'a${".__dict__".repeat(11_111)}'`, "allow"],
+      ["escaped quote 100k", `python3 -c '"${'\\"'.repeat(50_000)}'`, "allow"],
+      // Round 3: safe writes each followed by an unclosed regex. A fresh regex state per write call re-read the rest of
+      // the line once per call (14 s at 88k characters against 1.6 s on main, Jane and Dougal). Each unit has a space,
+      // so no other pattern reads the script as one 100k word and hides what this case measures.
+      ['writeFileSync("/tmp/x", /[); x3.6k', `node -e '${'writeFileSync("/tmp/x", /[); '.repeat(3_600)}'`, "allow"],
+      ['writeFileSync("a", /[); x4.2k', `node -e '${'writeFileSync("a", /[); '.repeat(4_200)}'`, "allow"],
+      ['writeFileSync("a", /[ nested x4.5k', `node -e '${'writeFileSync("a", /[ '.repeat(4_500)}${")".repeat(4_500)}'`, "allow"],
+    ];
+    for (const [label, cmd, expected] of cases) {
+      const start = process.cpuUsage();
+      const res = evaluatePermission(exec(cmd), []);
+      const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
+      expect(res.outcome, label).toBe(expected);
+      expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
+    }
+    const nestedVars = `python3 -c '${"vars(".repeat(10_000)}${")".repeat(10_000)}'`;
+    const start = process.cpuUsage();
+    expect(commandRisks(nestedVars)).toEqual([]);
+    const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
+    expect(cpuMs, `nested vars( took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
+  });
+});
+
+describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
+  // No wall-clock ratio assertions (which flake on busy runners): if any quadratic regex or scan
+  // returns, these 100,000-character commands blow past vitest's timeout.
+  it.each([
+    // BOS-4525: a write call that never closes has an unknown path, so it goes to the owner. The commented twins are not
+    // calls to the parsing check, so they still run the whole literal check that BOS-4567 made linear.
+    ["python3 open(", `python3 -c '${"open(".repeat(20_000)}'`, "owner", 1],
+    ["python3 # open(", `python3 -c '# ${"open(".repeat(20_000)}'`, "allow", 0],
+    ["python3 Path(", `python3 -c '${"Path(".repeat(20_000)}'`, "allow", 0],
+    ["python3 Path('", `python3 -c '${"Path('".repeat(16_700)}'`, "allow", 0],
+    ["node rename(", `node -e '${"rename(".repeat(14_300)}'`, "owner", 1],
+    ["node // rename(", `node -e '// ${"rename(".repeat(14_300)}'`, "allow", 0],
+    ["node mkdir(", `node -e '${"mkdir(".repeat(16_700)}'`, "owner", 1],
+    ["node // mkdir(", `node -e '// ${"mkdir(".repeat(16_700)}'`, "allow", 0],
+    ["rm repeated", "rm ".repeat(33_400), "allow", 0],
+    ["find repeated", "find ".repeat(20_000), "allow", 0],
+    ["git push repeated", "git push ".repeat(11_200), "owner", 1],
+    ["glob [ repeated", "echo " + "[".repeat(100_000), "allow", 0],
+    ["env prefix repeated", "a=1 ".repeat(25_000) + "echo hi", "allow", 0],
+    ["node { env repeated", `node -e '{${" env".repeat(25_000)}'`, "allow", 0],
+    ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "allow", 0],
+    ["sed newlines repeated", `sed '${"\n".repeat(100_000)}'`, "allow", 0],
+    ["sed CR repeated", `sed '${"\r".repeat(100_000)}'`, "allow", 0],
+    ["cleanupScope find repeated", `rm -rf /tmp/a; echo ${"find ".repeat(20_000)}`, "allow", 1],
+    ["bwrap many args", "bwrap " + "a ".repeat(10_000), "owner", 1],
+    ["dataText > repeated", "echo " + ">".repeat(100_000), "allow", 0],
+    ["dataText '' repeated", "echo " + "'' ".repeat(33_400), "allow", 0],
+    ["segments << repeated", "echo " + "<<".repeat(50_000), "allow", 0],
+    ["plainPaths /a/../", "echo " + "/a".repeat(25_000) + "/..".repeat(25_000), "allow", 0],
+    ["rm flag -rrr…_", "echo rm -" + "r".repeat(100_000) + "_", "allow", 0],
+    ["rm flag -fff…_ after rm -rf", "rm -rf /tmp/a; echo rm -" + "f".repeat(100_000) + "_", "owner", 1],
+  ] as const)("stays linear on 100k-char input (%s)", (_label, cmd, expectedOutcome, expectedRisks) => {
+    expect(cmd.length).toBeGreaterThanOrEqual(20_000);
+    expect(commandRisks(cmd).length).toBe(expectedRisks);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
+    expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
+  });
+
+  it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {
+    // A backward newline search per `-delete` match took 11.7 s here; a linear scan takes milliseconds,
+    // so a quadratic return blows past vitest's timeout.
+    const cmd = "echo " + " -delete".repeat(100_000);
+    expect(matchesDestructive(cmd)).toBe(false);
+    expect(matchesDestructive("find ." + " -delete".repeat(100_000))).toBe(true);
+    expect(matchesDestructive("echo" + " -delete".repeat(50_000) + "\nfind ." + " -delete".repeat(50_000))).toBe(true);
+    expect(matchesDestructive("find .\necho" + " -delete".repeat(100_000))).toBe(false);
+  });
+
+  it("scales linearly in CPU time between 50,000 and 100,000 chars for repeated open( and Path(", () => {
+    // In a Python comment, so the literal check reads all of it (BOS-4525 stops at the first unclosed open( in code).
+    const build = (token: string, len: number) => `python3 -c '# ${token.repeat(Math.ceil(len / token.length)).slice(0, len)}'`;
+    const cpuMicros = (cmd: string, reps = 3): number => {
+      const start = process.cpuUsage();
+      for (let i = 0; i < reps; i++) expect(evaluatePermission(exec(cmd), []).outcome).toBe("allow");
+      const diff = process.cpuUsage(start);
+      return diff.user + diff.system;
+    };
+    for (const token of ["open(", "Path("]) {
+      const cmd50k = build(token, 50_000);
+      const cmd100k = build(token, 100_000);
+      // Warm up JIT once before measuring.
+      evaluatePermission(exec(cmd50k), []);
+      const cpu50 = cpuMicros(cmd50k);
+      const cpu100 = cpuMicros(cmd100k);
+      // Linear 100k takes ~15-30 ms for 3 reps (~75-150 ms on a 5x slower runner), well below the
+      // 250 ms floor and 1 s ceiling; quadratic backtracking takes ~20+ s for 3 reps (~4x growth)
+      // and fails both the 1 s cap and the 3x ratio even on a 2.5-5x slower runner.
+      expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThan(1_000_000);
+      expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThanOrEqual(Math.max(cpu50 * 3, 250_000));
+    }
+  });
+
+  it("still catches nested Path() and open() outside writes, sed e/w flags, and DESTRUCTIVE forms", () => {
+    expect(evaluatePermission(exec(`python3 -c 'Path("Path("/etc/passwd").write_text("x")'`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec(`python3 -c 'open("a", "r"); open("/etc/passwd", "w")'`), []).outcome).toBe("owner");
+    // Unclosed outer call before a newline with a second call whose name precedes the newline and `(` follows it (BOS-4567 reviews).
+    for (const cmd of [
+      "python3 -c 'print(open(open\n(\"/etc/passwd\",\"w\")))'",
+      "python3 -c 'x=[open(f, open\n(\"/etc/passwd\",\"w\").write(\"x\"))]'",
+      "node -e 'fs.writeFileSync(a ?? fs.writeFileSync\n(\"/etc/passwd\",\"x\"))'",
+      "node -e 'f(rename(rename\n(\"/etc/a\",\"/etc/b\")))'",
+      "python3 -c 'open(open\n(\"/etc/x\",\"w\"))'",
+      "node -e 'mkdirSync(mkdirSync\n(\"/etc/b\"))'",
+      "python3 -c 'os.rename(os.rename\n(\"/etc/a\",\"/etc/b\"))'",
+      "python3 -c 'Path(\"a\", Path\n(\"/etc/x\").write_text(\"y\"))'",
+    ]) {
+      expect(evaluatePermission(exec(cmd), []).outcome, cmd).toBe("owner");
+    }
+    expect(evaluatePermission(exec(`sed 's/a/b/e'`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec(`sed -i 's/a/b/w /etc/x' /dev/null`), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("sed ';\n  e id'"), []).outcome).toBe("owner");
+    expect(matchesDestructive("rm a -rf")).toBe(true);
+    expect(matchesDestructive("rm -rf /tmp/x")).toBe(true);
+    expect(matchesDestructive("rm a-rf")).toBe(false);
+    expect(matchesDestructive("find . -delete")).toBe(true);
+    expect(matchesDestructive("find . \\\n-delete")).toBe(true);
+    expect(matchesDestructive("find . -exec\nrm")).toBe(true);
+    expect(matchesDestructive("find .\n\n-delete")).toBe(false);
+    expect(matchesDestructive("find-delete")).toBe(false);
+    expect(matchesDestructive("git push origin --force")).toBe(true);
+    expect(matchesDestructive("git push\n--force")).toBe(true);
+    expect(matchesDestructive("git push origin\n--force")).toBe(false);
+    expect(matchesDestructive("git push origin main")).toBe(false);
+  });
+});
+
+describe("commands that print environment values are refused at once (BOS-4569)", () => {
+  const refused = { outcome: "deny", rule: ENV_PRINT_RULE, position: 1 };
+  // Nothing may lift the refusal, an "Allow always" for every shell command included.
+  const allowAll = [{ name: "Allow the shell", match: { kinds: ["execute"] }, outcome: "allow" as const }];
+
+  const dumps: Array<string | string[]> = [
+    // The ticket's forms.
+    "env",
+    "printenv",
+    "env | grep -i token",
+    "printenv > file",
+    "printenv GIT_TOKEN",
+    "export -p",
+    "declare -x",
+    "set",
+    "cat /proc/self/environ",
+    // Spelled another way.
+    "/usr/bin/env",
+    "'env'",
+    "e\\nv",
+    "env -0",
+    "env -u HOME",
+    "env X=1",
+    "env -S 'X=1'",
+    "env -Sprintenv",
+    "env -vSprintenv",
+    "env printenv",
+    "printenv -0",
+    "printenv PATH GIT_TOKEN",
+    "printenv db_password",
+    "printenv DATABASE_URL",
+    'printenv "$NAME"',
+    "export",
+    "typeset -x",
+    "declare",
+    "declare -p API_KEY",
+    // Run by something else.
+    "sudo env",
+    "timeout 5 printenv",
+    "time env",
+    "command env",
+    "bash -c 'env'",
+    "bash -c \"bash -c 'export -p'\"",
+    "eval env",
+    "bash <<'E'\nset\nE",
+    "watch env",
+    "echo x | xargs env",
+    "find . -maxdepth 0 -exec env \\;",
+    "ssh host.example.com env",
+    "bwrap --ro-bind / / env",
+    'echo "$(env)"',
+    "echo `printenv`",
+    "cat <(env)",
+    "cd /x && env; ls",
+    "if true; then env; fi",
+    "case x in x) env;; esac",
+    ["env"],
+    ["bash", "-lc", "printenv"],
+    // The process's own file.
+    "cat /proc/1/environ",
+    "cat /proc/$$/environ",
+    "cat /proc//self/./environ",
+    "cat /proc/self/env*",
+    "cat < /proc/self/environ",
+    "tr '\\0' '\\n' < /proc/self/environ",
+    "strings /proc/self/environ | sort",
+    "grep -a TOKEN /proc/self/environ",
+    "cp /proc/self/environ /tmp/x",
+    'echo "$(< /proc/self/environ)"',
+    "while read -r l; do echo; done < /proc/self/environ",
+    'f=/proc/self/environ; cat "$f"',
+    "cd /proc/self && cat environ",
+    "xargs -0 -n1 < /proc/self/environ",
+    // Filters that still let values through.
+    "env | sort",
+    "env | cut -d= -f2",
+    "env | cut -d= -f1-",
+    "env | cut -d= -f1,2",
+    "env | cut -c1-80",
+    "env | grep -o 'TOKEN=.*'",
+    "env | tee f | cut -d= -f1",
+    "env > f | cut -d= -f1",
+    "env >&2 | cut -d= -f1",
+    "env | sort -o f | cut -d= -f1",
+    "env | sort > f | cut -d= -f1",
+    "env | { head -n1 | cut -d= -f1; cat; }",
+    "env | wc --files0-from=-",
+    "env | awk -F= '{print $2}'",
+    "env | sed 's/=.*/=x/;p'",
+    "printenv GIT_TOKEN | cut -d= -f1",
+    "env > /dev/null > f",
+  ];
+  it.each(dumps.map((c) => [c]))("refuses %j with no card", (c) => {
+    expect(evaluatePermission(exec(c), [])).toEqual(refused);
+    expect(evaluatePermission(exec(c), allowAll)).toEqual(refused);
+  });
+
+  it("isn't hidden by a long command", () => {
+    expect(evaluatePermission(exec(`echo ${"a".repeat(60_000)}; env`), [])).toEqual(refused);
+  });
+
+  const fine: Array<string | string[]> = [
+    // The ticket's forms.
+    "env X=1 pnpm test",
+    "env | cut -d= -f1",
+    "printenv PATH",
+    "set -euo pipefail",
+    "export X=1",
+    // Names, a count or a yes/no.
+    "env | cut -d '=' -f 1 | sort",
+    "env | sort | cut -d= -f1",
+    "env |\n  sort |\n  cut -d= -f1",
+    // test-lines-ok: the command text is the input under test, nothing here runs it
+    "env 2>/dev/null | cut -f1 -d=",
+    "env | grep -i token | cut -d= -f1",
+    "env | cut -d= -f1 | grep -i token > names.txt",
+    "env | sed 's/=.*//'",
+    "env | awk -F= '{print $1}'",
+    "env | grep -o '^[^=]*'",
+    "env | grep -o '^GIT_[A-Z_]*'",
+    "printenv | wc -l",
+    "env | grep -c TOKEN",
+    'env | grep -q "^$NAME=" && echo yes',
+    "printenv GIT_TOKEN | wc -c",
+    "printenv GIT_TOKEN > /dev/null && echo set",
+    "tr '\\0' '\\n' < /proc/self/environ | cut -d= -f1",
+    "cut -z -d= -f1 /proc/self/environ",
+    "wc -c < /proc/self/environ",
+    // Ordinary shell use.
+    "env -i",
+    "env --help",
+    "env -u CI X=1 node x.mjs",
+    "env bash x.sh",
+    "printenv PATH HOME",
+    "printenv GIT_AUTHOR_NAME",
+    "set -x; ls; set +x",
+    "set -- a b",
+    "set -o",
+    "export PATH=$PATH:/x",
+    "export -f f",
+    "declare -a list",
+    "declare -f",
+    "declare -p list",
+    "command -v env",
+    "which printenv",
+    "man env",
+    "git config set user.name x",
+    "echo env; echo 'printenv'",
+    "echo hi # env",
+    "cat <<'E' | wc -l\nenv\nset\nE",
+    "ls -l /proc/self/environ",
+    "timeout 5 ls /proc/self/environ",
+    "grep -rn '/proc/self/environ' packages",
+    "grep -rn -e /proc/self/environ packages",
+    "rg --glob '*.ts' /proc/self/environ packages",
+    "git commit -m '/proc/self/environ'",
+    "cat /proc/self/status",
+    // Built into one RegExp, this pattern took minutes.
+    `cat /proc/self/${"*a".repeat(40)}z`,
+    "cat src/environ",
+    "case x in\n env) ls;;\n a|set) ls;;\nesac",
+    "for x in env set; do echo; done",
+    ["git", "log", "env"],
+  ];
+  it.each(fine.map((c) => [c]))("leaves %j alone, with no card", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome).toBe("allow");
+  });
+
+  it("doesn't take a container's service name for the program", () => {
+    expect(evaluatePermission(exec("docker compose exec app env"), []).rule).not.toBe(ENV_PRINT_RULE);
+  });
+
+  it("covers a command sent without the shell kind, or as the title alone", () => {
+    expect(evaluatePermission({ title: "Show settings", kind: "other", rawInput: { command: "env" } }, [])).toEqual(refused);
+    expect(evaluatePermission({ title: "printenv", kind: "execute", rawInput: null }, [])).toEqual(refused);
+    expect(evaluatePermission({ title: "env", kind: "read", rawInput: { path: "env" } }, []).outcome).toBe("allow");
+  });
+
+  it("names the safe forms in the hint, and those are not refused", () => {
+    for (const safe of ["env | cut -d= -f1", "printenv PATH", "env X=1 program"]) {
+      expect(ENV_PRINT_HINT).toContain(`\`${safe}\``);
+      expect(evaluatePermission(exec(safe), []).outcome, safe).toBe("allow");
+    }
   });
 });

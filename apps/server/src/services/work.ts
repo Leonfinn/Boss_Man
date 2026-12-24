@@ -24,10 +24,11 @@ import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
+import { heldBeforeReviewLine } from "./overlap-hold.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
@@ -38,6 +39,7 @@ import { looksStuck, type StuckFlag } from "./board-stuck.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { SCRUM_MASTER_DUTY } from "./watchdog.js";
 import { checkQueue } from "./check-queue.js";
+import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixTrusted } from "./ceo-check-watch.js";
 import { workingHoursNotes } from "./working-hours-note.js";
 import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
@@ -426,6 +428,20 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const withPr = new Set([...rows.filter((r) => r.t.pullRequestUrl).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.pullRequestUrl)]);
       // BOS-1906: a ticket "Being checked" has no review open on purpose; it is not the owner's until its check has passed.
       const beingChecked = new Set([...rows.filter((r) => r.t.systemState === "review" && r.t.checkHoldAt).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.checkHoldAt)]);
+      // BOS-3884: finished work held before review (same files) has no review open on purpose either; it shows "Held · waits on
+      // BOS-n (same files)" in Review and is nobody's to act on until that merges.
+      const heldBeforeReview = new Map<string, string>();
+      {
+        const marked = [
+          ...rows.filter((r) => r.t.systemState === "review" && r.t.reviewHeldAt && !r.t.checkHoldAt).map((r) => r.t),
+          ...offBoardReview.map((id) => byId.get(id)!).filter((t) => t?.reviewHeldAt && !t?.checkHoldAt),
+        ];
+        const [co] = marked.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
+        for (const t of marked) {
+          const line = await heldBeforeReviewLine(db, t.id, co?.prefix);
+          if (line) heldBeforeReview.set(t.id, line);
+        }
+      }
       // BOS-1910: the watchdog's open flag per ticket is the "Looks stuck" verdict (the same flag that goes to the Scrum Master).
       const flagIds = rows.filter((r) => r.t.systemState !== "done" && r.t.systemState !== "backlog").map((r) => r.t.id);
       const stuckFlags = new Map<string, StuckFlag>();
@@ -465,7 +481,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         const q = await checkQueue(db).status(p.companyId);
         for (const j of [...q.running, ...q.queued]) if (inProgressIds.has(j.ticketId) && j.kind === "pre_review") ownCheck.add(j.ticketId);
       }
-      for (const id of inReviewAny) if (!beingChecked.has(id) && !pendingAny.has(id) && !withPr.has(id) && !signoffWaiting.has(id) && !deps.some((d) => d.blockedTicketId === id && d.blockerDecisionId && signoffs.has(d.blockerDecisionId))) unreviewed.add(id);
+      for (const id of inReviewAny) if (!beingChecked.has(id) && !heldBeforeReview.has(id) && !pendingAny.has(id) && !withPr.has(id) && !signoffWaiting.has(id) && !deps.some((d) => d.blockedTicketId === id && d.blockerDecisionId && signoffs.has(d.blockerDecisionId))) unreviewed.add(id);
       // Who is running on each ticket right now, so a card can show live work. A run counts for a
       // ticket when it is on it, was about it without being on it (a nudge that named it), or a
       // wake's note names it (a review wake can list several tickets in one run). Chat runs don't.
@@ -616,7 +632,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // Only for a ticket in review that isn't the owner's to act on: those are in Your review.
         // A reviewer's hold (BOS-808): passed, but kept from merging on purpose. Its own stage, apart from waiting for a reviewer or merging.
         const hold = t.systemState === "review" ? (holds.get(t.id) ?? null) : null;
-        const reviewStage = t.systemState !== "review" || waitingOnOwner ? null : beingChecked.has(t.id) ? ("checking" as const) : hold ? ("held" as const) : passed.has(t.id) || withPr.has(t.id) || merging.has(t.id) ? ("merging" as const) : ("awaiting_review" as const);
+        const reviewStage = t.systemState !== "review" || waitingOnOwner ? null : beingChecked.has(t.id) ? ("checking" as const) : heldBeforeReview.has(t.id) ? ("held_before_review" as const) : hold ? ("held" as const) : passed.has(t.id) || withPr.has(t.id) || merging.has(t.id) ? ("merging" as const) : ("awaiting_review" as const);
         return { waitingDecisionId, askedId, waitingOnOwner, hold, reviewStage };
       };
       const cards = rows.map(({ t, milestoneTarget }) => {
@@ -629,6 +645,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         waitingOnOwner,
         reviewStage,
         checkLine: reviewStage === "checking" ? (checkLines.get(t.id) ?? "waiting for its check") : null,
+        heldBeforeReview: reviewStage === "held_before_review" ? (heldBeforeReview.get(t.id) ?? null) : null,
         hold,
         mergeNote: reviewStage === "merging" ? mergeNote(t) : null,
         ownerQuestion: askedId ? (questions.get(askedId) ?? "Waiting for your sign-off.") : null,
@@ -637,6 +654,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // The agent re-checking a card this ticket waits on (BOS-1193): the board says so instead of asking the owner to answer it.
         recheckingBy: [...rechecking].find(([cardId]) => deps.some((d) => d.blockedTicketId === t.id && d.blockerDecisionId === cardId))?.[1] ?? null,
         noReviewer: unreviewed.has(t.id),
+        // BOS-4017: its project has no code repo, so there is nothing to merge; the card says "approve", not "merge".
+        ...(!p.repoUrl ? { noRepo: true } : {}),
         build: t.systemState === "review" ? (builds.get(t.id) ?? null) : null,
         reviewWait: waits.get(t.id) ?? null,
         waitingDecisionId,
@@ -763,6 +782,11 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           createdByAgentId: input.createdByAgentId ?? null,
         })
         .returning();
+      if (t!.fixesLive && t!.systemState !== "done") {
+        // work.createTicket is called by owner routes (or managers via admin tools); mark trusted for queue priority.
+        await setLiveFixTrusted(db, t!.id, input.createdByAgentId ? "manager" : "owner", now());
+        if (!t!.noCode) await bookCeoCheckWatch(db, { companyId: p.companyId, ticketId: t!.id, trigger: "fixesLive" }, now());
+      }
       await record(db, { companyId: p.companyId, ticketId: t!.id, kind: "ticket_created", summary: `Created "${t!.title}" in ${t!.systemState}${t!.assigneeAgentId ? ", assigned" : ""}`, at: now() });
       // BOS-2682: joining a released (baselined) feature is only for an exception, and the reason is kept on the ticket.
       if (featureExceptionReason && featureId) await record(db, { companyId: p.companyId, ticketId: t!.id, agentId: input.createdByAgentId ?? null, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, featureId)))[0]?.title ?? featureId}" as an exception: ${featureExceptionReason}`, at: now() });
@@ -1027,6 +1051,17 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         hooks,
         now: at,
       });
+      // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.
+      // work.updateTicket with fixesLive is only reachable from owner routes and manager-only update_ticket, so it is trusted.
+      if (patch.fixesLive !== undefined) {
+        if (updated.fixesLive && !updated.mergeCommit && updated.systemState !== "done") {
+          await setLiveFixTrusted(db, updated.id, patch.byAgentId ? "manager" : "owner", at);
+          if (!updated.noCode) await bookCeoCheckWatch(db, { companyId: updated.companyId, ticketId: updated.id, trigger: "fixesLive" }, at);
+        } else if (!updated.fixesLive) {
+          await clearLiveFixTrusted(db, updated.id);
+          await clearCeoCheckWatch(db, updated.id, "fixesLive");
+        }
+      }
       if (dest) {
         const [from] = await db.select({ name: projects.name }).from(projects).where(eq(projects.id, t.projectId));
         for (const k of kids) {
@@ -1038,7 +1073,17 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (reparent) {
         // The old parent no longer waits on it; the new one does while it is open.
         if (t.parentTicketId) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t.parentTicketId), eq(ticketDependencies.blockerTicketId, t.id)));
-        if (parent && updated!.systemState !== "done") await this.waitOnSubtask(parent, t.id, actor);
+        if (parent && updated!.systemState !== "done") {
+          // BOS-4565: reparenting a check ticket under its own unmerged build must not block the build before merge;
+          // replace any build -> check wait with check -> build (until merged). Only for a build that will get a merge
+          // commit (checkWaitsOnBuildMerge): a noCode or no-repo build never does, so it keeps the sub-task wait.
+          if (updated!.checksTicketId === parent.id && (await checkWaitsOnBuildMerge(db, parent))) {
+            await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, parent.id), eq(ticketDependencies.blockerTicketId, t.id)));
+            await this.addDependency(t.id, { ticketId: parent.id, until: "merged" }, actor);
+          } else {
+            await this.waitOnSubtask(parent, t.id, actor);
+          }
+        }
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "parent", summary: parent ? `Now a sub-task of "${parent.title}"` : "No longer a sub-task", at: now() });
       }
       // BOS-2682: the reason for joining a released (baselined) feature is kept on the ticket.

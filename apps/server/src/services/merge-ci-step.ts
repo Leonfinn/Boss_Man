@@ -3,11 +3,12 @@
 // context as `ctx` and the attempt's setup values as `a`. It sets `a.ci` and returns the CI wait's closures, which
 // landOnce and the merge rounds (merge-rounds.ts) use.
 import { and, eq, gt, inArray, ne } from "drizzle-orm";
-import { fullCheckAtGate, githubCiMode, githubCiNotUsedLine, ticketRef, usesGithubCi, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
+import { fullCheckAtGate, fullCheckAtGateOn, githubCiMode, githubCiNotUsedLine, ticketRef, usesGithubCi, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { CI_PAUSED, CiPublishError, ciAfterGatePassMs, ciStops, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { CI_PAUSED, CiPublishError, cancelRefusalOf, ciAfterGatePassMs, ciStops, createCiStop, publishAndWait as ciPublishAndWait, RERUN_REFUSED, stoppedPushRefusal, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { ciBudgetWaitWords, publishCiBranch } from "./github-write-limiter.js";
 import { describeCiWait, gaveUpReason, readCiWaitBudget, type CiWaitBudget } from "./ci-wait-budget.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
@@ -31,6 +32,8 @@ export type Early = { status: "early"; result: LandOnceResult };
 
 /** BOS-2360: the start of a CiStop's `why` when a merge-train member stopped waiting because a GitHub pass behind it covers it. */
 export const COVERED_WHY = "is covered by";
+/** A CiStop's `why` when the CEO or the owner stopped the merge attempt (cancel_merge). */
+const STOPPED_WHY = "the merge attempt was stopped";
 
 /**
  * BOS-3542: check_results.kind of the row that records a merge giving up on GitHub (capped wait, or the merge copy not found).
@@ -42,8 +45,8 @@ export const CI_GAVE_UP_KIND = "ci_gave_up";
 export const CI_GAVE_UP_WINDOW_MS = 3 * 60 * 60_000;
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
-  const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
+  const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciBudgetWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure } = ctx;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the owner's switch on, a GitHub project's merge also waits for GitHub CI on the exact merge commit.
   // The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only on green.
   // BOS-4325: re-read wait_for_ci live via ciNow() on every merge slot, restack and round (never only once at attempt start),
@@ -82,6 +85,24 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     if (!on) offBecause = "switch";
     return on;
   };
+  /**
+   * BOS-4388: whether the project is on "Before a release only" right now. The attempt's check list was fixed from the setting at
+   * its start; a change to this mode while the merge waits adds the project's full check (merge-rounds.ts).
+   */
+  const fullCheckNow = async (): Promise<string | null> => {
+    // BOS-4389: the setting only counts on a GitHub project; a project on Gitea keeps its stored value but gets no forced full check.
+    if (!fullCheckAtGateOn(gitHost, await projectModeNow())) return null;
+    // The command is read live too: the owner may have set it in the same save as the mode (a transient read error keeps the start's).
+    const [row] = await db.select({ v: projects.deepVerifyCommand }).from(projects).where(eq(projects.id, t.projectId)).catch(() => []);
+    return row?.v?.trim() || deepVerifyCommand || null;
+  };
+  /**
+   * BOS-4388: whether the merge copy this attempt pushed may be deleted after landing. A branch that was pushed is deleted
+   * whatever the project's setting says now (leaving it to the sweep keeps a live branch on GitHub for hours); only the company
+   * switch "Wait for GitHub CI before merging" being off stops it (BOS-4325: zero GitHub writes then). An unreadable switch
+   * counts as off.
+   */
+  const branchCleanupWanted = async (): Promise<boolean> => waitForCi().catch(() => false);
   let projectNoteWritten = false;
   let resolvedCi: CiTarget | null | undefined; // undefined: not yet resolved; null: runner lacks ci-publish
   let lastWaitForCi: boolean | undefined;
@@ -91,7 +112,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       a.ci = null;
       if (!projectNoteWritten) {
         projectNoteWritten = true;
-        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `${githubCiNotUsedLine(mode)} ${fullCheckAtGate(mode) ? (deepVerifyCommand ? "Boss Man's own full check runs instead; GitHub still runs on the default branch after the merge and before a release." : "This project has no full check command, so only its usual check ran: set one under the project's settings, or choose \"Off\". GitHub still runs on the default branch after the merge and before a release.") : "Boss Man's own check decides; GitHub still runs on the default branch after the merge and before a release."}` });
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `${githubCiNotUsedLine(mode)} ${fullCheckAtGate(mode) ? ((await fullCheckNow()) ?"Boss Man's own full check runs instead; GitHub still runs on the default branch after the merge and before a release." : "This project has no full check command, so only its usual check ran: set one under the project's settings, or choose \"Off\". GitHub still runs on the default branch after the merge and before a release.") : "Boss Man's own check decides; GitHub still runs on the default branch after the merge and before a release."}` });
       }
       return null;
     }
@@ -122,7 +143,9 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         await ensureCiIdentityCard(db, t.companyId, ciToken);
         // BOS-2345: with that token granted, the gate's Actions writes (the one flake retry, re-run, cancel) go out with it first.
         // BOS-4238: a refusal of that token as suspended, blocked or revoked is kept as a pause, and GIT_TOKEN never stands in for it.
-        if (ciToken) target = { ...target, actionsToken: ciToken, pause: ciPauseGate(db, t.companyId) };
+        // BOS-4254: the runner pushes the merge copy with that same token, so a refused push is read the same way.
+        // BOS-4241: carry companyId and projectId so Actions writes go through the per-project hourly write limiter.
+        target = { ...target, companyId: t.companyId, projectId: t.projectId, ...(ciToken ? { actionsToken: ciToken, pause: ciPauseGate(db, t.companyId) } : {}) };
         resolvedCi = target;
       }
     }
@@ -162,28 +185,63 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         timing,
         passedTrees: ciPassedTrees,
         // BOS-1664: the runner scans before this push with the owner's list too (a runner without "ci-publish-scan" drops the field).
+        // BOS-4241: pushes go through the one hourly GitHub write limiter; over the cap they wait and report "waiting for GitHub budget, next slot at HH:MM UTC".
         publish: async (commit) => {
           const scanList = await scanListWarning.forScan();
-          ciPushed = true;
-          const tokenName = target.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
+          const ciTokenName = target.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
           const repoName = target.cfg.kind === "github" ? `${target.cfg.owner}/${target.cfg.repo}` : null;
-          if (repoName) await deps.githubRateLimit?.wait(repoName);
+          let budgetAnnouncedAt: number | null = null;
+          if (repoName && deps.githubRateLimit) await whileActive(() => deps.githubRateLimit!.wait(repoName, { signal: stop.signal }));
           try {
-            const res = await ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "publish for CI", phase: "publish", commit, ...(scanList ? { scanList } : {}) }), MERGE_WAIT_MS);
+            const res = await whileActive(() =>
+              publishCiBranch(
+                deps.githubWrites,
+                {
+                  token: ciTokenName,
+                  companyId: t.companyId,
+                  projectId: t.projectId,
+                  repo: repoName ?? undefined,
+                  signal: stop.signal,
+                  onWait: (w) => {
+                    if (w) {
+                      const prev = ciBudgetWaits?.get(ticketId);
+                      ciBudgetWaits?.set(ticketId, { since: prev?.since ?? Date.now(), nextSlotAt: w.nextSlotAt });
+                      void touch().catch(() => undefined);
+                      if (budgetAnnouncedAt !== w.nextSlotAt) {
+                        budgetAnnouncedAt = w.nextSlotAt;
+                        void record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Merge gate: ${ciBudgetWaitWords(w.nextSlotAt)}. Nothing to do; Boss Man pushes for GitHub CI automatically when the slot opens.` }).catch(() => undefined);
+                      }
+                    } else {
+                      ciBudgetWaits?.delete(ticketId);
+                    }
+                  },
+                },
+                (build) => {
+                  ciPushed = true;
+                  return ask<MergeResult>(build, MERGE_WAIT_MS);
+                },
+                { projectId: t.projectId, ticketId, target: defaultBranch, commit, ...(scanList ? { scanList } : {}) },
+              ),
+            );
             if (res.status === "published" && res.hasWorkflows) {
-              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "push", result: "ok" })).catch(() => undefined);
+              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, kind: "push", result: "ok" })).catch(() => undefined);
             }
             return res;
           } catch (err) {
+            // BOS-4254: GitHub refused the second account's push as suspended, blocked or revoked: nothing reached GitHub, so there is
+            // no copy to cancel or delete, and neither call is made with the refused token.
+            if (stoppedPushRefusal(target, err)) ciPushed = false;
             const msg = err instanceof Error ? err.message : String(err);
             if (/couldn't push/i.test(msg)) {
               const result = classifyGitPushError(msg);
-              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "push", result })).catch(() => undefined);
+              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, kind: "push", result })).catch(() => undefined);
               if (result === "rate_limited" && repoName) {
-                await deps.githubRateLimit?.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName, until: parseGitPushRateLimitUntil(msg), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
+                await deps.githubRateLimit?.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, until: parseGitPushRateLimitUntil(msg), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
               }
             }
             throw err;
+          } finally {
+            ciBudgetWaits?.delete(ticketId);
           }
         },
         announce: async (branch) => {
@@ -225,19 +283,20 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         }
         if (o.kind === "stopped") await cancelAbandoned(prep.commit, stop.why);
         if (o.kind === "failed") await ctx.wakeCiWatchers(t, o.kind);
-        // BOS-1749: the branch has done its job on every ending except a pass (the merge deletes it after landing) and a
-        // replacement by a newer push (that push owns the branch now). Best effort; the periodic sweep catches a miss.
-        if (o.kind !== "passed" && o.kind !== "superseded") await dropCiBranch();
+        // BOS-4242: the branch stays after every ending; the next push force-moves it (a "superseded" ending left it to that
+        // push already), and only the throttled sweep (BOS-1749) deletes it once the ticket has merged or gone. Before, a red
+        // CI, a refusal or an error deleted it here, and the next attempt created it again: one create/delete pair per retry.
         return o;
       },
       async (err: Error) => {
         await endCiWait("error");
-        if (!stop.disabled) await dropCiBranch();
+        // BOS-4242: nothing is deleted here; the branch stays for the next push and the throttled sweep, so a failed publish
+        // or a dropped attempt never costs a create/delete pair on GitHub. (BOS-4325: nothing is deleted when the switch is off either.)
         throw err instanceof CiPublishError ? new ReviewError(409, err.message) : err;
       },
     );
   };
-  let ciPushed = false; // a refusal before the push leaves nothing to delete
+  let ciPushed = false; // a refusal before the push leaves no run to cancel
   /**
    * BOS-2301: the gate stopped waiting for GitHub on a copy it pushed (its own check failed, the ticket left review, main
    * moved and the merge was rebuilt, ...). Its run would otherwise go on with nobody waiting, go red and email the owner
@@ -248,18 +307,24 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   const cancelAbandoned = async (commit: string, why: string | undefined) => {
     if (!ciPushed || !deps.gitHosts?.cancelRuns || !resolvedCi) return;
     if (deps.isLeader && !deps.isLeader()) return;
+    // BOS-4471 / BOS-4325: re-read whether GitHub CI is still wanted right before cancelling. Another stop (e.g. the
+    // ticket leaving review, a restack, or its own check failing) can set stop.stopped before the CI watch loop polls
+    // ciWantedNow() and sets stop.disabled; once GitHub CI is turned off (company switch or project setting), stopping
+    // an in-flight wait must still make zero GitHub writes.
+    if (!(await ciWantedNow(false))) return;
     const because = why ? ` (${why})` : "";
     const target = resolvedCi;
-    const cancel = (token: string, tokenName: "GIT_TOKEN" | "GIT_CI_TOKEN"): Promise<CancelAnswer> =>
-      deps.gitHosts!.cancelRuns({ ...target.cfg, tokenName }, token, commit).catch((err: Error) => ({ cancelled: 0, still: null, refused: err.message.slice(0, 200) }));
+    const cancel = (token: string, tokenName: "GIT_CI_TOKEN" | "GIT_TOKEN"): Promise<CancelAnswer> =>
+      deps.gitHosts!.cancelRuns({ ...target.cfg, tokenName }, token, commit, { tokenName, companyId: t.companyId, projectId: t.projectId }).catch((err: Error) => ({ cancelled: 0, still: null, refused: err.message.slice(0, 200) }));
     // BOS-2345: the second account's token first; GIT_TOKEN cancels what it left going. Cancelled counts add up.
     // BOS-4238: not when GitHub refused the second account as suspended, blocked or revoked: then nothing more is asked.
-    const asked = await withActionsToken(target, cancel, (r) => r.still === 0, (r) => (r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.refused ?? "", ...(r.rateLimited ? { rateLimited: true } : {}) } : null));
+    const asked = await withActionsToken(target, cancel, (r) => r.still === 0, cancelRefusalOf, "cancel");
     if (asked.paused) {
       const sha = commit.slice(0, 12);
       await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Stopped waiting for GitHub CI on ${sha}${because}. ${CI_PAUSED}: GitHub refused the second account's token (${asked.paused.said.slice(0, 120)}), so Boss Man didn't cancel its GitHub run and did not use your own token instead. The run goes on and no longer counts: ignore a GitHub email about ${sha}.` });
       return;
     }
+    if (asked.skipped) return; // BOS-4255: only a target that never writes with the owner's token skips; the merge's does not
     const { got: last, first } = asked;
     const got: CancelAnswer = first ? { ...last, cancelled: first.cancelled + last.cancelled } : last;
     if (!got.cancelled && got.still === 0) return;
@@ -271,28 +336,6 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         ? `Stopped waiting for GitHub CI on ${sha}${because} and cancelled its GitHub run${got.cancelled > 1 ? "s" : ""}, so no result comes for a merge copy Boss Man dropped. Nothing to do.`
         : `Stopped waiting for GitHub CI on ${sha}${because}. ${going} and no longer counts: ignore a GitHub email about ${sha}. Couldn't cancel: ${got.refused ?? "no reason given"}`;
     await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary });
-  };
-  const dropCiBranch = async () => {
-    if (!ciPushed) return;
-    ciPushed = false;
-    const tokenName = resolvedCi?.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
-    const repoName = resolvedCi?.cfg.kind === "github" ? `${resolvedCi.cfg.owner}/${resolvedCi.cfg.repo}` : null;
-    if (repoName) await deps.githubRateLimit?.wait(repoName).catch(() => undefined);
-    try {
-      const res = await ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "unpublish", phase: "unpublish" }), MERGE_WAIT_MS);
-      if (res.status === "unpublished") {
-        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: "ok" })).catch(() => undefined);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/couldn't delete/i.test(msg)) {
-        const result = classifyGitPushError(msg);
-        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result })).catch(() => undefined);
-        if (result === "rate_limited" && repoName) {
-          await deps.githubRateLimit?.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName, until: parseGitPushRateLimitUntil(msg), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
-        }
-      }
-    }
   };
   // Other tickets in this project that waited on an open CI card: CI can be read again, so start them.
   const startCiWaiters = () => {
@@ -425,6 +468,18 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       recent: flakeCounts,
     });
     if (d.act === "bounce") return { retry: false, why: d.why };
+    // BOS-4223: cancel_merge ends the re-run job too (stopMergeChecks), and this can read that before alongsideCi's watcher sees
+    // the stop. A stopped attempt is not a failed re-run: say so on `stop`, so publishAndWait returns "stopped" and the ticket
+    // stays in review. The stop is recorded before the job is cancelled, so the record is always there to read.
+    const attemptStopped = async () => {
+      if (!(await stopped())) return false;
+      stop.why ??= STOPPED_WHY;
+      stop.stopped = true;
+      return true;
+    };
+    const ended: FlakeAnswer = { retry: false, why: STOPPED_WHY };
+    // Before anything is queued or asked of GitHub: a stop that came earlier found no re-run job to cancel.
+    if (await attemptStopped()) return ended;
     // BOS-2082: a slow GitHub machine: nothing to re-run here; GitHub's retry of the failed jobs gets a fresh machine.
     if (d.act === "retry_slow") return { retry: true, files: [], slow: d.jobs };
     const files = d.files;
@@ -448,6 +503,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       if (!row) return { retry: false, why: "the re-run at Boss Man's gate disappeared from the check queue" };
       cur = row;
     }
+    if (await attemptStopped()) return ended;
     if (cur.state === "passed") return { retry: true, files };
     const tail = cur.logTail ?? "";
     // BOS-2758: the repo's own rule says the branch touches a shell test that failed: the failure is the branch's.
@@ -764,7 +820,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   // to cost a push whose run was then thrown away. A stop meanwhile (the refresh, a failure, the ticket leaving) pushes nothing.
   const alongsideCi = async <O extends object>(prep: { commit: string; tree: string; targetSha: string }, own: (stop: CiStop) => Promise<O | null>, started?: { started: boolean }): Promise<O | Early | null> => {
     if (!(await ciNow())) return own({ stopped: false });
-    const ciStop: CiStop = { stopped: false };
+    const ciStop = createCiStop();
     const ownStop: CiStop = {
       stopped: false,
       get undecided() {
@@ -809,7 +865,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
         if (ciEnded || ciStop.stopped) return;
         if (await leftReview().catch(() => false)) {
-          ciStop.why ??= (await inReview().catch(() => true)) ? "the merge attempt was stopped" : "the ticket left review";
+          ciStop.why ??= (await inReview().catch(() => true)) ? STOPPED_WHY : "the ticket left review";
           ciStop.stopped = true;
           return;
         }
@@ -890,7 +946,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   }
   return null;
   };
-  return { ciNow, ciWantedNow, hasPushedCi: () => ciPushed, dropCiBranch, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
+  return { ciNow, ciWantedNow, fullCheckNow, branchCleanupWanted, hasPushedCi: () => ciPushed, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
 }
 
 export type CiStepParts = Awaited<ReturnType<typeof ciStep>>;

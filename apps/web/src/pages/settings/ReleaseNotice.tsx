@@ -3,7 +3,52 @@ import { api } from "../../api";
 import { usePoll } from "../../hooks";
 import { useAction } from "./shared";
 
-export type UpdaterProgress = { stage: string; version: string | null; error: { code: string; message: string } | null; report: { level: "info" | "problem"; text: string; acknowledged: boolean } | null };
+export type UpdaterWatchIncident = {
+  id: string;
+  startedAt: string;
+  recoveredAt: string | null;
+  cause: string;
+  action: string;
+  outcome: string;
+  paged: boolean;
+  alertUndelivered: boolean;
+  evidenceFile: string | null;
+};
+
+export type UpdaterWatchStatus = {
+  version: 1;
+  enabled: boolean;
+  checkedAt: string | null;
+  state: "healthy" | "degraded" | "down" | "paused";
+  consecutiveFails: number;
+  alertChannel: "ntfy_local" | "ntfy_url" | "webhook" | "none";
+  heartbeatConfigured: boolean;
+  downSince: string | null;
+  pausedUntil: string | null;
+  lastIncident: UpdaterWatchIncident | null;
+};
+
+export type UpdaterProgress = {
+  stage: string;
+  version: string | null;
+  error: { code: string; message: string } | null;
+  report: { level: "info" | "problem"; text: string; acknowledged: boolean } | null;
+  watch?: UpdaterWatchStatus | null;
+};
+
+export function watchStateWords(w: UpdaterWatchStatus): string {
+  if (!w.enabled || w.state === "paused") return "Off (WATCH_ENABLED=0)";
+  if (w.state === "healthy") return "Active (server answering)";
+  if (w.state === "down") return "Server down";
+  return "Standing aside or retrying";
+}
+
+export function watchAlertWords(channel: UpdaterWatchStatus["alertChannel"]): string {
+  if (channel === "ntfy_local") return "Connected (bundled ntfy)";
+  if (channel === "ntfy_url") return "Connected (ntfy)";
+  if (channel === "webhook") return "Connected (webhook)";
+  return "Not set up (set up ntfy in Settings → Notifications)";
+}
 
 export type ReleaseWatchView =
   | { active: false }
@@ -70,9 +115,10 @@ export function ReleaseNotice() {
 export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v: Extract<ReleaseWatchView, { active: true }>; busy: boolean; set: (patch: { enabled?: boolean; ntfy?: boolean }) => void; install?: (version: string) => void; dismiss?: () => void; extra?: ReactNode }) {
   const act = { busy, view: extra };
   const up = v.install?.updater ?? null;
+  const watch = up?.watch ?? null;
   const running = !!up && RUNNING.has(up.stage);
-  // What the updater last did, until it is read: a finished install, a roll-back or a failure.
-  const finished = up && !running && up.stage !== "idle" && (up.report || up.error) && !(up.report?.acknowledged ?? false) ? up : null;
+  // What the updater last did, until it is read: a finished install, a roll-back, a failure, or an unread notice left while idle (BOS-4610).
+  const finished = up && !running && (up.report || up.error) && !(up.report?.acknowledged ?? false) ? up : null;
   return (
     <div data-testid="release-notice" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {v.available ? (
@@ -128,6 +174,35 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
           <input type="checkbox" checked={v.ntfy} disabled={act.busy} onChange={(e) => set({ ntfy: e.target.checked })} />
           Also send it to my phone
         </label>
+      )}
+      {watch && (
+        <div
+          data-testid="updater-watch"
+          style={{
+            borderTop: "1px solid var(--border, rgba(128,128,128,0.2))",
+            paddingTop: 10,
+            marginTop: 4,
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+            fontSize: 14,
+          }}
+        >
+          <p style={{ margin: 0 }}>
+            <strong>Server watch:</strong> {watchStateWords(watch)}
+          </p>
+          <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+            <strong>Phone alerts:</strong> {watchAlertWords(watch.alertChannel)}
+          </p>
+          <p className="muted" style={{ margin: 0, fontSize: 13 }} data-testid="updater-watch-heartbeat">
+            <strong>Outside heartbeat:</strong> {watch.heartbeatConfigured ? "Set" : "Not set"}
+          </p>
+          <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+            {watch.heartbeatConfigured
+              ? "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat — your outside heartbeat is set."
+              : "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. To add one, set HEARTBEAT_URL in images.env and re-run the start command (installs made before this release must download the newer docker-compose.images.yml from the release page first)."}
+          </p>
+        </div>
       )}
       {act.view}
     </div>

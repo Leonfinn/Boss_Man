@@ -1,7 +1,7 @@
 {
   "name": "boss-man",
   "private": true,
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "packageManager": "pnpm@10.28.0",
   "engines": {
     "node": ">=22.12"
@@ -17,7 +17,7 @@
   },
   "pnpm": {
     "overrides": {
-      "hono@<4.13.16": "4.13.16",
+      "hono@<4.13.26": "4.13.26",
       "@hono/node-server@<2.1.6": "2.1.6",
       "body-parser@<2.4.0": "2.4.0",
       "fast-uri@<3.1.9": "3.1.9",

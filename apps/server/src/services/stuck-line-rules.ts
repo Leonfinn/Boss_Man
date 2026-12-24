@@ -10,10 +10,10 @@
  *    ledger's `found`, which keeps one card per key. Their `met` is only a stub for the closer: the card closes by its own
  *    `clearWhen`, so nothing reads `met` for them except the guard test, which expects a truthy answer on a stray row.
  */
-import { and, desc, eq, gt, gte, inArray, isNotNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { ticketRef } from "@boss-man/shared";
-import { activity, checkJobs, companies, decisions, projects, reviewHolds, reviewHoldWaits, tickets } from "../db/schema.js";
+import { activity, checkJobs, companies, decisions, projects, reviewHolds, reviewHoldWaits, settings, tickets } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import { CI_WAIT_CEILING_MS } from "./ci-wait-budget.js";
@@ -21,8 +21,9 @@ import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 import { infraEngineer } from "./stuck-fixers.js";
 import { QUICK_CEILING_MIN } from "./check-queue.js";
 import { softHold } from "./deploy-wait-hold.js";
+import { MAINTENANCE_KEY, type HoldKind } from "./maintenance.js";
 import { MERGE_LINE_KIND, lastLandingAt, openCiWaits, openCiWaitSince, passedCheckWaitingToLand, seatAheadStillWorking } from "./merge-line.js";
-import { queueGrowthOverReason } from "./queue-growth.js";
+import { overdueQuickChecks, queueGrowthOverReason } from "./queue-growth.js";
 import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 import { activeWaits, blocksClass, readUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 
@@ -184,9 +185,21 @@ async function ticketTitle(db: Db, id: string): Promise<string> {
   return t ? `"${t.title}"` : "a ticket";
 }
 
-/** Why new checks are paused on purpose now (a server update's hold, or the project's main red), or null. Read from stored rows only. */
+/**
+ * BOS-3992: whether a runner update or wrap-up hold is stopping new merge/quick/full checks right now. `WAIT_RULES` marks every
+ * maintenance hold kind (runner building, drain, owner-force, wrap-up) as blocking "merge-check", but this file imports no runtime
+ * code from the ledger; it reads the same `maintenance` row the update writes. Any live hold stops checks, so any `since` counts.
+ */
+export async function maintenanceHoldOn(db: Db): Promise<boolean> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MAINTENANCE_KEY));
+  const hold = row?.value as { kind?: HoldKind; since?: string } | undefined;
+  return !!hold?.since;
+}
+
+/** Why new checks are paused on purpose now (a server or runner update hold, or the project's main red), or null. Read from stored rows only. */
 export async function lineIsPaused(db: Db, projectId: string | null, now: Date): Promise<string | null> {
   if ((await softHold(db, now)).on) return "new checks are paused for a server update";
+  if (await maintenanceHoldOn(db)) return "new checks are paused for a runner update or wrap-up";
   if (projectId) {
     const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, projectId));
     if (p?.s === "red") return "main is red, so merges wait for its fix";
@@ -565,17 +578,14 @@ export async function lineClearReason(
     case "quickChecksWithinCeiling": {
       const waits = await (deps.updateWaits ? deps.updateWaits() : activeWaits(db));
       if (waits.some((w) => blocksClass(w.kind, "quick-check-runner"))) return "quick checks are held for an update";
-      const cutoff = new Date(now.getTime() - QUICK_CEILING_MIN * 60_000);
       const quickFloor = await readUpdateHoldFloor(db, "quick-check-runner");
+      // BOS-4463: overdueQuickChecks excludes a background-lane check's lane-age deferral, matching quick-check-overdue.
+      if ((await overdueQuickChecks(db, c.companyId, now, quickFloor)).length) return null;
+      const cutoff = new Date(now.getTime() - QUICK_CEILING_MIN * 60_000);
       if (quickFloor && quickFloor.getTime() >= cutoff.getTime()) {
         return `no queued quick check has waited past ${QUICK_CEILING_MIN} minutes since the update hold ended`;
       }
-      const [over] = await db
-        .select({ id: checkJobs.id })
-        .from(checkJobs)
-        .where(and(eq(checkJobs.companyId, c.companyId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "pre_review"), lt(checkJobs.queuedAt, cutoff)))
-        .limit(1);
-      return over ? null : `no queued quick check has waited past ${QUICK_CEILING_MIN} minutes`;
+      return `no queued quick check has waited past ${QUICK_CEILING_MIN} minutes`;
     }
   }
 }

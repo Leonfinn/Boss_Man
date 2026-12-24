@@ -26,7 +26,7 @@ export const OWNER_CONTROLS = {
     "Edit", "Edit shortcuts",
     // BOS-3365: the update banner's fold button on a phone.
     "More", "Less",
-    "Switch company", "Create", "Creating", "New company", "Close menu", "Menu …", "Log out", "Keyboard shortcuts",
+    "Switch company", "Create company", "Creating", "New company", "No purpose for now", "Close menu", "Menu …", "Log out", "Keyboard shortcuts",
     "Save", "Saving", "Saved", "Attach file", "Attaching", "Try again", "OK", "Cancel",
     // The error line a page shows when its first load fails (Features, Chat).
     "Retry",
@@ -108,6 +108,10 @@ export const OWNER_CONTROLS = {
     "Select", "Done selecting", "Backlog", "Ready", "Blocked", "Assign", "Priority 1 on", "Priority 1 off", "Clear",
     // The toolbar's CSV of the tickets shown (BOS-2258).
     "Download CSV",
+    // BOS-3864: a new company's first screen (the board) shows the purpose prompt, what pays for the CEO (the same
+    // funding step and starter-team card Setup uses) and the way past each, so the same buttons and fields appear here too.
+    "Hire the starter team", "Hiring", "Skip for now", "Continue to create your first project", "Do this later",
+    "Go back to the connect step", "Edit", "Delete", "Add funding source",
   ],
   Ticket: [
     // BOS-3263: a regular job's schedule panel.
@@ -145,8 +149,9 @@ export const OWNER_CONTROLS = {
   Config: ["Re-detect", "Refresh brief", "Write brief", "Archive", "Unarchive"],
   // Each project is a collapsed row; "Edit settings" opens its form and "Hide settings" folds it away (BOS-1876).
   // "Download CSV" saves the active projects' figures in the chosen sort (BOS-2502).
-  // "Refresh" reloads the one-time cost correction's read-only figures (BOS-3415).
-  Projects: ["Open …", "Unarchive", "Saving", "Re-detect", "Check now", "Edit settings", "Hide settings", "Download CSV", "Refresh"],
+  // "Refresh" reloads the one-time cost correction's read-only figures (BOS-3415); it says "Refreshing" while it does (BOS-4489).
+  // "Archive" is the same section the Config tab shows, now inside the open row (BOS-4302).
+  Projects: ["Open …", "Archive", "Unarchive", "Saving", "Re-detect", "Check now", "Edit settings", "Hide settings", "Download CSV", "Refresh", "Refreshing"],
   // "Copy link" in the header says "Copied" for a moment after a copy (BOS-2233).
   Run: ["Send after this turn", "Interrupt and send", "Stop run", "Copy link", "Copied", "Download", "Preparing", "Previous", "Next"],
   // The Runs page's emergency stop: every run going now, in every company (BOS-837).
@@ -319,7 +324,7 @@ export const OWNER_FIELDS = {
     "Git token", "Name",
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
     "Reviews for this project", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
-    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also",
+    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also", "GitHub writes per hour (CI token)",
   ],
   Decisions: [
     "Harness", "Provider", "Model", "Paid from", "What went wrong (if a step failed)", "Note for", "Paste your output here for",
@@ -347,6 +352,8 @@ export const OWNER_FIELDS = {
     "Column name", "Title", "What problem does it solve, and for whom", "Description",
     "Done when (one acceptance criterion per line)", "Objective or milestone", "Ask the CEO to plan it", "Part of feature",
     "Assign to", "Risk", "Project", "Assigned to", "Feature", "Cap per month (USD)", "At the limit",
+    // BOS-3864: the first screen's funding step reuses the setup guide's funding panel.
+    "The CEO", "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
   ],
   Ticket: [
     "Filter", "Undone only", "To", "Feature", "Milestone", "Make it wait on", "Acceptance criteria, one per line",
@@ -362,11 +369,11 @@ export const OWNER_FIELDS = {
   // The project settings (ProjectRow): on a project's Config tab and, for every project, on the Projects page.
   Config: [
     "Reviews for this project", "Name", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
-    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also",
+    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also", "GitHub writes per hour (CI token)",
   ],
   Projects: [
     "Reviews for this project", "Name", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
-    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also",
+    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also", "GitHub writes per hour (CI token)",
     // The GitHub feedback watcher panel (BOS-1393).
     "Watch this repo", "GitHub repo (owner/name)", "Check every (minutes, at least 15)", "Issues", "Discussions",
     "Skip posts by these GitHub logins (yours, Boss Man's account)",
@@ -489,7 +496,8 @@ export const OWNER_FIELDS = {
   ],
   Funding: [
     // "I have top-up credit" is the same setting on a Synthetic plan's card (BOS-934).
-    "Hold routine work at (80–100)", "I have extra usage", "I have top-up credit", "Can trigger the hold",
+    // BOS-4144 (design BOS-4131 4.2): the "Can trigger the hold:" prefix on each checkbox goes, since its legend says it.
+    "Hold routine work at (80–100)", "I have extra usage", "I have top-up credit",
     "Order (1 is used first; leave empty to keep this account out of the list)", "Login for this account",
     // Adding or editing a funding source (BOS-1019: it lives here, not on a separate tab).
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
@@ -546,4 +554,12 @@ export const OWNER_SECTIONS = {
   "Import and export": ["Import a company"],
   Account: ["Change password", "Keyboard shortcuts", "Sign out other devices"],
   Budget: ["Cap", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],
+  // BOS-3680: the Projects page (a menu entry, not a tab), its Edit settings row form, a project's Kanban columns
+  // and its Config tab. A path under any of them may name only these, a button or a field (and, under Projects, a
+  // project). A project's Kanban columns can be renamed by the owner, so the Kanban tab accepts any lane name and
+  // this list keeps the headings the Board ships with ("In review" is how the default review column is shown).
+  Projects: ["New project", "Projects", "Archived"],
+  "Projects → Edit settings": ["Cost correction", "GitHub feedback watcher", "Archive this project", "Archived"],
+  Kanban: ["Backlog", "Ready", "In progress", "Blocked", "Watching", "In review", "Review", "Being checked", "Approved, merging", "Approved", "Passed, held", "Parked until", "Done", "Your review"],
+  Config: ["Project brief", "Archive this project", "Archived"],
 } as const satisfies Record<string, readonly string[]>;

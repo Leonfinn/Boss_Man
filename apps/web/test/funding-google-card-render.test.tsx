@@ -55,11 +55,18 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 const base: FundingSource = { id: "11111111-2222-4333-8444-555555555555", name: "Google AI Pro", kind: "subscription", provider: "google", monthlyGrantMicros: null, signinCheckedAt: "2026-12-03T18:40:00Z" };
 const waiting = renderToStaticMarkup(<GoogleAccount source={{ ...base, signinState: "signed_out" }} startLink={{ url: "https://accounts.google.com/o/oauth2/v2/auth?state=made-up", expiresAt: "2026-12-03T19:00:00Z" }} />);
 const signedIn = renderToStaticMarkup(<GoogleAccount source={{ ...base, id: "22222222-2222-4333-8444-555555555555", signinState: "signed_in" }} />);
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card source-card" data-state="waiting">${waiting}</section><section class="card source-card" data-state="signed-in">${signedIn}</section></main></body></html>`;
+// BOS-4616: signed in, but the runner isn't starting Google's tool. The longest reason the runner sends.
+const STOP = "Google agents are waiting because Boss Man couldn't confirm that Google's agy tool 1.5.24 keeps other programs on this machine away from its sign-in: it stopped before its local ports could be checked. It is checked again within 10 minutes. Other agents are not affected.";
+const stopped = renderToStaticMarkup(<GoogleAccount source={{ ...base, id: "33333333-2222-4333-8444-555555555555", signinState: "signed_in", signinStopReason: STOP }} />);
+const neverRead = renderToStaticMarkup(<GoogleAccount source={{ ...base, id: "44444444-2222-4333-8444-555555555555", signinState: "unknown", signinStopReason: STOP }} />);
+const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card source-card" data-state="waiting">${waiting}</section><section class="card source-card" data-state="signed-in">${signedIn}</section><section class="card source-card" data-state="stopped">${stopped}</section><section class="card source-card" data-state="never-read">${neverRead}</section></main></body></html>`;
 
 const read = () =>
   [...document.querySelectorAll("section.source-card")].map((card) => {
     const el = card as HTMLElement;
+    // BOS-4144: Google's terms fold under "About this sign-in", closed once signed in, so open folds before reading the
+    // card's text and measuring (an opened fold only adds width, so the fit check still holds).
+    for (const d of el.querySelectorAll("details")) (d as HTMLDetailsElement).open = true;
     const box = el.getBoundingClientRect();
     const inside = (n: Element) => {
       const r = n.getBoundingClientRect();
@@ -91,7 +98,8 @@ describe.skipIf(!browser)("the Google subscription card in a real browser (BOS-3
       const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await page.setContent(html, { waitUntil: "load" });
-        const [wait, done] = (await page.evaluate(read)) as [ReturnType<typeof read>[0], ReturnType<typeof read>[0]];
+        const cards = await page.evaluate(read);
+        const [wait, done, stop, unread] = ["waiting", "signed-in", "stopped", "never-read"].map((s) => cards.find((c) => c.state === s)!) as [(typeof cards)[0], (typeof cards)[0], (typeof cards)[0], (typeof cards)[0]];
 
         expect(wait.text).toContain("Not signed in: Google agents are waiting");
         expect(wait.text).toContain("Open Google's sign-in page on any device");
@@ -113,8 +121,19 @@ describe.skipIf(!browser)("the Google subscription card in a real browser (BOS-3
         expect(done.text).toContain("Signed in on the runner");
         expect(done.buttons).toEqual(["Sign in to Google", "Sign out of Google", "Check now"]);
         expect(done.inputWidth).toBeNull();
+        expect(done.text).not.toContain("Signing in again doesn't help");
 
-        for (const c of [wait, done]) {
+        // BOS-4616: the runner's reason in full, no talk of a sign-in that would help, and Sign out still there.
+        for (const c of [stop, unread]) {
+          expect(c.text).toContain(STOP);
+          expect(c.text).toContain("Signing in again doesn't help.");
+          expect(c.text).not.toMatch(/couldn't read Google's answer|Not signed in/);
+        }
+        expect(stop.text).toContain("Signed in on the runner");
+        expect(stop.buttons).toContain("Sign out of Google");
+        expect(unread.text).toContain("Sign-in not checked");
+
+        for (const c of [wait, done, stop, unread]) {
           expect(c.allInside, c.state).toBe(true);
           expect(c.overflow, c.state).toBeLessThanOrEqual(1);
           expect(c.text).not.toMatch(/\$0\.00/);

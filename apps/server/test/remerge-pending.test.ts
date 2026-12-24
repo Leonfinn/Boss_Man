@@ -13,6 +13,7 @@ import { APPROVE_MERGE } from "../src/services/decisions.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
 import { REMERGE_PENDING_MS, endRemergePending, holdsSameFilesPlace, markRemergePending } from "../src/services/remerge-pending.js";
+import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -26,6 +27,8 @@ async function setup() {
   const dev = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Dev" })).json() as { id: string };
   const other = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Other" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
+  // BOS-4470: only a real clash holds; here every shared file really clashes (the stand-in runner's trial merge).
+  await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
   return { ...built, db, close, co, dev, other, project };
 }
 
@@ -81,7 +84,7 @@ async function signedOffAhead() {
   await approve(a.id);
   const b = await mk("Funding page wording");
   await ctx.scheduler.onTicketReview(b.id, null);
-  expect((await row(b.id)).systemState).toBe("blocked");
+  expect(await row(b.id)).toMatchObject({ systemState: "review", reviewHeldAt: expect.any(Date) });
   return { a, b };
 }
 
@@ -94,14 +97,15 @@ describe("a priority ticket sent back only for a clash keeps its place (BOS-3889
 
     expect(await release(new Date())).toBe(0);
     expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(await row(b.id)).toMatchObject({ systemState: "review", reviewHeldAt: expect.any(Date) });
 
     const c = await mk("Funding source icon");
     await ctx.scheduler.onTicketReview(c.id, null);
-    expect((await row(c.id)).systemState).toBe("blocked");
+    expect(await row(c.id)).toMatchObject({ systemState: "review", reviewHeldAt: expect.any(Date) });
     expect((await deps(c.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
     const [note] = await notes(c.id);
-    expect(note).toContain(`Held before review: ${ref(a.number)} "Gemini funding" is ahead in the merge line (it was sent back only to fix a clash with main and keeps its place)`);
+    expect(note).toContain(`Held before review: this branch's changes clash with ${ref(a.number)} "Gemini funding" in `);
+    expect(note).toContain(`${ref(a.number)} is ahead in the merge queue (it was sent back only to fix a clash with main and keeps its place)`);
   });
 
   it("urgent or fixesLive count too, and a migration journal clash is a clash", async () => {
@@ -258,7 +262,7 @@ describe("a yield link never outlives its reason (BOS-3889, infra review round 1
     const { a, d } = await yieldedBehindClash();
     const b = await mk("Funding page wording");
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(await row(b.id)).toMatchObject({ systemState: "review", reviewHeldAt: expect.any(Date) });
     const told: string[] = [];
     const tell = async (_c: string, note: string) => void told.push(note);
     const back = later(10 * 3_600_000);
@@ -279,7 +283,7 @@ describe("a restart partway through the wait (BOS-3889, BOS-3955)", () => {
     const { a, d } = await yieldedBehindClash();
     const b = await mk("Funding page wording");
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(await row(b.id)).toMatchObject({ systemState: "review", reviewHeldAt: expect.any(Date) });
     const told: string[] = [];
     const tell = async (_c: string, note: string) => void told.push(note);
     expect(await endRemergePending(ctx.db, tell, () => later(3_600_000))).toBe(0);
@@ -289,6 +293,7 @@ describe("a restart partway through the wait (BOS-3889, BOS-3955)", () => {
     await ctx.app.close();
     const rebuilt = await buildApp({ db: ctx.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
     ctx = { ...ctx, ...rebuilt, db: ctx.db };
+    await fakeTrialRunner(ctx.db, ctx.co.company.id, clashOnSharedFiles(ctx.db), rebuilt.runners as never);
     vi.resetModules();
     const fresh = (await import("../src/services/remerge-pending.js")) as typeof import("../src/services/remerge-pending.js");
     const freshHold = (await import("../src/services/overlap-hold.js")) as typeof import("../src/services/overlap-hold.js");

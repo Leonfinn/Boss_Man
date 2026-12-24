@@ -274,6 +274,33 @@ describe.skipIf(!live)("fence, live", () => {
     }
   });
 
+  // BOS-4616: the token of agy's local server is in agy's environment only, and agy is itself fenced. Another run's command
+  // (its own fence) must not be able to read it. A run's own commands are inside agy's fence, and can (BOS-4549).
+  it("can't read the environment of a process in another run's fence", async () => {
+    const start = (inside: string, script: string, env: NodeJS.ProcessEnv) => {
+      const tmp = path.join(inside, ".tmp");
+      mkdirSync(tmp, { recursive: true });
+      const cmd = fencedCommand(fenceProfile({ cwd: inside, home: inside, tmp }), "/bin/sh", ["-c", script]);
+      return spawn(cmd.bin, cmd.args, { cwd: inside, env: { PATH: process.env.PATH, HOME: inside, TMPDIR: tmp, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+    };
+    const needle = "other-run-dummy-token";
+    // `read` is part of the shell, so the fenced shell itself waits, holding the variable, until its input closes.
+    const other = start(mkdtempSync(path.join(tmpdir(), "bm-fence-")), "echo up; read x", { ANTIGRAVITY_SERVER_CSRF_TOKEN: needle });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        other.stdout.once("data", () => resolve());
+        other.once("exit", () => reject(new Error("the other run's process ended early")));
+      });
+      const file = `/proc/${other.pid}/environ`;
+      expect(readFileSync(file, "utf8")).toContain(needle); // the control: it is there, for a reader outside the fences
+      const r = fenced(mkdtempSync(path.join(tmpdir(), "bm-fence-")), `cat ${file} || echo REFUSED`);
+      expect(r.stdout).not.toContain(needle);
+      expect(r.stdout).toContain("REFUSED");
+    } finally {
+      other.kill();
+    }
+  });
+
   it.skipIf(abi < 6)("can't signal the runner or another session", () => {
     const sibling = spawn("sleep", ["30"], { stdio: "ignore" });
     try {

@@ -38,26 +38,31 @@ reads:
 
 ## #/board
 sections: 
+  - Approve your starter team
   - Being checked
   - Cap
-  - Costliest tasks
   - Filter tasks
+  - Funding sources
   - Month by month
   - On your subscriptions
   - Parked until
   - Passed, held
   - Pay-as-you-go spend
+  - Pick what this company is for
   - Project brief
-  - Tokens
   - Watching
+  - What pays for the CEO
   - Your review
+  - Your starter team
 reads: 
   - /api/companies/:id/features
   - /api/companies/:id/merge-queue
   - /api/companies/:id/objectives
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
+  - /api/companies/:id/starter-team
   - /api/companies/:id/watchdog
+  - /api/funding-sources
   - /api/projects/:id/board
   - /api/projects/:id/brief
   - /api/projects/:id/spend
@@ -261,12 +266,10 @@ sections:
   - Cap
   - Caps for companies
   - Caps per project
-  - Costliest tasks
   - Funding sources
   - Month by month
   - On your subscriptions
   - Pay-as-you-go spend
-  - Tokens
 reads: 
   - /api/budgets
   - /api/companies/:id/projects

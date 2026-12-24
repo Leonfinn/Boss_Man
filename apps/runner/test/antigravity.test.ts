@@ -1,13 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Antigravity, type AgyReading } from "../src/antigravity.js";
 import type { AgyPin } from "../src/agy-pin.js";
 import { antigravityServers } from "../src/session-manager.js";
+import { agyInMode } from "./agy-modes.js";
 
 // BOS-3379: Google's agy on the runner, with a stand-in agy (test/fake-agy.mjs) that speaks what real agy 1.5.23 does.
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-agy.mjs");
@@ -59,6 +60,16 @@ describe("installing the pinned agy", () => {
     // A second install downloads nothing.
     await a.install();
     expect(urls).toHaveLength(1);
+  });
+
+  // BOS-3995: an install after hello tells the runner so it can send its tool versions again.
+  it("calls onInstalled with the pinned version once the binary is in place", async () => {
+    const tar = archive();
+    const versions: string[] = [];
+    const a = new Antigravity({ root: path.join(dir, "antigravity"), emit: () => {}, platform: "linux-x64", pin: pinFor(createHash("sha512").update(tar).digest("hex")), download: async () => tar, onInstalled: (v) => versions.push(v) });
+    expect(versions).toEqual([]);
+    await a.install();
+    expect(versions).toEqual(["9.9.9"]);
   });
 
   // Freddy's round 3 note: a stalled download held the install forever, so every later Sign in waited on it until a restart.
@@ -232,6 +243,157 @@ describe("the usage reading", () => {
     while (!readings.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
     a.stopTimer();
     expect(readings).toHaveLength(1);
+  });
+});
+
+// BOS-4616: no agy with the owner's sign-in starts until this program file was seen to keep other programs out of its local server.
+describe("the check of agy's local server before every start", () => {
+  const checks = () => logs.filter((l) => l.includes("local server check"));
+  const lines = (a: Antigravity) => report(a).split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+  const signedIn = (a: Antigravity) => {
+    mkdirSync(a.store(), { recursive: true });
+    writeFileSync(path.join(a.store(), "signed-in"), "x");
+  };
+
+  it("gives sign-in, usage, model list and sign-out each a token of its own, after one check", async () => {
+    const a = make({ binOverride: agyInMode(dir, "enforces") });
+    await a.startSignIn();
+    await a.submitCode(CODE);
+    await a.probeModels();
+    await a.signOut();
+    const hashes = lines(a).flatMap((l) => ("tokenHash" in l ? [l.tokenHash] : []));
+    expect(hashes.length).toBeGreaterThanOrEqual(5); // login, usage, models, logout, usage
+    expect(hashes).not.toContain(null);
+    expect(new Set(hashes).size).toBe(hashes.length);
+    expect(checks()).toEqual([expect.stringMatching(/: enforced$/)]);
+  });
+
+  it("starts nothing on an agy that ignores the token, and says why; signing out still works", async () => {
+    const a = make({ binOverride: agyInMode(dir, "ignores") });
+    signedIn(a);
+    await expect(a.startSignIn()).rejects.toThrow(/^The Google sign-in didn't start because .* no longer keeps other programs on this machine away/);
+    await expect(a.probeModels()).rejects.toThrow(/^Google's model list wasn't read because/);
+    const r = await a.read();
+    // The server gets the reason whole, as its own thing, from the first refused start on (one reading for several refusals).
+    expect(r).toMatchObject({ signedIn: "unknown", windows: [], stopped: { sure: true, reason: expect.stringMatching(/^Google agents are waiting because .*Other agents are not affected\.$/) } });
+    expect(readings.map((x) => x.stopped?.sure)).toEqual([true, true]); // the sign-in's and this one; none for the model list
+    expect(lines(a)).toEqual([]); // no agy was started in the owner's agy home
+    expect(checks()).toHaveLength(1); // remembered: the same program is not asked again
+    expect(await a.signOut()).toEqual({ signedIn: false });
+    expect(existsSync(path.join(a.store(), "signed-in"))).toBe(false);
+    expect(readings.at(-1)).toMatchObject({ signedIn: false, ownerSignedOut: true });
+  });
+
+  it("checks again after a restart and when the program file changes under the same path", async () => {
+    const binOverride = agyInMode(dir, "enforces");
+    const a = make({ binOverride });
+    expect(await a.blocked("x")).toBeNull();
+    agyInMode(dir, "ignores"); // same path, same pinned version, other content
+    expect(await a.blocked("x")).toMatch(/no longer keeps/);
+    expect(checks()).toHaveLength(2);
+    agyInMode(dir, "enforces");
+    expect(await make({ binOverride }).blocked("x")).toBeNull(); // a new runner process remembers nothing
+    expect(checks()).toHaveLength(3);
+  });
+
+  it("never remembers a 'couldn't tell': the next start asks again and recovers", async () => {
+    // One program file throughout, which reads how to behave at each start.
+    const how = path.join(dir, "how.txt");
+    const bin = path.join(dir, "agy-varies.mjs");
+    writeFileSync(bin, `#!${process.execPath}\nimport { readFileSync } from "node:fs";\nprocess.env.FAKE_AGY_SERVER = readFileSync(${JSON.stringify(how)}, "utf8");\nawait import(${JSON.stringify(FAKE)});\n`, { mode: 0o755 });
+    // Long enough for a slow machine to answer once the server does; a silent one uses it up twice.
+    const a = make({ binOverride: bin, serverCheckTimeoutMs: 8_000 });
+    writeFileSync(how, "silent");
+    expect(await a.blocked("This Google run didn't start")).toMatch(/^This Google run didn't start because Boss Man couldn't confirm that .*It is checked again within 10 minutes/);
+    writeFileSync(how, "enforces");
+    expect(await a.blocked("x")).toBeNull();
+    expect(checks()).toHaveLength(2);
+  });
+});
+
+// BOS-4616: a runner update that pins another agy must not leave Google agents waiting for someone to press Sign in.
+describe("a runner update that pins another agy", () => {
+  /** The new agy as Google would pack it; `mode` is how its local server behaves. The old one is already in place, signed in. */
+  const updated = (mode: Parameters<typeof agyInMode>[1], download?: (tar: Buffer) => Promise<Buffer>) => {
+    const src = path.join(dir, "new");
+    mkdirSync(src);
+    renameSync(agyInMode(src, mode), path.join(src, "antigravity"));
+    // The program has no .mjs name once installed, so it hands over to the stand-in through a small shell script.
+    renameSync(path.join(src, "antigravity"), path.join(dir, "new-agy.mjs"));
+    writeFileSync(path.join(src, "antigravity"), `#!/bin/sh\nexec '${process.execPath}' '${path.join(dir, "new-agy.mjs")}' "$@"\n`, { mode: 0o755 });
+    execFileSync("tar", ["-czf", path.join(dir, "new.tar.gz"), "-C", src, "antigravity"]);
+    const tar = readFileSync(path.join(dir, "new.tar.gz"));
+    const sha512 = createHash("sha512").update(tar).digest("hex");
+    const root = path.join(dir, "antigravity");
+    mkdirSync(path.join(root, "bin", "9.9.8"), { recursive: true });
+    writeFileSync(path.join(root, "bin", "9.9.8", "agy"), "the old agy");
+    const downloads: string[] = [];
+    const url = "https://example.com/agy.tar.gz";
+    const a = make({ binOverride: undefined, platform: "linux-x64", pin: { version: "9.9.9", platforms: { "linux-x64": { url, sha512 }, "linux-arm64": { url, sha512 } } }, download: (u) => (downloads.push(u), download ? download(tar) : Promise.resolve(tar)) });
+    mkdirSync(a.store(), { recursive: true });
+    writeFileSync(path.join(a.store(), "signed-in"), "x");
+    return { a, downloads };
+  };
+  const until = async (what: () => boolean) => {
+    const deadline = Date.now() + 20_000;
+    while (!what() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  };
+
+  it("installs and checks it at the runner's start, says so meanwhile, and is signed in again with nobody pressing anything", async () => {
+    const { a, downloads } = updated("enforces");
+    a.startTimer(3_600_000); // only its first tick, the one at the runner's start
+    await until(() => readings.at(-1)?.signedIn === true);
+    a.stopTimer();
+    expect(readings[0]).toMatchObject({ version: null, stopped: { sure: false, reason: expect.stringMatching(/^Google agents are waiting because the new version of Google's agy tool, 9\.9\.9, is being installed\./) } });
+    expect(readings.at(-1)).toMatchObject({ signedIn: true, version: "9.9.9" });
+    expect(readings.at(-1)!.stopped).toBeUndefined();
+    expect(downloads).toHaveLength(1);
+    expect(logs.join("\n")).toMatch(/agy 9\.9\.9 local server check: enforced/);
+    expect(readFileSync(path.join(dir, "antigravity", "bin", "9.9.8", "agy"), "utf8")).toBe("the old agy"); // a switch back needs it
+  });
+
+  it("a new version that ignores the token stops there, and says so", async () => {
+    const { a } = updated("ignores");
+    await a.read();
+    await until(() => readings.at(-1)?.stopped?.sure === true);
+    expect(readings.at(-1)!.stopped).toEqual({ sure: true, reason: expect.stringMatching(/agy tool 9\.9\.9 no longer keeps other programs/) });
+  });
+
+  it("a failed download says why and is tried again: at the next three readings, then hourly", async () => {
+    let fail = true;
+    const { a, downloads } = updated("enforces", (tar) => (fail ? Promise.reject(new Error("Google's download answered HTTP 503")) : Promise.resolve(tar)));
+    const failed = () => logs.filter((l) => l.includes("couldn't be installed")).length;
+    for (let i = 1; i <= 3; i++) {
+      await a.read();
+      await until(() => failed() === i);
+    }
+    expect((await a.read()).stopped).toEqual({ sure: false, reason: "Google agents are waiting because the new version of Google's agy tool, 9.9.9, couldn't be installed: Google's download answered HTTP 503. Boss Man tries again by itself within the hour. Other agents are not affected." });
+    expect(downloads).toHaveLength(3); // three failures: this reading did not download again
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3_600_000 });
+    try {
+      fail = false;
+      await a.read();
+      expect(downloads).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+    }
+    await until(() => readings.at(-1)?.signedIn === true);
+    expect(readings.at(-1)).toMatchObject({ signedIn: true, version: "9.9.9" });
+  });
+
+  it("the owner's Sign out in between still takes the sign-in off this machine", async () => {
+    const { a } = updated("enforces");
+    expect(await a.signOut()).toEqual({ signedIn: false });
+    expect(existsSync(path.join(a.store(), "signed-in"))).toBe(false);
+  });
+
+  it("an owner who never signed in to Google gets no download", async () => {
+    const downloads: string[] = [];
+    const a = make({ binOverride: undefined, platform: "linux-x64", download: async (u) => (downloads.push(u), Buffer.alloc(0)) });
+    a.startTimer(3_600_000);
+    a.stopTimer();
+    expect(await a.read()).toMatchObject({ signedIn: false });
+    expect(downloads).toEqual([]);
   });
 });
 

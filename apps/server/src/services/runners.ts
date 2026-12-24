@@ -10,8 +10,9 @@ import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, typ
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
+import { opencodeMajor, recordOpencodeMajor } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
-import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
+import { agents, costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
 import { endUsedUpOnCleanRun, recordUsedUp } from "./account-used-up.js";
 import { lastRealReset, limitWindowKey } from "./limit-requeue.js";
@@ -36,9 +37,23 @@ export class RunnerGone extends Error {
   }
 }
 
+/** BOS-4495: the runner did not answer within the wait (a silent runner, not an error reply about one request). */
+export class RunnerTimeout extends Error {
+  constructor(message = "The runner didn't answer in time.") {
+    super(message);
+    this.name = "RunnerTimeout";
+  }
+}
+
 export type CommandSender = (command: RunnerCommand) => boolean;
 
 export type PermissionHook = (runner: Runner, event: Extract<RunnerEvent, { type: "run.permission_request" }>) => Promise<unknown>;
+
+/**
+ * What a stored Google agy reading means for the cards. `lapsed`: the runner went from signed in to signed out unasked (BOS-3379).
+ * `stopped`: the runner isn't starting agy, and why; `wasStopped`: the reading before this one said so too (BOS-4616).
+ */
+export type GoogleReading = { signedIn: boolean | "unknown"; lapsed?: boolean; stopped?: { reason: string; sure: boolean }; wasStopped?: boolean; ownerSignedOut?: boolean };
 
 /** How long after a runner connects its queued runs are still starting up. */
 export const RUNNER_SETTLE_MS = 10 * 60_000;
@@ -47,7 +62,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   let onPermission: PermissionHook | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
-  let onGoogleSignin: ((companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) | null = null;
+  let onGoogleSignin: ((companyId: string, reading: GoogleReading) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -117,6 +132,13 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
     } else if (ended?.fundingSourceId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
       await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: ended.fundingSourceId, startedAt: ended.startedAt }, at);
+    } else if (ended && !ended.fundingSourceId && ended.agentId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
+      // BOS-3730: a run with no account used its company's default login; a Claude one records or ends that login's hold.
+      const [agent] = await tx.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, ended.agentId));
+      if (agent && agent.agentKind === "claude") {
+        if (outcome?.startsWith("error:")) await recordUsedUp(tx as unknown as Db, { companyId: ended.companyId, text: outcome, at });
+        else await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: null, companyId: ended.companyId, startedAt: ended.startedAt }, at);
+      }
     }
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it
     // full for an hour so new runs go to the next account instead of failing there again (BOS-463). A
@@ -465,7 +487,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "runner.antigravity": {
         // BOS-3379: the sign-in state and what is left; the lapse card (or its closing) follows after commit (app.ts).
         const r = await funding.recordAntigravity(runner.id, event, tx);
-        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, event.signedIn, r.lapsed)] : [];
+        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, { signedIn: event.signedIn, lapsed: r.lapsed, wasStopped: r.wasStopped, stopped: event.stopped, ownerSignedOut: event.ownerSignedOut })] : [];
       }
       case "run.permission_request":
         // Kept out of the transaction: it may send a verdict over the socket and wake the CEO. Its
@@ -666,8 +688,19 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       const [before] = await db.select({ commit: runners.imageCommit }).from(runners).where(eq(runners.id, runner.id));
       const next = imageCommit?.toLowerCase() ?? null;
       await db.update(runners).set({ lastSeenAt: new Date(), imageVersion, imageCommit: next, toolchain: toolchain ?? null, ...(harnessVersions ? { harnessVersions } : {}) }).where(eq(runners.id, runner.id));
+      // BOS-3540: keep when this runner's OpenCode major changed, so a run is judged by the version that served it.
+      if (harnessVersions) await recordOpencodeMajor(db, runner.id, opencodeMajor(harnessVersions.opencode)).catch(() => {});
       // BOS-1161: a hello that brings a different image commit is a finished rebuild; the caller flags the cards it makes moot.
       return { imageChanged: !!next && next !== (before?.commit ?? null) };
+    },
+
+    /**
+     * BOS-3995: a harness installed after hello (Google's agy, on the first sign-in) sends the whole
+     * tool-version list again. server_status reads these from the row, so an update here is enough;
+     * nothing else about the runner changes.
+     */
+    async updateHarnessVersions(runner: Runner, harnessVersions: Record<string, string>) {
+      await db.update(runners).set({ harnessVersions }).where(eq(runners.id, runner.id));
     },
 
     /**
@@ -768,7 +801,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(requestId);
-          reject(new Error("The runner didn't answer in time."));
+          reject(new RunnerTimeout());
         }, timeoutMs);
         pending.set(requestId, { resolve: resolve as (d: unknown) => void, reject, timer, runnerId });
         if (!connected.get(runnerId)?.(build(requestId))) {
@@ -828,8 +861,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
       onUnpricedAlert = hook;
     },
-    /** BOS-3379: a Google agy reading after it is stored; `lapsed` says the runner went from signed in to signed out unasked. */
-    setGoogleSigninHook(hook: (companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) {
+    /** BOS-3379: a Google agy reading after it is stored. */
+    setGoogleSigninHook(hook: (companyId: string, reading: GoogleReading) => Promise<unknown>) {
       onGoogleSignin = hook;
     },
     setPermissionHook(hook: PermissionHook) {

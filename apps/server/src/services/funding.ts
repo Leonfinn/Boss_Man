@@ -30,6 +30,8 @@ import {
 import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
+import { weeklyShares } from "./plan-share.js";
+import { majorAt, opencodeTransitions, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
@@ -290,6 +292,18 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
 
   /** How long a provider's own usage figure is served before it is read again, the same 5 minutes as Synthetic's. */
   const PROVIDER_USAGE_REFRESH_MS = PROVIDER_QUOTA_REFRESH_MS;
+
+  /** The split between companies, or none when it can't be read: it must not take the card's balances and limits down with it. */
+  async function weekByCompany(source: FundingRow, at: Date) {
+    try {
+      return await weeklyShares(db, source, at);
+    } catch (err) {
+      // drizzle's own message holds the whole query; the reason is its cause.
+      const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+      console.warn(`Funding: the week by company could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
+      return [];
+    }
+  }
 
   /**
    * The secret that holds this source's provider key: the one attached to the source, else the company
@@ -769,8 +783,17 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         notRecorded: await notRecordedRuns(id, usageWindow(now, timeZone).start, now),
         weeks: await this.weeklyHistory(id, now),
         byCompany: await this.byCompany(id, now, 7, timeZone),
+        /** Each company's part of the plan's own weekly reading (BOS-4674), for the weekly limits shown above it. */
+        weeklyShares: source.kind === "subscription" ? (await weekByCompany(source, now)).filter((w) => quota.some((q) => q.window === w.window)) : [],
         whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
         unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
+        /**
+         * BOS-3540: on OpenCode 1.x an OpenCode run records only its last model call's tokens (and, for a tokens-priced
+         * source, too little cost), and that can't be re-costed. This is the earliest such run in the chart's window, or
+         * null when every OpenCode run in it was served by OpenCode 2.x (every call counted) or none is OpenCode; see
+         * `incompleteSince`.
+         */
+        incompleteSince: await this.incompleteSince(id, now, 7, timeZone),
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -799,6 +822,45 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       const c = await pricedCoverage(db, and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)));
       return { runs: c.unpricedRuns, models: c.unpricedModels, tokens: c.unpricedTokens };
+    },
+
+    /**
+     * BOS-3540: on OpenCode 1.x a run records only its last model call's tokens (the ACP prompt reply carries one
+     * step, and 1.x sends no per-call token figure the runner could sum), so an OpenCode run's tokens — and, for a
+     * source priced from tokens (Ollama Cloud), its money — read low by about the number of calls in the turn. Those
+     * figures were never stored apart from the low reply and cannot be re-costed. The real fix is the runner moving to
+     * OpenCode 2.x, whose reply carries the whole turn (its own ticket, after BOS-4046); this ticket makes the card
+     * say so instead of quietly claiming the low days are complete.
+     *
+     * Each run is judged by the OpenCode version that actually served it, from the runner's version history
+     * (`opencode-version.ts`), not by what the runner reports now (Rex and Dougal: judging by the current runner hid
+     * the note the moment a 2.x runner replaced a 1.x one, while up to a week of 1.x runs still read low, and a rollback
+     * falsely flagged 2.x runs). A run whose version is unknown reads low. The window is the same `usageWindow` the
+     * day bars and totals use (BOS-3593). A Claude or Codex run is unaffected (their reply already adds up every step).
+     */
+    async incompleteSince(id: string, now = new Date(), days = 7, timeZone = "Europe/London"): Promise<Date | null> {
+      const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
+      // A funding source is shared across companies and a runner is per company, so each OpenCode run is judged by the
+      // version history of the runner of the company it ran for. `runners.company_id` is unique, so the join is one row.
+      const rows = await db
+        .select({ startedAt: runs.startedAt, runnerId: runners.id })
+        .from(runs)
+        .innerJoin(agents, eq(agents.id, runs.agentId))
+        .leftJoin(runners, eq(runners.companyId, runs.companyId))
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), eq(agents.agentKind, "opencode"), servedBy(id)))
+        .orderBy(runs.startedAt);
+      const histories = new Map<string, OpencodeTransition[]>();
+      const historyOf = async (runnerId: string | null) => {
+        if (!runnerId) return []; // no runner row for that company: its version is unknown, so the run reads low
+        let h = histories.get(runnerId);
+        if (!h) {
+          h = await opencodeTransitions(db, runnerId);
+          histories.set(runnerId, h);
+        }
+        return h;
+      };
+      for (const r of rows) if (majorAt(await historyOf(r.runnerId), r.startedAt) < 2) return r.startedAt;
+      return null;
     },
 
     /**
@@ -1043,22 +1105,26 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * runner (what the scheduler holds a company's Google work on) and the owner-wide source shows "signed in" while
      * any runner is. Funding sources are the owner's, not a company's: there is one Google source for every company.
      */
-    async recordAntigravity(runnerId: string, reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string; ownerSignedOut?: boolean }, tx: Db = db) {
+    async recordAntigravity(runnerId: string, reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string; ownerSignedOut?: boolean; stopped?: { reason: string; sure: boolean } }, tx: Db = db) {
       const [source] = await tx.select().from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
       if (!source) return null;
       const readAt = new Date(reading.readAt);
       const at = Number.isNaN(readAt.getTime()) ? new Date() : readAt;
-      const state = reading.signedIn === true ? "signed_in" : reading.signedIn === false ? "signed_out" : "unknown";
       // A lapse is this runner going from signed in to signed out without the owner's Sign out. Not one: the first
       // sign-in (its timer reads "not signed in" before the code is pasted), a second reading after a lapse, and the
       // owner's own Sign out. "unknown" (a reading that failed) between signed in and signed out still counts when
       // Google's allowance was ever read, which only a signed-in agy gives.
-      const [prev] = await tx.select({ state: runners.agySigninState }).from(runners).where(eq(runners.id, runnerId));
+      const [prev] = await tx.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.id, runnerId));
+      // BOS-4616: a runner that isn't starting agy didn't ask about the sign-in, so its last answer stands beside the reason.
+      const stop = reading.stopped?.reason ?? null;
+      const state = stop ? (prev?.state ?? "unknown") : reading.signedIn === true ? "signed_in" : reading.signedIn === false ? "signed_out" : "unknown";
       const wasIn = prev?.state === "signed_in" || (prev?.state === "unknown" && (await tx.select({ id: quotaSamples.id }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source.id)).limit(1)).length > 0);
       const lapsed = reading.signedIn === false && reading.ownerSignedOut !== true && wasIn;
-      await tx.update(runners).set({ agySigninState: state, agySigninCheckedAt: at }).where(eq(runners.id, runnerId));
-      const [elsewhere] = state === "signed_in" ? [] : await tx.select({ id: runners.id }).from(runners).where(and(eq(runners.agySigninState, "signed_in"), sql`${runners.id} <> ${runnerId}`)).limit(1);
-      await tx.update(fundingSources).set({ signinState: elsewhere ? "signed_in" : state, signinCheckedAt: at }).where(eq(fundingSources.id, source.id));
+      await tx.update(runners).set({ agySigninState: state, agySigninCheckedAt: at, agyStopReason: stop }).where(eq(runners.id, runnerId));
+      // The owner-wide card shows the best runner: one that is signed in and starts agy, before one that is signed in and doesn't.
+      const others = state === "signed_in" && !stop ? [] : await tx.select({ stop: runners.agyStopReason }).from(runners).where(and(eq(runners.agySigninState, "signed_in"), sql`${runners.id} <> ${runnerId}`));
+      const elsewhere = others.find((r) => !r.stop) ?? (state === "signed_in" ? undefined : others[0]);
+      await tx.update(fundingSources).set({ signinState: elsewhere ? "signed_in" : state, signinCheckedAt: at, signinStopReason: elsewhere ? elsewhere.stop : stop }).where(eq(fundingSources.id, source.id));
       if (reading.signedIn === true && reading.windows.length) {
         const samples: QuotaSample[] = reading.windows.map((w) => ({
           provider: "google",
@@ -1070,7 +1136,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         }));
         await this.recordQuota(source.id, samples, at, tx);
       }
-      return { source, before: source.signinState, after: state, lapsed };
+      return { source, before: source.signinState, after: state, lapsed, wasStopped: !!prev?.stop };
     },
 
     /** Raw adapter payloads straight from the runner. */

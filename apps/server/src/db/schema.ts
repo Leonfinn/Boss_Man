@@ -157,6 +157,15 @@ export const companies = pgTable("companies", {
    * on the dashboard (review asked for a way to finish or dismiss it).
    */
   importChecklistDismissedAt: timestamp("import_checklist_dismissed_at", { withTimezone: true }),
+  /**
+   * BOS-3730: the used-up hold of the company's default Claude login, for its Claude agents with no "Paid from" account.
+   * The same four fields and meaning as funding_sources' (BOS-3701, services/account-used-up.ts): such runs record no
+   * funding source, so the hold lives on the company whose login they use.
+   */
+  usedUpUntil: timestamp("used_up_until", { withTimezone: true }),
+  usedUpSince: timestamp("used_up_since", { withTimezone: true }),
+  usedUpResetKnown: boolean("used_up_reset_known").notNull().default(false),
+  usedUpWindow: text("used_up_window"),
   createdAt: createdAt(),
 });
 
@@ -265,6 +274,8 @@ export const runners = pgTable("runners", {
    */
   agySigninState: text("agy_signin_state"),
   agySigninCheckedAt: timestamp("agy_signin_checked_at", { withTimezone: true }),
+  /** BOS-4616: why this runner is not starting Google's agy at all, whatever its sign-in; null while it does. The sign-in state above keeps its last real answer. */
+  agyStopReason: text("agy_stop_reason"),
   createdAt: createdAt(),
 });
 
@@ -377,6 +388,8 @@ export const projects = pgTable("projects", {
   briefAuto: boolean("brief_auto").notNull().default(true),
   /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge" (the default, as before), "before_release" (never at a merge or before review; the gate runs the full check instead) or "off". */
   githubCi: text("github_ci").notNull().default("every_merge"),
+  /** BOS-4241: hourly cap on GitHub writes (push, branch delete, re-run, cancel) per token; null uses the default (40). */
+  githubWritesPerHour: integer("github_writes_per_hour"),
   createdAt: createdAt(),
 });
 
@@ -609,6 +622,12 @@ export const tickets = pgTable(
      * Cleared on any move out of review.
      */
     checkHoldAt: timestamp("check_hold_at", { withTimezone: true }),
+    /**
+     * "Held before review" (BOS-3884): set while finished work waits in review behind a same-files hold (overlap-hold.ts):
+     * approved work in the merge line changes the same files, so no review round opens until that merges. The ticket stays
+     * in Review (it is finished, so never in Blocked) with its waits-on link; cleared when its reviews open or it leaves review.
+     */
+    reviewHeldAt: timestamp("review_held_at", { withTimezone: true }),
     /** What the owner did that made it so (BOS-1192), e.g. `the owner answered "Approve BOS-1095?"`. */
     stateNoteStaleReason: text("state_note_stale_reason"),
     /** Its number in the company's sequence (shown as PREFIX-number); set by a database trigger on insert unless given. */
@@ -729,7 +748,12 @@ export const decisions = pgTable("decisions", {
 },
   // The open queue is read on the dashboard, brief and ladder, and the notifications sweep scans status (BOS-407).
   // Every hot read also names the company, so the two go together (BOS-546); status alone still serves the sweeps that cross companies.
-  (t) => [index("decisions_status").on(t.status), index("decisions_company_status").on(t.companyId, t.status)],
+  // BOS-4264: a finished ticket's report reads the owner's newest answer on it, scoped to the company and ordered by time.
+  (t) => [
+    index("decisions_status").on(t.status),
+    index("decisions_company_status").on(t.companyId, t.status),
+    index("decisions_company_answered_at").on(t.companyId, t.answeredAt).where(sql`${t.status} = 'answered'`),
+  ],
 );
 
 export const engagementStatus = pgEnum("engagement_status", [
@@ -990,6 +1014,8 @@ export const fundingSources = pgTable("funding_sources", {
   quotaOverage: quotaOverageMode("quota_overage").notNull().default("pause"),
   /** Window names (as the adapter reports them) that never trigger the hold. Empty means all of them can. */
   quotaDisabledWindows: jsonb("quota_disabled_windows").$type<string[]>().notNull().default([]),
+  /** DR-099: whether companies may borrow what others don't use of their shares; false is "Keep it until the reset". */
+  lendShares: boolean("lend_shares").notNull().default(true),
   /** The owner was told the current hold started; cleared when it lifts. */
   quotaHeldNotified: boolean("quota_held_notified").notNull().default(false),
   /** The owner was told credits are in use; cleared when overage stops. */
@@ -1001,6 +1027,8 @@ export const fundingSources = pgTable("funding_sources", {
    */
   signinState: text("signin_state"),
   signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
+  /** BOS-4616, a Google subscription only: why no runner starts Google's agy; null while any signed-in runner does. */
+  signinStopReason: text("signin_stop_reason"),
   /**
    * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
    * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
@@ -1017,6 +1045,29 @@ export const fundingSources = pgTable("funding_sources", {
   // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
   // named in the release that adds it (docs/10-migrations.md rule 5), so saves take funding.saveGoogle's lock instead.
 });
+
+/**
+ * DR-099: the percentage of a subscription's weekly allowance the owner gave each company. No row means no share, so a
+ * new company starts with none and a deleted company's share goes with it. services/funding-shares.ts keeps the total at
+ * 100 or less.
+ */
+export const fundingShares = pgTable(
+  "funding_shares",
+  {
+    fundingSourceId: uuid("funding_source_id")
+      .notNull()
+      .references(() => fundingSources.id, { onDelete: "cascade" }),
+    companyId: uuid("company_id")
+      .notNull()
+      .references(() => companies.id, { onDelete: "cascade" }),
+    percent: integer("percent").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.fundingSourceId, t.companyId] }),
+    index("funding_shares_company_idx").on(t.companyId),
+    check("funding_shares_percent", sql`${t.percent} between 0 and 100`),
+  ],
+);
 
 export const costBasis = pgEnum("cost_basis", ["list_estimate", "billed"]);
 
@@ -1057,6 +1108,11 @@ export const costEvents = pgTable(
   ],
 );
 
+/**
+ * Subscription quota readings per (funding source, window). Pruned daily after 30 days (BOS-4164),
+ * keeping the newest row per (funding_source_id, window) for quiet accounts; long-term weekly peaks
+ * live in `funding_window_summaries`.
+ */
 export const quotaSamples = pgTable(
   "quota_samples",
   {
@@ -1075,6 +1131,28 @@ export const quotaSamples = pgTable(
     observedAt: timestamp("observed_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("quota_samples_source_window_time").on(t.fundingSourceId, t.window, t.observedAt)],
+);
+
+/**
+ * BOS-4470: real clashes the trial merge found between a held ticket's branch and an approved ticket ahead of it in the
+ * merge queue (trial-clash.ts). One row per open clash of a pair: a repeat test changes nothing, and a clean test or a
+ * merge of either ticket sets cleared_at. Holds paths and ticket ids only, never file contents: at most 20 paths of 240
+ * characters per row (TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX). Rows cleared over 90 days ago are deleted daily, and
+ * the CEO is alerted once if the table passes 10 MB (branch-clashes.ts).
+ */
+export const branchClashes = pgTable(
+  "branch_clashes",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    otherTicketId: uuid("other_ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    files: text("files").array().notNull(),
+    foundAt: timestamp("found_at", { withTimezone: true }).notNull().defaultNow(),
+    clearedAt: timestamp("cleared_at", { withTimezone: true }),
+  },
+  (t) => [index("branch_clashes_ticket").on(t.ticketId, t.clearedAt), index("branch_clashes_other").on(t.otherTicketId, t.clearedAt), index("branch_clashes_cleared").on(t.clearedAt)],
 );
 
 /**
@@ -1512,7 +1590,10 @@ export const checkJobs = pgTable(
     ranFull: boolean("ran_full"),
     /** BOS-2218: the machine an out-of-memory retry must not start on while another machine is up: "runner" or a check worker's id. Null for every other job. */
     avoidMachine: text("avoid_machine"),
+    /** The job's place in the check queue: BOS-1328 may carry an earlier merge job's time so a re-queued merge keeps its place. */
     queuedAt: timestamp("queued_at", { withTimezone: true }).notNull().defaultNow(),
+    /** BOS-4327: when this row was actually enqueued (fresh on every new job), so queue-growth does not count earlier runs kept in queuedAt. */
+    enqueuedAt: timestamp("enqueued_at", { withTimezone: true }).notNull().defaultNow(),
     startedAt: timestamp("started_at", { withTimezone: true }),
     lastOutputAt: timestamp("last_output_at", { withTimezone: true }),
     endedAt: timestamp("ended_at", { withTimezone: true }),
@@ -2397,6 +2478,8 @@ export const activity = pgTable(
     index("activity_remerge_pending").on(t.ticketId, t.kind, t.at).where(sql`${t.kind} in ('remerge_pending', 'remerge_pending_ended')`),
     // BOS-3889: the yield links a clash send-back made, checked by every sweep pass (releaseStrandedRemergeYields).
     index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
+    // BOS-4548: the run repeat watch asks whether a live run was already marked, by the run id inside the detail.
+    index("activity_repeat_watch").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_repeat_watch'`),
   ],
 );
 

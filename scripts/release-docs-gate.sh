@@ -16,7 +16,7 @@
 #                                             the whole gate: prints one "file:line: reason" per problem, then one line
 #                                             "Release blocked: ..." and exits 1; exits 0 when everything is fine.
 #
-# The three rules (read from the git tree of <sha>, not the working copy; rule 3's line comes from main, see below):
+# The four rules (read from the git tree of <sha>, not the working copy; rules 3 and 4 read their record from main, see below):
 # 1. Stage wording. README.md and the other root guides, docs/*.md, the website source (apps/site/src), the description
 #    of every package.json and the GitHub "About" text (when the API gives it) must not name an OLDER stage than the one
 #    being released ("alpha" in a beta). CHANGELOG.md is left out: it is the history. A real mention that is not about the
@@ -32,12 +32,19 @@
 #    BOS-3203: the line is read from main's newest commit (RELEASE_DOCS_RECORD_REF, default origin/main), not from the commit
 #    being released. Read from the released commit, the line had to be in it, and other code always merged between the
 #    check and the line's own merge, so no commit was ever covered (release #8). Rules 1 and 2 still read the released commit.
+# 4. Known issues. The public known-issues page (apps/site/src/guides/known-issues.md) must exist with one
+#    "checked: YYYY-MM-DD" line in its front matter, and when there is a previous release, that date may not be older than
+#    the previous release's commit date. Re-checking the list is part of the Monday docs-vs-code check and every release
+#    (CHANGELOG.md release steps, step 9), so a list nobody refreshed holds the release back instead of going out stale.
+#    BOS-4397: like rule 3, the page is read from main's newest commit (record_ref), because the Monday refresh lands on
+#    main after the commit a Tuesday release picks; the released commit would still hold last week's date.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ALLOW_FILE="${RELEASE_DOCS_ALLOW:-$HERE/release-docs-allow.txt}"
 PATHS_FILE="${RELEASE_DOCS_PATHS:-$HERE/release-docs-paths.txt}"
 CHANGELOG="${RELEASE_NOTES_FILE:-CHANGELOG.md}"
+KNOWN_ISSUES="${RELEASE_KNOWN_ISSUES:-apps/site/src/guides/known-issues.md}"
 
 die() { echo "release-docs-gate: $*" >&2; exit 2; }
 
@@ -93,6 +100,22 @@ path_is_docs() {
     case "$f" in $pat) return 0 ;; esac
   done < "$PATHS_FILE"
   return 1
+}
+
+# The date (YYYY-MM-DD) the public known-issues page says it was checked, from its front matter at main's newest commit
+# (record_ref "$1", falling back to $1 with no main); prints it, or returns 1 with the reason on stderr. One line only,
+# strictly in the front matter (the opening --- to the next ---), and a real calendar date.
+known_issues_checked() {
+  local sha="$1" src text n date parsed
+  src="$(record_ref "$sha")"
+  text="$(git show "$src:$KNOWN_ISSUES" 2>/dev/null)" || { echo "$KNOWN_ISSUES is missing at ${src:0:12}" >&2; return 1; }
+  n="$(printf '%s\n' "$text" | sed -n '1{/^---$/!q}; 2,/^---$/{/^---$/q; p}' | grep -cE '^checked: [0-9]{4}-[0-9]{2}-[0-9]{2}$' || true)"
+  if [ "$n" = 0 ]; then echo "$KNOWN_ISSUES has no \"checked: YYYY-MM-DD\" line in its front matter" >&2; return 1; fi
+  if [ "$n" != 1 ]; then echo "$KNOWN_ISSUES has $n \"checked:\" lines, it must have exactly one" >&2; return 1; fi
+  date="$(printf '%s\n' "$text" | sed -n '1{/^---$/!q}; 2,/^---$/{/^---$/q; p}' | sed -nE 's/^checked: ([0-9]{4}-[0-9]{2}-[0-9]{2})$/\1/p')"
+  parsed="$(date -u -d "$date" +%F 2>/dev/null)" || parsed=""
+  if [ "$parsed" != "$date" ]; then echo "$KNOWN_ISSUES has \"checked: $date\", which is not a real date" >&2; return 1; fi
+  echo "$date"
 }
 
 cmd_covered() {
@@ -209,8 +232,9 @@ cmd_check() {
   # The GitHub About text, only when the API gives it (a public repo does). Only the owner can change it.
   repo="${GITHUB_REPOSITORY:-}"
   if [ -n "$repo" ] && [ -n "$words" ] && command -v gh > /dev/null 2>&1; then
-    # stderr is kept (2>&1) so a skip can say why; on success gh prints nothing on stderr.
-    if desc="$(gh api "repos/$repo" --jq '.description // ""' 2>&1)"; then
+    # stderr is kept (2>&1) so a skip can say why; on success gh prints nothing on stderr. BOS-4141: a 429, 5xx or timeout
+    # is retried first (retry-external.sh), so a GitHub blip does not skip the check; a refusal still skips it at once.
+    if desc="$("$HERE/retry-external.sh" --label "gh api repos/$repo" -- gh api "repos/$repo" --jq '.description // ""' 2>&1)"; then
       if [ -n "$desc" ] && echo "$desc" | grep -qiwE "$words"; then
         echo "GitHub repository About: \"$(echo "$desc" | cut -c1-100)\": still says an older stage. Only the owner can change it (repository page, the gear next to About); the CEO raises that card."
         problems+=("the GitHub About description names an older stage (the owner must change it)")
@@ -254,6 +278,19 @@ cmd_check() {
     fi
   fi
 
+  # 4. Known issues checked since the previous release.
+  local ki_date prev_date
+  if ! ki_date="$(known_issues_checked "$sha" 2>&1)"; then
+    echo "$KNOWN_ISSUES: $ki_date"
+    problems+=("known issues page has no usable checked date: $ki_date")
+  elif [ -n "$prev" ] && git cat-file -e "$prev^{commit}" 2>/dev/null; then
+    prev_date="$(git show -s --format=%cs "$prev")"
+    if [[ "$ki_date" < "$prev_date" ]]; then
+      echo "$KNOWN_ISSUES: known issues were last checked on $ki_date, older than the previous release ($prev_date at ${prev:0:12}); re-check the list and update the checked date"
+      problems+=("known issues list is older than the previous release ($ki_date before $prev_date): re-check every entry, update \"checked:\" in $KNOWN_ISSUES, and release again")
+    fi
+  fi
+
   if [ "${#problems[@]}" -gt 0 ]; then
     local joined="" p
     for p in "${problems[@]}"; do joined="${joined:+$joined; }$p"; done
@@ -266,9 +303,11 @@ cmd_check() {
 cmd_prev() {
   local repo tag sha
   repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}"
-  tag="$(gh release list --limit 1 --json tagName --jq '.[0].tagName // ""')" || die "could not list the releases"
+  # BOS-4141: both reads retry a GitHub 429, 5xx or timeout (retry-external.sh); a refusal fails at once.
+  # BOS-4148: never a draft. A rehearsal's throwaway draft is the newest entry while it exists (or after a killed run).
+  tag="$("$HERE/retry-external.sh" --label "gh release list" -- gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // ""')" || die "could not list the releases"
   [ -n "$tag" ] || return 0
-  sha="$(gh api "repos/$repo/releases/tags/$tag" --jq .target_commitish)" || die "could not read $tag"
+  sha="$("$HERE/retry-external.sh" --label "gh api release $tag" -- gh api "repos/$repo/releases/tags/$tag" --jq .target_commitish)" || die "could not read $tag"
   if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then echo "$sha"; fi
 }
 

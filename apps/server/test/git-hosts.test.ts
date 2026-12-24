@@ -677,6 +677,19 @@ describe("reading a branch's Actions runs (BOS-1072)", () => {
     expect(await h.workflowRuns(cfg("gitea"), "t", "main")).toEqual([]);
   });
 
+  it("BOS-4148: a run of release.yml whose run name is 'Release rehearsal' is its own workflow, the real Release keeps its name", async () => {
+    const h = host(() =>
+      json(200, {
+        workflow_runs: [
+          { id: 7, name: "Release", display_title: "Release rehearsal", event: "push", status: "completed", conclusion: "failure", head_sha: "a".repeat(40), path: ".github/workflows/release.yml@refs/heads/main" },
+          { id: 6, name: "Release", display_title: "Release", event: "schedule", status: "completed", conclusion: "success", head_sha: "a".repeat(40), path: ".github/workflows/release.yml@refs/heads/main" },
+          { id: 5, name: "CI", display_title: "Merge something", event: "push", status: "completed", conclusion: "success", head_sha: "a".repeat(40) },
+        ],
+      }),
+    );
+    expect((await h.workflowRuns(cfg("github"), "t", "main")).map((r) => `${r.id}:${r.name}`)).toEqual(["7:Release rehearsal", "6:Release", "5:CI"]);
+  });
+
   it("reads the workflow file of a run, and a compare's commits with parents and every changed file (BOS-1688)", async () => {
     const h = host((p) =>
       p.startsWith("/actions/runs?")
@@ -692,6 +705,16 @@ describe("reading a branch's Actions runs (BOS-1072)", () => {
       files: ["apps/server/test/a.test.ts", "new.ts", "old.ts"],
     });
     await expect(host(() => json(403, { message: "Resource not accessible" })).compareDetail(cfg("github"), "t", "a", "b")).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("reads head_commit.timestamp on workflow runs and status on compareDetail (BOS-4342)", async () => {
+    const h = host((p) =>
+      p.startsWith("/actions/runs?")
+        ? json(200, { workflow_runs: [{ id: 8, name: "CI", event: "push", status: "completed", conclusion: "failure", head_sha: "a".repeat(40), head_commit: { message: "Merge x", timestamp: "2026-12-16T17:31:48Z" } }] })
+        : json(200, { status: "ahead", commits: [{ sha: "b".repeat(40), commit: { message: "Merge fix" }, parents: [{ sha: "a".repeat(40) }] }], files: [] }),
+    );
+    expect((await h.workflowRuns(cfg("github"), "t", "main"))[0]!.headTimestamp).toBe("2026-12-16T17:31:48Z");
+    expect(await h.compareDetail(cfg("github"), "t", "a".repeat(40), "b".repeat(40))).toMatchObject({ status: "ahead" });
   });
 
   it("asks for the page it is given (BOS-2468)", async () => {
@@ -755,20 +778,109 @@ describe("the gate's CI branches (BOS-1749): list and delete only bossman-ci/", 
       if (u.includes("/git/commits/")) return json(404, {});
       return new Response(null, { status: 204 });
     }) as unknown as typeof fetch;
-  it("lists them with the commit time, an unreadable commit counting as old", async () => {
+  it("lists their refs, and reads a commit date only when asked, an unreadable commit counting as old", async () => {
     calls.length = 0;
-    const list = await gitHostService({ fetch: fake() }).ciBranches(cfg("github"), "t");
+    const h = gitHostService({ fetch: fake() });
+    const list = await h.ciBranchRefs(cfg("github"), "t");
     expect(list).toEqual([
-      { branch: "bossman-ci/t1", sha: "a".repeat(40), committedAt: Date.parse("2026-11-17T01:00:00Z") },
-      { branch: "bossman-ci/t2", sha: "b".repeat(40), committedAt: 0 },
+      { branch: "bossman-ci/t1", sha: "a".repeat(40) },
+      { branch: "bossman-ci/t2", sha: "b".repeat(40) },
     ]);
     expect(calls[0]!.url).toContain("/git/matching-refs/heads/bossman-ci/");
+    expect(calls.filter((c) => c.url.includes("/git/commits/"))).toEqual([]);
+    expect(await h.ciBranchCommittedAt(cfg("github"), "t", "a".repeat(40))).toBe(Date.parse("2026-11-17T01:00:00Z"));
+    expect(await h.ciBranchCommittedAt(cfg("github"), "t", "b".repeat(40))).toBe(0);
+  });
+  it("throws on a rate-limited commit-date read instead of counting the branch as old (BOS-4242)", async () => {
+    const h = gitHostService({ fetch: (async () => json(429, { message: "Too Many Requests (made-up)" })) as unknown as typeof fetch });
+    await expect(h.ciBranchCommittedAt(cfg("github"), "t", "a".repeat(40))).rejects.toMatchObject({ status: 429, rateLimited: true });
   });
   it("deletes a bossman-ci branch and refuses every other name", async () => {
     calls.length = 0;
     const h = gitHostService({ fetch: fake() });
-    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toBe(true);
-    for (const bad of ["main", "bossman/t1", "bossman-ci/", "bossman-ci/../main", "x/bossman-ci/t1"]) expect(await h.deleteCiBranch(cfg("github"), "t", bad)).toBe(false);
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toEqual({ ok: true });
+    for (const bad of ["main", "bossman/t1", "bossman-ci/", "bossman-ci/../main", "x/bossman-ci/t1"]) expect(await h.deleteCiBranch(cfg("github"), "t", bad)).toEqual({ ok: false });
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(["DELETE https://host/api/repos/leon/site/git/refs/heads/bossman-ci/t1"]);
+  });
+  it("returns a refused delete's status and own words, so a suspended token can pause (BOS-4238/4242)", async () => {
+    const h = gitHostService({ fetch: (async () => json(401, { message: "Bad credentials (made-up)" })) as unknown as typeof fetch });
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toEqual({ ok: false, refusal: { status: 401, said: "Bad credentials (made-up)" } });
+  });
+  it("deduplicates non-paginated matching-refs pages and converts thrown delete transport errors into refusals (BOS-4308)", async () => {
+    let listCalls = 0;
+    const hundred = Array.from({ length: 100 }, (_, i) => ({ ref: `refs/heads/bossman-ci/t-${i}`, object: { sha: String(i).padStart(40, "0") } }));
+    const h = gitHostService({
+      fetch: (async (url: string, init?: RequestInit) => {
+        if (String(url).includes("/git/matching-refs/")) {
+          listCalls++;
+          return json(200, hundred);
+        }
+        if (init?.method === "DELETE") throw new Error("socket hang up");
+        return new Response(null, { status: 204 });
+      }) as unknown as typeof fetch,
+    });
+    const refs = await h.ciBranchRefs(cfg("github"), "t");
+    expect(refs).toHaveLength(100);
+    // Page 2 returns the exact same 100 refs -> added === 0 stops pagination instead of fetching 5x duplicates.
+    expect(listCalls).toBe(2);
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t-0")).toEqual({ ok: false, refusal: { said: "socket hang up" } });
+  });
+});
+
+// BOS-4154: the failure reports the release and publish workflows leave as commit comments.
+describe("recentCommitComments (BOS-4154)", () => {
+  const gh = { ...cfg("github"), companyId: "c1", projectId: "p1", tokenName: "GIT_TOKEN" };
+  const row = (id: number) => ({ id, commit_id: "a".repeat(40), user: { login: "github-actions[bot]" }, body: `c${id}`, html_url: `https://example.com/c/${id}`, created_at: "2026-12-01T00:00:00Z" });
+  const page = (status: number, body: unknown, link?: string) => new Response(JSON.stringify(body), { status, headers: link ? { link } : {} });
+
+  it("is [] on Gitea and makes no call", async () => {
+    const urls: string[] = [];
+    const h = gitHostService({ fetch: (async (u: string) => (urls.push(u), json(200, []))) as unknown as typeof fetch });
+    expect(await h.recentCommitComments(cfg("gitea"), "t", 0)).toEqual([]);
+    expect(urls).toEqual([]);
+  });
+
+  it("reads from the last page back, keeps only comments after afterId, oldest first", async () => {
+    const urls: string[] = [];
+    const last = '<https://host/api/repos/leon/site/comments?per_page=100&page=3>; rel="last"';
+    const pages: Record<string, Response> = {
+      "1": page(200, [row(1), row(2)], last),
+      "3": page(200, [row(8), row(9)]),
+      "2": page(200, [row(5), row(6), row(7)]),
+    };
+    const h = gitHostService({ fetch: (async (u: string) => (urls.push(u), pages[new URL(u).searchParams.get("page")!]!)) as unknown as typeof fetch });
+    const got = await h.recentCommitComments(gh, "t", 6);
+    expect(got.map((c) => c.id)).toEqual([7, 8, 9]);
+    // Page 3 (newest) then page 2, which holds id 5 <= afterId, so page 1 is not read again.
+    expect(urls.map((u) => new URL(u).searchParams.get("page"))).toEqual(["1", "3", "2"]);
+    expect(got[0]).toMatchObject({ sha: "a".repeat(40), author: "github-actions[bot]", body: "c7" });
+  });
+
+  it("counts each read as one call and does not count a 404 or a plain 403 as a refused read (BOS-4372)", async () => {
+    const counted: Array<{ kind: string; result: string; tokenName: string | null | undefined }> = [];
+    const answers = [page(200, [row(1)]), page(404, { message: "Not Found" }), page(403, { message: "Resource not accessible by personal access token" })];
+    const h = gitHostService({ fetch: (async () => answers.shift()!) as unknown as typeof fetch, onCall: (e) => void counted.push({ kind: e.kind, result: e.result, tokenName: e.tokenName }) });
+    await h.recentCommitComments(gh, "t", 0);
+    await expect(h.recentCommitComments(gh, "t", 0)).rejects.toMatchObject({ status: 404 });
+    await expect(h.recentCommitComments(gh, "t", 0)).rejects.toMatchObject({ status: 403 });
+    expect(counted).toEqual([
+      { kind: "read", result: "ok", tokenName: "GIT_TOKEN" },
+      { kind: "read", result: "ok", tokenName: "GIT_TOKEN" },
+      { kind: "read", result: "ok", tokenName: "GIT_TOKEN" },
+    ]);
+  });
+
+  it("waits on the repository's rate-limit gate before each read, and a rate-limit refusal is recorded and carried on the error", async () => {
+    const events: string[] = [];
+    const rateLimit = {
+      wait: async (repo: string) => (events.push(`wait ${repo}`), 0),
+      record: async (i: { repo: string; status?: number }) => (events.push(`record ${i.repo} ${i.status}`), null),
+      active: async () => null,
+      listActive: async () => [],
+      close: () => {},
+    };
+    const h = gitHostService({ fetch: (async () => (events.push("fetch"), page(429, { message: "slow down (made-up)" }))) as unknown as typeof fetch, rateLimit });
+    await expect(h.recentCommitComments(gh, "t", 0)).rejects.toMatchObject({ status: 429, rateLimited: true });
+    expect(events).toEqual(["wait leon/site", "fetch", "record leon/site 429"]);
   });
 });

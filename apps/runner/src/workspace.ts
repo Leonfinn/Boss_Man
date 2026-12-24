@@ -23,16 +23,17 @@
 // the clone itself is provisioned, so ignored local files like .env never leak in.
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { createReadStream, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import { finishesStep, stepLimitMs } from "./check-clock.js";
+import { createStepWatch, stepLimitMs } from "./check-clock.js";
 import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
-import type { SecretScanResult } from "@boss-man/shared";
-import { GitConfigGuard } from "./git-config-guard.js";
+import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
+import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX } from "@boss-man/shared";
+import { GitConfigGuard, PlainGitError } from "./git-config-guard.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { CpuLanes, withCpuLane } from "./cpu-lanes.js";
 import { checkMigrations, journalAt, journalProblems, rebaseMigrations } from "./migrations.js";
@@ -41,6 +42,9 @@ import { trackCheckGroup, untrackCheckGroup } from "./cpu-sampler.js";
 import { checkSignoffCovers, type SignoffCover } from "./signoff-covers.js";
 
 const run = promisify(execFile);
+
+/** BOS-4472: the file the runner leaves in a kept scratch that belongs to a run with no checkout (see openNoCheckoutScratch). */
+export const NO_CHECKOUT_SCRATCH_MARK = ".no-checkout";
 
 const VERIFY_KILL_GRACE_MS = 2000;
 /** A review copy's install (BOS-693): seconds from a warm store; a cold one on a slow link can take a few minutes. */
@@ -57,6 +61,8 @@ export const RUN_START_FETCH_TIMEOUT_MS = 60_000;
  * nothing saying it was git. The fetch runs in its own process group, so its transport helper goes with it too.
  */
 export const FETCH_TIMEOUT_MS = 60_000;
+/** A trial merge's fetch (BOS-4470): short, because the server's sweep step waits for the answer and can do without a newer main. */
+export const TRIAL_FETCH_TIMEOUT_MS = 10_000;
 
 /** Runs a command in its own process group, killed whole at the timeout; output kept to the last 4 KB. Never rejects on exit. */
 function runGroup(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ code: number | null; timedOut: boolean; output: string }> {
@@ -172,7 +178,12 @@ export const isClone = (dir: string) => statSync(path.join(dir, ".git"), { throw
 /** An old-style copy: a git worktree of the shared repo, whose .git is a file (BOS-344: nothing here works on one any more). */
 const isOldStyleCopy = (dir: string) => lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isFile() ?? false;
 const oldStyleCopyMessage = (dir: string) =>
-  `${dir} is an old-style worktree copy, which this runner no longer works on (BOS-344). Its branch is safe in the shared repo; remove the folder and the ticket's next run makes a clone.`;
+  `This ticket's working copy is from an older version of Boss Man, so the runner no longer works in it. Its work is safe; remove the ticket's folder from the runner's workspaces and the next run makes a new one. Details: ${dir} is an old-style worktree copy.`;
+/** A ticket's copy the runner refuses as damaged (plain words for the Runs page, the path and the cause under Details). */
+const damagedCopy = (detail: string) =>
+  new PlainGitError(
+    `This ticket's working copy on the runner is damaged, so the runner won't use it. Delete the ticket's folder from the runner's workspaces and the next run makes a fresh one. Details: ${detail}`,
+  );
 
 /** The project a clone belongs to, if its link to the shared repo still holds: its borrowed objects. */
 function copyProject(dir: string): string | null {
@@ -327,7 +338,22 @@ export class Workspaces {
   ticketDir = (ticketId: string) => path.join(this.root, "tickets", ticketId);
   /** A ticket's kept scratch (BOSSMAN_SCRATCH): proofs and check logs that outlive the runner and /tmp. */
   scratchDir = (ticketId: string) => path.join(this.root, "scratch", ticketId);
-  mergeCheckDir = (ticketId: string) => path.join(this.root, "merge-checks", ticketId);
+  /**
+   * BOS-4472: makes the kept scratch of a run that has no checkout (a ticket in a project with no repo, or a run with
+   * no ticket, named by its agent's id) and marks it. A repo ticket's scratch goes a few hours after its checkout is
+   * released; this one has no checkout to release, so the mark keeps it to the week after its last write, which this
+   * also resets: a run starting in it keeps it alive. Returns the folder.
+   */
+  openNoCheckoutScratch(id: string): string {
+    if (!UUID.test(id)) throw new Error("the scratch name isn't an id");
+    const dir = this.scratchDir(id);
+    mkdirSync(dir, { recursive: true });
+    const mark = path.join(dir, NO_CHECKOUT_SCRATCH_MARK);
+    if (!existsSync(mark)) writeFileSync(mark, "");
+    const now = new Date();
+    utimesSync(dir, now, now);
+    return dir;
+  }
   reviewDir = (ticketId: string) => path.join(this.root, "reviews", ticketId);
   patchFile = (ticketId: string) => path.join(this.root, "patches", `${ticketId}.patch`);
 
@@ -363,6 +389,12 @@ export class Workspaces {
   /** How long every other upstream fetch may take (BOS-893); see FETCH_TIMEOUT_MS. */
   fetchTimeoutMs = FETCH_TIMEOUT_MS;
 
+  /** How long one workspace.trialMerge call may keep starting items under the repo lock (BOS-4470); tests shorten it. */
+  trialBudgetMs = TRIAL_MERGE_BUDGET_MS;
+
+  /** When each shared repo last fetched, or a trial merge last tried to, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
+  private lastFetchAt = new Map<string, number>();
+
   /**
    * Where a fenced merge check lives (BOS-323), set at start-up when the runner can fence: its own
    * home, shared by every fenced check (caches, harness state), and the pnpm store it installs from.
@@ -386,15 +418,16 @@ export class Workspaces {
    */
   private async git(args: string[], opts: { cwd?: string; env?: Record<string, string>; repo?: string; reads?: string[]; timeoutMs?: number } = {}) {
     const repo = opts.repo ?? opts.cwd;
-    if (repo && !this.isRepoDir(repo)) throw new Error(`The runner's git only runs in one of its own repos, not ${repo} (BOS-332).`);
+    // A runner fault, not a damaged copy: no agent input reaches here, so nothing tells the owner to delete a folder.
+    if (repo && !this.isRepoDir(repo)) throw new Error(`the runner's git only runs in one of its own repos, not ${repo}.`);
     let place: Record<string, string>;
     if (opts.cwd && opts.repo) {
       const kind = lstatSync(path.join(opts.cwd, ".git"), { throwIfNoEntry: false });
-      if (!kind?.isDirectory()) throw new Error(kind?.isFile() ? oldStyleCopyMessage(opts.cwd) : `${opts.cwd} has no .git folder, so it isn't a clone the runner can confirm (BOS-332).`);
+      if (!kind?.isDirectory()) throw kind?.isFile() ? new PlainGitError(oldStyleCopyMessage(opts.cwd)) : damagedCopy(`${opts.cwd} has no .git folder, so it isn't a clone the runner can confirm.`);
       const gitDir = path.join(path.resolve(opts.cwd), ".git");
       // Git 2.39's ref store reads a commondir file even with GIT_COMMON_DIR set, so one planted in a clone (which never
       // has one) would move HEAD and the refs to the agent's repo. Refused, not removed.
-      if (lstatSync(path.join(gitDir, "commondir"), { throwIfNoEntry: false })) throw new Error(`${opts.cwd} isn't a clone the runner can confirm: its .git has a commondir that points elsewhere (BOS-332).`);
+      if (lstatSync(path.join(gitDir, "commondir"), { throwIfNoEntry: false })) throw damagedCopy(`${opts.cwd} isn't a clone the runner can confirm: its .git has a commondir that points elsewhere.`);
       await this.configGuard.check(path.join(gitDir, "config"));
       place = { GIT_DIR: gitDir, GIT_COMMON_DIR: gitDir, GIT_WORK_TREE: path.resolve(opts.cwd) };
     } else if (opts.cwd) {
@@ -450,17 +483,22 @@ export class Workspaces {
     const file = this.urlFile(repo);
     if (existsSync(file)) return readFileSync(file, "utf8");
     const urls = (await this.git(["config", "--get-all", "remote.origin.url"], { cwd: repo }).catch(() => "")).split("\n").filter(Boolean);
-    if (urls.length !== 1) throw new Error(`No recorded address for ${repo}, and its config doesn't name exactly one (BOS-332).`);
+    if (urls.length !== 1)
+      throw new PlainGitError(
+        `The runner's copy of this project doesn't know where to fetch the code from, so it couldn't update it. Check the project's repository address under Projects, then run again. Details: no recorded address for ${repo}, and its config doesn't name exactly one.`,
+      );
     console.warn(`[runner] ${repo} has no recorded address yet; using its config's remote.origin.url until the next ensure (BOS-332)`);
     return urls[0]!;
   }
 
   /**
    * Fetches origin's branches from the recorded address into refs/remotes/origin, as `git fetch origin` did.
+   * Prunes branches deleted upstream (BOS-4458) so the origin view never keeps stale remote branches.
    * Always time-limited (BOS-893), so a stalled network can't hang the step: every caller says how long it may take.
    */
   private async fetchOrigin(repo: string, auth: Record<string, string>, timeoutMs: number, tags = false) {
-    await this.git(["fetch", "--quiet", await this.remoteUrl(repo), "+refs/heads/*:refs/remotes/origin/*", ...(tags ? ["+refs/tags/*:refs/tags/*"] : [])], { cwd: repo, env: auth, timeoutMs });
+    await this.git(["fetch", "--quiet", "--prune", await this.remoteUrl(repo), "+refs/heads/*:refs/remotes/origin/*", ...(tags ? ["+refs/tags/*:refs/tags/*"] : [])], { cwd: repo, env: auth, timeoutMs });
+    this.lastFetchAt.set(repo, Date.now());
     // Every fetch keeps the agents' view current; a failure there never fails the caller (a merge, a check).
     await this.writeOriginView(repo).catch((err: unknown) => console.warn(`[runner] couldn't update ${repo}'s origin view (BOS-853): ${firstLine(err)}`));
   }
@@ -547,7 +585,7 @@ export class Workspaces {
       // The view may not exist yet (a copy made before BOS-853): it's made from what the shared repo has.
       await this.writeOriginView(repo).catch(() => undefined);
     }
-    const r = await this.git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", repo, "+refs/remotes/origin/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], { cwd: dir, repo }).then(
+    const r = await this.git(["fetch", "--quiet", "--prune", "--no-tags", "--no-write-fetch-head", repo, "+refs/remotes/origin/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], { cwd: dir, repo }).then(
       () => null,
       (err: unknown) => err,
     );
@@ -747,7 +785,7 @@ export class Workspaces {
 
       if (existsSync(path.join(dir, ".git"))) {
         // An old-style worktree copy is refused with its reason (BOS-344), not turned into a clone or reused.
-        if (isOldStyleCopy(dir)) throw new Error(oldStyleCopyMessage(dir));
+        if (isOldStyleCopy(dir)) throw new PlainGitError(oldStyleCopyMessage(dir));
         await this.refreshCopy(spec.projectId, repo, dir, auth);
         const baseCommit = await this.git(["config", "--get", baseKey], { cwd: repo }).catch(() => "");
         return { path: dir, branch, baseCommit, created: false, restoredPatch: false };
@@ -1074,7 +1112,7 @@ export class Workspaces {
       await this.gitCode(["update-ref", "-d", this.reviewRef(spec.ticketId)], { cwd: repo });
       if (!existsSync(path.join(dir, ".git"))) return { savedPatch: false };
       // An old-style copy is refused and reported (the next disk report names it), never deleted here (BOS-344).
-      if (isOldStyleCopy(dir)) throw new Error(oldStyleCopyMessage(dir));
+      if (isOldStyleCopy(dir)) throw new PlainGitError(oldStyleCopyMessage(dir));
       // The branch is all that's kept of a clone, so it must reach the shared repo before the clone goes.
       await this.syncBranch(repo, dir, spec.ticketId);
       await this.git(["add", "-A"], { cwd: dir, repo });
@@ -1540,7 +1578,9 @@ export class Workspaces {
         mkdirSync(path.dirname(dir), { recursive: true });
         // BOS-1544: git's own "invalid reference" reads like a bad commit id; this says where it's missing and why.
         if ((await this.gitCode(["cat-file", "-e", `${spec.commit}^{commit}`], { cwd: repo })).code !== 0) {
-          throw new Error(`commit ${spec.commit.slice(0, 12)} isn't in this runner's shared repo, so there is nothing to check out. The code isn't at fault: the ticket's copy wasn't synced there (the runner's log says why: "Couldn't bring ticket ... over"), or on a check worker the bundle didn't carry it.`);
+          throw new Error(
+            `The check couldn't start because the runner doesn't have this version of the code. The code is not at fault, so the check can simply be asked for again. Details: commit ${spec.commit.slice(0, 12)} isn't in this runner's shared repo (the ticket's copy wasn't synced there, or on a check worker the bundle didn't carry it).`,
+          );
         }
         // A detached clone of exactly this commit (BOS-344), borrowing the shared repo's objects: the job writes only its own .git.
         await this.makeClone(repo, dir, spec.commit, null, true);
@@ -1881,7 +1921,9 @@ export class Workspaces {
         }
       };
       const stageTracker = createStageTracker(started);
+      const stepWatch = createStepWatch();
       const onData = (chunk: string) => {
+        const stepFinished = job ? stepWatch.feed(chunk) : false;
         if (job) {
           keepLog(chunk);
           stageTracker.feed(chunk, Date.now());
@@ -1892,8 +1934,8 @@ export class Workspaces {
           slotTaken = true;
           slotTakenAt = Date.now();
           arm(timeoutMs);
-        } else if (job && (slotTaken || !queued) && finishesStep(chunk)) {
-          // BOS-2877: a finished step restarts the clock (up to the hard cap), so a slow host is not mistaken for a stuck check.
+        } else if (job && (slotTaken || !queued) && stepFinished) {
+          // BOS-2877 / BOS-4461: a finished step restarts the clock (up to the hard cap), so a slow host is not mistaken for a stuck check.
           const left = stepLimitMs({ now: Date.now(), slotTakenAt, limitMs: timeoutMs });
           arm(Math.max(left, 1));
         } else if (!slotTaken && tail.includes(CHECK_QUEUED_MARKER)) {
@@ -1988,10 +2030,9 @@ export class Workspaces {
    * worktree can't be touched. If the target moved meanwhile, the push is rejected and the
    * merge is tried once more.
    */
-  async merge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined> = {}, checks: { commands: string[]; timeoutMs?: number } | null = null, phase: MergePhase | null = null, pin?: string, expectTree?: string, scanList?: string): Promise<MergeResult> {
+  async merge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined> = {}, phase: MergePhase | null = null, pin?: string, expectTree?: string, scanList?: string): Promise<MergeResult> {
     if (phase?.phase === "publish" || phase?.phase === "unpublish") return this.ciPublish(spec, secrets, phase, scanList);
     if (phase) return this.mergePhase(spec, target, message, secrets, phase, pin);
-    if (checks?.commands.length) return this.mergeChecked(spec, target, message, secrets, checks.commands, checks.timeoutMs ?? VERIFY_TIMEOUT_MS, expectTree, pin);
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
@@ -2041,7 +2082,7 @@ export class Workspaces {
       if (existsSync(path.join(ticketDir, ".git"))) {
         const dirty = await this.uncommitted(repo, ticketDir);
         if (dirty) return dirty;
-        // Both phases sync, like mergeChecked: finish then sees a commit made since prepare as a changed tree (main_moved).
+        // Both phases sync: finish then sees a commit made since prepare as a changed tree (main_moved).
         if (isClone(ticketDir)) await this.syncBranch(repo, ticketDir, spec.ticketId);
       }
       // finish with expectBase: tryMerge's own fetch tells whether main is still at that base; anything else is main_moved
@@ -2174,6 +2215,10 @@ export class Workspaces {
       }
       const r = await this.gitCode(["push", "--quiet", "--force", url, `${commit}:refs/heads/${branch}`], { cwd: repo, env: auth });
       if (r.code !== 0) throw new Error(`Couldn't push the merge commit to ${branch} for the git host's CI: ${r.stderr.slice(0, 500)}`);
+      // BOS-4242: a fetch since the last push copied a tracking ref of a branch that may since have been deleted (the
+      // throttled sweep) or moved; it is dropped so a clone made from this repo (initClone copies every refs/remotes/origin)
+      // shows the branch at the commit just pushed, or not at all, rather than a stale commit that would read as missing.
+      await this.git(["update-ref", "-d", `refs/remotes/origin/${branch}`], { cwd: repo }).catch(() => undefined);
       return { status: "published", branch, commit, hasWorkflows: true };
     });
   }
@@ -2198,93 +2243,6 @@ export class Workspaces {
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
-  }
-
-  /**
-   * Merges like merge(), but checks the merge commit itself before pushing it (BOS-313, F6).
-   * Two branches that each pass alone can break the target together, so the check runs on a
-   * temporary detached clone of the commit that will be pushed, and exactly that commit is
-   * pushed. The repo lock is held only to build and to push, not during the check. If the target
-   * moved meanwhile, the merge is built again: an unchanged merged tree keeps the earlier check,
-   * a changed one is checked again (three checks at most, then main_moved so the caller retries).
-   */
-  private async mergeChecked(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined>, commands: string[], timeoutMs: number, expectTree?: string, pin?: string): Promise<MergeResult> {
-    const auth = gitAuthEnv(secrets);
-    const repo = this.repoDir(spec.projectId);
-    const branch = `refs/heads/${branchFor(spec.ticketId)}`;
-    const base = this.mergeCheckDir(spec.ticketId);
-    // A leftover from a run that died is cleared once, up front. Each round then gets its own folder, so a stray
-    // process from an earlier round can never write into the tree a later round checks.
-    rmSync(base, { recursive: true, force: true });
-    let dir = base;
-    let checked: { commit: string; tree: string; targetSha: string; branchSha: string } | null = null;
-    let checkedMs = 0;
-    let checks = 0;
-    // A push that failed against this target sha. If the target is still there next round, the push was refused for good.
-    let refused: { targetSha: string; stderr: string } | null = null;
-    for (let round = 0; round < 8; round++) {
-      // Build the merge commit under the lock; push it at once if its tree is already checked.
-      const built = await this.withRepoLock(spec.projectId, async (): Promise<MergeResult | { status: "check"; commit: string; tree: string; targetSha: string; branchSha: string }> => {
-        const ticketDir = this.ticketDir(spec.ticketId);
-        if (existsSync(path.join(ticketDir, ".git"))) {
-          const dirty = await this.uncommitted(repo, ticketDir);
-          if (dirty) return dirty;
-          if (isClone(ticketDir)) await this.syncBranch(repo, ticketDir, spec.ticketId);
-        }
-        const tried = await this.tryMerge(repo, branch, target, auth);
-        if (tried.status !== "clean") return tried;
-        const moved = pinMoved(tried.branchSha, pin);
-        if (moved) return moved;
-        // Same journal rule as the plain merge (BOS-360): a refused branch builds and pushes nothing.
-        const gitIn = (args: string[]) => this.gitCode(args, { cwd: repo });
-        const problems = journalProblems(await journalAt(gitIn, tried.targetSha), await journalAt(gitIn, tried.tree), Date.now(), target);
-        if (problems.length) return { status: "migration_journal" as const, problems };
-        if (refused && refused.targetSha === tried.targetSha) throw new Error(`Couldn't push the merge to ${target}: ${refused.stderr.slice(0, 500)}`);
-        // Only the tree the git host's CI passed may land (BOS-1070); a different one goes back to be published again.
-        if (expectTree && tried.tree !== expectTree) return { status: "main_moved" as const };
-        const commit = await this.git(["commit-tree", tried.tree, "-p", tried.targetSha, "-p", tried.branchSha, "-m", message], { cwd: repo, env: this.authorEnv() });
-        if (!checked || tried.tree !== checked.tree) {
-          dir = path.join(base, `${round}-${Date.now().toString(36)}`);
-          mkdirSync(base, { recursive: true });
-          await this.makeClone(repo, dir, commit, null);
-          return { status: "check", commit, tree: tried.tree, targetSha: tried.targetSha, branchSha: tried.branchSha };
-        }
-        // Same parents as the checked commit: push that very commit. Otherwise the same tree on new parents;
-        // the record still names the commit the check really ran on.
-        const same = checked.targetSha === tried.targetSha && checked.branchSha === tried.branchSha;
-        const toPush = same ? checked.commit : commit;
-        const pushed = await this.pushOrigin(repo, toPush, target, auth);
-        if (pushed.code === 0) return { status: "merged", commit: toPush, checked: { sha: checked.commit, tree: tried.tree, ms: checkedMs }, ...(tried.renamed ? { renamed: tried.renamed } : {}) };
-        // Rejected: either the target moved again, or the push is refused for good (protected branch, bad token,
-        // hook). The next round tells them apart: if the target sha is unchanged, it throws git's message.
-        refused = { targetSha: tried.targetSha, stderr: pushed.stderr };
-        return { status: "check", commit: "", tree: "", targetSha: "", branchSha: "" };
-      });
-      if (built.status !== "check") return built;
-      if (!built.commit) continue;
-      if (checks >= 3) {
-        this.dropMergeCheck(dir, base);
-        return { status: "main_moved" };
-      }
-      checks++;
-      try {
-        for (const command of commands) {
-          const result = await this.runCheck(dir, command, timeoutMs);
-          checkedMs += result.ms;
-          if (!result.ok) return { status: "check_failed", command, result };
-        }
-      } finally {
-        this.dropMergeCheck(dir, base);
-      }
-      checked = { commit: built.commit, tree: built.tree, targetSha: built.targetSha, branchSha: built.branchSha };
-    }
-    // Main kept moving: nothing was pushed, so the caller retries like a lock wait.
-    return { status: "main_moved" };
-  }
-
-  private dropMergeCheck(dir: string, base: string) {
-    rmSync(dir, { recursive: true, force: true });
-    try { rmdirSync(base); } catch { /* not empty or already gone */ }
   }
 
   /**
@@ -2466,6 +2424,122 @@ export class Workspaces {
         conflicts.push({ ticketId: b.ticketId, branch: b.branch, ahead, clashes: true, files });
       }
       return { conflicts };
+    });
+  }
+
+  /**
+   * The trial merge (BOS-4470, BOS-4433 section 5): for each held ticket B, the files it clashes in with main alone, and
+   * for each approved ticket A ahead of it, whether B really clashes with main once A is merged onto it (what the merge
+   * queue will build: A first, then B). If A can't merge onto main by itself, the pair A and B is tried instead.
+   * A real clash leaves out B's own clashes with main and migration bookkeeping (realClashFiles).
+   *
+   * Read-only, as mergeLineConflicts: merge-tree and commit-tree write only unreferenced objects, no ref moves, nothing
+   * is pushed, and no branch code runs (merge-tree runs no hooks, and merge drivers come from the runner's own config).
+   * Only exit codes and conflicted file names are read. One repo lock per call; after `trialBudgetMs` no new item starts
+   * (at least one always does, so every call makes progress) and the answer says `done: false`. A fetch happens only when
+   * the caller asks (a pass's first batch) and the repo's last fetch is older than TRIAL_MERGE_FETCH_FRESH_MS; one that
+   * fails doesn't fail the trial.
+   */
+  async trialMerge(projectId: string, target: string, items: Array<{ ticketId: string; ahead: Array<{ ticketId: string; branch: string }> }>, fetch: boolean, secrets: Record<string, string | undefined> = {}): Promise<TrialMergeResult> {
+    const auth = gitAuthEnv(secrets);
+    return this.withRepoLock(projectId, async () => {
+      const repo = this.repoDir(projectId);
+      if (!existsSync(path.join(repo, "HEAD"))) throw new Error("This runner has no copy of that project's repo.");
+      let fetched = false;
+      if (fetch && Date.now() - (this.lastFetchAt.get(repo) ?? 0) > TRIAL_MERGE_FETCH_FRESH_MS) {
+        // The attempt counts, not only a success: with the remote not answering, the next batch must not wait for it again
+        // while it holds the repo lock. The trial then uses the refs already here; the merge queue tests on main as it is.
+        this.lastFetchAt.set(repo, Date.now());
+        try {
+          await this.fetchOrigin(repo, auth, Math.min(this.fetchTimeoutMs, TRIAL_FETCH_TIMEOUT_MS));
+          fetched = true;
+        } catch (err) {
+          console.warn(`[runner] trial merge: couldn't fetch main, using the copy already here: ${firstLine(err)}`);
+        }
+      }
+      const started = Date.now();
+      const g =(args: string[]) => this.gitCode(args, { cwd: repo });
+      const sha = async (ref: string) => {
+        const r = await g(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+        return r.code === 0 ? r.stdout.trim() : null;
+      };
+      const isAncestor = async (a: string, b: string) => (await g(["merge-base", "--is-ancestor", a, b])).code === 0;
+      // merge-tree's answer: 0 clean (first line the tree), 1 conflicts (the files follow the tree line), anything else unreadable.
+      const tryMerge = async (ours: string, theirs: string): Promise<{ code: 0; tree: string } | { code: 1; files: string[] } | null> => {
+        const r = await g(["merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs]);
+        const lines = r.stdout.split("\n");
+        if (r.code === 0) return { code: 0, tree: (lines[0] ?? "").trim() };
+        if (r.code === 1) return { code: 1, files: [...new Set(lines.slice(1).filter(Boolean))].slice(0, TRIAL_MERGE_FILES_MAX * 5) };
+        return null;
+      };
+      const who = { GIT_AUTHOR_NAME: "Boss Man", GIT_AUTHOR_EMAIL: "bossman@localhost", GIT_COMMITTER_NAME: "Boss Man", GIT_COMMITTER_EMAIL: "bossman@localhost" };
+      const main = await sha(`refs/remotes/origin/${target}`);
+      // Main with A merged onto it, by A's commit: shared across this call's items. null: A clashes with main by itself.
+      const withAhead = new Map<string, string | null | "unreadable">();
+      const mainPlus = async (a: string): Promise<string | null | "unreadable"> => {
+        const known = withAhead.get(a);
+        if (known !== undefined) return known;
+        let out: string | null | "unreadable" = "unreadable";
+        const t = await tryMerge(main!, a);
+        if (t?.code === 1) out = null;
+        else if (t?.code === 0 && /^[0-9a-f]{40,64}$/.test(t.tree)) {
+          const c = await this.gitCode(["commit-tree", t.tree, "-p", main!, "-p", a, "-m", "trial merge (BOS-4470), never referenced"], { cwd: repo, env: who });
+          if (c.code === 0) out = c.stdout.trim();
+        }
+        withAhead.set(a, out);
+        return out;
+      };
+      const done: TrialMergeItem[] = [];
+      for (const item of items) {
+        if (done.length > 0 && Date.now() - started > this.trialBudgetMs) return { items: done, done: false, fetched };
+        const answer: TrialMergeItem = { ticketId: item.ticketId, head: null, mainClash: [], ahead: [] };
+        try {
+          // A clone's branch reaches the shared repo only when it's synced (BOS-343), as for mergeLineConflicts.
+          const dir = this.ticketDir(item.ticketId);
+          if (isClone(dir)) await this.syncBranch(repo, dir, item.ticketId);
+          const mine = await sha(`refs/heads/${branchFor(item.ticketId)}`);
+          const onMain = main && mine ? await tryMerge(main, mine) : null;
+          if (!main || !mine || !onMain) {
+            done.push(answer);
+            continue;
+          }
+          answer.head = mine;
+          answer.mainClash = onMain.code === 1 ? onMain.files.slice(0, TRIAL_MERGE_FILES_MAX).map((f) => f.slice(0, TRIAL_MERGE_PATH_MAX)) : [];
+          const mainClashAll = onMain.code === 1 ? onMain.files : [];
+          for (const a of item.ahead) {
+            if (a.ticketId === item.ticketId || a.branch === branchFor(item.ticketId)) continue;
+            const result = (r: TrialMergeAhead["result"], files: string[] = []) => answer.ahead.push({ ticketId: a.ticketId, result: r, files });
+            const theirs = await sha(`refs/heads/${a.branch}`);
+            if (!theirs) {
+              result("unreadable");
+              continue;
+            }
+            // Already on main, or already inside B: merging it says nothing new.
+            if ((await isAncestor(theirs, main)) || (await isAncestor(theirs, mine))) {
+              result("clean");
+              continue;
+            }
+            const base = await mainPlus(theirs);
+            if (base === "unreadable") {
+              result("unreadable");
+              continue;
+            }
+            const tried = await tryMerge(base ?? theirs, mine);
+            if (!tried) result("unreadable");
+            else if (tried.code === 0) result("clean");
+            else {
+              const files = realClashFiles(tried.files, mainClashAll);
+              result(files.length ? "clash" : "clean", files);
+            }
+          }
+        } catch (err) {
+          console.warn(`[runner] trial merge of ${item.ticketId} couldn't be read: ${firstLine(err)}`);
+          answer.head = null;
+          answer.ahead = [];
+        }
+        done.push(answer);
+      }
+      return { items: done, done: true, fetched };
     });
   }
 
@@ -2800,7 +2874,8 @@ export class Workspaces {
       // Only a per-ticket folder is ever touched: nothing here can reach another folder of the volume.
       if (!UUID.test(ticketId)) continue;
       const dir = path.join(scratchRoot, ticketId);
-      const released = !existsSync(this.ticketDir(ticketId)) && !existsSync(path.join(this.root, "reviews", ticketId));
+      // A no-checkout scratch (BOS-4472) is never "released": it has no checkout, so only the week without a write ends it.
+      const released = !existsSync(this.ticketDir(ticketId)) && !existsSync(path.join(this.root, "reviews", ticketId)) && !existsSync(path.join(dir, NO_CHECKOUT_SCRATCH_MARK));
       const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
       if ((released && age > RELEASED_SCRATCH_KEEP_MS) || age > SCRATCH_KEEP_MS) {
         rmSync(dir, { recursive: true, force: true });

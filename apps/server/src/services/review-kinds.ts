@@ -49,6 +49,17 @@ export async function approvedReview(db: Db, ticketId: string): Promise<boolean>
 }
 
 /**
+ * BOS-1528 / BOS-4454: true when a round has at least one commit-stamped approval, yet not every approved row
+ * carries the same commit head (mixed heads, or a mix of stamped and unstamped approvals). Legacy pre-BOS-1528
+ * rounds and no-repo rounds with no stamped heads at all return false.
+ */
+export function hasInconsistentApprovedHeads(rows: ReadonlyArray<Pick<ReviewRow, "status" | "head">>): boolean {
+  const approved = rows.filter((r) => r.status === "approved");
+  const heads = new Set(approved.map((r) => r.head).filter((h): h is string => !!h));
+  return heads.size > 0 && (heads.size > 1 || approved.some((r) => !r.head));
+}
+
+/**
  * When the ticket's current review round began (BOS-433): the moment its newest round opened. A ticket
  * that was sent back and came to review again opens a new round, so wakes and runs from the rounds
  * before it say nothing about this one. Nothing for a ticket with no reviews yet.
@@ -320,7 +331,7 @@ export const decide = (db: Db, id: string, patch: Partial<Pick<ReviewRow, "statu
 
 /** Reviews that never ran because an earlier one failed. */
 export const skipPending = (db: Db, rows: ReviewRow[]) => db.update(reviewRequests).set({ status: "skipped" }).where(inArray(reviewRequests.id, rows.filter((r) => r.status === "pending").map((r) => r.id)));
-export const reviveSkipped = (db: Db, rows: ReviewRow[]) => db.update(reviewRequests).set({ status: "pending" }).where(inArray(reviewRequests.id, rows.filter((r) => r.status === "skipped").map((r) => r.id)));
+export const reviveSkipped = (db: Db, rows: ReviewRow[]) => db.update(reviewRequests).set({ status: "pending", createdAt: new Date() }).where(inArray(reviewRequests.id, rows.filter((r) => r.status === "skipped").map((r) => r.id)));
 
 /** Every round of a ticket's reviews with reviewer names, newest round first, for the ticket page. */
 export async function listReviews(db: Db, ticketId: string) {
