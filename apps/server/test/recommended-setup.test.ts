@@ -255,6 +255,24 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     expect((await c.list(co.id)).find((i) => i.key === "team")!.status).toBe("todo");
   });
 
+  it("BOS-4645: with the purpose set through the API, team Apply hands the cock-ups review to the senior developer and Undo gives it back to the CEO", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Handover Co");
+    await c.withModel(co);
+    await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    expect((await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" })).statusCode).toBe(200);
+    const cockUps = async () => (await c.db.select().from(tickets).where(and(eq(tickets.companyId, co.id), eq(tickets.title, "Weekly cock-ups review"))))[0]!;
+    expect((await cockUps()).assigneeAgentId).toBe(co.ceoId);
+    const jobsBefore = (await c.db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, co.id))).map((t) => t.id).sort();
+    expect((await c.apply(co.id, "team")).statusCode).toBe(200);
+    const senior = (await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co.id), eq(agents.template, "senior-dev"))))[0]!;
+    expect((await cockUps()).assigneeAgentId).toBe(senior.id);
+    // Apply added no jobs beyond the two the purpose already started for the CEO.
+    expect((await c.db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, co.id))).map((t) => t.id).sort()).toEqual(jobsBefore);
+    expect((await c.undo(co.id, "team")).statusCode).toBe(200);
+    expect((await cockUps()).assigneeAgentId).toBe(co.ceoId);
+  });
+
   it("BOS-4645: the team row is disabled with the reason when the CEO has no funding", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Unfunded Co");
