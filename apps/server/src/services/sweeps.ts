@@ -14,6 +14,7 @@ import { retestOverlapHolds } from "./overlap-retest.js";
 import type { TrialRunners } from "./trial-clash.js";
 import { endRemergePending } from "./remerge-pending.js";
 import { alertNoBlocker } from "./no-blocker-alert.js";
+import { alertUndeliveredQuestions } from "./undelivered-messages.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
@@ -2436,6 +2437,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         await step("overlap re-test", alone("overlap re-test", () => retestOverlapHolds(db, { trial: opts.trialRunners!, release: opts.releaseUnblocked!, tellCeo, now: () => t })), { projects: 0, tested: 0, released: 0, stillHeld: 0, noAnswer: 0 });
       // BOS-3568: after every release pass, a ticket the Board still shows as "no blocker recorded" past its promise is the CEO's card.
       if (!held && opts.detected) await step("no blocker recorded", () => alertNoBlocker(db, t, opts.detected!), 0);
+      // BOS-4289: a blocked ticket waiting on a dropped nudge or chain-cut wake shows as stuck work.
+      if (!held && opts.detected) await step("blocked undelivered question", () => alertUndeliveredQuestions(db, t, opts.detected!), 0);
       const missed = held ? { woken: 0, gaveUp: 0 } : await step("missed work", () => missedWork(t), { woken: 0, gaveUp: 0 });
       // After missed work, so its wakes already count against the free slots (BOS-574).
       const idleSlotsResult: { woken: number } = held ? { woken: 0 } : await step<{ woken: number }>("idle slots", () => idleSlots(t), { woken: 0 });
