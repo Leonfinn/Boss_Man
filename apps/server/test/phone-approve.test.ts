@@ -43,7 +43,7 @@ async function setup(opts: { listen?: boolean } = {}) {
   const logged: string[] = [];
   const stream = new Writable({ write: (chunk, _enc, cb) => (logged.push(String(chunk)), cb()) });
   let leading = true;
-  const leader: Leader = { role: () => (leading ? "leader" : "standby") as never, isLeader: () => leading, onPromote: () => {}, onDemote: () => {}, start: async () => {}, stop: async () => {}, demote: async () => {}, promote: async () => {} };
+  const leader: Leader = { role: () => (leading ? "leader" : "standby") as never, isLeader: () => leading, standbyReason: () => null, onPromote: () => {}, onDemote: () => {}, start: async () => {}, stop: async () => {}, demote: async () => {}, promote: async () => {} };
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, now: () => clock, fetch: fakeFetch, logger: { level: "trace", stream }, leader });
   let base = "";
   if (opts.listen) {
