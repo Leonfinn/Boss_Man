@@ -47,6 +47,7 @@ import { runnerWatchService } from "./services/runner-watch.js";
 import { runnerReportService } from "./services/runner-report.js";
 import { createErrorBuffer, logCompany, logMessage } from "./services/error-buffer.js";
 import { serverStatusService } from "./services/server-status.js";
+import { updateImpactService } from "./services/update-impact.js";
 import { WRAP_LINE } from "./services/watch-triggers.js";
 import { failuresForStatus } from "./services/merge-failures.js";
 import { estimateStatus, mergeEstimateService } from "./services/merge-estimates.js";
@@ -873,6 +874,8 @@ export async function buildApp(opts: AppOptions) {
   };
   // BOS-3477: the merge line's "last one expected by" time against what really landed (merge-estimates.ts).
   const mergeEstimates = mergeEstimateService(db);
+  // BOS-3729: updates per day against held start minutes and restarted merges (update-impact.ts).
+  const updateImpact = updateImpactService(db, opts.now);
   const serverStatus = serverStatusService(db, {
     updateWaits: () => currentUpdateWaits(),
     memory,
@@ -883,6 +886,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-3116: the same two figures the owner's update line shows, so "0 merge checks running" reads with its GitHub waits beside it.
     mergeChecks: async () => ({ running: review.gateState().running + (await serverWaitChecks(db)), waitingForGithub: await review.ciWaitCount() }),
     holdRecords: async () => (await maintenance.history(5)).map((r) => ({ startedAt: r.startedAt.toISOString(), kind: r.kind, endedAt: r.endedAt?.toISOString() ?? null, endTitle: r.endTitle, wrapUpLines: r.events.filter((e) => e.text === "Wrap-up asked" || WRAP_LINE.test(e.text)).map((e) => `${e.at}: ${e.text}`) })),
+    updateImpact: (companyId) => updateImpact.recent(companyId),
     mergeTrain: (id) => mergeTrainStatus(db, id, undefined, (ticketId) => review.seatPhase(ticketId)),
     // BOS-2119: read when server_status is asked, after `review` below is built.
     landingTurns: (id) => review.landingTurnStatus(id),
@@ -3450,7 +3454,7 @@ export async function buildApp(opts: AppOptions) {
     });
 
     // Scheduling and kill switches, the runner update hold, self-deploy, restart and deploy targets (R30, R14, R15).
-    serverAdminRoutes(owner, { db, scheduler, maintenance, runnerReport, launch, selfDeploy, deployWait, deploysSvc, cancelRun: (runId) => runsSvc.cancel(runId), activeWaits: () => currentUpdateWaits(), releaseWatch, approveRunnerCard: async (id, req) => decisionsSvc.answer(id, UPDATE_RUNNERS, { by: await ownerName(req), via: "approved by owner via Updates panel" }) });
+    serverAdminRoutes(owner, { db, scheduler, maintenance, runnerReport, launch, selfDeploy, deployWait, deploysSvc, cancelRun: (runId) => runsSvc.cancel(runId), activeWaits: () => currentUpdateWaits(), updateImpact: (companyId) => updateImpact.recent(companyId), releaseWatch, approveRunnerCard: async (id, req) => decisionsSvc.answer(id, UPDATE_RUNNERS, { by: await ownerName(req), via: "approved by owner via Updates panel" }) });
 
     // The decision queue (R20), ranked, with what each row holds up.
     owner.get("/api/decisions", async () => decisionsSvc.queue());
