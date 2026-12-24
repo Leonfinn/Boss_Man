@@ -53,6 +53,8 @@ if [[ "${1:-}" == *web-browser-tests.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 echo "node $*" >>"$LOG"
 # REAL_TEST_LINES=1 (BOS-3007): the ratchet runs for real, so its verdict on the merged tree is the script's own.
 if [ -n "${REAL_TEST_LINES:-}" ] && [[ "$1" == *check-test-lines.mjs ]]; then exec "$REAL_NODE" "$@"; fi
+# REAL_TEST_CLOCK=1 (BOS-4539): the test-clock scan runs for real, so a planted literal date is found by the script itself.
+if [ -n "${REAL_TEST_CLOCK:-}" ] && [[ "$1" == *check-test-clock.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 # scripts/rebase-migrations.mjs: REBASE_OUT is what it prints, REBASE_RC its exit code (BOS-1048).
 if [[ "$1" == *rebase-migrations.mjs ]]; then printf '%s\n' "${REBASE_OUT:-none: nothing to renumber.}"; exit "${REBASE_RC:-0}"; fi
 if [ -n "${FAIL_ON:-}" ] && [[ "$*" == *"$FAIL_ON"* ]]; then echo "boom"; exit 1; fi
@@ -563,16 +565,22 @@ st scripts/whole.test.sh 'git -C "$here/.." ls-files >/dev/null'
 # shellcheck disable=SC2016
 st scripts/own-temp.test.sh 'T="$(mktemp -d)"; (cd "$T" && git ls-files >/dev/null 2>&1) || true'
 st scripts/check-x.test.sh 'test -n "check-x.sh"'
+# BOS-4539: a test that reads files by a glob (deploy-image-pins.test.sh loops deploy/*.yml) is picked by a changed file the glob matches,
+# not only by a file it names; a glob only in a comment does not count.
+st scripts/reads-glob.test.sh 'for f in deploy/*.yml; do :; done'
+st scripts/comment-glob.test.sh '# for f in deploy/*.yml; do :; done'
 # Only a code line counts as reading the repo: one in a quoted string (a fixture) or a comment does not.
 st scripts/quoted.test.sh "echo 'git ls-files' # git ls-files"
 # A changed file named only on a comment line does not pick the test (BOS-3012), by repo path (sh2) or by file name (sh3).
 st scripts/comment-ntfy.test.sh '  # reads deploy/ntfy.yml'
 st scripts/comment-x.test.sh '# runs x.sh'
 # A test marked fixture-paths-only (BOS-4516) names real repo paths in fixtures it never reads: the repo-path rule skips it (sh2),
-# but the file-name rule for its own folder still picks it when a script it names changes (sh3).
+# but the file-name rule for its own folder still picks it when a script it names changes (sh3). test-lines-baseline.json in
+# the same folder (scripts/test-lines-baseline.json, BOS-4564) does not pick it: the test only names it in a fixture. A data
+# file the test really reads (scripts/squeeze-skip.txt) still picks it (sh5).
 # shellcheck disable=SC2016
 st scripts/fixture-only.test.sh '# shell-tests-for-changes: fixture-paths-only
-: "deploy/ntfy.yml" "$here/x.sh"'
+: "deploy/ntfy.yml" "$here/x.sh" "$here/test-lines-baseline.json" "$here/squeeze-skip.txt"'
 g add -A; g commit -q -m "shell tests"; g update-ref refs/remotes/origin/main HEAD
 marks() { find "$t/marks" -maxdepth 1 -name 'ran-*' -printf '%f\n' | sed 's/^ran-//' | sort | tr '\n' ' '; }
 g checkout -q -B sh1 origin/main; commit scripts/subject.sh
@@ -590,10 +598,16 @@ grep -qF "test-shell: FAILED scripts/subject.test.sh" "$t/out" || fail "planted:
 # A changed compose file runs the shell test that names it by path, and a server change only the whole-repo one.
 g checkout -q -B sh2 origin/main; commit deploy/ntfy.yml
 rm -f "$t/marks"/*; run 0 "a queued check runs the shell test naming a changed compose file" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
-[ "$(marks)" = "reads-ntfy.test.sh whole.test.sh " ] || fail "shell tests for a compose change: ran $(marks)"
+[ "$(marks)" = "reads-glob.test.sh reads-ntfy.test.sh whole.test.sh " ] || fail "shell tests for a compose change: ran $(marks)"
 g checkout -q -B sh3 origin/main; commit apps/server/src/s.ts scripts/x.sh
 rm -f "$t/marks"/*; run 0 "x.sh does not pick check-x.test.sh" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
 [ "$(marks)" = "fixture-only.test.sh whole.test.sh " ] || fail "shell tests for a server change and x.sh: ran $(marks)"
+g checkout -q -B sh4 origin/main; commit scripts/test-lines-baseline.json
+rm -f "$t/marks"/*; run 0 "a scripts data file does not pick a fixture-paths-only test" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
+[ "$(marks)" = "whole.test.sh " ] || fail "shell tests for a baseline data-file change: ran $(marks)"
+g checkout -q -B sh5 origin/main; commit scripts/squeeze-skip.txt
+rm -f "$t/marks"/*; run 0 "a data file the fixture-paths-only test reads still picks it" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
+[ "$(marks)" = "fixture-only.test.sh whole.test.sh " ] || fail "shell tests for a read data-file change: ran $(marks)"
 # The full check that runs next runs every shell test itself: none here.
 g checkout -q sh1
 rm -f "$t/marks"/*; run 0 "full check next runs no shell tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_FULL_CHECK_NEXT=1 TMPDIR="$t/marks"
@@ -980,6 +994,53 @@ run 1 "ratchet, merge conflict" env REAL_TEST_LINES=1
 grep -q "^FAIL  merge with origin/main is clean" "$t/out" || fail "conflict: merge step not FAIL: $(cat "$t/out")"
 ! grep -q "ratchet (on your branch merged" "$t/out" || fail "conflict: merged ratchet ran: $(cat "$t/out")"
 
+# BOS-4539: the test-clock guard runs when a test file changes, and fails only for a literal date in a file THIS branch changed:
+# a date already on main (that has just come into the 60-day window) is main's, not the branch's. Dates come from the clock now.
+cp "$here/check-test-clock.mjs" "$repo/scripts/"
+tc_main="$(g rev-parse origin/main)"
+tc_soon="$(date -u -d '+10 days' +%F)"
+g checkout -q -B tcbad origin/main
+mkdir -p "$repo/apps/server/test"
+printf 'const at = Date.now();\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g add -A; g commit -q -m "a new test with a literal date 10 days ahead"
+run 1 "test clock: a new test with a near date" env REAL_TEST_CLOCK=1
+grep -q "^FAIL  guard: test clock" "$t/out" || fail "test clock: no FAIL line: $(cat "$t/out")"
+grep -qF "apps/server/test/clock-bomb.test.ts:2" "$t/out" || fail "test clock: file and line not named: $(cat "$t/out")"
+grep -qF "daysFromToday" "$t/out" || fail "test clock: no fix named: $(cat "$t/out")"
+# The same file with the marker passes.
+printf 'const at = Date.now();\n// test-clock-ok: rendered text only\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g commit -q -am "marked"
+run 0 "test clock: a marked date" env REAL_TEST_CLOCK=1
+grep -q "^PASS  guard: test clock" "$t/out" || fail "test clock: marked date not a PASS: $(cat "$t/out")"
+# A near date in a file main already has is not this branch's: another test file changed, the step passes.
+g checkout -q -B tcmain origin/main
+cp "$here/check-test-clock.mjs" "$repo/scripts/" # main has the guard (the branch above carried it)
+printf 'const at = Date.now();\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g add -A; g commit -q -m "main: a near date"; g update-ref refs/remotes/origin/main HEAD
+commit apps/server/test/other.test.ts
+run 0 "test clock: main's own near date" env REAL_TEST_CLOCK=1
+grep -q "^PASS  guard: test clock" "$t/out" || fail "test clock: main's date blamed on the branch: $(cat "$t/out")"
+# A branch that changes no test file does not run the scan at all.
+g checkout -q -B tcnone origin/main; commit apps/server/src/s.ts
+run 0 "test clock: no test file changed" env REAL_TEST_CLOCK=1
+! grep -q "guard: test clock" "$t/out" || fail "test clock ran with no test file changed: $(cat "$t/out")"
+g update-ref refs/remotes/origin/main "$tc_main"
+
+# BOS-4539: the owner-controls guard runs for a .tsx outside pages/ and components/ (the test walks all of apps/web/src), and the
+# commands gate for a changed README or install guide.
+g checkout -q -B ocapp origin/main; commit apps/web/src/App.tsx
+run 0 "owner controls: a .tsx outside pages and components" env
+logged "pnpm --filter @boss-man/server exec vitest run test/owner-control-list.test.ts" "guard: owner controls for App.tsx"
+g checkout -q -B cgdoc origin/main; commit docs/35-install-from-images.md
+run 0 "commands gate: an install guide changed" env
+logged "pnpm --filter @boss-man/site exec vitest run test/commands-gate.test.ts" "guard: commands gate for an install guide"
+run 1 "commands gate guard fails" env FAIL_ON=commands-gate.test
+grep -q "^FAIL  guard: commands gate" "$t/out" || fail "commands gate FAIL line: $(cat "$t/out")"
+grep -qF "RECORDED_PLACEHOLDERS" "$t/out" || fail "commands gate hint names the list: $(cat "$t/out")"
+g checkout -q -B cgnone origin/main; commit apps/server/src/s.ts
+run 0 "commands gate: not for a server-only change" env
+notlogged "commands-gate.test.ts" "guard: commands gate not for a server-only change"
+
 # BOS-2484: the report-only squeeze. A fresh repo with a stub scripts/squeeze-test.sh that logs its file and answers by name.
 repo="$t/sq"; mkdir -p "$repo/scripts"
 cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/squeeze-skip.txt" "$repo/scripts/"
@@ -1254,5 +1315,45 @@ logged "pnpm --filter @boss-man/web exec vitest run test/removed-browser.test.ts
 grep -qF "SKIP  whole-repo browser tests (apps/web, 3 files): skipped on a pre-review check, the merge gate and GitHub CI run them" "$t/out" \
   || fail "removed-string browser test: skipped count should be 3: $(cat "$t/out")"
 notlogged "shell-layout.test.ts" "removed-string browser test skips unrelated browser tests"
+
+# BOS-4597: a queued pre-review check skips the blanket apps/server whole-repo sweep. It keeps the branch's own tests, a test
+# reading another package the branch changed (reads-web.test.ts, apps/web) and a test naming a changed file outside the
+# packages (names-caddy.test.ts, deploy/Caddyfile, which starts no other step); a test that only reads the server itself (guard-a.test.ts) waits for
+# the merge check. The merge check and CHECK_QUICK_WHOLE_REPO=1 still run all of them.
+g checkout -q -B prb-server-base origin/main
+wr apps/server/src/svc.ts 'export const svc = 1;'
+wr apps/server/test/guard-a.test.ts 'import { readdirSync } from "node:fs"; readdirSync(new URL("../src/", import.meta.url));'
+wr apps/server/test/names-caddy.test.ts 'import { readFileSync } from "node:fs"; readFileSync(new URL("../../../deploy/Caddyfile", import.meta.url));'
+wr deploy/Caddyfile 'example.com {}'
+g add -A; g commit -q -m "server whole-repo fixtures"; g update-ref refs/remotes/origin/main HEAD
+
+# 8. Server change plus the branch's own whole-repo test: only that test is kept, the other 3 are skipped.
+g checkout -q -B prb-server-own origin/main
+wr apps/server/test/own-guard.test.ts 'import { existsSync } from "node:fs"; existsSync(new URL("../src/svc.ts", import.meta.url));'
+g add -A; g commit -q -m "own server guard"; commit apps/server/src/svc.ts
+run 0 "pre-review server change skips blanket server sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP  whole-repo tests (apps/server, 3 of 4 files): skipped on a pre-review check, the merge check and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)" "$t/out" \
+  || fail "pre-review server: missing SKIP line: $(cat "$t/out")"
+logged "own-guard.test.ts" "pre-review server runs the branch's own whole-repo test"
+logged "pnpm --filter @boss-man/server exec vitest related --run" "pre-review server still runs the related tests"
+grep -q "^PASS  merge with origin" "$t/out" || fail "pre-review server: the cheap steps did not run: $(cat "$t/out")"
+notlogged "guard-a.test.ts" "pre-review server skips a test reading only the server"
+notlogged "names-caddy.test.ts" "pre-review server skips a Caddyfile test when the Caddyfile did not change"
+notlogged "reads-web.test.ts" "pre-review server skips a web-reading test when web did not change"
+
+# 9. Server, web and Caddyfile changes: the web-reading and Caddyfile-naming tests are kept, guard-a.test.ts is skipped.
+g checkout -q -B prb-server-cross origin/main; commit apps/server/src/svc.ts apps/web/src/lib/format.ts deploy/Caddyfile
+run 0 "pre-review server change keeps tests tied to the change" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP  whole-repo tests (apps/server, 1 of 3 files)" "$t/out" || fail "pre-review server cross: missing SKIP line: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/names-caddy.test.ts test/reads-web.test.ts" "pre-review server keeps tied tests"
+notlogged "guard-a.test.ts" "pre-review server cross skips guard-a"
+
+# 10. The merge check, and a pre-review check with CHECK_QUICK_WHOLE_REPO=1, run the whole server set with no SKIP line.
+run 0 "merge check runs the whole server sweep" env BOSSMAN_MERGE_CHECK=1
+! grep -q "SKIP  whole-repo tests (apps/server" "$t/out" || fail "merge check printed server SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/guard-a.test.ts test/names-caddy.test.ts test/reads-web.test.ts" "merge check runs all server whole-repo tests"
+run 0 "pre-review with CHECK_QUICK_WHOLE_REPO=1 runs the whole server sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_WHOLE_REPO=1
+! grep -q "SKIP  whole-repo tests (apps/server" "$t/out" || fail "CHECK_QUICK_WHOLE_REPO=1 printed server SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/guard-a.test.ts test/names-caddy.test.ts test/reads-web.test.ts" "CHECK_QUICK_WHOLE_REPO=1 runs all server whole-repo tests"
 
 echo "check-quick.test.sh: ok"

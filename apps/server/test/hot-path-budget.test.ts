@@ -22,6 +22,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { runners, settings } from "../src/db/schema.js";
 import { pruneRunnerEvents } from "../src/services/housekeeping.js";
+import { planShareAccuracy } from "../src/services/plan-share.js";
 import { refundQuotaHolds, repairReadout } from "../src/services/cost-repair.js";
 
 // 100 ms on the owner's host and at the merge gate. GitHub's shared runners read 2.5-5x slower (funding status 121 ms and
@@ -29,7 +30,7 @@ import { refundQuotaHolds, repairReadout } from "../src/services/cost-repair.js"
 // the 3-4 s freeze this test exists for.
 const LIMIT_MS = process.env.GITHUB_ACTIONS === "true" ? 300 : 100;
 const ITERATIONS = 7;
-const COUNTS = { runs: 20_000, costEvents: 50_000, decisions: 2_000, tickets: 1_000, wakes: 100 };
+const COUNTS = { runs: 20_000, costEvents: 50_000, decisions: 2_000, tickets: 1_000, wakes: 100, readings: 8_600 };
 
 /** Looser ceiling for KNOWN_SLOW items: still catches a real regression (the BOS-643 dateIn loop blocked 3-4 s). Removing the entry tightens the item to LIMIT_MS. */
 const KNOWN_SLOW_CEILING_MS = 1000;
@@ -136,6 +137,19 @@ async function seed() {
       cost_micros: "10000 + g % 5000",
     },
     COUNTS.costEvents,
+  );
+  // BOS-4674: a month of weekly readings, one every 5 minutes, so the funding status works out each company's part of the
+  // plan's week over every cost event and run above.
+  await fill(
+    "quota_samples",
+    {
+      funding_source_id: `'${ctx.source.id}'`,
+      window: "'seven_day'",
+      observed_at: "now() - (g * 5 || ' minutes')::interval",
+      resets_at: "now() + interval '2 days' - ((floor((g * 5 / 1440.0 - 5) / 7) + 1) * 7 || ' days')::interval",
+      utilization: "0.9 * (1 - (((g * 5 + 2 * 1440) % 10080) / 10080.0))",
+    },
+    COUNTS.readings,
   );
   await fill("decisions", { company_id: co, status: `(case when g % 50 = 0 then 'open' else 'answered' end)::decision_status` }, COUNTS.decisions);
   // BOS-3815: the burst a sweep makes (BOS-3799 measured 96 wakes at once), waiting because the runner isn't connected, so
@@ -284,6 +298,11 @@ function items(): Record<string, () => Promise<unknown>> {
     "pass: runner events prune": () => pruneRunnerEvents(ctx.db, { days: 60 }),
     // routes the web polls
     "route: funding status": get(`/api/funding-sources/${ctx.source.id}/status`),
+    // server_status works this out for every subscription (BOS-4674).
+    "plan shares: error against the readings": async () => {
+      const [s] = await planShareAccuracy(ctx.db, new Date());
+      if (!s?.meters[0]?.weeks.length) throw new Error("no full week was measured");
+    },
     "route: funding sources": get("/api/funding-sources"),
     "route: budgets": get("/api/budgets"),
     "route: decisions": get("/api/decisions"),
