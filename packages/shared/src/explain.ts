@@ -247,7 +247,14 @@ function explainSegment(seg: string): Part {
   const nested = /^\w+\+?=\$\((.+)$/.exec(args[0] ?? "");
   if (nested) args[0] = nested[1]!.replace(/\)$/, "");
   let assigns = Boolean(nested);
-  while (args[0] && (/^\w+\+?=/.test(args[0]) || KEYWORDS.has(args[0]) || /^[\w-]+\(\)$|^[\w-]*\)$/.test(args[0]))) assigns = /^\w+\+?=/.test(args.shift()!) || assigns;
+  // Count the leading words, then drop them in one go: a shift() per word moves the whole rest of a long list each time (BOS-4768).
+  let lead = 0;
+  for (; args[lead]; lead++) {
+    const word = args[lead]!;
+    if (/^\w+\+?=/.test(word)) assigns = true;
+    else if (!KEYWORDS.has(word) && !/^[\w-]+\(\)$|^[\w-]*\)$/.test(word)) break;
+  }
+  args.splice(0, lead);
   const program = (args[0] ?? "").split("/").pop() ?? "";
   const first = seg.trimStart().split(/\s+/)[0] ?? "";
   const rest = args.slice(1);
@@ -266,8 +273,10 @@ function explainSegment(seg: string): Part {
     // Without -e the first operand is the script, not a file.
     const files = flags.some((f) => f === "-e" || f === "-f") ? operands : operands.slice(1);
     // `sed -i <script> /dev/null` (or no file) edits nothing, unless the script writes/runs (w, W, e) or is read from a file (-f) (BOS-680).
-    const sedScript = operands.slice(0, 1).join(" ") + " " + flags.join(" ");
-    const nothing = files.every((f) => f === "/dev/null") && !flags.some((f) => f === "-f" || /^--file/.test(f)) && !sedExecs(sedScript) && !sedWrites(sedScript);
+    // A script joined to its option (-es/a/b/, --expression=s/a/b/) sits among the flags; then no operand is one.
+    const joined = flags.flatMap((f) => /^(?:-[nErsuz]*e|--expression=)([\s\S]+)$/.exec(f)?.[1] ?? []);
+    const sedScripts = joined.length ? joined : operands.slice(0, 1);
+    const nothing = files.every((f) => f === "/dev/null") && !flags.some((f) => f === "-f" || /^--file/.test(f)) && !sedScripts.some((s) => sedExecs(s) || sedWrites(s));
     p = flags.some((f) => /^-\w*i/.test(f)) && nothing ? part("reads", "") : flags.some((f) => /^-\w*i/.test(f)) ? part("changes", "Edits files in place", files) : part("reads", "", files.filter((a) => a.includes("/")));
   }
   else if (program === "git") {

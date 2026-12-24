@@ -6,7 +6,7 @@ import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { companies, decisions, runners, runs } from "../src/db/schema.js";
-import { runLimitReason } from "../src/services/run-time-limit.js";
+import { runLimitReason, DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
 const MIN = 60_000;
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -46,14 +46,13 @@ async function setup() {
 }
 
 describe("run time limit", () => {
-  it("is off by default: a very old run is left alone", async () => {
+  it("BOS-3666: a new company starts with the default limit, so a very old run is stopped", async () => {
     ctx = await setup();
-    expect((await ctx.db.select().from(companies).where(eq(companies.id, ctx.company.id)))[0]!.maxRunMinutes).toBeNull();
+    // A company created through the API (the setup wizard's own create) starts with the shared default, not none.
+    expect((await ctx.db.select().from(companies).where(eq(companies.id, ctx.company.id)))[0]!.maxRunMinutes).toBe(DEFAULT_MAX_RUN_MINUTES);
     const id = await ctx.startRun(24 * 60);
     await ctx.sweeps.run();
-    expect(ctx.sent.filter((c) => c.type === "run.cancel")).toEqual([]);
-    expect((await ctx.row(id)).cancelRequestedAt).toBeNull();
-    expect(await ctx.limitCards()).toEqual([]);
+    expect(ctx.sent.filter((c) => c.type === "run.cancel")).toEqual([{ type: "run.cancel", runId: id }]);
   });
 
   it("stops a run past the limit through the normal cancel, once, and leaves a younger run alone", async () => {
@@ -151,7 +150,7 @@ describe("run time limit", () => {
     ctx = await setup();
     const res = await ctx.app.inject({ method: "PATCH", url: `/api/companies/${ctx.company.id}`, payload: { maxRunMinutes: 5 } });
     expect(res.statusCode).toBe(401);
-    expect((await ctx.db.select().from(companies).where(eq(companies.id, ctx.company.id)))[0]!.maxRunMinutes).toBeNull();
+    expect((await ctx.db.select().from(companies).where(eq(companies.id, ctx.company.id)))[0]!.maxRunMinutes).toBe(DEFAULT_MAX_RUN_MINUTES);
   });
 });
 

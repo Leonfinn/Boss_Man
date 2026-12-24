@@ -25,6 +25,7 @@ import { ledgerStatus } from "./stuck-ledger.js";
 import type { StallSummary } from "./stall-monitor.js";
 import type { SlowOwnerRoutesSummary } from "./owner-route-timing.js";
 import type { WatchStatus } from "./self-deploy.js";
+import type { UpdateImpactDay } from "./update-impact.js";
 import type { UpdaterWatchStatus } from "./release-watch.js";
 
 type WatchOverview = WatchStatus | UpdaterWatchStatus;
@@ -53,7 +54,7 @@ export type ServerStatusDeps = {
   errors: ErrorBuffer;
   /** Event-loop stalls, GC pauses and memory (stall-monitor.ts, BOS-432). Server-wide; route patterns only, no ids. */
   stalls?: () => StallSummary;
-  /** Owner GETs over 5 s and ones stopped by their time limit (owner-route-timing.ts, BOS-3416). Route patterns only, no ids. */
+  /** Owner GETs over 5 s and ones stopped by their time limit (owner-route-timing.ts, BOS-3416), and each route's typical and slowest load over the last day (BOS-3623, `lastDay`). Route patterns only, no ids. */
   slowOwnerRoutes?: () => SlowOwnerRoutesSummary;
   /** Whether runners keep a core back for the server, database and proxy, and which threads (launcher GET /cpu, BOS-586). Absent or null: no launcher. */
   cpuReserve?: () => Promise<unknown>;
@@ -81,6 +82,8 @@ export type ServerStatusDeps = {
   mergeEstimates?: (companyId: string) => Promise<unknown>;
   /** BOS-2811: the last 5 update-hold records (start, kind, end title, wrap-up lines), read-only. Absent: null. */
   holdRecords?: () => Promise<unknown>;
+  /** BOS-3729: the last 14 UTC days of updates, held start minutes and restarted merges (update-impact.ts). Absent: null. */
+  updateImpact?: (companyId: string) => Promise<UpdateImpactDay[]>;
   /** The merge train per project on this server: seats, who is seated and waits, tickets held to land alone, stall clocks (merge-stall.ts, BOS-1515). Absent: null. */
   mergeTrain?: (companyId: string) => Promise<unknown>;
   /**
@@ -267,9 +270,9 @@ const gib = (bytes: number) => Math.round((bytes / GIB) * 10) / 10;
 /**
  * BOS-4498: the last workspace disk report the company's runner sent, read from what the server already stored
  * (runners.diskUsedBytes, diskCheckedAt, diskFolders: the very columns Settings → Runner "Workspaces" and the Server health card read).
- * `workspacesGb` is the Settings "Workspaces" figure: ticket copies + shared repositories + saved patches + kept scratch, as the runner's
- * hourly clean-up counts them. `folders` are the whole folders the runner measures every few hours (a different, larger measure; absent
- * from an older runner). The per-ticket sizes are not stored by the server, so they are not here. Null when no report has arrived.
+ * `workspacesGb` is the Settings "Workspaces" figure: ticket copies + shared repositories + saved patches + kept scratch + package store,
+ * as the runner's hourly clean-up counts them. `folders` are the whole folders the runner measures every few hours (a different, larger measure; absent
+ * from an older runner). Per-ticket copy sizes are not stored by the server, so they are not here. `reported: false` when no report has arrived.
  */
 export function workspaceDiskView(
   runner: { diskUsedBytes: number | null; diskCheckedAt: Date | null; diskFolders: { totalBytes: number | null; folders: { key: string; bytes: number; inDockerVolume: boolean; insideKey?: string }[] } | null } | undefined,
@@ -285,7 +288,7 @@ export function workspaceDiskView(
     workspacesGb: gib(runner.diskUsedBytes),
     readAt: runner.diskCheckedAt.toISOString(),
     ageSeconds: Math.max(0, Math.round((at.getTime() - runner.diskCheckedAt.getTime()) / 1000)),
-    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches and kept scratch. Per-ticket sizes are not stored by the server.",
+    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. Per-ticket copy sizes are not stored by the server.",
     folders: f
       ? {
           note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not stored.",
@@ -435,6 +438,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         maintenance: await deps.hold(),
         // BOS-2811: past holds, so "what did the banner say" is read, not worked out. Server-wide update facts, no error text.
         holdRecords: deps.holdRecords ? await deps.holdRecords().catch(() => null) : null,
+        // BOS-3729: updates per day against the minutes new starts were held and merges restarted by a switch.
+        updateImpact: deps.updateImpact ? await deps.updateImpact(companyId).catch(() => null) : null,
         // BOS-2058: every update wait that is on (what it waits on, since when, when it ends): the owner's screens read the same list.
         updateWaits: deps.updateWaits ? await deps.updateWaits().catch(() => null) : null,
         // DR-085 (BOS-3245): the stuck-work ledger's open faults (key, fixer, since, next climb) and 7 days of tallies per kind.
