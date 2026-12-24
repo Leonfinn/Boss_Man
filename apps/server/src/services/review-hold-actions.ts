@@ -35,14 +35,14 @@ export async function releaseHold(this: ReviewSelf, ctx: ReviewCtx, ticketId: st
   // for this window, and writes who did it and why into the merge record.
   const window = !hold.reviewerAgentId && !hold.reviewRequestId ? await releaseWindowHold(db, ticketId) : null;
   const why = o.reason?.replace(/\s+/g, " ").trim() ?? "";
-  if (window) {
-    if (!why) throw new ReviewError(400, "Give a reason for letting this ticket past the release window.");
-    await overrideReleaseWindow(db, ticketId, { by: by.name, agentId: by.agentId ?? null, reason: why, openedAt: window.openedAt });
-  }
+  const fromPage = !by.agentId;
+  if (window && !why && !fromPage) throw new ReviewError(400, "Give a reason for letting this ticket past the release window.");
+  const note = why || "released by the owner from the ticket page";
+  if (window) await overrideReleaseWindow(db, ticketId, { by: by.name, agentId: by.agentId ?? null, reason: note, openedAt: window.openedAt });
   if (!(await closeHold(db, hold, "released", by.name))) throw new ReviewError(409, "That hold was already ended.");
   if (window) {
-    await lineEvent(db, t, { event: "hold_overridden", hold: "release_window", by: by.name, note: why.slice(0, 200) });
-    await record(db, { companyId: t.companyId, agentId: by.agentId ?? null, ticketId, kind: "review_hold_released", summary: `${by.name} let this ticket past the release window: ${why}` });
+    await lineEvent(db, t, { event: "hold_overridden", hold: "release_window", by: by.name, note: note.slice(0, 200) });
+    await record(db, { companyId: t.companyId, agentId: by.agentId ?? null, ticketId, kind: "review_hold_released", summary: `${by.name} let this ticket past the release window: ${note}` });
   } else {
     await record(db, { companyId: t.companyId, agentId: by.agentId ?? null, ticketId, kind: "review_hold_released", summary: `${by.name} released the hold; the merge goes on.` });
   }

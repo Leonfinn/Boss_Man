@@ -1002,7 +1002,8 @@ export function mergeQueueService(
         // BOS-3211: the release window holds a workflow-file change (Boss Man's own hold, or none placed yet).
         const window = holds.find((h): h is Extract<typeof h, { kind: "release_window" }> => h.kind === "release_window");
         if (window && (!hold || (hold.system && !waitIds.length))) {
-          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${window.label}`, stuck: false, next: "It changes workflow files, so it merges by itself when the release window closes. Nobody needs to review it again.", actor: "system", decisionId: null });
+          const what = window.because === "docs_record" ? 'the "Docs checked up to" line in CHANGELOG.md' : "workflow files";
+          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${window.label}`, stuck: false, next: `It changes ${what}, so it merges by itself when the release window closes. Nobody needs to review it again.`, actor: "system", decisionId: null });
           continue;
         }
         if (hold) {

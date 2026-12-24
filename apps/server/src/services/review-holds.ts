@@ -290,8 +290,8 @@ export type MergeHold =
   /** `github` (BOS-3118): the check still going is the GitHub CI before review, not the quick check. */
   | { kind: "check"; id: string; commit: string; github?: boolean }
   | { kind: "waits"; ids: string[] }
-  /** BOS-3211: the project's release window is open and the ticket changes workflow files. */
-  | { kind: "release_window"; label: string; closesBy: string };
+  /** BOS-3211 / BOS-4157: the project's release window is open and the ticket changes workflow files or the docs-check line in CHANGELOG.md. */
+  | { kind: "release_window"; label: string; closesBy: string; because: "workflows" | "docs_record" };
 
 /**
  * Everything that holds this ticket's merge, in the order the merge paths refuse it (DR-061 Q2b): the owner's open
@@ -315,7 +315,7 @@ export async function mergeHolds(db: Db, ticketId: string): Promise<MergeHold[]>
     if (ids.length) out.push({ kind: "waits", ids });
   }
   const window = await releaseWindowHold(db, ticketId);
-  if (window) out.push({ kind: "release_window", label: window.label, closesBy: window.closesBy });
+  if (window) out.push({ kind: "release_window", label: window.label, closesBy: window.closesBy, because: window.because });
   return out;
 }
 

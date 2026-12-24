@@ -243,6 +243,41 @@ describe("the window's steps (pure)", () => {
     expect(lapsed.closed).toMatchObject({ why: "time_limit" });
     expect(lapsed.state.open).toBeNull();
   });
+
+  it("BOS-4157: a new docs record keeps the half-made release until a Release run succeeds or the limit passes", () => {
+    const o = opened().state;
+    const failed = stepWindow(o, { record: SHA_B, runs: [run(12, 30, "completed", "failure", 40)], taggedRuns: { 12: true }, version: "0.1.0-beta.5", now: at(45) });
+    expect(failed.state.open?.halfMade).toMatchObject({ runId: 12, version: "0.1.0-beta.5" });
+
+    // A new record at minute 50 replaces the window but carries the half-made release with it.
+    const newer = stepWindow(failed.state, { record: SHA_A, runs: [run(12, 30, "completed", "failure", 40)], now: at(50) });
+    expect(newer.opened).toMatchObject({ record: SHA_A, openedAt: at(50).toISOString() });
+    expect(newer.state.open?.halfMade).toMatchObject({ runId: 12, version: "0.1.0-beta.5" });
+
+    // A run refused before tagging, started after the new record, cannot close the carried half-made release.
+    const refused = stepWindow(newer.state, { record: SHA_A, runs: [run(13, 60, "completed", "failure", 62)], taggedRuns: { 13: false }, version: "0.1.0-beta.5", now: at(65) });
+    expect(refused.closed).toBeUndefined();
+    expect(refused.state.open?.halfMade?.runId).toBe(12);
+
+    // A successful Release run still closes it.
+    const ok = stepWindow(refused.state, { record: SHA_A, runs: [run(14, 70, "completed", "success", 72)], taggedRuns: {}, version: "0.1.0-beta.5", now: at(75) });
+    expect(ok.closed).toMatchObject({ why: "release_ended", run: { id: 14, conclusion: "success" } });
+    expect(ok.state.open).toBeNull();
+  });
+
+  it("BOS-4157: two tagged failures announce the half-made release once, not again on every sweep", () => {
+    const o = opened().state;
+    const runs = [run(12, 30, "completed", "failure", 40), run(13, 50, "completed", "failure", 55)];
+    const first = stepWindow(o, { record: SHA_B, runs, taggedRuns: { 12: true, 13: true }, version: "0.1.0-beta.5", now: at(60) });
+    expect(first.halfMade).toMatchObject({ runId: 13, version: "0.1.0-beta.5" });
+    expect(first.state.open?.halfMade?.runId).toBe(13);
+
+    const second = stepWindow(first.state, { record: SHA_B, runs, taggedRuns: { 12: true, 13: true }, version: "0.1.0-beta.5", now: at(62) });
+    expect(second.halfMade).toBeUndefined();
+    expect(second.state.open?.halfMade?.runId).toBe(13);
+    const third = stepWindow(second.state, { record: SHA_B, runs, taggedRuns: { 12: true, 13: true }, version: "0.1.0-beta.5", now: at(64) });
+    expect(third.halfMade).toBeUndefined();
+  });
 });
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
@@ -267,7 +302,7 @@ async function setup() {
   const { db } = shared;
   const built = await (app ??= buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" }));
   const cookie = await signedInOwner(db);
-  const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const ceo = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Chief" })).json() as { id: string };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
@@ -628,6 +663,10 @@ describe("half-made release, docs-record hold, CEO override and repos without Re
     expect(await c.lineRows(docsRec.id, "hold_started")).toEqual([
       expect.objectContaining({ hold: "release_window", note: expect.stringContaining("half-made release of 0.1.0-beta.5 is waiting to be finished") }),
     ]);
+    const docsQueue = (await c.req("GET", `/api/companies/${c.company.id}/merge-queue`)).json() as { waiting: Array<{ ticketId: string; next: string }> };
+    const docsRow = docsQueue.waiting.find((w) => w.ticketId === docsRec.id);
+    expect(docsRow?.next).toContain('It changes the "Docs checked up to" line in CHANGELOG.md');
+    expect(docsRow?.next).not.toContain("It changes workflow files");
     expect(c.state.prepares).toBe(0);
 
     // Ordinary What's new edit in CHANGELOG.md (does not touch the record line): merges as normal.
@@ -674,6 +713,26 @@ describe("half-made release, docs-record hold, CEO override and repos without Re
     expect(override).toMatchObject({ event: "hold_overridden", hold: "release_window", by: "Chief", note: why });
   });
 
+  it("lets the owner release a release-window hold from the ticket page (the page sends no reason) and records it", async () => {
+    const c = await setup();
+    await c.openWindow();
+    const t = await c.newTicket("Workflow fix", [".github/workflows/ci.yml"]);
+    await c.req("POST", `/api/tickets/${t.id}/review`, { verdict: "approved" });
+    expect(await c.openHolds(t.id)).toHaveLength(1);
+
+    // The ticket page's "Release hold" button posts no body, so this is the request the owner really sends.
+    const rel = await c.req("POST", `/api/tickets/${t.id}/hold/release`);
+    expect(rel.statusCode).toBeLessThan(300);
+    expect(rel.json()).toMatchObject({ outcome: "released" });
+    await c.passGate(t.id);
+    expect(await c.waitFor(async () => (await c.landing(t.id))?.state === "finished")).toBe(true);
+    expect(c.state.finishes).toBe(1);
+
+    const rows = await c.db.select({ ticketId: activity.ticketId, at: activity.at, detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "merge_line")));
+    const override = rows.map((r) => exportRow({ ticketId: r.ticketId, at: r.at, detail: r.detail as Record<string, unknown> })).find((r) => r.event === "hold_overridden");
+    expect(override).toMatchObject({ event: "hold_overridden", hold: "release_window", by: "leon", note: "released by the owner from the ticket page" });
+  });
+
   it("does nothing for a company whose repo has no Release workflow", async () => {
     const c = await setup();
     let clock = at(0);
@@ -703,4 +762,84 @@ describe("half-made release, docs-record hold, CEO override and repos without Re
     expect(await c.waitFor(async () => (await c.landing(t.id))?.state === "finished")).toBe(true);
     expect(c.state.finishes).toBe(1);
   });
+
+  // BOS-3955 review rule (a change to when a merge is held): earlier rules this change touches are BOS-3211/BOS-3925
+  // (the open window holds workflow-file changes and they merge by themselves once it closes), BOS-4148 (a rehearsal
+  // neither closes nor keeps the window open), and BOS-4157's own additions (half-made releases, docs-record holds,
+  // overrides, no-Release repos). Tests for each are above; this adds the restart mid-wait, 1/3/5 check slots, and the
+  // live hold/takeover replay in merge-holds-replay.test.ts.
+  it("BOS-3955: a server restart mid-wait keeps the half-made window and its hold in the database, and a later success releases them", async () => {
+    const c = await setup();
+    const now = new Date();
+    const mins = (m: number) => new Date(now.getTime() + m * 60_000);
+    const runAt = (id: number, createdMin: number, status: "completed" | "in_progress", conclusion: string | null, updatedMin = createdMin + 5): WorkflowRun => ({
+      ...run(id, 0, status, conclusion),
+      createdAt: mins(createdMin).toISOString(),
+      updatedAt: mins(updatedMin).toISOString(),
+    });
+    const host = { text: versionedChangelog(SHA_A, "0.1.0-beta.4"), runs: [] as WorkflowRun[], jobs: new Map<number, WorkflowJob[]>() };
+    let clock = mins(-60);
+    const gitHosts = {
+      fileText: async () => host.text,
+      runsOfWorkflow: async () => host.runs,
+      runJobs: async (_cfg: unknown, _token: unknown, runId: number) => host.jobs.get(runId) ?? [],
+    };
+    const svc = releaseWindowService(c.db, { gitHosts, gitToken: async () => "token-for-test", now: () => clock });
+    await svc.run(c.project.id);
+    host.text = versionedChangelog(SHA_B, "0.1.0-beta.5");
+    clock = mins(-30);
+    expect(await svc.run(c.project.id)).toMatchObject({ opened: 1 });
+    host.runs = [runAt(12, -20, "completed", "failure", -10)];
+    host.jobs.set(12, run12Jobs);
+    clock = mins(-5);
+    expect(await svc.run(c.project.id)).toMatchObject({ closed: 0 });
+    const wf = await c.newTicket("Restart workflow fix", [".github/workflows/ci.yml"]);
+    await c.req("POST", `/api/tickets/${wf.id}/review`, { verdict: "approved" });
+    expect(await c.openHolds(wf.id)).toHaveLength(1);
+
+    // Restart: a fresh service and fresh database reads carry no in-memory state.
+    const svcAfterRestart = releaseWindowService(c.db, { gitHosts, gitToken: async () => "token-for-test", now: () => clock });
+    expect(await svcAfterRestart.run(c.project.id)).toMatchObject({ closed: 0 });
+    expect((await readWindowState(c.db, c.project.id))?.open?.halfMade).toMatchObject({ runId: 12, version: "0.1.0-beta.5" });
+    expect(await c.openHolds(wf.id)).toHaveLength(1);
+    expect((await mergeHolds(c.db, wf.id)).map((h) => h.kind)).toContain("release_window");
+
+    host.runs = [...host.runs, runAt(13, -2, "completed", "success", -1)];
+    clock = mins(0);
+    expect(await svcAfterRestart.run(c.project.id)).toMatchObject({ closed: 1 });
+    expect(await c.built.review.releaseHolds(wf.id)).toEqual([wf.id]);
+    expect(await c.openHolds(wf.id)).toEqual([]);
+    await c.passGate(wf.id);
+    expect(await c.waitFor(async () => (await c.landing(wf.id))?.state === "finished")).toBe(true);
+    expect(c.state.finishes).toBe(1);
+  });
+
+  // BOS-3955: the same earlier hold rules at 1, 3 and 5 check slots, for both held surfaces (workflow files and the
+  // docs-check line), so concurrency changes nothing about when the release window holds or releases a merge.
+  for (const slots of [1, 3, 5]) {
+    it(`BOS-3955: at ${slots} check slot(s), the open window holds workflow and docs-record changes and releases them on close`, async () => {
+      const c = await setup();
+      const put = await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots });
+      expect(put.statusCode).toBeLessThan(300);
+      await c.openWindow();
+      const wf = await c.newTicket(`Workflow change at ${slots}`, [".github/workflows/ci.yml"]);
+      const docs = await c.newTicket(`Docs record at ${slots}`, ["CHANGELOG.md"], docsRecordPatch(SHA_B, "d".repeat(40)));
+      expect((await mergeHolds(c.db, wf.id)).map((h) => h.kind)).toEqual(["release_window"]);
+      expect((await c.req("POST", `/api/tickets/${wf.id}/review`, { verdict: "approved" })).json()).toMatchObject({ outcome: "held" });
+      expect((await c.req("POST", `/api/tickets/${docs.id}/review`, { verdict: "approved" })).json()).toMatchObject({ outcome: "held" });
+      expect((await mergeHolds(c.db, docs.id)).map((h) => h.kind)).toEqual(expect.arrayContaining(["hold", "release_window"]));
+      expect(await c.openHolds(wf.id)).toHaveLength(1);
+      expect(await c.openHolds(docs.id)).toHaveLength(1);
+
+      await c.closeWindow();
+      expect(await mergeHolds(c.db, wf.id)).toEqual([expect.objectContaining({ kind: "hold" })]);
+      expect(await mergeHolds(c.db, docs.id)).toEqual([expect.objectContaining({ kind: "hold" })]);
+      const released = await c.built.review.releaseHolds();
+      expect(released).toEqual(expect.arrayContaining([wf.id, docs.id]));
+      await c.passGate(wf.id);
+      await c.passGate(docs.id);
+      expect(await c.waitFor(async () => (await c.landing(wf.id))?.state === "finished" && (await c.landing(docs.id))?.state === "finished")).toBe(true);
+      expect(c.state.finishes).toBe(2);
+    });
+  }
 });

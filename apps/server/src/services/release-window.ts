@@ -5,10 +5,12 @@
 //
 // The window opens when main's CHANGELOG.md names a new docs-check sha, and closes when a Release run that started after
 // it has ended (any conclusion: a refusal, a release and "nothing to release" all end it), or RELEASE_WINDOW_LIMIT_MS after
-// it opened, whichever comes first. A run still going at the limit keeps it open until that run ends: its release step
-// would be refused by a workflow change that lands mid-run. While it is open the merge gate holds approved tickets whose
-// diff touches the workflow folder (mergeHolds, kind "release_window"), with their approvals kept; the release sweep starts
-// them again once it closes. Nothing else is held.
+// it opened, whichever comes first. BOS-4157: a run that failed after adding the version tags leaves a half-made release,
+// which keeps the window open until a later Release run succeeds or the limit passes (a new docs record carries it too).
+// A run still going at the limit keeps it open until that run ends: its release step would be refused by a workflow change
+// that lands mid-run. While it is open the merge gate holds approved tickets whose diff touches the workflow folder or
+// changes the "Docs checked up to" line in CHANGELOG.md (mergeHolds, kind "release_window"), with their approvals kept;
+// the release sweep starts them again once it closes, unless the CEO/owner let one ticket through by hand. Nothing else is held.
 //
 // Generic by design: the repo, its host and default branch come from the project; the record line, the CHANGELOG path,
 // the workflow folder and the Release workflow's file are the repo's own conventions (scripts/release-docs-gate.sh,
@@ -167,7 +169,9 @@ export function stepWindow(
   // A new record replaces any window still open: the newer check is the one the next Release reads.
   // The first reading only sets the baseline: when that line landed, and whether a Release has run since, can't be told.
   if (input.record && prev?.seen && input.record !== prev.record) {
-    opened = { record: input.record, openedAt: stamp, closesBy: new Date(now.getTime() + limit).toISOString() };
+    // A half-made release is not forgotten when a new docs record lands: resuming it still needs the old record's
+    // workflows and docs to stay as they are until a Release run succeeds (or the limit passes).
+    opened = { record: input.record, openedAt: stamp, closesBy: new Date(now.getTime() + limit).toISOString(), ...(prev.open?.halfMade ? { halfMade: prev.open.halfMade } : {}) };
     open = opened;
   }
   if (open && !opened) {
@@ -176,6 +180,7 @@ export function stepWindow(
     const after = (input.runs ?? []).filter((r) => r.name !== REHEARSAL_RUN_NAME && Date.parse(r.createdAt) >= since);
     const completed = after.filter((r) => r.status === "completed").sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
     const going = after.find((r) => r.status !== "completed");
+    const previousHalfRunId = open.halfMade?.runId;
     let halfMade = open.halfMade;
     for (const r of completed) {
       if (r.conclusion === "success") {
@@ -184,9 +189,7 @@ export function stepWindow(
       }
       const tagged = input.taggedRuns ? input.taggedRuns[r.id] : false;
       if (tagged === true) {
-        const next: ReleaseWindowHalfMade = { runId: r.id, url: r.url, version: versionOfRun(r, input.version ?? halfMade?.version ?? null), failedAt: r.updatedAt };
-        if (halfMade?.runId !== next.runId) halfMadeNow = next;
-        halfMade = next;
+        halfMade = { runId: r.id, url: r.url, version: versionOfRun(r, input.version ?? halfMade?.version ?? null), failedAt: r.updatedAt };
       } else if (tagged === false) {
         // A run refused before any tag was added closes a normal window as today, but cannot close an already half-made release.
         if (!halfMade) {
@@ -198,6 +201,8 @@ export function stepWindow(
     }
     if (!closed) {
       if (halfMade && halfMade !== open.halfMade) open = { ...open, halfMade };
+      // Announce only the final half-made run, once: the loop can pass through older runs on every sweep.
+      if (halfMade && halfMade.runId !== previousHalfRunId) halfMadeNow = halfMade;
       if (now.getTime() >= Date.parse(open.closesBy)) {
         if (going) open = { ...open, closesBy: new Date(now.getTime() + RUN_GOING_EXTEND_MS).toISOString(), runGoing: { id: going.id, url: going.url } };
         else closed = { record: open.record, openedAt: open.openedAt, closedAt: stamp, why: "time_limit" };
@@ -273,11 +278,12 @@ export function windowLabel(w: ReleaseWindowOpen): string {
 
 /** When it closes, in words: "closes when the next Release run ends, or at 3 Dec 22:00 UTC". */
 export function windowCloses(w: ReleaseWindowOpen): string {
-  if (w.runGoing) return "closes when the Release run going now ends";
   if (w.halfMade) {
     const ofVersion = w.halfMade.version ? ` of ${w.halfMade.version}` : "";
-    return `a half-made release${ofVersion} is waiting to be finished; closes when a Release run succeeds, or at ${hhmm(w.closesBy)}`;
+    const going = w.runGoing ? " (a Release run is going now)" : "";
+    return `a half-made release${ofVersion} is waiting to be finished${going}; closes when a Release run succeeds, or at ${hhmm(w.closesBy)}`;
   }
+  if (w.runGoing) return "closes when the Release run going now ends";
   return `closes when the next Release run ends, or at ${hhmm(w.closesBy)}`;
 }
 
@@ -287,7 +293,7 @@ export function windowWhy(w: ReleaseWindowOpen): string {
     const ofVersion = w.halfMade.version ? ` of ${w.halfMade.version}` : "";
     return `A half-made release${ofVersion} is waiting to be finished: its Release run failed after adding the version tags to the images, so approved changes to ${WORKFLOW_DIR} and the docs-check line in ${CHANGELOG_PATH} wait until a Release run succeeds (record ${w.record.slice(0, 12)}).`;
   }
-  return `The docs check up to ${w.record.slice(0, 12)} reached main at ${hhmm(w.openedAt)}. A Release can only use it while main's workflow files stay as they are, so approved changes to ${WORKFLOW_DIR} wait until the next Release run ends.`;
+  return `The docs check up to ${w.record.slice(0, 12)} reached main at ${hhmm(w.openedAt)}. A Release can only use it while main's workflow files and the docs-check line in ${CHANGELOG_PATH} stay as they are, so approved changes to ${WORKFLOW_DIR} and that line wait until the next Release run ends.`;
 }
 
 export type WindowHold = {

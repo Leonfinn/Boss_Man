@@ -1,6 +1,7 @@
 // BOS-3274 (row 132 of the untested-helpers page): the words for an open release window. `windowCloses` says when it
-// closes (the next Release run ends, or the UTC time limit; a run still going is the only clause then), and `windowWhy`
-// says why it is open (the record cut to 12 characters, the opening time in UTC, and the workflow folder it protects).
+// closes (the next Release run ends, or the UTC time limit; a half-made release waits for a Release run to succeed, and
+// a run still going is named without overriding that), and `windowWhy` says why it is open (the record cut to 12
+// characters, the opening time in UTC, and the workflow folder and docs-check line it protects).
 // Both format a `ReleaseWindowOpen` they are given: fixed inputs here, no clock, database or network.
 import { describe, expect, it } from "vitest";
 import { windowCloses, windowWhy, type ReleaseWindowOpen } from "../src/services/release-window.js";
@@ -43,18 +44,27 @@ describe("windowCloses", () => {
       "a half-made release is waiting to be finished; closes when a Release run succeeds, or at 3 Dec 22:00 UTC",
     );
   });
+
+  it("still names the half-made release while a resume run is going, not 'when the run going now ends'", () => {
+    const hm = { runId: 12, url: "https://github.example.com/runs/12", version: "0.1.0-beta.5", failedAt: "2026-12-11T10:21:24.000Z" };
+    const text = windowCloses(open({ halfMade: hm, runGoing: { id: 13, url: "https://github.example.com/runs/13" } }));
+    expect(text).toBe(
+      "a half-made release of 0.1.0-beta.5 is waiting to be finished (a Release run is going now); closes when a Release run succeeds, or at 3 Dec 22:00 UTC",
+    );
+    expect(text).not.toContain("when the Release run going now ends");
+  });
 });
 
 describe("windowWhy", () => {
   it("gives the full reason with the record cut to 12 characters and the opening time in UTC", () => {
     expect(windowWhy(open({ record: "0123456789abcdef0123456789abcdef01234567" }))).toBe(
-      "The docs check up to 0123456789ab reached main at 1 Dec 10:00 UTC. A Release can only use it while main's workflow files stay as they are, so approved changes to .github/workflows/ wait until the next Release run ends.",
+      "The docs check up to 0123456789ab reached main at 1 Dec 10:00 UTC. A Release can only use it while main's workflow files and the docs-check line in CHANGELOG.md stay as they are, so approved changes to .github/workflows/ and that line wait until the next Release run ends.",
     );
   });
 
   it("leaves a record of 12 characters or fewer whole", () => {
     expect(windowWhy(open({ record: "0123456789ab" }))).toBe(
-      "The docs check up to 0123456789ab reached main at 1 Dec 10:00 UTC. A Release can only use it while main's workflow files stay as they are, so approved changes to .github/workflows/ wait until the next Release run ends.",
+      "The docs check up to 0123456789ab reached main at 1 Dec 10:00 UTC. A Release can only use it while main's workflow files and the docs-check line in CHANGELOG.md stay as they are, so approved changes to .github/workflows/ and that line wait until the next Release run ends.",
     );
     expect(windowWhy(open({ record: "abc" }))).toContain("The docs check up to abc reached main");
   });
