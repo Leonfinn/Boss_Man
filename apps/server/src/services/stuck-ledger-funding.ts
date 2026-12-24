@@ -17,14 +17,14 @@
  *
  * BOS-3545 widened it from Claude accounts to every funding source, by the provider's mark in `PROVIDER_READBACK` (shared):
  * a quota reading ("moved at all", as above: Claude and Synthetic plans), or an exact figure the provider publishes (Ollama's
- * daily usage; OpenRouter's all-time total, day on day), compared with the cost rows booked to the source for the same
- * period within `READBACK_TOLERANCE`. Each day's result per source is kept in `funding_readbacks`: the Funding card shows it,
+ * daily usage; OpenRouter's all-time total, day on day), compared with what Boss Man booked to the source for the same
+ * period (`bookedFigures`: tokens from its runs, dollars from its cost rows) within `READBACK_TOLERANCE`. Each day's result per source is kept in `funding_readbacks`: the Funding card shows it,
  * and the closer reads it instead of calling the provider on every sweep. A source with no figure is not compared; its card
  * says so ("no outside figure to check against"). A day with nothing to compare with is "unread", never "agree", so it
  * raises nothing and closes nothing. The provider's figure is per account, so sources on one account are compared as one.
  * The card keeps only what was found (`exactWords`, `quotaWords`); what the CEO should do about it goes in the fault alone.
  */
-import { and, eq, gte, lt, sql } from "drizzle-orm";
+import { and, eq, gt, gte, isNull, lt, or, sql } from "drizzle-orm";
 import { READBACK_TOLERANCE, providerLabel, readbackFor } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, costEvents, detectorTallies, fundingReadbacks, fundingSources, quotaSamples, runs } from "../db/schema.js";
@@ -41,6 +41,8 @@ export const BOOKED_FLOOR_TOKENS = 1_000_000;
 export const QUIET_TOKENS = 10_000;
 /** The check runs once a day from this UTC hour, so the day it reads is complete and the day's last refresh is in. */
 export const CHECK_FROM_UTC_HOUR = 1;
+/** Until this UTC hour the check waits for runs from the day before that are still going on a source compared by tokens. */
+export const WAIT_FOR_RUNS_UNTIL_UTC_HOUR = 12;
 /** Two reset times closer than this are the same window (the adapter's reset time jitters by seconds). */
 const SAME_WINDOW_MS = 60_000;
 const EPSILON = 1e-9;
@@ -148,7 +150,7 @@ export async function fundingFigureVerdict(db: Db, sourceId: string, at: Date): 
   return { ...compareFigures(await bookedTokens(db, sourceId, start, end), samples, start, end, { oneWindow: src.provider === "synthetic" }), name: src.name, day: label, provider: src.provider };
 }
 
-// ---- Exact figures (BOS-3545): a provider's own dollars and tokens against the cost rows booked to the source ----
+// ---- Exact figures (BOS-3545): a provider's own dollars and tokens against what Boss Man booked to the source ----
 
 /** Below these gaps a day is not compared as a mismatch, whatever the share: a few cents or a short test run is noise. First values, stated on the card. */
 export const READBACK_FLOOR_MICROS = 500_000;
@@ -166,16 +168,53 @@ export type ReadbackReading =
 
 export type Figures = { micros: number | null; tokens: number | null };
 
-/** The cost rows booked to one source in a period: dollars and all four kinds of tokens (the Funding card's own total). */
-export async function bookedFigures(db: Db, sourceId: string, from: Date, until: Date): Promise<{ micros: number; tokens: number }> {
-  const [r] = await db
+/**
+ * What Boss Man booked for a period. `crossing` is there only when a run crossed either end of it: a run's tokens are kept
+ * once, for the whole run, so how many fell inside is not known. `tokens` counts such a run by its share of time inside;
+ * `low` leaves those runs out, `high` counts them whole (Infinity while one is still going: its tokens come at its end).
+ */
+export type Booked = { micros: number; tokens: number; crossing?: { low: number; high: number } };
+
+/**
+ * One source's booked figures for a period. Dollars are its cost rows. Tokens are the runs it served, all four kinds (the
+ * Funding card's own total), plus Boss Man's own calls (cost rows with a `caller`). Never the tokens of a run's cost rows:
+ * an ordinary run's row has none (`reconcileEndedRunCost` writes dollars only) and a repriced run's row repeats the run's.
+ */
+export async function bookedFigures(db: Db, sourceId: string, from: Date, until: Date): Promise<Booked> {
+  const [cost] = await db
     .select({
       micros: sql<number>`coalesce(sum(${costEvents.costMicros}), 0)::float8`,
-      tokens: sql<number>`coalesce(sum(coalesce(${costEvents.inputTokens}, 0) + coalesce(${costEvents.outputTokens}, 0) + coalesce(${costEvents.cacheReadTokens}, 0) + coalesce(${costEvents.cacheWriteTokens}, 0)), 0)::float8`,
+      ownCalls: sql<number>`coalesce(sum(coalesce(${costEvents.inputTokens}, 0) + coalesce(${costEvents.outputTokens}, 0) + coalesce(${costEvents.cacheReadTokens}, 0) + coalesce(${costEvents.cacheWriteTokens}, 0)) filter (where ${costEvents.caller} is not null), 0)::float8`,
     })
     .from(costEvents)
     .where(and(eq(costEvents.fundingSourceId, sourceId), gte(costEvents.occurredAt, from), lt(costEvents.occurredAt, until)));
-  return { micros: Number(r?.micros ?? 0), tokens: Number(r?.tokens ?? 0) };
+  const a = sql`${from.toISOString()}::timestamptz`;
+  const b = sql`${until.toISOString()}::timestamptz`;
+  const tokens = sql`(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0) + coalesce(${runs.cachedReadTokens}, 0) + coalesce(${runs.cachedWriteTokens}, 0))`;
+  const inside = sql`(${runs.startedAt} >= ${a} and ${runs.endedAt} is not null and ${runs.endedAt} <= ${b})`;
+  const share = sql`extract(epoch from least(${runs.endedAt}, ${b}) - greatest(${runs.startedAt}, ${a})) / nullif(extract(epoch from ${runs.endedAt} - ${runs.startedAt}), 0)`;
+  const [r] = await db
+    .select({
+      whole: sql<number>`coalesce(sum(${tokens}) filter (where ${inside}), 0)::float8`,
+      shared: sql<number>`coalesce(sum(${tokens} * ${share}) filter (where not ${inside}), 0)::float8`,
+      most: sql<number>`coalesce(sum(${tokens}) filter (where not ${inside}), 0)::float8`,
+      open: sql<number>`count(*) filter (where ${runs.endedAt} is null)::int`,
+    })
+    .from(runs)
+    .where(and(lt(runs.startedAt, until), or(gte(runs.startedAt, from), isNull(runs.endedAt), gt(runs.endedAt, from)), servedBy(sourceId)));
+  const low = Number(cost?.ownCalls ?? 0) + Number(r?.whole ?? 0);
+  const most = Number(r?.open ?? 0) > 0 ? Infinity : Number(r?.most ?? 0);
+  return { micros: Number(cost?.micros ?? 0), tokens: Math.round(low + Number(r?.shared ?? 0)), ...(most > 0 ? { crossing: { low, high: low + most } } : {}) };
+}
+
+/** The booked figures of the sources on one account, added up. */
+function addBooked(all: readonly Booked[]): Booked {
+  const sum = (f: (b: Booked) => number) => all.reduce((n, b) => n + f(b), 0);
+  return {
+    micros: sum((b) => b.micros),
+    tokens: sum((b) => b.tokens),
+    ...(all.some((b) => b.crossing) ? { crossing: { low: sum((b) => b.crossing?.low ?? b.tokens), high: sum((b) => b.crossing?.high ?? b.tokens) } } : {}),
+  };
 }
 
 /** Whether one pair of figures is apart: beyond the tolerance share of the larger, and by more than the floor. Pure. */
@@ -187,10 +226,16 @@ export function figuresApart(provider: number, booked: number, floor: number, on
 /**
  * The exact comparison. Where the provider sent tokens, tokens alone decide: a provider's dollars can differ from Boss Man's
  * on a right count (Ollama charges some models half price off-peak, Boss Man books the list price), which would raise a
- * card that never clears. Dollars decide only where there are no tokens (OpenRouter). Neither: nothing to compare. Pure.
+ * card that never clears. Dollars decide only where there are no tokens (OpenRouter). Neither: nothing to compare. When runs
+ * crossed the period's ends, a gap is one no split of their tokens explains; one a split could explain is not compared. Pure.
  */
-export function compareExact(provider: Figures, booked: { micros: number; tokens: number }, oneSided = false): "agree" | "gap" | "unread" {
-  if (provider.tokens !== null) return figuresApart(provider.tokens, booked.tokens, READBACK_FLOOR_TOKENS, oneSided) ? "gap" : "agree";
+export function compareExact(provider: Figures, booked: Booked, oneSided = false): "agree" | "gap" | "unread" {
+  if (provider.tokens !== null) {
+    if (!figuresApart(provider.tokens, booked.tokens, READBACK_FLOOR_TOKENS, oneSided)) return "agree";
+    if (!booked.crossing) return "gap";
+    const nearest = Math.min(Math.max(provider.tokens, booked.crossing.low), booked.crossing.high);
+    return figuresApart(provider.tokens, nearest, READBACK_FLOOR_TOKENS, oneSided) ? "gap" : "unread";
+  }
   if (provider.micros !== null) return figuresApart(provider.micros, booked.micros, READBACK_FLOOR_MICROS, oneSided) ? "gap" : "agree";
   return "unread";
 }
@@ -204,20 +249,28 @@ const timesText = (n: number) => `${n.toFixed(n >= 10 ? 0 : 1)} times`;
  * card, and what to do about a gap is the CEO's (`exactAdvice`, in the fault only). `names`: the sources compared, more than
  * one when they share an account.
  */
-export function exactWords(names: readonly string[], provider: string, r: Extract<ReadbackReading, { ok: true }>, booked: { micros: number; tokens: number }, verdict: "agree" | "gap"): string {
+export function exactWords(names: readonly string[], provider: string, r: Extract<ReadbackReading, { ok: true }>, booked: Booked, verdict: "agree" | "gap"): string {
   const label = providerLabel(provider);
   const who = names.length > 1 ? `${names.slice(0, -1).map((n) => `"${n}"`).join(", ")} and "${names.at(-1)}" together (they share one ${label} account)` : `"${names[0]}"`;
   const both = `Boss Man booked ${figureText({ micros: booked.micros, tokens: r.tokens === null ? null : booked.tokens })} to ${who} for ${r.period}; ${label}'s own figure for the same period is ${figureText({ micros: r.usedMicros, tokens: r.tokens })}`;
   const [p, b, what] = r.tokens !== null ? [r.tokens, booked.tokens, "token counts"] : [r.usedMicros ?? 0, booked.micros, "figures"];
   const share = `${Math.round(READBACK_TOLERANCE * 100)}%`;
   const dollars = r.tokens !== null && r.usedMicros !== null ? ` The dollars are for information only${provider === "ollama" ? ": Boss Man books the list price, and Ollama charges some models half price off-peak" : ""}.` : "";
+  const split = r.tokens !== null && booked.crossing ? " Runs that crossed midnight UTC are counted by their time inside the day." : "";
   if (verdict === "agree") {
     const how = r.oneSided ? `${label}'s figure covers the whole account, and Boss Man booked no more than that allows` : Math.abs(p - b) <= READBACK_TOLERANCE * Math.max(p, b) ? `The ${what} agree within ${share}` : `The difference in ${what} is too small to count`;
-    return `${both}. ${how}.${dollars}`;
+    return `${both}. ${how}.${split}${dollars}`;
   }
   const ratio = p > 0 && b > 0 ? (p > b ? ` (${label}'s is ${timesText(p / b)} Boss Man's)` : ` (Boss Man's is ${timesText(b / p)} ${label}'s)`) : "";
   const scope = r.oneSided ? ` ${label}'s figure covers the whole account, so it should never be the lower one.` : ` ${label}'s figure also counts any use of the same account outside Boss Man.`;
-  return `${both}. The ${what} are more than ${share} apart${ratio}.${scope}${dollars}`;
+  return `${both}. The ${what} are more than ${share} apart${ratio}.${split}${scope}${dollars}`;
+}
+
+/** Why a day whose gap the runs across midnight could explain is not compared. */
+function crossingWhy(provider: string, tokens: number, booked: Booked): string {
+  const { low, high } = booked.crossing!;
+  const runsText = high === Infinity ? "a run that began by that day's end was still going, so its tokens are not known yet" : `runs that crossed midnight UTC used up to ${tokensText(high - low)} more, which can't be split by day`;
+  return `${providerLabel(provider)}'s own figure is ${tokensText(tokens)} tokens and Boss Man booked ${tokensText(low)} for certain; ${runsText}, and that could be the whole difference`;
 }
 
 /** What the CEO should do about an exact gap: the fault's text only, never the owner's card. */
@@ -336,7 +389,14 @@ export async function fundingFigureMismatch(
   const sources = all.filter((s) => readbackFor(s.provider, s.kind).figure !== null).sort((a, b) => (a.id < b.id ? -1 : 1));
   // Nothing to compare: nothing to tally (the one cheap query above is all a later pass costs).
   if (!sources.length) return 0;
-  const { label: day } = lastCompleteDay(at);
+  const { label: day, end } = lastCompleteDay(at);
+  // A run from the day that is still going has no tokens yet, so its source's day can't be added up. The whole check waits
+  // for it (one tally row covers all sources), to noon UTC at the latest: then that source is judged on what is known.
+  const daily = sources.filter((s) => readbackFor(s.provider, s.kind).figure === "daily-usage");
+  if (daily.length && at.getUTCHours() < WAIT_FOR_RUNS_UNTIL_UTC_HOUR) {
+    const [going] = await db.select({ id: runs.id }).from(runs).where(and(isNull(runs.endedAt), lt(runs.startedAt, end), or(...daily.map((s) => servedBy(s.id))))).limit(1);
+    if (going) return 0;
+  }
   let found = 0;
   let raised = 0;
   const rule = FUNDING_RULES["funding-figure-mismatch"];
@@ -385,16 +445,14 @@ export async function fundingFigureMismatch(
       for (const g of group) if (!g.r.ok) await unread(g.source.id, g.r.why);
       continue;
     }
-    const booked = { micros: 0, tokens: 0 };
-    for (const g of group) {
-      const b = await bookedFigures(db, g.source.id, r.from, r.until);
-      booked.micros += b.micros;
-      booked.tokens += b.tokens;
-    }
+    const each: Booked[] = [];
+    for (const g of group) each.push(await bookedFigures(db, g.source.id, r.from, r.until));
+    const booked = addBooked(each);
     const provider = group[0]!.source.provider;
     const verdict = compareExact({ micros: r.usedMicros, tokens: r.tokens }, booked, r.oneSided);
     if (verdict === "unread") {
-      for (const g of group) await unread(g.source.id, `${providerLabel(provider)}'s reply gave no usage figure`);
+      const why = r.tokens !== null ? crossingWhy(provider, r.tokens, booked) : `${providerLabel(provider)}'s reply gave no usage figure`;
+      for (const g of group) await unread(g.source.id, why);
       continue;
     }
     const names = group.map((g) => g.source.name);
