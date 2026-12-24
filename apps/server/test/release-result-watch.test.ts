@@ -9,6 +9,7 @@ import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, projects, settings, tickets, wakes } from "../src/db/schema.js";
+import { gitHostService } from "../src/services/git-hosts.js";
 import { RELEASE_REASON } from "../src/services/release-log.js";
 import { INSTALL_RESULT_ASSET, NEWS_WINDOW_MS, releaseResultKey, releaseResultWatchService, SITE_TICKET_PREFIX } from "../src/services/release-result-watch.js";
 import type { PublishedRelease } from "../src/services/git-hosts.js";
@@ -21,8 +22,9 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-const T0 = new Date("2026-12-11T14:44:00.000Z");
+const T0 = new Date();
 const SHA = "4".repeat(40);
+const resultAt = (at: Date) => ({ name: INSTALL_RESULT_ASSET, updatedAt: at.toISOString() });
 
 async function setupApp() {
   const dir = await mkdtemp(path.join(tmpdir(), "bm-relresult-"));
@@ -56,7 +58,7 @@ const release = (tag: string, over: Partial<PublishedRelease> = {}, withResult =
   commit: SHA,
   publishedAt: T0.toISOString(),
   prerelease: true,
-  assets: ["release.json", ...(withResult ? [INSTALL_RESULT_ASSET] : [])],
+  assets: [{ name: "release.json", updatedAt: T0.toISOString() }, ...(withResult ? [resultAt(T0)] : [])],
   ...over,
 });
 
@@ -145,13 +147,93 @@ describe("the Release Manager is woken when a release's install result lands (BO
     expect(w!.note).toContain("install test FAILED");
   });
 
-  it("a release already carrying a result when the watch first looks, or older than a week, wakes nobody", async () => {
+  it("a re-run Install test replaces the file: the same file wakes once, the replaced one exactly once more, also after a restart", async () => {
+    const c = (ctx = await setupApp());
+    await homeCompany(c);
+    const failed = release("v0.1.0-beta.5", { name: "Boss Man 0.1.0-beta.5 (install test FAILED)" });
+    const state = { list: [] as PublishedRelease[] | Error, now: T0, reads: 0 };
+    const watch = watcher(c, state);
+    await watch.run();
+    state.list = [failed];
+    expect(await watch.run()).toBe(1);
+    expect(await watch.run()).toBe(0);
+    const [first] = await siteTickets(c);
+    // The Release Manager has had that wake; the ticket is still open.
+    await c.db.update(wakes).set({ status: "launched" }).where(eq(wakes.ticketId, first!.id));
+
+    const rerun = new Date(T0.getTime() + 3_600_000);
+    state.now = rerun;
+    state.list = [release("v0.1.0-beta.5", { assets: [resultAt(rerun)] })];
+    expect(await watcher(c, state).run()).toBe(1);
+    expect(await watch.run()).toBe(0);
+    expect(await watcher(c, state).run()).toBe(0);
+    expect(await siteTickets(c)).toHaveLength(1);
+    const waiting = (await c.db.select().from(wakes).where(eq(wakes.ticketId, first!.id))).filter((w) => w.status === "queued");
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]!.note).not.toContain("install test FAILED");
+
+    // Its ticket finished: a later re-run opens a new one, even long after the release itself was published.
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, first!.id));
+    const late = new Date(T0.getTime() + NEWS_WINDOW_MS + 24 * 3_600_000);
+    state.now = late;
+    state.list = [release("v0.1.0-beta.5", { assets: [resultAt(late)] })];
+    expect(await watch.run()).toBe(1);
+    expect(await watch.run()).toBe(0);
+    expect(await siteTickets(c)).toHaveLength(2);
+  });
+
+  it("a release whose tag is not a version is skipped, so no unchecked tag reaches the command in the note", async () => {
+    const c = (ctx = await setupApp());
+    await homeCompany(c);
+    const state = { list: [] as PublishedRelease[] | Error, now: T0, reads: 0 };
+    const watch = watcher(c, state);
+    await watch.run();
+    state.list = [release("v0.1.0$(id)", { commit: "main" }), release("nightly"), release("v0.1.0;echo", { commit: "main" })];
+    expect(await watch.run()).toBe(0);
+    expect(await siteTickets(c)).toHaveLength(0);
+
+    state.list = [...state.list, release("v0.1.0-beta.5")];
+    expect(await watch.run()).toBe(1);
+    expect((await siteTickets(c)).map((t) => t.title)).toEqual([`${SITE_TICKET_PREFIX}0.1.0-beta.5`]);
+  });
+
+  it("the note and the ticket say to confirm the release's commit is on origin/main before publishing", async () => {
+    const c = (ctx = await setupApp());
+    await homeCompany(c);
+    const state = { list: [] as PublishedRelease[] | Error, now: T0, reads: 0 };
+    const watch = watcher(c, state);
+    await watch.run();
+    // One release names its commit; the other names a branch, so the check is on what its tag points at.
+    state.list = [release("v0.1.0-beta.6", { commit: "main" }), release("v0.1.0-beta.5")];
+    expect(await watch.run()).toBe(2);
+    for (const [version, target] of [["0.1.0-beta.5", SHA], ["0.1.0-beta.6", "v0.1.0-beta.6^{commit}"]]) {
+      const t = (await siteTickets(c)).find((x) => x.title === `${SITE_TICKET_PREFIX}${version}`)!;
+      const [w] = await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
+      for (const text of [w!.note, t.body]) {
+        expect(text).toContain(`git merge-base --is-ancestor ${target} origin/main`);
+        expect(text).toContain("If it is not, publish nothing");
+      }
+    }
+  });
+
+  it("the releases list is read with each file's upload time, which is what tells a replaced file apart", async () => {
+    const at = T0.toISOString();
+    const host = gitHostService({
+      fetch: async () =>
+        new Response(JSON.stringify([{ tag_name: "v0.1.0-beta.5", assets: [{ name: INSTALL_RESULT_ASSET, updated_at: at }] }]), { headers: { "content-type": "application/json" } }),
+    });
+    const [r] = await host.releases({ kind: "github", apiBase: "https://api.github.com", owner: "example-org", repo: "example-repo", companyId: "c", projectId: "p" }, null);
+    expect(r!.assets).toEqual([{ name: INSTALL_RESULT_ASSET, updatedAt: at }]);
+  });
+
+  it("a release already carrying a result when the watch first looks, or whose result is over a week old, wakes nobody", async () => {
     const c = (ctx = await setupApp());
     await homeCompany(c);
     const state = { list: [release("v0.1.0-beta.3")] as PublishedRelease[] | Error, now: T0, reads: 0 };
     const watch = watcher(c, state);
     expect(await watch.run()).toBe(0);
-    state.list = [release("v0.1.0-beta.2", { publishedAt: new Date(T0.getTime() - NEWS_WINDOW_MS - 3_600_000).toISOString() }), release("v0.1.0-beta.3")];
+    const old = new Date(T0.getTime() - NEWS_WINDOW_MS - 3_600_000);
+    state.list = [release("v0.1.0-beta.2", { publishedAt: old.toISOString(), assets: [resultAt(old)] }), release("v0.1.0-beta.3")];
     expect(await watch.run()).toBe(0);
     expect(await siteTickets(c)).toHaveLength(0);
   });
@@ -174,7 +256,7 @@ describe("the Release Manager is woken when a release's install result lands (BO
     expect(await watch.run()).toBe(0);
     expect(logs).toHaveLength(1); // said once, not on every pass
     const [row] = await c.db.select().from(settings).where(eq(settings.key, releaseResultKey(companyId, "example-org", "example-repo")));
-    expect((row!.value as { seen: string[] }).seen).toEqual(["v0.1.0-beta.4"]);
+    expect((row!.value as { seen: string[] }).seen).toEqual([`v0.1.0-beta.4@${T0.toISOString()}`]);
 
     state.list = [release("v0.1.0-beta.5"), release("v0.1.0-beta.4")];
     expect(await watch.run()).toBe(1);

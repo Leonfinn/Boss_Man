@@ -34,7 +34,9 @@ Release step: adding to this file is part of every release (Release Manager, on 
    it and you do not poll: Boss Man watches the public releases list every 10 minutes (BOS-4228) and, once a release has
    an `install-result.json` file (pass or fail), wakes you once with the reason "live release" on its own ticket,
    "Release site: publish v<version>", whether or not a deploy happened near it. That ticket's note names the commit the
-   release was made from. Finish the step 5 wake without waiting for the result. On the "Release site" wake,
+   release was made from. If the Install test is run again and replaces the file, you are woken once more. Finish the
+   step 5 wake without waiting for the result. On the "Release site" wake, first confirm the release's commit is on
+   origin/main (the note gives the command; if it is not, publish nothing and raise a CEO ticket), then
    republish the site yourself from that commit, or from the commit the site was last published from if that is newer
    (the newest release log entry saying the website was republished names it; an older commit would take newer pages
    off the live site), with `scripts/publish-site.sh` (since BOS-3288 this is the normal path: the release notes say "Website:

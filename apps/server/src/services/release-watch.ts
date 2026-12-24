@@ -12,7 +12,7 @@ import type { NotifyInput } from "./notifications.js";
 
 const KEY = "release-watch";
 const UPDATER_WATCH_INCIDENT_SEEN_KEY = "updater_watch_incident_seen";
-const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
+export const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DAY_MS = 24 * 3_600_000;
 /** After a failed check, try again this soon, and say nothing. */

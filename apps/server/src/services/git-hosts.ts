@@ -20,8 +20,8 @@ export type GitHostConfig = {
   /** Secret name of the token used for this call (e.g. "GIT_TOKEN" or "GIT_CI_TOKEN"). */
   tokenName?: string;
 };
-/** BOS-4228: one published release as the watcher needs it: its tag, the commit it was made from and the names of its files. */
-export type PublishedRelease = { tag: string; name: string; url: string; commit: string; publishedAt: string | null; prerelease: boolean; assets: string[] };
+/** BOS-4228: one published release as the watcher needs it: its tag, the commit it was made from and its files (name, last upload). */
+export type PublishedRelease = { tag: string; name: string; url: string; commit: string; publishedAt: string | null; prerelease: boolean; assets: { name: string; updatedAt: string | null }[] };
 export type PullRequest = { number: number; url: string; merged: boolean; closed: boolean; mergeCommit: string | null };
 /** What a commit's checks say (R86). GitHub's older commit statuses (not Actions check runs) aren't read. */
 export type CommitChecks = { state: "passed" | "failed" | "pending" | "none"; failing: string[]; total?: number; /** A page for the run: the first failing one, else the first reported (BOS-1418). */ url?: string };
@@ -1249,7 +1249,7 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     },
 
     /**
-     * BOS-4228: the newest published releases of a GitHub repo, with the names of their files. The list is public, so no token is
+     * BOS-4228: the newest published releases of a GitHub repo, with their files. The list is public, so no token is
      * needed; one is used when given (a higher limit) and a refusal (401/403) is retried without it. Drafts are left out.
      * Throws GitHostError when the list can't be read; a host that is not GitHub has none.
      */
@@ -1262,7 +1262,9 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       return res.json.flatMap((r) => {
         const tag = typeof r.tag_name === "string" ? r.tag_name : "";
         if (!tag || r.draft === true) return [];
-        const assets = Array.isArray(r.assets) ? (r.assets as Array<{ name?: unknown }>).flatMap((a) => (typeof a?.name === "string" ? [a.name] : [])) : [];
+        const assets = Array.isArray(r.assets)
+          ? (r.assets as Array<{ name?: unknown; updated_at?: unknown }>).flatMap((a) => (typeof a?.name === "string" ? [{ name: a.name, updatedAt: typeof a.updated_at === "string" ? a.updated_at : null }] : []))
+          : [];
         return [{
           tag,
           name: typeof r.name === "string" ? r.name : "",
