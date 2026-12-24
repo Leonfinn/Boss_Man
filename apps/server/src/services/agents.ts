@@ -1060,8 +1060,6 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         if (model && sourceId) {
           const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, sourceId));
           if (source) {
-            const pairProblem = harnessProviderProblem(harness, source.provider);
-            if (pairProblem) throw new AgentError(422, pairProblem);
             const owner = modelProvider(model);
             const misfit = modelFitProblem(harness, source.provider, model) ?? (owner && owner !== source.provider ? `${providerLabel(source.provider)} can't run ${model}: it is ${providerLabel(owner)}'s model. Pick a ${providerLabel(owner)} source, or a model ${providerLabel(source.provider)} serves.` : null);
             if (misfit) throw new AgentError(422, misfit);
