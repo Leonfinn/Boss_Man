@@ -87,7 +87,7 @@ const stateWords = (s: string) => (s === "review" ? "in review" : s === "blocked
 
 export function overlapNoteText(other: { ref: string | null; title: string; state: string }, files: string[]): string {
   const name = other.ref ? `${other.ref} "${other.title}"` : `"${other.title}"`;
-  return `Changes the same files as ${name} (${stateWords(other.state)}): ${namedFiles(files)}. Nothing is held yet. Once one is approved, the other waits for it to merge before its reviews open. If one should land first sooner, agree the order with the CEO and add a waits-on link.`;
+  return `Changes the same files as ${name} (${stateWords(other.state)}): ${namedFiles(files)}. Nothing is held yet. Once one is approved, the later one waits for it to merge only if their changes really clash (Boss Man tries the merge first). If one should land first sooner, agree the order with the CEO and add a waits-on link.`;
 }
 
 /** The files already noted on `ticketId` about `otherId`: the newest branch_overlap row's list. */
