@@ -239,12 +239,13 @@ leader.onPromote(async () => {
   // Runs before startBackground() so legacy owner-visible stale-blocker rows are cleared before the first sweep; guarded by a setting.
   await cleanupOwnerDecisionsQueueOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "owner decisions queue clean-up failed"));
   bg.startBackground();
-  // BOS-3869: finish stopped company deletes first, then send every runner its allow list; syncAll also skips any company
-  // with a delete marker, so a late allow-list push can never make a deleted company's folder again.
-  void (async () => {
-    await companyDelete.resumeAll(); // a company delete that stopped halfway (server restart, launcher down) is finished
-    await launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
-  })().catch((err) => app.log.warn({ err }, "resuming company deletes or syncing launchers failed"));
+  // BOS-3869: finish stopped company deletes and send every runner its allow list side by side, so a long purge doesn't
+  // hold up other companies' allow lists; syncAll skips any company with a delete marker, so a late allow-list push can
+  // never make a deleted company's folder again.
+  void Promise.all([
+    companyDelete.resumeAll(), // a company delete that stopped halfway (server restart, launcher down) is finished
+    launcher.syncAll(), // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
+  ]).catch((err) => app.log.warn({ err }, "resuming company deletes or syncing launchers failed"));
   // BOS-3206: the one-time correction of the past cost rows a reopened session inflated. Guarded by a setting, so it
   // runs once however often the server starts; a failure leaves the guard unset and is retried on the next start.
   // Runs after startBackground() so it never delays or holds up the background loops.

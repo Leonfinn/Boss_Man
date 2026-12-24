@@ -16,6 +16,7 @@ const co = (id: string, name: string) => ({ id, name }) as Company;
 const here = co("c1", "Main Co");
 const trial = co("c2", "Trial Co");
 const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
+const now = () => new Date().toISOString();
 
 describe("Delete a company", () => {
   it("never offers the company you're in, and says so when it is the only other one", () => {
@@ -63,7 +64,7 @@ describe("Delete a company", () => {
   it("shows a delete that stopped halfway with its step and reason, and Try again sends it again", async () => {
     let tries = 0;
     stubFetchByUrl({
-      "/api/company-deletes": () => ({ pending: tries ? [] : [{ companyId: "c2", name: "Trial Co", startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher", running: false }] }),
+      "/api/company-deletes": () => ({ pending: tries ? [] : [{ companyId: "c2", name: "Trial Co", startedAt: now(), step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher", running: false }] }),
       "/api/companies/c2": () => (tries++, json({ name: "Trial Co", freedBytes: 0, folderLeft: true })),
     });
     render(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} />);
@@ -77,7 +78,7 @@ describe("Delete a company", () => {
 
   it("shows a delete that is still running as progress, not as failed, and offers no Try again", async () => {
     stubFetchByUrl({
-      "/api/company-deletes": { pending: [{ companyId: "c2", name: "Trial Co", startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: null, running: true }] },
+      "/api/company-deletes": { pending: [{ companyId: "c2", name: "Trial Co", startedAt: now(), step: "removing its runner and its folder on the server", error: null, running: true }] },
     });
     render(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} />);
     await waitFor(() => expect(screen.getByRole("heading", { name: "Deleting Trial Co…" })).toBeTruthy());
@@ -86,12 +87,14 @@ describe("Delete a company", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
-  it("Keep this company resumes the company and cancels its delete", async () => {
+  it("Keep this company resumes the company and cancels its delete, and the message stays after its card goes", async () => {
     const urls: Array<{ url: string; body: unknown }> = [];
+    let kept = false;
     stubFetchByUrl({
-      "/api/company-deletes": { pending: [{ companyId: "c2", name: "Trial Co", startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher", running: false }] },
+      "/api/company-deletes": () => ({ pending: kept ? [] : [{ companyId: "c2", name: "Trial Co", startedAt: now(), step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher", running: false }] }),
       "/api/companies/c2/pause": (url: string, init?: RequestInit) => {
         urls.push({ url, body: JSON.parse(String(init?.body)) });
+        kept = true;
         return json({ paused: false });
       },
     });
@@ -99,7 +102,24 @@ describe("Delete a company", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Keep this company" })).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Keep this company" }));
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Trial Co is kept and resumed. Its delete was cancelled."));
+    // The server's reload returns no stuck delete, as it does once the marker is cleared: the card is gone and the message stays.
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Deleting Trial Co didn't finish" })).toBeNull());
+    expect(screen.getByRole("status").textContent).toBe("Trial Co is kept and resumed. Its delete was cancelled.");
     expect(urls).toEqual([{ url: "/api/companies/c2/pause", body: { paused: false } }]);
+  });
+
+  it("says when a hand-registered runner's container and folder stay on the server", async () => {
+    stubFetchByUrl({
+      "/api/company-deletes": { pending: [] },
+      "/api/companies/c2": (_url: string, init?: RequestInit) => json({ name: "Trial Co", freedBytes: 0, folderLeft: false, leftOnHost: true }, init?.method === "DELETE" ? 200 : 405),
+    });
+    render(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} />);
+    fireEvent.change(screen.getByLabelText("Company to delete"), { target: { value: "c2" } });
+    fireEvent.change(screen.getByLabelText("Type the company's name to confirm"), { target: { value: "Trial Co" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete Trial Co" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toBe("Trial Co is deleted. Its runner container and folder on the server aren't managed by Boss Man, so they are still there."),
+    );
   });
 
   it("shows the server's refusal", async () => {

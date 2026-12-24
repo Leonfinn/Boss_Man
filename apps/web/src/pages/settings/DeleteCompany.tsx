@@ -5,7 +5,7 @@ import { Section, useAction } from "./shared";
 
 /** A delete that started and stopped before the end (BOS-3869): the server keeps where it stopped and why. */
 type PendingDelete = { companyId: string; name: string; startedAt: string; step: string; error: string | null; running: boolean };
-type DeleteResult = { name: string; freedBytes: number; folderLeft: boolean };
+type DeleteResult = { name: string; freedBytes: number; folderLeft: boolean; leftOnHost?: boolean };
 
 const size = (bytes: number) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : bytes >= 1024 ** 2 ? `${Math.round(bytes / 1024 ** 2)} MB` : `${Math.round(bytes / 1024)} KB`);
 /** A sentence from the server's reason, ending with a full stop so it doesn't run into the next sentence. */
@@ -13,7 +13,11 @@ const sentence = (text: string) => (/[.!?]["')\]]?$/.test(text.trim()) ? text.tr
 
 function done(r: DeleteResult) {
   const freed = r.freedBytes > 0 ? ` ${size(r.freedBytes)} of disk was freed.` : "";
-  const left = r.folderLeft ? " Its folder on the server is removed when the launcher is next updated (Settings → Server and runner → Updates)." : "";
+  const left = r.folderLeft
+    ? " Its folder on the server is removed when the launcher is next updated (Settings → Server and runner → Updates)."
+    : r.leftOnHost
+      ? " Its runner container and folder on the server aren't managed by Boss Man, so they are still there."
+      : "";
   return `${r.name} is deleted.${freed}${left}`;
 }
 
@@ -91,9 +95,9 @@ export function DeleteCompany({ companies, current, onChanged, initialPick = "",
               Keep this company
             </button>
           </div>
-          {keep.view}
         </Section>
       ))}
+      {keep.view}
       <Section id="delete-company-h" title="Delete a company">
         {others.length === 0 ? (
           <p className="muted" style={{ fontSize: 14 }}>

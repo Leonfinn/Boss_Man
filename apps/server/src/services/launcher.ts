@@ -296,6 +296,8 @@ export function launcherService(
     penpotUrl?: (companyId: string) => Promise<string | null>;
     /** BOS-3869: how often to ask a launcher whether a long purge is still running (tests shorten it). */
     purgePollMs?: number;
+    /** BOS-3869: how long a purge may run before it is recorded as failed and retried later (tests shorten it). */
+    purgeDeadlineMs?: number;
   },
 ) {
   const http = deps.fetch ?? fetch;
@@ -359,7 +361,10 @@ export function launcherService(
       return { folderRemoved: false, freedBytes: 0 };
     };
     const poll = async (): Promise<{ folderRemoved: boolean; freedBytes: number }> => {
+      const deadline = Date.now() + (deps.purgeDeadlineMs ?? 10 * 60_000);
+      const pollMs = deps.purgePollMs ?? 2_000;
       for (;;) {
+        if (Date.now() >= deadline) throw new LauncherError(502, "Removing the company's folder on the server is taking too long, so Boss Man will try again later.");
         let s: { state?: string; freedBytes?: number; error?: string };
         try {
           s = await call<{ state?: string; freedBytes?: number; error?: string }>("GET", `/runners/${slug}/purge`);
@@ -380,7 +385,7 @@ export function launcherService(
             throw e;
           }
         }
-        await new Promise((r) => setTimeout(r, deps.purgePollMs ?? 2_000));
+        await new Promise((r) => setTimeout(r, Math.max(0, Math.min(pollMs, deadline - Date.now()))));
       }
     };
     try {
@@ -692,12 +697,12 @@ export function launcherService(
      * BOS-3869: for a company being deleted. "none": this install has no launcher, or the company never had a launcher-run
      * runner (no slug saved), so there is nothing on the host to remove. Otherwise see purgeSlug. Never saves a slug.
      */
-    async purge(companyId: string): Promise<{ slug: string | null; folderRemoved: boolean; freedBytes: number }> {
-      if (!opts) return { slug: null, folderRemoved: true, freedBytes: 0 };
+    async purge(companyId: string): Promise<{ slug: string | null; folderRemoved: boolean; freedBytes: number; launcher: boolean }> {
+      if (!opts) return { slug: null, folderRemoved: true, freedBytes: 0, launcher: false };
       const [kept] = await db.select().from(settings).where(eq(settings.key, `${SLUG_KEY}${companyId}`));
-      if (!kept) return { slug: null, folderRemoved: true, freedBytes: 0 };
+      if (!kept) return { slug: null, folderRemoved: true, freedBytes: 0, launcher: true };
       const slug = kept.value as string;
-      return { slug, ...(await purgeSlug(slug)) };
+      return { slug, launcher: true, ...(await purgeSlug(slug)) };
     },
 
     /** Stops and removes the container; the company's workspaces and sessions stay on disk. */

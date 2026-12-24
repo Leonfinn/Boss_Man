@@ -402,6 +402,14 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     const existing = purgeJobs.get(slug);
     if (existing && !existing.done && existing.error === undefined) return existing.promise;
     const job: { promise: Promise<PurgeResult>; done?: PurgeResult; error?: string } = { promise: Promise.resolve({ slug, removed: false, guardRemoved: false, freedBytes: 0 }) };
+    // BOS-3869: the 10-minute clean-up starts when the job ends, not when it starts, so a longer purge is not forgotten
+    // and run again (and reported as 0 bytes freed).
+    const scheduleCleanup = () => {
+      const timer = setTimeout(() => {
+        if (purgeJobs.get(slug) === job) purgeJobs.delete(slug);
+      }, 10 * 60_000);
+      timer.unref?.();
+    };
     job.promise = locked(slug, async (): Promise<PurgeResult> => {
       await retireLegacy(slug);
       const c = await ours(slug);
@@ -430,18 +438,16 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     }).then(
       (r) => {
         job.done = r;
+        scheduleCleanup();
         return r;
       },
       (e: unknown) => {
         job.error = String((e as Error)?.message ?? e);
+        scheduleCleanup();
         throw e;
       },
     );
     purgeJobs.set(slug, job);
-    const timer = setTimeout(() => {
-      if (purgeJobs.get(slug) === job) purgeJobs.delete(slug);
-    }, 10 * 60_000);
-    timer.unref?.();
     return job.promise;
   }
 

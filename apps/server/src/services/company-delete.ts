@@ -14,10 +14,14 @@
 // belong to the install), other companies, and history with no link (permission decisions, the secret access log).
 import { and, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, budgetPolicies, checkJobs, checkWorkers, companies, engagements, projects, runs, settings } from "../db/schema.js";
+import { agents, budgetPolicies, checkJobs, checkWorkers, companies, engagements, notifications, projects, runs, settings } from "../db/schema.js";
 
 export const DELETE_MARK = "company-delete:";
 const SLUG_KEY = "runner-slug:";
+/** The marker steps, in order. A cancel after PURGE_STEP may have removed the runner on the host, so it is started again. */
+const STOP_STEP = "stopping its work";
+const PURGE_STEP = "removing its runner and its folder on the server";
+const DATA_STEP = "removing its data";
 /** Engagement states still in play; a rejected or signed-off engagement is history and goes with either company. */
 const OPEN_ENGAGEMENT = ["requested", "countered", "accepted", "in_progress", "delivered"] as const;
 /** How long a delete may stay stopped before the owner is told once. */
@@ -36,13 +40,14 @@ export class CompanyDeleteError extends Error {
 /** The marker kept while a delete is under way. `step` names where it is (or where it stopped), in the owner's words. */
 export type DeleteMarker = { name: string; startedAt: string; step: string; error: string | null; /** The company's paused state before this delete paused it, so backing out restores it. */ wasPaused?: boolean; /** When the owner was told it is stuck (told once). */ notifiedAt?: string | null };
 export type PendingDelete = DeleteMarker & { companyId: string; /** A delete is working on it right now, not stopped. */ running: boolean };
-export type DeleteResult = { name: string; freedBytes: number; folderLeft: boolean };
+/** `leftOnHost`: this install has no launcher, so a hand-registered runner's container and folder stay on the server. */
+export type DeleteResult = { name: string; freedBytes: number; folderLeft: boolean; leftOnHost: boolean };
 
 export function companyDeleteService(
   db: Db,
   deps: {
     /** Removes the company's runner, guard and folder through the launcher (launcher.ts purge). */
-    purge: (companyId: string) => Promise<{ slug: string | null; folderRemoved: boolean; freedBytes: number }>;
+    purge: (companyId: string) => Promise<{ slug: string | null; folderRemoved: boolean; freedBytes: number; launcher: boolean }>;
     /** Stops one live run, as the Stop button does. */
     cancelRun: (runId: string, companyId: string) => Promise<unknown>;
     /** Stops one queued or running check job. */
@@ -56,34 +61,33 @@ export function companyDeleteService(
   },
 ) {
   const now = deps.now ?? (() => new Date());
-  // One delete at a time across the whole install, so two presses can't both pass the last-company check. The marker row
-  // is the durable record; this lock only stops concurrent work in this process.
-  let chain: Promise<unknown> = Promise.resolve();
-  let active: string | null = null;
-  // shortcut: in-process only; lost on restart, harmless because the marker row is the durable record and resumeAll picks it up, and a restarted server has no delete in flight.
-  const queued = new Set<string>();
-
-  function enqueue<T>(companyId: string, work: () => Promise<T>): Promise<T> {
-    if (active === companyId || queued.has(companyId)) return Promise.reject(new CompanyDeleteError(409, "in_progress", "That company is being deleted already."));
-    queued.add(companyId);
-    const run = chain.then(async () => {
-      queued.delete(companyId);
-      active = companyId;
-      try {
-        return await work();
-      } finally {
-        if (active === companyId) active = null;
-      }
-    });
-    chain = run.then(
+  // Which companies have a delete reserved or actually running. Different companies may delete side by side (a purge that
+  // hangs doesn't hold up others); the short start queue below checks the last-company count against other reservations.
+  // shortcut: in-process only; lost on restart, harmless because the marker row and paused state are durable.
+  const reserved = new Set<string>();
+  // shortcut: in-process only; lost on restart, harmless because no delete runs until resumeAll picks the marker up.
+  const active = new Set<string>();
+  // shortcut: in-process only; lost on restart, harmless because a back-out is one request that ends with the marker gone.
+  const cancelling = new Set<string>();
+  // Only the check-reserve-mark step is serialised across the install: quick database reads and the marker write, never a purge.
+  let startChain: Promise<unknown> = Promise.resolve();
+  function withStart<T>(work: () => Promise<T>): Promise<T> {
+    const p = startChain.then(work, work);
+    startChain = p.then(
       () => undefined,
       () => undefined,
     );
-    return run;
+    return p;
   }
 
   async function setMarker(companyId: string, m: DeleteMarker) {
     await db.insert(settings).values({ key: `${DELETE_MARK}${companyId}`, value: m }).onConflictDoUpdate({ target: settings.key, set: { value: m } });
+  }
+
+  /** Updates an existing marker only: a retry must never write back a marker the owner just cleared, or pause the company again. */
+  async function updateMarker(companyId: string, m: DeleteMarker): Promise<boolean> {
+    const rows = await db.update(settings).set({ value: m }).where(eq(settings.key, `${DELETE_MARK}${companyId}`)).returning({ key: settings.key });
+    return rows.length > 0;
   }
 
   async function marker(companyId: string): Promise<DeleteMarker | null> {
@@ -105,7 +109,9 @@ export function companyDeleteService(
       if (!c) return new CompanyDeleteError(404, "not_found", "There's no such company.");
       name = c.name;
       const [{ n } = { n: 0 }] = await ex.select({ n: sql<number>`count(*)::int` }).from(companies);
-      count = Number(n);
+      // A delete already reserved for another company will take that company away, so account for it here: two deletes
+      // can never both pass the last-company check, even while they run side by side.
+      count = Number(n) - [...reserved].filter((id) => id !== companyId).length;
     }
     if (typedName !== null && typedName.trim() !== name) return new CompanyDeleteError(400, "name_mismatch", `Type the company's name exactly, "${name}", to delete it.`);
     if (count <= 1) return new CompanyDeleteError(409, "last_company", "This is the only company, so it can't be deleted.");
@@ -133,8 +139,12 @@ export function companyDeleteService(
 
   /** Steps 2 to 5. Throws a CompanyDeleteError naming the step that failed; the marker keeps it for the page and the next start. */
   async function run(companyId: string, m: DeleteMarker): Promise<DeleteResult> {
-    let step = "stopping its work";
-    const save = async (patch: Partial<DeleteMarker>) => setMarker(companyId, { ...m, step, error: null, ...patch });
+    let step = STOP_STEP;
+    const save = async (patch: Partial<DeleteMarker>) => {
+      const cur = await marker(companyId);
+      if (!cur) throw new CompanyDeleteError(409, "delete_cancelled", "The delete was cancelled.");
+      await db.update(settings).set({ value: { ...cur, step, error: null, ...patch } }).where(eq(settings.key, `${DELETE_MARK}${companyId}`));
+    };
     try {
       await save({});
       await db.update(companies).set({ paused: true }).where(eq(companies.id, companyId));
@@ -144,19 +154,19 @@ export function companyDeleteService(
       const jobs = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.companyId, companyId), inArray(checkJobs.state, ["queued", "running"])));
       for (const j of jobs) await deps.cancelCheck(j.id, "The company is being deleted.");
 
-      step = "removing its runner and its folder on the server";
+      step = PURGE_STEP;
       await save({});
       await stillWanted(companyId, m.name);
       const purged = await deps.purge(companyId);
       await stillWanted(companyId, m.name);
 
-      step = "removing its data";
+      step = DATA_STEP;
       await save({});
       const agentIds = db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
       const projectIds = db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId));
       await db.transaction(async (tx) => {
         // Lock every company row and repeat every check here, so two deletes at once can never remove the last company.
-        const lockedRows = (await tx.execute(sql`select id, name from companies for update`)) as unknown as { rows: Array<{ id: string; name: string }> };
+        const lockedRows = (await tx.execute(sql`select id, name from companies order by id for update`)) as unknown as { rows: Array<{ id: string; name: string }> };
         const no = await refusalWith(tx as unknown as Db, companyId, m.name, lockedRows.rows);
         if (no) throw no;
         await tx
@@ -178,8 +188,8 @@ export function companyDeleteService(
         const keep = purged.folderRemoved ? undefined : sql`${settings.key} <> ${`${SLUG_KEY}${companyId}`}`;
         await tx.delete(settings).where(and(like(settings.key, `%${companyId}%`), keep));
       });
-      deps.log(`company ${companyId} ("${m.name}") deleted by the owner; ${purged.slug ? `runner ${purged.slug} removed, ${purged.freedBytes} bytes freed${purged.folderRemoved ? "" : ", folder left for an older launcher"}` : "no launcher runner"}`);
-      return { name: m.name, freedBytes: purged.freedBytes, folderLeft: !purged.folderRemoved };
+      deps.log(`company ${companyId} ("${m.name}") deleted by the owner; ${purged.slug ? `runner ${purged.slug} removed, ${purged.freedBytes} bytes freed${purged.folderRemoved ? "" : ", folder left for an older launcher"}` : purged.launcher ? "no launcher runner" : "no launcher; hand-registered runner and folder left on the host"}`);
+      return { name: m.name, freedBytes: purged.freedBytes, folderLeft: !purged.folderRemoved, leftOnHost: !purged.launcher };
     } catch (err) {
       // A back-out or a lost leadership leaves the marker as the owner (or the new leader) left it.
       if (err instanceof CompanyDeleteError && (err.code === "delete_cancelled" || err.code === "leadership_lost")) {
@@ -189,26 +199,31 @@ export function companyDeleteService(
       const reason = String((err as Error)?.message ?? err).slice(0, 500);
       await save({ error: reason }).catch(() => undefined);
       deps.log(`deleting company ${companyId} stopped at "${step}": ${reason}`);
+      await maybeNotify(companyId).catch(() => undefined);
       if (err instanceof CompanyDeleteError) throw err;
       throw new CompanyDeleteError(502, "delete_failed", `Deleting ${m.name} stopped at ${step}: ${reason}`);
     }
   }
 
-  /** Tells the owner once when a stopped delete has been stuck past DELETE_STUCK_NOTIFY_MS. */
+  /** Tells the owner once when a delete (stopped, or still running) has been stuck past DELETE_STUCK_NOTIFY_MS. */
   async function maybeNotify(companyId: string) {
     const m = await marker(companyId);
-    if (!m?.error || m.notifiedAt || !deps.notify) return;
+    if (!m || m.notifiedAt || !deps.notify) return;
+    const running = active.has(companyId);
+    if (!m.error && !running) return;
     if (now().getTime() - new Date(m.startedAt).getTime() < DELETE_STUCK_NOTIFY_MS) return;
+    const state = m.error ? `stopped at "${m.step}": ${m.error}` : `is still running, at "${m.step}"`;
     try {
       await deps.notify({
         companyId,
         title: `Deleting ${m.name} is stuck`,
-        body: `Deleting ${m.name} stopped at "${m.step}": ${m.error}\n\nThe company is paused. Boss Man keeps trying by itself. Open Settings → Delete a company to try again, or keep the company to cancel the delete.`,
+        body: `Deleting ${m.name} ${state}\n\nThe company is paused. Boss Man keeps trying by itself. Open Settings → Delete a company to try again, or keep the company to cancel the delete.`,
         // No company id in the link: Settings opens this page for whichever company the owner is in, so the paused company
         // is offered as "the other company" rather than hidden as the current one.
         link: "#/settings/delete",
       });
-      await setMarker(companyId, { ...m, notifiedAt: now().toISOString() });
+      const cur = await marker(companyId).catch(() => null);
+      if (cur) await updateMarker(companyId, { ...cur, notifiedAt: now().toISOString() });
     } catch {
       /* try again on the next pass */
     }
@@ -216,38 +231,70 @@ export function companyDeleteService(
 
   return {
     refusal,
-    isRunning: (companyId: string) => active === companyId,
+    isRunning: (companyId: string) => active.has(companyId),
 
-    /** The owner's delete (and its Try again): checks inside the install-wide lock, then the steps. */
+    /** The owner's delete (and its Try again): checks and reservation in the short start queue, then the steps. */
     async remove(companyId: string, typedName: string): Promise<DeleteResult> {
-      return enqueue(companyId, async () => {
-        const [c] = await db.select({ name: companies.name, paused: companies.paused }).from(companies).where(eq(companies.id, companyId));
-        if (!c) throw new CompanyDeleteError(404, "not_found", "There's no such company.");
-        const no = await refusal(companyId, typedName);
-        if (no) throw no;
-        const prev = await marker(companyId);
-        const m: DeleteMarker = {
-          name: c.name,
-          startedAt: prev?.startedAt ?? now().toISOString(),
-          step: prev?.step ?? "stopping its work",
-          error: null,
-          wasPaused: prev?.wasPaused ?? c.paused,
-          ...(prev?.notifiedAt ? { notifiedAt: prev.notifiedAt } : {}),
-        };
-        return run(companyId, m);
-      });
+      let m: DeleteMarker | undefined;
+      let claimed = false;
+      try {
+        await withStart(async () => {
+          if (reserved.has(companyId) || cancelling.has(companyId))
+            throw new CompanyDeleteError(409, "in_progress", "That company is being deleted or kept right now. Try again in a moment.");
+          const [c] = await db.select({ name: companies.name, paused: companies.paused }).from(companies).where(eq(companies.id, companyId));
+          if (!c) throw new CompanyDeleteError(404, "not_found", "There's no such company.");
+          const no = await refusal(companyId, typedName);
+          if (no) throw no;
+          const prev = await marker(companyId);
+          m = {
+            name: c.name,
+            startedAt: prev?.startedAt ?? now().toISOString(),
+            step: prev?.step ?? STOP_STEP,
+            error: null,
+            wasPaused: prev?.wasPaused ?? c.paused,
+            ...(prev?.notifiedAt ? { notifiedAt: prev.notifiedAt } : {}),
+          };
+          // Create the marker before run() so every later write is an update-only: a retry can never write one back.
+          await setMarker(companyId, m);
+          reserved.add(companyId);
+          active.add(companyId);
+          claimed = true;
+        });
+        return await run(companyId, m!);
+      } finally {
+        if (claimed) {
+          reserved.delete(companyId);
+          active.delete(companyId);
+        }
+      }
     },
 
     /**
      * Cancels a stopped/scheduled delete because the owner kept the company (Resume, "Keep this company", or a rename), and
-     * says whether it was paused before the delete. Refuses while a delete is actually running. Clears the stored marker.
+     * says whether it was paused before the delete and whether the delete had reached the launcher purge (so the runner may
+     * need starting again). Refuses while a delete is reserved or running, and takes the same start queue as a delete, so a
+     * retry cannot overlap the back-out. Clears the stored marker; calls `restore` (the paused state) under the same lock.
      */
-    async cancelPending(companyId: string): Promise<{ cleared: boolean; wasPaused: boolean | null }> {
-      if (active === companyId || queued.has(companyId)) throw new CompanyDeleteError(409, "in_progress", "This company is being deleted right now, so it can't be kept or resumed yet. Wait a moment and try again.");
-      const m = await marker(companyId);
-      if (!m) return { cleared: false, wasPaused: null };
-      await db.delete(settings).where(eq(settings.key, `${DELETE_MARK}${companyId}`));
-      return { cleared: true, wasPaused: m.wasPaused ?? null };
+    async cancelPending(companyId: string, restore?: (wasPaused: boolean | null) => Promise<void>): Promise<{ cleared: boolean; wasPaused: boolean | null; runnerMayBeRemoved: boolean }> {
+      // The same short start queue as a delete's check-reserve-mark: a back-out and a retry never overlap.
+      return withStart(async () => {
+        if (reserved.has(companyId) || cancelling.has(companyId))
+          throw new CompanyDeleteError(409, "in_progress", "This company is being deleted right now, so it can't be kept or resumed yet. Wait a moment and try again.");
+        cancelling.add(companyId);
+        try {
+          const m = await marker(companyId);
+          if (!m) return { cleared: false, wasPaused: null, runnerMayBeRemoved: false };
+          const removed = await db.delete(settings).where(eq(settings.key, `${DELETE_MARK}${companyId}`)).returning({ key: settings.key });
+          if (!removed.length) return { cleared: false, wasPaused: null, runnerMayBeRemoved: false };
+          // The "Deleting … is stuck" notice belongs to a delete that no longer exists.
+          await db.delete(notifications).where(and(eq(notifications.companyId, companyId), eq(notifications.link, "#/settings/delete"), like(notifications.title, "Deleting % is stuck"))).catch(() => undefined);
+          const wasPaused = m.wasPaused ?? null;
+          if (restore) await restore(wasPaused);
+          return { cleared: true, wasPaused, runnerMayBeRemoved: m.step === PURGE_STEP || m.step === DATA_STEP };
+        } finally {
+          cancelling.delete(companyId);
+        }
+      });
     },
 
     /** Deletes that started and didn't finish (or are running), for the page. */
@@ -255,7 +302,7 @@ export function companyDeleteService(
       const rows = await db.select().from(settings).where(like(settings.key, `${DELETE_MARK}%`));
       return rows.map((r) => {
         const companyId = r.key.slice(DELETE_MARK.length);
-        return { companyId, ...(r.value as DeleteMarker), running: active === companyId };
+        return { companyId, ...(r.value as DeleteMarker), running: active.has(companyId) };
       });
     },
 
@@ -271,45 +318,65 @@ export function companyDeleteService(
         .from(settings)
         .where(like(settings.key, `${DELETE_MARK}%`))
         .catch(() => []);
+      const tasks: Promise<unknown>[] = [];
       for (const r of rows) {
         const companyId = r.key.slice(DELETE_MARK.length);
-        const m = r.value as DeleteMarker;
-        if (active === companyId || queued.has(companyId)) continue;
-        const [c] = await db
-          .select({ id: companies.id, name: companies.name, paused: companies.paused })
-          .from(companies)
-          .where(eq(companies.id, companyId))
-          .catch(() => []);
-        if (!c) {
-          await db.delete(settings).where(eq(settings.key, r.key)).catch(() => undefined);
-          continue;
-        }
-        // Owner resumed it or renamed it since: the marker is void and must not delete the company.
-        if (!c.paused || m.name !== c.name) {
-          await db.delete(settings).where(eq(settings.key, r.key)).catch(() => undefined);
-          continue;
-        }
-        try {
-          await enqueue(companyId, async () => {
-            const [cur] = await db.select({ name: companies.name, paused: companies.paused }).from(companies).where(eq(companies.id, companyId));
-            const latest = await marker(companyId);
-            if (!cur || !latest || !cur.paused || cur.name !== latest.name) {
-              if (!cur || latest) await db.delete(settings).where(eq(settings.key, `${DELETE_MARK}${companyId}`));
-              return;
+        // Report a stuck delete even while a retry is running: the owner is told after the stated time either way.
+        await maybeNotify(companyId).catch(() => undefined);
+        if (reserved.has(companyId) || cancelling.has(companyId)) continue;
+        tasks.push(
+          (async () => {
+            let latest: DeleteMarker | null | undefined;
+            let claimed = false;
+            try {
+              // The short start queue reserves the company before any read, so a Resume/Keep/rename can't slip past a retry.
+              await withStart(async () => {
+                if (reserved.has(companyId) || cancelling.has(companyId)) return;
+                let c: { id: string; name: string; paused: boolean } | undefined;
+                try {
+                  [c] = await db.select({ id: companies.id, name: companies.name, paused: companies.paused }).from(companies).where(eq(companies.id, companyId));
+                } catch (err) {
+                  // One failed read is not "company gone": keep the marker for the next retry and tell the log.
+                  deps.log(`checking company ${companyId} for a stopped delete failed, keeping its marker: ${String((err as Error)?.message ?? err)}`);
+                  return;
+                }
+                if (!c) {
+                  await db.delete(settings).where(eq(settings.key, r.key)).catch(() => undefined);
+                  return;
+                }
+                latest = await marker(companyId).catch(() => null);
+                if (!latest) return; // the owner backed out while this retry waited its turn
+                // Owner resumed it or renamed it since: the marker is void and must not delete the company.
+                if (!c.paused || latest.name !== c.name) {
+                  await db.delete(settings).where(eq(settings.key, r.key)).catch(() => undefined);
+                  latest = null;
+                  return;
+                }
+                const no = await refusalWith(db, companyId, latest.name);
+                if (no) {
+                  await updateMarker(companyId, { ...latest, error: no.message });
+                  latest = null;
+                  return;
+                }
+                reserved.add(companyId);
+                active.add(companyId);
+                claimed = true;
+              });
+              if (claimed && latest) await run(companyId, { ...latest, error: null });
+            } catch (err) {
+              if (err instanceof CompanyDeleteError && (err.code === "in_progress" || err.code === "delete_cancelled" || err.code === "leadership_lost")) return;
+              // run() and the refusal above already put the reason on the marker.
+            } finally {
+              if (claimed) {
+                reserved.delete(companyId);
+                active.delete(companyId);
+              }
             }
-            const no = await refusalWith(db, companyId, latest.name);
-            if (no) {
-              await setMarker(companyId, { ...latest, error: no.message });
-              return;
-            }
-            await run(companyId, { ...latest, error: null });
-          });
-        } catch (err) {
-          if (err instanceof CompanyDeleteError && (err.code === "in_progress" || err.code === "delete_cancelled" || err.code === "leadership_lost")) continue;
-          // run() and the refusal above already put the reason on the marker.
-        }
-        await maybeNotify(companyId);
+            await maybeNotify(companyId).catch(() => undefined);
+          })(),
+        );
       }
+      await Promise.all(tasks);
     },
   };
 }

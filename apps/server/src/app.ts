@@ -280,6 +280,8 @@ export type AppOptions = {
   launcher?: LauncherOptions;
   /** BOS-3869: how often to ask the launcher whether a long purge is still running (tests shorten it). */
   launcherPurgePollMs?: number;
+  /** BOS-3869: how long a purge may run before it is recorded as failed and retried later (tests shorten it). */
+  launcherPurgeDeadlineMs?: number;
   /** DNS lookup for the network-guard page's "resolves to a private address" check (BOS-791); tests pass a made-up one. */
   lookup?: HostLookup;
   /** The folder shared with the host deployer (docs/09-self-deploy.md); self-deploy is off without it. */
@@ -414,7 +416,7 @@ export async function buildApp(opts: AppOptions) {
     },
   });
   const models = modelsService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, now: opts.now });
-  const launch = launcherService(db, { runners, options: opts.launcher, fetch: opts.fetch, lookup: opts.lookup, purgePollMs: opts.launcherPurgePollMs, penpotUrl: (companyId) => secretsSvc.grantedValue(companyId, PENPOT_ENV.url) });
+  const launch = launcherService(db, { runners, options: opts.launcher, fetch: opts.fetch, lookup: opts.lookup, purgePollMs: opts.launcherPurgePollMs, purgeDeadlineMs: opts.launcherPurgeDeadlineMs, penpotUrl: (companyId) => secretsSvc.grantedValue(companyId, PENPOT_ENV.url) });
   // BOS-1582: the guard opens the company's Penpot from its PENPOT_URL grant, so a change to that grant re-sends the list.
   secretsSvc.onGrantChange(({ companyId, envName }) => {
     if (envName === PENPOT_ENV.url) void launch.syncAllow(companyId);
@@ -2296,19 +2298,7 @@ export async function buildApp(opts: AppOptions) {
         purposeToggles: z.object(Object.fromEntries(PURPOSE_TOGGLES.map((k) => [k, z.union([z.boolean(), z.array(z.string().max(80)).max(20)]).optional()]))).strict(), nudgesPerHour: z.number().int().min(1).max(1000), adviceTimeoutMinutes: z.number().int().min(5).max(1440), maxRunMinutes: z.number().int().min(1).max(10_080).nullable(), permissionJudge: z.enum(PERMISSION_JUDGE_MODES), autoTempCleanup: z.boolean(), fenceMode: z.enum(FENCE_MODES), diskCapGb: z.number().positive().max(100_000).nullable(), holdStartsMergesWaiting: z.number().int().min(1).max(1000).nullable(), holdStartsQuickChecksQueued: z.number().int().min(1).max(1000).nullable(), holdStartsOwnerWaiting: z.number().int().min(1).max(1000).nullable(), ticketPrefix: z.string().trim().toUpperCase().regex(TICKET_PREFIX, "1 to 10 letters or digits") }).partial().parse(req.body);
       const { diskCapGb, purpose, purposeToggles, ...rest } = b;
       const [before] = await db.select({ name: companies.name, paused: companies.paused, fenceMode: companies.fenceMode, permissionJudge: companies.permissionJudge, maxRunMinutes: companies.maxRunMinutes, purpose: companies.purpose, purposeToggles: companies.purposeToggles }).from(companies).where(eq(companies.id, id));
-      // BOS-3869: renaming a company cancels a delete that stopped halfway (the stored marker's name no longer matches, and a
-      // resumed company must never be deleted later). A rename while the delete is actually running is refused. If the
-      // delete paused the company, a rename restores it to unpaused unless it was paused before.
-      let restoreUnpaused = false;
-      if (b.name !== undefined && before && b.name !== before.name) {
-        try {
-          const cancelled = await companyDelete.cancelPending(id);
-          if (cancelled.cleared && cancelled.wasPaused === false) restoreUnpaused = true;
-        } catch (err) {
-          if (err instanceof CompanyDeleteError) return reply.code(err.status).send({ error: err.code, message: err.message });
-          throw err;
-        }
-      }
+      const renaming = b.name !== undefined && before !== undefined && b.name !== before.name;
       // BOS-3256: a picked purpose fills the whole toggle list from the preset; sending toggles alone changes only those
       // keys. Picking a purpose clears anything the owner set before, which the screen has already shown them.
       // BOS-3864: the same helper stores and records a purpose given on create, with the real merge-train switch (BOS-3941).
@@ -2343,9 +2333,44 @@ export async function buildApp(opts: AppOptions) {
           if (!modelAllowed) return reply.code(400).send({ error: "On a host without the fence, the \"act\" level needs the model second opinion switched on (so both judges must allow). Turn it on first, or use advise." });
         }
       }
+      // BOS-3869: renaming a company cancels a delete that stopped halfway (the stored marker's name no longer matches, and a
+      // resumed company must never be deleted later). A rename while the delete is actually running is refused. If the
+      // delete paused the company, a rename restores it to unpaused unless it was paused before. Done after every
+      // validation above, so a request that is refused with 400 has not cancelled the delete.
+      let restoreUnpaused = false;
+      let runnerMayBeRemoved = false;
+      if (renaming) {
+        try {
+          const cancelled = await companyDelete.cancelPending(id, async (wasPaused) => {
+            if (wasPaused === false) await db.update(companies).set({ paused: false }).where(eq(companies.id, id));
+          });
+          if (cancelled.cleared && cancelled.wasPaused === false) restoreUnpaused = true;
+          runnerMayBeRemoved = cancelled.cleared && cancelled.runnerMayBeRemoved;
+        } catch (err) {
+          if (err instanceof CompanyDeleteError) return reply.code(err.status).send({ error: err.code, message: err.message });
+          throw err;
+        }
+      }
       const patch = { ...rest, ...purposePatch, ...(restoreUnpaused ? { paused: false } : {}), ...(diskCapGb !== undefined ? { diskCapBytes: diskCapGb === null ? null : Math.round(diskCapGb * 1024 ** 3) } : {}), ...(chosenAt ? { fenceModeChosenAt: chosenAt, fenceOffFingerprint: null } : {}) };
       const [c] = await db.update(companies).set(patch).where(eq(companies.id, id)).returning();
       if (!c) return reply.code(404).send({ error: "not_found" });
+      // A delete that had reached the launcher purge may have removed the runner: start it again so the renamed company works.
+      if (runnerMayBeRemoved && launch.enabled) {
+        try {
+          await launch.start(id);
+        } catch (err) {
+          await notes
+            .notify({
+              companyId: id,
+              agentId: null,
+              level: "flag",
+              title: `${c.name}'s runner didn't start`,
+              body: `${(err as Error).message} Its delete was cancelled, but the runner wasn't started again. Start it from Settings → Server and runner → Start runner.`,
+              link: "#/settings",
+            })
+            .catch(() => undefined);
+        }
+      }
       // Picking or changing the purpose fills the toggles, so record the purpose and what it turned on or off.
       if (purposePicked?.change) await record(db, { companyId: id, kind: "settings", ...purposePicked.change });
       // BOS-3264: a company that has just picked its purpose gets the starter regular jobs of the roles it already has.
@@ -3513,7 +3538,7 @@ export async function buildApp(opts: AppOptions) {
     });
 
     // Scheduling and kill switches, the runner update hold, self-deploy, restart and deploy targets (R30, R14, R15).
-    serverAdminRoutes(owner, { db, scheduler, maintenance, runnerReport, launch, companyDelete, selfDeploy, deployWait, deploysSvc, cancelRun: (runId) => runsSvc.cancel(runId), activeWaits: () => currentUpdateWaits(), updateImpact: (companyId) => updateImpact.recent(companyId), releaseWatch, approveRunnerCard: async (id, req) => decisionsSvc.answer(id, UPDATE_RUNNERS, { by: await ownerName(req), via: "approved by owner via Updates panel" }) });
+    serverAdminRoutes(owner, { db, scheduler, maintenance, runnerReport, launch, companyDelete, selfDeploy, deployWait, deploysSvc, cancelRun: (runId) => runsSvc.cancel(runId), notify: (n) => notes.notify({ companyId: n.companyId, agentId: null, level: "flag", title: n.title, body: n.body, link: n.link }), activeWaits: () => currentUpdateWaits(), updateImpact: (companyId) => updateImpact.recent(companyId), releaseWatch, approveRunnerCard: async (id, req) => decisionsSvc.answer(id, UPDATE_RUNNERS, { by: await ownerName(req), via: "approved by owner via Updates panel" }) });
 
     // The decision queue (R20), ranked, with what each row holds up.
     owner.get("/api/decisions", async () => decisionsSvc.queue());

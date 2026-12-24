@@ -59,8 +59,9 @@ const trial = { id: "c2", name: "Trial company for the BOS-3266 throwaway instal
 
 const pageHtml = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="set-page">${body}</div></main></body></html>`;
 const html = pageHtml(renderToStaticMarkup(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} initialPick="c2" />));
-const stuckPending = [{ companyId: "c2", name: trial.name, startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher", running: false }];
-const runningPending = [{ companyId: "c2", name: trial.name, startedAt: "2026-12-06T20:00:00Z", step: "removing its runner and its folder on the server", error: null, running: true }];
+const startedAt = new Date().toISOString();
+const stuckPending = [{ companyId: "c2", name: trial.name, startedAt, step: "removing its runner and its folder on the server", error: "Couldn't reach the launcher", running: false }];
+const runningPending = [{ companyId: "c2", name: trial.name, startedAt, step: "removing its runner and its folder on the server", error: null, running: true }];
 const htmlStuck = pageHtml(renderToStaticMarkup(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} initialPending={stuckPending} />));
 const htmlRunning = pageHtml(renderToStaticMarkup(<DeleteCompany companies={[here, trial]} current={here} onChanged={() => {}} initialPending={runningPending} />));
 const htmlEmpty = pageHtml(renderToStaticMarkup(<DeleteCompany companies={[here]} current={here} onChanged={() => {}} />));
