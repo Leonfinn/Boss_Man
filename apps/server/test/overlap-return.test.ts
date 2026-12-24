@@ -43,6 +43,8 @@ const unblocked = (id: string) => ctx.db.select().from(wakes).where(and(eq(wakes
 const lineEvents = (id: string) => ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, OVERLAP_RETURN_KIND)));
 const settled: string[] = [];
 const deps = (over: Partial<Parameters<typeof returnHeldToReview>[2]> = {}) => ({ head: async () => HEAD, cleanWithMain: async () => true, adoptMigrations: async () => null, settle: async (id: string) => void settled.push(id), ...over });
+/** The clean-with-main answer of a branch whose only clash with main is a database-update number. */
+const numberClash = async () => ({ clean: true, renumber: true }) as const;
 const renamedRows = (id: string) => ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "migration_renamed")));
 
 /** B is held behind merged-soon A the way overlapHold leaves it: Blocked, a waits-on link until merged, an overlap_hold row. */
@@ -84,6 +86,18 @@ describe("a lifted same-file hold goes back to review by itself (BOS-3143)", () 
     expect(await lineEvents(b.id)).toHaveLength(1);
     const notes = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
     expect(notes.map((n) => n.text).join("\n")).toContain("put it back in review itself");
+  });
+
+  it("BOS-4470: a hold that lifted without the other ticket merging never says it has merged", async () => {
+    const { a, b } = await held();
+    // The link was removed (its ticket left the merge queue); it is still open.
+    const { ticketDependencies } = await import("../src/db/schema.js");
+    await ctx.db.delete(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, b.id));
+    expect((await row(a.id)).mergedAt).toBeNull();
+    expect(await returnHeldToReview(ctx.db, b.id, deps())).toBe(true);
+    expect((await row(b.id)).stateNote).toMatch(/^Back in review by itself: it no longer waits on the ticket it was held behind, and this branch/);
+    const notes = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
+    expect(notes.map((n) => n.text).join("\n")).not.toContain("has merged");
   });
 
   it("a changed head, a clash with main, no passing check, or no hold on record: false and nothing moves", async () => {
@@ -141,7 +155,7 @@ describe("BOS-4495: every release that does not return the ticket says why", () 
     await merge(a);
     await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
     await ctx.db.delete(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
-    expect(await returnHeldToReview(ctx.db, b.id, deps({ adoptMigrations: async () => [{ from: "0220_cost", to: "0222_cost" }] }))).toBe(false);
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: numberClash, adoptMigrations: async () => [{ from: "0220_cost", to: "0222_cost" }] }))).toBe(false);
     // The ticket changed under the move (the version moved on): the move is lost.
     expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: async () => { await ctx.db.update(tickets).set({ version: 99 }).where(eq(tickets.id, b.id)); return true; } }))).toBe(false);
     const plain = await mk("Never held", { systemState: "blocked" });
@@ -162,6 +176,9 @@ describe("BOS-4495: every release that does not return the ticket says why", () 
 
   it("cleanVerdictOf: only an answer that names a problem in the branch is a clash; a moved main or other reply is a failed try, and only no reply is no_answer", () => {
     expect(cleanVerdictOf({ status: "prepared" })).toEqual({ clean: true });
+    // BOS-4470: the runner merged it only by moving a database-update number.
+    expect(cleanVerdictOf({ status: "prepared", renamed: [] })).toEqual({ clean: true });
+    expect(cleanVerdictOf({ status: "prepared", renamed: [{ from: "0220_cost", to: "0222_cost" }] })).toEqual({ clean: true, renumber: true });
     expect(cleanVerdictOf({ status: "conflicts" })).toMatchObject({ clean: false, why: "clash" });
     expect(cleanVerdictOf({ status: "migration_journal" })).toMatchObject({ clean: false, why: "clash" });
     expect(cleanVerdictOf({ status: "main_moved" })).toMatchObject({ clean: false, why: "try_failed" });
@@ -298,6 +315,9 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     ctx.runners.resolveReply({ requestId, ok: true, data: { baseCommit: "a".repeat(40), head: HEAD, commits: [], files: [], diff: "", truncated: false } });
   const mergeReply = (requestId: string) =>
     ctx.runners.resolveReply({ requestId, ok: true, data: { status: "prepared", commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40) } });
+  /** The branch merges once its database-update number moves: the answer that asks for the renumber (BOS-4470). */
+  const renumberReply = (requestId: string) =>
+    ctx.runners.resolveReply({ requestId, ok: true, data: { status: "prepared", commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40), renamed: [{ from: "0220_cost", to: "0222_cost" }] } });
   const addTicketDependency = async (blockedTicketId: string, blockerTicketId: string, companyId = ctx.co.company.id) => {
     const { addTicketDependency: add } = await import("../src/services/ticket-links.js");
     await add(ctx.db, { companyId, blockedTicketId, blockerTicketId, until: "merged", actor: { type: "system" }, now: () => new Date() });
@@ -472,7 +492,7 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     let adopts = 0;
     ctx.runners.connect(reg.runnerId, (c) => {
       if (c.type === "workspace.diff") queueMicrotask(() => diffReply(c.requestId));
-      if (c.type === "workspace.merge") queueMicrotask(() => mergeReply(c.requestId));
+      if (c.type === "workspace.merge") queueMicrotask(() => renumberReply(c.requestId));
       if (c.type === "workspace.adoptMerge") {
         adopts++;
         adoptInFlight++;
@@ -511,7 +531,10 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
           adopts++;
           onFirstAdopt?.();
         }
-        if (c.type === "workspace.merge") merges++;
+        if (c.type === "workspace.merge") {
+          merges++;
+          queueMicrotask(() => renumberReply(c.requestId));
+        }
         return true;
       }, ["migration-adopt"]);
       const a = await mk("Blocker", { assigneeAgentId: null });
@@ -523,7 +546,8 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
       await vi.advanceTimersByTimeAsync(MERGE_WAIT_MS + 1000);
       expect(await releases).toEqual([true, true, true, true, true]);
       expect(adopts).toBe(1);
-      expect(merges).toBe(0);
+      // The clean try of each was queued before the first renumber went quiet; no second one is sent to the silent runner.
+      expect(merges).toBe(5);
       for (const b of held5) {
         expect((await row(b.id)).systemState).toBe("ready");
         expect(await unblocked(b.id)).toHaveLength(1);
@@ -550,7 +574,10 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
           adopts++;
           onFirstAdopt?.();
         }
-        if (c.type === "workspace.merge") merges++;
+        if (c.type === "workspace.merge") {
+          merges++;
+          queueMicrotask(() => renumberReply(c.requestId));
+        }
         return true;
       }, ["migration-adopt"]);
       const a = await mk("Blocker", { assigneeAgentId: null });
@@ -567,7 +594,7 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
       await run;
       expect(results).toEqual([true, true, true, true, true]);
       expect(adopts).toBe(1);
-      expect(merges).toBe(0);
+      expect(merges).toBe(1);
       for (const b of held5) {
         expect((await row(b.id)).systemState).toBe("ready");
         expect(await unblocked(b.id)).toHaveLength(1);
@@ -593,8 +620,9 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
         if (!silent) queueMicrotask(() => ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: { status: "none" } }));
       }
       if (c.type === "workspace.merge") {
+        // It still answers the read-only try; only the renumber goes quiet.
         merges++;
-        if (!silent) queueMicrotask(() => mergeReply(c.requestId));
+        queueMicrotask(() => renumberReply(c.requestId));
       }
       return true;
     };
@@ -610,15 +638,16 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
       expect(await p1).toBe(true);
       expect((await row(b1.id)).systemState).toBe("ready");
       expect(adopts).toBe(1);
-      expect(merges).toBe(0);
+      expect(merges).toBe(1);
 
-      // The runner is answering again and reconnects: the trip clears, so the next release is asked and returns to review.
+      // The runner is answering again and reconnects: the trip clears, so the next release is asked and returns to review
+      // (a renumber that moved nothing is followed by a second clean try).
       silent = false;
       ctx.runners.connect(reg.runnerId, handler, ["migration-adopt"]);
       const b2 = await heldInReview(a.id, "Recover two");
       expect(await ctx.scheduler.releaseIfUnblocked(b2.id)).toBe(true);
       expect(adopts).toBe(2);
-      expect(merges).toBe(1);
+      expect(merges).toBe(3);
       expect((await row(b2.id)).systemState).toBe("review");
       expect(await unblocked(b2.id)).toEqual([]);
 
@@ -631,13 +660,13 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
       expect(await p3).toBe(true);
       expect((await row(b3.id)).systemState).toBe("ready");
       expect(adopts).toBe(3);
-      expect(merges).toBe(1);
+      expect(merges).toBe(4);
       silent = false;
       await vi.advanceTimersByTimeAsync(TRIP_IDLE_CLEAR_MS + 1000);
       const b4 = await heldInReview(a.id, "Recover four");
       expect(await ctx.scheduler.releaseIfUnblocked(b4.id)).toBe(true);
       expect(adopts).toBe(4);
-      expect(merges).toBe(2);
+      expect(merges).toBe(6);
       expect((await row(b4.id)).systemState).toBe("review");
       expect(await unblocked(b4.id)).toEqual([]);
     } finally {
@@ -764,7 +793,7 @@ describe("BOS-3327: a held branch whose update number clashed is renumbered on r
     // Back to blocked, the way the release left it before the renumber step runs.
     await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
     const renamed = [{ from: "0220_cost", to: "0222_cost" }];
-    expect(await returnHeldToReview(ctx.db, b.id, deps({ adoptMigrations: async () => renamed }))).toBe(false);
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: numberClash, adoptMigrations: async () => renamed }))).toBe(false);
     // Not returned by itself: the head changed with the renumber, so a fresh check is needed and the author is woken.
     expect((await row(b.id)).systemState).toBe("blocked");
     expect(settled).toEqual([]);
@@ -777,6 +806,23 @@ describe("BOS-3327: a held branch whose update number clashed is renumbered on r
     expect(marker?.detail).toEqual({ renamed });
     const notes = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
     expect(notes.map((n) => n.text).join("\n")).toContain("0220_cost to 0222_cost");
+  });
+
+  it("BOS-4470: the renumber (one GitHub push slot) is asked for only when a number has to move: never for a clean branch or a real clash", async () => {
+    const { a, b } = await held();
+    await merge(a);
+    const blocked = () => ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
+    let adopts = 0;
+    const adoptMigrations = async () => (adopts++, null);
+    await blocked();
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ adoptMigrations, cleanWithMain: async () => ({ clean: false, why: "clash" }) }))).toBe(false);
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ adoptMigrations }))).toBe(true);
+    expect(adopts).toBe(0);
+    await blocked();
+    // Asked once; nothing moved, so the merge is tried again before the ticket goes back.
+    let tries = 0;
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ adoptMigrations, cleanWithMain: async () => (tries++, numberClash()) }))).toBe(true);
+    expect([adopts, tries]).toEqual([1, 2]);
   });
 
   it("nothing to renumber: today's behaviour, the unchanged clean branch goes back to review", async () => {
@@ -808,7 +854,7 @@ describe("BOS-3327: a held branch whose update number clashed is renumbered on r
     await merge(a);
     await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
     const renamed = [{ from: "0220_cost", to: "0222_cost" }];
-    expect(await returnHeldToReview(ctx.db, b.id, deps({ adoptMigrations: async () => renamed }))).toBe(false);
+    expect(await returnHeldToReview(ctx.db, b.id, deps({ cleanWithMain: numberClash, adoptMigrations: async () => renamed }))).toBe(false);
     // A slow sweep runs an hour later: the 15-minute row is out of its window, but the marker still names the move.
     await ctx.db.update(activity).set({ at: new Date(Date.now() - 60 * 60_000) }).where(eq(activity.ticketId, b.id));
     const note = await unblockedNote(ctx.db, b.id);

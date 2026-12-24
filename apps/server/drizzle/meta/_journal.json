@@ -1674,6 +1674,13 @@
       "when": 1798041476847,
       "tag": "0257_funding_shares",
       "breakpoints": true
+    },
+    {
+      "idx": 258,
+      "version": "7",
+      "when": 1798041476848,
+      "tag": "0258_branch_clashes",
+      "breakpoints": true
     }
   ]
 }

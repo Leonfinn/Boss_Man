@@ -631,7 +631,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
       if (listed.code !== 0) {
         const msg = listed.stderr.trim().slice(0, 300);
         log(`OpenCode session prune: couldn't list old sessions in ${dataHome}: ${msg}`);
-        failDb(msg || "couldn't list sessions");
+        failDb(msg ? `couldn't list sessions: ${msg}` : "couldn't list sessions");
         return null;
       }
       try {

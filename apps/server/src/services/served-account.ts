@@ -58,14 +58,20 @@ export function servedBy(id: string): SQL {
  * The `runs` rows served by an account of this kind (for example "subscription"): the run's own account is of that kind, or
  * the run has none and a cost row booked on or after `bookedFrom` is on an account of that kind. `bookedFrom` bounds the
  * cost-row read (BOS-672: an unbounded lookup read every cost event ever); give it a day before the earliest run counted.
+ * The booking is looked up run by run, for the reason on `servedBy` (BOS-4691). The accounts of the kind stay a list: there
+ * are only a few, and for a run with no account of its own that list makes this null, not false, unless a booking matches.
+ * So `not servedByKind(...)` leaves such a run out, and changing the list to `exists` would let it in.
  */
 export function servedByKind(kind: string, bookedFrom: Date): SQL {
-  return sql`(${runs.fundingSourceId} in (select ${fundingSources.id} from ${fundingSources} where ${fundingSources.kind} = ${kind}) or (${runs.fundingSourceId} is null and ${runs.id} in (select ${costEvents.runId} from ${costEvents} inner join ${fundingSources} on ${fundingSources.id} = ${costEvents.fundingSourceId} where ${fundingSources.kind} = ${kind} and ${costEvents.runId} is not null and ${costEvents.occurredAt} >= ${bookedFrom})))`;
+  return sql`(${runs.fundingSourceId} in (select ${fundingSources.id} from ${fundingSources} where ${fundingSources.kind} = ${kind}) or (${runs.fundingSourceId} is null and exists (select 1 from ${costEvents} inner join ${fundingSources} on ${fundingSources.id} = ${costEvents.fundingSourceId} where ${costEvents.runId} = ${runs.id} and ${fundingSources.kind} = ${kind} and ${costEvents.occurredAt} >= ${bookedFrom})))`;
 }
 
-/** Runs with no record of an account (no account of their own, no cost row): "not recorded". */
+/**
+ * Runs with no record of an account (no account of their own, no cost row): "not recorded". `not exists`, never `not in`: past
+ * work_mem (about 210,000 cost rows) Postgres reads a `not in` list again for each run (BOS-4691).
+ */
 export function notRecorded(): SQL {
-  return sql`(${runs.fundingSourceId} is null and ${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null))`;
+  return sql`(${runs.fundingSourceId} is null and not exists (select 1 from ${costEvents} where ${costEvents.runId} = ${runs.id}))`;
 }
 
 /** The name and kind of the account that served each run (the Runs pages' "plan use" or money), keyed by run id; a run not in the map is not recorded. */
