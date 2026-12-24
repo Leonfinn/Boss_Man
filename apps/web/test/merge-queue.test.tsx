@@ -222,6 +222,25 @@ describe("status line (BOS-1517)", () => {
     expect(button.tagName).toBe("BUTTON");
   });
 
+  // BOS-4217: a seat wait shows why it is happening beside the waiting ticket, in plain words.
+  it("shows why a merge waits for a place, from the status line's message", async () => {
+    const since = new Date(Date.now() - 12 * 60_000).toISOString();
+    const server = {
+      ...data,
+      mode: "server",
+      waitingCount: 1,
+      running: [],
+      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge line", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, statusLine: { step: "waiting for a place in the merge line", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: "Every place in the merge line is taken.", message: "waiting for a place in the merge line: the server restarted during its merge, and only a few restarted merges go at once after an update" } }],
+      recent: [],
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => json(server)));
+    render(<MergeQueue companies={[company]} companyId="c1" />);
+    await screen.findByText("Behind the queue");
+    const why = document.querySelector("[data-seat-why]");
+    expect(why).toBeTruthy();
+    expect(why!.textContent).toMatch(/the server restarted during its merge/);
+  });
+
   // BOS-3542: a merge that waits on GitHub CI (or a seat) for too long can be stopped by the owner from this page.
   describe("'Stop this merge' (BOS-3542)", () => {
     const row = (state: string, over: Record<string, unknown> = {}) => ({ ticketId: "t1", ref: "APP-12", title: "Slow GitHub run", minutes: 95, state, label: "waiting for GitHub CI", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, ...over });

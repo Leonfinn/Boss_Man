@@ -442,11 +442,35 @@ export class MergeTrain {
    * empty seat. A merge-line fix (priority 0, not head-only) is never held by the cap.
    */
   private capHolds(): boolean {
+    if (this.capVerdict() === "cap") return true;
     // BOS-4550: while a seated member's check has failed and it waits on the member ahead, nobody new is seated behind it (a
     // priority-0 fix still goes first and skips the failed member's commit, as baseMember does). Otherwise the next ticket
     // would repeat its failure: on 22 Dec three tickets were seated on a member whose check had failed 38 to 46 minutes
     // earlier. Once its re-run starts it is no longer "failed", so new tickets aren't held; they skip its commit too.
     if (this.members.some((m) => this.failedWaiting(m))) return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
+    return false;
+  }
+
+  /**
+   * BOS-4217: why a ticket waiting for a seat is not seated yet: "cap" (every seat taken, or an empty seat the unproven cap
+   * keeps it out of), "seeding" (seats are held for the tickets that were in the line before a restart), "fix" (the fix for a
+   * red main holds the line alone), "failed_ahead" (a seated merge's check failed and it waits on the ticket ahead), or
+   * "none" (free, about to be seated). Read the same way as admit and track.
+   */
+  waitWhy(): "cap" | "seeding" | "fix" | "failed_ahead" | "none" {
+    const seats = Math.max(1, this.opts.seats());
+    if (this.fix !== null) return "fix";
+    if (this.seeding()) return "seeding";
+    if (this.members.length >= seats) return "cap";
+    if (this.members.some((m) => this.failedWaiting(m))) {
+      if ([...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly)) return "none";
+      return "failed_ahead";
+    }
+    return this.capVerdict() === "cap" ? "cap" : "none";
+  }
+
+  /** The unproven cap's verdict: "cap" while it keeps the next ticket out, "free" otherwise (see capHolds). */
+  private capVerdict(): "cap" | "free" {
     // BOS-3940: a free check slot with no queued check to take it is capacity going to waste (7 Dec 10:00: two members waited
     // on GitHub, three tickets waited for a seat, most slots idle). Each such slot lets one more member be unproven; the caller
     // reads it again on every poll.
@@ -455,11 +479,11 @@ export class MergeTrain {
     // slot, 8 times over 5 minutes on 7-8 Dec). Past the cap, a ticket is seated while an idle slot is left unclaimed: a member
     // still preparing has no check job yet, so the spare count doesn't know it, but it will take one of those slots. That also
     // stops one admit pass, which reads spare once, from seating more tickets than there are idle slots.
-    if (this.unproven() < Math.max(1, this.opts.unprovenCap?.() ?? TRAIN_UNPROVEN_CAP)) return false;
+    if (this.unproven() < Math.max(1, this.opts.unprovenCap?.() ?? TRAIN_UNPROVEN_CAP)) return "free";
     const spare = Math.max(0, Math.floor(this.opts.spare?.() ?? 0));
     const claimed = this.members.filter((m) => m.status === "preparing").length;
-    if (spare > claimed) return false;
-    return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
+    if (spare > claimed) return "free";
+    return [...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly) ? "free" : "cap";
   }
 
   private admit() {
@@ -973,9 +997,9 @@ export function frontWaiting(ticketId: string): boolean {
  * hold back. Null when this server has no train for the project (a standby copy, or no landing since it started): then the
  * queue serves as it did before. Runners connect only to the server in charge, so the queue's pump runs beside the trains.
  */
-export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean } | null {
+export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean; waitingWhy: (ticketId: string) => "cap" | "seeding" | "fix" | "failed_ahead" | "none" | null } | null {
   const train = trains.get(projectId);
-  return train ? { seated: train.seatedIds(), waiting: train.queue(), withheld: (id) => train.withheld(id) } : null;
+  return train ? { seated: train.seatedIds(), waiting: train.queue(), withheld: (id) => train.withheld(id), waitingWhy: (id) => (train.isWaiting(id) ? train.waitWhy() : null) } : null;
 }
 
 /**

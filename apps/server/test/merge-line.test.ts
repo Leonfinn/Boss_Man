@@ -11,7 +11,7 @@ import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, checkJobs, tickets } from "../src/db/schema.js";
-import { clashWords, leftLineSince, lineEvent, MERGE_LINE_KIND, recordCancelled, type MergeLineEvent } from "../src/services/merge-line.js";
+import { clashWords, clearRestarted, leftLineSince, lineEvent, MERGE_LINE_KIND, markRestarted, newestSeatHold, recordCancelled, restartedSinceStart, type MergeLineEvent } from "../src/services/merge-line.js";
 import { buildBrief } from "../src/services/brief.js";
 import { approveAndWait } from "./helpers.js";
 import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
@@ -249,6 +249,49 @@ describe("recordCancelled (BOS-3542)", () => {
     await recordCancelled(c.db, t, sayWho);
     expect(await leftLineSince(c.db, t.id, begun)).toBe(true);
     expect((await c.line()).map((r) => r.detail)).toEqual([{ event: "left", to: "cancelled", by: sayWho }]);
+  });
+});
+
+// BOS-4217: a seat hold now carries why it is happening, so newestSeatHold reads it back for the Merge queue page and the
+// reading; a wait that changes cause (slots full → update hold → restart) is a new hold row, not the same one kept open.
+describe("seat wait reasons on the merge line (BOS-4217)", () => {
+  it("records the reason on the hold and reads it back while it is the newest row", async () => {
+    const c = await setup({ handQueue: true });
+    const t = { id: c.ticket.id, companyId: c.company.id };
+    const at0 = new Date(Date.now() + 1_000);
+    const at1 = new Date(at0.getTime() + 5 * 60_000);
+    const at2 = new Date(at1.getTime() + 5 * 60_000);
+    await lineEvent(c.db, t, { event: "attempt", by: "Boss Man" }, new Date(at0.getTime() - 1_000));
+    await lineEvent(c.db, t, { event: "hold_started", hold: "train", why: "slots_full", note: "waiting for a place in the merge train" }, at0);
+    expect(await newestSeatHold(c.db, t.id)).toMatchObject({ reason: "slots_full", detail: null });
+    const rows = await c.line();
+    expect(rows.at(-1)!.detail).toMatchObject({ event: "hold_started", hold: "train", why: "slots_full" });
+    // An update hold is a different hold: the first one ends and a new row carries the new reason.
+    await lineEvent(c.db, t, { event: "hold_started", hold: "train", why: "update_hold", note: "waiting for a place in the merge train" }, at1);
+    const after = await c.line();
+    expect(after.map((r) => r.detail.event)).toEqual(["attempt", "hold_started", "hold_ended", "hold_started"]);
+    expect(after.at(-1)!.detail).toMatchObject({ event: "hold_started", why: "update_hold" });
+    expect(await newestSeatHold(c.db, t.id)).toMatchObject({ reason: "update_hold" });
+    // Once it is seated (a check starts), the newest row is not a seat hold any more.
+    await lineEvent(c.db, t, { event: "check_queued", check: "pnpm test", way: "gate" }, at2);
+    expect(await newestSeatHold(c.db, t.id)).toBeNull();
+  });
+
+  it("keeps an 'other' reason's own words so the page can show them", async () => {
+    const c = await setup({ handQueue: true });
+    const t = { id: c.ticket.id, companyId: c.company.id };
+    await lineEvent(c.db, t, { event: "attempt", by: "Boss Man" }, new Date(Date.now() - 1_000));
+    await lineEvent(c.db, t, { event: "hold_started", hold: "train", why: "other", whyText: "the fix for a broken main is landing first" }, new Date());
+    expect(await newestSeatHold(c.db, t.id)).toMatchObject({ reason: "other", detail: "the fix for a broken main is landing first" });
+  });
+
+  it("marks a restarted merge and clears the mark when it lands or leaves the approved list", async () => {
+    const c = await setup({ handQueue: true });
+    expect(await restartedSinceStart(c.db, c.ticket.id)).toBe(false);
+    await markRestarted(c.db, c.ticket.id);
+    expect(await restartedSinceStart(c.db, c.ticket.id)).toBe(true);
+    await clearRestarted(c.db, c.ticket.id);
+    expect(await restartedSinceStart(c.db, c.ticket.id)).toBe(false);
   });
 });
 
