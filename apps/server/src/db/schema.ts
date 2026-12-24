@@ -885,7 +885,8 @@ export const wakes = pgTable(
     /** BOS-3703: the notes a "ceo batch" wake gathers (ceo-batch.ts BatchItem), oldest first; null on every other wake. Its size is the batch size shown in runs history. */
     batchItems: jsonb("batch_items").$type<Array<{ reason: string; ticketId: string | null; ticketRef: string | null; ticketTitle: string | null; fromAgent: string | null; note: string; at: string }>>(),
   },
-  (t) => [index("wakes_status_priority").on(t.status, t.priority), index("wakes_run_id").on(t.runId)],
+  // BOS-3869: deleting a company cascades tickets → wakes through ticket_id; without this index every ticket scans every wake.
+  (t) => [index("wakes_status_priority").on(t.status, t.priority), index("wakes_run_id").on(t.runId), index("wakes_ticket").on(t.ticketId)],
 );
 
 // ---------- Runs, funding and cost ----------
@@ -982,6 +983,8 @@ export const runs = pgTable("runs", {
   silentSteeredAt: timestamp("silent_steered_at", { withTimezone: true }),
 }, (t) => [
     index("runs_ticket_open").on(t.ticketId, t.endedAt),
+    // BOS-3869: deleting a company cascades tickets → runs through run_ticket_id (and ticket_id); keeps the cascade fast.
+    index("runs_run_ticket").on(t.runTicketId),
     // The hot reads (BOS-407): who is working now, a ticket's runs, each agent's latest run and the recent list.
     index("runs_live").on(t.companyId).where(sql`${t.endedAt} is null`),
     index("runs_ticket_started").on(t.ticketId, t.startedAt),
@@ -2473,6 +2476,8 @@ export const activity = pgTable(
   },
   (t) => [
     index("activity_company_at").on(t.companyId, t.at),
+    // BOS-3869: deleting a company cascades tickets → activity through ticket_id; without this index every ticket scans activity.
+    index("activity_ticket").on(t.ticketId),
     // A ticket's merge-line timeline (BOS-769): each event reads the ticket's last row to close an open hold.
     index("activity_merge_line").on(t.ticketId, t.at).where(sql`${t.kind} = 'merge_line'`),
     // A run's cost read asks whether a cost event was lost (BOS-3313), by the run id inside the detail.
