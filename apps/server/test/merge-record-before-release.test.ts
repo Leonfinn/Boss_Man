@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, reviewRequests, ticketDependencies, tickets } from "../src/db/schema.js";
+import { activity, branchClashes, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
 
 const FILES = ["apps/web/src/styles.css", "apps/web/src/pages/Board.tsx"];
@@ -29,11 +29,11 @@ async function setup(diff: object = DIFF) {
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
   const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
-  const state = { diff: diff as object, mergeCalls: [] as string[] };
+  const state = { diff: diff as object, mergeCalls: [] as string[], carried: [] as Array<{ ticketId: string; branch: string; contained?: boolean }> };
   built.runners.connect(reg.runnerId, (c: any) => {
     const reply = (data: unknown) => setTimeout(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data }), 0);
     if (c.type === "workspace.diff") { reply(state.diff); return true; }
-    if (c.type === "workspace.carried") { reply({ carried: [] }); return true; }
+    if (c.type === "workspace.carried") { reply({ carried: state.carried }); return true; }
     if (c.type === "workspace.merge") {
       state.mergeCalls.push(c.phase ?? "plain");
       reply(c.phase === "prepare" ? { status: "prepared" } : { status: "merged", commit: MERGE });
@@ -78,6 +78,32 @@ afterEach(async () => {
   await ctx.app.close();
   await ctx.close();
 });
+
+async function mergeReady(title: string, over: Partial<typeof tickets.$inferInsert> = {}) {
+  const a = await ctx.mk(title, { diffFiles: FILES, assigneeAgentId: ctx.other.id, risk: "low", ...over });
+  await ctx.db.insert(reviewRequests).values({ ticketId: a.id, kind: "code", reviewerAgentId: ctx.other.id, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 60_000), head: HEAD });
+  if (!over.branch) await ctx.db.update(tickets).set({ branch: `bossman/${a.id}` }).where(eq(tickets.id, a.id));
+  await ctx.approved(a);
+  return a;
+}
+
+/** Makes the first release call for each of `ids` wait at a gate; restore() puts the real release back. */
+function pauseReleases(ids: string[]) {
+  const orig = ctx.scheduler.releaseIfUnblocked.bind(ctx.scheduler);
+  const pending = new Set(ids);
+  let enteredResolve!: () => void;
+  const entered = new Promise<void>((r) => (enteredResolve = r));
+  let releaseResolve!: () => void;
+  const gate = new Promise<void>((r) => (releaseResolve = r));
+  (ctx.scheduler as unknown as { releaseIfUnblocked: typeof orig }).releaseIfUnblocked = async (id: string, runId?: string | null) => {
+    if (pending.delete(id)) {
+      enteredResolve();
+      await gate;
+    }
+    return orig(id, runId);
+  };
+  return { entered, release: () => releaseResolve(), restore: () => { (ctx.scheduler as unknown as { releaseIfUnblocked: typeof orig }).releaseIfUnblocked = orig; } };
+}
 
 describe("BOS-4612: record the merge before releasing held tickets", () => {
   it("writes the merged row and moves the ticket on before a held ticket's release finishes", async () => {
@@ -181,5 +207,146 @@ describe("BOS-4612: record the merge before releasing held tickets", () => {
     // Recorded once, and found on main: no second merge or push (a release's read-only "prepare" try is not a merge).
     expect(await ctx.mergedRows(a.id)).toHaveLength(1);
     expect(ctx.state.mergeCalls.filter((phase) => phase !== "prepare")).toEqual([]);
+  });
+
+  it("reads the release window before a held ticket's release starts (BOS-3211)", async () => {
+    const a = await mergeReady("Merging changelog", { diffFiles: [...FILES, "CHANGELOG.md"] });
+    const b = await ctx.mk("Waiting on the merge", { systemState: "blocked" });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: a.id, until: "merged" });
+    const order: string[] = [];
+    const origRun = ctx.releaseWindow.run.bind(ctx.releaseWindow);
+    (ctx.releaseWindow as unknown as { run: typeof origRun }).run = async () => {
+      order.push("window");
+      return { checked: 1, opened: 0, closed: 0 };
+    };
+    const gate = pauseReleases([b.id]);
+    const landing = ctx.review.land(a.id, "test");
+    await gate.entered;
+    expect(order).toEqual(["window"]);
+    gate.release();
+    expect((await landing).outcome).toBe("merged");
+    expect(order).toEqual(["window"]);
+  });
+
+  it("records a rider's merge and moves it on before the primary ticket's releases finish", async () => {
+    const a = await mergeReady("Merging ticket carrying a rider");
+    const rider = await mergeReady("Rider work", { assigneeAgentId: ctx.dev.id });
+    ctx.state.carried = [{ ticketId: rider.id, branch: `bossman/${rider.id}`, contained: true }];
+    const blocked = await ctx.mk("Waiting on the primary", { systemState: "blocked" });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: blocked.id, blockerTicketId: a.id, until: "merged" });
+    const gate = pauseReleases([blocked.id]);
+    const landing = ctx.review.land(a.id, "test");
+    await gate.entered;
+    expect((await ctx.row(a.id)).systemState).toBe("done");
+    expect(await ctx.merged(a.id)).toBe(true);
+    expect((await ctx.row(rider.id)).systemState).toBe("done");
+    expect((await ctx.row(rider.id)).mergeCommit).toBe(MERGE);
+    expect(await ctx.merged(rider.id)).toBe(true);
+    gate.release();
+    expect((await landing).outcome).toBe("merged");
+    expect((await ctx.row(blocked.id)).systemState).toBe("ready");
+  });
+
+  it("a failed release does not fail the landing or stop the other releases", async () => {
+    const a = await mergeReady("Merging with two dependents");
+    const first = await ctx.mk("Waiting one", { systemState: "blocked" });
+    const second = await ctx.mk("Waiting two", { systemState: "blocked" });
+    await ctx.db.insert(ticketDependencies).values([
+      { blockedTicketId: first.id, blockerTicketId: a.id, until: "merged" },
+      { blockedTicketId: second.id, blockerTicketId: a.id, until: "merged" },
+    ]);
+    const orig = ctx.scheduler.releaseIfUnblocked.bind(ctx.scheduler);
+    (ctx.scheduler as unknown as { releaseIfUnblocked: typeof orig }).releaseIfUnblocked = async (id: string, runId?: string | null) => {
+      if (id === first.id) throw new Error("release failed");
+      return orig(id, runId);
+    };
+    const landing = await ctx.review.land(a.id, "test");
+    expect(landing.outcome).toBe("merged");
+    expect((await ctx.row(a.id)).systemState).toBe("done");
+    expect(await ctx.merged(a.id)).toBe(true);
+    expect((await ctx.row(second.id)).systemState).toBe("ready");
+    expect((await ctx.row(first.id)).systemState).toBe("blocked");
+    expect(await ctx.db.select().from(activity).where(and(eq(activity.ticketId, a.id), eq(activity.kind, "merge_failed")))).toEqual([]);
+  });
+
+  it("a stop mid-release after the Done move: the sweeps release every waiting ticket, with one merged row and no second merge", async () => {
+    const a = await mergeReady("Merging and stopping during release");
+    const blocked = await ctx.mk("Waiting on the merge", { systemState: "blocked" });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: blocked.id, blockerTicketId: a.id, until: "merged" });
+    const held = await ctx.mk("Held behind the merge", { diffFiles: FILES, risk: "low" });
+    await ctx.scheduler.onTicketReview(held.id, null);
+    expect((await ctx.row(held.id)).reviewHeldAt).not.toBeNull();
+    await ctx.db.insert(branchClashes).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: a.id, otherTicketId: blocked.id, files: FILES, foundAt: new Date() });
+    const gate = pauseReleases([blocked.id, held.id]);
+    const landing = ctx.review.land(a.id, "test");
+    await gate.entered;
+    // The state a stop leaves behind: Done with its merged row, clashes cleared, waiting tickets not yet released.
+    expect((await ctx.row(a.id)).systemState).toBe("done");
+    expect(await ctx.mergedRows(a.id)).toHaveLength(1);
+    expect((await ctx.db.select().from(branchClashes).where(eq(branchClashes.ticketId, a.id)))[0]!.clearedAt).not.toBeNull();
+    expect((await ctx.row(blocked.id)).systemState).toBe("blocked");
+    expect((await ctx.row(held.id)).reviewHeldAt).not.toBeNull();
+    gate.restore();
+    await ctx.sweeps.run();
+    expect((await ctx.row(blocked.id)).systemState).toBe("ready");
+    expect((await ctx.row(held.id)).reviewHeldAt).toBeNull();
+    gate.release();
+    expect((await landing).outcome).toBe("merged");
+    expect(await ctx.mergedRows(a.id)).toHaveLength(1);
+    expect(ctx.state.mergeCalls.filter((phase) => phase !== "prepare")).toEqual([]);
+  });
+
+  it("a stop mid-release after the Watching move: the assignee is told first, and the sweeps release every waiting ticket", async () => {
+    const a = await mergeReady("Merging with a live check and a stop", { acceptanceCriteria: [{ text: "A live reading shows the new banner", after: "merge" }] });
+    const blocked = await ctx.mk("Waiting on the merge", { systemState: "blocked" });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: blocked.id, blockerTicketId: a.id, until: "merged" });
+    const held = await ctx.mk("Held behind the merge", { diffFiles: FILES, risk: "low" });
+    await ctx.scheduler.onTicketReview(held.id, null);
+    await ctx.db.insert(branchClashes).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: a.id, otherTicketId: blocked.id, files: FILES, foundAt: new Date() });
+    const gate = pauseReleases([blocked.id, held.id]);
+    const landing = ctx.review.land(a.id, "test");
+    await gate.entered;
+    expect((await ctx.row(a.id)).systemState).toBe("watching");
+    expect(await ctx.mergedRows(a.id)).toHaveLength(1);
+    const told = await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, a.id), eq(wakes.agentId, ctx.other.id), eq(wakes.reason, "after merge")));
+    expect(told).toHaveLength(1);
+    expect((await ctx.db.select().from(branchClashes).where(eq(branchClashes.ticketId, a.id)))[0]!.clearedAt).not.toBeNull();
+    expect((await ctx.row(blocked.id)).systemState).toBe("blocked");
+    expect((await ctx.row(held.id)).reviewHeldAt).not.toBeNull();
+    gate.restore();
+    await ctx.sweeps.run();
+    expect((await ctx.row(blocked.id)).systemState).toBe("ready");
+    expect((await ctx.row(held.id)).reviewHeldAt).toBeNull();
+    gate.release();
+    expect((await landing).outcome).toBe("merged");
+    expect(await ctx.mergedRows(a.id)).toHaveLength(1);
+    expect(ctx.state.mergeCalls.filter((phase) => phase !== "prepare")).toEqual([]);
+  });
+
+  it("onTicketDone posts the same-files lift line once for a merged ticket's held dependent (BOS-3663)", async () => {
+    const a = await mergeReady("Merged ahead");
+    const b = await ctx.mk("Held behind it", { diffFiles: FILES, risk: "low" });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await ctx.row(b.id)).reviewHeldAt).not.toBeNull();
+    await ctx.db.update(tickets).set({ mergeCommit: MERGE, mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: a.companyId }, { event: "merged", commit: MERGE });
+    await ctx.db.update(tickets).set({ systemState: "done", outcome: "completed" }).where(eq(tickets.id, a.id));
+    await ctx.scheduler.onTicketDone(a.id);
+    const lifts = () => ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, "overlap_hold_lift")));
+    expect(await lifts()).toHaveLength(1);
+    const notes = await ctx.db.select().from(ticketMessages).where(and(eq(ticketMessages.ticketId, b.id), eq(ticketMessages.author, "system")));
+    expect(notes.some((m) => m.text.startsWith("No longer held before review:"))).toBe(true);
+    await ctx.scheduler.onTicketDone(a.id);
+    expect(await lifts()).toHaveLength(1);
+  });
+
+  it("an until-done link behind a merged ticket that is already Done is woken once, not twice (BOS-3480)", async () => {
+    const a = await mergeReady("Merging before a done-link ticket");
+    const w = await ctx.mk("Waits until done", { systemState: "blocked" });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: w.id, blockerTicketId: a.id, until: "done" });
+    expect((await ctx.review.land(a.id, "test")).outcome).toBe("merged");
+    expect((await ctx.row(w.id)).systemState).toBe("ready");
+    const unblocked = await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, w.id), eq(wakes.reason, "unblocked")));
+    expect(unblocked).toHaveLength(1);
   });
 });

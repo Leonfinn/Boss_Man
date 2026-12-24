@@ -213,7 +213,7 @@ export function editConflicts(t: typeof tickets.$inferSelect, patch: TicketPatch
 
 export type WorkHooks = {
   onAssigned?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
-  onDone?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
+  onDone?: (ticket: typeof tickets.$inferSelect, opts?: { deferDependents?: boolean }) => Promise<unknown>;
   /** A move into review that asks for a round (the owner's): request the reviews and wake the reviewers. */
   onReview?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
   /** A task of this feature started, finished, reopened, moved or was added: its status may need to follow. */
@@ -934,7 +934,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       return true;
     },
 
-    async updateTicket(ticketId: string, patch: TicketPatch) {
+    async updateTicket(ticketId: string, patch: TicketPatch, doneOpts?: { deferDependents?: boolean }) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) throw new WorkError(404, "No such ticket.");
       const expected = patch.expectedVersion;
@@ -1051,7 +1051,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         columnId: patch.columnId,
         projectId: dest?.id,
         fields: { ...fields, ...(patch.stateNote ? { stateNoteAt: at, stateNoteStaleAt: null } : {}) },
-        hooks,
+        hooks: doneOpts ? { ...hooks, onDone: (u) => hooks.onDone?.(u, doneOpts) } : hooks,
         now: at,
       });
       // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.
