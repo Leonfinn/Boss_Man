@@ -2,7 +2,7 @@
 // "X checked what you sent" relay, Boss Man's own "your answer is in" line, a CEO correction) is pushed
 // to their phone through ntfy, so they don't have to sit watching the chat. Messages within two minutes
 // batch into one push, and quiet hours hold them until they end. The chat post itself never depends on
-// a push: this sweep runs apart, and a push that fails is logged and left in the chat where it always was.
+// a push: this sweep runs apart, and a push ntfy refuses or doesn't answer is tried again with longer pauses.
 import { and, asc, eq, inArray, isNull, ne } from "drizzle-orm";
 import { inQuietHours, type QuietHours } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
@@ -13,6 +13,10 @@ import type { NotifyInput, NotifySettings } from "./notifications.js";
 export const CHAT_BATCH_MS = 2 * 60_000;
 /** How many messages one sweep reads, so a long backlog can't hold a request open. */
 export const CHAT_SWEEP_MAX = 500;
+/** Minutes to wait after each failed try at a push; the last one repeats. */
+const RETRY_MINUTES = [1, 5, 15, 30, 60];
+/** Failed tries (about a day of them) before the batch goes to the feed instead. */
+export const CHAT_PUSH_MAX_TRIES = 28;
 /** Held hours for chat pushes when the owner set no quiet hours of their own (the shipped default is none). */
 const DEFAULT_CHAT_QUIET = { start: "00:00", end: "08:00" };
 /** A message that opens with "Urgent" goes through quiet hours. A mention further in ("nothing urgent") does not. */
@@ -55,18 +59,14 @@ export function chatPushService(
 
   const linkOf = (companyId: string, agentId: string | null) => (agentId ? `#/chat/${companyId}/${agentId}` : `#/chat/${companyId}`);
 
-  // shortcut: names for one sweep, so a batch of messages doesn't ask the same agent twice.
-  const names = new Map<string, string>();
   async function nameOf(companyId: string, agentId: string | null): Promise<string> {
     if (!agentId) return "Boss Man";
-    const key = `${companyId}\u0000${agentId}`;
-    const hit = names.get(key);
-    if (hit) return hit;
     const [a] = await db.select({ name: agents.name }).from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
-    const name = a?.name ?? "Boss Man";
-    names.set(key, name);
-    return name;
+    return a?.name ?? "Boss Man";
   }
+
+  // shortcut: failed pushes by chat, lost on restart, harmless because the messages stay unmarked and the tries start again.
+  const failed = new Map<string, { tries: number; nextAt: number; urgentId: string | undefined }>();
 
   return {
     /**
@@ -111,7 +111,7 @@ export function chatPushService(
       const holding = inQuietHours(t, quiet);
       let pushed = 0;
       let held = 0;
-      for (const group of groups.values()) {
+      for (const [key, group] of groups) {
         const first = group[0]!;
         const urgent = group.findLast((r) => OPENS_URGENT.test(firstLine(r.text)));
         if (holding && !urgent) {
@@ -122,22 +122,38 @@ export function chatPushService(
           held += group.length;
           continue;
         }
+        const before = failed.get(key);
+        // A newly urgent message doesn't wait out the pause.
+        if (before && t.getTime() < before.nextAt && before.urgentId === urgent?.id) {
+          held += group.length;
+          continue;
+        }
         const name = await nameOf(first.companyId, first.agentId);
         const title = group.length === 1 ? `New message from ${name}` : `${group.length} new messages from ${name}`;
         // The urgent line is quoted when there is one, so a push in quiet hours shows why it came.
         const body = firstLine((urgent ?? group[group.length - 1]!).text) || "Open Boss Man to read it.";
         const link = linkOf(first.companyId, first.agentId);
+        const flag = () => deps.notes.notify({ companyId: first.companyId, agentId: first.agentId, level: "flag", title, body, link });
         try {
           const s = await deps.notes.getSettings();
-          if (s.ntfy) {
-            // pushPlain already swallows a failed push and says so in the log; the chat line is untouched either way.
-            await deps.notes.pushPlain({ title, body, link });
+          // No ntfy set up: the existing browser notification (a flag in the feed) is the fallback.
+          if (!s.ntfy) await flag();
+          // pushPlain doesn't throw: false means ntfy refused or didn't answer, and it has logged why.
+          if (!s.ntfy || (await deps.notes.pushPlain({ title, body, link }))) {
+            pushed++;
           } else {
-            // No ntfy set up: the existing browser notification (a flag in the feed) is the fallback.
-            await deps.notes.notify({ companyId: first.companyId, agentId: first.agentId, level: "flag", title, body, link });
+            const tries = (before?.tries ?? 0) + 1;
+            if (tries < CHAT_PUSH_MAX_TRIES) {
+              const minutes = RETRY_MINUTES[Math.min(tries, RETRY_MINUTES.length) - 1]!;
+              failed.set(key, { tries, nextAt: t.getTime() + minutes * 60_000, urgentId: urgent?.id });
+              held += group.length;
+              continue;
+            }
+            deps.log?.(`chat push given up after ${tries} tries; flagged in the feed instead`);
+            await flag();
           }
+          failed.delete(key);
           await markHandled(group.map((r) => r.id));
-          pushed++;
         } catch (err) {
           // Leave it unmarked: the next sweep tries again. A push must never stop the chat message being posted.
           deps.log?.(`chat push failed: ${(err as Error).message}`);

@@ -5,11 +5,11 @@
 // Boss Man's board tools is refused. Each agent has its own conversation and answers one
 // message batch at a time.
 import path from "node:path";
-import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, ne, notExists, or, sql } from "drizzle-orm";
 import { agentIdentity, builtInRulesFor } from "@boss-man/shared";
 import { readPurpose, togglesOf } from "./purpose.js";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, ownerChatMessages, ownerChatTraces, projects, runs, tickets, wakes } from "../db/schema.js";
+import { agents, companies, decisions, ownerChatMessages, ownerChatTraces, paAnswers, projects, runs, tickets, wakes } from "../db/schema.js";
 import { ceoNotesLines, NOTE_LIMITS } from "./agent-notes.js";
 import { currentAgents } from "./agents.js";
 import { forgetRunTrace, runTrace } from "../mcp-trace.js";
@@ -221,8 +221,10 @@ export function chatService(
       .where(and(mine, eq(ownerChatMessages.role, "system"), gte(ownerChatMessages.createdAt, since), sql`${ownerChatMessages.text} like ${`${lineStart} (%`}`))
       .orderBy(desc(ownerChatMessages.createdAt))
       .limit(1);
-    if (line) await db.update(ownerChatMessages).set({ text, runId: r.runId }).where(eq(ownerChatMessages.id, line.id));
-    else await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId: r.agentId, role: "system", text, runId: r.runId });
+    // BOS-3866: "trying again" answers what the owner just sent, so it sends no push; giving up does.
+    const pushHandledAt = giveUp ? null : t;
+    if (line) await db.update(ownerChatMessages).set({ text, runId: r.runId, pushHandledAt }).where(eq(ownerChatMessages.id, line.id));
+    else await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId: r.agentId, role: "system", text, runId: r.runId, pushHandledAt });
     if (failures === 2 || giveUp) {
       await deps.flag?.({ companyId: r.companyId, agentId: r.agentId, title: `${r.name} couldn't start to answer your chat message`, body: `Its chat run never started ${failures} times in a row (${r.stop}). ${giveUp ? "Boss Man has stopped trying" : "Boss Man keeps trying on its own"}; your message is kept. Settings → Server and runner shows the runner's state.`, link: `#/chat/${r.companyId}/${r.agentId}` });
     }
@@ -433,10 +435,22 @@ export function chatService(
 
     /** Marks the owner's messages that this run answers, once its row exists. */
     async claim(companyId: string, agentId: string, runId: string) {
-      await db
+      const mine = and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId), eq(ownerChatMessages.role, "owner"));
+      await db.update(ownerChatMessages).set({ runId }).where(and(mine, isNull(ownerChatMessages.runId)));
+      // BOS-3866: a run asked again after one was cut off (restart, lost, error) takes its messages, so its answer counts as a reply.
+      const [cut] = await db
+        .select({ id: runs.id, outcome: runs.outcome })
+        .from(wakes)
+        .innerJoin(runs, eq(runs.id, wakes.causedByRunId))
+        .where(and(eq(wakes.runId, runId), eq(runs.agentId, agentId), eq(runs.purpose, "chat")));
+      if (!cut || !/^(interrupted|lost|error)/.test(cut.outcome ?? "")) return;
+      const moved = await db
         .update(ownerChatMessages)
         .set({ runId })
-        .where(and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId), eq(ownerChatMessages.role, "owner"), isNull(ownerChatMessages.runId)));
+        .where(and(mine, eq(ownerChatMessages.runId, cut.id), notExists(db.select({ id: paAnswers.id }).from(paAnswers).where(eq(paAnswers.chatMessageId, ownerChatMessages.id)))))
+        .returning({ id: ownerChatMessages.id });
+      // What the cut-off run posted was said in reply, and stays that way now its owner message has moved.
+      if (moved.length) await db.update(ownerChatMessages).set({ pushHandledAt: now() }).where(and(eq(ownerChatMessages.runId, cut.id), ne(ownerChatMessages.role, "owner"), isNull(ownerChatMessages.pushHandledAt)));
     },
 
     /**
@@ -549,12 +563,13 @@ export function chatService(
       // Anywhere in the note: a wake that joined another one carries both notes (BOS-4404).
       const [woke] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.runId, runId), sql`position(${NO_REPLY_NOTE} in coalesce(${wakes.note}, '')) > 0`));
       if (!woke && !byHand) {
-        await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId, role: "system", text: `${r.name} finished without a reply (${stop}), so it was asked again.${did}`, runId });
+        await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId, role: "system", text: `${r.name} finished without a reply (${stop}), so it was asked again.${did}`, runId, pushHandledAt: now() });
         await deps.notify(agentId, { reason: CHAT_REASON, priority: 4, note: NO_REPLY_NOTE, causedByRunId: runId });
         return;
       }
       const text = `${r.name} finished without a reply${woke ? " again" : ""} (${stop}). Your message is kept: ${r.name}'s next chat run answers it, and sending another message starts one.${did}`;
-      await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId, role: "system", text, runId });
+      // BOS-3866: a second silent end reaches the phone; a stop by hand is something the owner already knows.
+      await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId, role: "system", text, runId, pushHandledAt: woke ? null : now() });
       // Stopped by hand, the one who stopped it knows: only a second silent end is flagged.
       if (woke) await deps.flag?.({ companyId: r.companyId, agentId, title: `${r.name} didn't answer your chat message`, body: `It ended twice without a reply (${stop}). Your message is kept.`, link: `#/chat/${r.companyId}/${agentId}` });
     },

@@ -1,12 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { BUILT_IN_RULES, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, ceoChapters, checkJobs, checkWorkers, decisions, runners, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { agents, ceoChapters, checkJobs, checkWorkers, decisions, ownerChatMessages, runners, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { READ_ONLY_TOOLS, TRACED_TOOLS } from "../src/mcp-trace.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
@@ -645,6 +645,9 @@ describe("owner chat", () => {
     await c.scheduler.tick();
     expect(starts().at(-1)!.runId).toBe(fourth.runId);
     expect((await chat()).at(-1)!.text).toBe('CEO finished without a reply (it was cancelled; stop reason "cancelled"). Your message is kept: CEO\'s next chat run answers it, and sending another message starts one.');
+    // BOS-3866: of those three lines only the second silent end is news for the owner's phone.
+    const lines = await c.db.select().from(ownerChatMessages).where(eq(ownerChatMessages.role, "system")).orderBy(asc(ownerChatMessages.createdAt));
+    expect(lines.map((l) => l.pushHandledAt === null)).toEqual([false, true, false]);
   });
 
   it("says when a run fails, and asks again after a runner restart", async () => {
@@ -671,6 +674,28 @@ describe("owner chat", () => {
     expect(again.runId).not.toBe(second.runId);
     expect(again).toMatchObject({ boardToolsOnly: true, cwd: `/ws/chat/${c.company.id}/${c.ceo.id}` });
     expect(again.resumeSessionId).toBeUndefined();
+  });
+
+  it("sends no push for the answer of a run asked again after a restart, nor for what was said before the cut (BOS-3866)", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Plan the beta." });
+    await c.scheduler.tick();
+    const first = c.sent.find((x): x is Start => x.type === "run.start")!;
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "agent_message", text: "Looking now." } });
+    await c.settle();
+    c.sent.length = 0;
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: null, error: null, interrupted: true });
+    await c.settle();
+    await c.settle();
+    const again = c.sent.filter((x): x is Start => x.type === "run.start").at(-1)!;
+    await c.emit({ type: "run.update", runId: again.runId, update: { kind: "agent_message", text: "Planned." } });
+    await c.settle();
+    await c.emit({ type: "run.ended", runId: again.runId, stopReason: "end_turn", error: null });
+    await c.settle();
+    const items = (await c.req("GET", `/api/companies/${c.company.id}/chat`)).json().items as Array<{ role: string; runId: string | null }>;
+    expect(items.find((m) => m.role === "owner")!.runId).toBe(again.runId);
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0, held: 0 });
   });
 
   it("gives an ordinary agent's chat the ticket tools for its own tickets, and the add-on guard (BOS-1300)", async () => {

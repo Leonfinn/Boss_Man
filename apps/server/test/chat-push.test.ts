@@ -7,7 +7,7 @@ import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, notifications, ownerChatMessages, runs } from "../src/db/schema.js";
-import { chatPushService } from "../src/services/chat-push.js";
+import { CHAT_PUSH_MAX_TRIES, chatPushService } from "../src/services/chat-push.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
@@ -22,14 +22,15 @@ type Pushed = { url: string; headers: Record<string, string>; body: Record<strin
 const SETTINGS = { quietHours: { start: "22:00", end: "23:00", timeZone: "UTC" }, agentHourlyCap: 20, ntfy: { url: "https://ntfy.example.ts.net", topic: "bossman", token: "tk_secret_value_123" }, phonePush: "urgent", publicUrl: "https://bossman.example.ts.net/" };
 const QUIET = { start: "00:00", end: "08:00", timeZone: "UTC" };
 
-async function setup(opts: { pushStatus?: number } = {}) {
+async function setup() {
   const { db, close } = await openPglite();
   let clock = new Date("2026-10-17T12:00:00Z");
+  let status = 200;
   const pushed: Pushed[] = [];
   const fakeFetch = (async (input: URL | string, init?: RequestInit) => {
     if (init?.method === "PUT" && String(input).endsWith("/clear")) return new Response("{}", { status: 200 });
     pushed.push({ url: String(input), headers: Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>)), body: JSON.parse(String(init?.body)) });
-    return new Response("{}", { status: opts.pushStatus ?? 200 });
+    return new Response("{}", { status });
   }) as typeof fetch;
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, now: () => clock, fetch: fakeFetch, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
   ctx = { close: async () => (await built.app.close(), await close()) };
@@ -40,7 +41,8 @@ async function setup(opts: { pushStatus?: number } = {}) {
   const message = (fields: Partial<typeof ownerChatMessages.$inferInsert> & { text: string }) =>
     db.insert(ownerChatMessages).values({ companyId: company.id, agentId: ceo.id, role: "assistant", createdAt: clock, ...fields }).returning().then((r) => r[0]!);
   const setClock = (d: Date) => (clock = d);
-  return { ...built, db, req, company, ceo, ceoName: ceoRow!.name, pushed, message, setClock };
+  const setPushStatus = (s: number) => (status = s);
+  return { ...built, db, req, company, ceo, ceoName: ceoRow!.name, pushed, message, setClock, setPushStatus };
 }
 
 describe("owner chat pushes (BOS-3866)", () => {
@@ -152,20 +154,80 @@ describe("owner chat pushes (BOS-3866)", () => {
 
     expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1 });
     expect(c.pushed).toHaveLength(0);
-    const feed = await c.db.select().from(notifications);
-    expect(feed).toEqual([expect.objectContaining({ level: "flag", title: `New message from ${c.ceoName}`, link: `#/chat/${c.company.id}/${c.ceo.id}` })]);
+    const feed = await c.db.select().from(notifications).where(eq(notifications.link, `#/chat/${c.company.id}/${c.ceo.id}`));
+    expect(feed).toEqual([expect.objectContaining({ level: "flag", title: `New message from ${c.ceoName}` })]);
   });
 
-  it("a failed push never stops the chat message being posted", async () => {
-    const c = await setup({ pushStatus: 500 });
+  it("tries a refused push again after a pause, and leaves the chat message as it was", async () => {
+    const c = await setup();
     await c.req("PUT", "/api/notification-settings", SETTINGS);
+    c.setPushStatus(500);
     const posted = await c.message({ text: "Boss Man: the answer is in." });
 
     c.setClock(new Date("2026-10-17T12:03:00Z"));
-    await expect(c.chatPush.sweep()).resolves.toMatchObject({ pushed: 1 });
-    // ntfy answered 500, but the message is still in the chat.
+    await expect(c.chatPush.sweep()).resolves.toMatchObject({ pushed: 0, held: 1 });
     expect(c.pushed).toHaveLength(1);
     const [row] = await c.db.select().from(ownerChatMessages).where(eq(ownerChatMessages.id, posted.id));
-    expect(row).toMatchObject({ text: "Boss Man: the answer is in." });
+    expect(row).toMatchObject({ text: "Boss Man: the answer is in.", pushHandledAt: null });
+
+    // Ten seconds on, ntfy is not asked again.
+    c.setPushStatus(200);
+    c.setClock(new Date("2026-10-17T12:03:10Z"));
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0, held: 1 });
+    expect(c.pushed).toHaveLength(1);
+
+    c.setClock(new Date("2026-10-17T12:04:00Z"));
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1 });
+    expect(c.pushed).toHaveLength(2);
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 0, held: 0 });
+    expect(c.pushed).toHaveLength(2);
+  });
+
+  it("lets a newly urgent message cut a retry pause short", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", SETTINGS);
+    c.setPushStatus(500);
+    await c.message({ text: "Boss Man: BOS-1 merged." });
+    c.setClock(new Date("2026-10-17T12:03:00Z"));
+    await c.chatPush.sweep();
+
+    c.setPushStatus(200);
+    c.setClock(new Date("2026-10-17T12:03:10Z"));
+    await c.message({ text: "Urgent: the disk is nearly full." });
+    expect(await c.chatPush.sweep()).toMatchObject({ pushed: 1 });
+    expect(c.pushed.at(-1)!.body.message).toBe("Urgent: the disk is nearly full.");
+  });
+
+  it("stops after about a day of failed tries and flags the message in the feed instead", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", { ...SETTINGS, quietHours: null });
+    c.setPushStatus(500);
+    let clock = new Date("2026-10-17T12:03:00Z");
+    const chatPush = chatPushService(c.db, { notes: c.notes, quietHours: async () => SETTINGS.quietHours, timeZone: "UTC", now: () => clock });
+    await c.message({ text: "Boss Man: the answer is in." });
+
+    // One try an hour is never sooner than the longest pause; the 23:00 quiet hour skips one.
+    for (let hour = 0; hour <= CHAT_PUSH_MAX_TRIES; hour++) {
+      await chatPush.sweep();
+      clock = new Date(clock.getTime() + 60 * 60_000);
+    }
+    expect(c.pushed.filter((p) => p.body.title === `New message from ${c.ceoName}`).length).toBeGreaterThanOrEqual(CHAT_PUSH_MAX_TRIES);
+    const feed = await c.db.select().from(notifications).where(eq(notifications.link, `#/chat/${c.company.id}/${c.ceo.id}`));
+    expect(feed).toHaveLength(1);
+    expect(await chatPush.sweep()).toMatchObject({ pushed: 0, held: 0 });
+  });
+
+  it("names the agent as it is now, not as it was at the first push", async () => {
+    const c = await setup();
+    await c.req("PUT", "/api/notification-settings", SETTINGS);
+    await c.message({ text: "Boss Man: BOS-1 merged." });
+    c.setClock(new Date("2026-10-17T12:03:00Z"));
+    await c.chatPush.sweep();
+
+    await c.db.update(agents).set({ name: "Renamed" }).where(eq(agents.id, c.ceo.id));
+    await c.message({ text: "Boss Man: BOS-2 merged." });
+    c.setClock(new Date("2026-10-17T12:06:00Z"));
+    await c.chatPush.sweep();
+    expect(c.pushed.map((p) => p.body.title)).toEqual([`New message from ${c.ceoName}`, "New message from Renamed"]);
   });
 });
