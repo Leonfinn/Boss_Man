@@ -22,6 +22,7 @@ import { away } from "../server-watch";
 import { GoalSelect, STATUS_TONE, type GoalLink, type Tree } from "./Features";
 import { StarButton } from "./Agents";
 import { ProjectBudget } from "./ProjectBudget";
+import { FirstScreenSetup, needsFirstScreen } from "./Setup";
 import { WatchdogHealth } from "../components/WatchdogHealth";
 import { QueuedBehindLine } from "../components/QueuedBehindLine";
 import { ArchiveProject, ProjectBrief, ProjectRow } from "./settings/Projects";
@@ -606,6 +607,17 @@ export function buildTitle(b: BuildResult): string {
   return b.state === "failed" && b.failing.length ? `Failing: ${b.failing.join(", ")}` : buildWords(b);
 }
 
+/** BOS-4470: the server's line for a held ticket, with the clashing file's folders left out: "clashes with BOS-12 in app.ts". */
+export function heldWords(line: string): string {
+  return line.replace(/^(clashes with .+ in )(?:.*\/)([^/]+)$/, "$1$2");
+}
+
+/** The tag's tooltip: what the hold is, with the file's full path. A hold from before the trial merge has no clash to name. */
+export function heldTitle(line: string): string {
+  const why = line.startsWith("clashes with ") ? `Boss Man tried the merge, and this branch ${line}` : `this ticket ${line}`;
+  return `Finished, and held before review: ${why}. Its reviews open after that merges.`;
+}
+
 /** The Board's "Download CSV": one row per ticket shown, in the order the lanes show them. */
 export function boardToCsv(rows: Array<{ t: BoardTicket; column: string; assignee: string; ref: string; waiting?: number }>): string {
   return buildCsv(
@@ -693,7 +705,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   const titleRef = useRef<HTMLAnchorElement>(null);
   const noteRef = useRef<HTMLSpanElement>(null);
   const waitsRef = useRef<HTMLSpanElement>(null);
-  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
+  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : t.noRepo ? `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your approval to finish it.` : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
   const blockers = t.blockedBy.filter((b) => b.ticketId);
   const refOf = (b: (typeof blockers)[number]) => {
     const n = b.ticketNumber ?? numberOf(b.ticketId!);
@@ -745,6 +757,11 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
         )}
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
         {t.reviewStage === "checking" && <span className="tag" title={reviewStageWords("checking")}>Being checked</span>}
+        {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
+          <span className="tag amber wraps" title={heldTitle(t.heldBeforeReview)}>
+            Held · {heldWords(t.heldBeforeReview)}
+          </span>
+        )}
         {t.systemState === "review" && t.build && (
           <span className={`tag${t.build.state === "failed" ? " amber" : t.build.state === "passed" ? " green" : ""}`} title={buildTitle(t.build)}>
             {buildWords(t.build)}
@@ -1310,6 +1327,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const openForm = (a: Adding) => setAdding({ ...a, n: (adding?.n ?? 0) + 1 });
   const agents = new Map(companies.flatMap((c) => c.agents.map((a) => [a.id, a] as const)));
   const tiers = useRiskTiers(current?.companyId);
+  const [setupLeft, setSetupLeft] = useState<string | null>(null);
 
   if (companies.length === 0) {
     return (
@@ -1325,6 +1343,13 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
         />
       </State>
     );
+  }
+  // BOS-3864: a company made from the company list lands here before any project exists. This is the company's first
+  // screen, so it offers the purpose (when skipped) and then the starter team here rather than asking for a project
+  // name first (and rather than burying the purpose in Settings).
+  const firstScreen = needsFirstScreen(companies, !!current, setupLeft);
+  if (projects.data && firstScreen) {
+    return <FirstScreenSetup key={firstScreen.id} company={firstScreen} onChanged={onCompaniesChanged} onDone={() => setSetupLeft(firstScreen.id)} />;
   }
   if (projects.data && !current) {
     return (

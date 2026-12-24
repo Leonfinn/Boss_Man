@@ -1,9 +1,9 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, PortalShowVerdict, RecurSchedule } from "@boss-man/shared";
+import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule } from "@boss-man/shared";
 
-export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport };
+export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress };
 
 export class ApiError extends Error {
   constructor(
@@ -313,7 +313,7 @@ export type Ticket = {
   nextUp?: boolean;
   /** BOS-2911: in Ready, the tickets that fill the assignee's in-progress limit ("BOS-4"); null when it is not queued behind any. */
   queuedBehind?: string[] | null;
-  blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; /** BOS-3106: the blocker's state, for the Blocked lane's "wait on BOS-N (in review)". */ ticketState?: string | null; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the label names the lane ("approved, waiting to merge"), not its stored state. */ ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null }>;
+  blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; /** BOS-3106: the blocker's state, for the Blocked lane's "wait on BOS-N (in review)". */ ticketState?: string | null; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the label names the lane ("approved, waiting to merge"), not its stored state. */ ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null }>;
   /** BOS-3106: when a blocked ticket may start again (ISO); sent only when set. */
   blockedUntil?: string | null;
   /** BOS-3106: the event a blocked ticket waits for (a WATCH_TRIGGERS name); sent only when set. */
@@ -360,6 +360,8 @@ export type Ticket = {
   quotaHeldAgent?: boolean;
   /** In review with no agent able to review it, so the owner approves it on the ticket. */
   noReviewer?: boolean;
+  /** BOS-4017: its project has no code repo, so approving finishes the work rather than merging it. */
+  noRepo?: boolean;
   /** Who an open agent review waits on and why, e.g. "Sam is busy on BOS-7". */
   reviewWait?: string | null;
   /** BOS-1546: a merged ticket that only waits to go live, in plain words, and the owner's open update card if there is one. */
@@ -375,7 +377,9 @@ export type Ticket = {
   /** The merge commit, set once merged; with systemState "blocked" or "in_progress" it puts the card in the "Merged" lane (BOS-1636, BOS-1907, BOS-2965). */
   mergeCommit?: string | null;
   /** In review and not the owner's to act on: still with its reviewers, or approved by all of them and only merging (BOS-667). */
-  reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null;
+  reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null;
+  /** BOS-3884: with reviewStage "held_before_review", what it waits on ("waits on BOS-12 (same files)"); its reviews open after that merges. */
+  heldBeforeReview?: string | null;
   /** BOS-1906: with reviewStage "checking", where its quick check stands ("running now", "no. 3 in line"). */
   checkLine?: string | null;
   /** BOS-2435: the git host's build result for a card in Review; null with no git host or no branch. */
@@ -420,6 +424,8 @@ export type FundingSource = {
   /** A Google subscription only (BOS-3379): what Google's agy on the runner last said, and when. */
   signinState?: "signed_in" | "signed_out" | "unknown" | null;
   signinCheckedAt?: string | null;
+  /** Why the runner isn't starting Google's agy at all, whatever the sign-in state (BOS-4616). */
+  signinStopReason?: string | null;
 };
 /**
  * A run's tokens, all four kinds (BOS-3425). `total` is the sum of the four; a card's token figure is this total,
@@ -469,6 +475,12 @@ export type FundingStatus = {
   notRecorded?: { runs: number; tokens: TokenBreakdown };
   /** The last 7 days per company, biggest first; `tokens` is all four kinds (BOS-3425). */
   byCompany?: Array<{ companyId: string; name: string; runs: number; tokens: TokenBreakdown; costMicros: number }>;
+  /**
+   * Each company's part of the plan's own weekly reading (BOS-4674), per weekly limit. Figures are tenths of a point: the
+   * parts plus `outside` are `total`. "estimated": an old reading moved forward by the runs since. "reset": the week has
+   * reset since the reading. `learning`: too few readings yet to tell outside use from Boss Man's own.
+   */
+  weeklyShares?: Array<{ window: string; state: "read" | "estimated" | "reset"; readAt: string; resetsAt: string | null; total: number; parts: Array<{ companyId: string | null; name: string; share: number }>; outside: number; learning: boolean }>;
   /** The last 7 days by agent and by project: plan tokens (all four kinds), pay-as-you-go spend and share of the source's total. */
   whoUsedIt?: {
     days: number;
@@ -662,7 +674,9 @@ export type RoadmapFeature = {
   publicSummary: string | null;
   showPublicly: boolean;
   tickets: { total: number; done: number };
-  milestones: Array<{ id: string; title: string; targetDate: string | null; pinned: Horizon | null }>;
+  /** BOS-4379: ticket counts by stage, and a few words on what holds approved work; absent from an older server. */
+  progress?: FeatureProgress | null;
+  milestones: Array<{ id: string; title: string; targetDate: string | null; pinned: Horizon | null; progress?: FeatureProgress | null }>;
 };
 export type FeatureRoadmapCompany = { id: string; name: string; features: RoadmapFeature[] };
 
@@ -684,7 +698,7 @@ export type PlanNode = {
 };
 export type Plan = { nodes: PlanNode[]; edges: Array<{ id: string; from: string; to: string }>; columns: string[][]; startHold?: { reason: string; tickets: Array<{ id: string; title: string; link: string }> } | null };
 export type TicketLinks = {
-  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the line names its lane ("approved, waiting to merge"), not its stored state. Absent from an older server. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string }>;
+  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the line names its lane ("approved, waiting to merge"), not its stored state. Absent from an older server. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string }>;
   blocks: Array<{ dependencyId: string; id: string; title: string; state: string; link: string }>;
 };
 

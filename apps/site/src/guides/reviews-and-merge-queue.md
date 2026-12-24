@@ -7,7 +7,7 @@ order: 7
 lead: Every change an agent makes is reviewed by another agent, then checked and merged by Boss Man. The ticket's risk level decides who reviews it and whether you sign it off.
 ---
 
-![A ticket's path from review to live: review by risk level, your sign-off for high and critical work, the merge line, the merge check with a way back to the agent, the merge, then go-live and the after-merge checks.](/img/review-to-live.svg =1160x600 narrow=/img/review-to-live-narrow.svg:360x1330 "From review to live: a change is reviewed, checked and merged, then waits until it is running before its last checks.")
+![A ticket's path from review to live: review by risk level, your sign-off for high and critical work, the merge queue, the merge check with a way back to the agent, the merge, going live, the after-merge checks, then Done.](/img/review-to-live.svg =1160x600 narrow=/img/review-to-live-narrow.svg:360x1330 "From review to live: a change is reviewed, checked and merged, then waits until it is running before its last checks.")
 
 ## Risk levels
 
@@ -23,9 +23,13 @@ If the company has no senior developer, the CEO reviews instead. A ticket with n
 
 The table is a starting point. In **Settings → Reviews**, you can change who approves the plan and who reviews the code at each level, and turn on extra reviews: **Security review**, **Infrastructure review** and **Adversarial review**. Each can name one agent or several. All the reviews a ticket needs must approve before it merges. To give one project its own rules, open it on the **Projects** page and use **Reviews for this project**.
 
+A plan must compare at least two designs, except for one-line fixes, tasks that only watch something and work with no visible change. Boss Man returns a plan that doesn't. For what a plan shows you, see [the plan card](/guides/board-and-decisions#the-plan-card).
+
 ## What a review checks
 
 Before an agent can ask for review, it must report pass or fail against each Done when line. The reviewer reads the change, the line-by-line diff and the Done when results. Then it approves or sends the ticket back with comments.
+
+If a finished ticket changes the same files as approved work in the merge queue, its reviews wait until that work merges. The board marks it **Held** (see [Held in review](/guides/board-and-decisions#held-in-review)).
 
 If you review a ticket yourself, open it and choose **Approve and merge** (or **Approve and open a pull request**), or **Request changes**. With changes requested, you can add a one-line lesson. The CEO decides whether it goes into the project's brief, and you are told the outcome.
 
