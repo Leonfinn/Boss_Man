@@ -37,14 +37,17 @@ for i in $(seq 1 16); do
 done
 # 1a. No daily dump at all -> nothing deleted, even with a tiny byte ceiling.
 before1="$(find "$B1" -type f | sort)"
-out="$(BOSSMAN_BACKUP_DIR="$B1" BOSSMAN_BACKUP_MAX_BYTES=1 bash "$here/prune-backups.sh")"
+# The exit code says it was skipped, so the deployer tries again the same day instead of counting the day as done.
+rc=0; out="$(BOSSMAN_BACKUP_DIR="$B1" BOSSMAN_BACKUP_MAX_BYTES=1 bash "$here/prune-backups.sh")" || rc=$?
+[[ $rc == 3 ]] || fail "1a: a skipped run ended with $rc, not 3"
 [[ "$(find "$B1" -type f | sort)" == "$before1" ]] || fail "1a: deleted files when no daily dump exists"
 [[ $out == *"skipped"* && $out == *"total"* ]] || fail "1a: missing skip/total log: $out"
 
 # 1b. Newest daily dump is 25 hours old (> 24h) -> STILL nothing deleted.
 make_gz "$B1/daily/daily-2026-01-19-0000.sql.gz" 10 "25 hours ago"
 before1b="$(find "$B1" -type f | sort)"
-out="$(BOSSMAN_BACKUP_DIR="$B1" BOSSMAN_BACKUP_MAX_BYTES=1 bash "$here/prune-backups.sh")"
+rc=0; out="$(BOSSMAN_BACKUP_DIR="$B1" BOSSMAN_BACKUP_MAX_BYTES=1 bash "$here/prune-backups.sh")" || rc=$?
+[[ $rc == 3 ]] || fail "1b: a skipped run ended with $rc, not 3"
 [[ "$(find "$B1" -type f | sort)" == "$before1b" ]] || fail "1b: deleted files when newest daily dump is > 24h old"
 [[ $out == *"older than 24h"* ]] || fail "1b: missing 24h guard log: $out"
 
@@ -144,6 +147,12 @@ dy_c="$(find "$B5/daily" -maxdepth 1 -name 'daily-*.sql.gz' | wc -l)"
 # Idempotent: a second run deletes nothing.
 out2="$(BOSSMAN_BACKUP_DIR="$B5" BOSSMAN_BACKUP_MAX_BYTES="$cap" bash "$here/prune-backups.sh")"
 [[ $out2 != *"removing"* ]] || fail "5: second run was not idempotent: $out2"
+# It trims to under the ceiling with room for one more daily backup: the next one does not put the total over it (which
+# would raise the alert every day until the next prune).
+make_gz "$B5/daily/daily-07.sql.gz" 800 "1 minute ago"
+tot="$(find "$B5" -type f -name '*.sql.gz' -printf '%s\n' | awk '{ s += $1 } END { printf "%.0f", s + 0 }')"
+((tot <= cap)) || fail "5: the next daily backup put the total ($tot) over the ceiling ($cap)"
+rm "$B5/daily/daily-07.sql.gz"
 
 # ---------------------------------------------------------------------------
 # 6. --daily-only touches ONLY daily-*.sql.gz (leaves bossman-*, rebuild-* alone).
@@ -194,6 +203,29 @@ for d in "$C6/elsewhere" ../elsewhere; do
   prune6 BOSSMAN_BACKUP_DIR="$C6" >/dev/null
   [[ $(count_daily "$C6/elsewhere/daily") -eq 14 ]] || fail "6b: daily backups in the .env folder ($d) were not found"
 done
+
+# 6c. --daily-only sees one folder of three, so it has no size limit of its own: 30 daily backups kept on purpose stay,
+#     however big. The script names the limit it works with, so the test reads that instead of making 60 GiB of files.
+B6c="$T/case6c"; mkdir -p "$B6c"
+for i in $(seq 1 30); do make_gz "$B6c/daily-$(printf %02d "$i").sql.gz" 2 "$((31 - i)) hours ago"; done
+daily6() { env -u BOSSMAN_BACKUP_MAX_GB BOSSMAN_BACKUP_DIR="$B6c" BOSSMAN_BACKUP_KEEP=30 "$@" bash "$here/prune-backups.sh" --daily-only; }
+out="$(daily6)"
+[[ $(count_daily "$B6c") -eq 30 && $out == *"ceiling off"* ]] || fail "6c: 30 daily backups asked for, $(count_daily "$B6c") kept: $out"
+out="$(daily6 BOSSMAN_DAILY_BACKUP_MAX_GB=17)"; [[ $out == *"ceiling 17.00 GiB"* ]] || fail "6c: a limit set for the folder alone was not used: $out"
+
+# 6d. A copy of the script outside the checkout (the host deployer's, owned by root) reads the .env of BOSSMAN_CHECKOUT.
+# --facts prints sizes, counts and the limit in use from the same folders, and removes nothing, daily backup or not.
+mkdir -p "$T/copy"; cp "$here/prune-backups.sh" "$T/copy/"
+F6="$T/case6d"; mkdir -p "$F6/src" "$F6/else/daily"
+printf '1234567890' >"$F6/bossman-1.sql.gz"; printf '12345' >"$F6/bossman-2.sql.gz"; printf '1234567' >"$F6/rebuild-1.sql.gz"
+printf '12345678901234567890' >"$F6/else/daily/daily-1.sql.gz"; touch -d "9 days ago" "$F6/else/daily/daily-1.sql.gz"
+facts6() { env -u BOSSMAN_BACKUP_KEEP -u BOSSMAN_BACKUP_MAX_GB BOSSMAN_CHECKOUT="$F6/src" BOSSMAN_BACKUP_DIR="$F6" "$@" bash "$T/copy/prune-backups.sh" --facts; }
+got="$(facts6)"; [[ $got == "15:2:7:1:0:0:37580963840" ]] || fail "6d: facts with no .env: $got"
+printf 'BOSSMAN_BACKUP_DIR=%s\nBOSSMAN_BACKUP_MAX_GB=60\n' "$F6/else" >"$F6/src/.env"
+got="$(facts6)"; [[ $got == "15:2:7:1:20:1:64424509440" ]] || fail "6d: facts with the folder and a 60 GiB limit in .env: $got"
+got="$(facts6 BOSSMAN_BACKUP_MAX_GB=off)"; [[ $got == "15:2:7:1:20:1:0" ]] || fail "6d: facts with the limit off: $got"
+got="$(facts6 BOSSMAN_BACKUP_MAX_GB=08)"; [[ $got == "15:2:7:1:20:1:8589934592" ]] || fail "6d: 08 is 8 GiB: $got"
+[[ $(find "$F6" -name '*.sql.gz' | wc -l) -eq 4 ]] || fail "6d: --facts removed something"
 
 # ---------------------------------------------------------------------------
 # 7. Post-prune restore drill: surviving newest dump passes gzip -t and

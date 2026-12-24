@@ -10,25 +10,32 @@
 #      (the newest rebuild-* is still kept by rule 2).
 #   4. Count cap: keep at most BOSSMAN_BACKUP_KEEP (default 14) newest files per kind.
 #   5. Byte ceiling: keep all in-scope dumps under BOSSMAN_BACKUP_MAX_GB (default 35 GiB across bossman + rebuild +
-#      daily; in --daily-only mode, BOSSMAN_DAILY_BACKUP_MAX_GB defaults to 17 GiB so daily/ leaves room for update
-#      dumps). Trims oldest non-newest rebuild-* first, then alternates from whichever of bossman-* or daily-* uses
-#      more bytes (ties go to bossman-* so daily history is preserved), always keeping the newest file of each kind.
+#      daily). Trims to a little below it, so the next daily backup still fits. Trims oldest non-newest rebuild-*
+#      first, then alternates from whichever of bossman-* or daily-* uses more bytes (ties go to bossman-* so daily
+#      history is preserved), always keeping the newest file of each kind. --daily-only sees one folder of three, so
+#      it has no byte ceiling of its own unless BOSSMAN_DAILY_BACKUP_MAX_GB sets one.
 #   6. Always logs the per-folder sizes and total at the end.
 #
 # Usage:
 #   scripts/prune-backups.sh               prune bossman-*, rebuild-* in BOSSMAN_BACKUP_DIR and daily-* in BOSSMAN_DAILY_DIR
 #   scripts/prune-backups.sh --daily-only  prune only daily-*.sql.gz in BOSSMAN_BACKUP_DIR (used inside the backup container)
 #   scripts/prune-backups.sh --dry-run     log what would be removed without deleting anything
+#   scripts/prune-backups.sh --facts       delete nothing; print bytes and file counts as bossman:n:rebuild:n:daily:n:ceiling
+#                                          (ceiling in bytes, 0 = off) for the host report, from the same folders and settings
+#
+# Exit: 0 = pruned (or nothing to do); 3 = skipped by rule 1, nothing removed; 2 = wrong arguments.
 #
 # Environment (BOSSMAN_BACKUP_KEEP and BOSSMAN_BACKUP_MAX_GB are also read from the checkout's .env when not set here):
-#   BOSSMAN_BACKUP_DIR           backup root folder (default: parent of this checkout)
+#   BOSSMAN_CHECKOUT             the checkout whose .env to read (default: the one this script is in). The host deployer
+#                                runs root's own copy of this script, which is not in the checkout.
+#   BOSSMAN_BACKUP_DIR           backup root folder (default: parent of the checkout)
 #   BOSSMAN_DAILY_DIR            daily backup folder (default: $BOSSMAN_BACKUP_DIR/daily, or daily/ in .env's BOSSMAN_BACKUP_DIR
 #                                when only that one holds daily backups; in --daily-only, $BOSSMAN_BACKUP_DIR)
 #   BOSSMAN_BACKUP_KEEP          max files per kind (default: 14)
 #   BOSSMAN_REBUILD_MAX_DAYS     max age in days for rebuild-*.sql.gz (default: 7)
 #   BOSSMAN_DAILY_MAX_HOURS      max age in hours of newest daily dump before pruning is skipped (default: 24)
 #   BOSSMAN_BACKUP_MAX_GB        total ceiling in GiB across all dump folders (default: 35; 0 or off disables byte trim)
-#   BOSSMAN_DAILY_BACKUP_MAX_GB  ceiling in GiB for --daily-only mode (default: 17; 0 or off disables byte trim)
+#   BOSSMAN_DAILY_BACKUP_MAX_GB  ceiling in GiB for --daily-only mode (default: none)
 #   BOSSMAN_BACKUP_MAX_BYTES     exact byte ceiling override (takes precedence over *_MAX_GB; useful for tests)
 #
 # Only touches plain files matching bossman-*.sql.gz, rebuild-*.sql.gz, and daily-*.sql.gz. Never touches
@@ -37,20 +44,23 @@ set -euo pipefail
 
 SCOPE="all"
 DRY=0
+FACTS=0
 while (($#)); do
   case "$1" in
     --daily-only) SCOPE="daily" ;;
     --dry-run) DRY=1 ;;
-    -h | --help) sed -n '2,32p' "${BASH_SOURCE[0]}"; exit 0 ;;
-    *) echo "Usage: $0 [--daily-only] [--dry-run]" >&2; exit 2 ;;
+    --facts) FACTS=1 ;;
+    -h | --help) awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; exit 0 ;;
+    *) echo "Usage: $0 [--daily-only] [--dry-run | --facts]" >&2; exit 2 ;;
   esac
   shift
 done
 
-CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CHECKOUT="$(cd "${BOSSMAN_CHECKOUT:-$(dirname "${BASH_SOURCE[0]}")/..}" && pwd)"
 
 env_get() { # key: its last value in the checkout's .env (the same parser as deploy.sh); the file is read, never run
   local line v
+  [[ -f $CHECKOUT/.env ]] || return 0
   line="$({ grep -sE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$CHECKOUT/.env" || true; } | tail -n 1)"
   [[ -n $line ]] || return 0
   v="${line#*=}"; v="${v#"${v%%[![:space:]]*}"}"
@@ -81,29 +91,30 @@ REBUILD_MAX_DAYS="${BOSSMAN_REBUILD_MAX_DAYS:-7}"
 DAILY_MAX_HOURS="${BOSSMAN_DAILY_MAX_HOURS:-24}"
 GIB=1073741824
 
-[[ $KEEP =~ ^[0-9]+$ && $KEEP -ge 1 ]] || KEEP=14
-[[ $REBUILD_MAX_DAYS =~ ^[0-9]+$ ]] || REBUILD_MAX_DAYS=7
-[[ $DAILY_MAX_HOURS =~ ^[0-9]+$ && $DAILY_MAX_HOURS -ge 1 ]] || DAILY_MAX_HOURS=24
+num() { # value default: the value as a plain decimal (so 08 is 8), or the default when it is no number of up to 15 digits
+  if [[ $1 =~ ^[0-9]{1,15}$ ]]; then printf '%s\n' "$((10#$1))"; else printf '%s\n' "$2"; fi
+}
+KEEP="$(num "$KEEP" 14)"; ((KEEP >= 1)) || KEEP=14
+REBUILD_MAX_DAYS="$(num "$REBUILD_MAX_DAYS" 7)"
+DAILY_MAX_HOURS="$(num "$DAILY_MAX_HOURS" 24)"; ((DAILY_MAX_HOURS >= 1)) || DAILY_MAX_HOURS=24
 
+# The byte ceiling, 0 = none. --daily-only counts one folder of the three, so it cannot tell whether the total is over:
+# the run over all kinds (each update, and the host deployer once a day) holds the total, and here only a ceiling set for
+# this folder counts. A daily count the owner raised (BOSSMAN_BACKUP_KEEP=30) is then never cut by a limit they did not set.
 DEFAULT_MAX_GB=35
-[[ $SCOPE == daily ]] && DEFAULT_MAX_GB=17
-MAX_BYTES=""
+[[ $SCOPE == daily ]] && DEFAULT_MAX_GB=0
+if [[ $SCOPE == daily ]]; then
+  maxgb="${BOSSMAN_DAILY_BACKUP_MAX_GB:-}"
+else
+  maxgb="${BOSSMAN_BACKUP_MAX_GB:-$(env_get BOSSMAN_BACKUP_MAX_GB)}"
+fi
+case "$maxgb" in off | OFF | no) maxgb=0 ;; esac
+[[ ${#maxgb} -le 6 ]] || maxgb=""
+MAX_BYTES=$(($(num "$maxgb" "$DEFAULT_MAX_GB") * GIB))
 if [[ -n ${BOSSMAN_BACKUP_MAX_BYTES:-} ]]; then
   case "$BOSSMAN_BACKUP_MAX_BYTES" in
-    0 | off | OFF | no) MAX_BYTES=0 ;;
-    *[!0-9]*) MAX_BYTES=$((DEFAULT_MAX_GB * GIB)) ;;
-    *) MAX_BYTES="$BOSSMAN_BACKUP_MAX_BYTES" ;;
-  esac
-else
-  if [[ $SCOPE == daily ]]; then
-    maxgb="${BOSSMAN_DAILY_BACKUP_MAX_GB:-$DEFAULT_MAX_GB}"
-  else
-    maxgb="${BOSSMAN_BACKUP_MAX_GB:-$(env_get BOSSMAN_BACKUP_MAX_GB)}"
-  fi
-  case "$maxgb" in
-    0 | off | OFF | no) MAX_BYTES=0 ;;
-    '' | *[!0-9]*) MAX_BYTES=$((DEFAULT_MAX_GB * GIB)) ;;
-    *) MAX_BYTES=$((maxgb * GIB)) ;;
+    off | OFF | no) MAX_BYTES=0 ;;
+    *) MAX_BYTES="$(num "$BOSSMAN_BACKUP_MAX_BYTES" "$MAX_BYTES")" ;;
   esac
 fi
 
@@ -146,6 +157,15 @@ report_sizes() {
   fi
 }
 
+if ((FACTS)); then
+  [[ -d $BACKUP_DIR ]] || exit 0
+  read -r bb bf <<<"$(sum_kind "$BACKUP_DIR" 'bossman-*.sql.gz')"
+  read -r rb rf <<<"$(sum_kind "$BACKUP_DIR" 'rebuild-*.sql.gz')"
+  read -r db df <<<"$(sum_kind "$DAILY_DIR" 'daily-*.sql.gz')"
+  printf '%s:%s:%s:%s:%s:%s:%s\n' "$bb" "$bf" "$rb" "$rf" "$db" "$df" "$MAX_BYTES"
+  exit 0
+fi
+
 remove_file() { # reason path
   local reason=$1 f=$2
   if ((DRY)); then
@@ -172,14 +192,14 @@ newest_daily_line="$(printf '%s\n' "$daily_list" | head -n 1)"
 if [[ -z $newest_daily_line ]]; then
   say "backup prune: skipped — no daily backup found in $DAILY_DIR (nothing removed)"
   report_sizes
-  exit 0
+  exit 3
 fi
 newest_daily_mt="${newest_daily_line%% *}"
 max_daily_age_s=$((DAILY_MAX_HOURS * 3600))
 if ((now_s - newest_daily_mt > max_daily_age_s)); then
   say "backup prune: skipped — newest daily backup is older than ${DAILY_MAX_HOURS}h (nothing removed)"
   report_sizes
-  exit 0
+  exit 3
 fi
 
 # Track newest rebuild path (protected in Pass 1) and newest mtime across all kinds.
@@ -245,8 +265,14 @@ if [[ $SCOPE == all ]]; then
   prune_count "rebuild" "$rebuild_list"
 fi
 
-# Pass 3: byte ceiling (trim oldest non-newest files until total <= MAX_BYTES).
+# Pass 3: byte ceiling (trim oldest non-newest files until total <= TRIM_TO). TRIM_TO leaves room for one more daily
+# backup (the newest one's size, and at least a tenth of the ceiling), or a total that ends just under the ceiling would
+# be over it, and raise the alert, as soon as the next daily backup lands. Never more than half the ceiling is left free.
 if ((MAX_BYTES > 0)); then
+  rest="${newest_daily_line#* }"; room="${rest%% *}"
+  if ((room < MAX_BYTES / 10)); then room=$((MAX_BYTES / 10)); fi
+  if ((room > MAX_BYTES / 2)); then room=$((MAX_BYTES / 2)); fi
+  TRIM_TO=$((MAX_BYTES - room))
   # Build ordered arrays (newest first) of remaining files per kind.
   d_files=(); d_sizes=(); d_total=0
   b_files=(); b_sizes=(); b_total=0
@@ -275,7 +301,7 @@ if ((MAX_BYTES > 0)); then
   fi
 
   total=$((d_total + b_total + r_total))
-  while ((total > MAX_BYTES)); do
+  while ((total > TRIM_TO)); do
     # Index 0 in each array is the newest of that kind and is never removed.
     d_n=${#d_files[@]}
     b_n=${#b_files[@]}
@@ -315,7 +341,9 @@ if ((MAX_BYTES > 0)); then
       d_total=$((d_total - sz)); total=$((total - sz))
       mark_removed "over size ceiling" "$f"
     else
-      say "backup prune: warning — newest backup(s) alone ($(fmt_gib "$total")) exceed ceiling $(fmt_gib "$MAX_BYTES"); keeping newest of each kind"
+      if ((total > MAX_BYTES)); then
+        say "backup prune: warning — newest backup(s) alone ($(fmt_gib "$total")) exceed ceiling $(fmt_gib "$MAX_BYTES"); keeping newest of each kind"
+      fi
       break
     fi
   done

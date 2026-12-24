@@ -593,18 +593,37 @@ printf '12345' >"$BKR/bossman-2026-12-09-0200.sql.gz"      # 5 bytes (bossman to
 printf '1234567' >"$BKR/rebuild-2026-11-30-0100.sql.gz"    # 7 bytes (rebuild total 7, 1 file)
 printf '12345678901234567890' >"$BKR/daily/daily-2026-12-09-0300.sql.gz" # 20 bytes (daily total 20, 1 file)
 printf 'ignored-file-data' >"$BKR/restore-test-1.sql.gz"
+cp "$here/prune-backups.sh" "$I/src/scripts/"
 # By hand: reads the configured BOSSMAN_BACKUP_DIR directly.
 bko="$(cd "$I/src" && BOSSMAN_BACKUP_DIR="$BKR" BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh 2>"$T/bk.err")" || { cat "$T/bk.err"; fail "host-report failed reading backups"; }
 printf '%s\n' "$bko" >"$T/bk.json"
-has "$T/bk.json" '"backups": {"totalBytes": 42, "bossman": {"bytes": 15, "files": 2}, "rebuild": {"bytes": 7, "files": 1}, "daily": {"bytes": 20, "files": 1}}'
-# Handed over by root (e.g. private backup folder): report_backup_facts produces the exact 6-integer string and the reporter uses it.
-bk_fn="$(sed -n '/^report_backup_facts() {/,/^}/p' "$here/host-deployer.sh")"
-[[ $bk_fn == *"report_backup_facts() {"* ]] || fail "report_backup_facts is not in host-deployer.sh"
-handed_bk="$(BOSSMAN_BACKUP_DIR="$BKR" D="$I/deployer" bash -c "$bk_fn; report_backup_facts; printf '%s' \"\$BOSSMAN_REPORT_BACKUPS\"")"
-[[ $handed_bk == "15:2:7:1:20:1" ]] || fail "report_backup_facts gave '$handed_bk', want '15:2:7:1:20:1'"
-bk_blk="$(printf '%s=%s\0' BOSSMAN_REPORT_BACKUPS "100:2:50:1:200:3" | base64 -w0)"
+has "$T/bk.json" '"backups": {"totalBytes": 42, "limitBytes": 37580963840, "bossman": {"bytes": 15, "files": 2}, "rebuild": {"bytes": 7, "files": 1}, "daily": {"bytes": 20, "files": 1}}'
+# The daily folder is found when BOSSMAN_BACKUP_DIR is set only in .env (as Compose reads it), and the limit set there is
+# the one reported; 0 says the limit is off.
+printf 'BOSSMAN_BACKUP_DIR=%s\nBOSSMAN_BACKUP_MAX_GB=60\n' "$BKR" >"$I/src/.env"
+(cd "$I/src" && env -u BOSSMAN_BACKUP_DIR BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$T/bk.json" 2>"$T/bk.err") || { cat "$T/bk.err"; fail "host-report failed with the backup folder in .env"; }
+has "$T/bk.json" '"limitBytes": 64424509440,'
+has "$T/bk.json" '"daily": {"bytes": 20, "files": 1}}'
+printf 'BOSSMAN_BACKUP_DIR=%s\nBOSSMAN_BACKUP_MAX_GB=0\n' "$BKR" >"$I/src/.env"
+(cd "$I/src" && env -u BOSSMAN_BACKUP_DIR BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$T/bk.json" 2>"$T/bk.err") || { cat "$T/bk.err"; fail "host-report failed with the limit off"; }
+has "$T/bk.json" '"limitBytes": 0,'
+rm -f "$I/src/.env"
+# Handed over by root (e.g. private backup folder): report_backup_facts gives the exact seven integers, from the deployer's
+# own copy of the clean-up; with no copy it says "none", and the reporter then leaves the sizes out instead of running the
+# checkout's script on a tick.
+bk_fn="$(for f in close_inherited_fds run_pruner report_backup_facts; do sed -n "/^$f() {/,/^}/p" "$here/host-deployer.sh"; done)"
+for f in close_inherited_fds run_pruner report_backup_facts; do [[ $bk_fn == *"$f() {"* ]] || fail "$f is not in host-deployer.sh"; done
+hand_bk() { BOSSMAN_BACKUP_DIR="$BKR" D="$T/bkdep" REPO="$I/src" bash -c "$bk_fn; report_backup_facts; printf '%s' \"\$BOSSMAN_REPORT_BACKUPS\""; }
+mkdir -p "$T/bkdep"
+[[ $(hand_bk) == none ]] || fail "report_backup_facts with no copy of the clean-up gave '$(hand_bk)', want 'none'"
+cp "$here/prune-backups.sh" "$T/bkdep/"; chmod 750 "$T/bkdep/prune-backups.sh"
+[[ $(hand_bk) == "15:2:7:1:20:1:37580963840" ]] || fail "report_backup_facts gave '$(hand_bk)', want '15:2:7:1:20:1:37580963840'"
+bk_blk="$(printf '%s=%s\0' BOSSMAN_BACKUP_DIR "$BKR" BOSSMAN_REPORT_BACKUPS none | base64 -w0)"
+(cd "$I/src" && env -i PATH="$PATH" TMPDIR="$T" BOSSMAN_DEPLOYER="$I/deployer" REPO="$I/src" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_ENV="$bk_blk" bash scripts/host-report.sh >"$T/bk.json" 2>"$T/bk.err") || { cat "$T/bk.err"; fail "host-report failed with no backup sizes handed over"; }
+hasnt "$T/bk.json" '"backups"'
+bk_blk="$(printf '%s=%s\0' BOSSMAN_REPORT_BACKUPS "100:2:50:1:200:3:1000" | base64 -w0)"
 bkh="$(cd "$I/src" && env -i PATH="$PATH" TMPDIR="$T" BOSSMAN_DEPLOYER="$I/deployer" REPO="$I/src" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_ENV="$bk_blk" bash scripts/host-report.sh 2>"$T/bkh.err")" || { cat "$T/bkh.err"; fail "host-report failed with handed BOSSMAN_REPORT_BACKUPS"; }
 printf '%s\n' "$bkh" >"$T/bkh.json"
-has "$T/bkh.json" '"backups": {"totalBytes": 350, "bossman": {"bytes": 100, "files": 2}, "rebuild": {"bytes": 50, "files": 1}, "daily": {"bytes": 200, "files": 3}}'
+has "$T/bkh.json" '"backups": {"totalBytes": 350, "limitBytes": 1000, "bossman": {"bytes": 100, "files": 2}, "rebuild": {"bytes": 50, "files": 1}, "daily": {"bytes": 200, "files": 3}}'
 
 echo "host-report.test.sh: ok"

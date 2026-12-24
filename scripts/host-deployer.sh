@@ -1398,21 +1398,18 @@ report_bluegreen_facts() {
   fi
   return 0
 }
-# BOS-4053: database backup folder sizes (bytes and file counts only — never paths or file names), read by root
-# and handed to host-report.sh so even a private backup folder reports its sizes when the reporter runs as nobody.
+# BOS-4053: database backup folder sizes and the size limit in use (numbers only — never paths or file names), read by root
+# and handed to host-report.sh so even a private backup folder reports its sizes when the reporter runs as nobody. The
+# clean-up itself is asked (--facts), so the report always counts the folders and names the limit the clean-up works with.
+# With no root-owned copy of it nothing is handed over, and the reporter reads what it can by itself.
 report_backup_facts() {
   # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
-  BOSSMAN_REPORT_BACKUPS=""
-  local bdir="${BOSSMAN_BACKUP_DIR:-$D/..}"
-  [[ -d $bdir ]] || return 0
-  local bb=0 bf=0 rb=0 rf=0 db=0 df=0
-  read -r bb bf <<<"$(find "$bdir" -maxdepth 1 -type f -name 'bossman-*.sql.gz' -printf '%s\n' 2>/dev/null | awk '{ s += $1; n++ } END { printf "%.0f %d", s + 0, n + 0 }')"
-  read -r rb rf <<<"$(find "$bdir" -maxdepth 1 -type f -name 'rebuild-*.sql.gz' -printf '%s\n' 2>/dev/null | awk '{ s += $1; n++ } END { printf "%.0f %d", s + 0, n + 0 }')"
-  if [[ -d $bdir/daily ]]; then
-    read -r db df <<<"$(find "$bdir/daily" -maxdepth 1 -type f -name 'daily-*.sql.gz' -printf '%s\n' 2>/dev/null | awk '{ s += $1; n++ } END { printf "%.0f %d", s + 0, n + 0 }')"
-  fi
+  BOSSMAN_REPORT_BACKUPS="none" # not empty: empty means "run by hand", and the reporter would then ask the checkout's script
+  local facts
+  facts="$(run_pruner "${BOSSMAN_BACKUP_DIR:-$D/..}" --facts 2>/dev/null)" || return 0
+  [[ $facts =~ ^[0-9]+(:[0-9]+){6}$ ]] || return 0
   # shellcheck disable=SC2034 # as above
-  BOSSMAN_REPORT_BACKUPS="${bb:-0}:${bf:-0}:${rb:-0}:${rf:-0}:${db:-0}:${df:-0}"
+  BOSSMAN_REPORT_BACKUPS="$facts"
   return 0
 }
 report_env() { # $@ = a command; runs it with the reporter's short environment: PATH, the settings it reads, the facts' block
@@ -2039,23 +2036,42 @@ wait_ready() { # service role commit seconds
   done
 }
 
-prune_backups() { # [dir]
-  local dir="${1:-${BOSSMAN_BACKUP_DIR:-$D/..}}"
-  [[ -f $REPO/scripts/prune-backups.sh && ! -L $REPO/scripts/prune-backups.sh ]] || return 0
-  (cd "$REPO" && BOSSMAN_BACKUP_DIR="$dir" timeout 120 bash "$REPO/scripts/prune-backups.sh") >>"$LOG" 2>&1 || true
+# BOS-4053: runs the shared backup clean-up. This happens on ordinary ticks, with nobody approving anything, so it is root's
+# own copy beside this script ($D/prune-backups.sh, written from the deployed commit by install-deployer.sh), never the
+# checkout's file, which the checkout's owner can edit. The child gets no inherited file (fd 9 is the deploy lock), no
+# stdin, and only the settings it reads. Returns the clean-up's own exit code; 4 when there is no copy it may run.
+run_pruner() { # dir [flags]
+  local copy="$D/prune-backups.sh" dir=$1 st k
+  shift
+  [[ -f $copy && ! -L $copy ]] || return 4
+  st="$(stat -c '%u %a' "$copy" 2>/dev/null)" || return 4
+  [[ $st =~ ^([0-9]+)\ ([0-7]{3,4})$ && ${BASH_REMATCH[1]} == "$EUID" ]] || return 4
+  (((8#${BASH_REMATCH[2]} & 8#022) == 0)) || return 4
+  local -a vars=(PATH="$PATH" BOSSMAN_CHECKOUT="$REPO" BOSSMAN_BACKUP_DIR="$dir")
+  for k in BOSSMAN_DAILY_DIR BOSSMAN_BACKUP_KEEP BOSSMAN_BACKUP_MAX_GB BOSSMAN_BACKUP_MAX_BYTES BOSSMAN_REBUILD_MAX_DAYS BOSSMAN_DAILY_MAX_HOURS; do
+    [[ -z ${!k:-} ]] || vars+=("$k=${!k}")
+  done
+  (close_inherited_fds; cd "$REPO" && exec env -i "${vars[@]}" timeout 120 bash "$copy" "$@" </dev/null)
+}
+prune_backups() { # [dir]: 0 when the clean-up ran, else its exit code (3: it kept everything, there is no fresh daily backup)
+  local rc=0
+  run_pruner "${1:-${BOSSMAN_BACKUP_DIR:-$D/..}}" >>"$LOG" 2>&1 || rc=$?
+  ((rc != 4)) || log "Note: no old backups were removed: $D/prune-backups.sh is missing, or is not a file only this user can write. Run scripts/install-deployer.sh as root to put it in."
+  return "$rc"
 }
 
-# BOS-4053: run the shared backup prune once per UTC day on a normal tick so old rebuild-* dumps and over-ceiling
-# backups clear even when no server deploy runs for days. Never runs on --dry-run or --rollback; never fails the tick.
+# BOS-4053: run the clean-up once per UTC day on a normal tick so old rebuild-* dumps and over-ceiling backups clear even
+# when no server deploy runs for days. The day counts as done only when it ran: a run that kept everything (no fresh daily
+# backup yet), or failed, is tried again the next hour. Never runs on --dry-run or --rollback; never fails the tick.
 daily_prune_backups() {
   ((!DRY && !ROLLBACK && !ACK)) || return 0
-  [[ -f $REPO/scripts/prune-backups.sh && ! -L $REPO/scripts/prune-backups.sh ]] || return 0
-  local today stamp="$STATE/prune-backups.day"
-  today="$(date -u +%Y-%m-%d)"
-  [[ -f $stamp && $(cat "$stamp" 2>/dev/null) == "$today" ]] && return 0
+  local today hour stamp="$STATE/prune-backups.day" last=""
+  today="$(date -u +%Y-%m-%d)" hour="$(date -u +%Y-%m-%dT%H)"
+  [[ -f $stamp ]] && read -r last <"$stamp"
+  [[ $last != "$today" && $last != "$hour" ]] || return 0
   mkdir -p "$STATE" 2>/dev/null || return 0
-  prune_backups "${BOSSMAN_BACKUP_DIR:-$D/..}"
-  printf '%s\n' "$today" >"$stamp" 2>/dev/null || true
+  if prune_backups; then last="$today"; else last="$hour"; fi
+  printf '%s\n' "$last" >"$stamp" 2>/dev/null || true
 }
 
 backup_database() {
@@ -2066,7 +2082,7 @@ backup_database() {
   { [[ -s $BG_BACKUP.partial ]] && gzip -t "$BG_BACKUP.partial"; } || { rm -f "$BG_BACKUP.partial"; return 1; }
   mv "$BG_BACKUP.partial" "$BG_BACKUP"
   # BOS-4053: unified retention and byte-ceiling prune across bossman-*, rebuild-* and daily/*.
-  prune_backups "$dir"
+  prune_backups "$dir" || true
   ensure_daily_backup
 }
 

@@ -56,6 +56,8 @@ record_failed() { # short plain-words reason (no quotes)
   put_setting daily_backup_failed "{\"at\":\"$(date -u +%FT%TZ)\",\"message\":\"$1\"}" || true
 }
 
+# BOS-4053: by count only. This container sees daily/ and not the update backups beside it, so it cannot tell whether the
+# total is over the size limit; the clean-up on the host can (each update, and the host deployer once a day), and holds it.
 prune() {
   local pruner
   pruner="$(dirname "${BASH_SOURCE[0]}")/prune-backups.sh"
