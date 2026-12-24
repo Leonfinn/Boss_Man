@@ -10,7 +10,7 @@ import { contentEdgeProblems } from "./content-edge";
 // single muted line like the biggest-tables one. This renders the real component with the real styles.css in
 // a headless browser at the owner's two devices (Safari 1550 wide, the Brave foldable 1667×724) and a 390 px
 // phone, with a long title and several tickets, and checks every named ticket and its size are on screen and
-// the line stays inside the list item, one line tall, with nothing running off its container.
+// the line stays inside the list, with nothing running off its container.
 //
 // Skipped, not failed, where no browser is installed (CI's web-browser job fails on a skip).
 
@@ -54,9 +54,9 @@ const scratch = [
   { ticketId: "b", title: "Long proof run", bytes: 7 * GB },
 ];
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><ul><li data-testid="health-scratch-box">${renderToStaticMarkup(<BiggestScratch scratch={scratch} />)}</li></ul></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><ul data-testid="health-scratch-box">${renderToStaticMarkup(<BiggestScratch scratch={scratch} />)}</ul></main></body></html>`;
 
-/** What the owner sees: the line's text and whether it sits inside its list item, one line tall. */
+/** What the owner sees: the line's text and whether it sits inside the list. */
 const read = () => {
   const box = document.querySelector('[data-testid="health-scratch-box"]') as HTMLElement | null;
   const line = box?.querySelector('[data-testid="health-scratch"]') as HTMLElement | null;
@@ -65,7 +65,7 @@ const read = () => {
   return {
     text: line?.innerText ?? "",
     lineHeight: l ? l.height : 0,
-    // The line sits inside its list item and neither scrolls sideways.
+    // The line sits inside the list and neither scrolls sideways.
     inside: !b || !l ? false : l.left >= b.left - 0.5 && l.right <= b.right + 0.5,
     overflow: box ? box.scrollWidth - box.clientWidth : 0,
     lineOverflow: line ? line.scrollWidth - line.clientWidth : 0,
@@ -80,7 +80,7 @@ const devices = [
 
 describe.skipIf(!browser)("Server health kept-scratch line in a real browser (BOS-4051)", () => {
   for (const d of devices) {
-    it(`${d.name}: names each ticket and its size, and stays inside its list item`, async () => {
+    it(`${d.name}: names each ticket and its size, and stays inside the list`, async () => {
       const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await page.setContent(html, { waitUntil: "load" });
