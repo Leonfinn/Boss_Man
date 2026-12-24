@@ -165,4 +165,18 @@ describe("new-company first screen (BOS-3864)", () => {
     expect(screen.queryByText(/No projects yet/)).toBeNull();
     expect(screen.getByRole("button", { name: "Continue to create your first project" })).toBeTruthy();
   });
+
+  it("BOS-4646: does not crash when the company list loads empty and then has one company", async () => {
+    stubFetchByUrl({
+      "/api/companies/c-first/starter-team": { purpose: "code", roles: starterRolesFor("code"), hired: false },
+      "/api/companies/c-first/projects": [],
+      "/api/risk-tiers": [],
+    });
+    const props = { projectId: undefined, go: () => {}, onCompaniesChanged: () => {} };
+    const { rerender } = render(<Board companies={[]} {...props} />);
+    expect(screen.getByText("Start your first company")).toBeTruthy();
+    rerender(<Board companies={[company]} {...props} />);
+    expect(await screen.findByRole("heading", { name: "Approve your starter team" })).toBeTruthy();
+    expect(await screen.findByText("Senior Developer")).toBeTruthy();
+  });
 });
