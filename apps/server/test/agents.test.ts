@@ -388,6 +388,24 @@ describe("the Agents tab (R62)", () => {
     expect(own.id).not.toBe(shared.id);
   });
 
+  it("a later company stays unpaid on another company's plan until it connects its own token (BOS-3586 review)", async () => {
+    const c = (ctx = await setup());
+    // App Co connects its own Claude plan: its key is granted to App Co only.
+    const { secret: appSecret } = (await c.req("POST", "/api/secrets", { name: "App Co Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-app-co-token" })).json();
+    await c.req("POST", `/api/secrets/${appSecret.id}/grants`, { companyId: c.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const appPlan = (await c.req("POST", "/api/funding-sources", { name: "Alpha Anthropic", kind: "subscription", provider: "anthropic", secretId: appSecret.id })).json() as { id: string };
+    // A second company created now cannot use that account, so its CEO and Wiki Maintainer stay unpaid.
+    const beta = (await c.req("POST", "/api/companies", { name: "Beta Co" })).json() as { company: { id: string } };
+    const betaTeam = async () => (await c.db.select().from(agents).where(eq(agents.companyId, beta.company.id))).filter((a) => a.role === "ceo" || a.duty === "wiki");
+    expect((await betaTeam()).map((a) => a.fundingSourceId)).toEqual([null, null]);
+    // When Beta connects its own token, the funding-source hook links Beta's own agents to it.
+    const { secret: betaSecret } = (await c.req("POST", "/api/secrets", { name: "Beta Co Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-beta-co-token" })).json();
+    await c.req("POST", `/api/secrets/${betaSecret.id}/grants`, { companyId: beta.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const betaPlan = (await c.req("POST", "/api/funding-sources", { name: "Beta Anthropic", kind: "subscription", provider: "anthropic", secretId: betaSecret.id })).json() as { id: string };
+    expect(betaPlan.id).not.toBe(appPlan.id);
+    for (const a of await betaTeam()) expect(a.fundingSourceId).toBe(betaPlan.id);
+  });
+
   it("connecting an account or starting up links only agents in companies that can use it (BOS-3586 review)", async () => {
     const c = (ctx = await setup());
     // Both companies start with unpaid CEOs and Wiki Maintainers.
