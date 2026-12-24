@@ -550,7 +550,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         try {
           const r = await review.markLive(ticketId, scope.companyId, { evidence: markLive, by: me.name });
           await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId, kind: "reorganised", summary: `${me.name} marked it live: ${reason}` });
-          return text(`Marked live. ${r.woken ? "The wait for go-live ended and the assignee was woken to report the after-merge checks." : r.wasWaiting ? "The wait for go-live ended; the assignee had nothing left to report." : "It wasn't waiting for go-live; the evidence is recorded on the ticket."}`);
+          return text(`Marked live. ${r.woken ? "The wait for go-live ended and the assignee was woken to report the after-merge checks." : r.waitingFor ? "The merge is marked live, but this ticket is only partly live: later commits on its branch aren't merged yet, so the wait for go-live continues and the assignee is not woken until then." : r.wasWaiting ? "The wait for go-live ended; the assignee had nothing left to report." : "It wasn't waiting for go-live; the evidence is recorded on the ticket."}`);
         } catch (err) {
           if (err instanceof ReviewError) return fail(err.message);
           throw err;

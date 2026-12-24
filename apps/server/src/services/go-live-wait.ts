@@ -112,8 +112,8 @@ export async function commitIsLive(
  * BOS-3681: the go-live facts of a merged ticket that every reader needs (liveMarkedAt is required so no caller can forget
  * it). `laterCommits` is the runner's answer about the ticket's branch: true when it has commits past the recorded merge
  * that aren't merged (a reopened ticket whose new work hasn't merged, BOS-3415), false when it hasn't, null when it can't
- * be told, undefined when nobody asked. The reader (mcp.ts, the release pass) fills it from the branch; goLiveLine and
- * goLiveWaitOf only read it.
+ * be told, undefined when nobody asked. The readers (mcp.ts, releaseGoLiveWaiters, markLive) fill it from the branch;
+ * goLiveLine and goLiveWaitOf only read it.
  */
 export type GoLiveTicket = { companyId: string; mergeCommit: string | null; touchesRunner: boolean | null; liveMarkedAt: Date | null; liveEvidence?: string | null; deploysNothing?: boolean | null; laterCommits?: LaterCommits | null };
 

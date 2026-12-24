@@ -417,9 +417,9 @@ describe("owner setup cards (DR-011)", () => {
     expect(again.filter((d) => d.status === "open")).toHaveLength(1);
   });
 
-  // BOS-3681: BOS-3415's shape: a ticket merged and live once, then reopened for later commits not yet merged. Owner
-  // setup cards are only for finished tickets, so a reopened ticket gets none; a finished ticket still gets its card.
-  it("does not raise a card for a reopened ticket that is only partly live (later unmerged commits)", async () => {
+  // Pins the release-log rule: owner setup cards are only for finished tickets, so a reopened ticket gets none; a
+  // finished ticket still gets its card. The partly-live hold itself is tested on raise_decision (partly-live-go-live.test.ts).
+  it("raises owner setup cards only for finished tickets, never a reopened one", async () => {
     const c = (ctx = await setupApp());
     const { companyId, projectId } = await withReleaseManager(c);
     const svc = releaseLogService(c.db, {
