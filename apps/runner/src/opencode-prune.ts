@@ -284,11 +284,26 @@ const { DatabaseSync } = require("node:sqlite");
 const { file } = workerData;
 const db = new DatabaseSync(file, { readOnly: true });
 try {
+  const get = (p) => Object.values(db.prepare("pragma " + p).get())[0];
   db.exec("pragma busy_timeout = 5000");
-  const row = db.prepare("select count(*) as n, min(time_updated) as oldest from session").get();
-  const sessions = Number(row && row.n ? row.n : 0);
-  const oldest = row && row.oldest != null ? Number(row.oldest) : null;
-  parentPort.postMessage({ sessions, oldest: Number.isFinite(oldest) ? oldest : null });
+  const pageSize = Number(get("page_size") || 0);
+  const freelist = Number(get("freelist_count") || 0);
+  const mode = Number(get("auto_vacuum") || 0);
+  let sessions = 0;
+  let oldest = null;
+  try {
+    const row = db.prepare("select count(*) as n, min(time_updated) as oldest from session").get();
+    sessions = Number(row && row.n ? row.n : 0);
+    oldest = row && row.oldest != null ? Number(row.oldest) : null;
+  } catch {
+    /* no session table */
+  }
+  parentPort.postMessage({
+    sessions,
+    oldest: oldest !== null && Number.isFinite(oldest) ? oldest : null,
+    freeBytes: Math.max(0, freelist * pageSize),
+    incremental: mode === 2,
+  });
 } finally {
   db.close();
 }
@@ -341,7 +356,7 @@ const defaultFreeBytes = (dir: string) => {
   return s.bavail * s.bsize;
 };
 
-/** BOS-4049: default 3-day retention keeps active OpenCode databases well under the 10 GB per-agent / 35 GB total ceiling. */
+/** BOS-3475, BOS-4049: default 3-day retention matches resume needs and keeps active OpenCode databases well under the 10 GB per-agent / 35 GB total ceiling. */
 export const DEFAULT_KEEP_DAYS = 3;
 export const DEFAULT_MAX_DB_BYTES = OPENCODE_DB_MAX_BYTES;
 const DEFAULT_BATCH = 50;
@@ -540,9 +555,17 @@ export async function inspectOpencodeDatabases(opts: {
       continue;
     }
     try {
-      const r = await inChild<{ sessions: number; oldest: number | null }>(INSPECT_WORKER, { file: db.file }, 30_000);
+      const r = await inChild<{ sessions: number; oldest: number | null; freeBytes: number; incremental: boolean }>(INSPECT_WORKER, { file: db.file }, 30_000);
       const oldestSessionAgeMs = r.oldest !== null ? Math.max(0, Math.floor(now - r.oldest)) : null;
-      reports.push({ agentId, bytes, sessions: Math.max(0, Math.floor(r.sessions)), oldestSessionAgeMs, ...failFields });
+      reports.push({
+        agentId,
+        bytes,
+        freeBytes: Math.max(0, Math.floor(r.freeBytes)),
+        incremental: r.incremental === true,
+        sessions: Math.max(0, Math.floor(r.sessions)),
+        oldestSessionAgeMs,
+        ...failFields,
+      });
     } catch {
       reports.push({ agentId, bytes, sessions: 0, oldestSessionAgeMs: null, ...failFields });
     }
@@ -631,7 +654,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
       if (listed.code !== 0) {
         const msg = listed.stderr.trim().slice(0, 300);
         log(`OpenCode session prune: couldn't list old sessions in ${dataHome}: ${msg}`);
-        failDb(msg || "couldn't list sessions");
+        failDb(msg ? `couldn't list sessions: ${msg}` : "couldn't list sessions");
         return null;
       }
       try {
@@ -909,7 +932,7 @@ async function reclaim(
   alreadyHeld = false,
 ): Promise<ReclaimState | null> {
   const stepPages = Math.max(1, Math.floor(opts.stepPages ?? 2000));
-  const maxSteps = Math.max(1, Math.floor(opts.maxSteps ?? 512));
+  const maxSteps = Math.max(1, Math.floor(opts.maxSteps ?? DEFAULT_MAX_STEPS));
   const sliceSteps = Math.max(1, Math.min(maxSteps, Math.floor(opts.vacuumSliceSteps ?? DEFAULT_VACUUM_SLICE_STEPS)));
   const incTimeoutMs = Math.max(1_000, Math.floor(opts.incrementalTimeoutMs ?? DEFAULT_INCREMENTAL_TIMEOUT_MS));
   const retryDelayMs = Math.max(1_000, Math.floor(opts.vacuumRetryDelayMs ?? DEFAULT_VACUUM_RETRY_DELAY_MS));
@@ -976,7 +999,7 @@ async function reclaim(
       result.vacuumBlocked++;
       state.vacuumBlocked = true;
       const retryLabel = retryDelayMs >= 60_000 ? `${Math.round(retryDelayMs / 60_000)} min` : `${Math.round(retryDelayMs / 1000)} s`;
-      log(`OpenCode session prune: VACUUM of ${file} (${gib(size)}) deferred because an OpenCode run is live; retrying in ${retryLabel}`);
+      log(`OpenCode session prune: VACUUM of ${file} (${gib(size)}) deferred because ${agentHome ? "that agent has an OpenCode run live" : "an OpenCode run is live"}; retrying in ${retryLabel}`);
       return state;
     }
     rmSync(cutPath, { force: true });
@@ -997,5 +1020,8 @@ async function reclaim(
     return null;
   }
 }
+
+/** Steps per pass: 8 MB each at 4 KB pages, so a pass can give back up to 4 GB. Each step is a short write that a live run waits out. */
+const DEFAULT_MAX_STEPS = 512;
 
 const gib = (n: number) => `${(n / 1024 ** 3).toFixed(1)} GB`;

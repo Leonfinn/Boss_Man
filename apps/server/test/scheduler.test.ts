@@ -97,6 +97,49 @@ describe("scheduler", () => {
     expect(ctx.commands[1]!.prompt).toContain("Load test");
   });
 
+  // BOS-4051: a ticket whose kept scratch the runner last measured over 5 GiB is told its size on its next run; a ticket under it is not.
+  it("tells a run its scratched folder size when the runner last measured it over the ceiling, and nothing when it is under", async () => {
+    ctx = await setup();
+    // A repo project, so the ticket runs in a worktree and its kept scratch is on the runner.
+    await ctx.req("PATCH", `/api/projects/${ctx.project.id}`, { repoUrl: "https://example.com/app.git" });
+    const big = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "OpenCode soak", assigneeAgentId: ctx.ceo.id })).json() as { id: string };
+    // The runner's last disk report: 6 GiB of kept scratch on that ticket, over the 5 GiB ceiling.
+    const report = (ticketId: string, bytes: number, at = new Date()) => ctx.db.update(runners).set({ diskScratch: [{ ticketId, bytes }], diskCheckedAt: at }).where(eq(runners.companyId, ctx.company.id));
+    await report(big.id, 6 * 1024 ** 3);
+    await ctx.tick();
+    expect(ctx.commands).toHaveLength(1);
+    expect(ctx.commands[0]!.workspace?.ticketId).toBe(big.id);
+    // The run's own prompt says the folder is over the ceiling, so its agent sees it and can clear what it no longer needs.
+    expect(ctx.commands[0]!.prompt).toContain("Your kept scratch for this ticket (BOSSMAN_SCRATCH) was 6.0 GiB at the runner's last hourly check, over the 5.0 GiB it should stay under");
+    expect(ctx.commands[0]!.prompt).toContain("Delete what you no longer need");
+    expect(ctx.commands[0]!.prompt).toContain("a scratch folder left untouched for a week is still removed");
+    await ctx.endRun(ctx.commands[0]!.runId);
+    await flush();
+    // A ticket under the ceiling is told nothing.
+    const small = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Typo fix", assigneeAgentId: ctx.ceo.id })).json() as { id: string };
+    await report(small.id, 1024 ** 3);
+    await ctx.tick();
+    const second = ctx.commands.find((c) => c.workspace?.ticketId === small.id)!;
+    expect(second.prompt).not.toContain("Your kept scratch");
+    await ctx.endRun(second.runId);
+    await flush();
+    // A report more than three days old says nothing about the folder now.
+    const stale = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Old figures", assigneeAgentId: ctx.ceo.id })).json() as { id: string };
+    await report(stale.id, 6 * 1024 ** 3, new Date(Date.now() - 4 * 86_400_000));
+    await ctx.tick();
+    expect(ctx.commands.find((c) => c.workspace?.ticketId === stale.id)!.prompt).not.toContain("Your kept scratch");
+  });
+
+  // BOS-4051: a run with no ticket keeps its scratch in its agent's own folder, so that agent is told when it is over the ceiling.
+  it("tells a run with no ticket that its agent's own scratch folder is over the ceiling", async () => {
+    ctx = await setup();
+    await ctx.db.update(runners).set({ diskScratch: [{ ticketId: ctx.ceo.id, bytes: 6 * 1024 ** 3 }], diskCheckedAt: new Date() }).where(eq(runners.companyId, ctx.company.id));
+    await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "woken by owner" });
+    await ctx.scheduler.tick();
+    expect(ctx.commands[0]!.scratchId).toBe(ctx.ceo.id);
+    expect(ctx.commands[0]!.prompt).toContain("Your kept scratch for your runs with no ticket (BOSSMAN_SCRATCH) was 6.0 GiB");
+  });
+
   it("records a run's tokens and says how it's paid for, so subscriptions show tokens (R67)", async () => {
     ctx = await setup();
     const source = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };

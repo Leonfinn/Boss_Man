@@ -126,9 +126,10 @@ describe("do-nothing sed -i (BOS-680)", () => {
   it("reads sed -i on /dev/null or with no file as changing nothing", () => {
     expect(explainCommand("sed -i 's/a/b/' /dev/null; git status").effect).toBe("reads");
     expect(explainCommand("sed -i 's/a/b/'").effect).toBe("reads");
+    expect(explainCommand("sed -i -es/a/b/ /dev/null").effect).toBe("reads");
   });
   it("keeps the edit for w/e scripts, -f and real files", () => {
-    for (const c of ["sed -i 's/a/b/w out' /dev/null", "sed -i 's/a/b/e' /dev/null", "sed -i -f s.sed /dev/null", "sed -i 's/a/b/' /dev/null x.txt", "sed -i 's/a/b/' x.txt"]) expect(explainCommand(c).effect).toBe("changes");
+    for (const c of ["sed -i 's/a/b/w out' /dev/null", "sed -i 's/a/b/e' /dev/null", "sed -i 'eid' /dev/null", "sed -i -es/a/b/e# /dev/null", "sed -i -f s.sed /dev/null", "sed -i 's/a/b/' /dev/null x.txt", "sed -i 's/a/b/' x.txt"]) expect(explainCommand(c).effect).toBe("changes");
   });
 });
 
@@ -413,5 +414,23 @@ describe("round-5 regression pins (BOS-153)", () => {
     expect(explainCommand("find /tmp/x -delete").scratch).toBeUndefined();
     expect(explainCommand("shred /tmp/a").scratch).toBeUndefined();
     expect(explainCommand("rm -rf /tmp/a").scratch?.note).toMatch(/^Works only in a temporary folder/);
+  });
+});
+
+describe("delete-word pattern on one long word with no spaces (BOS-4620)", () => {
+  // An optional path prefix (`(?:\S*\/)?`) in front of rm/unlink/rmdir rescans the word from every start position: seconds of
+  // CPU here, against milliseconds for the linear pattern. CPU time, best of three, so a busy machine doesn't count against it.
+  const LIMIT_MS = 1_000;
+  it("judges a 100,000-character inline script in under a second of CPU", () => {
+    const command = `node -e '${`writeFileSync("/tmp/x",/[);`.repeat(3_704)}'`;
+    expect(command.length).toBeGreaterThanOrEqual(100_000);
+    let cpuMs = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const start = process.cpuUsage();
+      evaluatePermission({ title: command, kind: "execute", rawInput: { command } }, []);
+      const used = process.cpuUsage(start);
+      cpuMs = Math.min(cpuMs, (used.user + used.system) / 1000);
+    }
+    expect(cpuMs, `${Math.round(cpuMs)} ms CPU`).toBeLessThan(LIMIT_MS);
   });
 });

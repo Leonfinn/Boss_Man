@@ -37,7 +37,7 @@ FAKE
 chmod +x "$T/bin/docker"
 # The host has no node (TrueNAS): a node on the PATH would hide a script that parses on the host.
 printf '#!/bin/sh\necho "node: command not found" >&2\nexit 127\n' >"$T/bin/node"; chmod +x "$T/bin/node"
-cp "$here/rebuild-live.sh" "$here/prune-build-cache.sh" "$here/prune-images.sh" "$T/repo/scripts/"
+cp "$here/rebuild-live.sh" "$here/prune-build-cache.sh" "$here/prune-images.sh" "$here/prune-backups.sh" "$T/repo/scripts/"
 (cd "$T/repo" && git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m x)
 git -C "$T/repo" rev-parse HEAD >"$T/commit"
 printf '(active) {\n\treverse_proxy server-green:{args[0]} {\n\t}\n}\n' >"$T/deployer/proxy/active.caddy"
@@ -67,12 +67,21 @@ grep -q "server-green is in charge at" "$T/out" || fail "didn't confirm the new 
 grep -q "Rebuilding the live copy of the server, green," "$T/out" || fail "didn't say which copy it rebuilds"
 [[ $(find "$T/backups" -name 'rebuild-*.sql.gz' | wc -l) == 1 ]] || fail "no backup kept"
 [[ $(stat -c %a "$(find "$T/backups" -name 'rebuild-*.sql.gz')") == 600 ]] || fail "the backup is not owner-only"
-# Retention: only rebuild-* backups are pruned, newest 14 kept.
+# Retention (BOS-4053): without a fresh daily backup (<24h), nothing is deleted; with one, rebuild-* older than 7d
+# are removed when a newer dump exists, recent rebuild-* are capped at 14, and bossman-keep stays.
 for i in $(seq 1 20); do touch -d "2020-01-$(printf %02d "$i")" "$T/backups/rebuild-old-$i.sql.gz"; done
 touch "$T/backups/bossman-keep.sql.gz"
-run || fail "a rebuild with old backups failed"
-[[ $(find "$T/backups" -name 'rebuild-*.sql.gz' | wc -l) == 14 ]] || fail "backups were not pruned to 14"
-[[ -e $T/backups/bossman-keep.sql.gz ]] || fail "pruned a backup that is not a rebuild one"
+run || fail "a rebuild with old backups (no daily) failed"
+[[ $(find "$T/backups" -maxdepth 1 -name 'rebuild-*.sql.gz' | wc -l) == 21 ]] || fail "deleted backups with no fresh daily backup"
+mkdir -p "$T/backups/daily"
+touch -d '1 hour ago' "$T/backups/daily/daily-fresh.sql.gz"
+run || fail "a rebuild with old backups and fresh daily failed"
+[[ $(find "$T/backups" -maxdepth 1 -name 'rebuild-*.sql.gz' | wc -l) == 1 ]] || fail "old rebuild-* backups (>7d) were not pruned"
+[[ -e $T/backups/bossman-keep.sql.gz ]] || fail "pruned the newest bossman backup"
+# Recent rebuild-* (within 7d) are capped at 14.
+for i in $(seq 1 16); do touch -d "$((i + 1)) hours ago" "$T/backups/rebuild-recent-$(printf %02d "$i").sql.gz"; done
+run || fail "a rebuild with recent backups failed"
+[[ $(find "$T/backups" -maxdepth 1 -name 'rebuild-*.sql.gz' | wc -l) == 14 ]] || fail "recent rebuild-* backups were not capped at 14"
 
 # A failed build stops before anything restarts.
 BUILD_RC=1 run && fail "a failed build reported success"
