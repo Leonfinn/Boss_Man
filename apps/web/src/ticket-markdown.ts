@@ -1,6 +1,6 @@
 // "Download" on the ticket page (BOS-2314): the whole ticket as one Markdown file the owner can keep or share.
 // Kept apart from Ticket.tsx and Chat.tsx so the Markdown is testable without rendering the page.
-import { isAfterMerge, readVerdicts, stateWords, systemAuthor, type Criterion } from "@boss-man/shared";
+import { isAfterMerge, readVerdicts, ticketStage, systemAuthor, type Criterion } from "@boss-man/shared";
 import { api } from "./api";
 
 export type ExportMessage = { id: string; author: "owner" | "agent" | "system"; agent: string | null; text: string; delivery: string | null; createdAt: string };
@@ -17,6 +17,9 @@ export type ExportTicket = {
   body: string | null;
   acceptanceCriteria: Criterion[];
   stateNote: string | null;
+  /** BOS-3711: the server's lane facts, so a task waiting on the owner reads "Waiting for you" in the download too. */
+  reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null;
+  waitingOnOwner?: boolean;
 };
 
 const VERDICT: Record<string, string> = { pass: "pass", fail: "fail", none: "not reported" };
@@ -43,7 +46,7 @@ function who(m: ExportMessage): string {
 
 /** The ticket as Markdown: heading, facts, description, criteria with verdicts, state note, then the conversation oldest first. */
 export function ticketMarkdown(t: ExportTicket, messages: ExportMessage[], feature: string | null): string {
-  const state = stateWords(t.systemState, t.outcome);
+  const state = ticketStage({ systemState: t.systemState, outcome: t.outcome, reviewStage: t.reviewStage ?? null, waitingOnOwner: t.waitingOnOwner ?? false }).words;
   const out: string[] = [`# ${t.ref ? `${t.ref}: ` : ""}${t.title}`, ""];
   out.push(`- State: ${state}`, `- Assignee: ${t.assignee ?? "nobody"}`, `- Risk: ${t.risk ?? "not rated"}`, `- Size: ${t.size ?? "not sized"}`, `- Feature: ${feature ?? "none"}`, "");
   out.push("## Description", "", t.body?.trim() || "_No description._", "");

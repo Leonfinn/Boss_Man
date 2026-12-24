@@ -5,10 +5,10 @@
 // neither has to pass state through the shell.
 import { Search } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { stateWords } from "@boss-man/shared";
+import { ticketStage } from "@boss-man/shared";
 import { api } from "../api";
 
-export type SearchHit = { id: string; title: string; snippet: string; link: string; ref?: string | null; exact?: boolean; who?: string; at?: string; state?: string; outcome?: string | null };
+export type SearchHit = { id: string; title: string; snippet: string; link: string; ref?: string | null; exact?: boolean; who?: string; at?: string; state?: string; outcome?: string | null; reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean };
 export type SearchResults = { q: string; tickets: SearchHit[]; wiki: SearchHit[]; chats: SearchHit[]; features?: SearchHit[]; decisions?: SearchHit[]; runs?: SearchHit[]; agents?: SearchHit[]; skills?: SearchHit[]; feedback?: SearchHit[]; counts?: Partial<Record<SearchKind, number>> };
 export type SearchKind = (typeof GROUPS)[number]["key"];
 /** The box's name, on the sidebar button and the input alike. */
@@ -85,15 +85,17 @@ export function clearRecent(): void {
 }
 const hitsOf = (r: SearchResults, key: (typeof GROUPS)[number]["key"]) => r[key] ?? [];
 
-// (BOS-2477) A ticket hit's state, in the ticket page's words and colours (stateWords from shared; Ticket.tsx STATE_TONE).
+// (BOS-2477) A ticket hit's state, in the ticket page's words and colours (ticketStage from shared; Ticket.tsx STATE_TONE).
 const STATE_TONE: Record<string, string> = { backlog: "", ready: "amber", in_progress: "blue", blocked: "red", review: "purple", done: "green" };
 /** The tag's word: from the one shared function (BOS-3711), so a done ticket that was cancelled reads "Cancelled". */
-export const ticketStateWord = (state: string, outcome?: string | null) => stateWords(state, outcome);
+export const ticketStateWord = (state: string, outcome?: string | null, reviewStage?: SearchHit["reviewStage"], waitingOnOwner?: boolean) =>
+  ticketStage({ systemState: state, outcome, reviewStage: reviewStage ?? null, waitingOnOwner }).words;
 /** The small state tag at the start of a ticket hit's title line (first, as a long title is cut with "…" at the end); nothing for other kinds, or from a server that sends no state. */
 export function HitState({ hit }: { hit: SearchHit }) {
   if (!hit.state) return null;
   const cancelled = hit.state === "done" && hit.outcome === "cancelled";
-  return <span className={`tag search-state ${cancelled ? "" : (STATE_TONE[hit.state] ?? "")}`}>{ticketStateWord(hit.state, hit.outcome)}</span>;
+  const stage = ticketStage({ systemState: hit.state, outcome: hit.outcome, reviewStage: hit.reviewStage ?? null, waitingOnOwner: hit.waitingOnOwner });
+  return <span className={`tag search-state ${stage.stage === "waiting_for_you" ? "amber" : cancelled ? "" : (STATE_TONE[hit.state] ?? "")}`}>{stage.words}</span>;
 }
 /** When a decision was raised or a run started, short and in the owner's own time. */
 export const when = (iso: string) => new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, stateWords, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -2037,7 +2037,7 @@ const ANSWERED_KINDS: Array<[string, string, string]> = [
   ["rule_proposal", "Proposed rule", "proposed rules"],
 ];
 const kindPlural = (k: string) => ANSWERED_KINDS.find((x) => x[0] === k)?.[2] ?? k.replace(/_/g, " ") + " cards";
-const outcomeText = (i: AnsweredItem) => (i.outcome === "merged" ? "The ticket merged." : i.outcome === "closed" ? "The ticket was closed without a merge." : i.outcome === "open" ? `The ticket is still open${i.state ? ` (${i.state.replace(/_/g, " ")})` : ""}.` : null);
+const outcomeText = (i: AnsweredItem) => (i.outcome === "merged" ? "The ticket merged." : i.outcome === "closed" ? "The ticket was closed without a merge." : i.outcome === "open" ? `The ticket is still open${i.state ? ` (${stateWords(i.state)})` : ""}.` : null);
 
 const answeredBy = (i: AnsweredItem) => (i.by === "owner" ? "You" : i.by === "ceo" ? i.byName ?? "The CEO" : i.by === "auto" ? "Automatically" : "Withdrawn by the team");
 const answeredWhen = (iso: string) => new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });

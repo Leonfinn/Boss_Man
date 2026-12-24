@@ -11,6 +11,7 @@ import { z } from "zod";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, features, feedbackNotes, ownerChatMessages, runs, skills, tickets, wikiPages } from "../db/schema.js";
 import { liveWikiPage } from "../services/wiki.js";
+import { ticketLaneFacts } from "../services/ticket-lane.js";
 
 /** At most this many results per group in the box. */
 export const SEARCH_GROUP_MAX = 8;
@@ -40,7 +41,7 @@ const GROUP_MAX: Record<SearchKind, number> = { tickets: SEARCH_GROUP_MAX, wiki:
 export type SearchOptions = { kind?: SearchKind; offset?: number; limit?: number; since?: Date; open?: boolean };
 
 /** `state` and `outcome` (BOS-2477) are a ticket's only: its board state, and how a done one ended ("cancelled"). */
-export type SearchHit = { id: string; title: string; snippet: string; link: string; ref?: string | null; exact?: boolean; who?: string; at?: string; state?: string; outcome?: string | null };
+export type SearchHit = { id: string; title: string; snippet: string; link: string; ref?: string | null; exact?: boolean; who?: string; at?: string; state?: string; outcome?: string | null; /** BOS-3711: the ticket's lane facts, so a waiting-on-owner hit reads like the Board. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean };
 /** `counts` is every match of each kind (with `since` applied), not just the ones returned. */
 export type SearchResults = { q: string; tickets: SearchHit[]; wiki: SearchHit[]; chats: SearchHit[]; features: SearchHit[]; decisions: SearchHit[]; runs: SearchHit[]; agents: SearchHit[]; skills: SearchHit[]; feedback: SearchHit[]; counts: Record<SearchKind, number> };
 
@@ -116,7 +117,7 @@ export async function search(db: Db, companyId: string, rawQ: string, opts: Sear
   const shown = (k: SearchKind) => !opts.kind || k === opts.kind;
   const total = sql<number>`count(*) over()`.mapWith(Number);
 
-  const ticketCols = { id: tickets.id, title: tickets.title, number: tickets.number, state: tickets.systemState, outcome: tickets.outcome, body: around(tickets.body, q), titleHit: sql<boolean>`${tickets.title} ilike ${like}` };
+  const ticketCols = { id: tickets.id, title: tickets.title, number: tickets.number, state: tickets.systemState, outcome: tickets.outcome, body: around(tickets.body, q), titleHit: sql<boolean>`${tickets.title} ilike ${like}`, companyId: tickets.companyId, projectId: tickets.projectId, risk: tickets.risk, checkHoldAt: tickets.checkHoldAt, reviewHeldAt: tickets.reviewHeldAt, pullRequestUrl: tickets.pullRequestUrl };
   // (BOS-2477) "Open tickets only" leaves out done ones, the exact reference too, so the count matches the list.
   const openOnly = opts.open ? ne(tickets.systemState, "done") : undefined;
   const [top] =
@@ -230,9 +231,16 @@ export async function search(db: Db, companyId: string, rawQ: string, opts: Sear
   // Rows read only for their count are not shown.
   const only = <T,>(k: SearchKind, rows: T[]): T[] => (shown(k) ? rows : []);
 
+  // BOS-3711: the same lane facts as the Board, so a search hit waiting on the owner reads "Waiting for you" here too.
+  const hitRows = [...(top && tp.offset === 0 ? [top] : []), ...ticketRows];
+  const lanes = await ticketLaneFacts(
+    db,
+    hitRows.map((t) => ({ id: t.id, systemState: t.state, checkHoldAt: t.checkHoldAt, reviewHeldAt: t.reviewHeldAt, pullRequestUrl: t.pullRequestUrl, companyId: t.companyId, projectId: t.projectId, risk: t.risk })),
+  );
   const ticketHit = (t: NonNullable<typeof top>, isExact: boolean): SearchHit => {
     const ref = ticketRef(company.prefix, t.number);
-    return { id: t.id, title: t.title, ref, snippet: t.titleHit || !t.body ? "" : snippetOf(t.body, q), link: `tickets/${t.id}`, state: t.state, outcome: t.state === "done" ? t.outcome : null, ...(isExact ? { exact: true } : {}) };
+    const lane = lanes.get(t.id);
+    return { id: t.id, title: t.title, ref, snippet: t.titleHit || !t.body ? "" : snippetOf(t.body, q), link: `tickets/${t.id}`, state: t.state, outcome: t.state === "done" ? t.outcome : null, ...(lane ? { reviewStage: lane.reviewStage, waitingOnOwner: lane.waitingOnOwner } : {}), ...(isExact ? { exact: true } : {}) };
   };
   return {
     q,

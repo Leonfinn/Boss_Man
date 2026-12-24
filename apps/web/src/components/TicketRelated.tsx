@@ -1,4 +1,4 @@
-import { stateWords } from "@boss-man/shared";
+import { ticketStage } from "@boss-man/shared";
 import { useState } from "react";
 import { api, FEATURE_STATUS_LABEL, type FeatureStatus, type RelatedTicket, type TicketRelated as Related } from "../api";
 import { usePoll } from "../hooks";
@@ -10,13 +10,14 @@ const SHOWN = 5;
 const openFirst = (rows: RelatedTicket[]) => [...rows.filter((r) => r.state !== "done"), ...rows.filter((r) => r.state === "done")];
 
 function Row({ t }: { t: RelatedTicket }) {
+  const stage = ticketStage({ systemState: t.state, outcome: t.cancelled ? "cancelled" : null, reviewStage: t.reviewStage ?? null, waitingOnOwner: t.waitingOnOwner });
   return (
     <li className="related-row">
       <a href={`#/tickets/${t.id}`} title={t.until ? `${t.title} (waits until ${t.until})` : t.title}>
         {t.ref ? <strong>{t.ref}</strong> : null}
         <span className="related-title">{t.title}</span>
       </a>
-      <span className={`tag ${t.cancelled ? "" : (STATE_TONE[t.state] ?? "")}`}>{stateWords(t.state, t.cancelled ? "cancelled" : null)}</span>
+      <span className={`tag ${stage.stage === "waiting_for_you" ? "amber" : t.cancelled ? "" : (STATE_TONE[t.state] ?? "")}`}>{stage.words}</span>
       {/* BOS-4009: as a shrinking .muted span the until wording broke one letter per line. "until merged" is the default
           (BOS-3480) and lives in the hover title; only the rarer "until done" earns a fixed tag after the chip. */}
       {t.until === "done" && <span className="related-until">until done</span>}

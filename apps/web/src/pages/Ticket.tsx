@@ -850,15 +850,14 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const prefix = t.ref?.replace(/-[0-9]+$/, "") ?? null;
   // BOS-3157: a card still open on the ticket is the owner's to answer, so the top line names it instead of saying nothing is needed.
   const openCard = (links.data?.waitsOn ?? []).find((w) => w.kind === "decision" && w.open);
-  // BOS-3711: the ticket's stage in the owner's words, from the one shared function, so the properties tag agrees with the
-  // Board and the Dashboard. The page's own facts stand in for the board card's reviewStage/waitingOnOwner (the detail
-  // payload has neither): an owed sign-off or an open card is the owner's turn; a held, approved or checking ticket names
-  // its review sub-stage. Every other stored state reads through stateWords.
+  // BOS-3711: the ticket's stage in the owner's words, from the one shared function. The server sends the same lane facts
+  // the Board and the Dashboard use (reviewStage, waitingOnOwner), so the page cannot follow a different rule: a review
+  // with no reviewer is the owner's, a CEO-tier card is not, and signed-off merging/held work keeps its sub-stage.
   const pageStage = ticketStage({
     systemState: t.systemState,
     outcome: t.outcome,
-    waitingOnOwner: t.systemState !== "done" && (t.signoff === "waiting" || t.signoff === "missing" || !!openCard),
-    reviewStage: t.systemState === "review" ? (beingChecked ? "checking" : heldNotOwner ? "held" : approvedMerging ? "merging" : "awaiting_review") : null,
+    reviewStage: t.reviewStage ?? null,
+    waitingOnOwner: t.waitingOnOwner ?? false,
   });
   const wait = waitLine(
     t,
@@ -1346,7 +1345,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             <dd>
               <span className={`tag ${pageStage.stage === "waiting_for_you" ? "amber" : (t.systemState === "review" && (t.signoff === "waiting" || t.signoff === "missing") ? "amber" : (STATE_TONE[t.systemState] ?? ""))}`}>{pageStage.words}</span>
               {/* BOS-3742: the Status tag is where the owner first meets the stage word "In review" (and "Watching"), so it carries the owner terms list's plain meaning here. */}
-              {t.systemState === "review" && (
+              {pageStage.words === stateWords("review") && (
                 <small className="muted" data-testid="ticket-status-in-review-words" style={{ display: "block" }}>{reviewStageWords("review")}</small>
               )}
               {t.systemState === "watching" && (

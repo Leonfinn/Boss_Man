@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { stateWords } from "@boss-man/shared";
 import { api, FEATURE_STATUS_LABEL, type ScoredFeatures, type TicketDetail, type TicketLinks as Links } from "../api";
 import { usePoll } from "../hooks";
 import { short } from "../short-date";
@@ -120,7 +121,7 @@ export function TicketLinks({ t, onChanged, bare = false, links: given }: { t: T
                 .filter((c) => !taken.has(c.id))
                 .map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.project}: {c.title} ({c.state.replace(/_/g, " ")})
+                    {c.project}: {c.title} ({stateWords(c.state)})
                   </option>
                 ))}
             </select>

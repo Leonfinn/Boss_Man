@@ -554,7 +554,7 @@ function FeatureRow({ f, drivers, maxDemand, sub, hasSubfeatures, open, onToggle
             {f.tickets.items.map((t) => (
               <li key={t.id}>
                 <a href={`#/tickets/${t.id}`}>{t.title}</a>
-                <span className={`tag ${t.state === "done" ? "green" : t.state === "blocked" ? "amber" : ""}`}>{t.outcome === "cancelled" ? "cancelled" : t.state.replace(/_/g, " ")}</span>
+                <span className={`tag ${t.state === "done" ? "green" : t.state === "blocked" ? "amber" : ""}`}>{stateWords(t.state, t.outcome)}</span>
                 <span className="muted">{t.assignee ?? "unassigned"}</span>
               </li>
             ))}
@@ -631,7 +631,7 @@ function FeatureCard({ f, drivers, sub, hasSubfeatures, open, onToggle, onPatch 
             {f.tickets.items.map((t) => (
               <li key={t.id}>
                 <a href={`#/tickets/${t.id}`}>{t.title}</a>
-                <span className={`tag ${t.state === "done" ? "green" : t.state === "blocked" ? "amber" : ""}`}>{t.outcome === "cancelled" ? "cancelled" : t.state.replace(/_/g, " ")}</span>
+                <span className={`tag ${t.state === "done" ? "green" : t.state === "blocked" ? "amber" : ""}`}>{stateWords(t.state, t.outcome)}</span>
                 <span className="muted">{t.assignee ?? "unassigned"}</span>
               </li>
             ))}
@@ -1028,7 +1028,7 @@ export function TaskList({ tasks }: { tasks: FeatureTask[] }) {
           {shown.map((t) => (
             <li key={t.id}>
               <a href={`#/tickets/${t.id}`}>{t.title}</a>
-              <span className={`tag ${t.state === "done" ? "green" : ""}`}>{t.outcome === "cancelled" ? "cancelled" : t.state.replace(/_/g, " ")}</span>
+              <span className={`tag ${t.state === "done" ? "green" : ""}`}>{stateWords(t.state, t.outcome)}</span>
               <span className="muted">{t.assignee ?? "unassigned"}</span>
             </li>
           ))}
