@@ -50,9 +50,8 @@ const hiredCompany = {
 describe.skipIf(!can)("new-company first screen after Hire (BOS-4646)", () => {
   for (const s of SIZES) {
     it(`${s.name}: pressing Hire shows who was hired and not 'No projects yet'`, async () => {
-      const ctx = await browser!.newContext({ viewport: { width: s.width, height: s.height }, deviceScaleFactor: s.ratio, hasTouch: s.touch, isMobile: s.touch });
+      const page = await browser!.newPage({ viewport: { width: s.width, height: s.height }, deviceScaleFactor: s.ratio, hasTouch: s.touch, isMobile: s.touch });
       try {
-        const page = await ctx.newPage();
         let hired = false;
         await page.route("**/api/**", (route: any) => {
           const req = route.request();
@@ -89,7 +88,7 @@ describe.skipIf(!can)("new-company first screen after Hire (BOS-4646)", () => {
         expect(text).toContain("Hired ");
         expect(await page.getByRole("button", { name: "Continue to create your first project" }).isVisible()).toBe(true);
       } finally {
-        await ctx.close();
+        await page.close();
       }
     }, 60_000);
   }
