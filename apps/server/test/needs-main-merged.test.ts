@@ -294,9 +294,13 @@ describe("BOS-4542: a batch of slow releases is time-budgeted across sweep passe
     for (let i = 0; i < 40; i++) held.push(await heldInReview(a.id, `Slow hold ${i}`));
     await ctx.db.update(tickets).set({ mergeCommit: "abc1234", mergedAt: clock }).where(eq(tickets.id, a.id));
     const calls = new Map<string, number>();
+    const inFlight = new Set<Promise<unknown>>();
     const release = (id: string) => {
       calls.set(id, (calls.get(id) ?? 0) + 1);
-      return ctx.scheduler.releaseIfUnblocked(id);
+      const p = ctx.scheduler.releaseIfUnblocked(id);
+      inFlight.add(p);
+      void p.finally(() => inFlight.delete(p));
+      return p;
     };
     const remaining = async () =>
       (await ctx.db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.systemState, "review"), sql`${tickets.reviewHeldAt} is not null`))).length;
@@ -309,6 +313,8 @@ describe("BOS-4542: a batch of slow releases is time-budgeted across sweep passe
       const out = await settleHeldBeforeReview(ctx.db, release, () => new Date(), { waitMs: 120 });
       expect(Date.now() - started).toBeLessThan(LIMIT_MS);
       released += out.released;
+      // Releases left "running" when a pass hits its wait finish in the background; wait for them before counting this pass.
+      await Promise.all([...inFlight]);
       const left = await remaining();
       stalled = left === lastRemaining ? stalled + 1 : 0;
       lastRemaining = left;
