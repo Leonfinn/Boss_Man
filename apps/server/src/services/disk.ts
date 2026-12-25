@@ -2,14 +2,21 @@
 // clean-up pass. Worktrees of tickets that have been done for a while, or that no longer
 // exist, are released (uncommitted work is kept as a patch and the branch stays), and the
 // owner hears once a day while a company is over its disk cap.
-import { and, eq, inArray } from "drizzle-orm";
-import { OPENCODE_DB_MAX_BYTES, type DiskReport, type RunnerCommand } from "@boss-man/shared";
+import { and, eq, inArray, isNull, like } from "drizzle-orm";
+import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, runners, settings, tickets } from "../db/schema.js";
-import { dataHealthService, type DockerDf } from "./data-health.js";
+import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
+import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
+import { closeClearedCard } from "./card-validity.js";
+import { dataHealthService, scratchNames, type BackupsReport, type DockerDf } from "./data-health.js";
 
-export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number };
-export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3 };
+/**
+ * BOS-3938: `releaseMerged` frees a merged ticket's working copy once nothing has touched the ticket for `mergedGraceMs`
+ * (the copy is made again from its kept branch if the ticket is woken; its scratch folder stays). Off with
+ * BOSSMAN_RELEASE_MERGED_WORKSPACES=0 (docs/29-tune-and-troubleshoot.md).
+ */
+export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number; releaseMerged: boolean; mergedGraceMs: number };
+export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, releaseMerged: true, mergedGraceMs: 6 * 3_600_000 };
 
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -25,33 +32,51 @@ function pruneFailureStep(lastFailure: string | undefined): OpencodePruneFailure
   return "unknown";
 }
 
-export function diskService(db: Db, deps: { send: (runnerId: string, command: RunnerCommand) => boolean; limits?: Partial<DiskLimits>; now?: () => Date; dockerDf?: () => Promise<DockerDf | null> }) {
+export function diskService(db: Db, deps: { send: (runnerId: string, command: RunnerCommand) => boolean; limits?: Partial<DiskLimits>; now?: () => Date; dockerDf?: () => Promise<DockerDf | null>; backupsReport?: () => Promise<BackupsReport | null> }) {
   const limits = { ...DEFAULT_DISK_LIMITS, ...deps.limits };
   const now = deps.now ?? (() => new Date());
-  const health = dataHealthService(db, { now, dockerDf: deps.dockerDf });
+  const health = dataHealthService(db, { now, dockerDf: deps.dockerDf, backupsReport: deps.backupsReport });
 
   return {
     limits,
 
     async onReport(runner: { id: string; companyId: string }, report: DiskReport, at: Date) {
-      // BOS-3455: the folder sizes ride on only some reports; a report without them keeps the last ones.
-      const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders } : undefined;
-      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders }).where(eq(runners.id, runner.id));
+      // BOS-3455, BOS-3475: the folder sizes ride on only some reports; a report without them keeps the last ones.
+      // The summary is said on the Runner working data line, so it counts only agents' own databases (in their homes there);
+      // the runner's own database (agentId null) is in the OpenCode run history folder.
+      const agentDatabases = (report.opencodeDatabases ?? []).filter((d) => d.agentId !== null);
+      const opencodeSummary = agentDatabases.length ? summariseOpencodeDatabases(agentDatabases) : undefined;
+      const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders, ...(opencodeSummary ? { opencodeDatabases: opencodeSummary } : {}) } : undefined;
+      // BOS-4051: each ticket's kept scratch size, so a run on a ticket over the ceiling is told how big its folder is. A report
+      // from an older runner has none and keeps the last ones.
+      const diskScratch = report.scratch ? report.scratch.map((s) => ({ ticketId: s.ticketId, bytes: s.bytes })) : undefined;
+      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders, ...(diskScratch ? { diskScratch } : {}) }).where(eq(runners.id, runner.id));
 
       // Release worktrees whose ticket is long done, or gone.
       const ids = report.tickets.map((t) => t.ticketId);
       const known = ids.length
-        ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt }).from(tickets).where(inArray(tickets.id, ids))
+        ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt, mergedAt: tickets.mergedAt }).from(tickets).where(inArray(tickets.id, ids))
         : [];
       const byId = new Map(known.map((t) => [t.id, t]));
       const cutoff = now().getTime() - limits.retentionDays * 86_400_000;
+      const mergedCutoff = now().getTime() - limits.mergedGraceMs;
+      // BOS-3938: tickets with a run still going keep their copy, whatever else is true of them. Only a runner that sends
+      // storeBytes (built with BOS-3938) honours keepScratch; an older one would drop a quiet ticket's scratch during the
+      // release itself, so a report without it frees no merged copy.
+      const runnerKeepsScratch = report.storeBytes !== undefined;
+      const mergedIds = limits.releaseMerged && runnerKeepsScratch ? known.filter((t) => t.companyId === runner.companyId && t.mergedAt && t.mergedAt.getTime() < mergedCutoff && t.lastActivityAt.getTime() < mergedCutoff && (t.state === "done" || t.state === "watching")).map((t) => t.id) : [];
+      const busy = mergedIds.length ? new Set((await db.select({ ticketId: runs.ticketId }).from(runs).where(and(inArray(runs.ticketId, mergedIds), isNull(runs.endedAt)))).map((r) => r.ticketId)) : new Set<string | null>();
+      const mergedFree = new Set(mergedIds.filter((id) => !busy.has(id)));
       const released: string[] = [];
       for (const w of report.tickets) {
         const t = byId.get(w.ticketId);
         // A ticket of another company is never touched: the report doesn't get to choose.
         if (t && t.companyId !== runner.companyId) continue;
-        if (t && !(t.state === "done" && t.lastActivityAt.getTime() < cutoff)) continue;
-        if (deps.send(runner.id, { type: "workspace.release", projectId: w.projectId, ticketId: w.ticketId })) released.push(w.ticketId);
+        const long = t && t.state === "done" && t.lastActivityAt.getTime() < cutoff;
+        if (t && !long && !mergedFree.has(w.ticketId)) continue;
+        // A ticket that is only merged (not done a week) keeps its scratch for its watch; a long-done or unknown ticket does not.
+        const keepScratch = !!t && !long;
+        if (deps.send(runner.id, { type: "workspace.release", projectId: w.projectId, ticketId: w.ticketId, ...(keepScratch ? { keepScratch: true } : {}) })) released.push(w.ticketId);
       }
 
       const [company] = await db.select({ name: companies.name, cap: companies.diskCapBytes }).from(companies).where(eq(companies.id, runner.companyId));
@@ -72,8 +97,9 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             question:
               `${company.name}'s workspaces use ${gb(report.usedBytes)}, over its ${gb(cap)} disk cap.` +
               (named.length ? ` The biggest ticket workspaces are ${named.join(", ")}.` : "") +
+              (report.storeOnOtherDisk ? ` The shared package store is on a different disk from the ticket workspaces, so each workspace holds its own full copy of its packages (about 1 GB); keeping the store on the workspaces disk shrinks every one.` : "") +
               ` This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current ${gb(cap)}; it takes effect at the next hourly clean-up.` +
-              ` Otherwise, finish or cancel tickets; the working files of tickets done more than ${limits.retentionDays} days ago are removed automatically.`,
+              ` Otherwise, finish or cancel tickets; the working files of tickets done more than ${limits.retentionDays} days ago${limits.releaseMerged ? ", and of tickets whose work has merged and gone quiet," : ""} are removed automatically.`,
             options: ["Got it"],
             recommendedOption: "Got it",
             // Once a day at most.
@@ -84,11 +110,57 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
           .returning({ id: decisions.id });
         alerted = rows.length > 0;
       }
+      // BOS-4051: all of this runner's kept scratch together over the ceiling raises the disk alert card naming the two biggest
+      // folders, once a day and never beside one still open. Nothing is deleted for it: a live ticket's proofs live in its scratch,
+      // and the agent is told its own folder is over the per-ticket ceiling (the report last sent is kept on the runner for that).
+      let scratchAlerted = false;
+      const scratchTotal = diskScratch ? diskScratch.reduce((a, s) => a + s.bytes, 0) : 0;
+      const scratchCardOpen = async () =>
+        (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.status, "open"), like(decisions.dedupeKey, `scratch:${runner.companyId}:%`))).limit(1)).length > 0;
+      if (company && diskScratch && scratchTotal > SCRATCH_TOTAL_CEILING_BYTES && !(await scratchCardOpen())) {
+        const biggest = [...diskScratch].filter((s) => s.bytes > 0).sort((a, b) => b.bytes - a.bytes).slice(0, 2);
+        const named = await scratchNames(db, biggest.map((b) => b.ticketId));
+        const names = biggest.map((b) => {
+          const who = named.get(b.ticketId);
+          return `${who?.isTicket ? `"${who.name}"` : (who?.name ?? b.ticketId)} (${gb(b.bytes)})`;
+        });
+        const rows = await db
+          .insert(decisions)
+          .values({
+            companyId: runner.companyId,
+            kind: "question",
+            question:
+              `Kept working files (proofs and check logs) on the runner take ${gb(scratchTotal)}, and should stay under ${gb(SCRATCH_TOTAL_CEILING_BYTES)}.` +
+              (names.length ? ` The biggest belong to ${names.join(" and ")}.` : "") +
+              ` When one folder is over ${gb(SCRATCH_TICKET_CEILING_BYTES)}, the agent working in it is asked on its next run to delete what it no longer needs.` +
+              ` A closed ticket's kept files are removed by themselves a few hours after its work is released, and any kept files are removed after a week without a change.` +
+              ` To free space sooner, finish or cancel tickets; the files of tickets done more than ${limits.retentionDays} days ago are removed automatically.`,
+            options: ["Got it"],
+            recommendedOption: "Got it",
+            // Once a day at most.
+            dedupeKey: `scratch:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
+            context: { type: "question" },
+          })
+          .onConflictDoNothing()
+          .returning({ id: decisions.id });
+        scratchAlerted = rows.length > 0;
+      }
       // BOS-2182: the host's disk, not the cap. Warn below 10% free or 5 GB (the runner's own levels, via env), once a day.
       let lowSpaceAlerted = false;
       if (company && report.freeBytes !== undefined && report.totalBytes !== undefined && report.totalBytes > 0) {
         const warnAt = Math.max(report.totalBytes * limits.warnPercent, limits.warnBytes);
+        // BOS-4788: one key per runner, not per day, so space that is freed and runs out again the same day is news.
+        const low = `diskfree:${runner.companyId}:${runner.id}`;
+        // Runs being held is worse news than low space, so an open "low" card must not swallow it.
+        const held = `${low}:held`;
+        const key = report.holding ? held : low;
+        // A margin above the level, so free space hovering on it doesn't raise a card each time it crosses.
+        if (report.freeBytes >= warnAt * 1.1) {
+          await closeClearedCard(db, low, "the runner's disk has space again", { now });
+          await closeClearedCard(db, held, "the runner's disk has space again", { now });
+        }
         if (report.freeBytes < warnAt) {
+          await releaseAnsweredKey(db, key, REPEAT_AFTER_MS, at);
           const users: { label: string; bytes: number }[] = [
             ...report.tickets.map((t) => ({ label: `ticket workspace ${t.ticketId.slice(0, 8)}`, bytes: t.bytes })),
             ...report.repos.map((r) => ({ label: `shared repo ${r.projectId.slice(0, 8)}`, bytes: r.bytes })),
@@ -109,7 +181,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 ` Free space on the host's disk (old Docker images, logs or other files) and it recovers with nothing to press.`,
               options: ["Got it"],
               recommendedOption: "Got it",
-              dedupeKey: `diskfree:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
+              dedupeKey: key,
               context: { type: "question" },
             })
             .onConflictDoNothing()
@@ -205,7 +277,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       }
       // BOS-2380: the server's own disk and database size ride on this hourly pass; one notice a day, and a failure here never fails the report.
       await health.checkWarnings().catch((err) => console.error("[data-health] check failed:", err instanceof Error ? err.message : err));
-      return { released, alerted, capBytes: cap, lowSpaceAlerted, opencodeOverCapAlerted, opencodePruneFailAlerted };
+      return { released, alerted, capBytes: cap, lowSpaceAlerted, scratchAlerted, opencodeOverCapAlerted, opencodePruneFailAlerted };
     },
   };
 }

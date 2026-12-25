@@ -8,7 +8,7 @@
 // and pins the card's text with decision_rev (rule 5). A tap claims it, answers with the stored option
 // and finishes or releases it (rule 6), and every tap on a real token gets a reply push (rule 4).
 import { createHash, randomBytes } from "node:crypto";
-import { optionNeeds, type OptionNeedFlags } from "@boss-man/shared";
+import { optionNeeds, recommendedWhyLine, type OptionNeedFlags } from "@boss-man/shared";
 import { and, count, eq, gt, isNull, lt, lte, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { approveTokens, decisions, owners, phoneActionHits, ticketDependencies } from "../db/schema.js";
@@ -53,6 +53,8 @@ export function cleanSummary(s: string): string | null {
 type Decision = typeof decisions.$inferSelect;
 type Ctx = Record<string, unknown>;
 const ctxOf = (d: Decision): Ctx => (d.context && typeof d.context === "object" && !Array.isArray(d.context) ? (d.context as Ctx) : {});
+/** BOS-3849: "Why: …" for the card's recommended answer, the same words the Decisions page and the Dashboard show; null when it has none. */
+const whyLineOf = (d: Decision) => recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
 const summaryOf = (d: Decision) => {
   const s = ctxOf(d).approveSummary;
   return typeof s === "string" ? s : null;
@@ -87,14 +89,17 @@ export function approveGate(s: NotifySettings, ntfyToken: string | null): { on: 
  * Rule 1, a fail-closed allowlist: only an agent's own plain question, with no ticket, steps, to-do,
  * "still needed", advice or alert ladder, 2-4 options including the recommended one, and an
  * approveSummary. Anything else, including kinds and types added later, is not eligible. Two checks go
- * beyond the spec: it must be the owner's own card (not the CEO's or a plan approver's), and not marked
- * possibly out of date by something the owner did (BOS-123).
+ * beyond the spec: it must be the owner's own card (not the CEO's or a plan approver's), and not a
+ * go-live card (BOS-3682).
  */
 export function phoneApprovable(d: Decision, isBlocker: boolean): boolean {
   const ctx = ctxOf(d);
   if (d.kind !== "question" || ctx.type !== "question") return false;
   if (RULE1_KEYS.some((k) => Object.hasOwn(ctx, k))) return false;
   if (isBlocker) return false;
+  // BOS-3682: a go-live card shows the security alerts open right now (BOS-2085), and a push can't: one may open after it
+  // was sent. So it is answered on the card. Read here, not in RULE1_KEYS, so the card hash of every other card stays the same.
+  if (ctx.goLive === true) return false;
   if (!d.raisedByAgentId) return false;
   const options = d.options;
   if (!Array.isArray(options) || options.length < 2 || options.length > 4 || !options.every((o) => typeof o === "string")) return false;
@@ -105,7 +110,7 @@ export function phoneApprovable(d: Decision, isBlocker: boolean): boolean {
   if (optionNeeds(d.recommendedOption, ctx as OptionNeedFlags)) return false;
   const summary = summaryOf(d);
   if (!summary || cleanSummary(summary) !== summary || summary.length > SUMMARY_MAX) return false;
-  if (d.status !== "open" || d.tier !== "owner" || d.forAgentId || (d.staleAt && d.recheckStage !== "lapsed")) return false;
+  if (d.status !== "open" || d.tier !== "owner" || d.forAgentId) return false;
   return true;
 }
 
@@ -128,7 +133,10 @@ function canonical(v: unknown): string {
  */
 export function decisionRev(d: Decision): string {
   const ctx = ctxOf(d);
-  const fields = [d.question, d.options, d.recommendedOption, summaryOf(d), d.kind, ctx.type ?? null, d.raisedByAgentId, ...RULE1_KEYS.map((k) => [k, Object.hasOwn(ctx, k), ctx[k] ?? null])];
+  // BOS-3849: the Why line is part of what the owner approves on. A card with no reason adds nothing, so its hash (and every
+  // token already out for it) is the same as before this field existed.
+  const why = whyLineOf(d);
+  const fields = [d.question, d.options, d.recommendedOption, summaryOf(d), d.kind, ctx.type ?? null, d.raisedByAgentId, ...RULE1_KEYS.map((k) => [k, Object.hasOwn(ctx, k), ctx[k] ?? null]), ...(why ? [["why", why]] : [])];
   return createHash("sha256").update(canonical(fields)).digest("hex");
 }
 
@@ -145,7 +153,9 @@ export const PUSH_BODY_MAX = 3500;
  * for it whole, so the owner can't tap a button without seeing the summary and option it sends (BOS-943).
  */
 export function approveMessage(d: Decision): string {
-  const approve = `Approve = ${plainText(summaryOf(d) ?? "")} ('${plainText(d.recommendedOption)}')`;
+  // BOS-3849: the Why line sits in the Approve block, so it is never cut either (160 characters at most).
+  const why = whyLineOf(d);
+  const approve = `Approve = ${plainText(summaryOf(d) ?? "")} ('${plainText(d.recommendedOption)}')${why ? `\n${plainText(why)}` : ""}`;
   const room = PUSH_BODY_MAX - new TextEncoder().encode(`\n\n${approve}`).length;
   return `${fitBytes(plainText(d.question).trim(), room)}\n\n${approve}`;
 }

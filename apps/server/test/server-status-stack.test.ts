@@ -70,7 +70,7 @@ describe("server_status stack fields", () => {
   let close: (() => Promise<void>) | undefined;
   afterEach(async () => { await close?.(); close = undefined; });
 
-  async function status(deps: { colours?: () => Promise<BlueGreen>; status?: unknown; runnerUpdate?: unknown; cpuReserve?: () => Promise<unknown>; mergeChecks?: () => { running: number; waitingForGithub: number } | Promise<{ running: number; waitingForGithub: number }> }) {
+  async function status(deps: { colours?: () => Promise<BlueGreen>; status?: unknown; runnerUpdate?: unknown; cpuReserve?: () => Promise<unknown>; mergeChecks?: () => { running: number; waitingForGithub: number } | Promise<{ running: number; waitingForGithub: number }>; slowOwnerRoutes?: () => import("../src/services/owner-route-timing.js").SlowOwnerRoutesSummary }) {
     const opened = await openPglite();
     close = opened.close;
     const svc = serverStatusService(opened.db, {
@@ -80,6 +80,7 @@ describe("server_status stack fields", () => {
       colours: deps.colours,
       cpuReserve: deps.cpuReserve,
       mergeChecks: deps.mergeChecks,
+      slowOwnerRoutes: deps.slowOwnerRoutes,
       commit: "dev", startedAt: new Date(0), now: () => NOW,
     });
     return svc.status(randomUUID());
@@ -138,5 +139,33 @@ describe("server_status stack fields", () => {
   it("a GitHub wait count that fails reads as unknown, and never fails server_status (BOS-3116)", async () => {
     const s = await status({ mergeChecks: () => Promise.reject(new Error("GitHub unreachable")) });
     expect(s.mergeChecks).toBeNull();
+  });
+
+  // BOS-3623: the CEO's server_status reads each owner screen's speeds over the last day back from seeded requests.
+  it("shows every owner screen's typical and slowest load over the last day (BOS-3623)", async () => {
+    const { ownerRouteTiming } = await import("../src/services/owner-route-timing.js");
+    let clock = 0;
+    let n = 0;
+    const timing = ownerRouteTiming({ log: () => undefined, now: () => clock, wallNow: () => NOW });
+    const app = (await import("fastify")).default();
+    try {
+      await app.register(async (owner) => {
+        timing.register(owner);
+        // Two calls on the dashboard at 100 ms and 900 ms: the median is the lower of two (100 ms), the 95th the upper.
+        owner.get("/api/companies/:id/dashboard", async () => {
+          clock += n++ === 0 ? 100 : 900;
+          return "ok";
+        });
+      });
+      await app.inject({ method: "GET", url: "/api/companies/c1/dashboard" });
+      await app.inject({ method: "GET", url: "/api/companies/c1/dashboard" });
+      const s = await status({ slowOwnerRoutes: () => timing.summary() });
+      expect(s.slowOwnerRoutes?.lastDay.windowMs).toBe(24 * 60 * 60 * 1000);
+      expect(s.slowOwnerRoutes?.lastDay.routes).toEqual([{ route: "GET /api/companies/:id/dashboard", count: 2, medianMs: 100, p95Ms: 900, maxMs: 900 }]);
+      // The slow list is untouched: neither request was over 5 s.
+      expect(s.slowOwnerRoutes?.routes).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 });

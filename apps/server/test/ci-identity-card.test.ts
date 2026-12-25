@@ -52,6 +52,7 @@ describe("ensureCiIdentityCard", () => {
       expect(steps).toContain("Save your recovery codes");
       expect(steps).toContain("add a passkey there");
       expect(steps).toContain("pick 90 days");
+      expect(steps).toContain("tick This secret expires");
       expect(steps).toContain("Ends on");
       expect(steps).not.toContain("Fine-grained tokens. Repository access");
       expect(JSON.stringify(open[0])).not.toMatch(/ghp_|github_pat_/);
@@ -101,6 +102,9 @@ describe("ensureCiIdentityCard", () => {
       expect(card!.question).toContain('answer "Keep the emails"');
       expect(card!.question).not.toContain('answer "A step failed": Boss Man will not ask again');
       await db.update(decisions).set({ status: "answered", answer: CI_KEEP_EMAILS }).where(eq(decisions.companyId, co!.id));
+      expect(await ensureCiIdentityCard(db, co!.id, undefined)).toBe("none");
+      // Once ever, whatever the answer and however old it is (BOS-4788).
+      await db.update(decisions).set({ answer: "Done, it's applied", answeredAt: new Date(Date.now() - 30 * 86_400_000) }).where(eq(decisions.companyId, co!.id));
       expect(await ensureCiIdentityCard(db, co!.id, undefined)).toBe("none");
       expect(await db.select().from(decisions).where(eq(decisions.companyId, co!.id))).toHaveLength(1);
     } finally {
