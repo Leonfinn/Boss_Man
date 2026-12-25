@@ -883,7 +883,7 @@ export function mergeQueueService(
       // BOS-4671: each machine's own usual full check; a slow machine is not late by a faster one's times.
       const typical = new Map<string | null, number | null>(); // not state: local to this call
       for (const { workerId } of checkJobOf.values()) {
-        if (!typical.has(workerId)) typical.set(workerId, (await usualMergeCheck(db, companyId, t, undefined, { workerId }).catch(() => null))?.ms ?? null);
+        if (!typical.has(workerId)) typical.set(workerId, (await usualMergeCheck(db, companyId, t, { workerId }).catch(() => null))?.ms ?? null);
       }
       // Nothing could be heard while this server was not up, so no silence or empty slot is counted from before then.
       const upSince = listeningSince.getTime() <= t.getTime() ? listeningSince.getTime() : null;
