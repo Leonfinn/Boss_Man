@@ -46,6 +46,13 @@ export function checkNeverFinished(v: { timedOut: boolean; exitCode: number | nu
   return null;
 }
 
+const TYPECHECK_STEP_FAILED = /^(?:FAIL {1,2}typecheck |check-all: step typecheck:\S+ took \d+s \(exit [1-9])/m;
+const COMPILE_ERROR = /\berror TS\d+:/;
+/** BOS-4792: a typecheck step failed with the compiler's own errors. A missing compiler or a failed install prints no "error TSnnnn". */
+export function failedToCompile(output: string): boolean {
+  return TYPECHECK_STEP_FAILED.test(output) && COMPILE_ERROR.test(output);
+}
+
 /**
  * True when the check gave up only because it waited too long for the shared heavy-phase lock:
  * scripts/check-all.sh exits 75 with this wording before any step runs, so nothing the agent wrote failed.

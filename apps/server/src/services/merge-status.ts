@@ -27,6 +27,7 @@ import { checkPriority, isBackgroundLaneTitle } from "./check-gate.js";
 import { agedTier, trainView } from "./merge-train.js";
 import { ticketBlockerFinished } from "./ticket-links.js";
 import { checkEndWords, endedMergeAt, runningCheckJobs, turnWaitWords, type MergeCheckEnd, type TurnWait } from "./merge-queue.js";
+import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS } from "./runners.js";
 import { sendBackDetail } from "./boss-man-moves.js";
 
 /** BOS-2479: when the landing's push call began (merge-rounds.ts whilePushing); undefined when it isn't pushing. */
@@ -436,7 +437,7 @@ export async function recordMissedMerges(this: ReviewSelf, ctx: ReviewCtx, proje
         const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, p.companyId));
         if (!runner || !deps.runners.isConnected(runner.id) || !deps.runners.can(runner.id, "main-log")) continue;
         const ask = (filesFor?: string[]) =>
-          deps.runners.request<MainLogResult>(runner.id, (requestId) => ({ type: "workspace.mainLog", requestId, projectId: p.id, target: p.target, max: MAIN_LOG_MAX, ...(filesFor?.length ? { filesFor } : {}) }), 60_000);
+          deps.runners.request<MainLogResult>(runner.id, (requestId) => ({ type: "workspace.mainLog", requestId, projectId: p.id, target: p.target, max: MAIN_LOG_MAX, ...(filesFor?.length ? { filesFor } : {}) }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS);
         const log = (await ask())?.commits ?? [];
         read.set(p.companyId, [...(read.get(p.companyId) ?? []), ...log]);
         // Every gate merge of each ticket, newest first (BOS-2653: a ticket merged twice keeps both, not just its newest).
@@ -580,7 +581,7 @@ export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketI
     const r = await deps.runners.request<MergeLineConflictsResult>(
       runner.id,
       (requestId) => ({ type: "workspace.mergeLine", requestId, projectId: t.projectId, ticketId: t.id, target: defaultBranch, branches: others.map((o) => ({ ticketId: o.id, branch: o.branch })) }),
-      60_000,
+      RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS,
     );
     const byId = new Map(others.map((o) => [o.id, o]));
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
