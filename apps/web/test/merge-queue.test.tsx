@@ -454,15 +454,24 @@ describe("merge queue attention layout (BOS-1239)", () => {
   // BOS-1800 item 4: each cause of a stop is told apart, on both tabs, from the server's own line state.
   it("a server update waiting for running checks says so, with the count, on both tabs, and never says main is red", async () => {
     const line = { state: "paused", reason: "a server update", since: "2026-11-17T08:52:00Z", until: "2026-11-17T11:52:00Z", inUse: 3, slots: 5 };
+    // BOS-4330: only an update that starts by itself "waits for the checks"; each other kind says what it waits for.
+    const cases: [endsBy: string | undefined, words: string][] = [
+      ["go-ahead", "A server update is waiting for these 3 running checks to finish; no new merges start until it's done."],
+      ["if-memory", "A server update is waiting for the machine to report enough free memory."],
+      ["by-hand", "A server update is applied by hand, from its to-do in Decisions."],
+      [undefined, "A server update is under way. No new merge starts until it is done."],
+    ];
     for (const hash of ["#/merge-queue/c1", "#/merge-queue/c1/checks"]) {
-      goTo(hash);
-      serve({ ...calm, line }, noChecks);
-      const { container } = render(<MergeQueue companies={[company]} companyId="c1" />);
-      await waitFor(() => expect(container.querySelector("[data-merge-paused]")).not.toBeNull());
-      const text = container.textContent ?? "";
-      expect(text).toContain("A server update is waiting for these 3 running checks to finish; no new merges start until it's done.");
-      expect(text).not.toMatch(/Main is red|Main is failing/);
-      cleanup();
+      for (const [endsBy, words] of cases) {
+        goTo(hash);
+        serve({ ...calm, line: { ...line, ...(endsBy ? { endsBy } : {}) } }, noChecks);
+        const { container } = render(<MergeQueue companies={[company]} companyId="c1" />);
+        await waitFor(() => expect(container.querySelector("[data-merge-paused]")).not.toBeNull());
+        const text = container.textContent ?? "";
+        expect(text).toContain(words);
+        expect(text).not.toMatch(/Main is red|Main is failing/);
+        cleanup();
+      }
     }
   });
 
