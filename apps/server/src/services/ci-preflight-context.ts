@@ -3,7 +3,7 @@
 // or "off" gets no context at all, and start, needsHold and reviewRefusal all read that as "not used here": nothing is pushed,
 // the move to review is not held and no GitHub run is waited for.
 import { eq } from "drizzle-orm";
-import { parseRepoUrl, usesGithubCi, type MergeResult } from "@boss-man/shared";
+import { parseRepoUrl, runsBeforeReview, type MergeResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, runners as runnersTable } from "../db/schema.js";
 import { preflightTarget, type PreflightContext } from "./ci-preflight.js";
@@ -40,8 +40,8 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
     const [p] = await db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase, defaultBranch: projects.defaultBranch, githubCi: projects.githubCi }).from(projects).where(eq(projects.id, t.projectId));
     const repo = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;
     if (!p || p.gitHost !== "github" || !p.gitApiBase || !repo) return null;
-    // BOS-4243: a project set to "before a release only" or "off" gets no GitHub CI before review.
-    if (!usesGithubCi(p.githubCi)) return null;
+    // BOS-4243, BOS-4370: only "Every merge" and "Only before review of CI and image changes" get a GitHub run before review.
+    if (!runsBeforeReview(p.githubCi)) return null;
     const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
     // "ci-publish-scan": only a runner that applies the owner's private-details list before the push gets the early run;
     // an older one pushes unscanned (or without the list), and the push can't be undone (the sha stays readable).

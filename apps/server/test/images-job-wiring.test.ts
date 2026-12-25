@@ -42,7 +42,7 @@ async function setup(kind: "github" | "gitea", opts: { githubCi?: string } = {})
   const req = (method: "POST", url: string, payload: unknown) => built.app.inject({ method, url, headers: { cookie }, payload: payload as object });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
-  await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", gitHost: kind, gitApiBase: API, ...(opts.githubCi ? { githubCi: opts.githubCi } : {}) }).where(eq(projects.id, project.id));
+  await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", gitHost: kind, gitApiBase: API, githubCi: opts.githubCi ?? "every_merge" }).where(eq(projects.id, project.id));
   const { secret } = (await req("POST", "/api/secrets", { name: "Git", kind: "generic", value: "example-token-value" })).json();
   await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
   const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Work" })).json() as { id: string };
@@ -72,6 +72,11 @@ it("shows nothing once the ticket is done, and nothing off GitHub", async () => 
   const y = await setup("gitea");
   expect(await y.review.imagesJobLines(y.ticketId, y.companyId)).toBeNull();
   expect(y.asked.filter((u) => u.includes("/actions/"))).toEqual([]);
+});
+
+it("still reads the run before review on a review_only project (BOS-4370)", async () => {
+  const x = await setup("github", { githubCi: "review_only" });
+  expect((await x.review.imagesJobLines(x.ticketId, x.companyId))?.[0]).toContain("your branch commit 39b99e03 merged with main");
 });
 
 it("makes no GitHub call when the project does not use GitHub CI (BOS-4625)", async () => {

@@ -153,7 +153,6 @@ const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/settings/email": "Outgoing email",
   "/api/settings/main-ci": "Main's CI",
   "/api/settings/merge-carry": "Merge settings",
-  "/api/settings/wait-for-ci": "The GitHub CI setting",
   "/api/settings/server-company": "This server's company",
   "/api/self-deploy": "Updates",
   "/api/self-deploy/history": "Recent updates",

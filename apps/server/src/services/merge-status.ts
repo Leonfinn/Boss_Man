@@ -8,7 +8,7 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
+import { ciBranchFor, gatesMerges, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, runsBeforeReview, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, decisions, projects, runners, settings, ticketDependencies, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
@@ -18,7 +18,7 @@ import { mergeContext } from "./decision-context.js";
 import { record } from "./activity.js";
 import { inMergeLine, mergeLineApproved, remergePending } from "./merge-line-conflicts.js";
 import { clearPauseDates, pendingPreflight } from "./review-holds.js";
-import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, WAIT_FOR_CI_KEY, type GitTemplates, type LandingView } from "./review-common.js";
+import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { justPassedLandings, LANDING_END_MS, landingsThatCount, PASS_TO_PUSH_MS } from "./update-waits.js";
@@ -182,10 +182,9 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
   const { deps, ticketWithRepo } = ctx;
   const { t, repoUrl, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId, companyId);
   if (!t.branch || t.mergeCommit || t.systemState === "done" || !deps.gitHosts) return null;
-  // BOS-4625: with no pull request open, no bossman-ci branch is pushed and the ticket branch is never pushed either, so
-  // there is nothing to read. A project that delivers by pull request does push the ticket branch when it opens one, so
-  // keep reading the checks while the pull request waits.
-  if (gitHost === "github" && !usesGithubCi(githubCi) && !t.pullRequestNumber) return null;
+  // BOS-4625: on a project that never sends a copy to GitHub (no merge run, no run before review) and with no pull request
+  // open, neither a bossman-ci branch nor the ticket branch is there to read. A pull request does push the ticket branch.
+  if (gitHost === "github" && !runsBeforeReview(githubCi) && !t.pullRequestNumber) return null;
   const a = repoUrl ? parseRepoUrl(repoUrl) : null;
   const token = await deps.gitToken?.(t.companyId);
   if (!a || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase || !token) return null;
@@ -214,11 +213,13 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
  * that refuses the token is said plainly, never shown as "no checks".
  */
 export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
+  let gates = true;
   try {
-    // BOS-4243: a project set to "before a release only" or "off" never pushes a merge copy, so the "no CI copy yet" line below
-    // would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
+    // BOS-4243: a project set to "before a release only" or "off" never sends a copy to GitHub, so the "no CI copy yet" line
+    // below would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
     const own = await ctx.ticketWithRepo(ticketId, companyId);
-    if (own.gitHost === "github" && !usesGithubCi(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
+    gates = own.gitHost !== "github" || gatesMerges(own.githubCi);
+    if (own.gitHost === "github" && !runsBeforeReview(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
       return `GitHub CI is not used for this project (set to "${GITHUB_CI_LABELS[githubCiMode(own.githubCi)].label}"): Boss Man pushes no merge copy, so there is no CI run on this ticket.`;
     }
     const r = await this.branchChecksOrThrow(ticketId, companyId, true);
@@ -235,6 +236,7 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
     return `${what}: passed${c.total ? ` (${c.total} check${c.total === 1 ? "" : "s"})` : ""}.`;
   } catch (err) {
     if (err instanceof NoCiCopy) {
+      if (!gates) return `CI on the merge copy ${err.copy}: none. This project's merges send no copy to GitHub; one is pushed only before review of a change to CI or image files. The ticket's own branch is never pushed, so there is no CI on it.`;
       const l = await this.landing(ticketId);
       const merging = l?.state === "running" && !l.stale;
       // BOS-4239: stacked ahead in the merge queue, it pushes no copy of its own while the one behind runs for it.
@@ -262,7 +264,7 @@ export async function imagesJobLines(this: ReviewSelf, ctx: ReviewCtx, ticketId:
     const { t, repoUrl, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId, companyId);
     if (!t.branch || t.mergeCommit || t.systemState === "done" || !deps.gitHosts || gitHost !== "github" || !gitApiBase) return null;
     // BOS-4625: no bossman-ci/<ticket> run exists when the project does not use GitHub CI.
-    if (!usesGithubCi(githubCi)) return null;
+    if (!runsBeforeReview(githubCi)) return null;
     const a = repoUrl ? parseRepoUrl(repoUrl) : null;
     const token = await deps.gitToken?.(t.companyId);
     if (!a || !token) return null;
@@ -1148,18 +1150,6 @@ export function ciBranchBatcher(o: { everyMs?: number; now?: () => number } = {}
     /** The idle BOS-1749 sweep: run if the window is open, never queue. */
     idle: (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => start(sweep),
   };
-}
-
-export async function setWaitForCi(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {
-  const { db } = ctx;
-  await db.insert(settings).values({ key: WAIT_FOR_CI_KEY, value: on }).onConflictDoUpdate({ target: settings.key, set: { value: on } });
-  // BOS-4238: the "GitHub CI is paused" card offers this as a way out. A merge it already holds keeps the pause's date, so the date
-  // goes now and those merges start again on Boss Man's own check (the gate skips GitHub's run while this is off).
-  if (!on) {
-    await clearPauseDates(db).catch(() => 0);
-    void this.releaseHolds().catch(() => undefined);
-  }
-  return on;
 }
 
 export async function setMergeCarry(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {

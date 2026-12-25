@@ -293,7 +293,6 @@ reads:
   - /api/settings/check-workers/line
   - /api/settings/check-workers/stats
   - /api/settings/merge-carry
-  - /api/settings/wait-for-ci
   - /api/wip-limits
 
 ## #/settings/<company>/notifications

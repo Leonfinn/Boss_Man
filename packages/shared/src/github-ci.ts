@@ -1,19 +1,27 @@
 // BOS-4243: a project's GitHub CI setting. Boss Man pushes a bossman-ci/* branch to the git host in two places: the merge
 // gate (a GitHub run on the exact merge commit, DR-073) and the pre-review run that starts when a branch changes CI or
 // image files (ci-preflight). This setting says, per project, whether either push happens at all.
-export const GITHUB_CI_MODES = ["every_merge", "before_release", "off"] as const;
+// BOS-4370: it is the only control. The company-wide switch "Wait for GitHub CI before merging" is gone; a migration carried
+// its value into each project's row, and `review_only` is what a project on "Every merge" with the switch off effectively was.
+export const GITHUB_CI_MODES = ["every_merge", "review_only", "before_release", "off"] as const;
 export type GithubCiMode = (typeof GITHUB_CI_MODES)[number];
 
-/** What an existing project, and one nobody has chosen for, gets: exactly the behaviour before the setting existed. */
-export const DEFAULT_GITHUB_CI: GithubCiMode = "every_merge";
+/** What a new project, and one whose stored value is unknown, gets: no GitHub run (the choice is made per project in Settings). */
+export const DEFAULT_GITHUB_CI: GithubCiMode = "off";
 
 /** Reads a stored value; anything unknown (a null from an old row, a value from a newer build) counts as the default. */
 export function githubCiMode(value: string | null | undefined): GithubCiMode {
   return (GITHUB_CI_MODES as readonly string[]).includes(value ?? "") ? (value as GithubCiMode) : DEFAULT_GITHUB_CI;
 }
 
-/** Whether Boss Man pushes a copy of the work to the git host for CI (at the merge gate or before review) in this mode. */
-export const usesGithubCi = (value: string | null | undefined): boolean => githubCiMode(value) === "every_merge";
+/** Whether a merge pushes the merge commit to the git host and waits for GitHub's run on it (only "Every merge"). */
+export const gatesMerges = (value: string | null | undefined): boolean => githubCiMode(value) === "every_merge";
+
+/** Whether a branch that changes CI or image files gets a GitHub run before review ("Every merge" and "Only before review of CI and image changes"). */
+export const runsBeforeReview = (value: string | null | undefined): boolean => {
+  const m = githubCiMode(value);
+  return m === "every_merge" || m === "review_only";
+};
 
 /** "Before a release only" runs the project's full check at the merge gate for every ticket, not only high and critical ones. */
 export const fullCheckAtGate = (value: string | null | undefined): boolean => githubCiMode(value) === "before_release";
@@ -29,7 +37,11 @@ export const fullCheckAtGateOn = (gitHost: string | null | undefined, value: str
 export const GITHUB_CI_LABELS: Record<GithubCiMode, { label: string; help: string }> = {
   every_merge: {
     label: "Every merge",
-    help: "Before each merge, and before review of a change to CI or image files, Boss Man sends the work to GitHub and waits for its CI run (when \"Wait for GitHub CI before merging\" is on).",
+    help: "Before each merge, and before review of a change to CI or image files, Boss Man sends the work to GitHub and waits for its CI run.",
+  },
+  review_only: {
+    label: "Only before review of CI and image changes",
+    help: "Merges never wait on GitHub and Boss Man sends it no merge copy to run CI on. Before review of a change to CI or image files, Boss Man still sends the branch to GitHub and waits for its run (for Boss Man's own company only). The usual check for the ticket's risk decides the merge (the full check only for high and critical work); GitHub still runs on the default branch after the merge and before a release.",
   },
   before_release: {
     label: "Before a release only",
