@@ -119,30 +119,6 @@ export function systemClosedNotice(a: { note: string; newer?: { id: string; auth
   return { why: "closed", text: `Closed by Boss Man because ${why}. It needs nothing from you any more.`, ...base };
 }
 
-/**
- * BOS-1691: the latest time a card being re-checked is back on the owner's list: its author's time, then the CEO's
- * (card-validity.ts RECHECK_*_MS), then it returns marked "not re-checked" (stale-requests.ts recheckDeadlines). Null outside a re-check.
- */
-export function recheckBackBy(r: { recheckStage: string | null; recheckStageAt: Date | null }, authorMs: number, ceoMs: number): Date | null {
-  if (!r.recheckStageAt) return null;
-  if (r.recheckStage === "author") return new Date(r.recheckStageAt.getTime() + authorMs + ceoMs);
-  if (r.recheckStage === "ceo") return new Date(r.recheckStageAt.getTime() + ceoMs);
-  return null;
-}
-
-/**
- * BOS-1691: the line Decisions shows in place of a card hidden while it is re-checked, so the owner never sees a silent
- * gap: who is checking it, after which of their actions, and when it is back at the latest. The stored reason is
- * written about "the owner" (stale-requests.ts), so it is turned to "you" here.
- */
-export function recheckLine(a: { by: string; reason: string | null; backBy: Date | null }) {
-  const reason = (a.reason ?? "").trim();
-  const yours = /^the owner\b/i.test(reason);
-  const cause = !reason ? "" : yours ? ` after ${reason.replace(/^the owner\b/i, "you")}` : ` because ${reason}`;
-  const at = a.backBy ? `${String(a.backBy.getUTCHours()).padStart(2, "0")}:${String(a.backBy.getUTCMinutes()).padStart(2, "0")} UTC` : null;
-  return `Being re-checked by ${a.by}${cause}. ${at ? `Back on your list by ${at}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this list says why.`;
-}
-
 /** Whether the owner could see this card: an owner-tier card past any CEO handover (DR-058 A). */
 export function reachedOwner(row: { tier: string | null; context: unknown }) {
   const rung = (row.context as { ladder?: { rung?: string } } | null)?.ladder?.rung;

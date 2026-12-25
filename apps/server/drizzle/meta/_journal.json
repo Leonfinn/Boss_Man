@@ -1772,6 +1772,13 @@
       "when": 1798196305630,
       "tag": "0271_decision_recommended_why",
       "breakpoints": true
+    },
+    {
+      "idx": 272,
+      "version": "7",
+      "when": 1798196305631,
+      "tag": "0272_clear_card_rechecks",
+      "breakpoints": true
     }
   ]
 }

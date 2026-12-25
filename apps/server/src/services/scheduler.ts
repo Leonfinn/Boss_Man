@@ -1284,7 +1284,7 @@ export function schedulerService(
     if (!t) return null;
     // BOS-4177 / BOS-3884: a stale system wake queued before (or while) the ticket was held before review by a same-files
     // overlap hold (in Review with reviewHeldAt, or still in Blocked before migration) must not launch a "still held" run.
-    // BOS-3682: no card re-check wake is booked any more (a card left in a re-check returns to the owner at its deadline), so none is kept.
+    // BOS-3682: no card re-check wake is booked any more, so none is kept.
     if ((t.state === "blocked" || (t.state === "review" && !!t.reviewHeldAt)) && t.assignee === w.agentId && HELD_BEFORE_REVIEW_DROP_REASONS.has(w.reason) && (await isHeldBeforeReview(db, w.ticketId))) {
       return "the ticket is held before review behind another ticket's merge, so there was nothing to do";
     }

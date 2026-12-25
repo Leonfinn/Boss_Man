@@ -792,7 +792,6 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       </h3>
       {mine && <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>{noteText}</span>}
       {mine && sameAs && sameAs.length > 0 && <SameQuestionLine text={sameQuestionText(sameAs, (n) => ticketRef(prefix, n) ?? `#${n}`)} />}
-      {t.recheckingBy && !mine && <span className="note" data-testid="board-rechecking">Card being re-checked by {t.recheckingBy}</span>}
       {mine && (
         <a className="btn primary small" href={t.ownerQuestion ? (t.ownerQuestionId ? `#/decisions/${t.ownerQuestionId}` : "#/decisions") : `#/tickets/${t.id}`} style={{ justifyContent: "center" }}>
           {t.ownerQuestion ? "Answer in Decisions" : "Review and approve"}

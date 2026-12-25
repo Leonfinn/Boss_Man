@@ -33,8 +33,6 @@ const card = {
   reasons: [],
   ageReason: null,
   dueDate: null,
-  staleAt: now,
-  staleReason: "you replied on the ticket",
   context: { type: "question" },
   refs: {},
 };

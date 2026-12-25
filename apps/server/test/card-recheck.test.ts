@@ -1,17 +1,18 @@
 // BOS-1193 (DR-054): a card the owner sees has been checked. Boss Man closes a dead card by itself (one ordered validity
-// table). BOS-3682: events no longer put any other card into "being re-checked" or wake its author; a card left in a re-check
-// from before goes back on the owner's list at its deadline.
+// table). BOS-3682: events no longer put any other card into "being re-checked" or wake its author. BOS-3984: the re-check
+// itself is gone; a card left in one from before is an ordinary open card, and a migration clears its marks.
 import { randomBytes, randomUUID } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { closeInvalidCards, RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "../src/services/card-validity.js";
-import { ownerActed, recheckDeadlines } from "../src/services/stale-requests.js";
+import { closeInvalidCards } from "../src/services/card-validity.js";
+import { ownerActed } from "../src/services/stale-requests.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -300,9 +301,9 @@ describe("a ticket freed by a card Boss Man closes is woken (BOS-3050)", () => {
 
 /**
  * BOS-3682: no event puts a card into a re-check any more. A card left in one from before the change is made here by hand,
- * the way the old flagging left it, so the paths that still read such a card (confirm, the CEO's stage, the list) stay tested.
+ * the way the old flagging left it, to show it is now an ordinary open card (BOS-3984).
  */
-const leftInRecheck = (c: S, id: string, stage: "author" | "ceo" = "author", at = new Date()) =>
+const leftInRecheck = (c: S, id: string, stage: "author" | "ceo" | "lapsed" = "author", at = new Date()) =>
   c.db.update(decisions).set({ staleAt: at, staleReason: "the owner wrote on this ticket", recheckStage: stage, recheckStageAt: at }).where(eq(decisions.id, id));
 const oldCardWakes = async (c: S) => c.db.select().from(wakes).where(eq(wakes.reason, "checking an old card"));
 
@@ -320,26 +321,6 @@ describe("no more re-checks on events (BOS-3682)", () => {
     expect(await oldCardWakes(c)).toEqual([]);
   });
 
-  it("a card left in a re-check goes back on the owner's list at its deadline, unflagged, with no wake", async () => {
-    const c = (ctx = await setup());
-    const t = await c.ticket("Pick a colour");
-    const t2 = await c.ticket("Pick a font");
-    const a = await ask(c, "Which colour for the footer?", t.id);
-    const b = await ask(c, "Which font for the headings?", t2.id);
-    const t0 = new Date();
-    await leftInRecheck(c, a.id, "author", t0);
-    await leftInRecheck(c, b.id, "ceo", t0);
-    expect((await recheckDeadlines(c.db, { now: new Date(t0.getTime() + Math.min(RECHECK_AUTHOR_MS, RECHECK_CEO_MS) - 1000) })).returned).toEqual([]);
-    expect((await cardOf(c, a.id)).recheckStage).toBe("author");
-    const back = await recheckDeadlines(c.db, { now: new Date(t0.getTime() + Math.max(RECHECK_AUTHOR_MS, RECHECK_CEO_MS) + 1000) });
-    expect(back.returned.sort()).toEqual([a.id, b.id].sort());
-    for (const id of [a.id, b.id]) expect(await cardOf(c, id)).toMatchObject({ status: "open", staleAt: null, recheckStage: null });
-    // Not "lapsed": that would say the author and the CEO failed to re-check a card nobody asked them about.
-    const listed = ((await c.decisions.queue({ includeAll: true })) as unknown as Array<{ id: string; notRechecked?: string | null }>).find((d) => d.id === a.id);
-    expect(listed?.notRechecked ?? null).toBeNull();
-    expect(await oldCardWakes(c)).toEqual([]);
-  });
-
   it("the sweep closes a card Boss Man can see is dead, and wakes nobody for it", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Already finished");
@@ -352,87 +333,83 @@ describe("no more re-checks on events (BOS-3682)", () => {
   });
 });
 
-describe("a card left in a re-check from before BOS-3682 (BOS-1193)", () => {
-  it("is folded in the owner's list, and a confirm brings it back with nothing on its face", async () => {
+describe("a card left in a re-check from before BOS-3682 is an ordinary open card (BOS-3984)", () => {
+  type Row = { id: string; waiting?: string; options: string[]; recommendedOption: string | null };
+  const listedRow = async (c: S, id: string) => ((await c.decisions.queue({ includeAll: true })) as unknown as Row[]).find((d) => d.id === id);
+
+  it.each(["author", "ceo", "lapsed"] as const)("stage %s: open and unanswered on the owner's list, with its options, counted, shown on the Board, and answerable", async (stage) => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Pick a colour");
+    const card = await ask(c, "Which colour for the footer?", t.id);
+    await leftInRecheck(c, card.id, stage);
+    const row = await listedRow(c, card.id);
+    expect(row).toMatchObject({ options: ["Yes", "No"], recommendedOption: "Yes" });
+    expect(row!.waiting).toBeUndefined();
+    expect(JSON.stringify(row)).not.toMatch(/re-checked/i);
+    expect(await cardOf(c, card.id)).toMatchObject({ status: "open", answer: null });
+    expect((await c.req("GET", "/api/decisions/tally")).json()).toMatchObject({ open: 1, waiting: 0 });
+    // The Board asks the owner for the answer and links to this card.
+    const board = JSON.stringify((await c.req("GET", `/api/projects/${c.project.id}/board`)).json());
+    expect(board).toContain('"ownerQuestion":"Which colour');
+    expect(board).toContain(`"ownerQuestionId":"${card.id}"`);
+    expect(board).not.toContain("recheckingBy");
+    await c.decisions.answer(card.id, "No");
+    expect(await cardOf(c, card.id)).toMatchObject({ status: "answered", answer: "No" });
+  });
+
+  it("the author's confirm and the CEO's recheck actions are gone, and the author can still withdraw the card", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Pick a colour");
     const card = await ask(c, "Which colour for the footer?", t.id);
     await leftInRecheck(c, card.id);
-    const flagged = await cardOf(c, card.id);
-    expect(flagged).toMatchObject({ status: "open", recheckStage: "author" });
-    // The Decisions list folds it into "waiting", and says who checks it.
-    const listed = ((await c.decisions.queue({ includeAll: true })) as unknown as Array<{ id: string; waiting?: string }>).find((d) => d.id === card.id);
-    expect(listed).toMatchObject({ waiting: expect.stringMatching(/Being re-checked by Engineer/) });
-    // The author confirms.
     const mcp = await c.mcp(c.worker.id);
-    const short = await mcp.callTool({ name: "withdraw_decision", arguments: { decisionId: card.id, action: "confirm", checked: "ok" } });
-    expect(isError(short)).toBe(true); // a real line is needed
-    const ok = await mcp.callTool({ name: "withdraw_decision", arguments: { decisionId: card.id, action: "confirm", checked: "Read the ticket and the owner's answers; the colour is still undecided." } });
-    expect(isError(ok)).toBe(false);
-    const after = await cardOf(c, card.id);
-    expect(after).toMatchObject({ status: "open", staleAt: null, staleReason: null, recheckStage: null, recheckCount: 1, recheckedByAgentId: c.worker.id });
-    expect(after.recheckNote).toMatch(/still undecided/);
-    expect(after.question).toBe(flagged.question); // no note on the card itself
-  });
-
-  it("a plan card left in a re-check can be confirmed by its id, and a question card withdrawn (BOS-3149)", async () => {
-    const c = (ctx = await setup());
-    const t = await c.ticket("Pick a colour");
-    const question = await ask(c, "Which colour for the footer?", t.id);
-    const planCard = await plan(c, t.id, "the footer plan");
-    await leftInRecheck(c, question.id);
-    await leftInRecheck(c, planCard.id);
-
-    const mcp = await c.mcp(c.worker.id);
-    // Confirming by the id from the wake settles the plan card, whose run has ended.
-    expect(isError(await mcp.callTool({ name: "withdraw_decision", arguments: { decisionId: planCard.id, action: "confirm", checked: "Read the ticket; the plan still matches what is asked." } }))).toBe(false);
-    expect((await cardOf(c, planCard.id)).recheckStage).toBeNull();
-    // And a withdraw by id works for the question card.
-    expect(isError(await mcp.callTool({ name: "withdraw_decision", arguments: { decisionId: question.id, reason: "The owner picked the colour on the ticket, so this is no longer needed.", replacedBy: "none" } }))).toBe(false);
-    expect((await cardOf(c, question.id)).status).toBe("withdrawn");
-  });
-
-  it("refuses a confirm for a card Boss Man can see is dead, and from someone else", async () => {
-    const c = (ctx = await setup());
-    const t = await c.ticket("Pick a colour");
-    const card = await ask(c, "Which colour for the footer?", t.id);
-    await leftInRecheck(c, card.id);
-    const stranger =await (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Other" })).json() as { id: string };
-    const sm = await c.mcp(stranger.id);
-    expect(isError(await sm.callTool({ name: "withdraw_decision", arguments: { decisionId: card.id, action: "confirm", checked: "Looks fine to me, honestly." } }))).toBe(true);
-    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t.id));
-    const mcp = await c.mcp(c.worker.id);
-    const r = await mcp.callTool({ name: "withdraw_decision", arguments: { decisionId: card.id, action: "confirm", checked: "Read the ticket, nothing changed." } });
-    expect(isError(r)).toBe(true);
-    expect(textOf(r)).toMatch(/no longer valid/);
-    expect((await cardOf(c, card.id)).recheckStage).toBe("author");
-  });
-
-  it("the CEO can confirm or withdraw a card at their stage; the Board and the list fold a hidden card, urgent cards stay", async () => {
-    const c = (ctx = await setup());
-    const t = await c.ticket("Pick a colour");
-    const card = await ask(c, "Which colour for the footer?", t.id);
-    await leftInRecheck(c, card.id);
-    // The Board: no owner action on the ticket, but it says who is re-checking.
-    const board = (await c.req("GET", `/api/projects/${c.project.id}/board`)).json() as { cards?: unknown };
-    const flat = JSON.stringify(board);
-    expect(flat).toContain('"recheckingBy":"Engineer"');
-    expect(flat).not.toContain('"ownerQuestion":"Which colour');
     const ceo = await c.mcp(c.ceo.id);
-    const ok = await ceo.callTool({ name: "decisions", arguments: { action: "recheck", id: card.id, note: "Checked the ticket and answers; still open." } });
-    expect(isError(ok)).toBe(false);
-    expect((await cardOf(c, card.id)).recheckStage).toBeNull();
-    // Flag again and let the CEO withdraw it.
-    await c.db.update(decisions).set({ staleAt: new Date(), recheckStage: "ceo", recheckStageAt: new Date() }).where(eq(decisions.id, card.id));
-    const w = await ceo.callTool({ name: "decisions", arguments: { action: "withdraw", id: card.id, note: "Duplicate of the decision already answered.", replacedBy: "none" } });
-    expect(isError(w)).toBe(false);
+    // The SDK answers an unknown enum value with an error result (or, in some versions, a rejected call): both are a refusal.
+    const refused = async (call: Promise<unknown>) => call.then(isError, () => true);
+    expect(await refused(mcp.callTool({ name: "withdraw_decision", arguments: { decisionId: card.id, action: "confirm", checked: "Read the ticket; the colour is still undecided." } }))).toBe(true);
+    expect(await refused(ceo.callTool({ name: "decisions", arguments: { action: "recheck", id: card.id, note: "Checked the ticket and answers; still open." } }))).toBe(true);
+    expect((await cardOf(c, card.id)).status).toBe("open");
+    expect(isError(await mcp.callTool({ name: "withdraw_decision", arguments: { decisionId: card.id, reason: "The owner picked the colour on the ticket, so this is no longer needed.", replacedBy: "none" } }))).toBe(false);
     expect((await cardOf(c, card.id)).status).toBe("withdrawn");
   });
 
+  it("the migration clears the marks of cards in a re-check, touches nothing else on them, and leaves every other card alone", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Pick a colour");
+    const left = await Promise.all((["author", "ceo", "lapsed"] as const).map(async (stage, i) => {
+      const card = await ask(c, `Which colour for part ${i} of the page?`, t.id);
+      await leftInRecheck(c, card.id, stage);
+      return card.id;
+    }));
+    const plain = await ask(c, "Which font for the headings?", t.id);
+    const answered = await ask(c, "Which size for the logo?", t.id);
+    await c.decisions.answer(answered.id, "No");
+    // Flagged by a version older than re-checks: no stage, so it is not a card in a re-check.
+    const legacy = await ask(c, "Which icon for the menu?", t.id);
+    await c.db.update(decisions).set({ staleAt: new Date(), staleReason: "you replied" }).where(eq(decisions.id, legacy.id));
+
+    const all = async () => new Map((await c.db.select().from(decisions)).map((d) => [d.id, d] as const));
+    const before = await all();
+    // By name, not number: the merge queue may renumber it.
+    const dir = new URL("../drizzle/", import.meta.url);
+    const file = readdirSync(dir).find((f) => f.endsWith("_clear_card_rechecks.sql"))!;
+    const run = () => c.db.execute(sql.raw(readFileSync(new URL(file, dir), "utf8")));
+    await run();
+    const after = await all();
+    expect(after.size).toBe(before.size);
+    for (const [id, was] of before) {
+      expect(after.get(id)).toEqual(left.includes(id) ? { ...was, staleAt: null, staleReason: null, recheckStage: null, recheckStageAt: null } : was);
+    }
+    for (const id of left) expect(after.get(id)).toMatchObject({ status: "open", answer: null, options: ["Yes", "No"] });
+    expect(after.get(plain.id)!.status).toBe("open");
+    // A second run finds nothing to change.
+    await run();
+    expect(await all()).toEqual(after);
+  });
 });
 
 describe("who can withdraw a plan card (BOS-1193)", () => {
-  it("the CEO can withdraw an ended-run plan card but not a live-run one; the author can take back an ended-run one", async () => {
+  it("the CEO can't withdraw a live-run plan card, nor an ended-run one that is neither stale nor a duplicate; the author can take back an ended-run one", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Plan");
     const live = await exitPlanCard(c, t.id, false);
@@ -443,16 +420,10 @@ describe("who can withdraw a plan card (BOS-1193)", () => {
     expect(textOf(refused)).toMatch(/live run/);
     const worker = await c.mcp(c.worker.id);
     expect(isError(await worker.callTool({ name: "withdraw_decision", arguments: { decisionId: live.id } }))).toBe(true);
-    // Not being re-checked, not stale, not a duplicate: still the owner's.
+    // Not stale, not a duplicate: still the owner's.
     expect(isError(await ceo.callTool({ name: "decisions", arguments: { action: "withdraw", id: ended.id, note: "I would rather not see this one." } }))).toBe(true);
-    // Left in a re-check from before BOS-3682: the CEO settles it, even though it is a permission-type plan card.
-    await leftInRecheck(c, ended.id);
-    expect((await cardOf(c, ended.id)).recheckStage).toBe("author");
-    const ok = await ceo.callTool({ name: "decisions", arguments: { action: "withdraw", id: ended.id, note: "This plan is a duplicate; the work moved on.", replacedBy: "none" } });
-    expect(isError(ok)).toBe(false);
-    expect((await cardOf(c, ended.id)).status).toBe("withdrawn");
-    const second = await exitPlanCard(c, t.id, true);
-    expect(isError(await worker.callTool({ name: "withdraw_decision", arguments: { decisionId: second.id, reason: "Replaced by a better plan, so this older plan is no longer needed.", replacedBy: "none" } }))).toBe(false);
+    expect((await cardOf(c, ended.id)).status).toBe("open");
+    expect(isError(await worker.callTool({ name: "withdraw_decision", arguments: { decisionId: ended.id,reason: "Replaced by a better plan, so this older plan is no longer needed.", replacedBy: "none" } }))).toBe(false);
   });
 });
 

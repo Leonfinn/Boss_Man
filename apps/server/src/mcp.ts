@@ -766,10 +766,10 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "withdraw_decision",
     {
-      description: "List your own open decision cards with action list (no decisionId needed): each line has the card's id, the ticket, its first line, its age and where it sits (on the owner's queue, with the CEO until a time, or with the plan approver). Check it before you raise a card again. Take back a decision card you raised, once it no longer needs the owner: they have already acted, or the thing resolved itself. Only a card you raised and only while it is open; any ticket it blocked can move again. Say why in reason (at least 10 characters) and what replaces the card in replacedBy, both required: card:<id> (a newer open card), ticket:<ref> with when (what brings the card back), or none (then the reason must say why, 30+ characters). If the card had reached the owner, Boss Man tells them with a note on Decisions and a quiet feed note. A question card or a plan card (once its run has ended) can be withdrawn. When a card was already being re-checked before Boss Man stopped re-checks (nobody is woken for one any more), use action confirm with checked, one line on what you checked against the live state, if it still holds: the flag clears and nothing is written on the card. Boss Man refuses a confirm for a card it can see is dead.",
-      inputSchema: { decisionId: cardIdInput().optional(), reason: z.string().max(500).optional(), action: z.enum(["withdraw", "confirm", "list"]).optional(), checked: z.string().max(300).optional(), replacedBy: z.string().max(80).optional(), when: z.string().max(300).optional() },
+      description: "List your own open decision cards with action list (no decisionId needed): each line has the card's id, the ticket, its first line, its age and where it sits (on the owner's queue, with the CEO until a time, or with the plan approver). Check it before you raise a card again. Take back a decision card you raised, once it no longer needs the owner: they have already acted, or the thing resolved itself. Only a card you raised and only while it is open; any ticket it blocked can move again. Say why in reason (at least 10 characters) and what replaces the card in replacedBy, both required: card:<id> (a newer open card), ticket:<ref> with when (what brings the card back), or none (then the reason must say why, 30+ characters). If the card had reached the owner, Boss Man tells them with a note on Decisions and a quiet feed note. A question card or a plan card (once its run has ended) can be withdrawn.",
+      inputSchema: { decisionId: cardIdInput().optional(), reason: z.string().max(500).optional(), action: z.enum(["withdraw", "list"]).optional(), replacedBy: z.string().max(80).optional(), when: z.string().max(300).optional() },
     },
-    async ({ decisionId: givenId, reason, action, checked, replacedBy: givenReplacedBy, when }) => {
+    async ({ decisionId: givenId, reason, action, replacedBy: givenReplacedBy, when }) => {
       if (!scope.agentId) return fail("Only an agent's run can withdraw a decision.");
       // BOS-3182: action list reads the caller's own open cards (id, ticket, first line, age, where it sits); no id needed.
       if (action === "list") return text(myOpenCardsText(await myOpenCards(db, scope.companyId, scope.agentId), new Date()));
@@ -781,15 +781,6 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       const rb = await resolveReplacedBy(db, scope.companyId, givenReplacedBy);
       if (!rb.ok) return fail(rb.error);
       const replacedBy = rb.value;
-      if (action === "confirm") {
-        try {
-          const r = await decisions.confirmRecheck(decisionId, { agentId: scope.agentId }, checked ?? "");
-          return r ? text(`Confirmed decision ${r.id}: it stays with the owner, and nothing was written on the card.`) : fail("No open decision with that ID being re-checked.");
-        } catch (err) {
-          if (err instanceof AnswerError) return fail(err.message);
-          throw err;
-        }
-      }
       // DR-058 B: a withdraw names why and what replaces the card, so the owner is told when it had reached them.
       try {
         const r = await decisions.withdraw(decisionId, { agentId: scope.agentId }, reason, { replacedBy, when });

@@ -193,26 +193,24 @@ describe("ranked decision queue (R20)", () => {
       expect(rows.every((r) => r.step == null)).toBe(true);
     });
 
-    it("puts a card the owner already acted on into the waiting group at the bottom, with a reason", async () => {
+    it("puts a merge card whose ticket is back with an agent into the waiting group at the bottom, with a reason", async () => {
       ctx = await setup();
       const hands = await ctx.decisions.raise({ companyId: ctx.company.id, agentId: ctx.ceo.id, question: "Read the memory figure", options: ["Done", "Skip"], recommended: "Done", steps: ["Read the memory figure in Settings."] });
-      const stale = await ctx.decisions.raise({ companyId: ctx.company.id, agentId: ctx.ceo.id, question: "Approve the budget?", options: ["Approve", "No"], recommended: "Approve" });
-      await ctx.db.update(decisions).set({ staleAt: ctx.clock(), staleReason: "you changed it", recheckStage: "author" }).where(eq(decisions.id, stale.id));
+      const sentBackTicket = await ctx.ticket({ title: "Ship the invoicing page", state: "in_progress", assigneeAgentId: ctx.worker.id });
+      const [sentBack] = await ctx.db.insert(decisions).values({ companyId: ctx.company.id, kind: "approval", tier: "owner", question: "Merge and ship?", options: ["Run the check again", "Send it back to the agent"], recommendedOption: "Run the check again", context: { type: "check_stuck", ticketId: sentBackTicket.id, command: "scripts/check-all.sh", output: "failed" } as never }).returning();
 
       const rows = await ordered();
       // The waiting card is last, is marked, and the hands-on card is numbered.
-      expect(rows[rows.length - 1]!.id).toBe(stale.id);
-      expect(rows[rows.length - 1]!.waiting).toMatch(/being re-checked/i);
+      expect(rows[rows.length - 1]!.id).toBe(sentBack!.id);
+      expect(rows[rows.length - 1]!.waiting).toMatch(/the ticket is back with/i);
       expect(rows[0]!.id).toBe(hands.id);
       expect(rows[0]!.step).toBe(1);
     });
 
-    it("keeps a flagged card that holds up a live ticket answerable, and the Board links to that exact card (BOS-1159)", async () => {
+    it("keeps a card that holds up a live ticket answerable, and the Board links to that exact card (BOS-1159)", async () => {
       ctx = await setup();
       const ticket = await ctx.ticket({ title: "Close the loop", state: "in_progress", assigneeAgentId: ctx.worker.id });
       const asked = await ctx.decisions.raise({ companyId: ctx.company.id, agentId: ctx.worker.id, question: "Press Build and update runners?", options: ["Done", "Not yet"], recommended: "Done", blocksTicketId: ticket.id });
-      // The owner acted on the ticket, so the card is flagged "may be out of date" (as ownerActed does).
-      await ctx.db.update(decisions).set({ staleAt: ctx.clock(), staleReason: "you replied" }).where(eq(decisions.id, asked.id));
 
       const row = (await ordered()).find((r) => r.id === asked.id)!;
       expect(row.waiting).toBeUndefined();
@@ -372,10 +370,9 @@ describe("ranked decision queue (R20)", () => {
       // Two cards the owner can act on now.
       const hands = await ctx.decisions.raise({ companyId: ctx.company.id, agentId: ctx.ceo.id, question: "Read the memory figure", options: ["Done", "Skip"], recommended: "Done", steps: ["Read the memory figure in Settings."] });
       const plain = await ctx.decisions.raise({ companyId: ctx.company.id, agentId: ctx.ceo.id, question: "Approve the budget?", options: ["Approve", "No"], recommended: "Approve" });
-      // One the owner already acted on: the agent is checking it (superseded → waiting group).
-      const stale = await ctx.decisions.raise({ companyId: ctx.company.id, agentId: ctx.ceo.id, question: "Hire the new designer?", options: ["Approve", "No"], recommended: "Approve" });
-      await ctx.db.update(decisions).set({ staleAt: ctx.clock(), staleReason: "you changed it", recheckStage: "author" }).where(eq(decisions.id, stale.id));
-      // One whose ticket went back to an agent (a merge card in the waiting group).
+      // Two whose tickets went back to an agent (merge cards in the waiting group).
+      const movingTicket = await ctx.ticket({ title: "Ship the sign-up page", state: "in_progress", assigneeAgentId: ctx.worker.id });
+      const [moving] = await ctx.db.insert(decisions).values({ companyId: ctx.company.id, kind: "approval", tier: "owner", question: "Merge the sign-up page?", options: ["Run the check again", "Send it back to the agent"], recommendedOption: "Run the check again", context: { type: "check_stuck", ticketId: movingTicket.id, command: "scripts/check-all.sh", output: "failed" } as never }).returning();
       const sentBackTicket = await ctx.ticket({ title: "Ship the invoicing page", state: "in_progress", assigneeAgentId: ctx.worker.id });
       const [sentBack] = await ctx.db.insert(decisions).values({ companyId: ctx.company.id, kind: "approval", tier: "owner", question: "Merge and ship?", options: ["Run the check again", "Send it back to the agent"], recommendedOption: "Run the check again", context: { type: "check_stuck", ticketId: sentBackTicket.id, command: "scripts/check-all.sh", output: "failed" } as never }).returning();
       // One on the CEO tier, still on the ladder: not the owner's to answer yet.
@@ -384,7 +381,7 @@ describe("ranked decision queue (R20)", () => {
       const [lesson] = await ctx.db.insert(decisions).values({ companyId: ctx.company.id, kind: "question", tier: "owner", question: "Lesson for the brief?", options: ["Apply", "Skip"], recommendedOption: "Skip", context: { type: "lesson", lesson: "Say it plainly." } as never }).returning();
 
       const rows = (await ordered()).map((r) => r.id);
-      expect(new Set(rows)).toEqual(new Set([hands.id, plain.id, stale.id, sentBack!.id]));
+      expect(new Set(rows)).toEqual(new Set([hands.id, plain.id, moving!.id, sentBack!.id]));
       expect(rows).not.toContain(ceoTier!.id);
       expect(rows).not.toContain(lesson!.id);
       // The one shared count: the menu badge and the page heading come from it.
@@ -407,10 +404,10 @@ describe("ranked decision queue (R20)", () => {
       // These writes go straight to the table (as another process might), so step past the few-seconds
       // kept tally first (BOS-996).
       ctx.advance(6_000);
-      await ctx.db.update(decisions).set({ staleAt: null, staleReason: null }).where(eq(decisions.id, stale.id));
+      await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, movingTicket.id));
       expect(await tally()).toEqual({ open: 3, waiting: 1 });
       ctx.advance(6_000);
-      await ctx.db.update(decisions).set({ staleAt: ctx.clock(), staleReason: "you changed it", recheckStage: "author" }).where(eq(decisions.id, plain.id));
+      await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, movingTicket.id));
       expect(await tally()).toEqual({ open: 2, waiting: 2 });
       // Answering the hands-on card drops it out of both figures at once: an answer clears the kept tally.
       await ctx.req("POST", `/api/decisions/${hands.id}/answer`, { answer: "Done" });
@@ -443,7 +440,8 @@ describe("ranked decision queue (R20)", () => {
       expect(dash.queueRows).toBe(0);
       // Past the few seconds the queue is walked again, so a card moving between groups shows at once.
       ctx.advance(6_000);
-      await ctx.db.update(decisions).set({ staleAt: ctx.clock(), staleReason: "you changed it", recheckStage: "author" }).where(sql`${decisions.companyId} = ${ctx.company.id}`);
+      const sentBackTicket = await ctx.ticket({ title: "Ship the invoicing page", state: "in_progress", assigneeAgentId: ctx.worker.id });
+      await ctx.db.update(decisions).set({ kind: "approval", context: { type: "check_stuck", ticketId: sentBackTicket.id, command: "scripts/check-all.sh", output: "failed" } as never }).where(sql`${decisions.companyId} = ${ctx.company.id}`);
       const later = await measure(`/api/decisions/tally?companyId=${ctx.company.id}`);
       expect(later.body).toMatchObject({ open: 0, waiting: 1 });
       expect(later.queueRows).toBeGreaterThan(0);
@@ -1746,7 +1744,7 @@ describe("queue reads only what the open cards reach (BOS-413)", () => {
     expect(row.about).toEqual([expect.objectContaining({ ticketId: finished.id, title: "Finished" })]);
     // Same chain as the old whole-table walk.
     const legacyRaw = await legacyQueue(ctx.db, () => new Date());
-    const old = legacyRaw.map((r) => ({ ...r, about: row.about, projects: row.projects, refs: {}, rechecking: null, notRechecked: null, createdAt: r.createdAt.toISOString() }));
+    const old = legacyRaw.map((r) => ({ ...r, about: row.about, projects: row.projects, refs: {}, createdAt: r.createdAt.toISOString() }));
     expect(mine).toEqual(old);
   });
 
@@ -1791,8 +1789,6 @@ describe("queue reads only what the open cards reach (BOS-413)", () => {
     const about = (id: string) => [{ ticketId: id, title: id === root[0]!.id ? "Root 0" : "Branch 0", ref: id === root[0]!.id ? "APP-1" : "APP-5" }];
     const old = legacyRaw.map((r) => ({
       ...r,
-      rechecking: null,
-      notRechecked: null,
       about: r.id === heldCards[0]!.id ? about(root[0]!.id) : r.id === heldCards[1]!.id ? about(branch[0]!.id) : [],
       // The project of each ticket a card is about; the unrelated card names none, so it is company-wide.
       projects: r.id === heldCards[0]!.id || r.id === heldCards[1]!.id ? [{ id: ctx.project.id, name: "Customer app" }] : [],
