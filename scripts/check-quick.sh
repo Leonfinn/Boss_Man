@@ -1035,7 +1035,7 @@ if [ -n "$root_only_files" ]; then
   echo "SKIP  root-only cases (first run is GitHub): $(tr '\n' ' ' <<<"$root_only_files" | sed 's/ $//')"
 fi
 # If the heavy phase already built apps/web before running browser tests (web_built_early), skip building it again.
-if [ "$web_build" -eq 1 ] && [ "$web_built_early" -eq 0 ]; then step "build web" pnpm --filter @boss-man/web build; fi
+if [ "$web_build" -eq 1 ] && [ "$web_built_early" -eq 0 ]; then test_step "build web" pnpm --filter @boss-man/web build; fi
 
 # BOS-2484: the squeeze step. Each new or changed vitest file (web, server, shared, launcher, updater; not the runner, and
 # not scripts/squeeze-skip.txt) runs on one slow, busy CPU (scripts/squeeze-test.sh). In BOS-1754 that showed 4 of 6 new tests

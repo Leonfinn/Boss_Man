@@ -379,7 +379,7 @@ for p in server web shared other; do logged "pnpm --filter @boss-man/$p typechec
 ! sed -n '/^pnpm --filter .* typecheck$/,$p' "$LOG" | grep -q "exec vitest" || fail "a test step ran after a failed typecheck: $(cat "$LOG")"
 wrt "FAIL  typecheck @boss-man/server (exit 1)" "compile failure named"
 wrt "error TS2304: Cannot find name 'x'." "compile error shown"
-for s in "tests related to @boss-man/shared changes" "tests related to @boss-man/server changes" "whole-repo tests (apps/server," "whole-repo tests (apps/web," "shell tests (1: scripts/compiled.test.sh)"; do
+for s in "tests related to @boss-man/shared changes" "tests related to @boss-man/server changes" "whole-repo tests (apps/server," "whole-repo tests (apps/web," "shell tests (1: scripts/compiled.test.sh)" "build web"; do
   grep -F "SKIP  $s" "$t/out" | grep -qF ": a typecheck failed, so this merge check ends without it" || fail "no SKIP line with the reason for '$s': $(cat "$t/out")"
 done
 ! grep -q "^PASS  shell tests" "$t/out" || fail "shell tests ran after a failed typecheck: $(cat "$t/out")"
