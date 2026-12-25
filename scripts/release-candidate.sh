@@ -193,7 +193,7 @@ history_file() { # <full sha>
 # Prints nothing and returns 0 when it passes; the reason and 1 when it does not; "could not read ..." and 75 when GitHub or
 # main's history can't be read.
 ci_reason() {
-  local sha own green pos id at event status conclusion created url
+  local sha own green id at event status conclusion created url
   local OPEN=() BAD=()
   sha="$(git rev-parse --verify -q "$1^{commit}")" || sha="$1"
   own="$CACHE/own-$sha"
@@ -214,7 +214,7 @@ ci_reason() {
   done < <(grep -v '^#' "$own" | sort -t $'\t' -k6,6r)
   if [ "${#OPEN[@]}" -gt 0 ]; then
     if ! history_file "$sha"; then echo "could not read the CI runs"; return 75; fi
-    while IFS=$'\t' read -r pos id at event status conclusion created url; do
+    while IFS=$'\t' read -r _ id at event status conclusion created url; do
       [ "${#OPEN[@]}" -gt 0 ] || break
       judge_run "$id" "$at" "$event" "$status" "$conclusion" "$created" "$url" || { echo "could not read the CI runs"; return 75; }
     done <"$CACHE/before-$sha"
@@ -393,7 +393,7 @@ cmd_ci() {
   case "$rc" in
     0) echo "${sha:0:12}: every CI job's newest real run passed"; return 0 ;;
     75) echo "${sha:0:12}: $why, so whether its tests passed is unknown" >&2 ;;
-    *) echo "${sha:0:12}: $why. Re-run the named job on GitHub, or release a later main commit once it has passed there." >&2 ;;
+    *) echo "${sha:0:12}: $why. Wait for or re-run that CI run on GitHub, or release a later main commit whose jobs have all passed." >&2 ;;
   esac
   return "$rc"
 }

@@ -417,6 +417,7 @@ grep -q "the registry kept failing" "$S/err" || fail "persistent registry 503 mu
 
 # 15. BOS-4846: 25 December 2026. A commit fails check and web-browser; the next one touches nothing they test, so its CI run
 # skips them and ends "success". It must not be released on the strength of that run. C2 is the last release here.
+# shellcheck disable=SC2016 # GitHub lists a skipped matrix job by its literal name
 skipped='{"jobs":{"changes":"success","check":"skipped","web-browser":"skipped","images (${{ matrix.arch }})":"skipped"}}'
 broken='{"conclusion":"failure","jobs":{"changes":"success","check":"failure","web-browser":"failure","images (amd64)":"success"}}'
 broken_main() { reset; good "$C2"; echo "$C2" >"$S/fake/target"; published "$C3"; published "$C4"; echo "$broken" >"$S/fake/ci/$C3"; echo "$skipped" >"$S/fake/ci/$C4"; }

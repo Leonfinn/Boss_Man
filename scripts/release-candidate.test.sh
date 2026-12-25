@@ -4,6 +4,7 @@
 # Release can use a commit now: a green push CI run, every image for amd64 and arm64, and workflow files equal to main's;
 # the 19979be94 case from release run #11 (10 Dec 2026: CI cancelled, no images, a workflow file changed after it) and the
 # reason each commit is turned down.
+# shellcheck disable=SC2016 # GitHub lists a skipped matrix job by its literal name, "images (${{ matrix.arch }})"
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CAND="$REPO_ROOT/scripts/release-candidate.sh"
