@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { companies, costEvents, decisions, failureSignatures, fundingSources, quotaSamples, runnerEvents, runners, runs } from "../src/db/schema.js";
-import { failureSignaturesDays, KEEP_FOR_CONTEXT, measureRunnerEvents, pruneFailureSignatures, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsCeilingBytes, runnerEventsDays, runnerEventsMinDays, RUNNER_EVENTS_CEILING_BYTES, RUNNER_EVENTS_MIN_KEEP_DAYS } from "../src/services/housekeeping.js";
+import { companies, costEvents, decisions, failureSignatures, fundingSources, quotaSamples, runnerEvents, runners, runs, settings } from "../src/db/schema.js";
+import { failureSignaturesDays, KEEP_FOR_CONTEXT, measureRunnerEvents, pruneFailureSignatures, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsCeilingBytes, runnerEventsDays, runnerEventsMinDays, RUNNER_EVENTS_CEILING_BYTES, RUNNER_EVENTS_GROWTH_KEY, RUNNER_EVENTS_MIN_KEEP_DAYS } from "../src/services/housekeeping.js";
+import { serverStatusService } from "../src/services/server-status.js";
 
 const DAY = 86_400_000;
 describe("runner events prune (BOS-416)", () => {
@@ -213,8 +214,73 @@ describe("runner events size ceiling (BOS-4755)", () => {
     await close();
   });
 
-  it("logs rows and bytes per event type/update kind per day from the daily pass", async () => {
-    const { db, close, now, rn } = await seed();
+  it("keeps one alert key per condition so an answered trimmed-to-fit card does not block a worse card", async () => {
+    const { db, close, now, co, rn } = await seed();
+    await db.insert(runnerEvents).values(
+      Array.from({ length: 10 }, (_, i) =>
+        event(rn.id, i + 1, 20 - i, now, {
+          payload: { runId: "00000000-0000-0000-0000-000000000000", update: { kind: "tool_call", title: `t${String(i).padStart(2, "0")} ${"x".repeat(200)}` } },
+        }),
+      ),
+    );
+    const before = await measureRunnerEvents(db, { now, cutoff: new Date(now.getTime() - 30 * DAY) });
+    const ceilingFit = Math.floor(before.estimatedBytes * 0.72);
+    const raised: Array<{ kind: string; question: string; companyId: string; dedupeKey: string }> = [];
+    const alert = async (input: { kind: string; question: string; companyId: string; dedupeKey: string }) => {
+      raised.push(input);
+      await db
+        .insert(decisions)
+        .values({ companyId: input.companyId, kind: "question", question: input.question, recommendedOption: "Got it", tier: "ceo", status: "open", dedupeKey: input.dedupeKey, context: { ladder: { kind: input.kind } } } as never);
+      return { id: "card" };
+    };
+    const opts = { now, ceilingBytes: ceilingFit, batch: 1, alert: alert as never, homeCompany: async () => co.id };
+    await pruneRunnerEvents(db, opts);
+    expect(raised).toHaveLength(1);
+    expect(raised[0]!.question).toContain("trimmed");
+    await db.update(decisions).set({ status: "answered", answer: "Got it" }).where(eq(decisions.dedupeKey, raised[0]!.dedupeKey));
+    await db.insert(runnerEvents).values(
+      event(rn.id, 99, 1, now, { payload: { runId: "00000000-0000-0000-0000-000000000000", update: { kind: "tool_call", title: `big ${"y".repeat(2000)}` } } }),
+    );
+    await pruneRunnerEvents(db, { ...opts, ceilingBytes: 1 });
+    expect(raised).toHaveLength(2);
+    expect(raised[1]!.dedupeKey).not.toBe(raised[0]!.dedupeKey);
+    expect(raised[1]!.question).toContain("could not get under");
+    await close();
+  });
+
+  it("keeps an answered alert key just under the ceiling and frees it only clearly below", async () => {
+    const { db, close, now, co, rn } = await seed();
+    await db.insert(runnerEvents).values([event(rn.id, 1, 5, now), event(rn.id, 2, 4, now), event(rn.id, 3, 1, now)]);
+    const before = await measureRunnerEvents(db, { now, cutoff: new Date(now.getTime() - 30 * DAY) });
+    const live = before.estimatedBytes;
+    const raised: Array<{ kind: string; question: string; companyId: string; dedupeKey: string }> = [];
+    const alert = async (input: { kind: string; question: string; companyId: string; dedupeKey: string }) => {
+      raised.push(input);
+      await db
+        .insert(decisions)
+        .values({ companyId: input.companyId, kind: "question", question: input.question, recommendedOption: "Got it", tier: "ceo", status: "open", dedupeKey: input.dedupeKey, context: { ladder: { kind: input.kind } } } as never);
+      return { id: "card" };
+    };
+    const base = { now, batch: 1, alert: alert as never, homeCompany: async () => co.id };
+    await pruneRunnerEvents(db, { ...base, ceilingBytes: Math.max(1, Math.floor(live * 0.9)) });
+    expect(raised).toHaveLength(1);
+    await db.update(decisions).set({ status: "answered", answer: "Got it" }).where(eq(decisions.dedupeKey, raised[0]!.dedupeKey));
+    // Just under the ceiling (about 95%): the key is not freed, so crossing back over raises nothing.
+    await pruneRunnerEvents(db, { ...base, ceilingBytes: Math.ceil(live / 0.95) });
+    expect(raised).toHaveLength(1);
+    await pruneRunnerEvents(db, { ...base, ceilingBytes: Math.max(1, live - 1) });
+    expect(raised).toHaveLength(1);
+    // Clearly under (about 80%): the key is freed and a later crossing alerts again.
+    await pruneRunnerEvents(db, { ...base, ceilingBytes: Math.ceil(live / 0.8) });
+    const [row] = await db.select({ dedupeKey: decisions.dedupeKey }).from(decisions);
+    expect(row?.dedupeKey).toBeNull();
+    await pruneRunnerEvents(db, { ...base, ceilingBytes: Math.max(1, live - 1) });
+    expect(raised).toHaveLength(2);
+    await close();
+  });
+
+  it("logs and stores rows and bytes per event type/update kind per day, readable from server_status", async () => {
+    const { db, close, now, co, rn } = await seed();
     const twoDaysAgo = new Date(now.getTime() - 2 * DAY);
     await db.insert(runnerEvents).values([
       event(rn.id, 1, 2, now, { type: "run.update", payload: { runId: "00000000-0000-0000-0000-000000000000", update: { kind: "tool_call", title: "x".repeat(200) } } }),
@@ -224,11 +290,38 @@ describe("runner events size ceiling (BOS-4755)", () => {
     const logs: string[] = [];
     await pruneRunnerEvents(db, { now, ceilingBytes: RUNNER_EVENTS_CEILING_BYTES, log: (m) => logs.push(m) });
     const joined = logs.join("\n");
-    expect(joined).toContain(`runner_events growth ${twoDaysAgo.toISOString().slice(0, 10)}`);
+    const day = twoDaysAgo.toISOString().slice(0, 10);
+    expect(joined).toContain(`runner_events growth ${day}`);
     expect(joined).toContain("run.update/tool_call=1 rows");
     expect(joined).toContain("run.cost/(none)=1 rows");
     expect(joined).toContain("run.update/reasoning=1 rows");
     expect(joined).toContain("runner_events live estimate");
+
+    const [stored] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RUNNER_EVENTS_GROWTH_KEY));
+    const value = stored?.value as { measuredAt: string; rows: Array<Record<string, unknown>> };
+    expect(value.measuredAt).toBe(now.toISOString());
+    expect(value.rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ day, type: "run.update", kind: "tool_call", rows: 1, bytes: expect.any(Number) }),
+        expect.objectContaining({ day, type: "run.cost", kind: "(none)", rows: 1, bytes: expect.any(Number) }),
+        expect.objectContaining({ type: "run.update", kind: "reasoning", rows: 1, bytes: expect.any(Number) }),
+      ]),
+    );
+    for (const row of value.rows) expect(Object.keys(row).sort()).toEqual(["bytes", "day", "kind", "rows", "type"]);
+
+    const status = await serverStatusService(db, {
+      role: () => "leader",
+      isConnected: () => false,
+      hold: async () => null,
+      errors: { recent: () => [], count: () => 0, untagged: () => 0 } as never,
+      deploy: async () => ({ enabled: false, pending: false, status: null, available: null }),
+      commit: "abcdef12",
+      startedAt: now,
+      now: () => now,
+    }).status(co.id);
+    expect(status.runnerEventsGrowth).toEqual(value);
+    expect(JSON.stringify(status.runnerEventsGrowth)).not.toContain("title");
+    expect(JSON.stringify(status.runnerEventsGrowth)).not.toContain("x".repeat(10));
     await close();
   });
 

@@ -1,6 +1,6 @@
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { companies, decisions } from "../db/schema.js";
+import { companies, decisions, settings } from "../db/schema.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { policyRulesService } from "./policy-rules.js";
 
@@ -15,6 +15,8 @@ export const RUNNER_EVENTS_GROWTH_DAYS = 7;
 const DAY_MS = 86_400_000;
 
 export type RunnerEventGrowthRow = { day: string; type: string; kind: string; rows: number; bytes: number };
+export type RunnerEventsGrowthRecord = { measuredAt: string; rows: RunnerEventGrowthRow[] };
+export const RUNNER_EVENTS_GROWTH_KEY = "runner_events_growth";
 
 const RUN_ID_UUID = sql`(case when e.payload->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (e.payload->>'runId')::uuid else null end)`;
 
@@ -140,6 +142,30 @@ export async function measureRunnerEvents(
   return { heapBytes, estimatedBytes: Math.ceil(heapBytes * RUNNER_EVENTS_INDEX_ALLOWANCE), breakdown };
 }
 
+export async function readRunnerEventsGrowth(db: Db): Promise<RunnerEventsGrowthRecord | null> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RUNNER_EVENTS_GROWTH_KEY)).limit(1);
+  const v = row?.value as Partial<RunnerEventsGrowthRecord> | undefined;
+  if (!v || typeof v.measuredAt !== "string" || !Array.isArray(v.rows)) return null;
+  return {
+    measuredAt: v.measuredAt,
+    rows: v.rows.map((r) => ({
+      day: String(r.day ?? ""),
+      type: String(r.type ?? ""),
+      kind: String(r.kind ?? ""),
+      rows: Number(r.rows ?? 0),
+      bytes: Number(r.bytes ?? 0),
+    })),
+  };
+}
+
+async function storeRunnerEventsGrowth(db: Db, at: Date, rows: RunnerEventGrowthRow[]): Promise<void> {
+  const value: RunnerEventsGrowthRecord = {
+    measuredAt: at.toISOString(),
+    rows: rows.map((r) => ({ day: r.day, type: r.type, kind: r.kind, rows: r.rows, bytes: r.bytes })),
+  };
+  await db.insert(settings).values({ key: RUNNER_EVENTS_GROWTH_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+}
+
 function topGrowthText(rows: RunnerEventGrowthRow[], limit = 5): string {
   const agg = new Map<string, { type: string; kind: string; rows: number; bytes: number }>();
   for (const r of rows) {
@@ -245,6 +271,11 @@ export async function pruneRunnerEvents(
   const fileBytes = stopped ? null : await runnerEventsTableBytes(db);
 
   if (measured) {
+    try {
+      await storeRunnerEventsGrowth(db, at, measured.breakdown);
+    } catch (err) {
+      opts.log?.(`runner_events growth could not be stored: ${err instanceof Error ? err.message : String(err)}`);
+    }
     logGrowth(measured.breakdown, opts.log);
     opts.log?.(
       `runner_events live estimate ${formatBytes(measured.estimatedBytes)} (ceiling ${formatBytes(ceiling)}), file ${fileBytes === null ? "unknown" : formatBytes(fileBytes)} (information only), trimmed ${trimmed} row(s)`,
@@ -252,36 +283,43 @@ export async function pruneRunnerEvents(
   }
 
   const shouldAlert = !stopped && overBefore && (trimmed > 0 || stillOver);
-  if (!stopped && opts.alert && (shouldAlert || (measured && !overBefore))) {
+  const clearlyUnder = !stopped && !!measured && !overBefore && measured.estimatedBytes * 10 < ceiling * 9;
+  if (!stopped && opts.alert && (shouldAlert || clearlyUnder)) {
     let companyId = (await opts.homeCompany?.().catch(() => null)) ?? null;
     if (!companyId) companyId = (await db.select({ id: companies.id }).from(companies).limit(1))[0]?.id ?? null;
-    const key = companyId ? `runner-events-size:${companyId}` : null;
-    if (companyId && key) {
-      const [existing] = await db.select({ id: decisions.id }).from(decisions).where(eq(decisions.dedupeKey, key)).limit(1);
-      if (shouldAlert && !existing) {
-        const top = topGrowthText(measured!.breakdown);
-        const fileText = fileBytes === null ? "unknown" : formatBytes(fileBytes);
-        const action = stillOver
-          ? `The clean-up could not get under the ceiling: protected rows and rows younger than ${minDays} days already use that much. Check the daily growth log for the largest event types; if the minimum keep is the cause, the owner can lower BOSSMAN_RUNNER_EVENTS_MIN_DAYS or raise BOSSMAN_RUNNER_EVENTS_MAX_BYTES in the host's .env.`
-          : `The clean-up removed the oldest rows older than ${minDays} days (cutting into the ${days}-day keep) to get back under the ceiling. Check the daily growth log for the largest event types; the owner can raise BOSSMAN_RUNNER_EVENTS_MAX_BYTES or lower BOSSMAN_RUNNER_EVENTS_MIN_DAYS in the host's .env if that trade-off is not wanted.`;
-        await opts.alert({
-          companyId,
-          kind: "runner_events_table_size",
-          from: "ceo",
-          why: `runner messages live data passed their ${formatBytes(ceiling)} size ceiling`,
-          dedupeKey: key,
-          question:
-            `Runner messages (runner_events) hold about ${formatBytes(measured!.estimatedBytes)} of live data, above the ${formatBytes(ceiling)} ceiling (BOS-4755). ` +
-            `${trimmed > 0 ? `The clean-up trimmed ${trimmed.toLocaleString("en-GB")} oldest rows older than ${minDays} days. ` : ""}${action} ` +
-            `The table file is ${fileText}; that figure is information only, because deleting rows lets the table reuse space rather than shrinking the file, and returning disk to the host needs a separate compaction. ` +
-            `Top growth over the last ${breakdownDays} days: ${top}. ` +
-            `This card is raised once for this condition and does not repeat while it persists.`,
-        });
-      } else if (!overBefore) {
+    if (companyId) {
+      const overKey = `runner-events-size-over:${companyId}`;
+      const trimmedKey = `runner-events-size-trimmed:${companyId}`;
+      const key = stillOver ? overKey : trimmedKey;
+      if (shouldAlert) {
+        const [existing] = await db.select({ id: decisions.id }).from(decisions).where(eq(decisions.dedupeKey, key)).limit(1);
+        if (!existing) {
+          const top = topGrowthText(measured!.breakdown);
+          const fileText = fileBytes === null ? "unknown" : formatBytes(fileBytes);
+          const action = stillOver
+            ? `The clean-up could not get under the ceiling: protected rows and rows younger than ${minDays} days already use that much. Check the daily growth log or server_status runnerEventsGrowth for the largest event types; if the minimum keep is the cause, the owner can lower BOSSMAN_RUNNER_EVENTS_MIN_DAYS or raise BOSSMAN_RUNNER_EVENTS_MAX_BYTES in the host's .env.`
+            : `The clean-up removed the oldest rows older than ${minDays} days (cutting into the ${days}-day keep) to get back under the ceiling. Check the daily growth log or server_status runnerEventsGrowth for the largest event types; the owner can raise BOSSMAN_RUNNER_EVENTS_MAX_BYTES or lower BOSSMAN_RUNNER_EVENTS_MIN_DAYS in the host's .env if that trade-off is not wanted.`;
+          await opts.alert({
+            companyId,
+            kind: "runner_events_table_size",
+            from: "ceo",
+            why: stillOver
+              ? `runner messages live data is over its ${formatBytes(ceiling)} ceiling and could not be trimmed under it`
+              : `runner messages live data passed its ${formatBytes(ceiling)} ceiling and was trimmed to fit`,
+            dedupeKey: key,
+            question:
+              `Runner messages (runner_events) hold about ${formatBytes(measured!.estimatedBytes)} of live data, above the ${formatBytes(ceiling)} ceiling (BOS-4755). ` +
+              `${trimmed > 0 ? `The clean-up trimmed ${trimmed.toLocaleString("en-GB")} oldest rows older than ${minDays} days. ` : ""}${action} ` +
+              `The table file is ${fileText}; that figure is information only, because deleting rows lets the table reuse space rather than shrinking the file, and returning disk to the host needs a separate compaction. ` +
+              `Top growth over the last ${breakdownDays} days: ${top}. ` +
+              `This card is raised once for this condition and does not repeat while it persists.`,
+          });
+        }
+      } else {
         await db
           .update(decisions)
           .set({ dedupeKey: null })
-          .where(and(eq(decisions.dedupeKey, key), ne(decisions.status, "open")));
+          .where(and(inArray(decisions.dedupeKey, [overKey, trimmedKey]), ne(decisions.status, "open")));
       }
     }
   }
