@@ -52,6 +52,7 @@ describe("ensureCiIdentityCard", () => {
       expect(steps).toContain("Save your recovery codes");
       expect(steps).toContain("add a passkey there");
       expect(steps).toContain("pick 90 days");
+      expect(steps).toContain("tick This secret expires");
       expect(steps).toContain("Ends on");
       expect(steps).not.toContain("Fine-grained tokens. Repository access");
       expect(JSON.stringify(open[0])).not.toMatch(/ghp_|github_pat_/);

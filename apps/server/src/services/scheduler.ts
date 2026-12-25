@@ -62,6 +62,7 @@ import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
+import { FEEDBACK_NOTE_REASON, mergeFeedbackNoteWakeText } from "./feedback-wake.js";
 export { WAKE_CLASS, wakeClass, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 
 export type Limits = {
@@ -293,6 +294,10 @@ export type WakeInput = {
   replyLane?: boolean;
   /** BOS-3703: a "decision" wake for the CEO that can wait in the CEO's batch (a lesson card). Other reasons are placed by wake-classes.ts. Not stored. */
   batch?: boolean;
+  /** BOS-4261: the CEO fallback wording for a merged feedback-note wake (no Support agent). Not stored. */
+  feedbackForCeo?: boolean;
+  /** BOS-4261: the company's Support agent is paused, for the CEO fallback wording. Not stored. */
+  feedbackPausedSupport?: boolean;
 };
 
 /**
@@ -2133,14 +2138,15 @@ export function schedulerService(
      * waiting for the same agent, ticket and reason, held for that reason's batch window; and
      * otherwise a new wake is queued, through every guard in wake().
      */
-    async notify(agentId: string, input: Omit<WakeInput, "agentId" | "defer" | "steerRunId">): Promise<WakeResult> {
+    async notify(agentId: string, input: Omit<WakeInput, "agentId" | "steerRunId">): Promise<WakeResult> {
       const ticketId = input.ticketId ?? null;
       const note = input.note ?? null;
       const urgent = await isUrgentTicket(ticketId);
       const priority = input.priority ?? 2;
       const t = now();
       // Chat runs have their own tools, and a watch report, a tree-stopped brief or a retro (its duty lines go in the prompt) is built from its wake, so none takes a steer.
-      if (note && input.reason !== CHAT_REASON && !isReplyLane(input.reason) && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && input.reason !== RETRO_REASON) {
+      // BOS-4261 review: a feedback note never steers into a live run, so notes always join the one waiting wake (a public portal cannot feed a running agent).
+      if (note && !input.defer && input.reason !== CHAT_REASON && !isReplyLane(input.reason) && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && input.reason !== RETRO_REASON && input.reason !== FEEDBACK_NOTE_REASON) {
         // BOS-3305: a run started by a wake with no ticket of its own (a chased or nudged run whose note names one ticket) is recorded
         // on that ticket but opens in the agent's own folder. A notice for the ticket (a review send-back) steered into it would be
         // read there and could not be acted on, and nothing would start a run in the checkout. Only a review run is the exception
@@ -2159,7 +2165,7 @@ export function schedulerService(
       }
       // How long a reason waits for more of itself; 0 still joins a wake that is already waiting.
       // An urgent ticket's note takes no wait at all (BOS-253): no batch window and no quiet hours.
-      const window = ({ [ANSWER_REASON]: limits.answerBatchMs, [REVIEW_REASON]: limits.reviewBatchMs, unblocked: limits.quickBatchMs, assigned: limits.quickBatchMs, [WIKI_REASON]: limits.wikiBatchMs } as Record<string, number>)[input.reason] ?? 0;
+      const window = ({ [ANSWER_REASON]: limits.answerBatchMs, [REVIEW_REASON]: limits.reviewBatchMs, unblocked: limits.quickBatchMs, assigned: limits.quickBatchMs, [WIKI_REASON]: limits.wikiBatchMs, [FEEDBACK_NOTE_REASON]: limits.quickBatchMs } as Record<string, number>)[input.reason] ?? 0;
       // BOS-2172: a note sent after its ticket was finished never joins a wake queued before that: the scheduler drops
       // those by their creation time, and the new note (the owner or a colleague writing on a done ticket) must still wake.
       const [closed] = ticketId ? await db.select({ at: tickets.stateChangedAt }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "done"))) : [];
@@ -2178,10 +2184,14 @@ export function schedulerService(
         const swapped = ag ? await this.replyLane(ag, input) : undefined;
         if (swapped) return swapped;
       }
-      if (!waiting) return this.wake({ ...input, agentId, ...(window > 0 && !urgent ? { defer: { until: new Date(t.getTime() + window), why: `waiting briefly for more "${input.reason}"` } } : {}) });
+      const batchDefer = window > 0 && !urgent ? { until: new Date(t.getTime() + window), why: `waiting briefly for more "${input.reason}"` } : null;
+      const initialDefer = !urgent && input.defer && (!batchDefer || input.defer.until > batchDefer.until) ? input.defer : batchDefer;
+      if (!waiting) return this.wake({ ...input, agentId, ...(initialDefer ? { defer: initialDefer } : {}) });
       // Each note waits the window again, up to answerBatchMaxMs after the first.
       const latest = Math.min(waiting.createdAt.getTime() + limits.answerBatchMaxMs, t.getTime() + window);
       let notBefore = waiting.status === "deferred" && waiting.notBefore ? new Date(Math.max(waiting.notBefore.getTime(), latest)) : waiting.notBefore;
+      const forcedDefer = !urgent && input.defer && (!notBefore || input.defer.until > notBefore) ? input.defer : null;
+      if (forcedDefer) notBefore = forcedDefer.until;
       // A high-priority note ends a quiet-hours or quota-held wait (BOS-227), and so does any note
       // on an urgent ticket (BOS-253): the wait may have been set by the routine work it joined.
       const holds = waiting.statusReason === "quiet hours" || waiting.statusReason === WORKING_HOURS_REASON || waiting.statusReason?.startsWith("subscription ");
@@ -2193,10 +2203,18 @@ export function schedulerService(
       const listed = !note || !!waiting.note?.includes(input.reason === REVIEW_REASON ? (note.split(" ")[1] ?? "\0") : note);
       // A newer scheduled wake replaces the unstarted one (DR-002), since it says what is true now;
       // the watch and tree wakes list tickets, so theirs add to the list instead.
-      const replaces = wakeClassOf(input) === "scheduled" && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && !!note;
+      const replaces = wakeClassOf(input) === "scheduled" && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && input.reason !== FEEDBACK_NOTE_REASON && !!note;
+      const mergedNote =
+        input.reason === FEEDBACK_NOTE_REASON && note
+          ? mergeFeedbackNoteWakeText(waiting.note, note, { forCeo: !!input.feedbackForCeo, pausedSupport: !!input.feedbackPausedSupport })
+          : replaces
+            ? note
+            : listed
+              ? waiting.note
+              : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n");
       const [row] = await db
         .update(wakes)
-        .set({ ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}), note: replaces ? note : listed ? waiting.note : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n"), priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : {}) })
+        .set({ ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}), note: mergedNote, priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : forcedDefer && waiting.status !== "deferred" ? { status: "deferred" as const, statusReason: forcedDefer.why } : {}) })
         .where(eq(wakes.id, waiting.id))
         .returning();
       if (release && deps.tickOnWake !== false) void this.tick().catch((err) => deps.log?.(`scheduler pass after a wake failed: ${(err as Error).message}`));

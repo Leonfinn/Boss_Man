@@ -194,10 +194,11 @@ describe("no known value is left as a placeholder, and no command is changed by 
   // Any <...> on the line (after --host, after --dir, anywhere) pastes as a shell redirect; a variable the reader has not set pastes as nothing.
   const pastesBroken = (l: string) => /<[^<>]*>/.test(l) || /--host\s+\$\{?[A-Za-z_]/.test(l);
   for (const { file, text } of files) {
-    it(`${file}: the one-command install line has no <placeholder> and asks GitHub for one release`, () => {
+    it(`${file}: the one-command install line has no <placeholder> and finds the release without GitHub's limited API`, () => {
       const bad = installLines(text).flatMap((l) => [
         ...(pastesBroken(l) ? [`${file}: the install command has a <placeholder> or a variable the reader has not set, so it breaks when pasted: ${l}`] : []),
-        ...(/releases\?per_page=1/.test(l) ? [] : [`${file}: the release lookup does not ask for one release (?per_page=1), so it reads the whole release list: ${l}`]),
+        // BOS-4825: api.github.com answers one address 60 times an hour, so a visitor behind a shared one got a 404.
+        ...(/releases\.atom/.test(l) && !/api\.github\.com/.test(l) ? [] : [`${file}: the release lookup does not read the releases feed (releases.atom): ${l}`]),
         // BOS-4137: grep -m1 quits on the first match and curl, still writing the 53 KB answer, prints "curl: (23)". Let grep read it all.
         ...(/grep -m1/.test(l) ? [`${file}: the release lookup uses grep -m1, which cuts curl off and prints "curl: (23)": ${l}`] : []),
       ]);
@@ -206,7 +207,7 @@ describe("no known value is left as a placeholder, and no command is changed by 
   }
 
   it("install line rule: a pasted placeholder fails, the machine's own address passes", () => {
-    const lookup = 'curl -fsSL "https://x/$(curl -fsS "https://api.github.com/repos/o/r/releases?per_page=1" | grep tag | head -n 1)/install-images.sh" | bash -s --';
+    const lookup = 'curl -fsSL "https://x/$(curl -fsSL "https://github.com/o/r/releases.atom" | grep tag | head -n 1)/install-images.sh" | bash -s --';
     expect(pastesBroken(`${lookup} --host <host-ip>`)).toBe(true);
     expect(pastesBroken(`${lookup} --dir /mnt/<your pool>/boss-man`)).toBe(true);
     expect(pastesBroken(`${lookup} --host $MY_IP`)).toBe(true);

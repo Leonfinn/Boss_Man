@@ -805,18 +805,20 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
           {message.text}
         </span>
       )}
-      {/* Security round 1 (B2): agy must read its own sign-in, so an agent on a Gemini model can too. Scopes read from
+      {/* Security round 1 (B2): agy must read its own sign-in. BOS-4549: with the agent fence on, the runner keeps an agent's
+          commands and file tools from it, but for a swapped link at the right moment; with it off, commands can read it. The
+          card says both, since each runner may differ. Scopes read from
           agy 1.5.23's own sign-in link on 4 Dec 2026: cloud-platform and offline access, among others. BOS-4144: the
           warning stays one line with the "!" mark; the rest of it and Google's terms fold under "About this sign-in",
           which opens by itself until Google is signed in (design BOS-4131 section 4.1). */}
       <span className="card-warning">
         <span>
-          <strong>Agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
+          <strong>With the agent fence off, agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
         </span>
       </span>
       <Fold stateKey={fundingFoldKey(source.id, "about-signin")} label="About this sign-in" meta="why, and Google's terms" forceOpen={state !== "signed_in" || !!link}>
         <span style={{ fontSize: 12 }}>
-          Google's tool needs it on the runner, so an agent running there can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
+          Google's tool needs it on the runner. With the agent fence on (Settings → Permissions), Boss Man keeps an agent's commands and file tools away from it, though an agent that tried on purpose might still find a way. With the fence off, an agent can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
         </span>
         <span className="muted" style={{ fontSize: 12 }}>
           Agents on this subscription run through Google's own Antigravity tool on your runner, as Google's terms allow; the sign-in stays there and never reaches Boss Man's server. Use a personal Google Account (not Workspace), for your own subscription only. Google uses these conversations to improve its products unless you turn that off in Antigravity's settings (where exactly: not yet confirmed). Boss Man's own model calls stay on your other funding sources.
