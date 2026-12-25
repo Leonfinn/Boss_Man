@@ -162,7 +162,7 @@ describe("deleting a company (BOS-3869)", () => {
     expect(c.fake.running.has("main-co")).toBe(true);
     // A scheduler pass after the delete doesn't trip on the gone company.
     await c.scheduler.tickOnce();
-    // The cascade indexes on the tables linked through tickets are present (migration 0261).
+    // The cascade indexes on the tables linked through tickets are present (migration 0265).
     const idx = (await c.db.execute(sql`select indexname from pg_indexes where indexname in ('activity_ticket', 'runs_run_ticket', 'wakes_ticket') order by 1`)) as unknown as { rows: Array<{ indexname: string }> };
     expect(idx.rows.map((r) => r.indexname)).toEqual(["activity_ticket", "runs_run_ticket", "wakes_ticket"]);
   });
