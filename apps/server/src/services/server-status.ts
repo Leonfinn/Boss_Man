@@ -18,6 +18,7 @@ import type { ErrorBuffer } from "./error-buffer.js";
 import type { MemorySampler } from "./memory-sampler.js";
 import type { NetguardAllowReport } from "./netguard-allow.js";
 import { lastRestart } from "./runner-restarts.js";
+import { readRunnerEventsGrowth } from "./housekeeping.js";
 import { dryRunEventWatches } from "./event-subscriptions.js";
 import { ownerSetupFacts } from "./owner-record.js";
 import { companyReleaseWindows } from "./release-window.js";
@@ -64,6 +65,8 @@ export type ServerStatusDeps = {
   permissions?: (companyId: string) => unknown;
   /** Synthetic's cached quota reading, its age, history and this company's agents paid from it (BOS-239). */
   syntheticUsage?: (companyId: string) => Promise<unknown>;
+  /** The daily install test's last result: when, pass or fail, link to the run (main-ci.ts latestDailyInstall, BOS-4139). Absent or null: not run yet. */
+  dailyInstall?: (companyId: string) => Promise<unknown>;
   /** Each Claude subscription's newest stored quota reports, window by window, read-only (funding.claudeQuotaReports, BOS-2676). */
   claudeQuota?: () => Promise<unknown>;
   /** How far the Funding card's split of a plan's week between companies is from the plan's own meter; names no company (plan-share.ts, BOS-4674). */
@@ -256,6 +259,8 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
     mergeTrainOn: s.mergeTrainOn,
     mergeTrain,
     landingTurns: turns.length ? landingTurns : { note: "no project is holding a landing turn (empty while the merge train runs)", read: 'server_status section="mergeTrain"' },
+    // BOS-4139: small enough to carry whole (time, pass or fail, run link, failing steps), so the CEO sees it without a section.
+    dailyInstall: s.dailyInstall ?? { note: "no daily install test run has been read yet that tested the website (it runs every day and after each release; Boss Man reads it with main's CI)" },
     faults: { open: faultCount, note: faultCount ? 'read each open fault with server_status section="faults"' : "no open faults" },
     sections: {
       note: "Each other section, how big it is, and how to read it. Pass section=<name> (and offset=<chars> if it is cut) to read it whole. With no section you get this summary, never the whole block.",
@@ -447,6 +452,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // The check queue (DR-003): what runs, who waits and at which place, the last results, and whether main is red.
         checks: { ...(await checkQueue(db).status(companyId, at)), idleSlots: (await deps.idleCheckSlots?.(companyId)) ?? [] },
         migration: await latestMigration(db),
+        // BOS-4755: the latest daily runner_events growth breakdown (day, type, kind, rows, bytes only; no payload text).
+        runnerEventsGrowth: await readRunnerEventsGrowth(db).catch(() => null),
         runner: runner
           ? {
               connected: deps.isConnected(runner.id),
@@ -485,6 +492,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // it are scoped to this company (see funding.syntheticUsage). A failed reading is unknown,
         // never an error, and never blocks this view.
         syntheticUsage: deps.syntheticUsage ? await deps.syntheticUsage(companyId).catch(() => []) : [],
+        // BOS-4139: the website's install command, run daily on a clean machine: last result with its time and a link to the run's output. null: no run read yet (or unreadable).
+        dailyInstall: deps.dailyInstall ? await deps.dailyInstall(companyId).catch(() => null) : null,
         // The newest stored reports per Claude account (BOS-2676): which windows each real report carried, to tell "Anthropic stopped reporting a limit" from "one report carries only some".
         claudeQuota: deps.claudeQuota ? await deps.claudeQuota().catch(() => []) : [],
         planShares: deps.planShares ? await deps.planShares().catch(() => []) : [],

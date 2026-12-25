@@ -1069,6 +1069,18 @@ describe("a branch that carries another open ticket's work (BOS-130)", () => {
     expect((await c.db.select().from(decisions).where(eq(decisions.id, card!.id)))[0]).toMatchObject({ status: "withdrawn" });
   });
 
+  it("tells the owner again when the same carried work holds the merge a day after that card was answered (BOS-4788)", async () => {
+    const c = (ctx = await setup());
+    const other = await otherTicket(c, "Permission gate", "high");
+    for (const id of [c.ticket.id, other.id]) await c.db.insert(reviewRequests).values({ ticketId: id, kind: "code", reviewerAgentId: c.ceo.id, round: 1, seq: 0, status: "approved" });
+    c.answers.carried = { carried: [{ ticketId: other.id, branch: other.branch }] };
+    await c.review.land(c.ticket.id, "Reviewer");
+    const cards = async () => (await c.db.select().from(decisions)).filter((d) => (d.context as { type?: string }).type === "carried");
+    await c.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date(Date.now() - 25 * 60 * 60_000) }).where(eq(decisions.id, (await cards())[0]!.id));
+    await c.review.land(c.ticket.id, "Reviewer");
+    expect((await cards()).map((d) => d.status).sort()).toEqual(["answered", "open"]);
+  });
+
   it("lands an approved ticket together with the one that holds all of it (fast-forward case, BOS-372)", async () => {
     const c = (ctx = await setup());
     const other = await otherTicket(c, "Inner work");
