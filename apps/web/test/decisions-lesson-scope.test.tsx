@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company, Decision } from "../src/api";
 import { Decisions } from "../src/pages/Decisions";
 import { clearAllDrafts } from "../src/drafts";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   clearAllDrafts();
@@ -36,31 +37,35 @@ const lessonCard = (): Decision => ({
 });
 
 const answerBodies = () => {
-  const fetch = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
-  vi.stubGlobal("fetch", fetch);
-  return fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  stubFetchByUrl({
+    "/api/decisions/tally": { open: 1, waiting: 0 },
+    "/api/decisions/d1/answer": (_: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return { id: "d1" };
+    },
+  });
+  return bodies;
 };
-const answerCall = (fetch: ReturnType<typeof answerBodies>) =>
-  (fetch.mock.calls as unknown as Array<[string, { body?: string }]>).find(([url]) => String(url).includes("/api/decisions/d1/answer"));
 
 describe("lesson card scope (BOS-3462)", () => {
   it("shows the scope choice and sends company: true when every project is ticked", async () => {
-    const fetch = answerBodies();
+    const bodies = answerBodies();
     render(<Decisions decisions={[lessonCard()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     const box = screen.getByRole("checkbox", { name: /Every project in this company/ });
     expect((box as HTMLInputElement).checked).toBe(false);
     fireEvent.click(box);
     expect((box as HTMLInputElement).checked).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: /^Add/ }));
-    await waitFor(() => expect(answerCall(fetch)).toBeTruthy());
-    expect(JSON.parse(answerCall(fetch)![1].body!)).toMatchObject({ answer: "Add", company: true });
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0]).toMatchObject({ answer: "Add", company: true });
   });
 
   it("sends no scope when the box is left off, so the lesson stays on this project", async () => {
-    const fetch = answerBodies();
+    const bodies = answerBodies();
     render(<Decisions decisions={[lessonCard()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: /^Add/ }));
-    await waitFor(() => expect(answerCall(fetch)).toBeTruthy());
-    expect(JSON.parse(answerCall(fetch)![1].body!)).not.toHaveProperty("company");
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0]).not.toHaveProperty("company");
   });
 });

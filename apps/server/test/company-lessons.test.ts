@@ -184,10 +184,44 @@ describe("company-wide lessons (BOS-3462)", () => {
     const d1 = await sendBackDecision();
     await c.ceoAnswer(d1!.id, "Drop", { company: true });
     expect(await companyLessons(c.db, c.company.id)).toEqual([]);
+    // A dropped company-wide lesson was not added, so the feed must not say it applies to every project.
+    const afterDrop = (await c.db.select().from(activity)).filter((a) => a.kind === "lesson_outcome").map((a) => a.summary);
+    expect(afterDrop).toEqual([expect.stringContaining("not added")]);
+    expect(afterDrop[0]).toContain("were not changed");
+    expect(afterDrop[0]).not.toContain("It applies to every project from now on");
     await c.sendBack("Read config from a file.");
     const d2 = await sendBackDecision();
     await c.ceoAnswer(d2!.id, "Edit", { company: true, note: "Read the config from the environment." });
     expect(await companyLessons(c.db, c.company.id)).toEqual(["Read the config from the environment."]);
+    const afterEdit = (await c.db.select().from(activity)).filter((a) => a.kind === "lesson_outcome").map((a) => a.summary);
+    expect(afterEdit.at(-1)).toContain("It applies to every project from now on");
+  });
+
+  it("dropping a full-list company lesson tidies the replace card raised from another project", async () => {
+    const c = (ctx = await setup());
+    const second = ((await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "No-code site" })).json() as { id: string }).id;
+    const [seeded] = await c.db
+      .insert(wikiPages)
+      .values({ companyId: c.company.id, slug: COMPANY_LESSONS_SLUG, folder: "", title: "Company-wide lessons", body: "Owner-approved lessons that apply to every project in this company." })
+      .returning();
+    await c.db.update(wikiPages).set({ companyLessons: Array.from({ length: 20 }, (_, i) => `Company ${i + 1}`) }).where(eq(wikiPages.id, seeded!.id));
+    // Two projects each raise a company-wide replace card against the same full company list.
+    await c.sendBack("From project one.");
+    const d1 = await sendBackDecision();
+    await c.ceoAnswer(d1!.id, "Add", { company: true });
+    const t2 = (await c.req("POST", `/api/projects/${second}/tickets`, { title: "On project two", assigneeAgentId: c.worker.id })).json() as { id: string };
+    await c.sendBack("From project two.", t2);
+    const d2 = (await c.open())!.find((d) => (d.context as { type: string }).type === "lesson" && d.id !== d1!.id)!;
+    await c.ceoAnswer(d2.id, "Add", { company: true });
+    const replaces = (await c.open())!.filter((x) => (x.context as { type: string }).type === "lesson_replace");
+    expect(replaces).toHaveLength(2);
+    const fromOne = replaces.find((x) => (x.context as { projectId: string }).projectId === c.project.id)!;
+    const fromTwo = replaces.find((x) => (x.context as { projectId: string }).projectId === second)!;
+    expect(fromOne.recommendedOption).toBe("Replace #1: Company 1");
+    await c.ceoAnswer(fromOne.id, "Replace #1");
+    const [updated] = await c.db.select().from(decisions).where(eq(decisions.id, fromTwo.id));
+    expect(updated!.options as string[]).not.toContain("Replace #1: Company 1");
+    expect(updated!.recommendedOption).toBe("Don't add it");
   });
 
   it("an answer without the tick is project-only, even if the card already carries a company scope", async () => {

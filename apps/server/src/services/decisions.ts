@@ -119,8 +119,6 @@ import {
   LESSON_EDIT,
   LESSON_DROP,
   LESSON_MAX,
-  LESSON_SCOPE_COMPANY,
-  LESSON_SCOPE_PROJECT,
   companyLessons,
   lessonsFrom,
   lessonsPageRow,
@@ -1767,21 +1765,28 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           const page = await lessonsPageRow(db, d.companyId, ctx.projectId);
           return page ? lessonsFrom(page.body) : [];
         })();
-        if (!current.includes(dropped)) throw new AnswerError(`That lesson is no longer in the Lessons section (it may have been dropped by another decision). Options still valid: ${(d.options as string[]).filter((o) => { const l = replacedLesson(o); return l !== undefined && current.includes(l); }).join(" | ") || "none"}. Answer "${LESSON_DONT_ADD}" or ask for a fresh decision.`);
+        const where = ctx.company ? "the company's company-wide lessons" : "the Lessons section";
+        if (!current.includes(dropped)) throw new AnswerError(`That lesson is no longer in ${where} (it may have been dropped by another decision). Options still valid: ${(d.options as string[]).filter((o) => { const l = replacedLesson(o); return l !== undefined && current.includes(l); }).join(" | ") || "none"}. Answer "${LESSON_DONT_ADD}" or ask for a fresh decision.`);
       }
     }
   }
 
   /** Tells the owner what happened to a lesson and why, in the activity feed (BOS-105). */
-  async function lessonOutcome(d: typeof decisions.$inferSelect, projectName: string, what: string, note?: string, company?: boolean) {
+  async function lessonOutcome(d: typeof decisions.$inferSelect, projectName: string, what: string, note?: string, company?: boolean, added = false) {
     const reason = note?.trim().replace(/\s+/g, " ").slice(0, 300);
     // A company-wide lesson isn't in any project brief's Lessons section, and there's no screen to edit it yet:
-    // say only what is true (BOS-3462 review round 1).
-    const undo = company ? "It applies to every project from now on; there is no screen to remove it yet." : "You can edit the brief's Lessons section to undo this.";
+    // say only what is true (BOS-3462 review round 1). Only say a lesson now applies when it was actually added.
+    const undo = added
+      ? company
+        ? "It applies to every project from now on; there is no screen to remove it yet."
+        : "You can edit the brief's Lessons section to undo this."
+      : company
+        ? "The company's company-wide lessons were not changed."
+        : "You can edit the brief's Lessons section to undo this.";
     await record(db, { companyId: d.companyId, kind: "lesson_outcome", summary: `Lessons, ${company ? "every project" : projectName}: ${what}${reason ? ` Reason: ${reason}` : ""} ${undo}`, at: now() });
   }
 
-  /** The lessons a lesson decision is judged against: the company's company-wide ones, then the project's own (BOS-3462). */
+  /** The target list a lesson decision is judged against: the company's company-wide lessons when company is set, otherwise the project's own (BOS-3462). */
   async function lessonLines(d: typeof decisions.$inferSelect, ctx: { projectId: string; company?: boolean }) {
     const shared = ctx.company ? await companyLessons(db, d.companyId) : [];
     const page = ctx.company ? null : await lessonsPageRow(db, d.companyId, ctx.projectId);
@@ -1822,7 +1827,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     }
     if (ctx.company) await writeCompanyLesson(db, d.companyId, text);
     else await writeLesson(db, { companyId: d.companyId, projectId: ctx.projectId, projectName: ctx.projectName }, text);
-    await lessonOutcome(d, ctx.projectName, answer === LESSON_EDIT ? `added, as edited by the CEO: "${text}".` : `added "${text}".`, answer === LESSON_EDIT ? undefined : extra.note, ctx.company);
+    await lessonOutcome(d, ctx.projectName, answer === LESSON_EDIT ? `added, as edited by the CEO: "${text}".` : `added "${text}".`, answer === LESSON_EDIT ? undefined : extra.note, ctx.company, true);
   }
 
   /** Finishes a replace: the chosen line goes, the new lesson takes its place. */
@@ -1853,12 +1858,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     if (answer === LESSON_DONT_ADD || dropped === undefined) return lessonOutcome(d, ctx.projectName, `not added, nothing dropped: "${ctx.lesson}".`, note, ctx.company);
     if (ctx.company) await writeCompanyLesson(db, d.companyId, ctx.lesson, dropped);
     else await writeLesson(db, { companyId: d.companyId, projectId: ctx.projectId, projectName: ctx.projectName }, ctx.lesson, dropped);
-    await lessonOutcome(d, ctx.projectName, `added "${ctx.lesson}" and dropped "${dropped}".`, note, ctx.company);
-    // Other open drop decisions for the same target no longer offer the line that just went.
+    await lessonOutcome(d, ctx.projectName, `added "${ctx.lesson}" and dropped "${dropped}".`, note, ctx.company, true);
+    // Other open drop decisions for the same target no longer offer the line that just went. A company-wide
+    // card targets the shared company list whichever project raised it, so its projectId doesn't matter.
     const siblings = await db.select().from(decisions).where(and(eq(decisions.companyId, d.companyId), eq(decisions.status, "open"), ne(decisions.id, d.id)));
     for (const o of siblings) {
       const oc = o.context as DecisionContext;
-      if (oc.type !== "lesson_replace" || (oc.company ?? false) !== (ctx.company ?? false) || oc.projectId !== ctx.projectId) continue;
+      if (oc.type !== "lesson_replace" || (oc.company ?? false) !== (ctx.company ?? false) || (!ctx.company && oc.projectId !== ctx.projectId)) continue;
       const options = (o.options as string[]).filter((x) => replacedLesson(x) !== dropped);
       const recommendedOption = options.includes(o.recommendedOption ?? "") ? o.recommendedOption : LESSON_DONT_ADD;
       // BOS-3849: a changed recommended answer leaves the old reason about the wrong answer, so it goes.
