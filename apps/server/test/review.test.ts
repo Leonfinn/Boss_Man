@@ -16,6 +16,8 @@ import { recordCancelled } from "../src/services/merge-line.js";
 import { MERGE_CHECK_LIMIT_KEY } from "../src/services/check-gate.js";
 import { settings } from "../src/db/schema.js";
 import { approveAndWait } from "./helpers.js";
+import { logSignature } from "../src/services/known-failure-signature.js";
+import { recordKnownFailure } from "../src/services/known-failures.js";
 import { fakeGitea, landByPullRequest, pushed } from "./helpers/pr-landing.js";
 import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
 
@@ -386,6 +388,20 @@ describe("landing an approved ticket (R46, R47)", () => {
     expect(w).toMatchObject({ reason: "verify failed", agentId: c.worker.id });
     expect(w!.note).toContain("`pnpm test` exited with code 1");
     expect(w!.note).toContain("expected 1000 got 100");
+    // BOS-3671: no known-failures record matches, so no "Seen before" line.
+    expect(w!.note).not.toContain("Seen before");
+  });
+
+  it("adds one Seen before line to a failed check whose signature was recorded before (BOS-3671)", async () => {
+    const output = "FAIL src/limit.test.ts\n  expected 1000 got 100";
+    const c = (ctx = await setup({ queue: true, answers: { verify: { ok: false, exitCode: 1, timedOut: false, output, ms: 900 } } }));
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
+    const found = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Found it first" })).json() as { id: string; number: number };
+    await recordKnownFailure(c.db, { companyId: c.company.id, signature: logSignature(output)!, cause: "The limit test reads a stale constant", fix: "Import LIMIT from src/limit.ts", foundTicketId: found.id, agentId: null });
+    expect((await approve(c)).json()).toMatchObject({ outcome: "verify_failed" });
+    const [w] = await c.db.select().from(wakes).where(eq(wakes.reason, "verify failed"));
+    expect(w!.note!.split("Seen before:")).toHaveLength(2);
+    expect(w!.note).toMatch(/Seen before: The limit test reads a stale constant\. Fix: Import LIMIT from src\/limit\.ts\. Found on [A-Z]+-\d+\./);
   });
 
 describe("server-owned check queue (BOS-316)", () => {

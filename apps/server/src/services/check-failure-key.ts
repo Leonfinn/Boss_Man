@@ -116,10 +116,10 @@ export async function noteCheckFailure(
   db: Db,
   deps: { fault?: LineFound; open?: (companyId: string, key: string) => Promise<{ id: string } | null>; ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean> },
   t: { id: string; companyId: string; projectId: string; title: string },
-  f: FailureKey & { source: FailureSource; jobId?: string; at?: Date; /** Whether to raise or hold; false records the failure only (the pre-review bounce). */ judge?: boolean },
+  f: FailureKey & { source: FailureSource; jobId?: string; at?: Date; /** BOS-3671: the known-failures signature, kept so record_failure records what the bounce matched on. */ signature?: string | null; /** Whether to raise or hold; false records the failure only (the pre-review bounce). */ judge?: boolean },
 ): Promise<SharedOutcome> {
   const at = f.at ?? new Date();
-  await record(db, { companyId: t.companyId, ticketId: t.id, kind: CHECK_FAILURE_KIND, summary: `A check failed: ${f.key.slice(0, 200)}`, detail: { key: f.key, source: f.source, files: f.files, ...(f.tests?.length ? { tests: f.tests } : {}), ...(f.jobId ? { jobId: f.jobId } : {}) }, at });
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: CHECK_FAILURE_KIND, summary: `A check failed: ${f.key.slice(0, 200)}`, detail: { key: f.key, source: f.source, files: f.files, ...(f.tests?.length ? { tests: f.tests } : {}), ...(f.jobId ? { jobId: f.jobId } : {}), ...(f.signature ? { signature: f.signature } : {}) }, at });
   // BOS-3567 rule A: a second ticket failing the same test file neither branch changes re-runs it on main's tip. Whatever the key
   // (the first failing line may differ), and for every source, the pre-review bounce included. A failure here never stops the rest.
   if (f.tests?.length) await suspectMain(db, t, f.tests, at).catch((err: Error) => console.warn(`main re-run for ${t.id}: ${err.message}`));
