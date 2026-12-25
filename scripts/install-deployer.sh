@@ -18,7 +18,8 @@
 # nothing, exits 0), the old copy is kept as host-deployer.sh.prev, then the new one is renamed over (atomic). A deployer
 # run in progress keeps reading the old file; the new one is used from the next run. deployer-run.sh (what cron or the
 # systemd timer runs) restores .prev if the new copy fails its first two runs. state/self-swap records "<epoch> <commit>"
-# for it. A checkout that is not a git checkout (a test folder) falls back to the file as it is. It never takes the
+# for it. The backup clean-up the deployer runs as root (prune-backups.sh, BOS-4053) is copied from the commit the same
+# way, on every run where it is missing or differs. A checkout that is not a git checkout (a test folder) falls back to the file as it is. It never takes the
 # deployer's lock, so it cannot hold up or deadlock a deploy (BOS-1037).
 # Exit: 0 = copied or nothing to do (it says which); 1 = something is wrong (the message says what). Callers treat 1 as a warning.
 set -euo pipefail
@@ -132,6 +133,24 @@ else
     did=1
   fi
 fi
+
+# BOS-4053: the backup clean-up. The deployer runs it as root on ordinary ticks, with no approval in between, so it runs
+# this copy, taken from the commit like the deployer itself, and never the checkout's file, which the checkout's owner can
+# edit. A failure keeps the old copy (or none: the deployer then removes no backups) and does not stop the steps below.
+PRUNER="$D/prune-backups.sh"
+if ((!USE_GIT)) && [[ -e $SRC_DIR/.git ]]; then
+  # A git checkout this user's git will not read (it belongs to someone else): the working tree is no substitute for the commit.
+  echo "install-deployer: git cannot read $SRC_DIR as this user, so the backup clean-up at $PRUNER was not updated." >&2
+elif ! { if ((USE_GIT)); then git -C "$SRC_DIR" cat-file -e "$COMMIT:scripts/prune-backups.sh" 2>/dev/null; else [[ -f $SRC_DIR/scripts/prune-backups.sh ]]; fi; }; then
+  : # a version from before the clean-up: any copy already there stays
+elif pfresh="$(mktemp "$D/.prune-backups.sh.XXXXXX")" && TMPS+=("$pfresh") && fetch scripts/prune-backups.sh "$pfresh"; then
+  if [[ -f $PRUNER && ! -L $PRUNER ]] && cmp -s "$pfresh" "$PRUNER"; then :
+  elif ((DRY)); then echo "[dry-run] would put scripts/prune-backups.sh${COMMIT:+ at ${COMMIT:0:8}} at $PRUNER"
+  elif put scripts/prune-backups.sh "$PRUNER" 0; then
+    echo "install-deployer: the backup clean-up at $PRUNER is updated${COMMIT:+ to ${COMMIT:0:8}}."
+    did=1
+  else echo "install-deployer: the backup clean-up at $PRUNER could not be updated (message above)." >&2; fi
+else echo "install-deployer: the backup clean-up at $PRUNER could not be updated." >&2; fi
 
 # The fixed wrapper: put in when missing, replaced only by hand with --wrapper.
 if [[ ! -f $WDEST || $WRAPPER == 1 ]]; then

@@ -194,7 +194,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     const ids = mine.map((t) => t.id);
     const deps = ids.length
       ? await db
-          .select({ blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, ticket: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, eng: engagements.title, engStatus: engagements.status, dec: decisions.question, decId: decisions.id, decStatus: decisions.status })
+          .select({ blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, ticket: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, checks: tickets.checksTicketId, until: ticketDependencies.until, eng:engagements.title, engStatus: engagements.status, dec: decisions.question, decId: decisions.id, decStatus: decisions.status })
           .from(ticketDependencies)
           .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
           .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
@@ -203,7 +203,8 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       : [];
     const waitsOn = (id: string) =>
       deps
-        .filter((d) => d.blocked === id)
+        // A build is not blocked by its own check (BOS-4632, notOwnCheck).
+        .filter((d) => d.blocked === id && d.checks !== id)
         .flatMap((d) => (d.blocker ? (!ticketBlockerFinished(d) ? [`"${one(d.ticket ?? "", 60)}"`] : []) : d.eng ? (d.engStatus !== "signed_off" ? [`engagement "${one(d.eng, 60)}"`] : []) : d.decStatus === "open" ? [`decision "${one(d.dec ?? "", 60)}"`] : []));
     const myLines = mine.map((t) => {
       const w = waitsOn(t.id);
