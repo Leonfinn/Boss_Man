@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, decisions, runs } from "../src/db/schema.js";
+import { agents, decisions, fundingSources, quotaSamples, runs } from "../src/db/schema.js";
 import { ALERT_KIND_NAMES, ALERT_KINDS, type AlertKindRow } from "../src/services/alert-kinds.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
@@ -56,16 +56,45 @@ describe("an answered alert (BOS-4788)", () => {
     }
   }, 120_000);
 
+  const cleanRun = async (c: Awaited<ReturnType<typeof setup>>) => {
+    const start = new Date(Date.now() + 1000);
+    await c.db.insert(runs).values({ id: randomUUID(), companyId: c.companyId, agentId: c.ceo.id, startedAt: start, endedAt: start, outcome: "success" });
+  };
+
   it("raises again at once when code saw the problem clear", async () => {
     const c = await setup();
-    const raise = () => c.alerts.raise({ companyId: c.companyId, kind: "chain_loop", question: "made-up loop", about: [c.ceo.id], dedupeKey: `alert:chain:${c.ceo.id}` });
+    const raise = () => c.alerts.raise({ companyId: c.companyId, kind: "no_serving_source", question: "made-up source", about: [c.ceo.id], dedupeKey: `alert:source:${c.ceo.id}` });
     const first = (await raise())!;
     await answered(c.db, first.id, 0);
     await c.alerts.sweep();
     expect(await raise()).toBeNull();
-    const start = new Date(Date.now() + 1000);
-    await c.db.insert(runs).values({ id: randomUUID(), companyId: c.companyId, agentId: c.ceo.id, startedAt: start, endedAt: start, outcome: "success" });
+    await cleanRun(c);
     await c.alerts.sweep();
+    expect(await raise()).not.toBeNull();
+  });
+
+  it("keeps an account limit card quiet for the day even while the figures show room", async () => {
+    const c = await setup();
+    const [source] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    await c.db.insert(quotaSamples).values({ fundingSourceId: source!.id, window: "five_hour", utilization: 0.2, resetsAt: new Date(Date.now() + 6 * HOUR), observedAt: new Date() });
+    const raise = () => c.alerts.raise({ companyId: c.companyId, kind: "account_limit", question: "made-up refusal", cause: { account: { fundingSourceId: source!.id, name: "Claude Max" }, agents: [c.ceo.id] } });
+    const first = (await raise())!;
+    await answered(c.db, first.id, 0);
+    await c.alerts.sweep();
+    expect(await raise()).toBeNull();
+    await answered(c.db, first.id, 24 * HOUR + 60_000);
+    expect(await raise()).not.toBeNull();
+  });
+
+  it.each(["self_wake", "chain_loop", "ticketless_limit"] as const)("keeps %s quiet for its hour even after a clean run by the looping agent", async (kind) => {
+    const c = await setup();
+    const raise = () => c.alerts.raise({ companyId: c.companyId, kind, question: "made-up loop", about: [c.ceo.id], dedupeKey: `alert:loop:${c.ceo.id}` });
+    const first = (await raise())!;
+    await answered(c.db, first.id, 0);
+    await cleanRun(c);
+    await c.alerts.sweep();
+    expect(await raise()).toBeNull();
+    await answered(c.db, first.id, HOUR + 60_000);
     expect(await raise()).not.toBeNull();
   });
 });

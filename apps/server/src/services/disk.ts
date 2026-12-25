@@ -6,7 +6,8 @@ import { and, eq, inArray, isNull, like } from "drizzle-orm";
 import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
-import { releaseAnsweredKey, releaseClearedKey, REPEAT_AFTER_MS } from "./card-keys.js";
+import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
+import { closeClearedCard } from "./card-validity.js";
 import { dataHealthService, scratchNames, type BackupsReport, type DockerDf } from "./data-health.js";
 
 /**
@@ -155,8 +156,8 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
         const key = report.holding ? held : low;
         // A margin above the level, so free space hovering on it doesn't raise a card each time it crosses.
         if (report.freeBytes >= warnAt * 1.1) {
-          await releaseClearedKey(db, low);
-          await releaseClearedKey(db, held);
+          await closeClearedCard(db, low, "the runner's disk has space again", { now });
+          await closeClearedCard(db, held, "the runner's disk has space again", { now });
         }
         if (report.freeBytes < warnAt) {
           await releaseAnsweredKey(db, key, REPEAT_AFTER_MS, at);

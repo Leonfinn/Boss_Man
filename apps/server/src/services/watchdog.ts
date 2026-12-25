@@ -17,7 +17,7 @@ const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
-import { releaseClearedKey } from "./card-keys.js";
+import { releaseAnsweredKey } from "./card-keys.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
 import { projectNames } from "./go-live-wait.js";
 import { openWorkflowReds } from "./ci-red-cards.js";
@@ -1016,7 +1016,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // Busy again clears the stretch. Clear whenever either time is set: rule 3 can alert on its first
       // check (before `since` is written), and a latch left on would silence the CEO for good.
       if (since || c.watchdogSpareAlertedAt) await db.update(companies).set({ watchdogSpareAt: null, watchdogSpareAlertedAt: null }).where(eq(companies.id, c.id));
-      await releaseClearedKey(db, `spare-capacity:${c.id}`);
+      // An hour after the answer at the soonest: a company can be busy and quiet again within minutes.
+      await releaseAnsweredKey(db, `spare-capacity:${c.id}`, 60 * 60_000, t);
       return;
     }
     const b = await body();

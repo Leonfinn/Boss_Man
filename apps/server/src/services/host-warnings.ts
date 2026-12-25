@@ -220,7 +220,7 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
       const out: Record<string, WarningHandling> = {};
       for (const [k, w] of Object.entries(s.warnings)) {
         const ticket = (await deps.ticketFor?.(k).catch(() => null)) ?? undefined;
-        // BOS-3369: this streak's own card by id (an answered card's key is freed); without one, the open card by key.
+        // BOS-3369: this streak's own card by id (by key, a later card could be found); without one, the open card by key.
         const own = w.cardId && deps.cardById ? await deps.cardById(w.cardId).catch(() => null) : null;
         const card = own ?? (await deps.card?.(hostWarningAlertKey(k)).catch(() => null)) ?? ((await deps.isOpen(hostWarningAlertKey(k))) ? { status: "open", createdAt: null, answer: null } : null);
         const alertedAt = card?.createdAt ? { alertedAt: card.createdAt.toISOString() } : {};

@@ -229,7 +229,7 @@ describe("workspace clean-up and disk caps (R54)", () => {
   it("raises a new low-disk card when space is freed and runs out again the same day (BOS-4788)", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Big one");
-    const cards = () => c.db.select().from(decisions).where(eq(decisions.kind, "question"));
+    const cards = async () => (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((d) => d.question.startsWith("The runner's disk is running low"));
     const at = (freeBytes: number) => c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes, totalBytes: 500 * GB });
     await at(40 * GB);
     const [first] = await cards();
@@ -246,6 +246,22 @@ describe("workspace clean-up and disk caps (R54)", () => {
     await at(40 * GB);
     expect((await cards()).filter((d) => d.status === "open")).toHaveLength(1);
     expect(await cards()).toHaveLength(2);
+  });
+
+  it("closes unpressed low and held cards once the space is back, so the next shortage is a new card (BOS-4788)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Big one");
+    const cards = async () => (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((d) => d.question.startsWith("The runner's disk is running low"));
+    const open = async () => (await cards()).filter((d) => d.status === "open");
+    const at = (freeBytes: number, holding = false) => c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes, totalBytes: 500 * GB, holding });
+    await at(40 * GB);
+    await at(512 * 1024 ** 2, true);
+    expect(await open()).toHaveLength(2);
+    await at(200 * GB);
+    await expect.poll(open, { timeout: 10_000 }).toHaveLength(0);
+    await at(700 * 1024 ** 2, true);
+    await expect.poll(open, { timeout: 10_000 }).toHaveLength(1);
+    expect((await open())[0]!.question).toContain("700 MB free");
   });
 
   it("never releases another company's ticket on a runner's say-so", async () => {

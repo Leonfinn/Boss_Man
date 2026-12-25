@@ -6,6 +6,7 @@
 // once that add-on is seen working.
 import { and, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { releaseClearedKey } from "./card-keys.js";
+import { isAlertKind, kindRow } from "./alert-kinds.js";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
 import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
@@ -670,6 +671,11 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       .from(decisions)
       .where(and(ne(decisions.status, "open"), isNotNull(decisions.dedupeKey), sql`jsonb_typeof(${decisions.context}->'clearWhen') = 'array'`));
     for (const row of rows) {
+      // A kind with a quiet time of its own keeps it: a looping agent's runs end cleanly, so one is no proof the loop is over.
+      const kind = (row.context as { ladder?: { kind?: unknown } } | null)?.ladder?.kind;
+      if (isAlertKind(kind) && kindRow(kind, undefined).repeat !== undefined) continue;
+      // Room in the quota figures is no proof that an account has stopped refusing runs.
+      if (kind === "account_limit") continue;
       for (const c of clearWhenOf(row.context)) {
         if (!SAYS_PROBLEM_GONE.has(c.kind) || !(await reasonIfCleared(c, row, addonFacts))) continue;
         await releaseClearedKey(db, row.key!);

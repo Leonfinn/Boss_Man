@@ -127,8 +127,8 @@ describe("server health", () => {
     const low = await setup({ at });
     const svc = dataHealthService(low.db, { now: () => clock, statfs: () => disk(freeGb)(), workspacesBytes: async () => null, runnerFolders: async () => [], backupsBytes: async () => null, backupsReport: async () => null });
     let clock = at;
-    const cards = () => low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId));
-    const answer = () => low.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: clock }).where(eq(decisions.status, "open"));
+    const cards = async () => (await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId))).filter((d) => d.question.startsWith("The server's data disk is running low"));
+    const answer =() => low.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: clock }).where(eq(decisions.status, "open"));
     expect(await svc.checkWarnings()).toBe(1);
     await answer();
     expect(await svc.checkWarnings()).toBe(0);
@@ -148,6 +148,26 @@ describe("server health", () => {
     clock = new Date(at.getTime() + DAY);
     expect(await svc.checkWarnings()).toBe(1);
     expect(await cards()).toHaveLength(3);
+  });
+
+  it("closes an unpressed disk card once the space is back, so the next shortage is a new card (BOS-4788)", async () => {
+    let freeGb = 9;
+    const low = await setup();
+    const svc = dataHealthService(low.db, { statfs: () => disk(freeGb)(), workspacesBytes: async () => null, runnerFolders: async () => [], backupsBytes: async () => null, backupsReport: async () => null });
+    const cards = async () => (await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId))).filter((d) => d.question.startsWith("The server's data disk is running low"));
+    expect(await svc.checkWarnings()).toBe(1);
+    // Hovering just over the 10 GB level leaves the card open.
+    freeGb = 10.5;
+    await svc.checkWarnings();
+    expect((await cards()).map((d) => d.status)).toEqual(["open"]);
+    freeGb = 50;
+    await svc.checkWarnings();
+    expect((await cards()).map((d) => d.status)).toEqual(["withdrawn"]);
+    freeGb = 1;
+    expect(await svc.checkWarnings()).toBe(1);
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("1.0 GB free");
   });
 
   it("does not warn at 10% or more, and warns on under 5 GB of a small disk", async () => {

@@ -6,7 +6,8 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runners, serverSizeReadings, settings, tickets } from "../db/schema.js";
 import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
-import { releaseAnsweredKey, releaseClearedKey, REPEAT_AFTER_MS } from "./card-keys.js";
+import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
+import { closeClearedCard } from "./card-validity.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
 import type { OwnerRoutesLastDay } from "./owner-route-timing.js";
 import { SCRATCH_TICKET_CEILING_BYTES } from "@boss-man/shared";
@@ -521,7 +522,7 @@ export function dataHealthService(
         for (const check of checks) {
           const key = `serverhealth:${c.id}:${check.kind}`;
           if (!check.text) {
-            await releaseClearedKey(db, key);
+            await closeClearedCard(db, key, "the latest reading is back under its limit", { now });
             continue;
           }
           await releaseAnsweredKey(db, key, REPEAT_AFTER_MS, now());

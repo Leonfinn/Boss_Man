@@ -158,16 +158,21 @@ describe("idle-capacity rules 3 and 4 (BOS-659)", () => {
     await ctx.ticket({ title: "Shipped work", systemState: "review" });
     await ctx.watchdog.run();
     await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: ctx.now() }).where(eq(decisions.id, (await ctx.cards())[0]!.id));
-    await ctx.free();
-    await ctx.busy(9);
-    ctx.advance(5);
-    await ctx.watchdog.run();
-    await ctx.free();
-    await ctx.busy(8);
-    ctx.advance(5);
-    await ctx.watchdog.run();
-    const open = (await ctx.db.select().from(decisions)).filter((d) => d.status === "open" && d.question.includes("run slots are busy"));
-    expect(open).toHaveLength(1);
+    const open = async () => (await ctx.db.select().from(decisions)).filter((d) => d.status === "open" && d.question.includes("run slots are busy"));
+    const busyThenQuiet = async (minutes: number) => {
+      await ctx.free();
+      await ctx.busy(9);
+      ctx.advance(minutes);
+      await ctx.watchdog.run();
+      await ctx.free();
+      await ctx.busy(8);
+      ctx.advance(5);
+      await ctx.watchdog.run();
+    };
+    await busyThenQuiet(5);
+    expect(await open()).toHaveLength(0);
+    await busyThenQuiet(60);
+    expect(await open()).toHaveLength(1);
   });
 
   it("stays quiet when the company is busy enough, or nothing is waiting", async () => {    await ctx.switchOn();
