@@ -1,6 +1,7 @@
 // Always-on liveness watchman for ready-made images installs (BOS-4040).
 // Copies BOS-4025's rules, limits, evidence redaction and alert wording from scripts/host-deployer.sh into the updater,
 // using only the existing allow-listed Docker calls (no new container, no new Docker socket mount, zero new ALLOWED_CALLS).
+import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -8,12 +9,22 @@ import path from "node:path";
 import { UpdaterError, type Config, type SwapConfig } from "./config.js";
 import type { ContainerInfo, Docker } from "./docker.js";
 import { findLaunchers } from "./helpers.js";
+import { redactEvidence } from "./redact.js";
 import { frontAlias, LIVE_ALIAS, otherColour, type Colour } from "./spec.js";
 import { RUNNING_STAGES, type StateStore } from "./state.js";
 import { bareName, findColours, httpProbe, realClock, type Clock, type Colours, type Probe } from "./swap.js";
 
 /** Hard ceiling per evidence file (256 KiB per file, 512 KiB across current + rotated prev), matching BOS-4025. */
 export const MAX_EVIDENCE_BYTES = 256 * 1024;
+/** BOS-4180: maximum bounded retry attempts for a failed "Boss Man is back up" notice on subsequent healthy ticks. */
+export const MAX_RECOVERY_NOTICE_ATTEMPTS = 10;
+/** BOS-4180: minimum interval between repeated no-channel alert failure log lines during an outage (30 minutes). */
+export const NO_CHANNEL_LOG_THROTTLE_MS = 30 * 60_000;
+/**
+ * The longest the watchman lets a hung server take to stop. Docker answers a stop only once it is over, and the updater gives any Docker
+ * call 60 seconds: with the full 60-second grace the call would time out first, and leave the server stopped and not started again.
+ */
+export const WATCH_STOP_GRACE_MAX_SECONDS = 45;
 const EVIDENCE_LOG_LINES = 40;
 const EVIDENCE_LINE_CHARS = 300;
 const DAY_MS = 24 * 3_600_000;
@@ -41,12 +52,23 @@ export type WatchStatus = {
   state: WatchStateName;
   consecutiveFails: number;
   alertChannel: WatchAlertChannel;
+  /** BOS-4180: true only while the latest alert sent on `alertChannel` itself got a 2xx reply; a webhook's reply says nothing about ntfy. */
+  alertDeliveryProved?: boolean;
   heartbeatConfigured: boolean;
   downSince: string | null;
   pausedUntil: string | null;
   lastIncident: WatchIncident | null;
+  /** BOS-4180: secret-free warnings for optional images.env watch settings that were invalid and degraded. */
+  configWarnings?: string[];
   /** Present only while this copy is held on purpose, in plain words. */
   heldOnPurpose?: string;
+};
+
+export type PendingRecoveryNotice = {
+  title: string;
+  body: string;
+  recoveredAt: string;
+  attempts: number;
 };
 
 export type SyncedNtfyRoute = {
@@ -110,6 +132,15 @@ type PersistedWatchState = {
   lastIncident: WatchIncident | null;
   checkedAt: string | null;
   state: WatchStateName;
+  pendingRecoveryNotice: PendingRecoveryNotice | null;
+  alertDeliveryProved: boolean;
+  alertChannelKey: string | null;
+  /** When this outage's recovery last started the server. */
+  lastStartAt: number | null;
+  /** When the server container had started, as first seen in this outage. Never moved on, so a crash loop can't renew the boot grace. */
+  bootSeenAt: number | null;
+  waitingBoot: boolean;
+  lastNoChannelLogAt: number | null;
   held: boolean;
 };
 
@@ -125,18 +156,15 @@ const emptyWatchState = (): PersistedWatchState => ({
   lastIncident: null,
   checkedAt: null,
   state: "degraded",
+  pendingRecoveryNotice: null,
+  alertDeliveryProved: false,
+  alertChannelKey: null,
+  lastStartAt: null,
+  bootSeenAt: null,
+  waitingBoot: false,
+  lastNoChannelLogAt: null,
   held: false,
 });
-
-/** BOS-4025 redaction patterns: strips bearer/basic headers, tokens, passwords, API keys, and URL credentials. */
-export function redactEvidence(text: string): string {
-  return text
-    .replace(/(authorization[=: ]+)(bearer|basic)[ ]+[^ \r\n]+/gi, "$1[redacted]")
-    .replace(/(bearer[ ]+)[^ \r\n]+/gi, "$1[redacted]")
-    .replace(/((?:token|secret|password|passwd|api[_-]?key|authorization|bearer|credential)[A-Za-z0-9_-]*[=: ]+)[^ \r\n]+/gi, "$1[redacted]")
-    .replace(/(?:tk_[a-z0-9]{29}|ghp_|github_pat_|sk-|xox[bp]-)[A-Za-z0-9_-]*/g, "[redacted]")
-    .replace(/(https?:\/\/)[^/@ \r\n]+@/g, "$1[redacted]@");
-}
 
 /** Validates PUT /watch/alert-route payloads from the Boss Man server strictly. */
 export function parseAlertRoute(body: unknown): AlertRouteInput {
@@ -314,6 +342,17 @@ function formatContainerSummary(c: ContainerInfo): string {
   return `${name} status=${status} running=${running} exit=${exit} oom=${oom} restarts=${restarts} started=${started} finished=${finished} health=${health}`;
 }
 
+function parseDockerStartedAtMs(startedAt?: string): number | null {
+  if (!startedAt) return null;
+  const ms = Date.parse(startedAt);
+  // Docker uses "0001-01-01T00:00:00Z" (negative timestamp) when a container has never started.
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+function hashChannelKey(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
 export function createWatchman(deps: WatchDeps) {
   const { cfg, docker, state } = deps;
   const clock: Clock = deps.clock ?? realClock;
@@ -330,12 +369,54 @@ export function createWatchman(deps: WatchDeps) {
   let ws: PersistedWatchState = emptyWatchState();
   let incidentSeq = 0;
   let ticking = false;
+  let recovering = false;
+  let activeTickPromise: Promise<WatchStatus> | null = null;
+
+  /** Names the one channel Settings shows (`alertChannel()`), and nothing else: proof of delivery belongs to that channel alone. */
+  function currentChannelKey(): string {
+    if (cfg.watch.ntfyAlertUrl) {
+      return hashChannelKey(`ntfy_env|${cfg.watch.ntfyAlertUrl}|${cfg.watch.ntfyAlertTopic ?? ""}|${cfg.watch.ntfyAlertToken ?? ""}`);
+    }
+    const synced = readSyncedNtfy();
+    if (synced) return hashChannelKey(`ntfy_synced|${synced.url}|${synced.topic}|${synced.token ?? ""}`);
+    if (cfg.watch.webhookUrl) return hashChannelKey(`webhook|${cfg.watch.webhookUrl}`);
+    return "none";
+  }
+
+  /** Forgets the proof when the shown channel is a different one, and only then: the server sends its route again every 5 minutes. */
+  function syncDeliveryProofForChannel() {
+    const key = currentChannelKey();
+    if (ws.alertChannelKey !== key) {
+      ws.alertDeliveryProved = false;
+      ws.alertChannelKey = key;
+    }
+  }
 
   function loadState() {
     try {
-      if (!isRegularFile(stateFile)) return;
+      if (!isRegularFile(stateFile)) {
+        ws = emptyWatchState();
+        syncDeliveryProofForChannel();
+        return;
+      }
       const parsed = JSON.parse(readFileSync(stateFile, "utf8")) as Partial<PersistedWatchState>;
-      if (!parsed || typeof parsed !== "object") return;
+      if (!parsed || typeof parsed !== "object") {
+        ws = emptyWatchState();
+        syncDeliveryProofForChannel();
+        return;
+      }
+      const pNotice = parsed.pendingRecoveryNotice;
+      const validNotice: PendingRecoveryNotice | null =
+        pNotice &&
+        typeof pNotice === "object" &&
+        typeof pNotice.title === "string" &&
+        typeof pNotice.body === "string" &&
+        typeof pNotice.recoveredAt === "string" &&
+        typeof pNotice.attempts === "number" &&
+        Number.isInteger(pNotice.attempts) &&
+        pNotice.attempts >= 0
+          ? { title: pNotice.title, body: pNotice.body, recoveredAt: pNotice.recoveredAt, attempts: pNotice.attempts }
+          : null;
       ws = {
         ...emptyWatchState(),
         ...parsed,
@@ -343,10 +424,19 @@ export function createWatchman(deps: WatchDeps) {
         activeAttempts: typeof parsed.activeAttempts === "number" && parsed.activeAttempts >= 0 ? Math.trunc(parsed.activeAttempts) : 0,
         restarts: Array.isArray(parsed.restarts) ? parsed.restarts.filter((x): x is number => typeof x === "number" && Number.isFinite(x)) : [],
         state: parsed.state === "healthy" || parsed.state === "degraded" || parsed.state === "down" || parsed.state === "paused" ? parsed.state : "degraded",
+        pendingRecoveryNotice: validNotice,
+        alertDeliveryProved: parsed.alertDeliveryProved === true,
+        alertChannelKey: typeof parsed.alertChannelKey === "string" ? parsed.alertChannelKey : null,
+        lastStartAt: typeof parsed.lastStartAt === "number" && Number.isFinite(parsed.lastStartAt) ? parsed.lastStartAt : null,
+        bootSeenAt: typeof parsed.bootSeenAt === "number" && Number.isFinite(parsed.bootSeenAt) ? parsed.bootSeenAt : null,
+        waitingBoot: parsed.waitingBoot === true,
+        lastNoChannelLogAt: typeof parsed.lastNoChannelLogAt === "number" && Number.isFinite(parsed.lastNoChannelLogAt) ? parsed.lastNoChannelLogAt : null,
         held: parsed.held === true,
       };
+      syncDeliveryProofForChannel();
     } catch {
       ws = emptyWatchState();
+      syncDeliveryProofForChannel();
     }
   }
 
@@ -372,21 +462,25 @@ export function createWatchman(deps: WatchDeps) {
   }
 
   function setAlertRoute(input: AlertRouteInput) {
-    if (!input.ntfy) {
+    if (input.ntfy) {
+      const record: SyncedNtfyRoute = {
+        url: input.ntfy.url,
+        topic: input.ntfy.topic,
+        token: input.ntfy.token,
+        updatedAt: new Date(clock.now()).toISOString(),
+      };
+      writeAtomicPrivate(ntfyFile, JSON.stringify(record, null, 2));
+      ws.lastNoChannelLogAt = null;
+    } else {
       try {
         rmSync(ntfyFile, { force: true });
       } catch {
         /* ignore */
       }
-      return;
     }
-    const record: SyncedNtfyRoute = {
-      url: input.ntfy.url,
-      topic: input.ntfy.topic,
-      token: input.ntfy.token,
-      updatedAt: new Date(clock.now()).toISOString(),
-    };
-    writeAtomicPrivate(ntfyFile, JSON.stringify(record, null, 2));
+    const before = ws.alertChannelKey;
+    syncDeliveryProofForChannel();
+    if (ws.alertChannelKey !== before) saveState();
   }
 
   function alertChannel(): WatchAlertChannel {
@@ -405,6 +499,7 @@ export function createWatchman(deps: WatchDeps) {
   }
 
   function status(): WatchStatus {
+    syncDeliveryProofForChannel();
     return {
       version: 1,
       enabled: cfg.watch.enabled,
@@ -412,17 +507,29 @@ export function createWatchman(deps: WatchDeps) {
       state: cfg.watch.enabled ? ws.state : "paused",
       consecutiveFails: ws.consecutiveFails,
       alertChannel: alertChannel(),
+      alertDeliveryProved: ws.alertDeliveryProved,
       heartbeatConfigured: !!cfg.watch.heartbeatUrl,
       downSince: ws.downSince,
       pausedUntil: null,
       lastIncident: ws.lastIncident ? { ...ws.lastIncident } : null,
+      ...(cfg.watch.warnings.length > 0 ? { configWarnings: [...cfg.watch.warnings] } : {}),
       ...(cfg.watch.enabled && ws.held ? { heldOnPurpose: HELD_ON_PURPOSE_WORDS } : {}),
     };
   }
 
+  /** A real move: an update, colour switch, soak or roll-back is under way or waiting to begin. */
+  function isMoving(): boolean {
+    return RUNNING_STAGES.includes(state.get().stage);
+  }
+
+  /**
+   * Asked once at the start of a tick, before any recovery. A recovery already under way asks only `isMoving()`: the 5-minute settle
+   * and `runMove` both wait for the running tick (`waitIdle`) before they touch a container, so a settle that has just turned busy is
+   * itself waiting and is no reason to drop a recovery half-way. A real move is, because it replaces the server anyway.
+   */
   function isStandingAside(): boolean {
     if (deps.isBusy?.()) return true;
-    if (RUNNING_STAGES.includes(state.get().stage)) return true;
+    if (isMoving()) return true;
     if (deps.initialReady && !deps.initialReady()) return true;
     return false;
   }
@@ -438,28 +545,29 @@ export function createWatchman(deps: WatchDeps) {
     return code >= 200 && code < 300;
   }
 
+  /**
+   * Sends on every configured channel. True when any of them answered 2xx: the owner has then been told, so neither the down alert nor
+   * the back-up notice is sent again (a retry would repeat it on the channel that works). Proof is separate: it follows only the
+   * channel Settings shows, so a working webhook never makes a refused ntfy route read "Connected".
+   */
   async function sendAlert(kind: "watch_down" | "watch_recovered", title: string, priority: "5" | "3", tags: string, body: string, nowIso: string): Promise<boolean> {
-    let sent = false;
+    const shownKey = currentChannelKey();
+    let ntfyOk: boolean | null = null;
+    let webhookOk = false;
     // Tier 1: explicit NTFY_ALERT_URL from images.env
     if (cfg.watch.ntfyAlertUrl) {
       const targetUrl = cfg.watch.ntfyAlertTopic
         ? `${cfg.watch.ntfyAlertUrl.replace(/\/+$/, "")}/${cfg.watch.ntfyAlertTopic}`
         : cfg.watch.ntfyAlertUrl;
-      if (await sendNtfy(targetUrl, cfg.watch.ntfyAlertToken, title, priority, tags, body)) {
-        sent = true;
-      } else {
-        log("Watch alert via NTFY_ALERT_URL failed.");
-      }
+      ntfyOk = await sendNtfy(targetUrl, cfg.watch.ntfyAlertToken, title, priority, tags, body);
+      if (!ntfyOk) log("Watch alert via NTFY_ALERT_URL failed.");
     } else {
       // Tier 2: synced Settings -> Notifications route
       const synced = readSyncedNtfy();
       if (synced) {
         const targetUrl = `${synced.url.replace(/\/+$/, "")}/${synced.topic}`;
-        if (await sendNtfy(targetUrl, synced.token, title, priority, tags, body)) {
-          sent = true;
-        } else {
-          log("Watch alert via synced ntfy route failed.");
-        }
+        ntfyOk = await sendNtfy(targetUrl, synced.token, title, priority, tags, body);
+        if (!ntfyOk) log("Watch alert via synced ntfy route failed.");
       }
     }
     // Tier 3: optional WEBHOOK_URL (in addition to ntfy or standalone)
@@ -472,16 +580,51 @@ export function createWatchman(deps: WatchDeps) {
         body: payload,
         timeoutMs: 10_000,
       }).catch(() => 0);
-      if (code >= 200 && code < 300) {
-        sent = true;
-      } else {
-        log("Watch alert via WEBHOOK_URL failed.");
-      }
+      webhookOk = code >= 200 && code < 300;
+      if (!webhookOk) log("Watch alert via WEBHOOK_URL failed.");
     }
-    return sent;
+    // A route saved while this alert was on its way is a new channel: it starts unproved.
+    syncDeliveryProofForChannel();
+    if (shownKey !== "none" && ws.alertChannelKey === shownKey) ws.alertDeliveryProved = ntfyOk ?? webhookOk;
+    return ntfyOk === true || webhookOk;
   }
 
-  async function deliverDownAlert(title: string, body: string, nowIso: string) {
+  function logAlertFailure(msg: string, nowMs: number) {
+    if (alertChannel() === "none") {
+      if (ws.lastNoChannelLogAt === null || nowMs - ws.lastNoChannelLogAt >= NO_CHANNEL_LOG_THROTTLE_MS) {
+        ws.lastNoChannelLogAt = nowMs;
+        log(msg);
+      }
+      return;
+    }
+    ws.lastNoChannelLogAt = null;
+    log(msg);
+  }
+
+  async function trySendRecoveryNotice(notice: PendingRecoveryNotice, nowIso: string, nowMs: number): Promise<boolean> {
+    const sent = await sendAlert("watch_recovered", notice.title, "3", "white_check_mark", notice.body, nowIso);
+    if (sent) {
+      ws.pendingRecoveryNotice = null;
+      return true;
+    }
+    const nextAttempts = notice.attempts + 1;
+    if (nextAttempts < MAX_RECOVERY_NOTICE_ATTEMPTS) {
+      ws.pendingRecoveryNotice = { ...notice, attempts: nextAttempts };
+      logAlertFailure(
+        `Watch: back-up notice could not be delivered (attempt ${nextAttempts}/${MAX_RECOVERY_NOTICE_ATTEMPTS}); will retry on next healthy tick.`,
+        nowMs,
+      );
+    } else {
+      ws.pendingRecoveryNotice = null;
+      logAlertFailure(
+        `Watch: back-up notice could not be delivered after ${MAX_RECOVERY_NOTICE_ATTEMPTS} attempts; giving up.`,
+        nowMs,
+      );
+    }
+    return false;
+  }
+
+  async function deliverDownAlert(title: string, body: string, nowIso: string, nowMs: number) {
     if (!ws.lastIncident) return;
     if (ws.activePaged) {
       ws.lastIncident.paged = true;
@@ -500,7 +643,10 @@ export function createWatchman(deps: WatchDeps) {
       ws.lastIncident.paged = false;
       ws.lastIncident.outcome = "alert_failed";
       ws.lastIncident.alertUndelivered = true;
-      log(`Watch: alert delivery failed across all configured channels (channel=${alertChannel()}); will retry on next tick.`);
+      logAlertFailure(
+        `Watch: alert delivery failed across all configured channels (channel=${alertChannel()}); will retry on next tick.`,
+        nowMs,
+      );
     }
   }
 
@@ -542,7 +688,8 @@ export function createWatchman(deps: WatchDeps) {
         lines.push("", `--- last ${EVIDENCE_LOG_LINES} lines of ${liveName} logs ---`);
         try {
           const rawLogs = await docker.logs(liveName, EVIDENCE_LOG_LINES);
-          for (const line of rawLogs.split(/\r?\n/)) {
+          // Hide first, cut after: cutting a line can take away the quote or @ that marks the end of a secret.
+          for (const line of redactEvidence(rawLogs).split(/\r?\n/)) {
             lines.push(line.slice(0, EVIDENCE_LINE_CHARS));
           }
         } catch (e) {
@@ -561,116 +708,196 @@ export function createWatchman(deps: WatchDeps) {
     }
   }
 
-  async function waitProxyLeader(seconds: number): Promise<"leader" | "held" | "timeout"> {
-    const end = clock.now() + seconds * 1000;
-    const pollMs = Math.max(1, cfg.swap.pollSeconds) * 1000;
-    for (;;) {
-      const r = await proxyProbe();
-      if (r.ok) return "leader";
-      if (r.held) return "held";
-      if (clock.now() >= end) return "timeout";
-      await clock.sleep(Math.min(pollMs, Math.max(1, end - clock.now())));
-    }
-  }
+  const bootGraceMs = () => Math.max(cfg.watch.recoveryWaitSeconds, cfg.swap.readySeconds) * 1000;
 
-  async function promoteIfStandby(colour: Colour, containerName: string, seconds: number): Promise<"leader" | "promoted" | "wrong_colour_leading" | "held" | "timeout"> {
-    const end = clock.now() + seconds * 1000;
+  /**
+   * BOS-4212: Unified recovery wait loop. Polls proxyProbe() and promotes liveName via SIGUSR2
+   * whenever frontAlias(colour) answers as standby (after checking the other colour is not leader),
+   * re-checking isMoving() on every poll and immediately before signalling. `alreadyPromoted`: the caller has sent the signal.
+   */
+  async function waitReadyAndPromote(
+    colour: Colour,
+    containerName: string,
+    seconds: number,
+    alreadyPromoted = false,
+  ): Promise<"leader" | "wrong_colour_leading" | "stand_aside" | "held" | "timeout"> {
+    const end = clock.now() + Math.max(1, seconds) * 1000;
     const pollMs = Math.max(1, cfg.swap.pollSeconds) * 1000;
     const other = otherColour(colour);
+    let promoted = alreadyPromoted;
     for (;;) {
+      if (isMoving()) return "stand_aside";
+      const front = await proxyProbe();
+      if (front.ok) return "leader";
+      if (front.held) return "held";
       const r = await probe(frontAlias(colour));
-      if (r?.ok && r.role === "leader") return "leader";
       if (isHeld(r)) return "held";
       if (r?.ok && r.role === "standby") {
         const otherR = await probe(frontAlias(other));
         if (otherR?.ok && otherR.role === "leader") return "wrong_colour_leading";
-        log(`Watch: ${containerName} started in standby; sending SIGUSR2 to promote it.`);
-        await docker.signal(containerName, "SIGUSR2");
-        return "promoted";
+        if (isMoving()) return "stand_aside";
+        if (!promoted) {
+          log(`Watch: ${containerName} is in standby; sending SIGUSR2 to promote it.`);
+          await docker.signal(containerName, "SIGUSR2");
+          promoted = true;
+          if ((await proxyProbe()).ok) return "leader";
+        }
       }
       if (clock.now() >= end) return "timeout";
       await clock.sleep(Math.min(pollMs, Math.max(1, end - clock.now())));
+      if (isMoving()) return "stand_aside";
     }
   }
 
-  type RecoveryResult = { standAside?: boolean; held?: boolean; cause: string; action: string; recovered: boolean; timedOut?: boolean };
-  const HELD: RecoveryResult = { held: true, cause: "", action: "none", recovered: false };
+  type RecoveryResult = {
+    standAside?: boolean;
+    cause: string;
+    action: string;
+    /**
+     * A container was started or stopped, or a server found waiting in standby was promoted: this pass counts as one attempt, however
+     * it ended. Promoting a server at the end of a boot we only waited for does not count: it finishes that boot, nothing is
+     * restarted, and the boot grace window bounds it.
+     */
+    touched: boolean;
+    recovered: boolean;
+    timedOut?: boolean;
+    stillBooting?: boolean;
+    bootGraceExpired?: boolean;
+    held?: boolean;
+  };
 
-  async function doRecovery(): Promise<RecoveryResult> {
-    if (isStandingAside()) return { standAside: true, cause: "", action: "none", recovered: false };
+  async function isStillWithinBootGrace(colour: Colour, containerName: string, startedAtMs: number): Promise<boolean> {
+    if (startedAtMs <= 0) return false;
+    if (clock.now() - startedAtMs >= bootGraceMs()) return false;
+    const info = await docker.inspectOurs(containerName).catch(() => null);
+    if (info?.State.Running !== true) return false;
+    const direct = await probe(frontAlias(colour));
+    // Only connection refused / port not open yet (null) counts as still booting; an HTTP error reply (ok: false) does not.
+    return direct === null;
+  }
+
+  async function doRecovery(onlyWaitBoot = false): Promise<RecoveryResult> {
     let cause = "";
     let action = "none";
+    let touched = false;
+    const result = (over: Partial<RecoveryResult> = {}): RecoveryResult => ({ cause, action, touched, recovered: false, ...over });
+    // Once this pass has touched a container its own cause stands; until then the outage keeps the one it already had.
+    const causeOr = (fallback: string) => (touched ? cause : ws.lastIncident?.cause || fallback);
+    const refuseSecondLeader = (standby: string, leader: Colour) => {
+      log(`Watch: ${standby} is standby while ${leader} is leader; refusing to promote a second leader.`);
+      return result({ cause: "wrong_colour_leading" });
+    };
+    if (isMoving()) return result({ standAside: true });
+    recovering = true;
     try {
-      // 1. Check proxy container first
-      const proxies = await docker.listByLabel("com.docker.compose.service=proxy").catch(() => []);
-      const proxy = proxies[0];
-      if (proxy && proxy.State.Running !== true) {
-        const proxyName = bareName(proxy);
-        cause = "proxy_stopped";
-        action = "start_proxy";
-        log(`Watch: ${proxyName} is not running; starting proxy.`);
-        await docker.start(proxyName);
-        await clock.sleep(Math.max(1, cfg.swap.pollSeconds) * 1000);
-        const after = await proxyProbe();
-        if (after.ok) return { cause, action, recovered: true };
-        if (after.held) return HELD;
+      // 1. Check proxy container first (unless we are only waiting on a booting server)
+      if (!onlyWaitBoot) {
+        const proxies = await docker.listByLabel("com.docker.compose.service=proxy").catch(() => []);
+        const proxy = proxies[0];
+        if (proxy && proxy.State.Running !== true) {
+          if (isMoving()) return result({ standAside: true });
+          const proxyName = bareName(proxy);
+          cause = "proxy_stopped";
+          action = "start_proxy";
+          log(`Watch: ${proxyName} is not running; starting proxy.`);
+          touched = true;
+          await docker.start(proxyName);
+          await clock.sleep(Math.max(1, cfg.swap.pollSeconds) * 1000);
+          if (isMoving()) return result({ standAside: true });
+          const after = await proxyProbe();
+          if (after.ok) return result({ recovered: true });
+          if (after.held) return result({ held: true });
+        }
       }
 
       // 2. Resolve live server colour (even if exited)
       const cols = await findColours(docker);
       const live = resolveLiveColour(cols, cfg.swap.frontNetwork, state.get().live);
-      if (!live) return { cause: "no_live_colour", action: "none", recovered: false };
+      if (!live) return result({ cause: "no_live_colour" });
       const other = otherColour(live);
       const liveContainer = cols[live]!;
       const liveName = bareName(liveContainer);
 
+      // Starts the server and waits for it to lead: the end of both "it had stopped" and "it was restarted".
+      const startAndWait = async (): Promise<RecoveryResult> => {
+        const startedAt = clock.now();
+        ws.lastStartAt = startedAt;
+        await docker.start(liveName);
+        const waitRes = await waitReadyAndPromote(live, liveName, cfg.watch.recoveryWaitSeconds);
+        if (waitRes === "stand_aside") return result({ standAside: true, stillBooting: true });
+        if (waitRes === "wrong_colour_leading") return refuseSecondLeader(liveName, other);
+        if (waitRes === "held") return result({ held: true });
+        if (waitRes === "leader") return result({ recovered: true });
+        return result({ stillBooting: await isStillWithinBootGrace(live, liveName, startedAt) });
+      };
+
       if (liveContainer.State.Running !== true) {
+        if (onlyWaitBoot) return result({ cause: causeOr("server_exited") });
+        if (isMoving()) return result({ standAside: true });
         cause = "server_exited";
         action = "start_server";
         log(`Watch: ${liveName} is not running; starting ${liveName}.`);
-        await docker.start(liveName);
-        const promo = await promoteIfStandby(live, liveName, cfg.watch.recoveryWaitSeconds);
-        if (promo === "held") return HELD;
-        if (promo === "wrong_colour_leading") {
-          log(`Watch: ${liveName} is standby while ${other} is leader; refusing to promote a second leader.`);
-          return { cause: "wrong_colour_leading", action, recovered: false };
-        }
-      } else {
-        const liveReady = await probe(frontAlias(live));
-        if (isHeld(liveReady)) return HELD;
-        if (liveReady?.ok && liveReady.role === "standby") {
-          const otherReady = await probe(frontAlias(other));
-          if (otherReady?.ok && otherReady.role === "leader") {
-            log(`Watch: ${liveName} is standby while ${other} is leader; refusing to promote a second leader.`);
-            return { cause: "wrong_colour_leading", action: "none", recovered: false };
-          }
-          cause = "stuck_in_standby";
-          action = "promote_standby";
-          log(`Watch: ${liveName} is running in standby; sending SIGUSR2 to promote it.`);
-          await docker.signal(liveName, "SIGUSR2");
-        } else {
-          cause = "server_unresponsive";
-          action = "restart_server";
-          log(`Watch: ${liveName} is running but unresponsive; restarting ${liveName}.`);
-          await docker.stop(liveName, cfg.swap.stopGraceSeconds);
-          await docker.start(liveName);
-          const promo = await promoteIfStandby(live, liveName, cfg.watch.recoveryWaitSeconds);
-          if (promo === "held") return HELD;
-          if (promo === "wrong_colour_leading") {
-            log(`Watch: ${liveName} is standby while ${other} is leader; refusing to promote a second leader.`);
-            return { cause: "wrong_colour_leading", action, recovered: false };
-          }
-        }
+        touched = true;
+        return await startAndWait();
       }
 
-      const waited = await waitProxyLeader(cfg.watch.recoveryWaitSeconds);
-      if (waited === "held") return HELD;
-      return { cause, action, recovered: waited === "leader" };
+      ws.bootSeenAt ??= parseDockerStartedAtMs(liveContainer.State.StartedAt);
+      const liveReady = await probe(frontAlias(live));
+      if (isHeld(liveReady)) return result({ held: true });
+      if (liveReady?.ok && liveReady.role === "standby") {
+        const otherReady = await probe(frontAlias(other));
+        if (otherReady?.ok && otherReady.role === "leader") return refuseSecondLeader(liveName, other);
+        if (isMoving()) return result({ standAside: true });
+        cause = "stuck_in_standby";
+        action = "promote_standby";
+        log(`Watch: ${liveName} is running in standby; sending SIGUSR2 to promote it.`);
+        touched = true;
+        await docker.signal(liveName, "SIGUSR2");
+        const waitRes = await waitReadyAndPromote(live, liveName, cfg.watch.recoveryWaitSeconds, true);
+        if (waitRes === "stand_aside") return result({ standAside: true });
+        if (waitRes === "wrong_colour_leading") return refuseSecondLeader(liveName, other);
+        if (waitRes === "held") return result({ held: true });
+        return result({ recovered: waitRes === "leader" });
+      }
+
+      // BOS-4212 #2: Slow-boot protection. If the server container is running, its port is not open yet (null),
+      // and it started within the boot grace window, wait and promote instead of killing it mid-boot.
+      // The window runs from this recovery's own start, or else from the start first seen in this outage. Never from Docker's newest
+      // StartedAt: a server that crashes on start gets a new one every few seconds, and would look like a slow boot for ever.
+      const startedAtMs = ws.lastStartAt ?? ws.bootSeenAt ?? 0;
+      if (liveReady === null && startedAtMs > 0 && clock.now() - startedAtMs < bootGraceMs()) {
+        const remainingSec = Math.max(
+          1,
+          Math.min(cfg.watch.recoveryWaitSeconds, Math.ceil((bootGraceMs() - (clock.now() - startedAtMs)) / 1000)),
+        );
+        log(`Watch: ${liveName} is still booting (${Math.round((clock.now() - startedAtMs) / 1000)}s elapsed); waiting before restarting.`);
+        const waitRes = await waitReadyAndPromote(live, liveName, remainingSec);
+        if (waitRes === "stand_aside") return result({ standAside: true });
+        if (waitRes === "wrong_colour_leading") return refuseSecondLeader(liveName, other);
+        if (waitRes === "held") return result({ held: true });
+        if (waitRes === "leader") return result({ cause: causeOr("server_starting"), action: touched ? action : "wait_boot", recovered: true });
+        if (await isStillWithinBootGrace(live, liveName, startedAtMs)) return result({ cause: causeOr("server_starting"), stillBooting: true });
+        return result({ cause: causeOr("server_unresponsive"), bootGraceExpired: true });
+      }
+
+      if (onlyWaitBoot) return result({ cause: causeOr("server_unresponsive") });
+
+      if (isMoving()) return result({ standAside: true });
+      cause = "server_unresponsive";
+      action = "restart_server";
+      log(`Watch: ${liveName} is running but unresponsive; restarting ${liveName}.`);
+      touched = true;
+      await docker.stop(liveName, Math.min(cfg.swap.stopGraceSeconds, WATCH_STOP_GRACE_MAX_SECONDS));
+      // No check between the stop and the start: a server this pass stopped is always started again. A move that has just begun waits
+      // in runMove for this tick to end, so the two never handle the container at once.
+      return await startAndWait();
     } catch (e) {
       const msg = String((e as Error)?.message ?? e);
       const timedOut = /did not answer|timeout|timed out/i.test(msg);
       log(`Watch: recovery error (${cause || "server_down"} via ${action}): ${msg.slice(0, 200)}`);
-      return { cause: cause || "server_down", action, recovered: false, timedOut };
+      return result({ cause: cause || "server_down", timedOut });
+    } finally {
+      recovering = false;
     }
   }
 
@@ -682,6 +909,10 @@ export function createWatchman(deps: WatchDeps) {
     ws.activePaged = false;
     ws.activeEvidenceTaken = false;
     ws.activeRecoveryDone = false;
+    ws.lastStartAt = null;
+    ws.bootSeenAt = null;
+    ws.waitingBoot = false;
+    ws.lastNoChannelLogAt = null;
   }
 
   async function liveServerHeld(): Promise<boolean> {
@@ -690,10 +921,11 @@ export function createWatchman(deps: WatchDeps) {
     return !!live && isHeld(await probe(frontAlias(live)));
   }
 
-  /** Held on purpose: no alert, no "back up" notice and no heartbeat; an open outage is dropped unreported. */
+  /** Held on purpose: no alert, no "back up" notice and no heartbeat; an open outage or an unsent notice is dropped. */
   function holdOnPurpose(nowIso: string): WatchStatus {
     if (!ws.held) log(`Watch: ${HELD_ON_PURPOSE_WORDS}`);
     if (ws.activeId) ws.lastIncident = null;
+    ws.pendingRecoveryNotice = null;
     resetOutage();
     ws.held = true;
     ws.checkedAt = nowIso;
@@ -708,272 +940,340 @@ export function createWatchman(deps: WatchDeps) {
     log("Watch: this copy is no longer held on purpose; watching normally again.");
   }
 
-  async function tick(): Promise<WatchStatus> {
-    if (ticking) return status();
-    ticking = true;
-    try {
-      const nowMs = clock.now();
-      const nowIso = new Date(nowMs).toISOString();
+  async function runTick(): Promise<WatchStatus> {
+    const nowMs = clock.now();
+    const nowIso = new Date(nowMs).toISOString();
+    syncDeliveryProofForChannel();
 
-      if (!cfg.watch.enabled) {
-        ws.checkedAt = nowIso;
-        ws.state = "paused";
-        saveState();
-        return status();
-      }
+    if (!cfg.watch.enabled) {
+      ws.checkedAt = nowIso;
+      ws.state = "paused";
+      saveState();
+      return status();
+    }
 
-      // 1. Probe proxy /api/ready (must answer ok: true and role: "leader").
-      const probeRes = await proxyProbe();
-      if (probeRes.ok) {
-        endHold();
-        if (ws.activePaged) {
-          log(`Watch: Boss Man is answering again (was down since ${ws.downSince ?? "unknown"}); sending recovery notice.`);
-          const sent = await sendAlert(
-            "watch_recovered",
-            "Boss Man is back up",
-            "3",
-            "white_check_mark",
-            `Boss Man is answering again at ${nowIso} (was down since ${ws.downSince ?? "unknown"}).`,
-            nowIso,
-          );
-          if (!sent) log("Watch: back-up notice could not be delivered.");
-          if (ws.lastIncident) {
-            ws.lastIncident.recoveredAt = nowIso;
-            if (ws.lastIncident.outcome !== "recovered") ws.lastIncident.outcome = "recovered_externally";
-          }
-        } else if (ws.activeId && ws.lastIncident && !ws.lastIncident.recoveredAt) {
+    // 1. Probe proxy /api/ready (must answer ok: true and role: "leader").
+    const probeRes = await proxyProbe();
+    if (probeRes.ok) {
+      endHold();
+      if (ws.activePaged) {
+        log(`Watch: Boss Man is answering again (was down since ${ws.downSince ?? "unknown"}); sending recovery notice.`);
+        const notice: PendingRecoveryNotice = {
+          title: "Boss Man is back up",
+          body: `Boss Man is answering again at ${nowIso} (was down since ${ws.downSince ?? "unknown"}).`,
+          recoveredAt: nowIso,
+          attempts: 0,
+        };
+        await trySendRecoveryNotice(notice, nowIso, nowMs);
+        if (ws.lastIncident) {
           ws.lastIncident.recoveredAt = nowIso;
           if (ws.lastIncident.outcome !== "recovered") ws.lastIncident.outcome = "recovered_externally";
         }
-        resetOutage();
-        ws.checkedAt = nowIso;
-        ws.state = "healthy";
-        saveState();
-        if (cfg.watch.heartbeatUrl) {
-          const code = await httpSend({ method: "GET", url: cfg.watch.heartbeatUrl, timeoutMs: 5_000 }).catch(() => 0);
-          if (code < 200 || code >= 300) log("Watch heartbeat ping failed.");
+      } else {
+        if (ws.activeId && ws.lastIncident && !ws.lastIncident.recoveredAt) {
+          ws.lastIncident.recoveredAt = nowIso;
+          if (ws.lastIncident.outcome !== "recovered") ws.lastIncident.outcome = "recovered_externally";
         }
-        return status();
-      }
-
-      // Once held, a proxy that stops answering is no outage while the server itself still says it is held.
-      if (probeRes.held || (ws.held && (await liveServerHeld()))) return holdOnPurpose(nowIso);
-      endHold();
-
-      // 2. Probe failed. Stand aside while the updater is booting, updating, switching colours or rolling back.
-      if (isStandingAside()) {
-        log(`Watch: /api/ready did not answer (${probeRes.reason}), standing aside while updater work is running.`);
-        ws.checkedAt = nowIso;
-        ws.state = "degraded";
-        saveState();
-        return status();
-      }
-
-      ws.consecutiveFails += 1;
-      ws.downSince ??= nowIso;
-      if (ws.consecutiveFails < cfg.watch.downTicks) {
-        log(`Watch: /api/ready failed (${ws.consecutiveFails}/${cfg.watch.downTicks}): ${probeRes.reason}.`);
-        ws.checkedAt = nowIso;
-        ws.state = "degraded";
-        saveState();
-        return status();
-      }
-
-      // 3. Threshold reached. Start/continue active incident record.
-      if (!ws.activeId) {
-        ws.activeId = `watch-${Math.floor(nowMs / 1000)}-${process.pid}-${++incidentSeq}`;
-        ws.lastIncident = {
-          id: ws.activeId,
-          startedAt: ws.downSince,
-          recoveredAt: null,
-          cause: "",
-          action: "none",
-          outcome: "ongoing",
-          paged: false,
-          alertUndelivered: false,
-          evidenceFile: null,
-        };
-      } else if (!ws.lastIncident) {
-        ws.lastIncident = {
-          id: ws.activeId,
-          startedAt: ws.downSince,
-          recoveredAt: null,
-          cause: "",
-          action: "none",
-          outcome: "ongoing",
-          paged: ws.activePaged,
-          alertUndelivered: false,
-          evidenceFile: null,
-        };
-      }
-
-      // 4. Capture pre-recovery evidence once per outage BEFORE touching any container.
-      if (!ws.activeEvidenceTaken) {
-        const ev = await captureEvidence(probeRes.reason, nowIso);
-        ws.activeEvidenceTaken = true;
-        ws.lastIncident.evidenceFile = ev;
-      }
-
-      // 5. Already paged and recovery finished: stay quiet (one alert per outage).
-      if (ws.activePaged && ws.activeRecoveryDone) {
-        ws.checkedAt = nowIso;
-        ws.state = "down";
-        saveState();
-        return status();
-      }
-
-      // 6. Database health guard: alert without restarting server or database.
-      const dbInfo = await docker.inspectOurs(cfg.swap.dbContainer).catch(() => null);
-      const dbHealthy = dbInfo !== null && dbInfo.State.Running === true && dbInfo.State.Health?.Status !== "unhealthy";
-      if (!dbHealthy) {
-        ws.lastIncident.cause = "db_unhealthy";
-        ws.lastIncident.action = "none";
-        if (!ws.activePaged) {
-          log(`Watch: database container (${cfg.swap.dbContainer}) is down or unhealthy (down since ${ws.downSince}); alerting without restarting server or db.`);
-          await deliverDownAlert(
-            "Boss Man is down (database unhealthy)",
-            `Boss Man has not answered since ${ws.downSince} and the database container (${cfg.swap.dbContainer}) is stopped or unhealthy. No server or database restart was attempted. Check on the host: docker ps -a and docker logs --tail 50 ${cfg.swap.dbContainer}.`,
-            nowIso,
-          );
+        if (ws.pendingRecoveryNotice) {
+          await trySendRecoveryNotice(ws.pendingRecoveryNotice, nowIso, nowMs);
         }
-        ws.checkedAt = nowIso;
-        ws.state = "down";
-        saveState();
-        return status();
       }
-
-      // 7. Prune rolling 24h restart history and check recovery budget.
-      const cutoff = nowMs - DAY_MS;
-      ws.restarts = ws.restarts.filter((ts) => ts >= cutoff);
-      let daily = ws.restarts.length;
-
-      if (!ws.activeRecoveryDone && ws.activeAttempts < cfg.watch.maxAttempts && daily < cfg.watch.maxDaily) {
-        const rec = await doRecovery();
-        if (rec.held) return holdOnPurpose(new Date(clock.now()).toISOString());
-        if (rec.standAside) {
-          ws.checkedAt = nowIso;
-          ws.state = "degraded";
-          saveState();
-          return status();
-        }
-        ws.lastIncident.cause = rec.cause || "server_down";
-        ws.lastIncident.action = rec.action || "none";
-        if (rec.action !== "none") {
-          ws.activeAttempts += 1;
-          ws.restarts.push(nowMs);
-          daily = ws.restarts.length;
-        }
-        if (rec.recovered) {
-          const recAt = new Date(clock.now()).toISOString();
-          log(`Watch: recovered Boss Man (${ws.lastIncident.cause} via ${ws.lastIncident.action}, attempt ${ws.activeAttempts}/${cfg.watch.maxAttempts}).`);
-          ws.lastIncident.outcome = "recovered";
-          ws.lastIncident.recoveredAt = recAt;
-          ws.lastIncident.alertUndelivered = false;
-          if (ws.activePaged) {
-            ws.lastIncident.paged = true;
-            const sent = await sendAlert(
-              "watch_recovered",
-              "Boss Man is back up",
-              "3",
-              "white_check_mark",
-              `Boss Man is answering again at ${recAt} (was down since ${ws.downSince}; recovered automatically via ${ws.lastIncident.action}).`,
-              recAt,
-            );
-            if (!sent) log("Watch: back-up notice could not be delivered.");
-          } else {
-            ws.lastIncident.paged = false;
-            if (cfg.watch.notifyOnRecovery) {
-              const sent = await sendAlert(
-                "watch_recovered",
-                "Boss Man recovered automatically",
-                "3",
-                "white_check_mark",
-                `Boss Man stopped answering at ${ws.downSince} (${ws.lastIncident.cause}) and recovered automatically via ${ws.lastIncident.action} at ${recAt}.`,
-                recAt,
-              );
-              if (!sent) log("Watch: auto-recovery notice could not be delivered.");
-            }
-          }
-          resetOutage();
-          ws.checkedAt = recAt;
-          ws.state = "healthy";
-          saveState();
-          return status();
-        }
-
-        if (rec.timedOut || ws.activeAttempts >= cfg.watch.maxAttempts || daily >= cfg.watch.maxDaily) {
-          ws.activeRecoveryDone = true;
-          if (rec.timedOut) {
-            ws.lastIncident.cause = `${ws.lastIncident.cause}_timeout`;
-            if (!ws.activePaged) {
-              log(`Watch: recovery command timed out (${ws.lastIncident.cause} via ${ws.lastIncident.action}); sending alert.`);
-              await deliverDownAlert(
-                "Boss Man is down (recovery timed out)",
-                `Boss Man has been down since ${ws.downSince} (cause: ${ws.lastIncident.cause}; tried: ${ws.lastIncident.action}, timed out). Check on the host: docker ps -a and docker logs --tail 50.`,
-                nowIso,
-              );
-            } else {
-              ws.lastIncident.outcome = "alerted";
-            }
-          } else if (!ws.activePaged) {
-            log(`Watch: recovery failed (${ws.lastIncident.cause} via ${ws.lastIncident.action}, attempts ${ws.activeAttempts}/${cfg.watch.maxAttempts}, daily ${daily}/${cfg.watch.maxDaily}); sending alert.`);
-            await deliverDownAlert(
-              "Boss Man is down (recovery failed)",
-              `Boss Man has been down since ${ws.downSince} (cause: ${ws.lastIncident.cause}; tried: ${ws.lastIncident.action}, ${ws.activeAttempts}/${cfg.watch.maxAttempts} attempts). Check on the host: docker ps -a and docker logs --tail 50.`,
-              nowIso,
-            );
-          } else {
-            ws.lastIncident.outcome = "alerted";
-          }
-        } else if (rec.action === "none") {
-          if (!ws.activePaged) {
-            log(`Watch: recovery refused (${ws.lastIncident.cause}, no container touched); sending alert.`);
-            await deliverDownAlert(
-              "Boss Man is down (recovery failed)",
-              `Boss Man has been down since ${ws.downSince} (cause: ${ws.lastIncident.cause}; no container restart was attempted). Check on the host: docker ps -a and docker logs --tail 50.`,
-              nowIso,
-            );
-          }
-        } else {
-          if (!ws.activePaged) ws.lastIncident.outcome = "ongoing";
-          log(`Watch: recovery attempt ${ws.activeAttempts}/${cfg.watch.maxAttempts} did not restore leader yet; will retry next minute.`);
-        }
-
-        ws.checkedAt = nowIso;
-        ws.state = "down";
-        saveState();
-        return status();
+      resetOutage();
+      ws.checkedAt = nowIso;
+      ws.state = "healthy";
+      saveState();
+      if (cfg.watch.heartbeatUrl) {
+        const code = await httpSend({ method: "GET", url: cfg.watch.heartbeatUrl, timeoutMs: 5_000 }).catch(() => 0);
+        if (code < 200 || code >= 300) log("Watch heartbeat ping failed.");
       }
+      return status();
+    }
 
-      // 8. Recovery budget exhausted or retrying previously undelivered alert.
-      ws.activeRecoveryDone = true;
-      ws.lastIncident.cause ||= "server_down";
-      ws.lastIncident.action ||= "none";
+    // Once held, a proxy that stops answering is no outage while the server itself still says it is held.
+    if (probeRes.held || (ws.held && (await liveServerHeld()))) return holdOnPurpose(nowIso);
+    endHold();
+
+    // 2. Probe failed. Stand aside while the updater is booting, updating, switching colours or rolling back.
+    if (isStandingAside()) {
+      log(`Watch: /api/ready did not answer (${probeRes.reason}), standing aside while updater work is running.`);
+      if (isMoving()) {
+        // The move replaces the server container, so what is known about the old one's boot no longer holds.
+        ws.lastStartAt = null;
+        ws.bootSeenAt = null;
+      }
+      ws.checkedAt = nowIso;
+      ws.state = "degraded";
+      saveState();
+      return status();
+    }
+
+    ws.consecutiveFails += 1;
+    ws.downSince ??= nowIso;
+    if (ws.consecutiveFails < cfg.watch.downTicks) {
+      log(`Watch: /api/ready failed (${ws.consecutiveFails}/${cfg.watch.downTicks}): ${probeRes.reason}.`);
+      ws.checkedAt = nowIso;
+      ws.state = "degraded";
+      saveState();
+      return status();
+    }
+
+    // 3. Threshold reached. Start/continue active incident record (clear any stale pending back-up notice).
+    if (!ws.activeId) {
+      ws.pendingRecoveryNotice = null;
+      ws.activeId = `watch-${Math.floor(nowMs / 1000)}-${process.pid}-${++incidentSeq}`;
+      ws.lastIncident = {
+        id: ws.activeId,
+        startedAt: ws.downSince,
+        recoveredAt: null,
+        cause: "",
+        action: "none",
+        outcome: "ongoing",
+        paged: false,
+        alertUndelivered: false,
+        evidenceFile: null,
+      };
+    } else if (!ws.lastIncident) {
+      ws.lastIncident = {
+        id: ws.activeId,
+        startedAt: ws.downSince,
+        recoveredAt: null,
+        cause: "",
+        action: "none",
+        outcome: "ongoing",
+        paged: ws.activePaged,
+        alertUndelivered: false,
+        evidenceFile: null,
+      };
+    }
+
+    // 4. Capture pre-recovery evidence once per outage BEFORE touching any container.
+    if (!ws.activeEvidenceTaken) {
+      const ev = await captureEvidence(probeRes.reason, nowIso);
+      ws.activeEvidenceTaken = true;
+      ws.lastIncident.evidenceFile = ev;
+    }
+
+    // 5. Already paged and recovery finished: stay quiet (one alert per outage).
+    if (ws.activePaged && ws.activeRecoveryDone) {
+      ws.checkedAt = nowIso;
+      ws.state = "down";
+      saveState();
+      return status();
+    }
+
+    // 6. Database health guard: alert without restarting server or database.
+    const dbInfo = await docker.inspectOurs(cfg.swap.dbContainer).catch(() => null);
+    const dbHealthy = dbInfo !== null && dbInfo.State.Running === true && dbInfo.State.Health?.Status !== "unhealthy";
+    if (!dbHealthy) {
+      ws.lastIncident.cause = "db_unhealthy";
       if (!ws.activePaged) {
-        let title = "Boss Man is down (restart cap reached)";
-        if (ws.lastIncident.cause.endsWith("_timeout")) title = "Boss Man is down (recovery timed out)";
-        else if (ws.lastIncident.cause === "wrong_colour_leading" || ws.lastIncident.cause === "no_live_colour") {
-          title = "Boss Man is down (recovery failed)";
+        if (alertChannel() !== "none" || ws.lastNoChannelLogAt === null || nowMs - ws.lastNoChannelLogAt >= NO_CHANNEL_LOG_THROTTLE_MS) {
+          log(`Watch: database container (${cfg.swap.dbContainer}) is down or unhealthy (down since ${ws.downSince}); alerting without restarting server or db.`);
         }
-        log(`Watch: alerting without restarting (cause: ${ws.lastIncident.cause}, attempts ${ws.activeAttempts}/${cfg.watch.maxAttempts} outage, ${daily}/${cfg.watch.maxDaily} daily).`);
         await deliverDownAlert(
-          title,
-          `Boss Man has been down since ${ws.downSince} (cause: ${ws.lastIncident.cause}; ${probeRes.reason}; automatic restarts ${ws.activeAttempts}/${cfg.watch.maxAttempts} this outage, ${daily}/${cfg.watch.maxDaily} in 24h). Check on the host: docker ps -a and docker logs --tail 50.`,
+          "Boss Man is down (database unhealthy)",
+          `Boss Man has not answered since ${ws.downSince} and the database container (${cfg.swap.dbContainer}) is stopped or unhealthy. ${ws.activeAttempts > 0 ? `The watch tried ${ws.lastIncident.action} earlier in this outage (${ws.activeAttempts}/${cfg.watch.maxAttempts} attempts); it did not touch the database.` : "No server or database restart was attempted."} Check on the host: docker ps -a and docker logs --tail 50 ${cfg.swap.dbContainer}.`,
           nowIso,
+          nowMs,
         );
       }
       ws.checkedAt = nowIso;
       ws.state = "down";
       saveState();
       return status();
-    } finally {
+    }
+
+    // 7. Prune rolling 24h restart history and check recovery budget.
+    const cutoff = nowMs - DAY_MS;
+    ws.restarts = ws.restarts.filter((ts) => ts >= cutoff);
+    let daily = ws.restarts.length;
+    const hasRestartBudget = ws.activeAttempts < cfg.watch.maxAttempts && daily < cfg.watch.maxDaily;
+
+    if (!ws.activeRecoveryDone && (hasRestartBudget || ws.waitingBoot)) {
+      const rec = await doRecovery(!hasRestartBudget && ws.waitingBoot);
+      if (rec.held) return holdOnPurpose(new Date(clock.now()).toISOString());
+      // The incident keeps the last thing really done: a later look that touches nothing does not take "restart_server" off the record.
+      if (rec.touched || (rec.action !== "none" && ws.lastIncident.action === "none")) ws.lastIncident.action = rec.action;
+      if (rec.touched) {
+        ws.activeAttempts += 1;
+        ws.restarts.push(nowMs);
+        daily = ws.restarts.length;
+      }
+      if (rec.standAside) {
+        if (rec.touched) ws.lastIncident.cause = rec.cause;
+        if (rec.stillBooting) ws.waitingBoot = true;
+        ws.checkedAt = nowIso;
+        ws.state = "degraded";
+        saveState();
+        return status();
+      }
+      ws.lastIncident.cause = rec.cause || "server_down";
+      if (rec.recovered) {
+        const recAt = new Date(clock.now()).toISOString();
+        const recMs = clock.now();
+        log(`Watch: recovered Boss Man (${ws.lastIncident.cause} via ${ws.lastIncident.action}, attempt ${ws.activeAttempts}/${cfg.watch.maxAttempts}).`);
+        ws.lastIncident.outcome = "recovered";
+        ws.lastIncident.recoveredAt = recAt;
+        ws.lastIncident.alertUndelivered = false;
+        if (ws.activePaged) {
+          ws.lastIncident.paged = true;
+          await trySendRecoveryNotice(
+            {
+              title: "Boss Man is back up",
+              body: `Boss Man is answering again at ${recAt} (was down since ${ws.downSince}; recovered automatically via ${ws.lastIncident.action}).`,
+              recoveredAt: recAt,
+              attempts: 0,
+            },
+            recAt,
+            recMs,
+          );
+        } else {
+          ws.lastIncident.paged = false;
+          if (cfg.watch.notifyOnRecovery) {
+            await trySendRecoveryNotice(
+              {
+                title: "Boss Man recovered automatically",
+                body: `Boss Man stopped answering at ${ws.downSince} (${ws.lastIncident.cause}) and recovered automatically via ${ws.lastIncident.action} at ${recAt}.`,
+                recoveredAt: recAt,
+                attempts: 0,
+              },
+              recAt,
+              recMs,
+            );
+          }
+        }
+        resetOutage();
+        ws.checkedAt = recAt;
+        ws.state = "healthy";
+        saveState();
+        return status();
+      }
+
+      if (rec.stillBooting) {
+        ws.waitingBoot = true;
+        if (!ws.activePaged) ws.lastIncident.outcome = "ongoing";
+        log("Watch: server container is still booting within boot grace window; will check again on next tick.");
+        ws.checkedAt = nowIso;
+        ws.state = "degraded";
+        saveState();
+        return status();
+      }
+      ws.waitingBoot = false;
+
+      if (rec.bootGraceExpired && ws.activeAttempts < cfg.watch.maxAttempts && daily < cfg.watch.maxDaily) {
+        if (!ws.activePaged) ws.lastIncident.outcome = "ongoing";
+        log("Watch: boot grace window elapsed without leader response; will retry recovery on next tick.");
+        ws.checkedAt = nowIso;
+        ws.state = "down";
+        saveState();
+        return status();
+      }
+
+      if (rec.timedOut || ws.activeAttempts >= cfg.watch.maxAttempts || daily >= cfg.watch.maxDaily) {
+        ws.activeRecoveryDone = true;
+        if (rec.timedOut) {
+          ws.lastIncident.cause = `${ws.lastIncident.cause}_timeout`;
+          if (!ws.activePaged) {
+            log(`Watch: recovery command timed out (${ws.lastIncident.cause} via ${ws.lastIncident.action}); sending alert.`);
+            await deliverDownAlert(
+              "Boss Man is down (recovery timed out)",
+              `Boss Man has been down since ${ws.downSince} (cause: ${ws.lastIncident.cause}; tried: ${ws.lastIncident.action}, timed out). Check on the host: docker ps -a and docker logs --tail 50.`,
+              nowIso,
+              nowMs,
+            );
+          } else {
+            ws.lastIncident.outcome = "alerted";
+          }
+        } else if (!ws.activePaged) {
+          log(`Watch: recovery failed (${ws.lastIncident.cause} via ${ws.lastIncident.action}, attempts ${ws.activeAttempts}/${cfg.watch.maxAttempts}, daily ${daily}/${cfg.watch.maxDaily}); sending alert.`);
+          await deliverDownAlert(
+            "Boss Man is down (recovery failed)",
+            `Boss Man has been down since ${ws.downSince} (cause: ${ws.lastIncident.cause}; tried: ${ws.lastIncident.action}, ${ws.activeAttempts}/${cfg.watch.maxAttempts} attempts). Check on the host: docker ps -a and docker logs --tail 50.`,
+            nowIso,
+            nowMs,
+          );
+        } else {
+          ws.lastIncident.outcome = "alerted";
+        }
+      } else if (!rec.touched) {
+        if (!ws.activePaged) {
+          if (alertChannel() !== "none" || ws.lastNoChannelLogAt === null || nowMs - ws.lastNoChannelLogAt >= NO_CHANNEL_LOG_THROTTLE_MS) {
+            log(`Watch: recovery refused (${ws.lastIncident.cause}, no container touched); sending alert.`);
+          }
+          await deliverDownAlert(
+            "Boss Man is down (recovery failed)",
+            `Boss Man has been down since ${ws.downSince} (cause: ${ws.lastIncident.cause}; ${ws.activeAttempts > 0 ? `tried: ${ws.lastIncident.action}, ${ws.activeAttempts}/${cfg.watch.maxAttempts} attempts` : "no container restart was attempted"}). Check on the host: docker ps -a and docker logs --tail 50.`,
+            nowIso,
+            nowMs,
+          );
+        }
+      } else {
+        if (!ws.activePaged) ws.lastIncident.outcome = "ongoing";
+        log(`Watch: recovery attempt ${ws.activeAttempts}/${cfg.watch.maxAttempts} did not restore leader yet; will retry next minute.`);
+      }
+
+      ws.checkedAt = nowIso;
+      ws.state = "down";
+      saveState();
+      return status();
+    }
+
+    // 8. Recovery budget exhausted or retrying previously undelivered alert.
+    ws.activeRecoveryDone = true;
+    ws.lastIncident.cause ||= "server_down";
+    ws.lastIncident.action ||= "none";
+    if (!ws.activePaged) {
+      let title = "Boss Man is down (restart cap reached)";
+      if (ws.lastIncident.cause.endsWith("_timeout")) title = "Boss Man is down (recovery timed out)";
+      else if (ws.lastIncident.cause === "wrong_colour_leading" || ws.lastIncident.cause === "no_live_colour") {
+        title = "Boss Man is down (recovery failed)";
+      }
+      if (alertChannel() !== "none" || ws.lastNoChannelLogAt === null || nowMs - ws.lastNoChannelLogAt >= NO_CHANNEL_LOG_THROTTLE_MS) {
+        log(`Watch: alerting without restarting (cause: ${ws.lastIncident.cause}, attempts ${ws.activeAttempts}/${cfg.watch.maxAttempts} outage, ${daily}/${cfg.watch.maxDaily} daily).`);
+      }
+      await deliverDownAlert(
+        title,
+        `Boss Man has been down since ${ws.downSince} (cause: ${ws.lastIncident.cause}; ${probeRes.reason}; automatic restarts ${ws.activeAttempts}/${cfg.watch.maxAttempts} this outage, ${daily}/${cfg.watch.maxDaily} in 24h). Check on the host: docker ps -a and docker logs --tail 50.`,
+        nowIso,
+        nowMs,
+      );
+    }
+    ws.checkedAt = nowIso;
+    ws.state = "down";
+    saveState();
+    return status();
+  }
+
+  async function tick(): Promise<WatchStatus> {
+    if (ticking) return status();
+    ticking = true;
+    const p = runTick().finally(() => {
       ticking = false;
+      if (activeTickPromise === p) activeTickPromise = null;
+    });
+    activeTickPromise = p;
+    return p;
+  }
+
+  function isRecovering(): boolean {
+    return recovering;
+  }
+
+  /**
+   * Resolves once no tick is running; settle and runMove call it before they touch a container. No deadline of its own, on purpose:
+   * going ahead beside a live recovery is the very overlap it prevents. It always ends, because every step of a tick has its own limit
+   * (60 s for a Docker call, 5 to 10 s for a request, WATCH_RECOVERY_WAIT_SECONDS for the wait) and a real move cuts that wait short.
+   */
+  async function waitIdle(): Promise<void> {
+    while (activeTickPromise) {
+      const p = activeTickPromise;
+      await p.catch(() => undefined);
     }
   }
 
   loadState();
 
-  return { tick, status, setAlertRoute, loadState };
+  return { tick, status, setAlertRoute, loadState, isRecovering, waitIdle };
 }
 
 export type Watchman = ReturnType<typeof createWatchman>;

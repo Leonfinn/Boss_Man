@@ -25,7 +25,7 @@ import { droppedCardWakeSummary, settledCardView, settledCardWake } from "./sett
 import { AFTER_MERGE_REASON, coveredAfterMergeWake } from "./after-merge-wake.js";
 import { WATCH_TRIGGER_REASON } from "./watch-triggers.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
-import { systemMoveTicket } from "./ticket-transition.js";
+import { STARTED_ON_WAKE, systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
 import { blockedHolds, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
@@ -411,7 +411,7 @@ export function schedulerService(
     // handed over, which a launch always is.
     if ((await openBlockers(db, ticketId)).some((b) => b.kind !== "decision")) return false;
     // The agent's WIP limit may hold the start: the ticket then waits in Ready and nothing starts (BOS-1029).
-    const moved = await systemMoveTicket(db, { ticketId, from: ["backlog", "ready"], to: "in_progress", reason: "Boss Man: started on the wake", now: now() });
+    const moved = await systemMoveTicket(db, { ticketId, from: ["backlog", "ready"], to: "in_progress", reason: STARTED_ON_WAKE, now: now() });
     if (moved?.systemState !== "in_progress") return false;
     if (t.featureId) await deps.onFeature?.(t.featureId);
     return true;
@@ -1460,7 +1460,10 @@ export function schedulerService(
     // the wrong ticket.
     const origin = w.reason;
     const aboutTicket = onTicket ? null : w.reason === "nudge" ? await ticketNamedIn(w.note, w.companyId) : null;
-    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: onSource ?? agent.fundingSourceId ?? null, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: agent.model, startedAt: now() });
+    // What the run may have, decided here once. It is written on the run (toolServersGiven) as well as used below for what is sent, so the server
+    // answers the runner's secrets fetch from this record and never works it out again from the agent's role, duty or the run's purpose (BOS-4547).
+    const caps = runCapabilities(agent, !!chat);
+    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: onSource ?? agent.fundingSourceId ?? null, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: agent.model, startedAt: now() });
     if (chat) await chat.claim(w.companyId, w.agentId, runId);
     // BOS-1082: a run with no ticket checkout (no ticket, a watch or a reply) is told so, so it doesn't take its folder for a lost checkout.
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
@@ -1470,7 +1473,6 @@ export function schedulerService(
     const [previous] = w.resumeRunId && agent.agentKind === "claude" ? await db.select({ acpSessionId: runs.acpSessionId }).from(runs).where(eq(runs.id, w.resumeRunId)) : [];
     // The agent's skills (R71) and tool servers go with every run, whatever woke it. The owner chat is the one exception: the board-only chats
     // (CEO, Scrum Master, PA) have no built-in tools to use them. An ordinary agent's chat has the same set as its ticket runs (BOS-1300).
-    const caps = runCapabilities(agent, !!chat);
     const withTools = caps.skillsAndToolServers;
     let { give: skillSet, withheld } = withTools && harnessLoadsSkills(agent.agentKind) ? await skillsForRun(db, agent.id, runner.addons) : { give: [], withheld: [] };
     // A skill held back on the stored add-on report is checked once more against the runner now: a report that is stale or was never taken

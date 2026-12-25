@@ -1329,6 +1329,16 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const agents = new Map(companies.flatMap((c) => c.agents.map((a) => [a.id, a] as const)));
   const tiers = useRiskTiers(current?.companyId);
   const [setupLeft, setSetupLeft] = useState<string | null>(null);
+  const [firstScreenId, setFirstScreenId] = useState<string | null>(null);
+  // BOS-3864: a company made from the company list lands here before any project exists. This is the company's first
+  // screen, so it offers the purpose (when skipped) and then the starter team here rather than asking for a project
+  // name first (and rather than burying the purpose in Settings).
+  // BOS-4646: hooks stay above the empty-company early return; companies load as [] then [company], so a hook after
+  // the return would throw "Rendered more hooks than during the previous render".
+  const neededFirstScreen = needsFirstScreen(companies, !!current, setupLeft);
+  useEffect(() => {
+    if (neededFirstScreen) setFirstScreenId(neededFirstScreen.id);
+  }, [neededFirstScreen?.id]);
 
   if (companies.length === 0) {
     return (
@@ -1345,12 +1355,12 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       </State>
     );
   }
-  // BOS-3864: a company made from the company list lands here before any project exists. This is the company's first
-  // screen, so it offers the purpose (when skipped) and then the starter team here rather than asking for a project
-  // name first (and rather than burying the purpose in Settings).
-  const firstScreen = needsFirstScreen(companies, !!current, setupLeft);
+  // BOS-4646: hiring the starter team makes the company "already hired", so needsFirstScreen would drop the screen at
+  // once (and show "No projects yet") before the owner saw who was hired. Hold it until the owner moves on.
+  const heldFirstScreen = !current && !setupLeft && companies.length === 1 && firstScreenId === companies[0]!.id ? companies[0]! : null;
+  const firstScreen = neededFirstScreen ?? heldFirstScreen;
   if (projects.data && firstScreen) {
-    return <FirstScreenSetup key={firstScreen.id} company={firstScreen} onChanged={onCompaniesChanged} onDone={() => setSetupLeft(firstScreen.id)} />;
+    return <FirstScreenSetup key={firstScreen.id} company={firstScreen} onChanged={onCompaniesChanged} onDone={() => { setSetupLeft(firstScreen.id); setFirstScreenId(null); }} />;
   }
   if (projects.data && !current) {
     return (

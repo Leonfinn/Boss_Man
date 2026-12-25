@@ -10,6 +10,7 @@ import { heldTicketForAnswer } from "./answer-held-ticket.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
+import { matchingFaultKind } from "./fault-match.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
   effectiveDueDate,
@@ -476,11 +477,11 @@ const STALE_ONLY_WITHDRAW_TYPES = new Set(["review_loop", "check_stuck"]);
 /** BOS-3825: proposal cards the CEO may withdraw itself while nobody has answered them. Not deploys, sign-offs, permissions or skills. */
 const CEO_OWN_PROPOSAL_TYPES = new Set(["model_change", "instructions", "rename", "team_plan"]);
 
-/** BOS-4263: an open shared-fault card from BOS-3247 (stuck-work ledger, kind shared-check-failure). */
+/** BOS-4263 / BOS-4538: an open shared-fault card from BOS-3247 (stuck-work ledger, kind shared-check-failure, directly or grouped). */
 function isSharedFaultCard(d: { raisedByAgentId: string | null; context: unknown }): boolean {
   if (d.raisedByAgentId !== null) return false;
-  const c = d.context as { decisionsKind?: unknown; fault?: { kind?: unknown } } | null;
-  return (c?.decisionsKind === "alert:fault" || c?.decisionsKind === "alert:fault_owner") && c?.fault?.kind === "shared-check-failure";
+  const c = d.context as { decisionsKind?: unknown } | null;
+  return (c?.decisionsKind === "alert:fault" || c?.decisionsKind === "alert:fault_owner") && matchingFaultKind(d.context, ["shared-check-failure"]) !== null;
 }
 
 /** BOS-4263: an open GitHub CI-pause card from BOS-4238 (owner to-do keyed owner-todo:ci-token-paused:<companyId>…). */

@@ -26,6 +26,8 @@ export type Fc = {
   logs?: string;
   oomKilled?: boolean;
   restartCount?: number;
+  startedAt?: string;
+  logConfig?: { Type?: string; Config?: Record<string, string> | null } | null;
 };
 
 export const PACK_HASH = "0123456789abcdef01234567";
@@ -142,7 +144,15 @@ export class FakeDaemon {
       Image: c.image,
       RestartCount: c.restartCount ?? 0,
       Config: { Labels: c.labels, Image: c.image, Env: c.env },
-      State: { Running: c.running, Status: c.running ? "running" : "exited", ExitCode: c.exitCode, OOMKilled: c.oomKilled ?? false, ...health },
+      ...(c.logConfig !== undefined ? { HostConfig: { LogConfig: c.logConfig } } : {}),
+      State: {
+        Running: c.running,
+        Status: c.running ? "running" : "exited",
+        ExitCode: c.exitCode,
+        OOMKilled: c.oomKilled ?? false,
+        ...(c.startedAt ? { StartedAt: c.startedAt } : {}),
+        ...health,
+      },
       NetworkSettings: { Networks: Object.fromEntries(Object.entries(c.networks).map(([n, a]) => [n, { Aliases: a }])) },
     };
   }
@@ -179,7 +189,12 @@ export class FakeDaemon {
     if (method === "POST" && (m = /^\/containers\/create\?name=(.+)$/.exec(path))) {
       const name = decodeURIComponent(m[1]!);
       if (this.containers.has(name)) return j(409, { message: "name in use" });
-      const b = body as { Image: string; Labels: Record<string, string>; Env?: string[]; HostConfig: { NetworkMode: string; RestartPolicy?: { Name: string } } };
+      const b = body as {
+        Image: string;
+        Labels: Record<string, string>;
+        Env?: string[];
+        HostConfig: { NetworkMode: string; RestartPolicy?: { Name: string }; LogConfig?: { Type?: string; Config?: Record<string, string> | null } | null };
+      };
       const colour = b.Labels["com.bossman.colour"];
       const c: Fc = {
         id: `id${this.nextId++}`.padEnd(12, "0"),
@@ -195,6 +210,7 @@ export class FakeDaemon {
         networks: { [b.HostConfig.NetworkMode]: [] },
         restart: b.HostConfig.RestartPolicy?.Name ?? "",
         created: this.nextId,
+        ...(b.HostConfig.LogConfig !== undefined ? { logConfig: b.HostConfig.LogConfig } : {}),
       };
       void colour;
       this.containers.set(name, c);
@@ -204,6 +220,7 @@ export class FakeDaemon {
       const c = this.find(m[1]!);
       if (!c) return j(404, { message: "no such container" });
       c.running = true;
+      c.startedAt = new Date(this.time).toISOString();
       if (c.name.endsWith("-migrate")) {
         c.running = false;
         c.exitCode = this.migrateExit;

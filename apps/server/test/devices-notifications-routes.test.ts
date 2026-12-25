@@ -78,6 +78,84 @@ it("the setup saver keeps the token in the secrets store only, and a repeat chan
   expect(await built.secrets.reveal(first!.tokenSecretId!)).toBe(next);
 });
 
+// BOS-4180: rotating a token in place from ntfySetupSaver must still immediately sync the new token to the updater watchman.
+it("ntfySetupSaver calls onNtfySaved immediately on in-place token rotation, and skips when unchanged", async () => {
+  const { db, close: closeDb } = await openPglite(undefined, { fresh: true });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false });
+  close = async () => {
+    await built.app.close();
+    await closeDb();
+  };
+  const synced: Array<{ url: string; topic: string; token: string | null } | null> = [];
+  const save = ntfySetupSaver({
+    notes: built.notes,
+    secretsSvc: built.secrets,
+    onNtfySaved: async (route) => void synced.push(route),
+  });
+  const token1 = `tk_${"d".repeat(29)}`;
+  await save({ token: token1, topic: "mytopic" });
+  expect(synced).toEqual([{ url: BUNDLED_NTFY_URL, topic: "mytopic", token: token1 }]);
+  const secretId = (await built.notes.getSettings()).ntfy!.tokenSecretId;
+
+  // Same token again -> no-op, no extra sync
+  await save({ token: token1, topic: "ignored_topic" });
+  expect(synced).toHaveLength(1);
+
+  // In-place token rotation (same tokenSecretId) -> MUST sync immediately!
+  const token2 = `tk_${"e".repeat(29)}`;
+  await save({ token: token2, topic: "mytopic" });
+  expect((await built.notes.getSettings()).ntfy!.tokenSecretId).toBe(secretId);
+  expect(synced).toEqual([
+    { url: BUNDLED_NTFY_URL, topic: "mytopic", token: token1 },
+    { url: BUNDLED_NTFY_URL, topic: "mytopic", token: token2 },
+  ]);
+});
+
+// BOS-4212 #1: PUT /api/notification-settings preserving an existing token must not downgrade to token: null if reveal fails.
+it("PUT /api/notification-settings keeps the updater's route when the saved token can't be read, unless the address or topic changed", async () => {
+  const t = await makeApp();
+  close = () => t.close();
+  const { cookie } = await signIn(t);
+  const { ntfy: _n, approve: _a, phoneAddress: _p, phoneContainer: _c, phoneTest: _t, phoneLogin: _l, ...base } = (
+    await t.app.inject({ method: "GET", url: "/api/notification-settings", headers: { cookie } })
+  ).json();
+
+  // Save an initial route with a token
+  const tokenA = `tk_${"f".repeat(29)}`;
+  expect(
+    (
+      await t.app.inject({
+        method: "PUT",
+        url: "/api/notification-settings",
+        headers: { cookie },
+        payload: { ...base, ntfy: { url: "https://ntfy.example.com", topic: "topic_one", token: tokenA } },
+      })
+    ).statusCode,
+  ).toBe(200);
+
+  // Now register a minimal owner route instance with a failing secretsSvc.reveal to verify PUT skips onNtfySaved
+  const Fastify = (await import("fastify")).default;
+  const { notificationSettingsRoutes } = await import("../src/routes/devices-notifications.js");
+  const sub = Fastify();
+  const synced: unknown[] = [];
+  notificationSettingsRoutes(sub, {
+    notes: t.notes,
+    phoneApprove: { gate: async () => ({ gate: { on: false, why: "test" } }) } as never,
+    secretsSvc: { ...t.secrets, reveal: async () => { throw new Error("master key unavailable"); } } as never,
+    hostFacts: { value: async () => null } as never,
+    phoneLogin: { availability: async () => ({ ok: false, why: "test" }) } as never,
+    onNtfySaved: async (r) => void synced.push(r),
+  });
+  const save = (topic: string) => sub.inject({ method: "PUT", url: "/api/notification-settings", payload: { ...base, ntfy: { url: "https://ntfy.example.com", topic } } });
+  // Another setting saved, the route itself unchanged (token omitted) -> reveal fails -> MUST NOT push token: null
+  expect((await save("topic_one")).statusCode).toBe(200);
+  expect(synced).toEqual([]);
+  // BOS-4180: the owner moved to another topic -> the updater must leave the old one, even though the token can't be read
+  expect((await save("topic_two")).statusCode).toBe(200);
+  expect(synced).toEqual([{ url: "https://ntfy.example.com", topic: "topic_two", token: null }]);
+  await sub.close();
+});
+
 // BOS-1979: the save route itself, with the owner's session.
 it("a bad topic is refused before any token is rotated or created; a good one still rotates", async () => {
   const t = await makeApp();
