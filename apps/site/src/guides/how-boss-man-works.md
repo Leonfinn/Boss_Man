@@ -70,7 +70,7 @@ Decisions is the page where Boss Man asks you things. Plans to approve, permissi
 
 ## Reviews and the merge queue
 
-When an agent finishes a task, another agent reviews it. If the task changes the same files as approved work that hasn't merged yet, it waits for that work first and the board marks it **Held**. Approved work joins the merge queue, where Boss Man runs the project's checks and merges it if they pass. By default, high and critical work also needs your sign-off, and you approve its plan first. Change this in **Settings › Reviews**. See [Review and risk](/guides/review-and-risk) for who checks work at each risk level.
+When an agent finishes a task, another agent reviews it. If the task's changes clash with approved work that hasn't merged yet, it waits for that work first and the board marks it **Held**. Approved work joins the merge queue, where Boss Man runs the project's checks and merges it if they pass. By default, high and critical work also needs your sign-off, and you approve its plan first. Change this in **Settings › Reviews**. See [Review and risk](/guides/review-and-risk) for who checks work at each risk level.
 
 ![A task's path: it starts in the backlog, is built by an agent, is reviewed by another agent, goes through the merge queue and ends as done.](/img/tickets-path.svg =1160x560 narrow=/img/tickets-path-narrow.svg:360x1016 "A task's path from backlog to done.")
 

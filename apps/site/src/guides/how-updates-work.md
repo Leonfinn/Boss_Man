@@ -46,7 +46,7 @@ Once a day, Boss Man checks whether a new release is out.
 1. When one is, you get one notification: "Boss Man 0.2.0 is available" (with the new version's number). It goes to your phone too if you tick **Also send it to my phone**.
 2. Open **Settings → Server and runner → Updates**. The line at the top names the new version and links its **Release notes**.
 3. Choose **Install 0.2.0**. Boss Man backs up the database, starts the new version beside the old one and switches over. The line shows each step, such as "Backing up the database". You can leave the page; it may blink once when the new version takes over.
-4. When it ends, the line says what happened: updated, or went back and why. Choose **Got it** to clear it.
+4. When it ends, the line says what happened: updated, or went back and why. It can also show a notice from the updater, such as "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." That notice goes away once the connection is back, or when you choose **Got it**.
 
 If the line says "This server was made before the Install button existed", this one update is started from the machine (download the new files and start them; the updater installs the release by itself): follow [Install a release by hand](/guides/install-a-release-by-hand). The version that update brings has the button, so you do this only once.
 

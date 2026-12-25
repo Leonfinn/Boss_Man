@@ -55,6 +55,8 @@ Chats and reviews always carry on. Use the default if the account has no extra u
 
 Agents on Synthetic's unlimited models (their names start `infinite:`) are never held, because those runs don't spend the plan's credits. Another agent on the same plan with a normal model is still held.
 
+**More than one company on a plan.** The plan's card also shows how much of each weekly limit each company has used, under **By company**. See [Where to see what agents spend](/guides/what-agents-cost#where-to-see-what-agents-spend).
+
 **Agents with nothing under Paid from.** A Claude agent with no funding source chosen uses the company's default Claude login. When that login's plan is used up, Boss Man holds these agents too and sends you one card. They start again by themselves when the plan resets. If Boss Man can't tell when that is, it tries one run every 30 minutes, and the hold ends as soon as a run works. **Run now** and **Priority 1** start a task despite the hold.
 
 ## Several Claude plans
@@ -99,6 +101,8 @@ An agent's new runs sometimes wait while this happens, then start by themselves:
 - If an agent is always busy, Boss Man holds its new runs so it can clear the history. That usually takes up to about 12 minutes.
 
 With **Agent fence** on (**Settings › Permissions**), only that agent waits. With it off, all OpenCode agents share one history, so they all wait together.
+
+If the clean-up fails twice in a row, you get a warning that says which part failed: removing old sessions, or giving the freed space back to the disk. Agents carry on working.
 
 To change the limits, see [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md).
 
