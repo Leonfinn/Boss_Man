@@ -132,6 +132,11 @@ describe("server health", () => {
     expect(await svc.checkWarnings()).toBe(1);
     await answer();
     expect(await svc.checkWarnings()).toBe(0);
+    // Hovering just over the 10 GB level is not "fixed".
+    freeGb = 10.5;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 9;
+    expect(await svc.checkWarnings()).toBe(0);
     freeGb = 50;
     expect(await svc.checkWarnings()).toBe(0);
     freeGb = 9;
@@ -771,5 +776,27 @@ describe("database backup ceiling and disk alert (BOS-4053)", () => {
     const text = await question(off);
     expect(text).toMatch(/Database backups grew 100% in 7 days, from 40\.0 GB to 80\.0 GB/);
     expect(text).not.toMatch(/over the .* limit/);
+  });
+
+  it("does not raise again for a reading that dips just under its limit after an answer (BOS-4788)", async () => {
+    let backupsGb = 36;
+    const s = await setup({ freeGb: 50, backupsReport: async () => makeBackups(backupsGb, 0, 0) });
+    const bytes = (await s.svc.read()).database.bytes!;
+    await s.db.delete(serverSizeReadings);
+    await s.db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 1, diskTotalBytes: 100 * GB });
+    // Sets how much the database and the used disk grew over the last 7 days.
+    const grown = (database: number, diskGb: number) =>
+      s.db.update(serverSizeReadings).set({ dbBytes: Math.floor(bytes / (1 + database)), diskUsedBytes: Math.round((50 - diskGb) * GB) }).where(eq(serverSizeReadings.day, "2026-11-16"));
+    const check = async (database: number, diskGb: number, backups: number) => {
+      backupsGb = backups;
+      await grown(database, diskGb);
+      return s.svc.checkWarnings();
+    };
+    expect(await check(0.6, 6, 36)).toBe(3);
+    await s.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date("2026-11-23T09:00:00Z") });
+    expect(await check(0.47, 4.8, 34)).toBe(0);
+    expect(await check(0.6, 6, 36)).toBe(0);
+    expect(await check(0.2, 1, 10)).toBe(0);
+    expect(await check(0.6, 6, 36)).toBe(3);
   });
 });

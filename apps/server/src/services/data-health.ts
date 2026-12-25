@@ -423,21 +423,22 @@ export function dataHealthService(
     bk: BackupsReport | null,
     backupsWeekAgo: number | null,
   ): Array<{ kind: "disk-filling" | "disk-low" | "database-growth" | "backups"; text: string | null }> {
+    // A kind between its limit and clearly back under it is left out, so a reading hovering there isn't counted as fixed.
+    const clear = 0.9;
     const out: ReturnType<typeof healthChecks> = [];
     const trend = diskTrend(d, diskWeekAgoUsed);
     if (d && trend) {
-      let text: string | null = null;
-      const fast = trend.growthOfDisk7d > HEALTH_LIMITS.diskGrowthWarn;
-      const soon = trend.daysToFull !== null && trend.daysToFull < HEALTH_LIMITS.diskDaysToFull;
-      if (fast || soon) {
+      const fast = (at: number) => trend.growthOfDisk7d > HEALTH_LIMITS.diskGrowthWarn * at;
+      const soon = (at: number) => trend.daysToFull !== null && trend.daysToFull < HEALTH_LIMITS.diskDaysToFull / at;
+      if (fast(1) || soon(1)) {
         const rate = `${gb(trend.perDayBytes)} a day`;
         const grower = biggestGrower(docker, workspaces, breakdown);
-        text =
+        const text =
           `The server's disk is filling up: ${gb(diskWeekAgoUsed as number)} to ${gb(d.totalBytes - d.freeBytes)} used in 7 days (${rate}, ${(trend.growthOfDisk7d * 100).toFixed(0)}% of the disk)` +
           (grower ? `, most of the growth in ${grower}` : "") +
           (trend.daysToFull !== null ? `, full in about ${Math.floor(trend.daysToFull)} days at that rate.` : ".");
-      }
-      out.push({ kind: "disk-filling", text });
+        out.push({ kind: "disk-filling", text });
+      } else if (!fast(clear) && !soon(clear)) out.push({ kind: "disk-filling", text: null });
     }
     if (d) {
       const level = Math.max(d.totalBytes * HEALTH_LIMITS.warnPercent, HEALTH_LIMITS.warnBytes);
@@ -446,31 +447,31 @@ export function dataHealthService(
       else if (d.freeBytes >= level * 1.1) out.push({ kind: "disk-low", text: null });
     }
     if (bytes !== null && weekAgo !== null && weekAgo > 0) {
-      const grew = bytes / weekAgo - 1 > HEALTH_LIMITS.growthWarn;
-      out.push({ kind: "database-growth", text: grew ? `The database grew ${Math.round((bytes / weekAgo - 1) * 100)}% in 7 days, from ${gb(weekAgo)} to ${gb(bytes)}.` : null });
+      const rise = bytes / weekAgo - 1;
+      if (rise > HEALTH_LIMITS.growthWarn) out.push({ kind: "database-growth", text: `The database grew ${Math.round(rise * 100)}% in 7 days, from ${gb(weekAgo)} to ${gb(bytes)}.` });
+      else if (rise <= HEALTH_LIMITS.growthWarn * clear) out.push({ kind: "database-growth", text: null });
     }
     // BOS-4053: alert when all database backup folders together pass the size limit in use or grow over 20% in 7 days, naming the
     // three folder sizes. Growth counts only over half the limit (half the default when it is off): a new install fills its
     // first two weeks of copies, and a small total that doubles is not a disk problem.
     if (bk !== null) {
       const limit = backupsLimit(bk);
-      const over = limit !== null && bk.totalBytes > limit;
-      const big = bk.totalBytes > (limit ?? HEALTH_LIMITS.backupsMaxBytes) / 2;
-      const grew = big && backupsWeekAgo !== null && backupsWeekAgo > 0 && bk.totalBytes / backupsWeekAgo - 1 > HEALTH_LIMITS.backupsGrowthWarn;
-      let text: string | null = null;
+      const before = backupsWeekAgo ?? 0;
+      const rise = before > 0 ? bk.totalBytes / before - 1 : 0;
+      const overAt = (at: number) => limit !== null && bk.totalBytes > limit * at;
+      const grewAt = (at: number) => bk.totalBytes > ((limit ?? HEALTH_LIMITS.backupsMaxBytes) / 2) * at && rise > HEALTH_LIMITS.backupsGrowthWarn * at;
+      const over = overAt(1);
+      const grew = grewAt(1);
       if (over || grew) {
         const folders = `update backups ${gb(bk.bossman.bytes)} (${bk.bossman.files}), rebuild backups ${gb(bk.rebuild.bytes)} (${bk.rebuild.files}), daily backups ${gb(bk.daily.bytes)} (${bk.daily.files})`;
-        if (over && grew) {
-          const pct = Math.round((bk.totalBytes / backupsWeekAgo - 1) * 100);
-          text = `Database backups use ${gb(bk.totalBytes)}, over the ${gb(limit)} limit and up ${pct}% in 7 days from ${gb(backupsWeekAgo)} (${folders}).`;
-        } else if (over) {
-          text = `Database backups use ${gb(bk.totalBytes)}, over the ${gb(limit)} limit (${folders}).`;
-        } else if (grew) {
-          const pct = Math.round((bk.totalBytes / backupsWeekAgo - 1) * 100);
-          text = `Database backups grew ${pct}% in 7 days, from ${gb(backupsWeekAgo)} to ${gb(bk.totalBytes)} (${folders}).`;
-        }
-      }
-      out.push({ kind: "backups", text });
+        const pct = Math.round(rise * 100);
+        const text = !grew
+          ? `Database backups use ${gb(bk.totalBytes)}, over the ${gb(limit as number)} limit (${folders}).`
+          : over
+            ? `Database backups use ${gb(bk.totalBytes)}, over the ${gb(limit as number)} limit and up ${pct}% in 7 days from ${gb(before)} (${folders}).`
+            : `Database backups grew ${pct}% in 7 days, from ${gb(before)} to ${gb(bk.totalBytes)} (${folders}).`;
+        out.push({ kind: "backups", text });
+      } else if (!overAt(clear) && !grewAt(clear)) out.push({ kind: "backups", text: null });
     }
     return out;
   }

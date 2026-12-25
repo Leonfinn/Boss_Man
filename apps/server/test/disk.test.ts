@@ -238,6 +238,10 @@ describe("workspace clean-up and disk caps (R54)", () => {
     c.advance(3_600_000);
     await at(40 * GB);
     expect(await cards()).toHaveLength(1);
+    // Hovering just over the 50 GB level is not "fixed".
+    await at(52 * GB);
+    await at(40 * GB);
+    expect(await cards()).toHaveLength(1);
     await at(200 * GB);
     await at(40 * GB);
     expect((await cards()).filter((d) => d.status === "open")).toHaveLength(1);
