@@ -44,6 +44,11 @@ const BASE = "https://github.com/o/r/releases/download";
 const BY_VAR = `V=$(curl -fsS ${RELEASE} | grep -m1 '"tag_name"' | cut -d '"' -f 4) && echo $V
 curl -fsSLO ${BASE}/$V/images.env`;
 const INLINE = `curl -fsSL "${BASE}/$(curl -fsS ${RELEASE} | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash`;
+// The same lookup read from the releases feed, as the guides do since BOS-4825.
+const FEED = "https://github.com/o/r/releases.atom";
+const FROM_FEED = "grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3";
+const BY_FEED = `V=$(curl -fsSL ${FEED} | ${FROM_FEED}) && echo $V
+curl -fsSLO ${BASE}/$V/images.env`;
 
 describe("placeholders in a copyable command", () => {
   it("names a <...>, YOUR_... or {{...}} the reader would have to fill in", () => {
@@ -184,7 +189,38 @@ describe("resolving the newest release tag", () => {
 
   it("finds the release list a command names", () => {
     expect(releaseLookupIn(BY_VAR)).toBe(RELEASE);
+    expect(releaseLookupIn(BY_FEED)).toBe(FEED);
     expect(releaseLookupIn("curl -fsSL https://x")).toBe("");
+  });
+
+  it("reads the newest tag from the releases feed, and never sends the token there (BOS-4825)", async () => {
+    const entry = (tag: string) => `<entry><link rel="alternate" type="text/html" href="https://github.com/o/r/releases/tag/${tag}"/></entry>`;
+    const inits: unknown[] = [];
+    const fetchImpl = (async (_url: string, init?: { headers?: unknown }) => {
+      inits.push(init?.headers);
+      return { ok: true, status: 200, text: async () => `<feed>${entry("v1.2.3-beta.2")}${entry("v1.2.2")}</feed>` };
+    }) as unknown as typeof fetch;
+    const had = process.env.GITHUB_TOKEN;
+    try {
+      process.env.GITHUB_TOKEN = "test-token";
+      expect(await githubLatestTag(FEED, { fetchImpl })).toBe("v1.2.3-beta.2");
+      expect(inits).toEqual([undefined]);
+    } finally {
+      if (had === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = had;
+    }
+    const refused = (async () => ({ ok: false, status: 429, text: async () => "" })) as unknown as typeof fetch;
+    expect(await githubLatestTag(FEED, { fetchImpl: refused })).toBe("");
+  });
+
+  it("fills the feed's tag into the guide's one-command and by-hand lines (BOS-4825)", async () => {
+    const latestTag = async () => "v1.2.3";
+    expect(await fetchedUrls(BY_FEED, { latestTag })).toEqual([{ url: `${BASE}/v1.2.3/images.env`, tag: "v1.2.3", file: "images.env" }]);
+    const inline = `curl -fsSL "${BASE}/$(curl -fsSL "${FEED}" | ${FROM_FEED})/install-images.sh" | bash`;
+    expect(await fetchedUrls(inline, { latestTag })).toEqual([{ url: `${BASE}/v1.2.3/install-images.sh`, tag: "v1.2.3", file: "install-images.sh" }]);
+    // The pasted shape: the lookup is one curl and the download a second on the same line.
+    const pasted = `V=$(curl -fsSL ${FEED} | ${FROM_FEED}); if [ -n "$V" ]; then curl -fsSL "${BASE}/$V/install-images.sh" | bash -s -- --version "$V"; else echo "Nothing was downloaded."; false; fi`;
+    expect(await fetchedUrls(pasted, { latestTag })).toEqual([{ url: `${BASE}/v1.2.3/install-images.sh`, tag: "v1.2.3", file: "install-images.sh" }]);
+    expect(await fetchedUrls(pasted, { latestTag: async () => "" })).toMatchObject([{ file: "install-images.sh", unresolved: true }]);
   });
 
   it("fills the tag into a $V built on an earlier line, and into a $(...) inline in the address", async () => {

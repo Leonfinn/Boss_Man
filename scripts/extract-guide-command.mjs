@@ -51,9 +51,10 @@ const PLACEHOLDER_RE = /<[^<>\s][^<>]*>|\bYOUR_[A-Z0-9_]+\b|\{\{[^}]+\}\}/;
  */
 export function extractInstallImagesCommand(html, sourceName = "guide") {
   const commands = extractCopyableCommands(html);
-  const matches = commands.filter((cmd) => cmd.includes("install-images.sh") && /\|\s*bash\s*$/.test(cmd));
+  // The primary command gives the script no option but the release it found (`--version "$V"`); the others add --host.
+  const matches = commands.filter((cmd) => cmd.includes("install-images.sh") && /\|\s*bash(\s+-s\s+--\s+--version\s+"\$V")?\s*(;|$)/.test(cmd));
   if (matches.length === 0) {
-    throw new Error(`${sourceName}: no copyable one-command install for install-images.sh (ending in "| bash") found on the built page`);
+    throw new Error(`${sourceName}: no copyable one-command install for install-images.sh ("| bash" with no option but --version) found on the built page`);
   }
   if (matches.length > 1) {
     throw new Error(`${sourceName}: found ${matches.length} copyable one-command installs for install-images.sh, expected exactly 1`);

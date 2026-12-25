@@ -25,6 +25,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
+import { notifyStaleHoldWording } from "./hold-wording.js";
 import { sendBackDetail } from "./boss-man-moves.js";
 
 export type DiffPin = { runId: string; baseCommit: string; head: string; diffHash: string; staleBase: string | null };
@@ -400,7 +401,7 @@ export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets
 
 /** Approval is final unless the owner signs off (R48); then it asks them. The CEO cannot stand in for that. */
 export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets.$inferSelect, o: { reviewer: string; reviewerAgentId?: string | null; background?: boolean; causedByRunId?: string | null }) {
-  const { db, deps } = ctx;
+  const { db, deps, state: reviewState } = ctx;
   const ticketId = t.id;
   // A reviewer's hold (BOS-808): the pass stands but nothing lands, asks the owner or starts a check until it is released.
   if (await openHold(db, ticketId)) return { verdict: "approved" as const, outcome: "held" as const, delivered: "passed; the merge is held by a reviewer and goes on once the hold is released" };
@@ -457,6 +458,16 @@ export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof ticket
     const id = await raiseSignoffCard(db, t, { reviewer: o.reviewer, reviewerAgentId: o.reviewerAgentId!, head, earlier: prior.earlier, files, ...(conflictsBecause ? { conflictsBecause } : {}) });
     await lineEvent(db, t, { event: "hold_started", hold: "sign_off", decisionId: id ?? null });
     return { verdict: "approved" as const, outcome: "owner_review" as const, delivered: `the owner reviews ${riskOf(t.risk)}-risk work; decision ${id}` };
+  }
+  // BOS-4290: the owner's own approval may end a named hold; look for old hold wording still in the company.
+  if (!o.reviewerAgentId) {
+    await notifyStaleHoldWording(db, {
+      companyId: t.companyId,
+      trigger: { action: "approval", ticketId: t.id, cardTitle: t.title },
+      texts: [t.title, t.body, t.stateNote, t.plan, t.ceoPlan],
+      wake: reviewState.wake ? (w) => reviewState.wake!(w.agentId, { reason: w.reason, note: w.note, priority: w.priority }) : undefined,
+      now: new Date(),
+    }).catch((err) => console.warn(`checking stale hold wording after the owner's approval failed: ${(err as Error).message}`));
   }
   return this.landApproved(ticketId, o);
 }

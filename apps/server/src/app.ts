@@ -203,7 +203,9 @@ import { readNativeDetail } from "./services/native-memory.js";
 import { createLeader, type Leader } from "./leader.js";
 import { diskService, type DiskLimits } from "./services/disk.js";
 import { opencodeVacuumAlerts } from "./services/opencode-vacuum.js";
+import { runnerOomAlerts } from "./services/runner-oom.js";
 import { DEFAULT_LOGIN_LIMITS, loginLimiter, lockoutNoticeGate, type LoginLimits } from "./login-limit.js";
+import { clearStoredSetupCode, setupCodesMatch } from "./setup-code.js";
 import { refusedInputMessage } from "./refused-input.js";
 import { policyRulesService } from "./services/policy-rules.js";
 import { notificationsService } from "./services/notifications.js";
@@ -292,9 +294,12 @@ export type AppOptions = {
   drainSettleMs?: number;
   /** Who is in charge (leader.ts). Default: a lone server that always leads. */
   leader?: Leader;
+  /** One-time setup code required on POST /api/setup before the first owner exists (BOS-4208). */
+  setupCode?: string;
 };
 
 const Credentials = z.object({ username: z.string().trim().min(1).max(64), password: z.string().min(12).max(256) });
+const SetupCredentials = Credentials.extend({ setupCode: z.string().max(128).optional() });
 const Uuid = z.string().uuid();
 const IdParam = z.object({ id: Uuid });
 // An address for the activity log: no login, query or fragment, which could carry a secret.
@@ -1145,6 +1150,13 @@ export async function buildApp(opts: AppOptions) {
         .onCut(runner, cut, (opts.now ?? (() => new Date()))())
         .then(() => notes.syncDecisions())
         .catch((err) => app.log.error({ err, companyId: runner.companyId }, "OpenCode VACUUM alert failed"));
+    }
+    if (event.type === "runner.oom_kill") {
+      const { type: _type, ...oom } = event;
+      void runnerOomAlerts(db, { alert: (input) => alerts.raise(input) })
+        .onOomKill(runner, oom, (opts.now ?? (() => new Date()))())
+        .then(() => notes.syncDecisions())
+        .catch((err) => app.log.error({ err, companyId: runner.companyId }, "runner OOM kill alert failed"));
     }
     if (event.type === "runner.disk") {
       const { type: _type, ...report } = event;
@@ -2127,11 +2139,36 @@ export async function buildApp(opts: AppOptions) {
   });
 
   /** First run only: create the single owner account. */
+  // Never cleared after sign-up: the owner count above already refuses, and a second request in flight must still meet the check.
+  const activeSetupCode = opts.setupCode?.trim() || undefined;
+  const setupAttempts = loginLimiter(opts.loginLimits, () => (opts.now ? opts.now().getTime() : Date.now()));
   app.post("/api/setup", async (req, reply) => {
-    const body = Credentials.parse(req.body);
     const [row] = await db.select({ n: count() }).from(owners);
     if ((row?.n ?? 0) > 0) return reply.code(409).send({ error: "already_set_up", message: "This Boss Man already has an owner account. Sign in instead." });
+    if (activeSetupCode) {
+      // Per-IP only (passing req.ip for both slots) so a scanner from one address cannot lock out the real owner.
+      const wait = setupAttempts.retryAfter(req.ip, req.ip);
+      if (wait > 0) {
+        const minutes = Math.ceil(wait / 60_000);
+        return reply
+          .code(429)
+          .header("retry-after", String(Math.ceil(wait / 1000)))
+          .send({ error: "too_many_attempts", message: `Too many wrong setup codes. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.` });
+      }
+      const rawCode = typeof (req.body as { setupCode?: unknown } | null)?.setupCode === "string" ? (req.body as { setupCode: string }).setupCode : "";
+      if (!rawCode.trim()) {
+        setupAttempts.failed(req.ip, req.ip);
+        return reply.code(403).send({ error: "setup_code_required", message: `Enter the one-time setup code printed when Boss Man installed. "Can't find the code?" shows how to print it again.` });
+      }
+      if (!setupCodesMatch(activeSetupCode, rawCode)) {
+        setupAttempts.failed(req.ip, req.ip);
+        return reply.code(403).send({ error: "invalid_setup_code", message: `That setup code does not match. "Can't find the code?" shows how to print it again.` });
+      }
+    }
+    const body = SetupCredentials.parse(req.body);
     const [owner] = await db.insert(owners).values({ username: body.username, passwordHash: await hashPassword(body.password) }).returning();
+    setupAttempts.succeeded(req.ip, req.ip);
+    await clearStoredSetupCode(db);
     await startSession(req, reply, owner!.id);
     return reply.code(201).send({ username: owner!.username });
   });
@@ -2386,12 +2423,13 @@ export async function buildApp(opts: AppOptions) {
     // A project's own review policy: routes/projects.ts, registered with the project routes below.
 
     // Secrets: values go in, never come out over the API.
+    const EndsOn = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Give the end date as YYYY-MM-DD").refine((d) => parseEndsOn(d) !== null, "That isn't a real day");
     const SecretInput = z.object({
       name: z.string().trim().min(1).max(80),
       kind: z.enum(SECRET_KINDS),
       value: z.string().min(1).max(20_000),
       /** The day the token stops working, YYYY-MM-DD (BOS-2825); optional, and only for a token kind. */
-      endsOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Give the end date as YYYY-MM-DD").refine((d) => parseEndsOn(d) !== null, "That isn't a real day").nullish(),
+      endsOn: EndsOn.nullish(),
       acceptUnusualFormat: z.boolean().optional(),
       verify: z.boolean().optional(),
     });
@@ -2418,6 +2456,16 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const body = SecretInput.pick({ value: true, acceptUnusualFormat: true, verify: true, endsOn: true }).parse(req.body);
       const result = await secretsSvc.rotate(id, body.value, body);
+      return result ?? reply.code(404).send({ error: "not_found" });
+    });
+
+    // Changes only a stored secret's end date, leaving its value alone (BOS-4012): the owner can clear it for a token
+    // that never expires, or add one they left off. endsOn is required and may be null (clear it, stored as null),
+    // which is what unticking the form's "This secret expires" box sends; an empty body is refused, not read as null.
+    owner.patch("/api/secrets/:id", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      const { endsOn } = z.object({ endsOn: EndsOn.nullable() }).parse(req.body);
+      const result = await secretsSvc.setEndsOn(id, endsOn);
       return result ?? reply.code(404).send({ error: "not_found" });
     });
 

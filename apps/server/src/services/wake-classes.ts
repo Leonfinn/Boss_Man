@@ -86,6 +86,9 @@ const WAKE_TABLE = {
   // BOS-3565: the CEO's chat reply promised later work and no ticket backs it (mcp-common.ts UNBACKED_PROMISE_REASON); the
   // reply was already sent, so the CEO is woken to file the ticket. The owner was told it would happen: never dropped.
   "unbacked promise": "waiting",
+  // BOS-4290: an owner sign-off or plan approval ended a named hold, and old hold wording is still in instructions, notes,
+  // tickets, plans or wiki pages. The CEO clears it, once. Never dropped.
+  "stale hold wording": "waiting",
   // Scheduled by Boss Man.
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",
@@ -235,6 +238,7 @@ const CEO_TREATMENT = {
   "update fault": "immediate",
   "host warning": "immediate",
   "unbacked promise": "immediate",
+  "stale hold wording": "immediate",
   // "The CEO must hear it", often against a deadline.
   "priority watch": "immediate",
   "merge line stalled": "immediate",

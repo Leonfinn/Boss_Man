@@ -3,6 +3,7 @@
 // fresh. Either way, the prompt lists what Boss Man saw the agent finish, because a
 // resumed session can repeat steps it took after its last save (spike S4).
 import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
+import { isAgentProcessOomError } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { runnerEvents, runs, wakes } from "../db/schema.js";
 import { CHAT_REASON } from "./chat.js";
@@ -49,11 +50,14 @@ export function recoveryService(db: Db) {
       // A run that ended on a passing error (stream timeout, connection reset, API overloaded), BOS-2357.
       const failed = run.outcome?.startsWith("error:") ? run.outcome.replace(/^error:\s*/i, "").slice(0, 200) : null;
       const note = [
-        failed
-          ? `Your previous run ended on an error that usually passes by itself (${failed}), and this run picks it up.`
-          : lost
-            ? "Your previous run was cut off when the runner went offline, and this run picks it up."
-            : "Your previous run was interrupted when the runner restarted, and this run picks it up.",
+        // BOS-4036: a kill for memory is not an error that passes by itself; say what may have caused it.
+        isAgentProcessOomError(run.outcome)
+          ? "Your previous run was killed because the runner ran out of memory, and this run picks it up. If a command you started was using a lot of memory, run it in smaller parts."
+          : failed
+            ? `Your previous run ended on an error that usually passes by itself (${failed}), and this run picks it up.`
+            : lost
+              ? "Your previous run was cut off when the runner went offline, and this run picks it up."
+              : "Your previous run was interrupted when the runner restarted, and this run picks it up.",
         steps.length
           ? `Boss Man saw you finish these steps before the interruption:\n${steps.slice(-30).map((s, i) => `${i + 1}. ${s}`).join("\n")}`
           : "Boss Man saw no finished steps before the interruption.",

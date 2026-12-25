@@ -1,10 +1,10 @@
 // BOS-2357: a run that ends on an error is classed once, when it ends. A passing error (a stream or SSE
 // read timeout, a reset connection, the model API overloaded or answering 5xx) is resumed by itself, the
 // same way an interrupted run is, at most twice an hour per ticket. Past that, and for any other error,
-// the CEO gets one card naming the error. Usage-limit and sign-in errors keep their own path (limit-requeue
+// the CEO gets one card naming the error. A run killed for memory (BOS-4036) is resumed under the same cap. Usage-limit and sign-in errors keep their own path (limit-requeue
 // and the account card), and so do owner-chat runs. A deploy's run is never resumed (BOS-2362): one CEO card names the target.
 import { and, eq, gt, sql } from "drizzle-orm";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, isAgentProcessOomError } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, deployTargets, deploys, runs } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -30,6 +30,9 @@ export function classifyRunError(error: string): RunErrorClass {
   const text = error.replace(/^error:\s*/i, "");
   // BOS-4616: the runner wouldn't start agy. Its reading holds the resumed wake with the reason and makes the one card.
   if (text.startsWith(AGY_RUN_STOPPED)) return "transient";
+  // BOS-4036: killed for memory. Often another run or a check filled the runner, so the work is resumed under the same cap; past
+  // it the ticket gets its own card. Before accountOutage: the end of the text is the agent program's own output.
+  if (isAgentProcessOomError(text)) return "transient";
   if (accountOutage(text)) return "account";
   return TRANSIENT.test(text) ? "transient" : "other";
 }
@@ -109,9 +112,10 @@ export function runErrorRetry(db: Db, deps: Deps) {
         .select({ id: activity.id })
         .from(activity)
         .where(and(eq(activity.kind, RUN_ERROR_RESUME_KIND), scope, gt(activity.at, new Date(at.getTime() - WINDOW_MS))));
+      const memory = isAgentProcessOomError(run.outcome);
       if (recent.length >= RUN_ERROR_RESUMES_PER_HOUR) {
         await card(
-          `Runs on this ticket ended on a passing error ${recent.length + 1} times in the last hour, and Boss Man resumes it only ${RUN_ERROR_RESUMES_PER_HOUR} times an hour, so it stopped. Latest error: ${error}`,
+          `Runs on this ticket ended on a passing error${memory ? " or were killed for memory" : ""} ${recent.length + 1} times in the last hour, and Boss Man resumes it only ${RUN_ERROR_RESUMES_PER_HOUR} times an hour, so it stopped. Latest error: ${error}`,
           `run-error-limit:${run.ticketId ?? run.agentId}:${Math.floor(at.getTime() / WINDOW_MS)}`,
         );
         return "card";
@@ -119,7 +123,7 @@ export function runErrorRetry(db: Db, deps: Deps) {
       // onInterrupted answers null when it queues nothing (a deploy's run, BOS-480); that is not a resume and does not count.
       const woke = (await deps.resume(runId)) as { outcome?: string } | null;
       if (!woke || woke.outcome === "dropped") return "skipped";
-      await record(db, { companyId: run.companyId, agentId: run.agentId, ticketId: run.ticketId, kind: RUN_ERROR_RESUME_KIND, summary: `Run ended on a passing error; resumed it: ${error}`, detail: { runId, error }, at });
+      await record(db, { companyId: run.companyId, agentId: run.agentId, ticketId: run.ticketId, kind: RUN_ERROR_RESUME_KIND, summary: `${memory ? "Run was killed for memory" : "Run ended on a passing error"}; resumed it: ${error}`, detail: { runId, error }, at });
       return "resumed";
     },
   };

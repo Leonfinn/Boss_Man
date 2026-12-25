@@ -25,8 +25,20 @@ export const RUN_MARK_ENV = "BOSSMAN_RUN_MARK";
 /** A new mark for one run (or one model-list probe). */
 export const newRunMark = (): string => randomUUID();
 
-/** One run to find processes for: its started program's pid (which leads its process group) and its mark, if it has one. */
-export type RunRoot = { pid: number; mark: string | null };
+/**
+ * One run to find processes for: its started program's pid (which leads its process group) and its mark, if it has one.
+ * `harnessDepth` (BOS-4036) is how many levels below the started program the agent's own harness runs; unset means 0.
+ */
+export type RunRoot = { pid: number; mark: string | null; harnessDepth?: number };
+
+/**
+ * BOS-4036: where each kind of agent's harness runs, seen from the program the runner starts. OpenCode and Google's agy are
+ * started directly (0). Claude Code is the child of its ACP adapter (1). Codex is the grandchild of its own: the adapter starts
+ * the npm package's small Node launcher, and that starts the Codex program (2). All of them stay in the started program's
+ * process group; the commands an agent runs get a session of their own.
+ */
+const HARNESS_DEPTH: Record<string, number> = { claude: 1, codex: 2 };
+export const harnessDepthOf = (agentKind: string): number => HARNESS_DEPTH[agentKind] ?? 0;
 
 export type ProcRow = { pid: number; ppid: number; pgrp: number; start: string };
 
