@@ -31,7 +31,7 @@ export const cleanUpFenceLine = (fenced: boolean) =>
     ? "workspace clean-up: on, each removal fenced to the folder it removes"
     : "workspace clean-up: on, but not fenced, because this machine's kernel can't fence programs; folders are still removed at the same times";
 
-const there =(p: string) => lstatSync(p, { throwIfNoEntry: false });
+const there = (p: string) => lstatSync(p, { throwIfNoEntry: false });
 const text = (err: unknown) => String((err as Error)?.message ?? err);
 
 /**

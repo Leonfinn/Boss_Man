@@ -99,6 +99,13 @@ describe("removing one folder", () => {
     expect(readdirSync(dir)).toEqual(["new.txt"]);
   });
 
+  it.each([true, false])("has taken the folder from its place before it first waits, so a check made just before still holds (BOS-4051; fenced: %s)", async (fenced) => {
+    const { dir, aside } = setup();
+    const removal = removeFolder(dir, { fenced, asideRoot: aside, remove: inProcessRemover });
+    expect(existsSync(dir)).toBe(false); // read with no await since the call
+    expect(await removal).toBe(null);
+  });
+
   it.skipIf(!fenceLive)("removes it where it stands when it can't be moved", async () => {
     const { root, dir, keep } = setup();
     writeFileSync(path.join(root, "a-file"), "");
@@ -172,6 +179,26 @@ describe.skipIf(!fenceLive)("the workspace clean-up on a host that can fence", (
     seen.fail = () => false;
     await ws.housekeeping(at);
     expect(readdirSync(path.join(root, "tmp"))).toEqual([]);
+  });
+
+  it("reports a kept scratch as removed only when its fenced removal worked", async () => {
+    const root = temp("bm-remove-ws-");
+    const ws = new Workspaces(root);
+    ws.fenceCloneGit = true;
+    checkout(ws.scratchDir(ids.ticket), setup().outside);
+    const lines: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation((line: unknown) => void lines.push(String(line)));
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => void lines.push(String(line)));
+    seen.fail = () => true;
+    const at = Date.now() + 8 * 24 * HOUR;
+    expect((await ws.housekeeping(at)).removed).toEqual([]);
+    expect(lines.filter((l) => l.includes("removed kept scratch"))).toEqual([]);
+    expect(lines.join("\n")).toMatch(/couldn't remove everything in .*scratch/);
+
+    seen.fail = () => false;
+    checkout(ws.scratchDir(ids.ticket), setup().outside);
+    expect((await ws.housekeeping(at)).removed).toEqual([ids.ticket]);
+    expect(lines.filter((l) => l.includes(`removed kept scratch of ticket ${ids.ticket}`))).toHaveLength(1);
   });
 
   it("holds the removals of a released ticket and of an ended check job to their folders too", async () => {
