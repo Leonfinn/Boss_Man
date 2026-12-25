@@ -12,6 +12,7 @@ import { currentAgents } from "./agents.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { blockedSplit, parkedByDateSql, watchCounts } from "./go-live-note.js";
 import type { LimitInForce } from "./deploy-wait-hold.js";
+import type { QuietWaitEnd } from "./update-waits.js";
 
 export const DAYS = 14;
 
@@ -33,7 +34,7 @@ export type DashboardHealth = {
    */
   usage: { agents: number; share: number; accounts: string[]; firstResetAt: string | null } | null;
   /** A server update waiting for a quiet machine, or null when none is. `undefined` from an older server never happens here. */
-  update: { waiting: boolean; phase: string | null; deadline: string | null } | null;
+  update: { waiting: boolean; phase: string | null; deadline: string | null; /** BOS-4330: when the step it is on ends, and how a quiet wait ends. */ endsAt?: string; endsBy?: QuietWaitEnd } | null;
   /** BOS-1634: agents at once across all companies, as saved and in force, with why when lower (scheduler.limitsInForce). */
   runLimit?: LimitInForce | null;
 };
@@ -46,7 +47,7 @@ export function dashboardService(
     /** Whether a runner is connected right now (the runner hub). */
     runnerConnected?: (runnerId: string) => boolean;
     /** The server update waiting for a quiet machine (BOS-420), if any. */
-    updateWait?: () => Promise<{ on: boolean; phase?: string; deadline?: string }>;
+    updateWait?: () => Promise<{ on: boolean; phase?: string; deadline?: string; endsAt?: string; endsBy?: QuietWaitEnd }>;
     /** BOS-1634: the all-companies run limit as saved and in force (scheduler.limitsInForce). */
     runLimit?: () => Promise<LimitInForce>;
   } = {},
@@ -86,7 +87,7 @@ export function dashboardService(
     const update = deps.updateWait
       ? await attempt(async () => {
           const w = await deps.updateWait!();
-          return { waiting: w.on, phase: w.phase ?? null, deadline: w.deadline ?? null };
+          return { waiting: w.on, phase: w.phase ?? null, deadline: w.deadline ?? null, ...(w.endsAt ? { endsAt: w.endsAt } : {}), ...(w.endsBy ? { endsBy: w.endsBy } : {}) };
         })
       : null;
     const runLimit = deps.runLimit ? await attempt(deps.runLimit) : null;

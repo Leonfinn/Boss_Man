@@ -63,7 +63,7 @@ export function pausedWaitText(p: PausedSummary): string {
   const reason = `${p.reason.charAt(0).toUpperCase()}${p.reason.slice(1)}`;
   const finish = p.inUse === 0 ? "" : p.inUse === 1 ? " The 1 running check finishes as usual; nothing needs stopping." : ` The ${p.inUse} running checks finish as usual; nothing needs stopping.`;
   if (p.endsBy === "by-hand") return `${reason} is applied by hand, from its to-do in Decisions. No new merge starts until then.${finish}`;
-  if (p.endsBy === "if-memory") return `${reason} is waiting for enough free memory. No new merge starts until it is done or its wait ends.${finish}`;
+  if (p.endsBy === "if-memory") return `${reason} is waiting for the machine to report enough free memory. No new merge starts until it is done or its wait ends.${finish}`;
   if (!p.endsBy) return `${reason} is under way. No new merge starts until it is done.${finish}`;
   if (p.inUse === 0) return `Nothing is running, so ${p.reason} can start now. No new merge starts until it is done.`;
   return `${reason} is waiting for ${p.inUse === 1 ? "the 1 running check" : `these ${p.inUse} running checks`} to finish; no new merges start until it's done. Nothing needs stopping.`;

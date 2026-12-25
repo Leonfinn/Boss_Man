@@ -59,6 +59,20 @@ describe("Dashboard Right now: the update line carries the run limit in force", 
     expect(line.href).toBe("#/settings/c1/updates");
   });
 
+  // BOS-4330: both forms of the line (with and without the lower limit) say when the wait ends, never an asking time after it.
+  it("says when the wait ends, and claims no quiet wait once the update is sent or live", () => {
+    const now = Date.parse("2026-11-16T10:20:00.000Z");
+    const at = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    const end = "2026-11-16T11:00:00.000Z";
+    const text = (update: object, runLimit?: unknown) => healthLines({ ...input(runLimit), health: { runner: null, usage: null, update: { waiting: true, phase: "waiting", deadline: "2026-11-16T10:30:00.000Z", endsAt: end, endsBy: "go-ahead", ...update }, runLimit } as never, now }).find((l) => l.key === "update")!.text;
+    expect(text({})).toBe(`Server update waits for a quiet machine. You'll be asked at ${at("2026-11-16T10:30:00.000Z")} if it is still waiting. It goes ahead by itself by ${at(end)} at the latest.`);
+    for (const limit of [undefined, holdOn.allCompanies]) {
+      expect(text({ deadline: "2026-11-16T11:15:00.000Z" }, limit)).toContain(`Server update waits for a quiet machine. It goes ahead by itself by ${at(end)} at the latest.`);
+      expect(text({ deadline: "2026-11-16T11:15:00.000Z" }, limit)).not.toContain("asked");
+      for (const phase of ["sent", "window", "handover"]) expect(text({ phase, endsBy: undefined }, limit)).not.toMatch(/asked|quiet machine\. /);
+    }
+  });
+
   it("hold off, or an older server: the update line is unchanged", () => {
     for (const r of [holdOff.allCompanies, undefined]) expect(healthLines(input(r)).find((l) => l.key === "update")!.state).toBe("Update waiting");
   });

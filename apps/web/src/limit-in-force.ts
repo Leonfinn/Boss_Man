@@ -6,6 +6,27 @@ export type LimitInForce = { saved: number; inForce: number; because: string | n
 
 const clock = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 
+/** A server update's quiet wait, as the dashboard and Settings → Updates read it; `endsAt` and `endsBy` are absent from an older server. */
+export type QuietWaitView = { deadline: string | null; endsAt?: string; endsBy?: "go-ahead" | "if-memory" | "by-hand" };
+
+/**
+ * BOS-4330: when a waiting server update asks the owner, and when and how its wait ends by itself. "Keep waiting" moves the
+ * asking time past the wait's own end, so the asking time is said only while it is still to come and before that end.
+ */
+export function quietWaitEnds(w: QuietWaitView, time: (iso: string) => string, now = Date.now()): string {
+  const asked = w.deadline && (!w.endsAt || (Date.parse(w.deadline) < Date.parse(w.endsAt) && Date.parse(w.deadline) > now)) ? `You'll be asked at ${time(w.deadline)} if it is still waiting.` : "";
+  const end = !w.endsAt
+    ? ""
+    : w.endsBy === "go-ahead"
+      ? `It goes ahead by itself by ${time(w.endsAt)} at the latest.`
+      : w.endsBy === "if-memory"
+        ? `At ${time(w.endsAt)} it goes ahead only if the machine reports enough free memory; if not, it is not sent.`
+        : w.endsBy === "by-hand"
+          ? `If it hasn't been applied by ${time(w.endsAt)}, Boss Man stops making room.`
+          : "";
+  return [asked, end].filter(Boolean).join(" ");
+}
+
 /** "Saved 16 · in force 3 until the update goes in", or null when the saved number is the one in force. */
 export function inForceHeadline(l: LimitInForce | null | undefined): string | null {
   if (!l || !l.because || l.inForce >= l.saved) return null;

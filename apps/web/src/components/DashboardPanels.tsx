@@ -8,7 +8,7 @@ import type { MergeHealthView, SlowSummary, StuckSummary } from "./MergesStuckBa
 import { heldSummary, heldText, inLineOf, pausedSlotsText, pausedSummary, pausedText, slowText, waitedText } from "./MergesStuckBanner";
 // R43 (BOS-1716): each count in these panels is written with its one label from the shared list.
 import { figureText } from "@boss-man/shared";
-import { inForceHeadline, inForceReason, type LimitInForce } from "../limit-in-force";
+import { inForceHeadline, inForceReason, quietWaitEnds, type LimitInForce, type QuietWaitView } from "../limit-in-force";
 import { GuideLink } from "../guide-links";
 
 export const NEEDS_YOU_MAX = 3;
@@ -24,7 +24,7 @@ export type HealthData = {
   runner?: { registered: boolean; connected: boolean; lastSeenAt: string | null } | null;
   /** `share`: how many of the agents wait for their company's share of a subscription; absent from an older server. */
   usage?: { agents: number; share?: number; accounts: string[]; firstResetAt: string | null } | null;
-  update?: { waiting: boolean; phase: string | null; deadline: string | null } | null;
+  update?: ({ waiting: boolean; phase: string | null } & QuietWaitView) | null;
   /** BOS-1634: agents at once across all companies, as saved and in force; absent from an older server. */
   runLimit?: LimitInForce | null;
 };
@@ -58,6 +58,14 @@ export function refreshNote(key: HealthLine["key"]): string {
 
 const clock = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 const hoursText = (ms: number) => waitedText(Math.max(0, Math.round(ms / 60_000)));
+
+/** The Update line's sentence for a server update's wait: past the quiet wait it is on its way or live, so nothing is asked. */
+function updateWaitText(up: NonNullable<HealthData["update"]>, now: number): string {
+  if (up.phase === "sent") return "The server update has gone to the machine.";
+  if (up.phase === "window") return "The server update is live, in its trial.";
+  if (up.phase === "handover") return "The server update is live; the runner update is next.";
+  return `Server update waits for a quiet machine. ${quietWaitEnds(up, clock, now)}`.trim();
+}
 
 /** The four lines, always in this order: Runner, Merges, Usage limits, Update. */
 export function healthLines(input: { health: HealthData | null | undefined; merges: MergeHealthView | null | undefined; stuck: StuckSummary | null; slow?: SlowSummary | null; running: number; companyId: string; now?: number; /** BOS-2819: false for a company with no code project: no Merges line. */ hasCode?: boolean; /** BOS-2814: a must-have is missing, so no agent can start. */ cantStart?: boolean }): HealthLine[] {
@@ -106,13 +114,13 @@ export function healthLines(input: { health: HealthData | null | undefined; merg
   let update: HealthLine;
   const up = health?.update;
   if (up == null) update = { key: "update", tone: "unknown", symbol: "?", state: "Updates: not known", pill: "Updates not known", text: "Couldn't check.", href: system, linkText: "Updates" };
-  else if (up.waiting) update = { key: "update", tone: "warn", symbol: "↑", state: "Update waiting", pill: "Update waiting", text: up.deadline ? `Server update waits for a quiet machine; you'll be asked at ${clock(up.deadline)}.` : "Server update waits for a quiet machine.", href: system, linkText: "Updates" };
+  else if (up.waiting) update = { key: "update", tone: "warn", symbol: "↑", state: "Update waiting", pill: "Update waiting", text: updateWaitText(up, now), href: system, linkText: "Updates" };
   else update = { key: "update", tone: "ok", symbol: "✓", state: "No update waiting", pill: "No update waiting", text: "Nothing is waiting to be installed.", href: system, linkText: "Updates" };
   // BOS-1634: while the update's hold keeps fewer agents running than the owner saved, this line says so, with the
   // server's numbers and reason, and links to the waiting update. It also covers the standby window after an update
   // goes live, when the hold is still on.
   const held = inForceHeadline(health?.runLimit);
-  if (held && health?.runLimit) update = { key: "update", tone: "warn", symbol: "↑", state: `Agents at once: ${held}`, pill: `Agents ${health.runLimit.inForce} of ${health.runLimit.saved}`, text: `${up?.waiting && up.deadline ? `Server update waits for a quiet machine; you'll be asked at ${clock(up.deadline)}. ` : ""}${inForceReason(health.runLimit)}`, href: `#/settings/${companyId}/updates`, linkText: "the waiting update" };
+  if (held && health?.runLimit) update = { key: "update", tone: "warn", symbol: "↑", state: `Agents at once: ${held}`, pill: `Agents ${health.runLimit.inForce} of ${health.runLimit.saved}`, text: `${up?.waiting ? `${updateWaitText(up, now)} ` : ""}${inForceReason(health.runLimit)}`, href: `#/settings/${companyId}/updates`, linkText: "the waiting update" };
 
   // BOS-2538: every line carries its own interval, so the heading names none (the Merges line is read every 20 s).
   return [runner, ...(input.hasCode === false ? [] : [mergesLine]), usage, update].map((l) => ({ ...l, refresh: refreshNote(l.key) }));

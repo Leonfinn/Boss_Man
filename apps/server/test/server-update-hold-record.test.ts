@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import type { Db } from "../src/db/client.js";
-import { companies, updateHolds } from "../src/db/schema.js";
+import { companies, decisions, updateHolds } from "../src/db/schema.js";
 import { deployWaitService, type DeployWaitDeps } from "../src/services/deploy-wait.js";
 import { softHold, softHoldReason } from "../src/services/deploy-wait-hold.js";
 import { activeWaits } from "../src/services/update-waits.js";
@@ -244,6 +244,93 @@ describe("the banner, updateWaits and the CEO's wake say how this wait really en
     const all = await rows();
     expect(all).toHaveLength(1);
     expect(all[0]?.events.map((e) => e.text)).toContain("Replaced by a newer approval for cccccccc; before it: the owner (alex), Deploy on the update card for bbbbbbbb");
+  });
+});
+
+// Round 4 of the review: the 30-minute card said "Until you answer, new merge checks wait" and offered "Keep waiting another 30
+// min", but the wait ends at its own time, answered or not. Each case reads the card, then lets that time come.
+describe("the 30-minute card says when the wait really ends (BOS-4330)", () => {
+  const LOW = async () => ({ version: 1 as const, writtenAt: clock().toISOString(), availableMb: 100, needMb: 4096 });
+  const card = async () => {
+    const all = (await db.select().from(decisions)).filter((d) => (d.context as { type?: string } | null)?.type === "deploy_wait");
+    expect(all).toHaveLength(1);
+    const c = { question: all[0]!.question, options: all[0]!.options as string[] };
+    for (const words of [c.question, ...c.options]) expect(words).not.toMatch(/Until you answer|another \d+ min/);
+    return c;
+  };
+
+  it("an approved update: unanswered, it goes ahead at the time on the card", async () => {
+    const d = deps();
+    const svc = deployWaitService(db, d);
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A });
+    offset = 31 * MIN;
+    await svc.step();
+    const c = await card();
+    expect(c.options[0]).toBe("Keep waiting until 18:42 UTC");
+    expect(c.question).toContain("If you don't answer, the update goes ahead by itself at 18:42 UTC, unless the machine is then short of memory or not reporting: in that case it is not sent. Meanwhile new merge checks wait and at most 3 runs go at once.");
+    offset = 59 * MIN;
+    await svc.step();
+    expect(d.sent).toEqual([]);
+    offset = 60 * MIN;
+    await svc.step();
+    expect(d.sent).toEqual([ID]);
+  });
+
+  it("Keep waiting pressed late moves only the asking time: the end stays, and status gives both", async () => {
+    const d = deps();
+    const svc = deployWaitService(db, d);
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A });
+    offset = 45 * MIN;
+    await svc.step();
+    await svc.answered((await card()).options[0]!);
+    expect(await svc.status()).toMatchObject({ on: true, deadline: "2026-12-16T18:57:18.000Z", endsAt: "2026-12-16T18:42:18.000Z", endsBy: "go-ahead" });
+    offset = 60 * MIN;
+    await svc.step();
+    expect(d.sent).toEqual([ID]);
+  });
+
+  it("an approved update still short of memory at that time is not sent, as the card says", async () => {
+    const d = { ...deps(), headroom: LOW };
+    const svc = deployWaitService(db, d);
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A });
+    offset = 31 * MIN;
+    await svc.step();
+    expect((await card()).question).toContain("unless the machine is then short of memory or not reporting: in that case it is not sent");
+    offset = 60 * MIN;
+    expect(await svc.step()).toBeNull();
+    expect(d.sent).toEqual([]);
+  });
+
+  it("an update applied by hand: Boss Man stops making room then, and sends nothing", async () => {
+    const d = deps();
+    const svc = deployWaitService(db, d);
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A, origin: "hand" });
+    offset = 31 * MIN;
+    await svc.step();
+    const c = await card();
+    expect(c.options[0]).toBe("Keep waiting until 18:42 UTC");
+    expect(c.question).toContain("If you don't answer, Boss Man stops making room at 18:42 UTC; you can still apply the update by hand after that.");
+    expect(c.question).not.toContain("goes ahead");
+    offset = 60 * MIN;
+    expect(await svc.step()).toBeNull();
+    expect(d.sent).toEqual([]);
+  });
+
+  it("a sent update the machine holds for memory: taken back at the build step's own end, 45 minutes after it was sent", async () => {
+    const taken: string[] = [];
+    const d = { ...deps(), checksRunning: async () => 0, takeBack: async (id: string) => taken.push(id) > 0 };
+    const svc = deployWaitService(db, d);
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A }); // quiet: sent at once
+    expect(d.sent).toEqual([ID]);
+    d.headroom = async () => ({ ...(await LOW()), holding: "low memory" });
+    offset = 31 * MIN;
+    await svc.step();
+    const c = await card();
+    expect(c.options[0]).toBe("Keep waiting until 18:27 UTC");
+    expect(c.question).toContain("If you don't answer and the machine is still holding it at 18:27 UTC, the update is taken back and not sent.");
+    offset = 45 * MIN;
+    expect(await svc.step()).toBeNull();
+    expect(taken).toEqual([ID]);
   });
 });
 

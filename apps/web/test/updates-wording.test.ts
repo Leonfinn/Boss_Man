@@ -67,6 +67,14 @@ describe("waitLine", () => {
   it("says checking when there is no reason yet", () => {
     expect(waitLine(w())).toBe(`The update to 01234567 is waiting for a quiet machine: checking. You'll be asked at ${when(iso(30))} if it is still waiting.${held}`);
   });
+  // BOS-4330: "Keep waiting" moves the asking time past the wait's own end; the line then names only the end.
+  it("says when and how the wait ends, and the asking time only when it comes first", () => {
+    const start = "The update to 01234567 is waiting for a quiet machine: checking.";
+    expect(waitLine(w({ endsAt: iso(60), endsBy: "go-ahead" }), NOW)).toBe(`${start} You'll be asked at ${when(iso(30))} if it is still waiting. It goes ahead by itself by ${when(iso(60))} at the latest.${held}`);
+    expect(waitLine(w({ deadline: iso(75), endsAt: iso(60), endsBy: "go-ahead" }), NOW)).toBe(`${start} It goes ahead by itself by ${when(iso(60))} at the latest.${held}`);
+    expect(waitLine(w({ deadline: iso(-5), endsAt: iso(25), endsBy: "if-memory" }), NOW)).toBe(`${start} At ${when(iso(25))} it goes ahead only if the machine reports enough free memory; if not, it is not sent.${held}`);
+    expect(waitLine(w({ origin: "hand", deadline: iso(75), endsAt: iso(60), endsBy: "by-hand" }))).toBe(`Making room before you apply the update to 01234567 by hand: checking. If it hasn't been applied by ${when(iso(60))}, Boss Man stops making room.${held}`);
+  });
   it("by hand: making room, then ready", () => {
     expect(waitLine(w({ origin: "hand", quiet: { ready: false, runs: 0, checks: 1, freeMb: null, needMb: null, why: ["a check is running"] } }))).toBe(`Making room before you apply the update to 01234567 by hand: a check is running.${held}`);
     expect(waitLine(w({ origin: "hand", quiet: { ready: true, runs: 0, checks: 0, freeMb: null, needMb: null, why: [] } }))).toBe(`Ready: the machine is quiet. Apply the update to 01234567 by hand now.${held}`);

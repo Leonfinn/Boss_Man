@@ -8,12 +8,13 @@
 //
 // The whole wait is one `settings` row, so a restart or a blue/green swap keeps it (no migration). Its deadline
 // is an absolute time and its card is keyed on that deadline, so a restart neither resets the wait nor asks twice.
-// Nothing ever sends by itself without room: after 30 minutes the owner gets one card (keep waiting, update now
-// anyway, cancel), and a soft hold older than 3 hours lifts itself with a page so work can't stay capped for ever.
+// After 30 minutes the owner gets one card (keep waiting, update now anyway, cancel). Answered or not, the wait ends 60
+// minutes after the approval: the update goes ahead if only checks or runs are in the way, and is not sent if memory is
+// short. A soft hold older than 3 hours lifts itself with a page so work can't stay capped for ever.
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { decisions, settings } from "../db/schema.js";
-import { AnswerError, CANCEL_UPDATE, DEPLOY, DEPLOY_AND_RUNNERS, KEEP_WAITING_MORE, QUIET_FIRST, UPDATE_NOW_ANYWAY, markDecisionNotificationRead } from "./decisions.js";
+import { AnswerError, CANCEL_UPDATE, DEPLOY, DEPLOY_AND_RUNNERS, KEEP_WAITING_UNTIL, QUIET_FIRST, UPDATE_NOW_ANYWAY, markDecisionNotificationRead } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { DIAGNOSIS_RESULT_WORDS, type Available, type DeployStatus, type Headroom } from "./self-deploy.js";
@@ -248,8 +249,18 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     const where = hostHolding
       ? `The update to ${short(w.commit)} was handed to the machine, but the machine is holding it because memory is short: ${busy}.`
       : `The update to ${short(w.commit)} has waited ${w.minutes} minutes for the machine to be quiet: ${busy}.`;
+    // BOS-4330: the wait ends at its own time whatever is answered (step below), so the card and its first option name that
+    // time. The words hold whether or not memory changes after the card is raised, since the card is not rewritten.
+    const endsAt = serverWaitOf(w)?.endsAt ?? w.deadline;
+    const until = `${endsAt.slice(11, 16)} UTC`;
+    const ending = hostHolding
+      ? `If you don't answer and the machine is still holding it at ${until}, the update is taken back and not sent.`
+      : hand
+        ? `If you don't answer, Boss Man stops making room at ${until}; you can still apply the update by hand after that.`
+        : `If you don't answer, the update goes ahead by itself at ${until}, unless the machine is then short of memory or not reporting: in that case it is not sent.`;
+    const keep = KEEP_WAITING_UNTIL(until);
     // A hand-applied update is never sent by Boss Man, so there is nothing to "update now": the owner can apply it anyway from the to-do.
-    const options = hand ? [KEEP_WAITING_MORE(w.minutes), CANCEL_UPDATE] : [KEEP_WAITING_MORE(w.minutes), UPDATE_NOW_ANYWAY, CANCEL_UPDATE];
+    const options = hand ? [keep, CANCEL_UPDATE] : [keep, UPDATE_NOW_ANYWAY, CANCEL_UPDATE];
     // The running server itself is what uses the memory (a leak): waiting won't free it, the update will. Say so, and recommend it.
     const leak = q.serverIsShortage;
     const choice = leak
@@ -268,7 +279,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         kind: "approval",
         // The owner's own choice (keep waiting, update now, cancel), so it goes to them.
         tier: "owner",
-        question: `${where}${mem} ${choice} Until you answer, new merge checks wait and at most ${quietRuns} runs go at once.`,
+        question: `${where}${mem} ${choice} ${ending} Meanwhile new merge checks wait and at most ${quietRuns} runs go at once.`,
         options,
         recommendedOption: recommended,
         dedupeKey: `deploy-wait:${w.approvedAt}:${w.deadline}`,
@@ -592,10 +603,10 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
       return { cancelled: true };
     },
 
-    /** For Settings and the merge-queue screen. */
+    /** For Settings, the merge-queue screen and the dashboard. BOS-4330: with when the step it is on ends, and how a quiet wait ends. */
     async status() {
       const w = await get();
-      return w ? { on: true as const, ...w } : { on: false as const };
+      return w ? { on: true as const, ...w, endsAt: serverWaitOf(w)?.endsAt, endsBy: quietWaitEnd(w) } : { on: false as const };
     },
   };
   // One change at a time (Freddy): a pass reads the wait, measures, then writes it back, so a Cancel or "Keep waiting"

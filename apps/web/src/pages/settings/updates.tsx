@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { WRAP_CANCEL_LINK, WRAP_CANCEL_WORDS, wrapUpWords, type WrapTieView, type WrapWordsView } from "@boss-man/shared";
+import { quietWaitEnds, type QuietWaitView } from "../../limit-in-force";
 import { when } from "../Runs";
 
 export type UpdateRow = { at: string; title: string; body: string; state: "ok" | "resolved" | "problem"; todo: string | null };
@@ -121,7 +122,7 @@ export type SelfDeployView = {
 /** A server update waiting for a quiet machine (BOS-420). */
 export type DeployWaitView =
   | { on: false }
-  | { on: true; phase: "waiting" | "sent" | "window" | "handover"; origin: "approve" | "hand"; commit: string; deadline: string; windowUntil?: string; quiet?: { ready: boolean; runs: number; checks: number; freeMb: number | null; needMb: number | null; why: string[] } };
+  | { on: true; phase: "waiting" | "sent" | "window" | "handover"; origin: "approve" | "hand"; commit: string; deadline: string; /** BOS-4330 */ endsAt?: string; endsBy?: QuietWaitView["endsBy"]; windowUntil?: string; quiet?: { ready: boolean; runs: number; checks: number; freeMb: number | null; needMb: number | null; why: string[] } };
 
 /** One row of Recent updates, from GET /api/self-deploy/history (BOS-1238). */
 export type HistoryRow = { id: string; target: "server" | "runner"; commit: string; changes: number; /** BOS-2549: how many of them the card names (the rest are only counted). */ shown?: number; /** BOS-2549: the short commit of the update that replaced this one. */ replacedBy?: string | null; result: string | null; message: string | null; at: string };
@@ -129,16 +130,19 @@ export type HistoryRow = { id: string; target: "server" | "runner"; commit: stri
 const gbOf = (mb: number) => `${(mb / 1024).toFixed(1)} GB`;
 
 /** The plain-words line for a waiting update: what it waits for, and what is held back meanwhile (BOS-420). */
-export function waitLine(w: Extract<DeployWaitView, { on: true }>): string {
+export function waitLine(w: Extract<DeployWaitView, { on: true }>, now = Date.now()): string {
   const q = w.quiet;
   const mem = q?.freeMb != null && q.needMb != null ? ` ${gbOf(q.freeMb)} free of the ${gbOf(q.needMb)} it needs.` : "";
   const held = " Meanwhile new merge checks wait and fewer runs start.";
-  if (w.phase === "waiting")
+  if (w.phase === "waiting") {
+    // An older server gives no end for a by-hand wait, which then gets no extra line, as before.
+    const ends = w.origin === "hand" && !w.endsAt ? "" : ` ${quietWaitEnds(w, when, now)}`;
     return w.origin === "hand"
       ? q?.ready
-        ? `Ready: the machine is quiet. Apply the update to ${w.commit.slice(0, 8)} by hand now.${mem}${held}`
-        : `Making room before you apply the update to ${w.commit.slice(0, 8)} by hand: ${q?.why.join("; ") || "checking"}.${mem}${held}`
-      : `The update to ${w.commit.slice(0, 8)} is waiting for a quiet machine: ${q?.why.join("; ") || "checking"}.${mem} You'll be asked at ${when(w.deadline)} if it is still waiting.${held}`;
+        ? `Ready: the machine is quiet. Apply the update to ${w.commit.slice(0, 8)} by hand now.${mem}${ends}${held}`
+        : `Making room before you apply the update to ${w.commit.slice(0, 8)} by hand: ${q?.why.join("; ") || "checking"}.${mem}${ends}${held}`
+      : `The update to ${w.commit.slice(0, 8)} is waiting for a quiet machine: ${q?.why.join("; ") || "checking"}.${mem}${ends}${held}`;
+  }
   if (w.phase === "sent") return `The update to ${w.commit.slice(0, 8)} has gone to the machine.${held}`;
   if (w.phase === "window") return `The update is live; its trial runs until ${when(w.windowUntil ?? w.deadline)}.${held}`;
   return `The update is live; waiting for the runner update to start.${held}`;
@@ -484,7 +488,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
 
   // 3. Approved, waiting for a quiet machine (BOS-420). A later phase is the update going in.
   if (w && w.phase === "waiting")
-    return { tone: "amber", tag: "Approved, waiting", say: w.origin === "hand" ? "The machine is being made ready for your hand-applied update." : "Your update is approved and waiting for a quiet machine.", more: waitLine(w), next: null, primary: null, normal: [{ id: "cancel-wait", label: waitCancelLabel(w) }] };
+    return { tone: "amber", tag: "Approved, waiting", say: w.origin === "hand" ? "The machine is being made ready for your hand-applied update." : "Your update is approved and waiting for a quiet machine.", more: waitLine(w, now), next: null, primary: null, normal: [{ id: "cancel-wait", label: waitCancelLabel(w) }] };
 
   // 4. Updating.
   if (view.active || view.pending || s?.result === "running" || (w && w.phase === "sent")) {

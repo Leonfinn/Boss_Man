@@ -8,11 +8,13 @@ import { and, eq, sql } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import type { Db } from "../src/db/client.js";
 import { companies, decisions, settings } from "../src/db/schema.js";
-import { CANCEL_UPDATE, KEEP_WAITING_MORE, UPDATE_NOW_ANYWAY } from "../src/services/decisions.js";
+import { CANCEL_UPDATE, UPDATE_NOW_ANYWAY } from "../src/services/decisions.js";
 import { DEPLOY_WAIT_KEY, deployWaitService, type DeployWaitDeps } from "../src/services/deploy-wait.js";
 import { selfDeployService, type DeployStatus, type Headroom } from "../src/services/self-deploy.js";
 
 const MIN = 60_000;
+/** The card's first option for a wait that began at t0 (10:00): BOS-4330, it names the wait's real end, 60 minutes on. */
+const KEEP_TO_THE_END = "Keep waiting until 11:00 UTC";
 const A = "a".repeat(40);
 const B = "b".repeat(40);
 const C = "c".repeat(40);
@@ -168,7 +170,7 @@ describe("deploy wait (BOS-420)", () => {
     await svc.step();
     await svc.step();
     const [card] = await cards();
-    expect(card?.options).toEqual([KEEP_WAITING_MORE(30), UPDATE_NOW_ANYWAY, CANCEL_UPDATE]);
+    expect(card?.options).toEqual([KEEP_TO_THE_END, UPDATE_NOW_ANYWAY, CANCEL_UPDATE]);
     expect(card?.question).toMatch(/1 merge check is running/);
     // A restart: a new service on the same database keeps the wait and its deadline, and raises no second card.
     const again = deployWaitService(db, deps);
@@ -186,7 +188,7 @@ describe("deploy wait (BOS-420)", () => {
     await svc.begin({ decisionId: ID, commit: B, fromCommit: A });
     offset += 31 * MIN;
     await svc.step();
-    await svc.answered(KEEP_WAITING_MORE(30));
+    await svc.answered(KEEP_TO_THE_END);
     await db.update(decisions).set({ status: "answered" }).where(sql`${decisions.context}->>'type' = 'deploy_wait'`);
     expect((await svc.get())?.deadline).toBe(new Date(t0 + 61 * MIN).toISOString());
     offset += 10 * MIN;
@@ -258,7 +260,7 @@ describe("deploy wait (BOS-420)", () => {
     offset += 31 * MIN;
     await svc.step();
     const [card] = await cards();
-    expect(card?.options).toEqual([KEEP_WAITING_MORE(30), UPDATE_NOW_ANYWAY, CANCEL_UPDATE]);
+    expect(card?.options).toEqual([KEEP_TO_THE_END, UPDATE_NOW_ANYWAY, CANCEL_UPDATE]);
     expect(card?.recommendedOption).toBe(UPDATE_NOW_ANYWAY);
     expect(card?.question).toMatch(/waiting won't free the memory; the update replaces it/);
     expect(card?.question).toMatch(/update now \(recommended\)/);
@@ -277,7 +279,7 @@ describe("deploy wait (BOS-420)", () => {
     offset += 31 * MIN;
     await svc.step();
     const [card] = await cards();
-    expect(card?.recommendedOption).toBe(KEEP_WAITING_MORE(30));
+    expect(card?.recommendedOption).toBe(KEEP_TO_THE_END);
     expect(card?.question).not.toMatch(/recommended/);
   });
 
@@ -577,7 +579,7 @@ describe("deploy wait (BOS-420)", () => {
     offset = 31 * MIN;
     await svc.step();
     const [card] = await cards();
-    expect(card!.options).toEqual([KEEP_WAITING_MORE(30), CANCEL_UPDATE]);
+    expect(card!.options).toEqual([KEEP_TO_THE_END, CANCEL_UPDATE]);
     await svc.answered(CANCEL_UPDATE);
     expect(await svc.get()).toBeNull();
     expect(w.sent).toEqual([]);
@@ -655,7 +657,7 @@ describe("deploy wait (BOS-420)", () => {
     offset = 31 * MIN;
     await svc.step();
     const [card] = await cards();
-    expect(card!.options).toEqual([KEEP_WAITING_MORE(30), CANCEL_UPDATE]);
+    expect(card!.options).toEqual([KEEP_TO_THE_END, CANCEL_UPDATE]);
     expect(card!.recommendedOption).toBe(CANCEL_UPDATE);
     expect(card!.question).toMatch(/stop waiting and apply the update by hand \(recommended\)/);
     expect(w.sent).toEqual([]);

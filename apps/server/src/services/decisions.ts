@@ -1083,7 +1083,8 @@ export const UPDATE_RUNNERS = "Update runners";
 export const DEPLOY_AND_RUNNERS = "Deploy, then update runners after the trial";
 export const NOT_NOW = "Not now";
 export const STOP_AND_UPDATE = "Stop the remaining runs and update now";
-export const KEEP_WAITING_MORE = (minutes: number) => `Keep waiting another ${minutes} min`;
+/** BOS-4330: names when the wait really ends ("11:00 UTC"). It used to offer "another 30 min", which the wait's own end could cut short. */
+export const KEEP_WAITING_UNTIL = (time: string) => `Keep waiting until ${time}`;
 export const CANCEL_UPDATE = "Cancel the update";
 /** BOS-1377: the runner update's deadline card. Stop only the runs the card listed (each through the per-run Stop), wait 10 more minutes, or cancel the update. */
 export const STOP_THESE_CARRY_ON = "Stop these and carry on";

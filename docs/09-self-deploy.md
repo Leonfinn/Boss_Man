@@ -462,7 +462,7 @@ Phases: **waiting** (not sent) → **sent** (in the inbox or running) → **wind
 
 ### The owner's card
 
-If it is still not quiet 30 minutes after approval (or the host holds a sent request for memory for 30 minutes), the owner gets one card: **Keep waiting another 30 min**, **Update now anyway** (sent with `"quiet":"override"`, which also skips the host's floor), or **Cancel the update**. Nothing ever sends by itself without room.
+If it is still not quiet 30 minutes after approval (or the host holds a sent request for memory for 30 minutes), the owner gets one card: **Keep waiting until 18:42 UTC** (it names the wait's real end), **Update now anyway** (sent with `"quiet":"override"`, which also skips the host's floor), or **Cancel the update**. Answered or not, the wait ends 60 minutes after the approval: with only checks or runs in the way the update goes ahead; with memory short, or a host that isn't reporting, it is marked "Not sent" and the hold lifts. A request the host still holds 45 minutes after it was sent is taken back, and a by-hand update's hold just lifts.
 
 ### Restarts, main moving, stale reports
 

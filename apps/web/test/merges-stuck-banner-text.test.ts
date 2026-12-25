@@ -246,7 +246,7 @@ describe("pausedWaitText", () => {
   it("never says an update can start now, or waits for checks, when it does not start by itself", () => {
     const none = (endsBy: PausedSummary["endsBy"]) => pausedWaitText(paused({ inUse: 0, endsBy }));
     expect(none("by-hand")).toBe("A server update is applied by hand, from its to-do in Decisions. No new merge starts until then.");
-    expect(none("if-memory")).toBe("A server update is waiting for enough free memory. No new merge starts until it is done or its wait ends.");
+    expect(none("if-memory")).toBe("A server update is waiting for the machine to report enough free memory. No new merge starts until it is done or its wait ends.");
     expect(none(undefined)).toBe("A server update is under way. No new merge starts until it is done.");
     for (const endsBy of ["by-hand", "if-memory", undefined] as const) {
       expect(pausedWaitText(paused({ endsBy, inUse: 1 }))).toMatch(/ The 1 running check finishes as usual; nothing needs stopping\.$/);
