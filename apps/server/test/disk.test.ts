@@ -38,6 +38,7 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
     folders?: Extract<RunnerEvent, { type: "runner.disk" }>["folders"],
     opencodeDatabases?: Extract<RunnerEvent, { type: "runner.disk" }>["opencodeDatabases"],
     storeBytes?: number,
+    scratch?: Array<{ ticketId: string; bytes: number }>,
   ) => {
     const event: RunnerEvent = {
       type: "runner.disk",
@@ -47,6 +48,7 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
       ...(storeBytes !== undefined ? { storeBytes } : {}),
       ...(folders ? { folders } : {}),
       ...(opencodeDatabases ? { opencodeDatabases } : {}),
+      ...(scratch ? { scratch } : {}),
       usedBytes: tickets.reduce((a, t) => a + t.bytes, 0) + extra,
       tickets: tickets.map((t) => ({ ...t, projectId: project.id })),
       repos: [{ projectId: project.id, bytes: extra }],
@@ -213,15 +215,53 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]!.question).toContain("40.0 GB free of 500.0 GB");
     expect(rows[0]!.question).toContain("starts them again by itself");
-    // Small disk: under 5 GB counts as low even when that is over 10%.
+    // BOS-4788: an unanswered card is not repeated the next day. Small disk: under 5 GB counts as low even when that is over 10%.
     c.advance(DAY);
     await c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes: 3 * GB, totalBytes: 20 * GB, holding: false });
-    expect(await cards()).toHaveLength(2);
-    // Held: the card says so.
-    c.advance(DAY);
+    expect(await cards()).toHaveLength(1);
+    // Held is worse news: its own card, even with the first still open.
     await c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes: 300 * 1024 ** 2, totalBytes: 20 * GB, holding: true });
     expect((await cards()).at(-1)!.question).toContain("300 MB free");
     expect((await cards()).at(-1)!.question).toContain("are being held now");
+    expect(await cards()).toHaveLength(2);
+  });
+
+  it("raises a new low-disk card when space is freed and runs out again the same day (BOS-4788)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Big one");
+    const cards = async () => (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((d) => d.question.startsWith("The runner's disk is running low"));
+    const at = (freeBytes: number) => c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes, totalBytes: 500 * GB });
+    await at(40 * GB);
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    // Still low an hour after the answer: nothing.
+    c.advance(3_600_000);
+    await at(40 * GB);
+    expect(await cards()).toHaveLength(1);
+    // Hovering just over the 50 GB level is not "fixed".
+    await at(52 * GB);
+    await at(40 * GB);
+    expect(await cards()).toHaveLength(1);
+    await at(200 * GB);
+    await at(40 * GB);
+    expect((await cards()).filter((d) => d.status === "open")).toHaveLength(1);
+    expect(await cards()).toHaveLength(2);
+  });
+
+  it("closes unpressed low and held cards once the space is back, so the next shortage is a new card (BOS-4788)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Big one");
+    const cards = async () => (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((d) => d.question.startsWith("The runner's disk is running low"));
+    const open = async () => (await cards()).filter((d) => d.status === "open");
+    const at = (freeBytes: number, holding = false) => c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes, totalBytes: 500 * GB, holding });
+    await at(40 * GB);
+    await at(512 * 1024 ** 2, true);
+    expect(await open()).toHaveLength(2);
+    await at(200 * GB);
+    await expect.poll(open, { timeout: 10_000 }).toHaveLength(0);
+    await at(700 * 1024 ** 2, true);
+    await expect.poll(open, { timeout: 10_000 }).toHaveLength(1);
+    expect((await open())[0]!.question).toContain("700 MB free");
   });
 
   it("never releases another company's ticket on a runner's say-so", async () => {
@@ -233,6 +273,57 @@ describe("workspace clean-up and disk caps (R54)", () => {
     await c.report([{ ticketId: theirs.id, bytes: 100 }]);
     expect(c.sent).toEqual([]);
     expect((await c.db.select().from(companies).where(eq(companies.id, other.id)))[0]!.diskCapBytes).toBeNull();
+  });
+
+  // BOS-4051: each ticket's kept scratch size is kept with the report, and all scratch over 30 GiB raises the disk alert card naming
+  // the two biggest tickets by title, once a day, without releasing or deleting a live ticket's folder.
+  it("keeps each ticket's scratch size, and all scratch over 30 GiB raises the disk alert card naming the two biggest tickets", async () => {
+    const c = (ctx = await setup());
+    const soak = await c.ticket("OpenCode soak");
+    const proofs = await c.ticket("Long proof run");
+    const small = await c.ticket("Small job");
+    const scratch = [{ ticketId: soak.id, bytes: 23 * GB }, { ticketId: proofs.id, bytes: 7 * GB }, { ticketId: small.id, bytes: 1000 }];
+    await c.report([{ ticketId: soak.id, bytes: 100 }], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, undefined, undefined, undefined, scratch);
+    // The list is kept on the runner, so the next run on a ticket over 5 GiB can be told its size.
+    expect((await c.db.select().from(runners))[0]!.diskScratch).toEqual(scratch);
+    // Nothing is released: the tickets' scratch is theirs, not a finished workspace.
+    expect(c.sent).toEqual([]);
+    const scratchCards = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("scratch:"));
+    const cards = await scratchCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("take 30.0 GB, and should stay under 30.0 GB");
+    expect(cards[0]!.question).toContain('"OpenCode soak" (23.0 GB) and "Long proof run" (7.0 GB)');
+    expect(cards[0]!.question).not.toContain("Small job");
+    // Once a day at most.
+    await c.report([{ ticketId: soak.id, bytes: 100 }], 0, { freeBytes: 0, totalBytes: 0 }, undefined, undefined, undefined, scratch);
+    expect(await scratchCards()).toHaveLength(1);
+    // Under 30 GiB together: no card the next day.
+    c.advance(DAY);
+    await c.report([{ ticketId: soak.id, bytes: 100 }], 0, { freeBytes: 0, totalBytes: 0 }, undefined, undefined, undefined, [{ ticketId: soak.id, bytes: 20 * GB }, { ticketId: proofs.id, bytes: 4 * GB }]);
+    expect(await scratchCards()).toHaveLength(1);
+    // A report from an older runner has no scratch list and keeps the last one.
+    expect((await c.db.select().from(runners))[0]!.diskScratch).toEqual([{ ticketId: soak.id, bytes: 20 * GB }, { ticketId: proofs.id, bytes: 4 * GB }]);
+    await c.report([{ ticketId: soak.id, bytes: 100 }]);
+    expect((await c.db.select().from(runners))[0]!.diskScratch).toEqual([{ ticketId: soak.id, bytes: 20 * GB }, { ticketId: proofs.id, bytes: 4 * GB }]);
+  });
+
+  it("raises no second scratch card while one is open, and names an agent's folder for runs with no ticket (BOS-4051)", async () => {
+    const c = (ctx = await setup());
+    const soak = await c.ticket("OpenCode soak");
+    const agentId = randomUUID();
+    await c.db.insert(agents).values({ id: agentId, companyId: c.company.id, name: "Busy Developer", role: "worker", agentKind: "claude_code" });
+    const report = () => c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, undefined, undefined, [{ ticketId: agentId, bytes: 25 * GB }, { ticketId: soak.id, bytes: 7 * GB }]);
+    const scratchCards = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("scratch:"));
+    await report();
+    const [first] = await scratchCards();
+    expect(first!.question).toContain('Busy Developer\'s runs with no ticket (25.0 GB) and "OpenCode soak" (7.0 GB)');
+    expect(first!.question).not.toContain(agentId);
+    c.advance(DAY);
+    await report();
+    expect(await scratchCards()).toHaveLength(1);
+    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, first!.id));
+    await report();
+    expect(await scratchCards()).toHaveLength(2);
   });
 
   it("persists per-database OpenCode readings and alerts once a day over 10 GB or on two consecutive prune failures (BOS-4049)", async () => {
