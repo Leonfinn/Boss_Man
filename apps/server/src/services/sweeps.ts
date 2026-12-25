@@ -426,8 +426,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       ctx: Extract<DecisionContext, { type: "stale_blocker" }>;
     };
     const stale = new Map<string, Stale>();
-    // BOS-4056: an "until done" link to a merged, only-watching blocker is released as "until merged" (what "Drop dependency" on
-    // its card did), rather than one stale card per waiting ticket.
+    // BOS-4056: an "until done" link with no written reason to a merged, only-watching blocker is released as "until merged"
+    // (what "Drop dependency" on its card did), rather than one stale card per waiting ticket.
     const release: string[] = [];
 
     const ticketIds = [...new Set(deps.flatMap(({ dep }) => (dep.blockerTicketId ? [dep.blockerTicketId] : [])))];
@@ -537,7 +537,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (dep.until === "merged" && b.t.mergeCommit && blocked.checksTicketId !== b.t.id) continue;
         // BOS-4056: merged and watching its own after-merge work is activity, not a stall: free the link instead of flagging it.
         if (watchHolds(b.t, blocked, dep.until, ownCheckOpen.has(b.t.id))) {
-          release.push(dep.id);
+          // BOS-4696: a written reason says the wait must really last until done, so the link stays; only the card is skipped.
+          if (!dep.untilReason) release.push(dep.id);
           continue;
         }
         const idle = t.getTime() - later(later(b.t.lastActivityAt, runActivity.get(b.t.id)), settledAt.get(b.t.id))!.getTime();
@@ -590,12 +591,12 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       }
     }
 
-    // BOS-4056: release the "until done" links of merged, only-watching blockers as "until merged", which also wakes their
-    // assignees (a free ticket released by its blocker's merge). The link is kept; a blocker read as stalled above is not freed.
+    // BOS-4056: release the reason-less "until done" links of merged, only-watching blockers as "until merged", which also wakes
+    // their assignees (a free ticket released by its blocker's merge). The link is kept; a blocker read as stalled above is not freed.
     if (release.length) {
       await db
         .update(ticketDependencies)
-        .set({ until: "merged", untilReason: null, doneConfirmWokenAt: null })
+        .set({ until: "merged", doneConfirmWokenAt: null })
         .where(inArray(ticketDependencies.id, release));
     }
 
