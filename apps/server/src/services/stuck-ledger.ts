@@ -41,7 +41,7 @@ import { READBACK_KINDS, READBACK_RULES, readbackStart, startForFeatures, startR
 import { FUNDING_KINDS, FUNDING_RULES, fundingFigureMismatch, type FundingKind } from "./stuck-ledger-funding.js";
 import { FOLDER_KINDS, FOLDER_RULES, folderCeilingFaults, type FolderKind } from "./stuck-ledger-folders.js";
 import { DAILY_INSTALL_KINDS, DAILY_INSTALL_RULES, dailyInstallFaults, type DailyInstallKind } from "./stuck-ledger-daily-install.js";
-import type { DailyInstallResult } from "./main-ci.js";
+import type { DailyInstallWatch } from "./main-ci.js";
 import { EVENT_WAIT_KINDS, EVENT_WAIT_RULES, startEventWaitKinds, type EventWaitKind } from "./stuck-ledger-event-waits.js";
 import { SUPPLY_KINDS, SUPPLY_RULES, startSupplyKinds, type SupplyKind } from "./stuck-ledger-supply.js";
 
@@ -566,8 +566,8 @@ export type LedgerDeps = {
   slotsBusy?: RuleCtx["slotsBusy"];
   /** BOS-3248: Boss Man's own wake (the scheduler's notify), for the kinds that start the work themselves. Absent: the step is refused. */
   wake?: RuleCtx["wake"];
-  /** BOS-4225: the newest daily install result the main-CI watcher stored (main-ci.ts latestDailyInstall). Absent: the daily-install kind does nothing. */
-  dailyInstall?: (companyId: string) => Promise<DailyInstallResult | null>;
+  /** BOS-4225: the newest daily install result and first-seen time the main-CI watcher stored (main-ci.ts dailyInstallWatch). Absent: the daily-install kind does nothing. */
+  dailyInstallWatch?: (companyId: string) => Promise<DailyInstallWatch>;
   /** BOS-3248: a line for the server log (a failed owner-facing step). */
   log?: (msg: string) => void;
 } & LineDeps;
@@ -1223,6 +1223,27 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
     return d ?? null;
   }
 
+  /** Rewords an open fault card when its reason changes (BOS-4225), keeping its rung and history. */
+  async function rewordOpenFault(companyId: string, key: string, evidence: string): Promise<void> {
+    const open = await openFault(companyId, key);
+    if (!open) return;
+    const [d] = await db.select({ context: decisions.context }).from(decisions).where(eq(decisions.id, open.id));
+    if (!d) return;
+    const ctx = d.context as { items?: Array<{ question: string; at: string }>; cause?: Record<string, unknown> };
+    const items = [...(ctx.items ?? []), { question: evidence, at: now().toISOString() }];
+    await db
+      .update(decisions)
+      .set({
+        question: evidence,
+        context: mergeContext({
+          items,
+          lastAppendedAt: now().toISOString(),
+          ...(ctx.cause ? { cause: { ...ctx.cause, faultWords: evidence } } : {}),
+        }),
+      })
+      .where(and(eq(decisions.id, open.id), eq(decisions.status, "open")));
+  }
+
   /**
    * BOS-3247: raises an event kind (the merge line's, which have no deadline row) with the rule's fixer, owner test, key and
    * closer. One card per key: a second find adds evidence and a count, wakes nobody, and does not count toward the hourly cap.
@@ -1338,9 +1359,9 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       const fundingFaults = await fundingFigureMismatch(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), openFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`funding-figure check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
       // BOS-3548: a Boss Man folder that stayed over its ceiling for 24 hours, or grew 7 days in a row with none (stored readings only).
       const folderFaults = await folderCeilingFaults(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), openFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`folder-ceiling check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
-      // BOS-4225: the daily install test's stored newest result (latestDailyInstall): over 36 hours old or failed.
-      const dailyInstallRaised = deps.dailyInstall
-        ? await dailyInstallFaults(db, t, { dailyInstall: deps.dailyInstall, raise: (f) => raiseFault(f), openFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`daily-install check failed: ${e instanceof Error ? e.message : String(e)}`), 0))
+      // BOS-4225: the daily install test's stored newest result (dailyInstallWatch): over 36 hours old, failed, or never tested after the workflow was seen.
+      const dailyInstallRaised = deps.dailyInstallWatch
+        ? await dailyInstallFaults(db, t, { dailyInstallWatch: deps.dailyInstallWatch, raise: (f) => raiseFault(f), openFault, reword: rewordOpenFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`daily-install check failed: ${e instanceof Error ? e.message : String(e)}`), 0))
         : 0;
       const climbed = await receipts(t);
       await notFaults();
