@@ -1,5 +1,5 @@
 import { Fragment, useState, type FormEvent } from "react";
-import { defaultTokenLifeDays, endsOnDay, KEY_ACCESS_LINES, type KeyAccess } from "@boss-man/shared";
+import { defaultTokenLifeDays, endsOnDay, KEY_ACCESS_LINES, ownerTerm, ownerTermsIn, type KeyAccess } from "@boss-man/shared";
 import { api, type Agent, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
@@ -153,6 +153,11 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
       <p className="muted" style={{ fontSize: 14 }}>
         Values are encrypted on the server and never shown again. The line under each key says who can use it. Each value is checked when saved, e.g. for stray spaces.
       </p>
+      {grants.data?.some((g) => ownerTermsIn(KEY_ACCESS_LINES[g.access]).some((t) => t.id === "agent-fence")) && (
+        <p className="muted" style={{ fontSize: 14 }} data-testid="agent-fence-meaning">
+          <strong>Agent fence:</strong> {ownerTerm("agent-fence")?.meaning}
+        </p>
+      )}
       {grants.data?.length ? (
         <div className="table-wrap" style={{ containerType: "inline-size" }}>
           <table>

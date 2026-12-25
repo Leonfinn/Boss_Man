@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { endsOnDay, KEY_ACCESS_LINES } from "@boss-man/shared";
+import { endsOnDay, KEY_ACCESS_LINES, ownerTerm } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Credentials } from "../src/pages/settings/Credentials";
 
@@ -166,6 +166,8 @@ describe.skipIf(!browser)("Credentials end date renders on the real page (BOS-28
     expect(html).toContain(KEY_ACCESS_LINES.runner);
     expect(html).toContain(KEY_ACCESS_LINES.server);
     expect(html.match(/grant-access-line-/g)?.length).toBe(3);
+    // The runner's line names the agent fence, so the screen says what that is.
+    expect(html).toContain(ownerTerm("agent-fence")!.meaning);
   });
 
   for (const d of devices) {
