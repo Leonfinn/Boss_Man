@@ -684,7 +684,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         for (const reviewerId of told) {
           await Promise.resolve(hooks.wake?.(reviewerId, { reason: "setup steps corrected", ticketId, causedByRunId: scope.runId, note: `${me?.name ?? "An agent"} corrected the owner's setup steps on a ticket you approved, after it merged and before the owner's card went out. Reason: ${reason}\nNew steps:\n${ownerSetup?.trim() || "(none: cleared)"}\nOld steps:\n${t.ownerSetup?.trim() || "(none)"}\nIf the new steps are wrong, say so on the ticket (ticket_reply) and tell the CEO; nothing else is needed.` })).catch(() => undefined);
         }
-        // Marking it urgent (BOS-1411, warning 2): a real conflict with a ticket ahead in the merge line is said here,
+        // Marking it urgent (BOS-1411, warning 2): a real conflict with a ticket ahead in the merge queue is said here,
         // where the order gets chosen. Read-only; nothing is linked, and the merge is not held.
         const urgentNote = urgent === true ? await conflictWarning(review, ticketId).catch(() => "") : "";
         // R40: marking a main-CI ticket says what the mark will and won't hold. Advice only.

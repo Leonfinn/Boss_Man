@@ -228,7 +228,7 @@ export function registerDecisionTools(
                     ...(ctx.output ? ["Last output:", untrusted("decision card check output", ctx.output.slice(0, 1500))] : []),
                     ...cardStepLines(ctx),
                     ...(ctx.lastFailure ? [`Last failure: ${ctx.lastFailure.note}`] : []),
-                    ...(ctx.conflictsBecause ? [`Merge line: ${ctx.conflictsBecause}`] : []),
+                    ...(ctx.conflictsBecause ? [`Merge queue: ${ctx.conflictsBecause}`] : []),
                     // Findings quote the agent's own step text, so they are untrusted like the steps (BOS-417).
                     ...(ctx.lint?.warn.length ? [`Boss Man flagged its steps: ${untrusted("decision card lint", lintLines(ctx.lint.warn))}`] : []),
                     ...(ctx.lint?.override ? [`Lint overridden by the CEO: ${untrusted("decision card lint", `${ctx.lint.override.reason}\n${lintLines(ctx.lint.override.findings)}`)}`] : []),

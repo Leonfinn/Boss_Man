@@ -450,7 +450,7 @@ export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof ticket
       await record(db, { companyId: t.companyId, agentId: o.reviewerAgentId, ticketId, kind: "signoff_reused", summary: `The owner's sign-off from ${when(prior.reuse.at)} was reused: ${o.reviewer} approved the same commit ${head!.slice(0, 8)}, so it merges without asking again.` });
       return this.landApproved(ticketId, o);
     }
-    // A real conflict with a branch ahead in the merge line doesn't hold the card (BOS-1411): it adds a line
+    // A real conflict with a branch ahead in the merge queue doesn't hold the card (BOS-1411): it adds a line
     // saying a sign-off now will likely need signing again. A read-only probe; nothing is linked.
     const conflicts = await this.mergeLineClashes(ticketId);
     const conflictsBecause = conflicts.length ? conflictNote(conflicts) : undefined;
