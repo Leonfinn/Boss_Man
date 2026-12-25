@@ -3,6 +3,7 @@
 import { and, eq } from "drizzle-orm";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { recommendedWhyLine, untrusted } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { decisions as decisionsTable } from "./db/schema.js";
 import { markSearched, remember } from "./services/pa.js";
@@ -55,7 +56,11 @@ export function buildPaServer(db: Db, { notes, wiki, skills, skillProposals, rev
     { description: "Decisions that are waiting on the owner or the CEO: id, question, options and who raised it.", inputSchema: { action: z.literal("list") } },
     async () => {
       const open = await db.select().from(decisionsTable).where(and(eq(decisionsTable.companyId, scope.companyId), eq(decisionsTable.status, "open"))).orderBy(decisionsTable.createdAt).limit(40);
-      return text(open.length ? JSON.stringify(open.map((d) => ({ id: d.id, question: d.question, options: d.options, recommended: d.recommendedOption, waitingOn: d.tier, raisedAt: d.createdAt }))) : "No decisions are waiting.");
+      const rows = open.map((d) => {
+        const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+        return { id: d.id, question: d.question, options: d.options, recommended: d.recommendedOption, ...(why ? { why: untrusted("decision card why", why) } : {}), waitingOn: d.tier, raisedAt: d.createdAt };
+      });
+      return text(open.length ? JSON.stringify(rows) : "No decisions are waiting.");
     },
   );
 

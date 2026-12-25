@@ -89,11 +89,13 @@ A strip at the top of the board says how many tickets wait on you.
 
 ### Held in review
 
-Two agents sometimes change the same files. If one ticket is already approved and in the merge queue, the other waits in In review when it is finished, with an amber tag such as **Held · FERN-12**. Its reviews have not opened yet, so nobody spends time on code that is about to change.
+Two agents sometimes change the same files. When a ticket is finished and shares a file with approved work in the merge queue, Boss Man tries the merge first. If the two changes fit together, the reviews open as usual.
+
+If they really clash, the ticket waits in In review with an amber tag that names the other ticket and the file, such as **Held · clashes with FERN-12 in app.ts**. Its reviews have not opened yet, so nobody spends time on code that is about to change.
 
 You do not need to do anything. When the other ticket merges, the reviews open by themselves. If the work no longer fits, it goes back to its agent first.
 
-A **Priority 1** ticket is never held behind a routine one: the routine ticket waits for it instead. If both are Priority 1, the later one is held as usual.
+A **Priority 1** ticket is never held behind a routine one: if they clash, the routine ticket waits for it instead. If both are Priority 1, the later one is held as usual.
 
 ## The ticket page
 
