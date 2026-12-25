@@ -74,6 +74,8 @@ x-runner: &runner
     BOSSMAN_OPENCODE_SESSION_DAYS: ${BOSSMAN_OPENCODE_SESSION_DAYS:-}
     # Per-database size cap in GB for each OpenCode session database (BOS-4049): empty = 10, 0 = turn size cap off.
     BOSSMAN_OPENCODE_MAX_DB_GB: ${BOSSMAN_OPENCODE_MAX_DB_GB:-}
+    # Days the runner keeps Claude's transcripts in the agents' homes (BOS-3475): empty = 14, 0 = never.
+    BOSSMAN_AGENT_HISTORY_DAYS: ${BOSSMAN_AGENT_HISTORY_DAYS:-}
     # Each queued check on its own CPUs (BOS-3871): empty or off = as before; on = lanes (docs/34-check-workers.md).
     BOSSMAN_CHECK_CPU_LANES: ${BOSSMAN_CHECK_CPU_LANES:-}
     # How pnpm puts package files into each ticket's copy (BOS-3938): empty = hardlink; auto = pnpm chooses (docs/29-tune-and-troubleshoot.md).
@@ -243,6 +245,9 @@ services:
       BOSSMAN_DB_CONNECT_TIMEOUT_MS: ${BOSSMAN_DB_CONNECT_TIMEOUT_MS:-}
       BOSSMAN_DB_IDLE_TIMEOUT_MS: ${BOSSMAN_DB_IDLE_TIMEOUT_MS:-}
       BOSSMAN_DB_STATEMENT_TIMEOUT_MS: ${BOSSMAN_DB_STATEMENT_TIMEOUT_MS:-}
+      BOSSMAN_RUNNER_EVENTS_DAYS: ${BOSSMAN_RUNNER_EVENTS_DAYS:-}
+      BOSSMAN_RUNNER_EVENTS_MAX_BYTES: ${BOSSMAN_RUNNER_EVENTS_MAX_BYTES:-}
+      BOSSMAN_RUNNER_EVENTS_MIN_DAYS: ${BOSSMAN_RUNNER_EVENTS_MIN_DAYS:-}
     secrets:
       - master_key
     # 0 = no cap (the server uses 10-13 GiB today, see BOS-405). Set BOSSMAN_SERVER_MEMORY to cap it.
@@ -293,6 +298,7 @@ services:
       BOSSMAN_CHECK_SLOTS: ${BOSSMAN_CHECK_SLOTS:-}
       BOSSMAN_OPENCODE_SESSION_DAYS: ${BOSSMAN_OPENCODE_SESSION_DAYS:-}
       BOSSMAN_OPENCODE_MAX_DB_GB: ${BOSSMAN_OPENCODE_MAX_DB_GB:-}
+      BOSSMAN_AGENT_HISTORY_DAYS: ${BOSSMAN_AGENT_HISTORY_DAYS:-}
       BOSSMAN_CHECK_CPU_LANES: ${BOSSMAN_CHECK_CPU_LANES:-}
       # The shared pnpm store (BOS-568). Launcher runners have one writable volume, so this must be a folder under
       # /home/node/workspaces, never its root (the fence would grant the whole volume and the gate store would land on
