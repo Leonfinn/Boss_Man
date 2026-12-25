@@ -1397,7 +1397,7 @@ export async function buildApp(opts: AppOptions) {
   const work = workService(db, {
     // A blocked ticket wakes its assignee when it is freed, not when it is assigned.
     onAssigned: async (t) => (t.systemState === "blocked" ? null : scheduler.notify(t.assigneeAgentId!, { ticketId: t.id, reason: "assigned" })),
-    onDone: (t) => Promise.all([scheduler.onTicketDone(t.id), decisionsSvc.withdrawMergeCardsForTicket(t.id)]),
+    onDone: (t, o) => Promise.all([scheduler.onTicketDone(t.id, undefined, o), decisionsSvc.withdrawMergeCardsForTicket(t.id)]),
     // Back in review on code its last round already passed: that round stands, no new one (BOS-1173).
     onReview: async (t) => {
       // BOS-2179: the overlap warning records the branch's files on every move to review; advisory, not awaited.
@@ -1645,13 +1645,16 @@ export async function buildApp(opts: AppOptions) {
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
     gitCiToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_CI_TOKEN,
     notes,
-    onMerged: async (ticketId) => {
-      // BOS-3211: a merge that changed CHANGELOG.md may be the docs-check record: read main now, not at the next 2-minute pass,
-      // so a workflow-file merge right behind it is already held.
+    // BOS-3211: a merge that changed CHANGELOG.md may be the docs-check record: read main now, before the ticket moves on
+    // and its held tickets are released, so a workflow-file merge right behind it is already held.
+    releaseWindow: async (ticketId) => {
       const [m] = await db.select({ projectId: tickets.projectId, files: tickets.diffFiles }).from(tickets).where(eq(tickets.id, ticketId)).catch(() => []);
       if (m && (!m.files.length || m.files.includes(CHANGELOG_PATH))) await releaseWindow.run(m.projectId).catch(() => undefined);
-      return scheduler.onTicketMerged(ticketId);
     },
+    // BOS-4612: the quick one-off merge steps (clash clear, until-done wake) run before any held ticket is released.
+    onMerged: async (ticketId) => scheduler.onTicketMerged(ticketId, undefined, { deferReleases: true }),
+    // BOS-4612: the releases run last, each guarded, so a failed release never fails the landing.
+    releaseAfterMerge: (ticketId, causedByRunId) => scheduler.releaseDependents(ticketId, causedByRunId),
     scanList: () => privateDetails.forRunner(),
     scanListWarning,
     isLeader: () => leader.isLeader(),

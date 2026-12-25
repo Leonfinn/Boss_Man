@@ -36,7 +36,8 @@ export async function staleVersionMessage(db: Db, companyId: string, ticketId: s
 
 /** What follows a real state change. Each is optional; the caller says what it wakes. */
 export type MoveHooks = {
-  onDone?: (ticket: TicketRow) => unknown;
+  /** BOS-4612: `deferDependents` skips releasing waiting tickets now, so a merge can record every ticket before any release. */
+  onDone?: (ticket: TicketRow, opts?: { deferDependents?: boolean }) => unknown;
   /** Opens the review round (the reviews the tier requires are requested and the reviewers woken). */
   onReview?: (ticket: TicketRow) => unknown;
   onFeature?: (featureId: string) => unknown;

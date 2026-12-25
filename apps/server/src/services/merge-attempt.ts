@@ -37,6 +37,7 @@ import { logSignature } from "./known-failure-signature.js";
 import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
 import { markRemergePending } from "./remerge-pending.js";
 import { sendBackDetail } from "./boss-man-moves.js";
+import { clearClashesOf } from "./branch-clashes.js";
 
 type TicketRepo = Awaited<ReturnType<ReviewCtx["ticketWithRepo"]>>;
 /**
@@ -88,7 +89,7 @@ export type MergeAttempt = {
 };
 
 export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions, begun: Date = new Date()): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown; ciBranchPass?: boolean }> {
-  const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, afterMergeLeft, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, templates, holdForWaits, holdForSharedFailure, refuseIfHeld } = ctx;
+  const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, releaseMerged, afterMergeLeft, prepareMerged, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, templates, holdForWaits, holdForSharedFailure, refuseIfHeld } = ctx;
   const { t, repoUrl, defaultBranch, verifyCommand, deepVerifyCommand, landing, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId);
   // An answer to an older "merge stuck" ask can arrive after the ticket merged: nothing to do again.
   if (t.systemState === "done") return { outcome: "done", delivered: null, detail: { note: "It was already finished, so nothing ran again." } };
@@ -604,19 +605,29 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // merge (BOS-1762): its tree is the passed one plus main's newer files, which no check here has run on.
   if (serverChecks && m.status === "merged" && !m.carried) await queue.setMainState(t.projectId, "green", m.commit);
   // Its own after-merge checks keep this ticket open (DR-024 #5), but not the ones riding along.
-  const mine = await closeAfterMerge(t, m.commit, causedByRunId, changed?.files.map((f) => f.path));
+  // BOS-4612: record and close the primary and every rider before any held ticket is released; the releases run last.
+  const { release: releasePrimary, ...mine } = await prepareMerged(t, m.commit, causedByRunId, changed?.files.map((f) => f.path));
+  const riderReleases: Array<() => Promise<void>> = [];
   for (const c of together) {
+    // BOS-3211/BOS-4470: read the release window and clear the rider's clash records before it moves on.
+    await deps.releaseWindow?.(c.ticketId).catch(() => undefined);
     await db.update(tickets).set({ mergeCommit: m.commit, lastActivityAt: new Date() }).where(eq(tickets.id, c.ticketId));
     // BOS-2653: each of a rider's merges is kept too, with the files this merge changed.
     if (m.commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: c.ticketId, commit: m.commit, at: new Date(), files: changed?.files.map((f) => f.path) });
-    await announceMerged(c.ticketId);
     // A fix riding along on this merge is just as live (BOS-639).
     const [rider] = await db.select().from(tickets).where(eq(tickets.id, c.ticketId));
     if (rider) await tellCeoLiveFix(rider, m.commit).catch(() => undefined);
     if (rider) await pagePriorityMerge(rider).catch(() => undefined);
+    await clearClashesOf(db, c.ticketId, new Date());
+    // BOS-4612: record the rider's merge right before closing it, and both before releasing the tickets held behind it.
     if (rider) await lineEvent(db, rider, { event: "merged", commit: m.commit });
-    await deps.work.updateTicket(c.ticketId, { state: "done", outcome: "completed", overLimit: true });
+    await deps.work.updateTicket(c.ticketId, { state: "done", outcome: "completed", overLimit: true }, { deferDependents: true });
+    await announceMerged(c.ticketId);
+    riderReleases.push(() => releaseMerged(c.ticketId, causedByRunId));
   }
+  // BOS-4612: releases last, each guarded, so one failed release never fails the landing or stops the others.
+  await releasePrimary();
+  for (const release of riderReleases) await release();
   // Merge train: a check that failed once and passed its re-run lands, but says so (Brains' build point 1).
   return { ...mine, delivered: mine.delivered, ...(askCiBranchPass ? { ciBranchPass: true } : {}), detail: flakyCheck && mine.detail && typeof mine.detail === "object" ? { ...(mine.detail as object), flaky: `The merge check \`${flakyCheck}\` failed once and passed when run again on the same tree: a flaky test.` } : mine.detail };
 }

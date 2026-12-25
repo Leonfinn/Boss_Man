@@ -3275,11 +3275,13 @@ export function schedulerService(
       for (const s of stamped) {
         const [w] = await db.select({ id: tickets.id, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, s.blockedId));
         if (!w?.assigneeAgentId || w.state === "done") continue;
+        // BOS-4612: a ticket already done released its until-done links in onTicketDone; don't wake them a second time.
+        if (blocker?.state === "done") continue;
         await this.notify(w.assigneeAgentId, {
           ticketId: w.id,
           reason: "unblocked",
           causedByRunId,
-          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is ${blocker?.state === "done" ? "done" : "not done yet"}, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
+          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is not done yet, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
         });
         woken++;
       }
@@ -3287,19 +3289,43 @@ export function schedulerService(
     },
 
     /**
+     * BOS-4612: frees the tickets waiting on `ticketId`. A merged ticket that is not done yet frees only its "until
+     * merged" links; a done ticket frees every link. Each release is guarded on its own, so one failure never undoes the
+     * merge or stops the others; the regular sweeps catch a failed one later.
+     */
+    async releaseDependents(ticketId: string, causedByRunId?: string | null): Promise<number> {
+      const [blocker] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
+      const dependents = await db
+        .select({ id: ticketDependencies.blockedTicketId })
+        .from(ticketDependencies)
+        .where(blocker?.state === "done" ? eq(ticketDependencies.blockerTicketId, ticketId) : and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
+      for (const { id } of dependents) {
+        try {
+          // BOS-3663: a same-files hold that lifts says whether the ticket is free or what still holds it, once.
+          // BOS-4612: a merged ticket now moves to done before its releases run, so the lift line is posted from here too.
+          if (blocker?.mergeCommit) await noteOverlapBlockerMerged(db, id, ticketId, now());
+          await this.releaseIfUnblocked(id, causedByRunId);
+        } catch (err) {
+          // BOS-4612: a failed release must not fail the landing or stop the other releases; the log says why it stayed held.
+          console.warn(`releasing ticket ${id} after ${ticketId} failed; the sweep tries again: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
+      // ledger's own pass writes the same row (a no-op twice), so a failure here only delays it by a minute.
+      if (dependents.length) await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);
+      return dependents.length;
+    },
+
+    /**
      * After a ticket's branch merges (BOS-989): dependents that wait on it "until merged" are released the same
      * way as when it is done, so their assignee is woken (BOS-603/742). A dependent waiting until done is left alone
-     * by releaseIfUnblocked, which still sees the blocker unfinished.
+     * by releaseIfUnblocked, which still sees the blocker unfinished. BOS-4612: `deferReleases` runs only the quick
+     * one-off steps now, so the caller can record every merged ticket before any release.
      */
-    async onTicketMerged(ticketId: string, causedByRunId?: string | null) {
+    async onTicketMerged(ticketId: string, causedByRunId?: string | null, opts?: { deferReleases?: boolean }) {
       // BOS-4470: every open clash record this ticket is part of ends with its merge.
       await clearClashesOf(db, ticketId, now());
-      const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
-      for (const { id } of dependents) {
-        // BOS-3663: a same-files hold that lifts says whether the ticket is free or what still holds it, once.
-        await noteOverlapBlockerMerged(db, id, ticketId, now());
-        await this.releaseIfUnblocked(id, causedByRunId);
-      }
+      if (!opts?.deferReleases) await this.releaseDependents(ticketId, causedByRunId);
       await this.confirmDoneLinks(ticketId, causedByRunId);
       // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
       // ledger's own pass writes the same row (a no-op twice), so a failure here only delays it by a minute.
@@ -3421,8 +3447,10 @@ export function schedulerService(
     /**
      * After a ticket is done: dependents whose blockers are all resolved move to ready,
      * and their assignees are woken. Wakes caused by an agent's run carry the chain depth.
+     * BOS-4612: `deferDependents` skips those releases now, so a merge can close every ticket it carried before
+     * releasing the tickets held behind any of them.
      */
-    async onTicketDone(ticketId: string, causedByRunId?: string | null) {
+    async onTicketDone(ticketId: string, causedByRunId?: string | null, opts?: { deferDependents?: boolean }) {
       await this.releaseWorkspace(ticketId);
       // BOS-2309: a run still working this ticket (another agent's, or the old assignee's) is asked to wrap up and free its slot (a request, not a forced end).
       // The runner is found by company, as the steer path does: the runs table records no runner, and a company has one.
@@ -3449,10 +3477,8 @@ export function schedulerService(
       // BOS-3690: the owner watches the Decisions queue for finished reports, so a marked report that closes also gets a
       // plain "Got it" card naming the ticket and the page it wrote. Independent of the chat wake above.
       await raiseReportCard(db, ticketId, now()).catch(() => []);
-      const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, ticketId));
-      for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
-      // DR-085 (BOS-3245): as in onTicketMerged, from the stored done time.
-      if (dependents.length) await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);
+      // BOS-4612: a merged ticket moving to done releases its waiting tickets through the same guarded loop as a merge.
+      if (!opts?.deferDependents) await this.releaseDependents(ticketId, causedByRunId);
       // BOS-3249 (design 4G): a done ticket may be the last of its feature; the ledger books its "not released" deadline.
       const [doneFeature] = await db.select({ featureId: tickets.featureId }).from(tickets).where(eq(tickets.id, ticketId));
       if (doneFeature?.featureId) await startForFeatures(db, { featureIds: [doneFeature.featureId] }).catch(() => 0);
