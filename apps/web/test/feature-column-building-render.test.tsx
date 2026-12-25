@@ -1,14 +1,17 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { contentEdgeProblems } from "./content-edge";
 import { API, launch, startVite, stubApi, type Page } from "./real-page";
 
 // BOS-3632: the Roadmap column control on the real Features page for a feature being built (status In progress,
-// pinned to Next). The select shows Now, is disabled, and carries the one-line reason "A feature being built is always
-// in Now."; the note sits inside its field and nothing scrolls sideways. With BOSSMAN_SCRATCH set it saves before and
-// after screenshots at a desktop and a phone width: "before" puts the old control back (enabled, showing the stored
-// Next pin, no note) on the same page.
+// pinned to Next). The real component and styles.css run in headless Chromium through Playwright (the real-page
+// harness). The select shows Now, is disabled, and carries the one-line reason "A feature being built is always in
+// Now."; the note sits inside its field's content edge and nothing scrolls sideways. With BOSSMAN_SCRATCH set it
+// saves before and after screenshots at a desktop and a phone width: "before" puts the old control back (enabled,
+// showing the stored Next pin, no note) on the same page.
 
+const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const browser = await launch();
 const server = await startVite();
 afterAll(async () => {
@@ -60,6 +63,8 @@ const read = (page: Page) =>
       selectInside: sr.left >= fr.left - 1 && sr.right <= fr.right + 1,
       noteInside: nr ? nr.left >= fr.left - 1 && nr.right <= fr.right + 1 : null,
       noteBelow: nr ? nr.top >= sr.bottom - 1 : null,
+      noteHeight: nr?.height ?? 0,
+      selectHeight: sr.height,
       overflow: document.documentElement.scrollWidth - window.innerWidth,
     };
   });
@@ -84,6 +89,11 @@ describe.skipIf(skip)("Features page Roadmap column for a feature being built (B
         expect(r.selectInside).toBe(true);
         expect(r.noteInside).toBe(true);
         expect(r.noteBelow).toBe(true);
+        // Geometry: the real stylesheet sizes the control and the note inside the field's content edge (not just its border).
+        expect(css).toContain(".field { display: flex; flex-direction: column");
+        expect(r.selectHeight).toBeGreaterThanOrEqual(40);
+        expect(r.noteHeight).toBeGreaterThan(10);
+        expect(await page.evaluate(contentEdgeProblems, { boxSelector: ".field" })).toEqual([]);
         expect(r.overflow).toBeLessThanOrEqual(1);
         await shot(page, `after-${label}`);
         // Before this ticket the control was enabled, showed the stored Next pin, and had no line under it.
