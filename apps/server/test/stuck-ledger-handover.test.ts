@@ -217,6 +217,34 @@ describe("backwards-move (criterion 1)", () => {
     expect(cards[0]!.question).toContain("review -> in_progress");
   });
 
+  it("the same ticket moved out of review by an agent or a person with no waits-on link still raises the fault", async () => {
+    const byAgent = await ctx.ticket("Agent sent it back", "review");
+    const byPerson = await ctx.ticket("Person sent it back", "review");
+    for (const t of [byAgent, byPerson]) {
+      await ctx.db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: ctx.rev.id, round: 1, status: "approved", createdAt: new Date(clock.getTime() - 3_600_000), decidedAt: new Date(clock.getTime() - 1_800_000) });
+    }
+    await ctx.built.work.updateTicket(byAgent.id, { state: "in_progress", byAgentId: ctx.dev.id });
+    await ctx.built.work.updateTicket(byPerson.id, { state: "in_progress" });
+    await ctx.built.ledger.pass();
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(2);
+    const questions = cards.map((c) => c.question).join("\n");
+    expect(questions).toContain('"Agent sent it back"');
+    expect(questions).toContain('"Person sent it back"');
+  });
+
+  it("Boss Man's own send-back is skipped by its recorded mark, not by the summary wording", async () => {
+    const t = await ctx.ticket("Sent back by the gate", "review");
+    await ctx.db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: ctx.rev.id, round: 1, status: "approved", createdAt: new Date(clock.getTime() - 3_600_000), decidedAt: new Date(clock.getTime() - 1_800_000) });
+    await ctx.built.work.updateTicket(t.id, { state: "in_progress", overLimit: true, internal: true, moveReason: "Boss Man sent this back: merge conflicts", moveDetail: { source: "boss-man-send-back", reason: "merge conflicts" } });
+    await ctx.built.ledger.pass();
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
   it("a waits-on link, a return to review, Boss Man's own move or an unfinished round raises nothing", async () => {
     const a = await movedBack();
     const blocker = await ctx.ticket("Blocker", "in_progress");

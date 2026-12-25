@@ -102,6 +102,36 @@ describe("token end dates (BOS-2825)", () => {
     expect((closed!.context as { withdrawn?: { note?: string } }).withdrawn?.note).toMatch(/a new value was saved for App Co Claude token/);
   });
 
+  it("an answered token or backup card stays quiet for a day, then asks again while the problem lasts (BOS-4788)", async () => {
+    const start = new Date("2026-11-27T09:00:00Z");
+    const now = { at: start };
+    const c = (ctx = await setup(now));
+    const later = (hours: number) => new Date(now.at.getTime() + hours * 3_600_000);
+    await c.save({ name: "App Co git token", kind: "generic", value: GIT_TOKEN, endsOn: day(start, 6) });
+    await c.dailyBackup.check();
+    now.at = later(37);
+    const both = async () => {
+      await c.tokenExpiry.check();
+      await c.dailyBackup.check();
+      const all = await c.db.select().from(decisions);
+      const of = (kind: string) => all.filter((d) => (d.context as { ladder?: { kind?: string } }).ladder?.kind === kind);
+      return { token: of("token_expiry"), backup: of("daily_backup_stale") };
+    };
+    const first = await both();
+    for (const card of [...first.token, ...first.backup]) {
+      const answered = await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: (card.options as string[])[0] });
+      expect(answered.statusCode).toBe(200);
+    }
+    for (const hours of [0, 1, 22]) {
+      now.at = later(hours);
+      const quiet = await both();
+      expect([quiet.token.length, quiet.backup.length]).toEqual([1, 1]);
+    }
+    now.at = later(2);
+    const again = await both();
+    expect([again.token.map((d) => d.status).sort(), again.backup.map((d) => d.status).sort()]).toEqual([["answered", "open"], ["answered", "open"]]);
+  });
+
   it("does not warn again when the owner replaces the token with no new date, and an Add leaves the old secret's card alone", async () => {
     const at = new Date("2026-11-27T09:00:00Z");
     const now = { at };

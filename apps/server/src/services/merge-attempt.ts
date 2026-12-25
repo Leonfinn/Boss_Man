@@ -32,7 +32,10 @@ import { CHECK_MAIN_FAULT_KIND, failingTestFiles } from "./main-rerun.js";
 import { redCovers } from "./main-rot.js";
 import { mergeRounds } from "./merge-rounds.js";
 import { recordTicketMerge } from "./ticket-merges.js";
+import { logSignature } from "./known-failure-signature.js";
+import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
 import { markRemergePending } from "./remerge-pending.js";
+import { sendBackDetail } from "./boss-man-moves.js";
 
 type TicketRepo = Awaited<ReturnType<ReviewCtx["ticketWithRepo"]>>;
 /**
@@ -158,7 +161,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // to In progress and the agent is woken as before.
   const sendBack = async (text: string, reason: string, what?: string, checkFailed?: string) => {
     const held = checkFailed ? await holdAtLimit(checkFailed) : null;
-    if (!held) await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+    // BOS-4636: record that Boss Man itself made this move and why, so the stuck-work ledger's backwards-move rule
+    // recognises every merge-gate send-back structurally (not by summary wording) and never raises a false alarm.
+    if (!held) await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true, moveReason: `Boss Man sent this back: ${reason}`, moveDetail: sendBackDetail(reason) });
     // BOS-3889: a priority ticket sent back only for a clash with main keeps its place in the line for up to 4 hours.
     await markRemergePending(db, ticketId, reason);
     const delivered = held ? "not woken now: its assignee is at the limit of In progress tickets, so it waits in Ready and the assignee is woken with it when a slot frees" : await tellAgent({ ...t, systemState: "in_progress" }, text, reason, causedByRunId);
@@ -426,17 +431,20 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     // BOS-3247: the same failing line on other tickets whose branches don't touch what it names is one fault for the infra
     // engineer, not this author's to chase: hold the ticket on it (tried again when it closes) instead of sending it back.
     const failKey = logFailureKey(v.output, v.keptLog?.jobId);
+    const signature = logSignature(v.output);
     if (failKey) {
-      const shared = await holdForSharedFailure(ticketId, { ...failKey, source: "gate_check", ...(v.keptLog ? { jobId: v.keptLog.jobId } : {}) });
+      const shared = await holdForSharedFailure(ticketId, { ...failKey, source: "gate_check", signature, ...(v.keptLog ? { jobId: v.keptLog.jobId } : {}) });
       if (shared) throw shared;
     }
     // The same failing check again and again means the agent is going round in circles (R50).
     const loop = await deps.loops.failure({ companyId: t.companyId, ticketId, agentId: t.assigneeAgentId, text: v.timedOut ? `timeout: ${command}` : v.output, what: "The check" });
     const facts = checkFailureFacts(v.output);
+    // BOS-3671: a failure whose cause was found before says so in one line; with no record the message is as before.
+    const known = await matchKnownFailure(db, t.companyId, signature);
     // The failing lines come from the whole kept log when there is one: the tail often starts after the failure.
     const whole = v.keptLog ? ((await queue.readLog(t.companyId, ticketId, v.keptLog.jobId).catch(() => null))?.log ?? null) : null;
     await keepBounce(gateBounceRecord({ command, why, output: whole ?? v.output, jobId: v.keptLog?.jobId, ticketId }));
-    const delivered = await sendBack(`The review was approved, but the check \`${command}\` ${why}, so the ticket can't be merged yet. Fix it, then move the ticket back to review. If the failure isn't caused by your branch (the same step fails on main, or the check itself is broken), don't change your code: tell the CEO, who marks the ticket fixing the check (update_ticket fixesMergeCheck), then move this ticket back to review on the same commit; its approvals and sign-off are kept and it waits, held, for that fix.${facts ? `\n\nWhat failed: ${facts}.` : ""}\n\nLast output:\n${v.output.slice(-4000)}${v.keptLog ? `\n\n${fullLogPointer(v.keptLog.jobId, v.keptLog.ticketId, v.keptLog.chars)}` : ""}${loop.circular ? DIFFERENT_APPROACH(loop.count) : ""}`, "verify failed", `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`, `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`);
+    const delivered = await sendBack(`The review was approved, but the check \`${command}\` ${why}, so the ticket can't be merged yet. Fix it, then move the ticket back to review. If the failure isn't caused by your branch (the same step fails on main, or the check itself is broken), don't change your code: tell the CEO, who marks the ticket fixing the check (update_ticket fixesMergeCheck), then move this ticket back to review on the same commit; its approvals and sign-off are kept and it waits, held, for that fix.${facts ? `\n\nWhat failed: ${facts}.` : ""}${known ? `\n\n${seenBeforeLine(known)}` : ""}\n\nLast output:\n${v.output.slice(-4000)}${v.keptLog ? `\n\n${fullLogPointer(v.keptLog.jobId, v.keptLog.ticketId, v.keptLog.chars)}` : ""}${loop.circular ? DIFFERENT_APPROACH(loop.count) : ""}`, "verify failed", `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`, `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`);
     return { outcome: "verify_failed", delivered, detail: v };
   };
   // BOS-316 (DR-003): the merged result is checked by a job in the check queue, not inside the merge request. Since BOS-1503

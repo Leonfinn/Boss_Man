@@ -3,63 +3,96 @@
 // pull request upkeep, the bossman-ci branch sweep and the merge settings' setters. Each is a review service method moved
 // out whole: it takes the service as `this` (so calls to other methods go through the assembled object, where tests spy
 // on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job.js";
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
 import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
-import { agents, checkResults, companies, decisions, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
+import { agents, checkJobs, checkResults, companies, decisions, projects, runners, settings, ticketDependencies, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
 import { ciBudgetWaitWords } from "./github-write-limiter.js";
 import { clearMergeCards } from "./decisions.js";
 import { mergeContext } from "./decision-context.js";
 import { record } from "./activity.js";
-import { mergeLineApproved } from "./merge-line-conflicts.js";
+import { inMergeLine, mergeLineApproved, remergePending } from "./merge-line-conflicts.js";
 import { clearPauseDates, pendingPreflight } from "./review-holds.js";
 import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, WAIT_FOR_CI_KEY, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
-import { LANDING_END_MS, landingsThatCount } from "./update-waits.js";
+import { justPassedLandings, LANDING_END_MS, landingsThatCount, PASS_TO_PUSH_MS } from "./update-waits.js";
 import { landingTurns } from "./landing-turn.js";
+import { checkPriority, isBackgroundLaneTitle } from "./check-gate.js";
+import { agedTier, trainView } from "./merge-train.js";
+import { ticketBlockerFinished } from "./ticket-links.js";
 import { checkEndWords, endedMergeAt, runningCheckJobs, turnWaitWords, type MergeCheckEnd, type TurnWait } from "./merge-queue.js";
+import { sendBackDetail } from "./boss-man-moves.js";
 
 /** BOS-2479: when the landing's push call began (merge-rounds.ts whilePushing); undefined when it isn't pushing. */
 function pushStartMs(ctx: Pick<ReviewCtx, "landings" | "pushing">, id: string): number | undefined {
   return ctx.landings.get(id)?.state === "running" ? ctx.pushing.get(id) : undefined;
 }
 
+type CountedLanding = { id: string; /** "pushing": its push is going. "passed": its merge check has just passed. */ kind: "pushing" | "passed"; /** When that began, and when it stops holding the swap at the latest (ms). */ since: number; endsAt: number };
+
 /**
- * BOS-1951: the tickets whose merge a runner swap waits on, so the banner can name them (see landingMergesByCompany).
- * BOS-2479: only a merge whose push to main is going (landingsThatCount). The "merging" phase is set at the start of every
- * merge round, long before the push, so counting it held the swap for merges waiting on a train seat, a check or GitHub CI,
- * which the swap's own hold stalls (history in landingsThatCount). A landing whose ticket stopped beating is dropped as well
- * (BOS-2058): DR-014, a restart fails an in-flight merge at once and the gate retries it.
+ * The running landings a runner swap waits on, and the one place that decides it: the drain (landingMergesByCompany), the
+ * banner and CEO wake (landingMergeIds) and the go-ahead time and server_status (landingWaitFacts) all read this list.
+ *  - BOS-2479: a merge whose push to main is going (landingsThatCount). Never the "merging" phase, which is set long before
+ *    the push and so also covers waits the swap's own hold stalls (history in landingsThatCount).
+ *  - BOS-4360: a merge whose check passed in the last PASS_TO_PUSH_MS, read from check_jobs (the row the check's end writes),
+ *    so a swap that looks between the pass and the gate's next read of it still sees the merge.
+ * A landing whose ticket stopped beating is dropped (BOS-2058): DR-014, a restart fails an in-flight merge at once and the
+ * gate retries it.
  */
-export async function landingMergeIds(this: ReviewSelf, ctx: Pick<ReviewCtx, "landings" | "pushing" | "landingStale">): Promise<string[]> {
-  const { landings, landingStale } = ctx;
-  const running = [...landings.entries()].filter(([, l]) => l.state === "running").map(([id]) => id);
-  const live: string[] = [];
-  for (const id of landingsThatCount(running, { pushingSince: (id) => pushStartMs(ctx, id), now: Date.now() })) {
-    if (await landingStale(id)) continue;
-    live.push(id);
+export async function countedLandings(ctx: Pick<ReviewCtx, "db" | "landings" | "pushing" | "landingStale">, now = Date.now()): Promise<CountedLanding[]> {
+  const running = [...ctx.landings.entries()].filter(([, l]) => l.state === "running").map(([id]) => id);
+  if (!running.length) return [];
+  const pushing = new Set(landingsThatCount(running, { pushingSince: (id) => pushStartMs(ctx, id), now }));
+  // A push past its own cap no longer counts, so its pass (older still) can't bring it back.
+  const waiting = running.filter((id) => pushStartMs(ctx, id) === undefined);
+  const rows = waiting.length
+    ? await ctx.db
+        .select({ ticketId: checkJobs.ticketId, endedAt: checkJobs.endedAt })
+        .from(checkJobs)
+        .where(and(inArray(checkJobs.ticketId, waiting), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), gte(checkJobs.endedAt, new Date(now - PASS_TO_PUSH_MS))))
+    : [];
+  const passedAt = new Map<string, number>(); // not state: local to this call
+  for (const r of rows) if (r.endedAt) passedAt.set(r.ticketId, Math.max(passedAt.get(r.ticketId) ?? 0, r.endedAt.getTime()));
+  const passed = new Set(justPassedLandings(waiting, { passedAt: (id) => passedAt.get(id), now }));
+  const out: CountedLanding[] = [];
+  for (const id of running) {
+    const kind = pushing.has(id) ? "pushing" : passed.has(id) ? "passed" : null;
+    if (!kind || (await ctx.landingStale(id))) continue;
+    // The push may have ended during the reads above; its start then falls back to now.
+    const since = kind === "pushing" ? (pushStartMs(ctx, id) ?? now) : passedAt.get(id)!;
+    out.push({ id, kind, since, endsAt: since + (kind === "pushing" ? LANDING_END_MS : PASS_TO_PUSH_MS) });
   }
-  return live;
+  return out;
+}
+
+/** BOS-1951: the tickets whose merge a runner swap waits on (countedLandings), so the banner can name them. */
+export async function landingMergeIds(this: ReviewSelf, ctx: Pick<ReviewCtx, "db" | "landings" | "pushing" | "landingStale">): Promise<string[]> {
+  return (await countedLandings(ctx)).map((l) => l.id);
 }
 
 /**
- * BOS-2058: the live landings the swap waits on with when the oldest push began, for the one list of waits (update-waits.ts).
- * BOS-2479: named by ticket reference (BOS-2408), not by id, so server_status reads like the banner.
+ * BOS-2058: the landings the swap waits on (countedLandings) with when the oldest began, for the one list of waits
+ * (update-waits.ts). BOS-2479: named by ticket reference (BOS-2408), not by id, so server_status reads like the banner.
  */
 export async function landingWaitFacts(this: ReviewSelf, ctx: ReviewCtx): Promise<{ since: string | null; ids: string[]; names: string[]; endsAt: string | null }> {
-  const ids = await this.landingMergeIds();
-  const starts = ids.map((id) => pushStartMs(ctx, id)).filter((n): n is number => n !== undefined);
+  const counted = await countedLandings(ctx);
+  const ids = counted.map((l) => l.id);
   const named = ids.length ? await ctx.namedTickets(ids) : [];
   const names = ids.map((id) => named.find((n) => n.ticketId === id)?.ref ?? id.slice(0, 8));
-  // When the last counted push stops holding the swap at the latest (landingsThatCount's cap), for the banner's go-ahead time.
-  const endsAt = starts.length ? new Date(Math.max(...starts) + LANDING_END_MS).toISOString() : null;
-  return { since: starts.length ? new Date(Math.min(...starts)).toISOString() : null, ids, names, endsAt };
+  // endsAt: when the last of them stops holding the swap at the latest, for the banner's go-ahead time.
+  return {
+    since: counted.length ? new Date(Math.min(...counted.map((l) => l.since))).toISOString() : null,
+    ids,
+    names,
+    endsAt: counted.length ? new Date(Math.max(...counted.map((l) => l.endsAt))).toISOString() : null,
+  };
 }
 
 /** BOS-2479: when each counted push began, for the Merges tab's "Running now" and the banner's go-ahead time. */
@@ -349,12 +382,12 @@ export async function landingTurnStatus(this: ReviewSelf, ctx: ReviewCtx, compan
 }
 
 /**
- * BOS-1645: merges in their "merging" phase (past the check: pushing, then recording), per company. A runner swap waits
- * for these: cutting the runner off between push and record leaves main with a merge its ticket doesn't know about.
+ * BOS-1645: the merges a runner swap waits on (countedLandings), per company: cutting the runner off between push and record
+ * leaves main with a merge its ticket doesn't know about, and between pass and push costs the merge its checked place.
  */
 export async function landingMergesByCompany(this: ReviewSelf, ctx: ReviewCtx): Promise<Map<string, number>> {
   const { db } = ctx;
-  const ids = await this.landingMergeIds();
+  const ids = (await countedLandings(ctx)).map((l) => l.id);
   const out = new Map<string, number>(); // not state: local to this call
   if (!ids.length) return out;
   const rows = await db.select({ companyId: tickets.companyId }).from(tickets).where(inArray(tickets.id, ids));
@@ -529,12 +562,13 @@ export async function branchClash(this: ReviewSelf, ctx: ReviewCtx, ticketId: st
 }
 
 /**
- * Which approved branches ahead in the merge line really conflict with this ticket's (BOS-1411). A read-only
- * merge-tree on the runner; [] when there is nothing to tell (the only approved work is this ticket, the runner
- * is away or too old, or nothing clashes). A warning only: it never holds a card or changes a merge, so every
- * answer that isn't a real conflict reads as "no warning". Refs are resolved for the note.
+ * Which approved branches in the merge queue really conflict with this ticket's (BOS-1411), and whether each one is
+ * ahead of this ticket or waiting behind it (BOS-4662). A read-only merge-tree on the runner; [] when there is nothing
+ * to tell (the only approved work is this ticket, the runner is away or too old, or nothing clashes). A warning only: it
+ * never holds a card or changes a merge, so every answer that isn't a real conflict reads as "no warning". Refs are
+ * resolved for the note.
  */
-export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<Array<{ ticketId: string; ref: string | null; title: string; files: string[] }>> {
+export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<Array<{ ticketId: string; ref: string | null; title: string; files: string[]; order: "ahead" | "behind" }>> {
   const { db, deps, ticketWithRepo } = ctx;
   try {
     const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId);
@@ -552,9 +586,114 @@ export async function mergeLineClashes(this: ReviewSelf, ctx: ReviewCtx, ticketI
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
     const rows = await db.select({ id: tickets.id, title: tickets.title, number: tickets.number }).from(tickets).where(inArray(tickets.id, (r?.conflicts ?? []).map((x) => x.ticketId)));
     const info = new Map(rows.map((x) => [x.id, { title: x.title, ref: ticketRef(c?.prefix, x.number) }]));
+    // BOS-4662: which lands first. A same-files hold and a waits-on link are both dependency rows; a ticket already merging
+    // cannot be overtaken; one still waiting on the owner's sign-off is behind one signed now; then the merge queue's own
+    // order: priority (urgent or a fix for the merge check first, background lane last), with background-lane ageing and a
+    // "move to front" counted, then the ticket's queue place (its earliest merge job, else its approval time). A ticket
+    // waiting on this one, directly or through another ticket, is behind, not ahead.
+    const blockerFacts = new Map<string, { state: string | null; mergeCommit: string | null; mergedAt: Date | null }>();
+    const blockerFinished = async (blockerId: string, until: string): Promise<boolean> => {
+      let b = blockerFacts.get(blockerId);
+      if (!b) {
+        const [row] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, blockerId));
+        b = row ?? { state: null, mergeCommit: null, mergedAt: null };
+        blockerFacts.set(blockerId, b);
+      }
+      if (!b.state) return true;
+      if (!ticketBlockerFinished({ ticketState: b.state, mergeCommit: b.mergeCommit, until })) return false;
+      return !(b.state !== "done" && until === "merged" && !!b.mergeCommit && (await remergePending(db, blockerId, b.mergedAt)));
+    };
+    const reach = async (direction: "blockers" | "blocked"): Promise<Set<string>> => {
+      const seen = new Set<string>([t.id]);
+      let frontier = [t.id];
+      while (frontier.length) {
+        const links =
+          direction === "blockers"
+            ? await db
+                .select({ next: ticketDependencies.blockerTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
+                .from(ticketDependencies)
+                .where(inArray(ticketDependencies.blockedTicketId, frontier))
+            : await db
+                .select({ next: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
+                .from(ticketDependencies)
+                .where(inArray(ticketDependencies.blockerTicketId, frontier));
+        const next: string[] = [];
+        for (const l of links) {
+          if (!l.next || !l.blocker || seen.has(l.next)) continue;
+          if (await blockerFinished(l.blocker, l.until)) continue;
+          seen.add(l.next);
+          next.push(l.next);
+        }
+        frontier = next;
+      }
+      seen.delete(t.id);
+      return seen;
+    };
+    const mineWaits = await reach("blockers");
+    const waitsOnMine = await reach("blocked");
+    const allIds = [t.id, ...others.map((o) => o.id)];
+    const runningMerge = new Set(
+      (
+        await db
+          .select({ ticketId: checkJobs.ticketId })
+          .from(checkJobs)
+          .where(and(eq(checkJobs.companyId, t.companyId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running"), inArray(checkJobs.ticketId, allIds)))
+      ).map((x) => x.ticketId),
+    );
+    const seats = trainView(t.projectId)?.seated ?? [];
+    const seatPos = new Map(seats.map((id, i) => [id, i] as const));
+    const merging = (id: string) => runningMerge.has(id) || seatPos.has(id) || landingTurns.holds(t.projectId, id);
+    const signoffOpen = new Set(
+      (
+        await db
+          .select({ ticketId: sql<string | null>`${decisions.context}->>'ticketId'` })
+          .from(decisions)
+          .where(and(eq(decisions.companyId, t.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'risk_review'`, inArray(sql`(${decisions.context} ->> 'ticketId')`, allIds)))
+      )
+        .map((x) => x.ticketId)
+        .filter((x): x is string => !!x),
+    );
+    const assignees = [...new Set([t.assigneeAgentId, ...others.map((o) => o.assigneeAgentId)].filter((x): x is string => !!x))];
+    const agentTitles = new Map(
+      (assignees.length ? await db.select({ id: agents.id, title: agents.title }).from(agents).where(inArray(agents.id, assignees)) : []).map((a) => [a.id, a.title] as const),
+    );
+    const tierOf = (x: { urgent: boolean | null; fixesMergeCheck: boolean | null; assigneeAgentId: string | null }) =>
+      checkPriority({ urgent: x.urgent, fixesMergeCheck: x.fixesMergeCheck, background: isBackgroundLaneTitle(x.assigneeAgentId ? agentTitles.get(x.assigneeAgentId) : null) });
+    const mineAt = (await inMergeLine(db, t.id)).approvedAt;
+    // BOS-4662: the queue's own ranking, as merge-rounds.ts joins it: a "move to front" is tier 0, a background-lane ticket
+    // past the lane age ranks as ordinary (agedTier), and the place is its earliest merge job (queue.place), else approval.
+    const nowMs = Date.now();
+    const laneAgeMs = (await ctx.queue.laneAge()) * 60_000;
+    const rankOf = async (id: string, x: { urgent: boolean | null; fixesMergeCheck: boolean | null; assigneeAgentId: string | null }, approvedAt: Date | null) => {
+      const pl = await ctx.queue.place(id);
+      const place = pl.at?.getTime() ?? approvedAt?.getTime() ?? nowMs;
+      return { tier: agedTier(pl.front ? 0 : tierOf(x), nowMs - place, laneAgeMs), place };
+    };
+    const mineRank = await rankOf(t.id, t, mineAt);
+    const ranks = new Map<string, { tier: number; place: number }>();
+    for (const o of others) ranks.set(o.id, await rankOf(o.id, o, o.at));
+    const orderOf = (o: (typeof others)[number]): "ahead" | "behind" => {
+      if (waitsOnMine.has(o.id) && !mineWaits.has(o.id)) return "behind";
+      if (mineWaits.has(o.id) && !waitsOnMine.has(o.id)) return "ahead";
+      const otherMerging = merging(o.id);
+      const mineMerging = merging(t.id);
+      if (otherMerging || mineMerging) {
+        if (otherMerging && !mineMerging) return "ahead";
+        if (mineMerging && !otherMerging) return "behind";
+        const otherSeat = seatPos.get(o.id);
+        const mineSeat = seatPos.get(t.id);
+        if (otherSeat !== undefined && mineSeat !== undefined && otherSeat !== mineSeat) return otherSeat < mineSeat ? "ahead" : "behind";
+        return mineAt && o.at.getTime() > mineAt.getTime() ? "behind" : "ahead";
+      }
+      if (signoffOpen.has(o.id)) return "behind";
+      const otherRank = ranks.get(o.id)!;
+      if (otherRank.tier !== mineRank.tier) return otherRank.tier < mineRank.tier ? "ahead" : "behind";
+      if (otherRank.place !== mineRank.place) return otherRank.place < mineRank.place ? "ahead" : "behind";
+      return mineAt && o.at.getTime() > mineAt.getTime() ? "behind" : "ahead";
+    };
     return (r?.conflicts ?? [])
       .filter((x) => x.clashes && byId.has(x.ticketId))
-      .map((x) => ({ ticketId: x.ticketId, ref: info.get(x.ticketId)?.ref ?? null, title: info.get(x.ticketId)?.title ?? byId.get(x.ticketId)!.branch, files: x.files.slice(0, 20) }));
+      .map((x) => ({ ticketId: x.ticketId, ref: info.get(x.ticketId)?.ref ?? null, title: info.get(x.ticketId)?.title ?? byId.get(x.ticketId)!.branch, files: x.files.slice(0, 20), order: orderOf(byId.get(x.ticketId)!) }));
   } catch {
     return [];
   }
@@ -576,7 +715,7 @@ export async function notifyChecks(this: ReviewSelf, ctx: ReviewCtx, ticketId: s
   await db.update(tickets).set({ pullRequestCi: key }).where(eq(tickets.id, ticketId));
   await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: t.pullRequestHead, kind: "ci", passed: c.state === "passed", detail: c.state === "failed" ? c.failing.join(", ") || null : null });
   if (c.state === "failed" && t.assigneeAgentId) {
-    await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+    await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true, moveReason: "Boss Man sent this back: pull request checks failed", moveDetail: sendBackDetail("pull request checks failed") });
     await tellAgent({ ...t, systemState: "in_progress" }, `The checks on your pull request ${t.pullRequestUrl ?? ""} failed: ${c.failing.join(", ") || "see the host"}. Fix them, push, then move the ticket back to review.`, "ci failed");
   }
   if (c.state === "passed") {

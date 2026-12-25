@@ -272,7 +272,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
     const watch = (number: number, watchingFor: string, watchTrigger: string | null) => c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: ceo!.id, systemState: "watching", mergeCommit: A, watchingFor, watchTrigger }).returning();
     const [byTrigger] = await watch(801, "the next server update", "server_update");
-    // A watch set before the trigger existed names the update only in words.
+    // A watch set before the trigger existed names the update only in words (BOS-3707: words never wake a watch).
     const [byWords] = await watch(802, "the next real server update where the owner presses Ask agents to wrap up", null);
     const [runnerOnly] = await watch(803, "the runner swap", "runner_update");
     await watch(804, "a week with no new stuck alerts", null);
@@ -284,7 +284,9 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.selfDeploy.sync();
     await c.selfDeploy.sync();
     const first = await woken();
-    expect(first.map((w) => w.ticketId).sort()).toEqual([byTrigger!.id, byWords!.id].sort());
+    // BOS-3707: the watch that names the update only in words is not woken (it was, by every server and runner update).
+    expect(byWords!.id).not.toBe(byTrigger!.id);
+    expect(first.map((w) => w.ticketId)).toEqual([byTrigger!.id]);
     expect(first[0]!.note).toContain('a server update ended (server update to bbbbbbbb ended "deployed" from 12:01 UTC to 12:03 UTC on 2026-10-20; a wrap-up was pressed for it (asked 12:00 UTC) Recorded wrap-up lines:');
     // BOS-2811: the woken agent is given the recorded lines to quote, and only the wrap-up ones.
     expect(first[0]!.note).toContain("[12:00 UTC: Wrap-up tied to: the server update (approved)] [12:00 UTC: Wrap-up banner said: Wrapping up for the server update you approved at 11:58 UTC.] [12:02 UTC: Wrap-up lifted (update live): Wrap-up over]");
@@ -2974,6 +2976,25 @@ describe("an approval when main moves on before the host runs it (BOS-753)", () 
       expect((await c.db.select().from(decisions).where(eq(decisions.dedupeKey, "self-deploy:deployer-script"))).length).toBe(0);
     });
 
+    it("raises a new card when the script falls behind again after its card was answered (BOS-4788)", async () => {
+      const c = (ctx = await setup());
+      await report(c, { scriptSha: OLD, repoSha: NEW });
+      await c.selfDeploy.sync();
+      await ago(c, 20 * 60_000);
+      await c.selfDeploy.sync();
+      const [first] = await cards(c);
+      expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: (first!.options as string[])[0]! })).statusCode).toBe(200);
+      await report(c, { scriptSha: NEW, repoSha: NEW });
+      await c.selfDeploy.sync();
+      await report(c, { scriptSha: OLD, repoSha: NEW });
+      await c.selfDeploy.sync();
+      await ago(c, 20 * 60_000);
+      await c.selfDeploy.sync();
+      const again = await cards(c);
+      expect(again).toHaveLength(1);
+      expect(again[0]!.id).not.toBe(first!.id);
+    });
+
     // BOS-2684: the host script going live wakes the tickets that watch for it, once each, and nobody else.
     it("wakes the host_script_live watchers when the script catches up, once, and not for other triggers", async () => {
       const c = (ctx = await setup());
@@ -3435,6 +3456,8 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       const { c } = await pinnedByHand();
       const [card] = await finish(c);
       expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Done, it's applied" })).statusCode).toBe(200);
+      // Older than the usual day's quiet: once per checkout commit means once (BOS-4788).
+      await c.db.update(decisions).set({ answeredAt: new Date(Date.now() - 30 * 86_400_000) }).where(eq(decisions.id, card!.id));
       await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT });
       await c.selfDeploy.sync();
       expect(await finish(c)).toHaveLength(0);
@@ -4922,6 +4945,17 @@ describe("phone card before a hand card (BOS-2901)", () => {
       const [closed] = await c.db.select().from(decisions).where(eq(decisions.id, openCards[0]!.id));
       expect(closed!.status).toBe("answered");
       expect(closed!.answer).toContain("outside alert channel is now active");
+
+      // BOS-4788: the channel goes away again, the owner answers Done, and it works and then goes away once more.
+      const channel = async (alertChannel: string, minute: string) => {
+        await c.outbox("watch.json", { version: 1, checkedAt: `2026-06-15T03:${minute}:00Z`, state: "healthy", consecutiveFails: 0, alertChannel, heartbeatConfigured: false, downSince: null, pausedUntil: null, lastIncident: null });
+        await c.selfDeploy.sync();
+        return (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel");
+      };
+      const [second] = await channel("none", "02");
+      expect((await c.req("POST", `/api/decisions/${second!.id}/answer`, { answer: "Done, it's applied" })).statusCode).toBe(200);
+      await channel("ntfy_local", "03");
+      expect(await channel("none", "04")).toHaveLength(1);
     });
 
     it("holds the watch-alert-channel card when the card check refuses its steps", async () => {

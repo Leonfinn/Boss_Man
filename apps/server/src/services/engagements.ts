@@ -31,15 +31,20 @@ export type EngagementAction =
   | { action: "message"; message: string }
   | { action: "deliver"; summary: string; refs?: string[] }
   | { action: "sign_off"; message?: string }
-  | { action: "request_revision"; message: string };
+  | { action: "request_revision"; message: string }
+  /** BOS-4301: an agreed later date; the idle-engagement sweep stays quiet on it until then. Either side may set it. */
+  | { action: "quiet"; quietUntil: string; message?: string };
 
 type Engagement = typeof engagements.$inferSelect;
 type WakeHook = (input: { agentId: string; reason: string; note: string; priority?: number; causedByRunId?: string | null }) => Promise<unknown>;
 
 const OPEN: Engagement["status"][] = ["requested", "countered", "accepted", "in_progress", "delivered"];
 
-/** Whose move it is in each open state (BOS-2427); a state not listed counts as "other". */
-const WAITING_ON: Partial<Record<Engagement["status"], "requester" | "provider">> = {
+/** Every status an engagement can be open in (BOS-4301), shared with the idle-engagement sweep so both agree. */
+export const OPEN_ENGAGEMENT: Engagement["status"][] = OPEN;
+
+/** Whose move it is in each open state (BOS-2427); a state not listed counts as "other". BOS-4301: the idle-engagement sweep reads it too. */
+export const WAITING_ON: Partial<Record<Engagement["status"], "requester" | "provider">> = {
   requested: "provider",
   accepted: "provider",
   in_progress: "provider",
@@ -58,6 +63,7 @@ const RULES: Record<EngagementAction["action"], { side: "requester" | "provider"
   deliver: { side: "provider", from: ["accepted", "in_progress"] },
   sign_off: { side: "requester", from: ["delivered"] },
   request_revision: { side: "requester", from: ["delivered"] },
+  quiet: { side: "either", from: OPEN },
 };
 
 /** Refuses text that looks like it carries a credential (R24). */
@@ -69,6 +75,9 @@ function guard(...texts: Array<string | undefined | null>) {
 }
 
 const THREAD_SHOWN = 20;
+
+/** BOS-4301: an agreed later date can be at most this far ahead. */
+const QUIET_MAX_MS = 30 * 86_400_000;
 
 export function engagementsService(db: Db, deps: { release: (ticketId: string) => Promise<unknown>; now?: () => Date }) {
   const now = deps.now ?? (() => new Date());
@@ -131,7 +140,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
   }
 
   async function startWork(e: Engagement, causedByRunId?: string | null, actorCompanyId?: string) {
-    const accepted = await setStatus(e, "accepted");
+    const accepted = await setStatus(e, "accepted", { quietUntil: null });
     // The requester was promised a wake when the other side responds (BOS-3048); the side that just acted already knows.
     if (actorCompanyId !== e.requesterCompanyId) await wakeCeo(e.requesterCompanyId, accepted, "accepted, work is starting.", causedByRunId);
     await wakeCeo(
@@ -276,7 +285,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
         case "counter": {
           guard(a.message, a.scope, a.deliverables, ...(a.acceptanceCriteria ?? []));
           const terms: Terms = { scope: a.scope, deliverables: a.deliverables, acceptanceCriteria: a.acceptanceCriteria, budgetCapUsd: a.budgetCapUsd };
-          e = await setStatus(e, "countered", { counterTerms: terms });
+          e = await setStatus(e, "countered", { counterTerms: terms, quietUntil: null });
           await post(e, actor.companyId, "countered", a.message);
           await wakeCeo(other, e, `${await companyName(actor.companyId)} proposes changes.\n${await from(actor.companyId, `${a.message}\nProposed terms: ${JSON.stringify(terms)}`)}\nUse the engagement tool to accept_counter, or withdraw.`, actor.runId);
           return { engagement: e, note: "Counter-proposal sent." };
@@ -284,6 +293,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
         case "accept_counter": {
           const t = (e.counterTerms ?? {}) as Terms;
           e = await setStatus(e, "requested", {
+            quietUntil: null,
             counterTerms: null,
             ...(t.scope ? { scope: t.scope } : {}),
             ...(t.deliverables ? { deliverables: t.deliverables } : {}),
@@ -307,7 +317,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           return { engagement: e, note: "Sent." };
         case "deliver": {
           guard(a.summary, ...(a.refs ?? []));
-          e = await setStatus(e, "delivered", { delivery: { summary: a.summary, refs: a.refs ?? [], at: now().toISOString() } });
+          e = await setStatus(e, "delivered", { delivery: { summary: a.summary, refs: a.refs ?? [], at: now().toISOString() }, quietUntil: null });
           await post(e, actor.companyId, "delivered", [a.summary, ...(a.refs ?? []).map((r) => `- ${r}`)].join("\n"));
           await wakeCeo(
             other,
@@ -328,10 +338,21 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
         }
         case "request_revision":
           guard(a.message);
-          e = await setStatus(e, "in_progress");
+          e = await setStatus(e, "in_progress", { quietUntil: null });
           await post(e, actor.companyId, "revision_requested", a.message);
           await wakeCeo(other, e, `${await companyName(actor.companyId)} asks for a revision:\n${await from(actor.companyId, a.message)}`, actor.runId);
           return { engagement: e, note: "Revision requested." };
+        case "quiet": {
+          guard(a.message);
+          const until = new Date(a.quietUntil);
+          if (!Number.isFinite(until.getTime())) throw new EngagementError(422, "Give a real date for the quiet-until day.");
+          if (until.getTime() <= now().getTime()) throw new EngagementError(422, "The quiet-until day must be in the future.");
+          if (until.getTime() > now().getTime() + QUIET_MAX_MS) throw new EngagementError(422, "The quiet-until day can be at most 30 days ahead.");
+          e = await setStatus(e, e.status, { quietUntil: until });
+          await post(e, actor.companyId, "quiet_until", [a.message ?? "Agreed to pick this up later.", `Both sides treat it as quiet until ${until.toISOString().slice(0, 10)}.`].join("\n"));
+          await wakeCeo(other, e, `${await companyName(actor.companyId)} set this quiet until ${until.toISOString().slice(0, 10)}, so nothing here needs attention before then.${a.message ? `\n${await from(actor.companyId, a.message)}` : ""}`, actor.runId);
+          return { engagement: e, note: `Set quiet until ${until.toISOString().slice(0, 10)}.` };
+        }
       }
     },
 
@@ -354,7 +375,7 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
       const e = await load(engagementId);
       if (e.providerCompanyId !== providerCompanyId) throw new EngagementError(422, "Only the providing company's tickets can do an engagement's work.");
       if (!["accepted", "in_progress"].includes(e.status)) throw new EngagementError(409, `The engagement is ${e.status.replace("_", " ")}; work starts once it is accepted.`);
-      if (e.status === "accepted") await setStatus(e, "in_progress");
+      if (e.status === "accepted") await setStatus(e, "in_progress", { quietUntil: null });
       return e;
     },
 
@@ -399,6 +420,8 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
           ) / 1e6,
         counterTerms: e.counterTerms && theirs === e.providerCompanyId ? untrusted(theirName!, JSON.stringify(e.counterTerms)) : e.counterTerms,
         delivery: e.delivery && theirs === e.providerCompanyId ? untrusted(theirName!, JSON.stringify(e.delivery)) : e.delivery,
+        /** BOS-4301: the agreed later date, while it is still ahead; the sweep stays quiet on it until then. */
+        quietUntil: e.quietUntil && e.quietUntil.getTime() > now().getTime() ? e.quietUntil.toISOString() : null,
         ...(!all && thread.length > THREAD_SHOWN ? { earlierNotShown: `${thread.length - THREAD_SHOWN} earlier messages not shown; pass all: true to see the whole thread.` } : {}),
         thread: (all ? thread : thread.slice(-THREAD_SHOWN)).map((m) => ({ ...m, body: mark(m.body, m.fromCompanyId) })),
       };

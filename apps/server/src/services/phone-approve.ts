@@ -86,15 +86,18 @@ export function approveGate(s: NotifySettings, ntfyToken: string | null): { on: 
 /**
  * Rule 1, a fail-closed allowlist: only an agent's own plain question, with no ticket, steps, to-do,
  * "still needed", advice or alert ladder, 2-4 options including the recommended one, and an
- * approveSummary. Anything else, including kinds and types added later, is not eligible. Two checks go
- * beyond the spec: it must be the owner's own card (not the CEO's or a plan approver's), and not marked
- * possibly out of date by something the owner did (BOS-123).
+ * approveSummary. Anything else, including kinds and types added later, is not eligible. Three checks go
+ * beyond the spec: it must be the owner's own card (not the CEO's or a plan approver's), not marked
+ * possibly out of date by something the owner did (BOS-123), and not a go-live card (BOS-3682).
  */
 export function phoneApprovable(d: Decision, isBlocker: boolean): boolean {
   const ctx = ctxOf(d);
   if (d.kind !== "question" || ctx.type !== "question") return false;
   if (RULE1_KEYS.some((k) => Object.hasOwn(ctx, k))) return false;
   if (isBlocker) return false;
+  // BOS-3682: a go-live card shows the security alerts open right now (BOS-2085), and a push can't: one may open after it
+  // was sent. So it is answered on the card. Read here, not in RULE1_KEYS, so the card hash of every other card stays the same.
+  if (ctx.goLive === true) return false;
   if (!d.raisedByAgentId) return false;
   const options = d.options;
   if (!Array.isArray(options) || options.length < 2 || options.length > 4 || !options.every((o) => typeof o === "string")) return false;
