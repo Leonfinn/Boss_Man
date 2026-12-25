@@ -214,6 +214,8 @@ describe("funding card says OpenCode runs read low on a 1.x runner (BOS-3540)", 
   };
   const recordHistory = (runnerId: string, steps: Array<{ major: number; at: string }>) =>
     t.db.insert(settings).values({ key: `opencode-version-log:${runnerId}`, value: steps } as never).onConflictDoUpdate({ target: settings.key, set: { value: steps } as never });
+  const recordStore = (runnerId: string, steps: Array<{ store: boolean; at: string }>) =>
+    t.db.insert(settings).values({ key: `opencode-store-log:${runnerId}`, value: steps } as never).onConflictDoUpdate({ target: settings.key, set: { value: steps } as never });
 
   /** A 1.x runner with a history starting 1 Nov for the company, and an OpenCode run at `startedAt` paid from `sourceId`. */
   async function opencodeRun(appCo: string, sourceId: string, startedAt: Date) {
@@ -229,7 +231,12 @@ describe("funding card says OpenCode runs read low on a 1.x runner (BOS-3540)", 
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(nowIso));
     try {
-      return (await get(`/api/funding-sources/${sourceId}/status`)).json() as { incompleteSince?: string | null };
+      return (await get(`/api/funding-sources/${sourceId}/status`)).json() as {
+        incompleteSince?: string | null;
+        incompleteUntil?: string | null;
+        titleCallLowSince?: string | null;
+        titleCallLowUntil?: string | null;
+      };
     } finally {
       vi.useRealTimers();
     }
@@ -242,6 +249,7 @@ describe("funding card says OpenCode runs read low on a 1.x runner (BOS-3540)", 
     for (const startedAt of [new Date("2026-12-03T10:00:00Z"), earliest]) await opencodeRun(appCo, ollama.id, startedAt);
     const status = await statusAt(ollama.id, "2026-12-05T12:00:00Z");
     expect(status.incompleteSince).toBe(earliest.toISOString());
+    expect(status.incompleteUntil).toBe(new Date("2026-12-03T10:00:00Z").toISOString());
   });
 
   it("on a 2.x runner with only 2.x runs, says nothing: every model call is counted", async () => {
@@ -343,6 +351,98 @@ describe("funding card says OpenCode runs read low on a 1.x runner (BOS-3540)", 
     await opencodeRun(appCo, ollama.id, inWindow);
     const status = await statusAt(ollama.id, "2026-12-07T12:00:00Z");
     expect(status.incompleteSince).toBe(inWindow.toISOString());
+  });
+
+  it("does not flag as last-call-only a run started after the runner began counting from the store, but still flags one before it (BOS-4508)", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "1.19.3");
+    await recordHistory(runner.id, [{ major: 1, at: "2026-11-01T00:00:00Z" }]);
+    const storeFrom = new Date("2026-12-03T00:00:00Z");
+    await recordStore(runner.id, [{ store: true, at: storeFrom.toISOString() }]);
+    const before = new Date("2026-12-02T10:00:00Z");
+    const after = new Date("2026-12-04T10:00:00Z");
+    await opencodeRun(appCo, ollama.id, before);
+    await opencodeRun(appCo, ollama.id, after);
+    const status = await statusAt(ollama.id, "2026-12-05T12:00:00Z");
+    // The pre-store run is still last-call-only; the store-counted run is not, it is only missing the title call.
+    expect(status.incompleteSince).toBe(before.toISOString());
+    expect(status.incompleteUntil).toBe(before.toISOString());
+    expect(status.titleCallLowSince).toBe(after.toISOString());
+    expect(status.titleCallLowUntil).toBe(after.toISOString());
+  });
+
+  it("bounds each note to its own runs in the week of the switch (BOS-4508)", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "1.19.3");
+    await recordHistory(runner.id, [{ major: 1, at: "2026-11-01T00:00:00Z" }]);
+    await recordStore(runner.id, [{ store: true, at: "2026-12-03T00:00:00Z" }]);
+    const lastCall = new Date("2026-12-02T10:00:00Z");
+    const storeFirst = new Date("2026-12-04T10:00:00Z");
+    const storeLast = new Date("2026-12-05T10:00:00Z");
+    await opencodeRun(appCo, ollama.id, lastCall);
+    await opencodeRun(appCo, ollama.id, storeFirst);
+    await opencodeRun(appCo, ollama.id, storeLast);
+    const status = await statusAt(ollama.id, "2026-12-06T12:00:00Z");
+    expect(status.incompleteSince).toBe(lastCall.toISOString());
+    expect(status.incompleteUntil).toBe(lastCall.toISOString());
+    expect(status.titleCallLowSince).toBe(storeFirst.toISOString());
+    expect(status.titleCallLowUntil).toBe(storeLast.toISOString());
+  });
+
+  it("with only a store-counted 1.x run, the last-call note is absent and the title-call note reports it (BOS-4508)", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "1.19.3");
+    await recordHistory(runner.id, [{ major: 1, at: "2026-11-01T00:00:00Z" }]);
+    await recordStore(runner.id, [{ store: true, at: "2026-12-03T00:00:00Z" }]);
+    const after = new Date("2026-12-04T10:00:00Z");
+    await opencodeRun(appCo, ollama.id, after);
+    const status = await statusAt(ollama.id, "2026-12-05T12:00:00Z");
+    expect(status.incompleteSince ?? null).toBeNull();
+    expect(status.incompleteUntil ?? null).toBeNull();
+    expect(status.titleCallLowSince).toBe(after.toISOString());
+    expect(status.titleCallLowUntil).toBe(after.toISOString());
+  });
+
+  it("a rollback to a runner not counting from the store flags later runs as last-call-only again (BOS-4508)", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "1.19.3");
+    await recordHistory(runner.id, [{ major: 1, at: "2026-11-01T00:00:00Z" }]);
+    await recordStore(runner.id, [
+      { store: true, at: "2026-12-02T00:00:00Z" },
+      { store: false, at: "2026-12-04T00:00:00Z" },
+    ]);
+    const during = new Date("2026-12-03T10:00:00Z");
+    const duringLater = new Date("2026-12-03T15:00:00Z");
+    const after = new Date("2026-12-04T10:00:00Z");
+    const afterLater = new Date("2026-12-05T10:00:00Z");
+    await opencodeRun(appCo, ollama.id, during);
+    await opencodeRun(appCo, ollama.id, duringLater);
+    await opencodeRun(appCo, ollama.id, after);
+    await opencodeRun(appCo, ollama.id, afterLater);
+    const status = await statusAt(ollama.id, "2026-12-06T12:00:00Z");
+    // The store-counted note ends before the rollback, and the last-call note starts after it.
+    expect(status.titleCallLowSince).toBe(during.toISOString());
+    expect(status.titleCallLowUntil).toBe(duringLater.toISOString());
+    expect(status.incompleteSince).toBe(after.toISOString());
+    expect(status.incompleteUntil).toBe(afterLater.toISOString());
+  });
+
+  it("a 2.x run is not flagged by either note even when counted from the store (BOS-4508)", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "2.4.4");
+    await recordHistory(runner.id, [{ major: 2, at: "2026-11-01T00:00:00Z" }]);
+    await recordStore(runner.id, [{ store: true, at: "2026-12-03T00:00:00Z" }]);
+    const [agent] = await t.db.insert(agents).values({ companyId: appCo, name: "Freddy", role: "worker", agentKind: "opencode", fundingSourceId: ollama.id } as never).returning();
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: agent!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt: new Date("2026-12-04T10:00:00Z") }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
+    const status = await statusAt(ollama.id, "2026-12-05T12:00:00Z");
+    expect(status.incompleteSince ?? null).toBeNull();
+    expect(status.titleCallLowSince ?? null).toBeNull();
   });
 });
 

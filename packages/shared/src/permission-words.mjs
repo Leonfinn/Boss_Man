@@ -33,9 +33,12 @@ export const KEY_RUNNER_ONLY_LINE =
 /** Said under the GitHub watcher's token, which only the server reads. */
 export const KEY_SERVER_ONLY_LINE = "Only the Boss Man server uses the GitHub watcher token: no agent run gets it.";
 
-/** Said under a key a tool server signs in with (BOS-4439). A Google run's tool list is a file its own commands can read. */
+/**
+ * Said under a key a tool server signs in with (BOS-4439). A Google run's tool list is a file; since BOS-4549 the fence keeps the
+ * run's commands and file tools from it, but for a file swapped for a link at the right moment.
+ */
 export const KEY_TOOL_SERVER_LINE =
-  "Boss Man gives a tool server's login to the agent's connection to that server, not to the agent's commands. Commands in a Google run can still read it, and so could any agent with the agent fence Off.";
+  "Boss Man gives a tool server's login to the agent's connection to that server, not to the agent's commands. An agent on a Google model that tried on purpose might still find a way to read it, and with the agent fence Off any agent could.";
 
 /** The line for each kind of key the server reports on a grant (its `access`). */
 export const KEY_ACCESS_LINES = {
@@ -74,6 +77,6 @@ export const GUARD_REFUSAL_RULE = `- ${NO_ROUTE_TO_HOST} ${ASK_FOR_ADDRESS}`;
 export const TOOL_SERVER_PRIVATE_WARNING =
   "The network guard does not limit what a tool server at a private address reaches: the server fetches from its own place on the network. Boss Man checks only the address text in a tool call, not where a name or a redirect really goes.";
 
-/** Said on Settings → Funding for a Google AI plan and in the agents-and-models guide (DR-098). */
+/** Said on Settings → Funding for a Google AI plan and in the agents-and-models guide (DR-098; what the fence keeps back: BOS-4549). */
 export const GOOGLE_SIGNIN_COPY_READ =
-  "Commands in a Google run can read the run's copy of the Google sign-in. Each Google run gets its own copy, deleted when the run ends.";
+  "Each Google run gets its own copy of the Google sign-in, deleted when the run ends. With the agent fence on, Boss Man keeps the agent's commands and file tools away from that copy, though an agent that tried on purpose might still find a way. With the fence Off, or on a machine that can't fence, commands in a Google run can read it, and it could then be used from elsewhere.";

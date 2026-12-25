@@ -184,7 +184,7 @@ describe("build", () => {
     expect(read("guides/add-ons.html")).toContain(permissionWords.TOOL_SERVER_PRIVATE_WARNING);
     const models = read("guides/agents-and-models.html");
     expect(models).toContain(permissionWords.GOOGLE_SIGNIN_COPY_READ);
-    expect(models).toMatch(/Commands in a Google run can read the run's copy of the Google sign-in/);
+    expect(models).toMatch(/With the fence Off, .* commands in a Google run can read it/);
   });
 
   it("sends the old page addresses to their new homes", () => {

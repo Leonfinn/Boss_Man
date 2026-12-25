@@ -67,6 +67,7 @@ reads:
   - /api/projects/:id/brief
   - /api/projects/:id/spend
   - /api/risk-tiers
+  - /api/secrets
 
 ## #/chat
 sections: 
@@ -270,6 +271,7 @@ sections:
   - Month by month
   - On your subscriptions
   - Pay-as-you-go spend
+  - Shares between companies …
 reads: 
   - /api/budgets
   - /api/companies/:id/projects
@@ -423,11 +425,13 @@ sections:
   - Server health
   - Stop all work
   - Updates
+  - Updates and held starts
 reads: 
   - /api/data-health
   - /api/kill-switch
   - /api/maintenance
   - /api/maintenance/history
+  - /api/maintenance/update-impact
   - /api/release-watch
   - /api/runner-report
   - /api/self-deploy

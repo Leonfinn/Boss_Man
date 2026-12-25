@@ -55,6 +55,8 @@ Chats and reviews always carry on. Use the default if the account has no extra u
 
 Agents on Synthetic's unlimited models (their names start `infinite:`) are never held, because those runs don't spend the plan's credits. Another agent on the same plan with a normal model is still held.
 
+**More than one company on a plan.** The plan's card also shows how much of each weekly limit each company has used, under **By company**. See [Where to see what agents spend](/guides/what-agents-cost#where-to-see-what-agents-spend).
+
 **Agents with nothing under Paid from.** A Claude agent with no funding source chosen uses the company's default Claude login. When that login's plan is used up, Boss Man holds these agents too and sends you one card. They start again by themselves when the plan resets. If Boss Man can't tell when that is, it tries one run every 30 minutes, and the hold ends as soon as a run works. **Run now** and **Priority 1** start a task despite the hold.
 
 ## Several Claude plans
@@ -100,6 +102,8 @@ An agent's new runs sometimes wait while this happens, then start by themselves:
 
 With **Agent fence** on (**Settings › Permissions**), only that agent waits. With it off, all OpenCode agents share one history, so they all wait together.
 
+If the clean-up fails twice in a row, you get a warning that says which part failed: removing old sessions, or giving the freed space back to the disk. Agents carry on working.
+
 To change the limits, see [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md).
 
 The token figures for OpenCode agents count every call to the model, including calls by an agent's helper agents and calls made before a run failed.
@@ -118,7 +122,13 @@ Your sign-in stays in Google's tool on the runner. It is never sent to Boss Man'
 
 With more than one company, each company's runner has its own sign-in. A company's Google agents wait until its runner is signed in. To sign in the next company's runner, press **Sign in to Google** again. **Sign out of Google** signs out every runner.
 
-**Agents can read this sign-in.** Google's tool must read its sign-in to work, so an agent running on a Google model can read it too, and could use it from elsewhere. {{googleSigninCopyRead}} The run never sees other runs' conversations, but the copy is still the real sign-in. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects (read from the sign-in link of Google's tool, version 1.5.23, on 4 December 2026). So sign in with a Google Account you keep only for this, with no Google Cloud projects or billing on it.
+**Who can read this sign-in.** Google's tool must read its sign-in to work. {{googleSigninCopyRead}} The agent fence is set under **Settings → Permissions**.
+
+The same goes for the logins of the tool servers the run uses. The gap that is left with the fence on: an agent that tried on purpose could swap a file for a link at the right moment and get past the check on its file tools.
+
+Before the first Google run, Boss Man tests Google's tool on your runner with made-up logins. If the tool doesn't keep to these limits, no Google run starts. This test needs a Linux kernel of 5.5 or newer, with the fence on or off. Hooks and tool servers that a project's own Antigravity files start don't run, because they could read the sign-in without asking you.
+
+The sign-in reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects (read from the sign-in link of Google's tool, version 1.5.23, on 4 December 2026). So sign in with a Google Account you keep only for this, with no Google Cloud projects or billing on it.
 
 Google uses these conversations to improve its products unless you turn that off in Antigravity's settings. (Where exactly: not yet confirmed.)
 

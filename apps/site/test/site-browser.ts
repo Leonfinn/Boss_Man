@@ -100,14 +100,38 @@ function engineOnce(name: "chromium" | "webkit"): Promise<Engine> {
   }
   return started;
 }
-afterAll(async () => {
-  for (const started of engines.values()) {
-    const { browser } = await started;
-    await browser?.close();
-  }
-});
-
 const label = (name: "chromium" | "webkit") => (name === "webkit" ? "WebKit" : "Chromium");
+
+// Playwright's close() gives a browser 30 s to exit politely and only then kills it (BOS-4779). Both limits here must
+// stay above that, or a browser that stalls on exit fails a file whose tests all passed, just before it is killed.
+const CLOSE_LIMIT_MS = 45_000;
+export const CLOSE_HOOK_LIMIT_MS = 60_000;
+
+type Closing = { name: Engine["name"]; browser: Pick<Browser, "close"> | null };
+
+/** Closes the engines at once. One still open after `limitMs` fails, named; a slow one is logged. */
+export async function closeEngines(launches: Iterable<Closing | Promise<Closing>>, limitMs = CLOSE_LIMIT_MS) {
+  await Promise.all(
+    Array.from(launches, async (launch) => {
+      const { name, browser } = await launch;
+      if (!browser) return;
+      const from = Date.now();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label(name)} did not close within ${limitMs / 1000} s`)), limitMs);
+      });
+      try {
+        await Promise.race([browser.close(), late]);
+      } finally {
+        clearTimeout(timer);
+      }
+      const took = Date.now() - from;
+      // Not console.warn: Vitest drops it from a file's afterAll.
+      if (took > 10_000) process.stderr.write(`site-browser: ${label(name)} took ${Math.round(took / 1000)} s to close\n`);
+    }),
+  );
+}
+afterAll(() => closeEngines(engines.values()), CLOSE_HOOK_LIMIT_MS);
 
 export type BrowserTestBody = (browser: Browser, engineName: "chromium" | "webkit") => unknown | Promise<unknown>;
 export type BrowserTest = (name: string, body: BrowserTestBody, timeout?: number) => void;
