@@ -9,6 +9,7 @@ import { companies, decisions, runners, settings } from "../db/schema.js";
 import type { AlertInput } from "./alert-ladder.js";
 import type { NotifyInput } from "./notifications.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
+import { releaseClearedKey } from "./card-keys.js";
 
 /** A runner offline this long is reported (counted from when this server saw it go, or from when an update hold lifted). */
 export const OFFLINE_REPORT_MS = 3 * 60_000;
@@ -71,6 +72,7 @@ export function runnerWatchService(db: Db, deps: RunnerWatchDeps) {
       .where(and(eq(decisions.dedupeKey, runnerOfflineKey(runnerId)), eq(decisions.status, "open")))
       .returning({ id: decisions.id, companyId: decisions.companyId });
     for (const c of cleared) await notifyCeoPlansCardClosed(db, c.companyId, c.id, { how: "closed by Boss Man", detail: "the runner came back" });
+    await releaseClearedKey(db, runnerOfflineKey(runnerId));
     const unmarked = await db.delete(settings).where(eq(settings.key, runnerPagedKey(runnerId))).returning({ key: settings.key });
     const wasPaged = paged.delete(runnerId);
     carded.delete(runnerId);

@@ -26,12 +26,46 @@ If you connected Claude in the setup wizard with a setup token, Boss Man has alr
 | **Cost cap per task** | the same form | All work on one task, plan work included at list prices | Work on that task stops. A card asks you to **Raise the cap by half** or **Stop work on it**. |
 | **Spending limit per month** for a project | **Projects**, your project, **Budget** tab | API-key work | You choose under **At the limit**: **Ask me** or **Pause**. |
 | **Hold routine work at** for a plan | **Settings → Funding**, on the plan's card | How much of the plan's allowance is used | Routine work waits until the allowance resets. Chats and reviews carry on. |
+| **Shares between companies** on a Claude plan | **Settings → Funding**, on the plan's card | Each company's part of the plan's weekly allowance | That company's routine work borrows what is spare, or waits. Chats, reviews and **Priority 1** tasks carry on. |
 
 Work that is already running always finishes. A limit only stops new work from starting.
 
 **Ask me or Pause.** With **Ask me**, work carries on and a Decisions card tells you the limit has been passed. You choose **Raise it by half**, **Make it a hard stop** or **Leave it**. With **Pause**, no new work starts until the next month.
 
 **A plan's allowance.** A Claude plan has an allowance that resets every 5 hours and every week. When it reaches the hold level (95% unless you change it), Boss Man pauses routine work and tells you. Tasks marked **Priority 1** and your extra-usage setting can change that: see [When a plan is nearly used up](/guides/agents-and-models#when-a-plan-is-nearly-used-up).
+
+## Shares between companies
+
+When several companies use one Claude plan, the busiest one can use up the week's allowance. To prevent that, give each company a share of the plan.
+
+1. Open **Settings → Funding** and find the plan's card.
+2. Next to **Shares between companies**, press **Set shares**.
+3. Type a whole percentage for each company. Together they can't go over 100%. Leave a box empty to give that company no share.
+4. Under **When a company isn't using its share**, pick one of the two choices explained below.
+5. Press **Save shares**.
+
+The card then shows a bar for each company. You do this once for each plan: the shares stay until you change them, and every company starts with a full share at each weekly reset. If a company has already used more than its new share this week, the page tells you before you save.
+
+To change the shares later, press **Change shares**. Companies without a share, including any you added since, are under **Companies with no share**. Open that row to give them one.
+
+**The two choices for an unused share**
+
+- **Lend it to the others as the week goes by (recommended).** Other companies can borrow what a company didn't use on the days gone by. Its share of the days still to come is kept for it. A company that does little until late in the week may find that part of its share has been lent.
+- **Keep it until the reset.** Nothing is lent. Each company's routine work stops at its own share, even if some of the plan goes unused.
+
+**When a company has used its share.** With lending, its routine work borrows what is spare. If nothing is spare, the work waits, then starts by itself when there is some or at the weekly reset. With **Keep it until the reset**, it waits for the reset. Chats, reviews and **Priority 1** tasks still run, and they count towards the company's use. To start one waiting task yourself, open it and press **Run now**.
+
+**Companies with no share.** They use what the shares leave over, between them. A new company joins them by itself. If your shares add up to 100%, nothing is left over. With lending, these companies can then only borrow. With **Keep it until the reset**, their routine work doesn't start on this plan until you give them a share.
+
+**Reading the bars.** Each bar is that company's own share, not the whole plan. With lending, "used" and "still kept for it" don't add up to 100%, because part of the share may have been lent. The figures are close estimates, worked out from each company's runs.
+
+**What shares don't cover.** Shares divide the weekly allowance below the plan's **Hold routine work at** level, less anything used outside Boss Man. They don't divide the 5-hour allowance, so a busy company can still fill that, and the others then wait for it to clear.
+
+**To stop sharing,** press **Change shares**, then **Remove all shares**.
+
+**To keep some of a plan for yourself,** open **Hold settings** on the plan's card, lower **Hold routine work at** and save. At 80%, the lowest setting, routine work stops there and leaves the last 20% for you. It isn't a firm limit: chats, reviews and **Priority 1** tasks can still use some of it. This works with one company too, and needs no shares.
+
+Shares are on Claude plans only for now, and the block appears once you have two or more companies.
 
 ## Limits outside Boss Man
 

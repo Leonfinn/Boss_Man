@@ -16,6 +16,7 @@ const REASON_LABEL: Record<string, string> = {
   decision: "Answering a decision",
   "decision answered": "Your answer to its question",
   feedback: "Triage of new feedback",
+  "feedback note": "New feedback to triage",
   chased: "Chased: something is waiting on it",
   unblocked: "Its task was unblocked",
   resume: "Picking up after a restart",

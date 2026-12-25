@@ -107,6 +107,20 @@ describe("compose memory limits", () => {
     expect(specEnv!.split("\n").map((l) => l.trim())).toContain("BOSSMAN_RELEASE_MERGED_WORKSPACES=${BOSSMAN_RELEASE_MERGED_WORKSPACES:-}");
   });
 
+  // BOS-4755: the runner messages clean-up settings reach every server, including the packaged install's updater spec.
+  it("the runner message clean-up settings reach every server: single, blue/green and the image install", () => {
+    const main = services("docker-compose.yml") as Record<string, Service & { environment?: Record<string, string> }>;
+    const bg = services("deploy/truenas-bluegreen.yml") as typeof main;
+    const names = ["BOSSMAN_RUNNER_EVENTS_DAYS", "BOSSMAN_RUNNER_EVENTS_MAX_BYTES", "BOSSMAN_RUNNER_EVENTS_MIN_DAYS"];
+    for (const [n, s] of [["server", main.server], ["server-blue", bg["server-blue"]], ["server-green", bg["server-green"]]] as const) {
+      for (const name of names) expect(s!.environment?.[name], `${n} ${name}`).toBe(`\${${name}:-}`);
+    }
+    const images = parse(readFileSync(path.join(root, "docker-compose.images.yml"), "utf8")).services as Record<string, { environment?: Record<string, string> }>;
+    const specEnv = Object.values(images).map((s) => s.environment?.UPDATER_SPEC_ENV).find((v) => typeof v === "string");
+    expect(specEnv, "docker-compose.images.yml UPDATER_SPEC_ENV").toBeDefined();
+    for (const name of names) expect(specEnv!.split("\n").map((l) => l.trim())).toContain(`${name}=\${${name}:-}`);
+  });
+
   // BOS-2098: Docker's default 10 s stop cuts the server's shutdown drain short (BOS-794); every server needs at least 60 s.
   it("the single server and both blue/green colours get at least 60 s to stop", () => {
     const main = services("docker-compose.yml") as Record<string, Service & { stop_grace_period?: string }>;

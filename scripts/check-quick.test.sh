@@ -368,6 +368,29 @@ g checkout -q -B wr3 origin/main; commit packages/shared/src/other.ts
 run 0 "a shared change at the gate" env BOSSMAN_MERGE_CHECK=1
 logged "@boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "gate shared server"
 logged "@boss-man/web exec vitest run" "gate shared web"
+# BOS-4792: when the typechecks pass, nothing is left out of a merge check.
+logged "@boss-man/shared exec vitest related --run src/other.ts" "passing typechecks: related tests run"
+! grep -q "a typecheck failed" "$t/out" || fail "passing typechecks left a step out: $(cat "$t/out")"
+
+# BOS-4792: in a merge check a failed typecheck lets the other typechecks finish, then ends the check without the tests.
+g checkout -q -B compile1 wr3; mkdir -p "$repo/scripts"; echo 'exit 0' >"$repo/scripts/compiled.test.sh"; commit apps/server/src/other.ts
+run 1 "a typecheck fails in a merge check" env BOSSMAN_MERGE_CHECK=1 "FAIL_ON=server typecheck" "FAIL_MSG=src/a.ts(1,2): error TS2304: Cannot find name 'x'."
+for p in server web shared other; do logged "pnpm --filter @boss-man/$p typecheck" "the other typechecks still run"; done
+! sed -n '/^pnpm --filter .* typecheck$/,$p' "$LOG" | grep -q "exec vitest" || fail "a test step ran after a failed typecheck: $(cat "$LOG")"
+wrt "FAIL  typecheck @boss-man/server (exit 1)" "compile failure named"
+wrt "error TS2304: Cannot find name 'x'." "compile error shown"
+for s in "tests related to @boss-man/shared changes" "tests related to @boss-man/server changes" "whole-repo tests (apps/server," "whole-repo tests (apps/web," "shell tests (1: scripts/compiled.test.sh)" "build web"; do
+  grep -F "SKIP  $s" "$t/out" | grep -qF ": a typecheck failed, so this merge check ends without it" || fail "no SKIP line with the reason for '$s': $(cat "$t/out")"
+done
+! grep -q "^PASS  shell tests" "$t/out" || fail "shell tests ran after a failed typecheck: $(cat "$t/out")"
+wrt "check-quick: FAILED" "compile failure ends the check as failed"
+# The same branch by hand still runs its tests.
+run 1 "a typecheck fails in a hand run" env "FAIL_ON=server typecheck"
+logged "@boss-man/shared exec vitest related --run" "hand run keeps its tests"
+# A failing test step is handled as before: the steps after it still run.
+run 1 "a failed test step stops nothing" env BOSSMAN_MERGE_CHECK=1 "FAIL_ON=vitest related"
+logged "@boss-man/server exec vitest run" "whole-repo tests after a failed related run"
+! grep -q "a typecheck failed" "$t/out" || fail "a failed test step left a step out: $(cat "$t/out")"
 
 # BOS-3878: a test file runs once per check. The server's whole-repo test that also imports the changed file is already in the
 # related run, so the whole-repo step leaves it out and says so; a browser test is never left out (it skips without the built
