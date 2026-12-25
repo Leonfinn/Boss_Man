@@ -478,7 +478,8 @@ export function registerDecisionTools(
           }
           if (!pin) await review.saveDiffPin(rt.id, scope.agentId, { runId: scope.runId, baseCommit: d.baseCommit, head: d.head, diffHash, staleBase: d.staleBase ?? null });
           // BOS-1567: remember the head this diff showed, so submit can refuse an approval if the branch moved since.
-          await review.noteRead(input.ticketId, scope.agentId, d.head);
+          // BOS-4661: also remember which hand-written files it left out, for submit when the runner can't re-read the diff.
+          await review.noteRead(input.ticketId, scope.agentId, d.head, omittedHandWrittenFiles(d));
           const staleBase = pin ? (pin.staleBase ?? undefined) : d.staleBase;
           // Keep the agent's context in check: the file list always, the patch up to 60 KB.
           const files = d.files.map((f) => `${f.path} (+${f.added} -${f.removed})`).join("\n");

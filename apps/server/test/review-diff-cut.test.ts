@@ -218,6 +218,37 @@ describe("BOS-4661: review tool with a cut diff", () => {
     expect((await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id)))[0]?.status).toBe("pending");
   });
 
+  it("uses the reviewer's recorded read when the diff cannot be re-read at submit", async () => {
+    ctx.connect(["branch-head"]);
+    const t = await ctx.ticket();
+    // The first read showed hand-written files left out: a later submit must still refuse without the note.
+    await review(ctx.rev.id, t.id, { action: "diff" });
+    ctx.runner.diffFails = true;
+    const refused = await review(ctx.rev.id, t.id, { action: "submit", verdict: "approved", summary: "Looks right." });
+    expect(refused).toContain("couldn't show in full");
+    expect(refused).toContain(SOURCE);
+    expect((await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id)))[0]?.status).toBe("pending");
+    // With the note the remembered read is enough even though the runner still won't return the diff.
+    const ok = await review(ctx.rev.id, t.id, {
+      action: "submit",
+      verdict: "approved",
+      summary: "Looks right.\nOutside the diff: read apps/server/src/feature.ts with git in the review copy.",
+    });
+    expect(ok).toContain("Approved");
+    expect((await ctx.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id)))[0]?.status).toBe("approved");
+  });
+
+  it("does not need the diff again at submit when the recorded read left no hand-written files out", async () => {
+    ctx.connect(["branch-head"]);
+    ctx.runner.diff = { ...BASE, files: [{ path: SNAP, added: 9000, removed: 0 }], diff: "", truncated: true };
+    const t = await ctx.ticket();
+    await review(ctx.rev.id, t.id, { action: "diff" });
+    ctx.runner.diffFails = true;
+    const ok = await review(ctx.rev.id, t.id, { action: "submit", verdict: "approved", summary: "Looks right." });
+    expect(ok).toContain("Approved");
+    expect(ok).not.toContain("Outside the diff:");
+  });
+
   it("does not treat a source file quoting the cut marker as cut", async () => {
     const markerSource = section(SOURCE, ['export const PREFIX = "[diff cut by the runner";', "export const other = 2;"]);
     ctx.runner.diff = { ...BASE, files: [{ path: SOURCE, added: 2, removed: 0 }], diff: markerSource, truncated: false, cutFiles: [] };

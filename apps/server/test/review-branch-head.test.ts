@@ -88,8 +88,8 @@ describe("the branch head for sweeps (BOS-3150)", () => {
       { ticketId: s.ticketId, kind: "security", reviewerAgentId: other.id, round: 1, status: "pending" },
     ]);
     await s.review.submit(s.ticketId, { verdict: "approved", reviewer: "Sec", reviewerAgentId: other.id, kind: "security" });
-    // BOS-4661: the approval also reads the diff to check for hand-written files left out of it.
-    expect(s.asked).toEqual(["workspace.diff", "workspace.head"]);
+    // BOS-4661: after the BOS-4503 head read, the approval also reads the diff to check for hand-written files left out of it.
+    expect(s.asked).toEqual(["workspace.head", "workspace.diff"]);
     const [row] = await s.db.select().from(reviewRequests).where(eq(reviewRequests.reviewerAgentId, other.id));
     expect(row).toMatchObject({ status: "approved", head: sha("e"), readHead: sha("e") });
   });

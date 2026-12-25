@@ -1451,6 +1451,8 @@ export const reviewRequests = pgTable(
     head: text("head"),
     /** The branch head this reviewer's last `review diff` served (BOS-1567). Submit refuses an approval if the branch moved since, so the stamped head is one the reviewer read. Null: no diff read yet, or rows from before. */
     readHead: text("read_head"),
+    /** BOS-4661: hand-written files the reviewer's last `review diff` showed were cut or left out. Null: no diff read recorded, or a row from before this column. */
+    readOmitted: jsonb("read_omitted").$type<string[]>(),
     createdAt: createdAt(),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
   },

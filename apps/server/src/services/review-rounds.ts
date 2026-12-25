@@ -31,6 +31,13 @@ import { sendBackDetail } from "./boss-man-moves.js";
 
 export type DiffPin = { runId: string; baseCommit: string; head: string; diffHash: string; staleBase: string | null };
 
+/** BOS-4661: an approval can't be checked for unseen hand-written files when the runner won't return the diff. */
+const DIFF_UNREADABLE_REFUSAL = "Couldn't read the branch's diff from the runner, so I can't check whether any hand-written files were left out. Retry submitting your review (or read the diff again first).";
+
+function checkUnshownHandWritten(summary: string | undefined, missing: readonly string[]): void {
+  if (missing.length && !outsideDiffNote(summary)) throw new ReviewError(422, outsideDiffRefusal(missing));
+}
+
 /** BOS-4656: the base, head and diff-text hash a reviewer's first page of this ticket's diff read, or null when they have not read one. */
 export async function diffPin(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewerAgentId: string | null | undefined): Promise<DiffPin | null> {
   if (!reviewerAgentId) return null;
@@ -149,14 +156,14 @@ export async function head(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): 
  * Returns the head stored before (null when none), so the caller can tell a later page was read on another head.
  * Never throws: a failed stamp must not block a diff.
  */
-export async function noteRead(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewerAgentId: string | null | undefined, head: string | null | undefined): Promise<string | null> {
+export async function noteRead(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewerAgentId: string | null | undefined, head: string | null | undefined, omitted?: readonly string[]): Promise<string | null> {
   const { db } = ctx;
   if (!reviewerAgentId) return null;
   try {
     const mine = (await latestRows(db, ticketId)).filter((r) => r.reviewerAgentId === reviewerAgentId && r.status === "pending");
     if (!mine.length) return null;
     const before = mine.find((r) => r.readHead)?.readHead ?? null;
-    await db.update(reviewRequests).set({ readHead: head || null }).where(inArray(reviewRequests.id, mine.map((r) => r.id)));
+    await db.update(reviewRequests).set({ readHead: head || null, readOmitted: omitted ? [...omitted] : null }).where(inArray(reviewRequests.id, mine.map((r) => r.id)));
     return before;
   } catch {
     return null;
@@ -305,16 +312,6 @@ export async function submit(
     if (problem) throw new ReviewError(422, problem);
   }
   const needsBranchHead = !!repoUrl && !t.noCode && !!t.branch;
-  // BOS-4661: every agent approval on a code branch must say how hand-written files were read when the review
-  // tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this. This runs for
-  // every agent approval path (including an agent approving with no review rows, as the CEO does) and never
-  // skips when the diff can't be read.
-  if (input.verdict === "approved" && input.reviewerAgentId && needsBranchHead) {
-    const d = await this.diff(ticketId).catch(() => null);
-    if (!d) throw new ReviewError(409, "Couldn't read the branch's diff from the runner, so I can't check whether any hand-written files were left out. Retry submitting your review (or read the diff again first).");
-    const missing = omittedHandWrittenFiles(d);
-    if (missing.length && !outsideDiffNote(input.summary)) throw new ReviewError(422, outsideDiffRefusal(missing));
-  }
   // Each lesson becomes exactly one CEO decision (BOS-105): nothing reaches the brief without it, and the owner is told the outcome.
   if (lesson) {
     const question = `Add this lesson to ${projectName}'s brief? "${lesson}"\n\nIt came from the review of ticket "${t.title}" (${ticketId}).\n\n${await lessonsForCeo(db, t.companyId, t.projectId)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note.`;
@@ -340,9 +337,24 @@ export async function submit(
   }
   let diffText = "";
   if (input.verdict === "changes_requested" && input.comments?.some((c) => !c.code)) diffText = await this.diff(ticketId).then((d) => d.diff, () => "");
+  // BOS-4661: every agent approval on a code branch must say how hand-written files were read when the review
+  // tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this. When the live
+  // diff can't be read, use what the reviewer's own `review diff` recorded for this same head; never skip the check.
+  const checkUnshown = async (summary: string | undefined, approvedHead?: string | null, recorded?: Pick<ReviewRow, "readHead" | "readOmitted">): Promise<void> => {
+    if (!input.reviewerAgentId || !needsBranchHead) return;
+    const d = await this.diff(ticketId).catch(() => null);
+    let missing: string[] | null = null;
+    if (d) missing = omittedHandWrittenFiles(d);
+    else if (approvedHead && recorded?.readHead === approvedHead && recorded.readOmitted != null) missing = recorded.readOmitted;
+    if (missing === null) throw new ReviewError(409, DIFF_UNREADABLE_REFUSAL);
+    checkUnshownHandWritten(summary, missing);
+  };
   if (!rows.length) {
     if (input.hold) throw new ReviewError(422, "You have no review on this ticket to hold the merge from.");
-    if (input.verdict === "approved") return this.approve(t, { reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId, background: input.background, causedByRunId: input.causedByRunId });
+    if (input.verdict === "approved") {
+      await checkUnshown(input.summary);
+      return this.approve(t, { reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId, background: input.background, causedByRunId: input.causedByRunId });
+    }
     // The owner sending it back ends any reviews still open.
     if (!input.reviewerAgentId) await skipPending(db, await latestRows(db, ticketId));
     return this.sendBackRound(t, { reviewer: input.reviewer, comments: input.comments ?? [], text: formatReviewComments(input.reviewer, input.comments ?? [], diffText, input.summary), causedByRunId: input.causedByRunId });
@@ -354,6 +366,8 @@ export async function submit(
   // and let an approval from a reviewer who held a slot start the merge instead of refusing it ("no open review").
   if (!mine.length && t.systemState === "review" && evaluate(rows) === "passed" && rows.some((r) => r.reviewerAgentId === input.reviewerAgentId)) {
     if (input.verdict !== "approved") throw new ReviewError(409, "Every review on this ticket is already in and approved; it is waiting to merge. Ask the CEO if it should go back to the agent.");
+    const prior = rows.filter((r) => r.reviewerAgentId === input.reviewerAgentId).at(-1);
+    await checkUnshown(input.summary, prior?.head ?? null, prior);
     // A reviewer who already passed it can still ask for the merge to wait (BOS-808): the pass stands.
     if (input.hold) {
       const mineApproved = rows.filter((r) => r.reviewerAgentId === input.reviewerAgentId && r.status === "approved").at(-1)!;
@@ -406,6 +420,7 @@ export async function submit(
       // doing so poisons passedHead() and bounces the entire round back to in_progress at merge.
       throw new ReviewError(409, "Couldn't read the branch's current commit from the runner, so your approval wasn't recorded. Retry submitting your review (or read the diff again first).");
     }
+    await checkUnshown(input.summary, approvedHead, row);
     await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead ?? row.readHead });
     // "Passed, hold merge": the pass stands, and every path into a merge now waits for the hold to end (BOS-808).
     if (input.hold) await startHold(t, row, input.hold, who);
@@ -445,7 +460,7 @@ export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets
       if (!stale.length) for (const r of stamped) if (r.head !== newest) await db.update(reviewRequests).set({ head: newest }).where(eq(reviewRequests.id, r.id));
       if (stale.length) {
         const reopenedAt = new Date();
-        for (const r of stale) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null, createdAt: reopenedAt }).where(eq(reviewRequests.id, r.id));
+        for (const r of stale) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, readOmitted: null, decidedAt: null, notes: null, createdAt: reopenedAt }).where(eq(reviewRequests.id, r.id));
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_reopened", summary: `The branch moved from ${stale.map((r) => r.head!.slice(0, 8)).join(", ")} to ${newest.slice(0, 8)} while the round was open, so ${stale.map((r) => (r.kind === "code" ? "the code" : `the ${r.kind}`)).join(" and ")} review${stale.length > 1 ? "s were" : " was"} reopened to read the newer code.` });
         const reopened = await latestRows(db, t.id);
         if (reviewState.wake) await wakeReviewers(db, t, activeRows(reopened).filter((r) => stale.some((s) => s.id === r.id)), (id, i) => reviewState.wake!(id, i), [], o.causedByRunId);
@@ -576,7 +591,7 @@ export async function reAskChangesRequested(this: ReviewSelf, ctx: ReviewCtx, ti
   // BOS-4603: this is a fresh ask of the same round's row, so its clock restarts here; the runs from the
   // earlier asks ended with their own verdicts and must not count against this one as no verdict.
   const askedAgainAt = new Date();
-  for (const r of again) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null, comments: [], createdAt: askedAgainAt }).where(eq(reviewRequests.id, r.id));
+  for (const r of again) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, readOmitted: null, decidedAt: null, notes: null, comments: [], createdAt: askedAgainAt }).where(eq(reviewRequests.id, r.id));
   const names = await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, again.map((r) => r.reviewerAgentId!)));
   await record(db, { companyId: t.companyId, ticketId, kind: "review_reopened", summary: `The author moved the ticket to review again, so ${names.map((n) => n.name).join(" and ")} ${names.length > 1 ? "are" : "is"} asked to look again.` });
   const reopened = await latestRows(db, ticketId);
