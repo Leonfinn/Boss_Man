@@ -4,11 +4,11 @@
 // GitHub's CI before review, where the branch needs it, is still waited for). Anything else (a clash, a new head, no pass on
 // record) returns false and the caller wakes the author once, as before. The clean try comes first: only a branch whose
 // update number clashes is renumbered, so a clean one uses no GitHub push slot (BOS-4470).
-import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { heldBeforeReviewBy, OVERLAP_HOLD_KIND, overlapHoldBlockers } from "./overlap-hold.js";
+import { endHoldIfSame, heldBeforeReviewBy, holdStamp, onMain, OVERLAP_HOLD_KIND, overlapHoldBlockers, sameHold, type HoldStamp } from "./overlap-hold.js";
 import { openBlockers } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 
@@ -46,6 +46,7 @@ export const DECLINED_WHY = {
   no_answer: "the runner gave no answer to the clean-with-main try (timeout or offline)",
   try_failed: "the clean-with-main try failed or gave no verdict (about this ticket only)",
   no_runner: "no runner or project was found to try the merge with main",
+  held_again: "it was held again behind another ticket while this release was still working, so the newer hold stands",
   move_lost: "the move to review was refused or lost (the ticket changed meanwhile)",
   error: "an error stopped the return",
 } as const;
@@ -170,6 +171,7 @@ export type OverlapReturnDeps = {
 /**
  * BOS-3363: the state note the return writes. The hold wrote "Held before review: waits for X to merge" (overlap-hold.ts)
  * and the return used to leave it, so on 2 Dec a reviewer was woken on two tickets whose note still said they were held.
+ * BOS-4470, BOS-4573: `why` is liftedBecause's answer, so it says "has merged" only when that is true.
  */
 export const returnedNote = (head: string, at: Date, why: string = BLOCKER_MERGED) => ({
   stateNote: `Back in review by itself: ${why}, and this branch (${head.slice(0, 8)}) is unchanged since its passing quick check and merges cleanly with main.`,
@@ -184,7 +186,8 @@ export const RETEST_RELEASED_KIND = "overlap_retest_released";
 /**
  * BOS-4470: why the hold lifted, for the notes. A merge was the only reason once; now a trial merge can lift a hold while the
  * other ticket is still in the merge queue, or that ticket can leave the queue. Read from the activity rows, so a release a
- * later sweep or a restarted server finishes still says the right thing.
+ * later sweep or a restarted server finishes still says the right thing. BOS-4573: "has merged" needs every ticket of the
+ * newest hold to be on main now; one closed without a merge, or reopened since its merge, doesn't count.
  */
 async function liftedBecause(db: Db, ticketId: string): Promise<string> {
   const rows = await db
@@ -199,23 +202,33 @@ async function liftedBecause(db: Db, ticketId: string): Promise<string> {
   if (retest && typeof why === "string" && (!hold || retest.at.getTime() >= hold.at.getTime())) return why;
   const raw = (hold?.detail as Detail)?.blockerIds;
   const ids = Array.isArray(raw) ? raw.filter((id): id is string => typeof id === "string") : [];
-  if (!ids.length) return BLOCKER_MERGED;
-  const blockers = await db.select({ mergedAt: tickets.mergedAt, mergeCommit: tickets.mergeCommit, state: tickets.systemState }).from(tickets).where(inArray(tickets.id, ids));
-  return blockers.every((b) => b.mergedAt || b.mergeCommit || b.state === "done") ? BLOCKER_MERGED : "it no longer waits on the ticket it was held behind";
+  const merged = await onMain(db, ids);
+  return ids.length && ids.every((id) => merged.has(id)) ? BLOCKER_MERGED : "it no longer waits on the ticket it was held behind";
 }
 
-/** True when the ticket went back to review by itself and its author needs no wake. Never throws. */
-export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapReturnDeps): Promise<boolean> {
+/**
+ * True when the ticket went back to review by itself and its author needs no wake. Never throws. `under` is the hold the
+ * release began with (BOS-4573); left out, it is the one the ticket is under now. Only that hold is ever ended.
+ */
+export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapReturnDeps, under?: HoldStamp): Promise<boolean> {
   let companyId: string | null = null;
   /** BOS-4495: say why this release is not going back to review by itself. A failed write never changes the answer. */
   const declined = async (why: DeclinedWhy, detail: Record<string, unknown> = {}) => {
     if (companyId) await record(db, { companyId, ticketId, kind: OVERLAP_DECLINED_KIND, summary: `Not put back in review by itself: ${DECLINED_WHY[why]}.`, detail: { why, ...detail }, at: d.now?.() }).catch(() => undefined);
     return false;
   };
+  /** The hold this release began under is gone: another release returned the ticket (success), or a newer hold stands. */
+  const lost = async (detail: Record<string, unknown> = {}) => {
+    const [cur] = await db.select({ systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt }).from(tickets).where(eq(tickets.id, ticketId));
+    if (cur?.systemState === "review") return cur.reviewHeldAt ? declined("held_again", detail) : true;
+    return declined("move_lost", detail);
+  };
   try {
+    const began = await holdStamp(db, ticketId);
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     if (!t) return false;
     companyId = t.companyId;
+    if (under && !sameHold(began, under)) return await lost();
     // Only a ticket the same-file hold actually touched says anything here: ordinary waits-on releases call this too, and
     // must stay silent (no "no same-file hold" row on every unblock).
     const holdRows = await overlapHoldBlockers(db, ticketId);
@@ -231,6 +244,9 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
       return typeof clean === "boolean" ? (clean ? { clean: true } : { clean: false, why: "clash" }) : clean;
     };
     let verdict = await tryClean();
+    // BOS-4573: the try can take minutes. Held afresh meanwhile, the ticket is the newer hold's: a late release must not
+    // renumber its branch or post on it. The final write below checks once more, under the row lock.
+    if (heldInReview && !sameHold(await holdStamp(db, ticketId), began)) return await lost();
     // BOS-3327: if main took this branch's update number, renumber it on the branch now, so the author doesn't hand-edit the
     // journal. The head changes with the renumber, so the quick check no longer covers it: the author is woken (below the
     // early return), with the wake's note saying what moved. BOS-4470: only when the clean try says a number has to move: the
@@ -255,17 +271,12 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
     const at = d.now?.() ?? new Date();
     const why = await liftedBecause(db, ticketId);
     const moved = heldInReview
-      ? // Already in Review: the mark becomes "Being checked" (its check passed, so check-hold's settle opens the reviews), guarded
-        // on the mark so two passes never return it twice.
-        (await db.update(tickets).set({ reviewHeldAt: null, checkHoldAt: at, ...returnedNote(head, at, why), lastActivityAt: at }).where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt))).returning({ id: tickets.id })).length > 0
+      ? // Already in Review: the mark becomes "Being checked" (its check passed, so check-hold's settle opens the reviews). Only the
+        // hold this release began under is ended, so two passes never return it twice and a newer hold stands (BOS-4573).
+        !!began && !!(await endHoldIfSame(db, ticketId, began, async (tx) => tx.update(tickets).set({ reviewHeldAt: null, checkHoldAt: at, ...returnedNote(head, at, why), lastActivityAt: at }).where(eq(tickets.id, ticketId)).returning({ id: tickets.id })))
       : await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at, ...returnedNote(head, at, why) }, now: at }).then((r) => r.changed, () => false);
-    if (!moved) {
-      // A second release that ran alongside this one may already have returned it: that is success, not a lost move.
-      const [cur] = await db.select({ systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt }).from(tickets).where(eq(tickets.id, ticketId));
-      const already = heldInReview ? cur?.systemState === "review" && !cur.reviewHeldAt : cur?.systemState === "review";
-      if (already) return true;
-      return declined("move_lost", { head: head.slice(0, 8) });
-    }
+    // A second release that ran alongside this one may already have returned it: that is success, not a lost move.
+    if (!moved) return await lost({ head: head.slice(0, 8) });
     await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `${why[0]!.toUpperCase()}${why.slice(1)}. Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man ${heldInReview ? "is opening its reviews" : "put it back in review"} itself. You need to do nothing.` });
     await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_RETURN_KIND, summary: `Back in review by itself: the same-file hold lifted, head ${head.slice(0, 8)} unchanged since its passing quick check.`, at });
     await Promise.resolve(d.settle(ticketId)).catch(() => undefined);

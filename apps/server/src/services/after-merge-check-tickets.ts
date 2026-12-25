@@ -6,10 +6,11 @@
 // BOS-2417: a merged parent whose only unreported criteria are tied to open check tickets may close at go-live (the
 // tie is not a reason to sit Blocked for a week); its watch moves to the check tickets, and the result still lands here.
 import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, failedAfterMerge, isAfterMerge, longWatchIndexes, longWatchPhrase, mentionsCriterion, readCriteria, readNumberedVerdicts, readVerdicts, ticketRef, unreportedAfterMerge, watchPhrase, type Criterion } from "@boss-man/shared";
+import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, failedAfterMerge, isAfterMerge, longWatchIndexes, longWatchPhrase, mentionsCriterion, readCriteria, readNumberedVerdicts, readVerdicts, ticketRef, unreportedAfterMerge, WATCH_DAILY_CHECKS, watchPhrase, type Criterion } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, checkTicketLinks, companies, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { DAILY_WATCH_NOTE } from "./check-wording.js";
 import { blockedHolds, openBlockers, openCardIds, WorkError } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
@@ -703,10 +704,19 @@ export function unreportedUntied(criteriaRaw: unknown, note: string | null | und
  * Returns the check tickets that took the watch.
  */
 export async function moveWatchToChecks(db: Db, parentId: string, open: readonly OpenCheck[]): Promise<OpenCheck[]> {
-  const [p] = await db.select({ watchingFor: tickets.watchingFor, watchUntil: tickets.watchUntil, watchTrigger: tickets.watchTrigger }).from(tickets).where(eq(tickets.id, parentId));
+  const [p] = await db.select({ watchingFor: tickets.watchingFor, watchUntil: tickets.watchUntil, watchTrigger: tickets.watchTrigger, watchOutside: tickets.watchOutside }).from(tickets).where(eq(tickets.id, parentId));
   if (!p?.watchingFor && !p?.watchTrigger) return [];
   const took = open.filter((o) => !o.watchingFor && !o.watchTrigger);
-  for (const o of took) await db.update(tickets).set({ watchingFor: p.watchingFor, watchUntil: p.watchUntil, watchTrigger: p.watchTrigger }).where(eq(tickets.id, o.id));
+  for (const o of took) {
+    await db.update(tickets).set({ watchingFor: p.watchingFor, watchUntil: p.watchUntil, watchTrigger: p.watchTrigger, watchOutside: p.watchOutside }).where(eq(tickets.id, o.id));
+    // BOS-3707: the parent's daily re-read ends with the parent, so an outside watch is booked again on the check.
+    if (p.watchOutside && o.assigneeAgentId) {
+      await db
+        .update(tickets)
+        .set({ monitorAt: new Date(Date.now() + 24 * 60 * 60 * 1000), monitorNote: `${DAILY_WATCH_NOTE}${p.watchingFor}`, monitorMax: WATCH_DAILY_CHECKS, monitorAttempts: 0 })
+        .where(and(eq(tickets.id, o.id), isNull(tickets.monitorAt)));
+    }
+  }
   if (took.length) await db.update(tickets).set({ watchTrigger: null }).where(eq(tickets.id, parentId));
   return took;
 }

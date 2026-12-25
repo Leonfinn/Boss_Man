@@ -384,7 +384,6 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/review-kinds.ts": NEVER_DROPPED,
     "services/runs.ts": NEVER_DROPPED,
     "services/scheduler.ts": CHECKS_OUTCOME + " (check due retries next tick; nudge reports the drop)",
-    "services/stale-requests.ts": CHECKS_OUTCOME + " (a dropped check is skipped)",
     "services/review-holds.ts": NEVER_DROPPED,
     "services/sweeps.ts": NEVER_DROPPED,
     "services/line-holder.ts": NEVER_DROPPED + " (line holder sent back and line holder stuck are waiting reasons)",
@@ -400,6 +399,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/secret-scan.ts": NEVER_DROPPED + " (secret scan is scheduled; the match's ticket stays assigned, so a missed wake is picked up by the idle sweeps)",
     "services/run-repeat-watch.ts": CHECKS_OUTCOME + " (run repeating is a waiting reason, sent through tellOnce: a dropped or failed wake leaves the runs unmarked and the next pass tries again)",
     "services/owner-result.ts": NEVER_DROPPED + " (a result for the owner is a waiting reason: the CEO posting an unanswered result is never dropped)",
+    "services/plan-refs.ts": NEVER_DROPPED + " (the CEO is told a plan names a card that just closed, using the waiting reason \"decision answered\")",
   };
 
   it("lists every file that wakes an agent, so a new caller has to say how it handles a drop", () => {

@@ -5,9 +5,12 @@
 //
 // Host values come from the host deployer's report (host-facts.ts), never from text: authors write
 // `{{host.env.file}}` or `{{host.compose.cmd}} restart <service>`, and the card shows this server's real values.
+import { READBACK_MARKER } from "@boss-man/shared";
 import { type CompanyFacts, fillCompanyFacts } from "./company-facts.js";
 import { composeFactsFrom } from "./compose-steps.js";
-import { type WhenFacts, branchingFindings, settleWhen } from "./owner-setup-when.js";
+import { type WhenFacts, WHEN_MARKER, branchingFindings, settleWhen } from "./owner-setup-when.js";
+import { isRunnerOnlyStep } from "./runner-image.js";
+import { type Readback, takeReadbacks } from "./setup-readback-facts.js";
 import { type LintOverrideInput, type OverrideEntry, cleanOverride, overrideTooShort, resolveOverride, serializeOverride } from "./lint-override.js";
 import { type HostFacts, type LintFinding, NOT_OVERRIDABLE, THIS_HOST_POINTER, fillServerHost, lintLines, lintOwnerSteps, placeFindings } from "./steps.js";
 
@@ -76,6 +79,22 @@ export const SETUP_LINE_MAX = 240;
 /** What the card says when a ticket was written before these fields existed: raised anyway, never dropped. */
 export const NOT_GIVEN = "not given";
 
+/** The "Why / If you skip it" lines of a setup card (BOS-1650), one block per ticket when the card covers several. */
+export function setupWhyLines(tickets: readonly { title: string; why?: string | null; ifSkipped?: string | null }[]): string {
+  const given = (v: string | null | undefined) => v?.trim() || NOT_GIVEN;
+  const lines = (x: { why?: string | null; ifSkipped?: string | null }) => `Why: ${given(x.why)}\nIf you skip it: ${given(x.ifSkipped)}`;
+  return tickets.length === 1 ? lines(tickets[0]!) : tickets.map((x) => `"${x.title}"\n${lines(x)}`).join("\n\n");
+}
+
+/** `[reread x] [when y] step` as `[when y] [reread x] step`: `[when]` is settled first and only reads the start of a step. */
+function whenFirst(step: string): string {
+  const reread = READBACK_MARKER.exec(step);
+  if (!reread) return step;
+  const rest = step.slice(reread[0].length);
+  const when = WHEN_MARKER.exec(rest);
+  return when ? `${when[0]}${reread[0]}${rest.slice(when[0].length)}` : step;
+}
+
 /**
  * BOS-1650: a ticket with owner setup steps says why (what it changes for the owner) and what happens if skipped
  * ("nothing breaks" is an answer). Checks presence and shape (one line), not prose quality. Null when fine or when
@@ -112,6 +131,8 @@ export type OwnerSetupCheck = {
   where: string[];
   /** BOS-1650: steps left out because their `[when <fact>]` is false (raise mode). */
   dropped: { step: number; fact: string }[];
+  /** BOS-4235: the steps (numbered as the owner reads them) whose fact Boss Man reads back about 15 minutes after "Done". */
+  readbacks: Readback[];
 };
 
 /**
@@ -124,8 +145,16 @@ export type OwnerSetupCheck = {
  */
 export function checkOwnerSetup(steps: readonly string[], facts: OwnerSetupFacts, mode: "write" | "raise"): OwnerSetupCheck {
   // Company facts first (DR-057): a branch the record settles is dropped before anything else reads the steps.
-  const settled = settleWhen(steps, facts.when, mode);
-  const company = fillCompanyFacts(settled.steps, facts.company, mode);
+  const settled = settleWhen(steps.map(whenFirst), facts.when, mode);
+  // BOS-4235: `[reread <fact>]` markers come off after the `[when]` ones, so the step numbers are the ones the owner reads.
+  const reread = takeReadbacks(settled.steps);
+  // A step that only asks for the runner update gets no setup card (the runner-update card covers it), so nothing would read it back.
+  if (mode === "write") {
+    for (const r of reread.readbacks) {
+      if (isRunnerOnlyStep(reread.steps[r.step - 1]!)) reread.findings.push({ step: r.step, rule: "R20", problem: `starts [reread ${r.fact}] on a step that only asks for the runner update. The runner-update card covers that step, so there is no setup card to read it back from: add what else the owner changes, or drop the marker` });
+    }
+  }
+  const company = fillCompanyFacts(reread.steps, facts.company, mode);
   const filled = fillOwnerSetup(company.steps, facts.values ?? {});
   const shown = fillServerHost(filled.steps, facts.serverHost);
   const compose = composeFactsFrom(facts.values);
@@ -134,7 +163,7 @@ export function checkOwnerSetup(steps: readonly string[], facts: OwnerSetupFacts
   // BOS-1880: the same place check a card gets (BOS-1660), on the steps as the owner reads them, so a go-live card
   // can't send the owner to "the card" for a place. Its Where lines go on the card.
   const place = placeFindings(shown, facts.serverHost);
-  const refuse = [...settled.findings, ...company.findings, ...lint.refuse, ...branchingFindings(shown), ...place.findings];
+  const refuse = [...settled.findings, ...reread.findings, ...company.findings, ...lint.refuse, ...branchingFindings(shown), ...place.findings];
   const warn = lint.warn;
   // When written, a company token may have no record yet (the other company adds its target before go-live); a
   // known host fact may be unreported. At go-live both stay, and the steps go to the CEO.
@@ -143,7 +172,7 @@ export function checkOwnerSetup(steps: readonly string[], facts: OwnerSetupFacts
   // since passed it when written.
   // R33 (BOS-3417, a raw /api/ address) is the same: judged when written, not at go-live on steps saved before it.
   const kept = refuse.filter((f) => f.rule !== "R11" && !(mode === "raise" && (f.rule === "R32" || f.rule === "R33")) &&!(mode === "write" && knownGap(f)) && !(facts.todo && (f.rule === "R20" || f.rule === "R21")));
-  return { steps: shown, generic: filled.generic, where: place.where, hard: kept.filter((f) => NOT_OVERRIDABLE.has(f.rule)), soft: kept.filter((f) => !NOT_OVERRIDABLE.has(f.rule)), warn, dropped: settled.dropped };
+  return { steps: shown, generic: filled.generic, where: place.where, hard: kept.filter((f) => NOT_OVERRIDABLE.has(f.rule)), soft: kept.filter((f) => !NOT_OVERRIDABLE.has(f.rule)), warn, dropped: settled.dropped, readbacks: reread.readbacks };
 }
 
 /**
