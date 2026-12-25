@@ -176,6 +176,22 @@ describe("engagement lifecycle (R23)", () => {
     });
     expect(bad.statusCode).toBe(422);
   });
+
+  it("lets either side set an agreed later date, shown in the view, and refuses one in the past or too far ahead (BOS-4301)", async () => {
+    ctx = await setup();
+    const e = await ctx.request();
+    const future = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 10);
+    const set = await ctx.act(e.id, "provider", { action: "quiet", quietUntil: future, message: "Check runs until then" });
+    expect(set.statusCode).toBe(200);
+    const view = (await ctx.req("GET", `/api/engagements/${e.id}`)).json() as { quietUntil: string | null };
+    expect(view.quietUntil).toContain(future);
+    const past = await ctx.act(e.id, "requester", { action: "quiet", quietUntil: "2020-01-01" });
+    expect(past.statusCode).toBe(422);
+    expect(past.json().message).toMatch(/future/);
+    const tooFar = await ctx.act(e.id, "requester", { action: "quiet", quietUntil: new Date(Date.now() + 60 * 86_400_000).toISOString().slice(0, 10) });
+    expect(tooFar.statusCode).toBe(422);
+    expect(tooFar.json().message).toMatch(/at most 30 days/);
+  });
 });
 
 describe("charge-back (R26)", () => {
