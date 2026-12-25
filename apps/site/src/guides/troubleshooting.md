@@ -199,7 +199,7 @@ From: [Reviews and the merge queue](/guides/reviews-and-merge-queue).
 
 ### A finished ticket sits in In review marked "Held".
 
-It changes the same files as approved work in the merge queue. Its reviews open by themselves when that work merges. You do not need to do anything.
+Boss Man tried the merge, and the ticket's changes clash with approved work in the merge queue. The tag names the other ticket and the file. Its reviews open by themselves when that work merges. You do not need to do anything.
 
 From: [The board and Decisions](/guides/board-and-decisions#held-in-review).
 
