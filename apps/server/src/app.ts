@@ -33,7 +33,7 @@ import { starterJobsService } from "./services/starter-jobs.js";
 import { recommendedSetupService } from "./services/recommended-setup.js";
 import { mergeToggles, purposeWrite } from "./services/purpose.js";
 import { secretGrants, secrets as secretsTable, watchdogActions, checkWorkers } from "./db/schema.js";
-import { RunnerGone, runnersService, RunnerTimeout, type GoogleReading } from "./services/runners.js";
+import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone, runnersService, RunnerTimeout, type GoogleReading } from "./services/runners.js";
 import { connectionSummary } from "./services/runner-connections.js";
 import { allowsPrivate, type HostLookup, LauncherError, launcherService, type LauncherOptions } from "./services/launcher.js";
 import { watchCiTokenGrant } from "./services/ci-identity-card.js";
@@ -2009,7 +2009,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2984: measured from the merge-base with the default branch, like the review diff. From the recorded start, a branch
     // moved onto a newer main counted main's CI and image files as its own and got GitHub's CI run before review for them.
     const [p] = await db.select({ defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, projectId));
-    return runners.request<WorkspaceDiff>(runnerId, (requestId) => ({ type: "workspace.diff", requestId, projectId, ticketId, ...(p?.defaultBranch ? { baseRef: p.defaultBranch } : {}) }), 60_000);
+    return runners.request<WorkspaceDiff>(runnerId, (requestId) => ({ type: "workspace.diff", requestId, projectId, ticketId, ...(p?.defaultBranch ? { baseRef: p.defaultBranch } : {}) }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS);
   } });
   // A restart loses the in-memory GitHub-CI pre-flight runs; start those again once runners have had time to reconnect.
   // Runners may come back later than 60 s after an update, so tickets skipped for want of one are retried every 2 minutes for 30 minutes.

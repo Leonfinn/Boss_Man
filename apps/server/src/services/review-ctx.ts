@@ -11,7 +11,7 @@ import { addTicketDependency } from "./ticket-links.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { noteCheckFailure, type FailureKey, type FailureSource } from "./check-failure-key.js";
 import { openLongWatchChecks } from "./after-merge-check-tickets.js";
-import type { runnersService } from "./runners.js";
+import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, type runnersService } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
 import type { workService } from "./work.js";
 import type { loopGuards } from "./loop-guards.js";
@@ -199,7 +199,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     try {
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
       if (!runner || !deps.runners.isConnected(runner.id) || !deps.runners.can(runner.id, "clash-check")) return null;
-      const r = await deps.runners.request<{ clashes?: boolean; files?: string[] }>(runner.id, (requestId) => ({ type: "workspace.clash", requestId, projectId: t.projectId, ticketId: t.id, target: defaultBranch }), 15_000);
+      const r = await deps.runners.request<{ clashes?: boolean; files?: string[] }>(runner.id, (requestId) => ({ type: "workspace.clash", requestId, projectId: t.projectId, ticketId: t.id, target: defaultBranch }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS);
       if (typeof r?.clashes !== "boolean") return null;
       return r.clashes ? (Array.isArray(r.files) ? r.files : []) : null;
     } catch {
