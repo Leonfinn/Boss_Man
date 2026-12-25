@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -185,20 +186,6 @@ export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs
   );
 }
 
-/**
- * The one recommendation a card shows (BOS-328). Boss Man's rule sets `recommendedOption` when the
- * card is made; when the CEO has since advised Allow or Deny on a permission card, the CEO's call
- * is the headline and the primary button, and `rule` carries the rule's opposite verdict so the
- * card can say so instead of showing two recommendations.
- */
-export function effectiveRecommendation(d: Pick<Decision, "kind" | "options" | "recommendedOption" | "context">): { option: string | null | undefined; rule: string | null } {
-  const advice = d.context?.advice;
-  if (d.kind !== "permission" || advice?.state !== "advised" || !advice.recommendation) return { option: d.recommendedOption, rule: null };
-  const option = d.options.find((o) => (advice.recommendation === "allow" ? /^allow once$/i.test(o) : /^deny$/i.test(o)));
-  if (!option) return { option: d.recommendedOption, rule: null };
-  return { option, rule: d.recommendedOption && d.recommendedOption !== option ? d.recommendedOption : null };
-}
-
 /** The tickets a card is about, each as its own link; nothing when it has none. */
 function TicketRefs({ about }: { about?: Array<{ ticketId: string; ref: string | null; title: string }> }) {
   if (!about?.length) return null;
@@ -356,6 +343,25 @@ function DeployUpdateView({ u }: { u: DeployUpdate }) {
       )}
     </div>
   );
+}
+
+type OwnerSetupQuestionParts = { heading: string; opening: string[]; afterSteps: string[] };
+
+/**
+ * The parts of a go-live setup card's question (raiseOwnerSetup): its heading, the Why/If you skip it lines before
+ * the steps (BOS-4592), and the notes the server adds after them (BOS-4615). The server writes the numbered steps
+ * from the same list as context.steps; matching that exact text keeps a blank line inside a fenced command block
+ * from being mistaken for a note after the steps.
+ */
+function ownerSetupQuestionParts(question: string, steps: string[]): OwnerSetupQuestionParts {
+  const paras = question.split("\n\n");
+  const stepsAt = paras.findIndex((p) => p === "Steps:" || p === "Steps for them all:");
+  const opening = stepsAt > 1 ? paras.slice(1, stepsAt) : [];
+  const numbered = steps.map((s, i) => `${i + 1}. ${s}`).join("\n");
+  const at = numbered ? question.lastIndexOf(numbered) : -1;
+  const tail = at >= 0 ? question.slice(at + numbered.length) : stepsAt >= 0 ? paras.slice(stepsAt + 2).join("\n\n") : "";
+  const trimmed = tail.trim();
+  return { heading: paras[0] ?? question, opening, afterSteps: trimmed ? trimmed.split("\n\n") : [] };
 }
 
 /**
@@ -1156,6 +1162,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
             {queueCards.map((d) => {
               const k = kindOf(d);
               const done = answered[d.id];
+              const setup = d.context?.type === "owner_setup" ? ownerSetupQuestionParts(d.question, d.context.steps ?? []) : null;
               const x = d.context?.explain;
               const rule = d.context?.rule;
               const advice = d.context?.advice;
@@ -1256,23 +1263,17 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question} refs={d.refs} /></h2>
                         {d.context.text ? <MoreText label="New rules" text={d.context.text} /> : <p>This clears the standing rules.</p>}
                       </>
-                    ) : d.context?.type === "owner_setup" ? (
+                    ) : d.context?.type === "owner_setup" && setup ? (
                       // The server's question repeats the steps as plain numbered text (raiseOwnerSetup), so any
                       // command block in them showed as raw ``` lines (BOS-550). The steps show once, as blocks, under
-                      // "What to do"; the heading and the why/if-skipped lines above them show here (BOS-4592).
-                      (() => {
-                        const paras = d.question.split("\n\n");
-                        const stepsAt = paras.findIndex((p) => p === "Steps:" || p === "Steps for them all:");
-                        const opening = stepsAt > 1 ? paras.slice(1, stepsAt) : [];
-                        return (
-                          <>
-                            <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={paras[0] ?? d.question} refs={d.refs} /></h2>
-                            {opening.map((p, i) => (
-                              <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} /></p>
-                            ))}
-                          </>
-                        );
-                      })()
+                      // "What to do"; the heading and the why/if-skipped lines above them show here (BOS-4592), and
+                      // the notes the server adds after them show below them (BOS-4615).
+                      <>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={setup.heading} refs={d.refs} /></h2>
+                        {setup.opening.map((p, i) => (
+                          <p key={i} data-owner-setup-opening style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} /></p>
+                        ))}
+                      </>
                     ) : d.context?.type === "team_plan" ? (
                       <>
                         {/* BOS-2824: the heading, who covers what and the cost line in plain words; each hire is
@@ -1507,6 +1508,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                             Boss Man flagged {d.context.lint.warn.map((f) => `step ${f.step}: ${f.problem}`).join("; ")}.
                           </p>
                         )}
+                      </div>
+                    )}
+                    {d.context?.type === "owner_setup" && setup && setup.afterSteps.length > 0 && (
+                      <div data-owner-setup-after-steps style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        {setup.afterSteps.map((p, i) => (
+                          <p key={i} style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} refs={d.refs} /></p>
+                        ))}
                       </div>
                     )}
                     {d.context?.check && (
@@ -1816,12 +1824,15 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     // (BOS-2824) A team plan's hire button follows the ticks, so it says how many will be hired.
                                     const shown = d.context?.type === "team_plan" && o === "Hire the ticked ones" ? `Hire the ${(picks[d.id] ?? d.context.hires!.map((_, j) => j)).length} ticked` : o;
                                     const rec = o === eff.option;
+                                    // BOS-3849: the reason for the recommended answer, as "Why: …" directly under its button.
+                                    const why = rec ? whyUnderRecommended(d, eff.option) : null;
+                                    const whyId = `why-${d.id}`;
                                     const effect = effects.get(o);
                                     const effectId = `effect-${d.id}-${i}`;
                                     const waitsForNote = noteEmpty && noteFor.includes(o);
                                     // BOS-3906 (WCAG 2.5.3): no aria-label; the spoken name starts with the visible words, then the tag.
                                     const button = (
-                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={effect ? effectId : waitsForNote ? `note-first-${d.id}` : undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
+                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={[effect ? effectId : waitsForNote ? `note-first-${d.id}` : null, why ? whyId : null].filter(Boolean).join(" ") || undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
                                         {shown}
                                         {rec && !stacked && <> {recTag}</>}
                                       </button>
@@ -1830,6 +1841,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                       <div className="answer" key={o}>
                                         {button}
                                         {(effect || rec) && <p className="effect" id={effectId}>{effect}{rec && <> {recTag}</>}</p>}
+                                        {why && <p className="rec-why" id={whyId}>{why}</p>}
+                                      </div>
+                                    ) : why ? (
+                                      <div className="rec-wrap" key={o}>
+                                        {button}
+                                        <p className="rec-why" id={whyId}>{why}</p>
                                       </div>
                                     ) : button;
                                   })}
@@ -2477,6 +2494,7 @@ function ClosedGroup({ notices, advised }: { notices: ClosedNoticeCard[]; advise
         {notices.map((n) => {
           // A hand-apply card keeps its steps as `handSteps`; a hand-apply to-do as `steps` (BOS-739).
           const steps = n.context.handSteps?.length ? n.context.handSteps : n.context.steps;
+          const afterSteps = n.context.type === "owner_setup" && steps ? ownerSetupQuestionParts(n.question, steps).afterSteps : [];
           const label = closedLineFor(n);
           return (
             <li key={n.id} data-closed-card>
@@ -2500,6 +2518,13 @@ function ClosedGroup({ notices, advised }: { notices: ClosedNoticeCard[]; advise
                           <li key={i}><StepText text={s} /></li>
                         ))}
                       </ol>
+                      {afterSteps.length > 0 && (
+                        <div data-owner-setup-after-steps style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {afterSteps.map((p, i) => (
+                            <p key={i} style={{ whiteSpace: "pre-wrap", margin: 0, overflowWrap: "anywhere" }}><Linked text={p} /></p>
+                          ))}
+                        </div>
+                      )}
                       {n.context.check && (
                         <p className="muted" style={{ fontSize: 13 }}>
                           How to check it worked: <StepText text={n.context.check} />

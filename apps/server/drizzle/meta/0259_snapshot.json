@@ -1,5 +1,5 @@
 {
-  "id": "7adf6b91-1602-41ad-9a93-2f5a1a9e4959",
+  "id": "99d9168e-bfda-4a84-bb69-1c1bba47d3b0",
   "prevId": "924bb806-4268-43ed-9696-bc106d4db8d5",
   "version": "7",
   "dialect": "postgresql",
@@ -6996,210 +6996,6 @@
           "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.model_prices": {
-      "name": "model_prices",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "provider": {
-          "name": "provider",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "model": {
-          "name": "model",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "status": {
-          "name": "status",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'pending'"
-        },
-        "input_per_m": {
-          "name": "input_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "output_per_m": {
-          "name": "output_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cache_read_per_m": {
-          "name": "cache_read_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cache_write_per_m": {
-          "name": "cache_write_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "source_url": {
-          "name": "source_url",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "source_kind": {
-          "name": "source_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "fetched_at": {
-          "name": "fetched_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_checked_at": {
-          "name": "last_checked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_input_per_m": {
-          "name": "held_input_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_output_per_m": {
-          "name": "held_output_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_cache_read_per_m": {
-          "name": "held_cache_read_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_cache_write_per_m": {
-          "name": "held_cache_write_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_source_url": {
-          "name": "held_source_url",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_at": {
-          "name": "held_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "rejected_input_per_m": {
-          "name": "rejected_input_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "rejected_output_per_m": {
-          "name": "rejected_output_per_m",
-          "type": "double precision",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "attempts": {
-          "name": "attempts",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "next_try_at": {
-          "name": "next_try_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_error": {
-          "name": "last_error",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "model_prices_provider_model": {
-          "name": "model_prices_provider_model",
-          "columns": [
-            {
-              "expression": "provider",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "model",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "model_prices_status_next_try": {
-          "name": "model_prices_status_next_try",
-          "columns": [
-            {
-              "expression": "status",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "next_try_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -14507,6 +14303,12 @@
         },
         "not_before": {
           "name": "not_before",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "share_held_at": {
+          "name": "share_held_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
