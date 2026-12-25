@@ -383,6 +383,28 @@ describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
 });
 
 describe("setup wizard refresh", () => {
+  it("BOS-3586 review: the Setup CEO picker lists only accounts this company can use", async () => {
+    const own = { id: "own", name: "Our Claude", kind: "subscription", provider: "anthropic" };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const body =
+          url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
+          : url === "/api/companies/c1/funding-sources" ? [own]
+          : url === "/api/funding-sources" ? [own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }]
+          : url.endsWith("/setup-checklist") ? []
+          : url.endsWith("/projects") ? [project]
+          : {};
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+    const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Not set", "Our Claude"]));
+    expect([...select.options].some((o) => o.textContent?.includes("Other Co"))).toBe(false);
+  });
+
   it("shows Next right after the CEO's funding is saved, without waiting for a poll", async () => {
     let saved = false;
     vi.stubGlobal(
@@ -392,7 +414,7 @@ describe("setup wizard refresh", () => {
         const body =
           url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
           : url.endsWith("/setup-checklist") ? [{ id: "funding", label: "Funding", done: saved }]
-          : url === "/api/funding-sources" ? [{ id: "f1", name: "Max", kind: "subscription", provider: "anthropic" }]
+          : url === "/api/funding-sources" || url === "/api/companies/c1/funding-sources" ? [{ id: "f1", name: "Max", kind: "subscription", provider: "anthropic" }]
           : url.endsWith("/projects") ? [project]
           : {};
         return new Response(JSON.stringify(body), { status: 200 });
@@ -653,7 +675,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
           JSON.stringify(
             url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
             : url.endsWith("/setup-checklist") ? []
-            : url === "/api/funding-sources" ? []
+            : url === "/api/funding-sources" || url === "/api/companies/c1/funding-sources" ? []
             : url.endsWith("/projects") ? [project]
             : url.includes("check-presets") ? { standard: [], none: { id: "none", label: "Nothing", command: "", needs: [] }, detected: [], tools: null, error: null }
             : [],

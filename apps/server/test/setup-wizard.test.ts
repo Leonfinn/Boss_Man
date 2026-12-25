@@ -121,6 +121,16 @@ describe("the setup wizard (R56)", () => {
     expect(two.ceo.fundingSourceId).toBeNull();
   });
 
+  it("BOS-3586/BOS-4646: with two Claude plans a new company's CEO waits for the owner's pick on the first screen", async () => {
+    const c = (ctx = await setup());
+    await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" });
+    await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" });
+    const made = (await c.req("POST", "/api/companies", { name: "Two Plans Co" })).json() as { company: { id: string }; ceo: { id: string; fundingSourceId: string | null } };
+    expect(made.ceo.fundingSourceId).toBeNull();
+    const choices = (await c.req("GET", `/api/companies/${made.company.id}/funding-sources`)).json() as Array<{ name: string }>;
+    expect(choices.map((s) => s.name).sort()).toEqual(["Claude Max", "Claude Max 2"]);
+  });
+
   it("BOS-4646: a single funding source whose provider can't run the CEO's harness is not attached to the CEO", async () => {
     const c = (ctx = await setup());
     const source = (await c.req("POST", "/api/funding-sources", { name: "OpenAI", kind: "api_credit", provider: "openai" })).json() as { id: string };

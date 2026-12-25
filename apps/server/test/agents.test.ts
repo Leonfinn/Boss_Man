@@ -468,6 +468,32 @@ describe("the Agents tab (R62)", () => {
     expect((await c.db.select().from(agents).where(eq(agents.id, edit!.id)))[0]).toMatchObject({ model: null, fundingSourceId: null });
   });
 
+  it("a direct hire or edit naming another company's account is refused (BOS-3586 review)", async () => {
+    const c = (ctx = await setup());
+    const later = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const account = async (companyId: string, name: string) => {
+      const { secret } = (await c.req("POST", "/api/secrets", { name: `${name} secret`, kind: "claude_oauth_token", value: `sk-ant-oat01-${name.replace(/\s+/g, "-").toLowerCase()}` })).json();
+      await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+      return (await c.db.insert(fundingSources).values({ name, kind: "subscription", provider: "anthropic", secretId: secret.id }).returning())[0]!;
+    };
+    const appAccount = await account(c.company.id, "A App Co Claude");
+    const otherAccount = await account(later.company.id, "Z Other Co Claude");
+    // Hiring Other Co with App Co's account is refused, and no agent is saved.
+    const blockedHire = await c.req("POST", `/api/companies/${later.company.id}/agents`, { name: "Wrong Account", template: "engineer", agentKind: "claude", model: null, fundingSourceId: appAccount.id });
+    expect(blockedHire.statusCode).toBe(422);
+    expect(blockedHire.json().message).toContain("can't use that funding source");
+    const names = ((await c.req("GET", `/api/companies/${later.company.id}/agents`)).json() as Array<{ name: string }>).map((a) => a.name);
+    expect(names).not.toContain("Wrong Account");
+    // Editing Other Co's agent onto App Co's account is refused too; its own account stays.
+    const [eng] = await c.db
+      .insert(agents)
+      .values({ companyId: later.company.id, name: "Edit Dev", role: "worker", agentKind: "claude", model: null, fundingSourceId: otherAccount.id })
+      .returning();
+    const blockedEdit = await c.req("PATCH", `/api/agents/${eng!.id}`, { fundingSourceId: appAccount.id });
+    expect(blockedEdit.statusCode).toBe(422);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng!.id)))[0]).toMatchObject({ fundingSourceId: otherAccount.id });
+  });
+
   it("drops a stale source when a direct save changes the harness and clears the model (BOS-3586 review)", async () => {
     // Rod's optional note: a direct PATCH that changes agentKind and sets model: null with no source named used to
     // leave the old, now-incompatible source attached. It must re-pick a source that can run the new harness, or drop

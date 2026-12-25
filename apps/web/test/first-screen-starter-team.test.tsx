@@ -26,6 +26,7 @@ function stub(roles: ReturnType<typeof starterRolesFor>, hired = false) {
   return stubFetchByUrl({
     "/api/companies/c-first/starter-team": (_url: string, init?: RequestInit) => (init?.method === "POST" ? { hired: ["Senior Developer"], skipped: [] } : { purpose: "code", roles, hired }),
     "/api/funding-sources": [{ id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" }],
+    "/api/companies/c-first/funding-sources": [{ id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" }],
     "/api/agents/ceo-1": { ok: true },
     "/api/companies/c-first": { ok: true },
   });
@@ -39,6 +40,22 @@ describe("new-company first screen (BOS-3864)", () => {
     expect(needsFirstScreen([withPurpose], true, null)).toBeNull();
     expect(needsFirstScreen([withPurpose], false, "c-first")).toBeNull();
     expect(needsFirstScreen([withPurpose, { ...withPurpose, id: "c2" }], false, null)).toBeNull();
+  });
+
+  it("BOS-3586 review: the first-screen CEO picker lists only accounts this company can use", async () => {
+    const roles = starterRolesFor("code");
+    const own = { id: "f1", name: "Our Claude", kind: "subscription", provider: "anthropic" };
+    stubFetchByUrl({
+      "/api/companies/c-first/funding-sources": [own],
+      "/api/funding-sources": [own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }],
+      "/api/companies/c-first/starter-team": { purpose: "code", roles, hired: false },
+      "/api/agents/ceo-1": { ok: true },
+      "/api/companies/c-first": { ok: true },
+    });
+    render(<FirstScreenSetup company={unfunded} onChanged={() => {}} onDone={() => {}} />);
+    const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Not set", "Our Claude"]));
+    expect([...select.options].some((o) => o.textContent?.includes("Other Co"))).toBe(false);
   });
 
   it("asks what pays for the CEO before the team when the purpose is set, then shows the team once chosen", async () => {

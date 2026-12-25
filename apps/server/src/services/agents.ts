@@ -250,6 +250,13 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     return AGENT_APPROVALS.includes(row?.value as AgentApprovals) ? (row!.value as AgentApprovals) : "hires";
   }
 
+  /** BOS-3586 review: a direct save may name only a funding source this company can use, never another company's. */
+  async function assertUsableFundingSource(companyId: string, fundingSourceId: string, rows?: FundingRow[]): Promise<void> {
+    const usable = await usableFundingSources(db, companyId, rows);
+    if (!usable.some((s) => s.id === fundingSourceId))
+      throw new AgentError(422, "This company can't use that funding source. Choose an account this company can use, or add one in Settings → Funding.");
+  }
+
   /**
    * The funding sources that can pay for a model, in the order the owner would pick them (BOS-3335): the
    * shared fitsFundingSources rule, fed with what the server knows. The current source comes first when it
@@ -331,6 +338,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     if (!fundingSourceId) throw new AgentError(422, "Choose what the agent is paid from (a funding source). Call model_options to see them.");
     const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
     if (!source) throw new AgentError(422, "No funding source with that ID. Call model_options to see them.");
+    await assertUsableFundingSource(companyId, source.id);
     if (source.provider !== provider) throw new AgentError(422, `${source.name} pays with ${providerLabel(source.provider)}, not ${providerLabel(provider)}. Pick a funding source whose provider matches.`);
     // The pairs are shared (BOS-3379): a Google subscription runs only on Antigravity, and Antigravity only on it.
     const allowed = harnessProviders(harness);
@@ -974,6 +982,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       // without one isn't left with none (only when there is a source to pick from). BOS-3586: a blank model is
       // the harness's default, so it fits any account that can run the harness and is picked the same way.
       let fundingSourceId = input.fundingSourceId ?? null;
+      if (fundingSourceId) {
+        // BOS-3586 review: naming another company's account directly is refused, not saved.
+        await assertUsableFundingSource(companyId, fundingSourceId);
+      }
       if (!fundingSourceId) {
         const all = await db.select({ id: fundingSources.id }).from(fundingSources);
         if (all.length) {
@@ -1020,6 +1032,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
      */
     async update(agentId: string, patch: AgentPatch, byAgentId: string | null = null, opts2: { confirmFunding?: boolean; deriveFunding?: boolean } = {}) {
       const before = await agent(agentId);
+      // BOS-3586 review: moving an agent onto an account its company can't use is refused; restoring a stored
+      // value it already had (undo) stays allowed so an older setup can be put back exactly.
+      if (patch.fundingSourceId != null && patch.fundingSourceId !== before.fundingSourceId)
+        await assertUsableFundingSource(before.companyId, patch.fundingSourceId);
       // BOS-3335: the owner's own save re-picks "paid from" when the model or harness changes, the same way
       // the Agents page does, so a stored source that can't pay for the new setup is never left behind.
       // Undo and other restores pass no deriveFunding: they put a stored setup back exactly, never re-picking

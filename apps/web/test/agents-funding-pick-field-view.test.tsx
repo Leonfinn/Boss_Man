@@ -6,6 +6,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Agents } from "../src/pages/Agents";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -13,25 +14,34 @@ afterEach(() => {
 });
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
-const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
 const source = (id: string, name: string, provider: string, extra: object = {}) => ({ id, name, kind: "subscription", provider, monthlyGrantMicros: null, ...extra });
 const agent = (over: object) => ({ id: "a1", companyId: "c1", name: "Ada", role: "worker", agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: null, paused: false, starred: false, duty: null, title: "Engineer", template: null, instructions: "", funding: null, fundingKind: null, retiredAt: null, status: "idle", current: null, openTickets: 0, pa: null, month: { costMicros: 0, runs: 0, tokens: 0 }, ...over });
 
+const reviewPolicy = {
+  trivial: { planApprover: "ceo", reviewer: "ceo", ownerSignoff: false },
+  low: { planApprover: "ceo", reviewer: "ceo", ownerSignoff: false },
+  medium: { planApprover: "ceo", reviewer: "ceo", ownerSignoff: false },
+  high: { planApprover: "ceo", reviewer: "ceo", ownerSignoff: false },
+  critical: { planApprover: "ceo", reviewer: "ceo", ownerSignoff: false },
+};
+
 function stub(agents: unknown, sources: unknown, usable: unknown = sources) {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url: string, init?: RequestInit) => {
-      if (url.includes("agent-templates")) return json({ templates: [] });
-      if (url.includes("/models")) return json({ runner: {}, api: [] });
-      if (url.includes("/funding-sources")) return json(url.includes("/companies/") ? usable : sources);
-      if (url.includes("/history")) return json([]);
-      if (url.includes("/record")) return json({ days: 30, finished: 0, passedFirstTime: 0, sendBacks: 0, medianMergeMs: null, costPerFinishedMicros: null, recent: [] });
-      if (url.includes("/notes")) return json({ items: [], limits: { count: 20, title: 80, text: 500, why: 300 } });
-      if (init?.method === "PATCH") return json({});
-      if (url.includes("/agents")) return json(agents);
-      return json([]);
-    }),
-  );
+  const first = Array.isArray(agents) ? (agents[0] as { id?: string; companyId?: string } | undefined) : undefined;
+  const cid = first?.companyId || "c1";
+  const aid = first?.id || "a1";
+  stubFetchByUrl({
+    "/api/setup": { needsSetup: false },
+    "/api/agent-templates": { templates: [] },
+    [`/api/companies/${cid}/models`]: { runner: {}, api: [] },
+    [`/api/companies/${cid}/review-policy`]: reviewPolicy,
+    [`/api/companies/${cid}/funding-sources`]: usable,
+    "/api/funding-sources": sources,
+    [`/api/agents/${aid}/history`]: [],
+    [`/api/agents/${aid}/record`]: { days: 30, finished: 0, passedFirstTime: 0, sendBacks: 0, medianMergeMs: null, costPerFinishedMicros: null, recent: [] },
+    [`/api/agents/${aid}/notes`]: { items: [], limits: { count: 20, title: 80, text: 500, why: 300 } },
+    [`/api/companies/${cid}/agents`]: agents,
+    [`/api/agents/${aid}`]: {},
+  });
 }
 
 describe("paid from follows the model (BOS-3335)", () => {

@@ -677,7 +677,7 @@ describe("model change cards (BOS-128)", () => {
 
   it("shows current vs proposed for all four fields and sends an edited setup through the same answer", async () => {
     const fetch = vi.fn(async (url: string, _init?: RequestInit) => {
-      if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([
+      if (String(url) === "/api/companies/c1/funding-sources") return new Response(JSON.stringify([
         { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
         { id: "f2", name: "Ollama Cloud", kind: "subscription", provider: "ollama" },
       ]), { status: 200, headers: { "content-type": "application/json" } });
@@ -705,7 +705,7 @@ describe("model change cards (BOS-128)", () => {
   it("warns before approval when a dollar-measured source gets a model with no price (BOS-3384), and not on a subscription", async () => {
     const sourceKind = { current: "api_payg" };
     const fetch = vi.fn(async (url: string) => {
-      if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([
+      if (String(url) === "/api/companies/c1/funding-sources") return new Response(JSON.stringify([
         { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
         // BOS-3377 prices Ollama Cloud's models, so a Synthetic model (no first-party price) is the unpriced case.
         { id: "f2", name: "Synthetic", kind: sourceKind.current, provider: "synthetic" },
@@ -738,7 +738,7 @@ describe("model change cards (BOS-128)", () => {
     ];
     const lists = { current: { runner: {} as Record<string, unknown>, api: [] as unknown[] } };
     vi.stubGlobal("fetch", async (url: string) => {
-      const body = String(url) === "/api/funding-sources" ? sources : String(url).endsWith("/models") ? lists.current : {};
+      const body = String(url) === "/api/companies/c1/funding-sources" ? sources : String(url).endsWith("/models") ? lists.current : {};
       return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
     });
     render(<Decisions decisions={[modelChange()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
@@ -758,7 +758,7 @@ describe("model change cards (BOS-128)", () => {
     ];
     const runner = { opencode: { models: [{ value: "ollama-cloud/mistral-large-4", name: "Mistral Large 4" }, { value: "ollama-cloud/kimi-k3.1-pro", name: "ollama-cloud/kimi-k3.1-pro" }, { value: "openrouter/anthropic/claude-sonnet-4", name: "Sonnet via OpenRouter" }] } };
     vi.stubGlobal("fetch", async (url: string) => {
-      const body = String(url) === "/api/funding-sources" ? sources : String(url).endsWith("/models") ? { runner, api: [] } : {};
+      const body = String(url) === "/api/companies/c1/funding-sources" ? sources : String(url).endsWith("/models") ? { runner, api: [] } : {};
       return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
     });
     render(<Decisions decisions={[modelChange()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
@@ -769,9 +769,35 @@ describe("model change cards (BOS-128)", () => {
     expect(screen.getByLabelText("Model").getAttribute("list")).toBe(document.querySelector("datalist")!.id);
   });
 
+  it("lists only accounts this company can use on a model-change card (BOS-3586 review)", async () => {
+    const own = [
+      { id: "f1", name: "Own Claude", kind: "subscription", provider: "anthropic" },
+      { id: "f3", name: "Own Claude 2", kind: "subscription", provider: "anthropic" },
+    ];
+    const fetch = vi.fn(async (url: string) => {
+      if (String(url) === "/api/companies/c1/funding-sources") return new Response(JSON.stringify(own), { status: 200, headers: { "content-type": "application/json" } });
+      if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([...own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }]), { status: 200, headers: { "content-type": "application/json" } });
+      if (String(url).endsWith("/models")) return new Response(JSON.stringify({ runner: {}, api: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const card = modelChange({
+      context: {
+        type: "model_change",
+        before: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1", fundingSourceName: "Own Claude" },
+        proposed: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1", fundingSourceName: "Own Claude" },
+      },
+    });
+    render(<Decisions decisions={[card]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const select = (await screen.findByLabelText("Paid from")) as HTMLSelectElement;
+    expect([...select.options].map((o) => o.textContent)).toEqual(["Own Claude (Anthropic)", "Own Claude 2 (Anthropic)"]);
+    expect([...select.options].some((o) => o.textContent?.includes("Other Co"))).toBe(false);
+  });
+
   it("refuses an edited model the account can't serve before sending it (BOS-477)", async () => {
     const fetch = vi.fn(async (url: string) => {
-      if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([
+      if (String(url) === "/api/companies/c1/funding-sources") return new Response(JSON.stringify([
         { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
         { id: "f3", name: "Claude Max 2", kind: "subscription", provider: "anthropic" },
       ]), { status: 200, headers: { "content-type": "application/json" } });
