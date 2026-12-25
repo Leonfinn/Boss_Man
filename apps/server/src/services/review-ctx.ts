@@ -748,7 +748,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * to throw, or null when the failure is this branch's own (or the fault could not be raised): the caller sends it back as
    * before. A failure to judge never stops the send-back.
    */
-  async function holdForSharedFailure(ticketId: string, f: FailureKey & { source: FailureSource; jobId?: string }): Promise<ReviewHeldError | null> {
+  async function holdForSharedFailure(ticketId: string, f: FailureKey & { source: FailureSource; jobId?: string; signature?: string | null }): Promise<ReviewHeldError | null> {
     try {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return null;

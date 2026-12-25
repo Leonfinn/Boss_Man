@@ -25,6 +25,7 @@ import type { alertClearing } from "./alert-clearing.js";
 import { raiseDueGoalChecks } from "./goal-check.js";
 import { raiseHeldPortalCards } from "./feature-portal.js";
 import { record } from "./activity.js";
+import { planLiveNote, notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { agentWipHold, awaitingPlanApprovalSql, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, nothingToDoFor, readWipLimits, ticketIsBlocked, wasStarted, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { blockedHolds, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
 import { checkPriority } from "./check-gate.js";
@@ -238,9 +239,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
 
   async function withdraw(ids: string[]) {
     if (!ids.length) return;
-    await db.update(decisions).set({ status: "withdrawn", dedupeKey: null }).where(and(inArray(decisions.id, ids), eq(decisions.status, "open")));
+    const closed = await db.update(decisions).set({ status: "withdrawn", answeredAt: now(), dedupeKey: null }).where(and(inArray(decisions.id, ids), eq(decisions.status, "open"))).returning({ id: decisions.id, companyId: decisions.companyId });
     // Withdrawn without an answer: their notifications are read now (BOS-413).
     await db.update(notifications).set({ readAt: now() }).where(and(inArray(notifications.decisionId, ids), isNull(notifications.readAt)));
+    for (const c of closed) await notifyCeoPlansCardClosed(db, c.companyId, c.id, { how: "closed by Boss Man", detail: "the condition it was raised for no longer applies" });
   }
 
   /** Tells the company's CEO once, as a ticketless decision wake (one per raised card). */
@@ -1704,6 +1706,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     let raised = 0;
     for (const { ticket, agent } of rows) {
       const planAt = ticket.ceoPlanDeadline!;
+      // BOS-3953: the live note goes after the 300-character cut so a closed card the plan names is never cut off.
+      const planLive = await planLiveNote(db, ticket.companyId, ticket.ceoPlan);
       const row = await opts.alert({
         companyId: ticket.companyId,
         kind: "looks_stuck",
@@ -1711,7 +1715,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         duty: true,
         ticketId: ticket.id,
         about: ticket.assigneeAgentId ? [ticket.assigneeAgentId] : [],
-        question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed. The ticket is ${ticket.systemState.replace("_", " ")}${agent ? `, assigned to ${agent}` : ""}. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}`,
+        question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed. The ticket is ${ticket.systemState.replace("_", " ")}${agent ? `, assigned to ${agent}` : ""}. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
         options: [REASSIGN, "Got it"],
         recommended: "Got it",
         dedupeKey: `missed:${ticket.id}:plan:${planAt.getTime()}`,
@@ -1788,6 +1792,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const planAt = ticket.ceoPlanDeadline;
       if (planAt && planHoldsAlerts(ticket, t, limits.planGraceMs) && recent.length >= MISSED_NUDGES_PER_DAY) continue;
       if (planAt && t.getTime() >= planAt.getTime() + limits.planGraceMs && !ticket.ceoPlanAlertedAt && recent.length >= MISSED_NUDGES_PER_DAY) {
+        // BOS-3953: the live note goes after the 300-character cut so a closed card the plan names is never cut off.
+        const planLive = await planLiveNote(db, ticket.companyId, ticket.ceoPlan);
         const row = await opts.alert({
             companyId: ticket.companyId,
             kind: "looks_stuck",
@@ -1795,7 +1801,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             duty: true,
             ticketId: ticket.id,
             about: [agentId],
-            question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed with nothing moving. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}`,
+            question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed with nothing moving. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
             options: [REASSIGN, "Got it"],
             recommended: REASSIGN,
             dedupeKey: `missed:${ticket.id}:plan:${planAt.getTime()}`,
@@ -2593,10 +2599,12 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // BOS-3889: a priority ticket sent back for a clash keeps its place for up to 4 hours; past that (or once it is back in
       // the line, or gone for another reason) its pending mark ends here, before the left holds below are let go.
       if (!held) await step("end re-merge pending", () => endRemergePending(db, tellCeo, () => t), 0);
-      if (!held && opts.releaseUnblocked) await step("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t), 0);
+      // BOS-4573: a release can wait minutes on the runner's trial merge, past this step's time limit, so neither hold step is
+      // started again while its earlier run is still going.
+      if (!held && opts.releaseUnblocked) await step("release left overlap holds", alone("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t)), 0);
       // BOS-3884: finished work held before review waits in Review, not Blocked: one an older server parked in Blocked moves
       // there, and one whose hold lifted with no merge signal seen is released.
-      if (!held && opts.releaseUnblocked) await step("held before review", () => settleHeldBeforeReview(db, opts.releaseUnblocked!, () => t), { moved: 0, released: 0 });
+      if (!held && opts.releaseUnblocked) await step("held before review", alone("held before review", () => settleHeldBeforeReview(db, opts.releaseUnblocked!, () => t)), { moved: 0, released: 0 });
       // BOS-4470: once a project's runner can try a merge, today's same-files holds are tried again; the clean ones are released.
       if (!held && opts.releaseUnblocked && opts.trialRunners)
         await step("overlap re-test", alone("overlap re-test", () => retestOverlapHolds(db, { trial: opts.trialRunners!, release: opts.releaseUnblocked!, tellCeo, now: () => t })), { projects: 0, tested: 0, released: 0, stillHeld: 0, noAnswer: 0 });
