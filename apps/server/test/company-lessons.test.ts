@@ -1,17 +1,21 @@
 // BOS-3462: an owner-approved lesson can apply to every project in a company, so a new project doesn't
 // start with none. A company-wide lesson is kept once per company, under the same owner approval, cap and
 // edit/drop answers as a project lesson, and runs in another company never see it.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, desc, eq } from "drizzle-orm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, decisions, runners, tickets, wakes, wikiPages } from "../src/db/schema.js";
+import { issueRunToken } from "../src/mcp.js";
 import { COMPANY_LESSONS_SLUG, briefSlug, companyLessons, findBrief, lessonsFrom } from "../src/services/project-brief.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
+  await Promise.all((ctx?.clients ?? []).map((c) => c.close()));
   await ctx?.app.close();
   await ctx?.close();
   ctx = undefined;
@@ -20,6 +24,8 @@ afterEach(async () => {
 async function setup() {
   const { db, close } = await openPglite(undefined, { fresh: true });
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+  await built.app.listen({ host: "127.0.0.1", port: 0 });
+  const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -29,8 +35,19 @@ async function setup() {
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id })).json() as { id: string };
   const sendBack = (lesson: string, t = ticket) => req("POST", `/api/tickets/${t.id}/review`, { verdict: "changes_requested", summary: "Add tests.", lesson });
   const open = async (companyId = company.id) => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"))).orderBy(desc(decisions.createdAt));
-  const answer = (id: string, a: string, extra: Record<string, unknown> = {}) => req("POST", `/api/decisions/${id}/answer`, { answer: a, ...extra });
   const lessonDecision = async () => (await open())!.find((d) => (d.context as { type: string }).type === "lesson")!;
+  // Lesson cards are answered by the CEO through the decisions tool, which is the route a real CEO uses.
+  const clients: Client[] = [];
+  const mcp = async (agentId: string) => {
+    const token = await issueRunToken(db, { companyId: company.id, agentId, runId: randomUUID() });
+    const client = new Client({ name: "t", version: "0" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    clients.push(client);
+    return client;
+  };
+  const ceoClient = await mcp(ceo.id);
+  const ceoAnswer = async (id: string, a: string, extra: { note?: string; company?: boolean } = {}) =>
+    ceoClient.callTool({ name: "decisions", arguments: { action: "answer", id, answer: a, ...extra } as never });
   // A runner connected to the server, so a launch sends its run.start and the prompt a run actually receives can be read.
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
@@ -45,7 +62,7 @@ async function setup() {
     const start = sent.filter((c): c is Extract<RunnerCommand, { type: "run.start" }> => c.type === "run.start").at(-1)!;
     return start.prompt;
   };
-  return { ...built, db, close, req, company, ceo, worker, project, ticket, sendBack, open, answer, lessonDecision, sent, wakePromptFor };
+  return { ...built, db, close, req, company, ceo, worker, project, ticket, sendBack, open, ceoAnswer, lessonDecision, sent, wakePromptFor, clients };
 }
 
 const sendBackDecision = async () => (await ctx!.open())!.find((d) => (d.context as { type: string }).type === "lesson")!;
@@ -58,8 +75,11 @@ describe("company-wide lessons (BOS-3462)", () => {
     await c.sendBack("Run the migration check locally before approving.");
     const d = await sendBackDecision();
     expect(d!.question).toContain("Every project in this company");
-    const answered = await c.answer(d!.id, "Add", { company: true });
-    expect(answered.statusCode).toBe(200);
+    expect(d!.question).toContain("company: true");
+    // Answered from the CEO's own decisions tool, the route a real CEO uses.
+    const answered = await c.ceoAnswer(d!.id, "Add", { company: true, note: "Applies to every project." });
+    expect((answered as { isError?: boolean }).isError).not.toBe(true);
+    expect((answered as { content: Array<{ text: string }> }).content[0]!.text).toBe("Answered: Add.");
     // Stored once for the company, on its own lessons row, not in either project's brief.
     const feed = await c.db.select().from(activity);
     expect(feed.filter((a) => a.kind === "lesson_outcome").map((a) => a.summary)).toEqual([expect.stringContaining("every project: added")]);
@@ -82,7 +102,7 @@ describe("company-wide lessons (BOS-3462)", () => {
   it("a project created after the lesson was approved sees it in its first run's brief, with no owner step", async () => {
     const c = (ctx = await setup());
     await c.sendBack("Use the shared logger, not console.log.");
-    await c.answer((await sendBackDecision())!.id, "Add", { company: true });
+    await c.ceoAnswer((await sendBackDecision())!.id, "Add", { company: true });
     // A brand-new project with no brief page of its own, created after the approval.
     const later = ((await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Later project" })).json() as { id: string }).id;
     expect(await c.db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, briefSlug(later))))).toHaveLength(0);
@@ -97,7 +117,7 @@ describe("company-wide lessons (BOS-3462)", () => {
   it("a run in another company on the same server does not receive the lesson", async () => {
     const c = (ctx = await setup());
     await c.sendBack("Keep secrets out of logs.");
-    await c.answer((await sendBackDecision())!.id, "Add", { company: true });
+    await c.ceoAnswer((await sendBackDecision())!.id, "Add", { company: true });
     // A second company on the same server, with its own project and its own worker.
     const other = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
     const otherProject = ((await c.req("POST", `/api/companies/${other.company.id}/projects`, { name: "Other app" })).json() as { id: string }).id;
@@ -128,7 +148,7 @@ describe("company-wide lessons (BOS-3462)", () => {
     expect(row.companyLessons).toEqual([]);
     // A project lesson added after the change adds nothing company-wide.
     await c.sendBack("Adopt one thing at a time.");
-    await c.answer((await sendBackDecision())!.id, "Add");
+    await c.ceoAnswer((await sendBackDecision())!.id, "Add");
     expect(await companyLessons(c.db, c.company.id)).toEqual([]);
   });
 
@@ -144,13 +164,14 @@ describe("company-wide lessons (BOS-3462)", () => {
       .returning();
     await c.db.update(wikiPages).set({ companyLessons: Array.from({ length: 20 }, (_, i) => `Company ${i + 1}`) }).where(eq(wikiPages.id, seeded!.id));
     const d = await sendBackDecision();
-    await c.answer(d!.id, "Add", { company: true });
+    await c.ceoAnswer(d!.id, "Add", { company: true });
     // Full: the lesson waits for a "which line goes" card, and nothing is added.
     expect(await companyLessons(c.db, c.company.id)).toHaveLength(20);
     const replace = (await c.open())!.find((x) => (x.context as { type: string; company?: boolean }).type === "lesson_replace" && (x.context as { company?: boolean }).company);
     expect(replace).toBeDefined();
     expect(replace!.question).toContain("company-wide lessons are full (20)");
-    await c.answer(replace!.id, "Replace #2");
+    // The replace card is the CEO's too, and carries the company scope onto the answer.
+    await c.ceoAnswer(replace!.id, "Replace #2");
     const after = await companyLessons(c.db, c.company.id);
     expect(after).toContain("One line among many.");
     expect(after).not.toContain("Company 2");
@@ -161,11 +182,11 @@ describe("company-wide lessons (BOS-3462)", () => {
     const c = (ctx = await setup());
     await c.sendBack("Read from the environment.");
     const d1 = await sendBackDecision();
-    await c.answer(d1!.id, "Drop", { company: true });
+    await c.ceoAnswer(d1!.id, "Drop", { company: true });
     expect(await companyLessons(c.db, c.company.id)).toEqual([]);
     await c.sendBack("Read config from a file.");
     const d2 = await sendBackDecision();
-    await c.answer(d2!.id, "Edit", { company: true, note: "Read the config from the environment." });
+    await c.ceoAnswer(d2!.id, "Edit", { company: true, note: "Read the config from the environment." });
     expect(await companyLessons(c.db, c.company.id)).toEqual(["Read the config from the environment."]);
   });
 
@@ -176,29 +197,38 @@ describe("company-wide lessons (BOS-3462)", () => {
     // A tick saved by an earlier failed attempt leaves "company: true" on the card. The next answer is the
     // owner's scope whatever the card already says: with no tick, the lesson is a project one (BOS-3462 round 1).
     await c.db.update(decisions).set({ context: { ...(d!.context as object), company: true } }).where(eq(decisions.id, d!.id));
-    const added = await c.answer(d!.id, "Add");
-    expect(added.statusCode).toBe(200);
+    const added = await c.ceoAnswer(d!.id, "Add");
+    expect((added as { isError?: boolean }).isError).not.toBe(true);
     expect(await companyLessons(c.db, c.company.id)).toEqual([]);
     const [brief] = await c.db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, briefSlug(c.project.id))));
     expect(brief?.body ?? "").toContain("Use one small change per review.");
   });
 
-  it("no project page may take the company-lessons address, and the owner's wiki editor can set the list", async () => {
+  it("no one (agent or owner) may edit or move the company-lessons address as a wiki page", async () => {
     const c = (ctx = await setup());
-    // An agent write to the reserved slug is refused.
-    await expect(c.wiki.write(c.company.id, { slug: COMPANY_LESSONS_SLUG, title: "Hijack", body: "x", agentId: c.ceo.id, runId: null })).rejects.toThrow(/company-wide lessons|not a page/);
-    // The owner (no agentId) can save the list; the body and title stay the row's.
-    const r = await c.wiki.write(c.company.id, { slug: COMPANY_LESSONS_SLUG, title: "Company-wide lessons", body: "Owner-approved lessons that apply to every project in this company.", companyLessons: ["Owner typed this."], agentId: null, runId: null });
-    expect(r.page.companyLessons).toEqual(["Owner typed this."]);
-    expect(await companyLessons(c.db, c.company.id)).toEqual(["Owner typed this."]);
-    expect((await findBrief(c.db, c.company.id, c.project.id))?.companyLessons ?? await companyLessons(c.db, c.company.id)).toEqual(["Owner typed this."]);
-    // An agent may not edit the list.
-    await expect(c.wiki.write(c.company.id, { slug: COMPANY_LESSONS_SLUG, title: "Company-wide lessons", body: "", companyLessons: ["Agent added."], agentId: c.ceo.id, runId: null })).rejects.toThrow();
-    // An agent may not move the row away with a folder either: that would drop every company-wide lesson at once.
-    await expect(c.wiki.write(c.company.id, { slug: COMPANY_LESSONS_SLUG, folder: "Archive", title: "Company-wide lessons", body: "", agentId: c.ceo.id, runId: null })).rejects.toThrow(/company-wide lessons|not a page/);
+    await c.sendBack("Use one small change per review.");
+    await c.ceoAnswer((await sendBackDecision())!.id, "Add", { company: true });
+    expect(await companyLessons(c.db, c.company.id)).toEqual(["Use one small change per review."]);
+    // An agent write to the reserved slug is refused with the plain message.
+    await expect(c.wiki.write(c.company.id, { slug: COMPANY_LESSONS_SLUG, title: "Hijack", body: "x", agentId: c.ceo.id, runId: null })).rejects.toThrow(/isn't a wiki page you can edit/);
+    // The owner's wiki editor is refused too: an edit is never silently thrown away; lessons come from lesson cards.
+    await expect(c.wiki.write(c.company.id, { slug: COMPANY_LESSONS_SLUG, title: "Company-wide lessons", body: "Edited by the owner.", agentId: null, runId: null })).rejects.toThrow(/Lessons are set by answering a lesson card/);
+    // A write that tries to move the row away with a folder is refused as well: that would drop every company-wide lesson at once.
+    await expect(c.wiki.write(c.company.id, { slug: COMPANY_LESSONS_SLUG, folder: "Archive", title: "Company-wide lessons", body: "", agentId: c.ceo.id, runId: null })).rejects.toThrow(/isn't a wiki page you can edit/);
     const row = (await c.db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, COMPANY_LESSONS_SLUG))))[0]!;
     expect(row.folder).toBe("");
-    expect(await companyLessons(c.db, c.company.id)).toEqual(["Owner typed this."]);
+    expect(await companyLessons(c.db, c.company.id)).toEqual(["Use one small change per review."]);
     expect(await c.db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, "archive/company-lessons")))).toHaveLength(0);
+  });
+
+  it("revives a binned company-lessons row rather than losing the lesson", async () => {
+    const c = (ctx = await setup());
+    // A row with the reserved slug was deleted before it became reserved, so it sits in the 30-day bin.
+    await c.db.insert(wikiPages).values({ companyId: c.company.id, slug: COMPANY_LESSONS_SLUG, folder: "", title: "Company-wide lessons", body: "Owner-approved lessons that apply to every project in this company.", companyLessons: ["Earlier lesson."], deletedAt: new Date() });
+    await c.sendBack("Bring the row back.");
+    await c.ceoAnswer((await sendBackDecision())!.id, "Add", { company: true });
+    const [row] = await c.db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
+    expect(row!.deletedAt).toBeNull();
+    expect(await companyLessons(c.db, c.company.id)).toEqual(["Earlier lesson.", "Bring the row back."]);
   });
 });

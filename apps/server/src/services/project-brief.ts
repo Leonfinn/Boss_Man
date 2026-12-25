@@ -107,20 +107,30 @@ export async function companyLessons(db: Db, companyId: string) {
 }
 
 /**
- * Puts an owner-approved company-wide lesson on the company once, so every project sees it (BOS-3462). The 20
+ * Puts an approved company-wide lesson on the company once, so every project sees it (BOS-3462). The 20
  * cap is the caller's; `replaced` swaps out the line the owner chose to drop. Kept in the lessons row, not a
- * page, so two projects can't each hold a copy. Its own row, not a wiki revision: it is owner-set only.
+ * page, so two projects can't each hold a copy. Its own row, not a wiki revision: it is set only by a lesson card.
  */
 export async function writeCompanyLesson(db: Db, companyId: string, lesson: string, replaced?: string) {
   await serialiseWrite(async () => {
-    const row = await companyLessonsRow(db, companyId);
+    // Include a binned row (one deleted before this row was reserved): reuse and restore it rather than letting
+    // onConflictDoNothing lose the lesson while the feed says it was added (BOS-3462 review round 3).
+    const [row] = await db
+      .select({ id: wikiPages.id, deletedAt: wikiPages.deletedAt, lessons: sql<string | null>`${wikiPages.companyLessons}::text` })
+      .from(wikiPages)
+      .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
     if (!row) {
-      await db.insert(wikiPages).values({ companyId, slug: COMPANY_LESSONS_SLUG, folder: "", title: "Company-wide lessons", body: "Owner-approved lessons that apply to every project in this company.", companyLessons: addLessonToList([], lesson) }).onConflictDoNothing();
+      await db.insert(wikiPages).values({ companyId, slug: COMPANY_LESSONS_SLUG, folder: "", title: "Company-wide lessons", body: "Owner-approved lessons that apply to every project in this company.", companyLessons: addLessonToList([], lesson) });
       return;
     }
-    const before = row.companyLessons ?? [];
+    const before = parseLessonList(row.lessons);
     const after = addLessonToList(replaced ? removeLessonFromList(before, replaced) : before, lesson);
-    if (JSON.stringify(after) !== JSON.stringify(before)) await db.update(wikiPages).set({ companyLessons: after, updatedAt: new Date() }).where(eq(wikiPages.id, row.id));
+    if (row.deletedAt || JSON.stringify(after) !== JSON.stringify(before)) {
+      await db
+        .update(wikiPages)
+        .set({ companyLessons: after, ...(row.deletedAt ? { deletedAt: null, deletedByAgentId: null } : {}), updatedAt: new Date() })
+        .where(eq(wikiPages.id, row.id));
+    }
   });
 }
 

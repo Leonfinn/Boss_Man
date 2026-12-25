@@ -36,8 +36,8 @@ import type { Db } from "../db/client.js";
 import { activity, agentSkills, agents, companies, costEvents, decisions, projects, retros, reviewRequests, runs, settings, skillProposals, skills as skillsTable, ticketReviews, tickets, watchdogFlags, wikiPages, wikiRevisions, workflowChanges } from "../db/schema.js";
 import { record } from "./activity.js";
 import { checkPolicy, legacyMarks } from "./review-policy.js";
-import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, companyLessons, lessonsForCeo, lessonsFrom, lessonsPageRow, normalizeLesson, removeLessonLine } from "./project-brief.js";
-import { COMPANY_LESSONS_SLUG, serialiseWrite } from "./wiki.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, companyLessons, companyLessonsRow, lessonsForCeo, lessonsFrom, lessonsPageRow, normalizeLesson, removeLessonFromList, removeLessonLine } from "./project-brief.js";
+import { serialiseWrite } from "./wiki.js";
 import { hashFiles, skillChangeEntry, skillSide } from "./skill-files.js";
 import { skillMarkdown, skillName, type skillsService } from "./skills.js";
 import type { skillProposalsService } from "./skill-proposals.js";
@@ -538,7 +538,7 @@ export function retroService(
       });
       let decisionId: string | undefined;
       if (input.lever === "lesson") {
-        const question = `Add this lesson to ${plan.projectName}'s brief? "${plan.lesson}"\n\nIt came from a workflow retro, from tickets ${refs.join(", ")}. Expected: ${plain(input.expected)}\n\n${await lessonsForCeo(db, companyId, plan.projectId!)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note. Tick "Every project in this company" to keep it for every project in the company instead.`;
+        const question = `Add this lesson to ${plan.projectName}'s brief? "${plan.lesson}"\n\nIt came from a workflow retro, from tickets ${refs.join(", ")}. Expected: ${plain(input.expected)}\n\n${await lessonsForCeo(db, companyId, plan.projectId!)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note. Pass company: true when answering to keep it once for every project in this company ("Every project in this company"); otherwise it stays in this project's brief only.`;
         const [row] = await db
           .insert(decisions)
           .values({ companyId, kind: "question", question, options: [LESSON_ADD, LESSON_EDIT, LESSON_DROP], recommendedOption: LESSON_ADD, tier: approver, raisedByAgentId: agentId, dedupeKey: `lesson:${evidence[0]}:${plan.lesson}`, context: { type: "lesson", ticketId: evidence[0]!, projectId: plan.projectId!, projectName: plan.projectName!, lesson: plan.lesson! } })
@@ -1022,9 +1022,9 @@ export function retroService(
         if (company) {
           // A company-wide lesson is a list on the company's row, not page text; drop it there, under the same queue.
           await serialiseWrite(async () => {
-            const [row] = await db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
+            const row = await companyLessonsRow(db, c.companyId);
             if (!row) return;
-            await db.update(wikiPages).set({ companyLessons: row.companyLessons.filter((l) => l !== after.lesson), updatedAt: now() }).where(eq(wikiPages.id, row.id));
+            await db.update(wikiPages).set({ companyLessons: removeLessonFromList(row.companyLessons, after.lesson), updatedAt: now() }).where(eq(wikiPages.id, row.id));
           });
           return;
         }

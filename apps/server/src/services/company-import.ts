@@ -11,7 +11,7 @@ import { endpointProblem } from "./deploys.js";
 import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
 import { EXPORT_FORMAT } from "./company-export.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
-import { MAX_BODY, slugify } from "./wiki.js";
+import { COMPANY_LESSONS_SLUG, MAX_BODY, LESSON_MAX, LESSONS_CAP, companyLessonsWriteProblem, normalizeLesson, slugify } from "./wiki.js";
 import { cleanPath, LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, pointerUrl, skillName, SkillError, skillPointer, type SkillFile, type SkillPointer, type skillsService } from "./skills.js";
 import { sha256 } from "./skill-files.js";
 import { allowsPrivate, gitHostAddress, reachesStack, sendableAddress } from "./launcher.js";
@@ -106,7 +106,14 @@ const DeployTarget = z.object({
   secrets: z.array(Secret).max(100).default([]),
 });
 const PermissionRule = z.object({ name: z.string().trim().min(1).max(200), trigger: str(64).default("permission"), condition: z.record(z.string(), z.unknown()).default({}), outcome: z.enum(["allow", "ceo", "owner", "deny"]), position: z.number().int().min(0).max(100_000).default(0) });
-const WikiMeta = z.object({ slug: z.string().min(1).max(300), title: z.string().trim().min(1).max(300), folder: str(300).default(""), ticket: opt(100) });
+const WikiMeta = z.object({
+  slug: z.string().min(1).max(300),
+  title: z.string().trim().min(1).max(300),
+  folder: str(300).default(""),
+  ticket: opt(100),
+  /** BOS-3462: company-wide lessons in the reserved page's front matter, capped and one-line like a saved list. */
+  companyLessons: z.array(z.string()).max(LESSONS_CAP).optional(),
+});
 const Ticket = z.object({
   ref: z.string().min(1).max(100),
   /** Its number in the company's sequence, kept so references like HOL-12 still point at it. */
@@ -311,7 +318,11 @@ export function readPackage(zip: Uint8Array): Package {
         throw new ImportError(400, `${p}'s frontmatter isn't valid JSON.`);
       }
       if (m[2]!.length > MAX_BODY) throw new ImportError(400, `${p} is over ${MAX_BODY} characters.`);
-      return { ...parse(WikiMeta, meta, p), body: m[2]! };
+      const parsed = parse(WikiMeta, meta, p);
+      const problem = companyLessonsWriteProblem(parsed.companyLessons ?? []);
+      if (problem) throw new ImportError(400, `${p}: ${problem}`);
+      const companyLessons = (parsed.companyLessons ?? []).map(normalizeLesson).filter((x) => x.length > 0 && x.length <= LESSON_MAX);
+      return { ...parsed, ...(parsed.companyLessons ? { companyLessons } : {}), body: m[2]! };
     });
   const lines = (text("tickets.jsonl") ?? "").split("\n").filter((l) => l.trim());
   // Every bad line is reported together (up to 20 problems), not just the first.
@@ -885,7 +896,21 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     const pages = pkg.wiki.length + oldPages.length
       ? await tx
           .insert(wikiPages)
-          .values([...pkg.wiki, ...oldPages].map((w) => ({ companyId, slug: w.slug.split("/").map(slugify).join("/"), folder: w.folder, title: w.title, body: w.body, ticketId: (w.ticket && ticketId.get(w.ticket)) || null })))
+          .values(
+            [...pkg.wiki, ...oldPages].map((w) => {
+              const slug = w.slug.split("/").map(slugify).join("/");
+              return {
+                companyId,
+                slug,
+                folder: w.folder,
+                title: w.title,
+                body: w.body,
+                // BOS-3462: restore the company-wide lessons only on their reserved row, never on an arbitrary page.
+                ...(slug === COMPANY_LESSONS_SLUG && "companyLessons" in w && w.companyLessons ? { companyLessons: w.companyLessons } : {}),
+                ticketId: (w.ticket && ticketId.get(w.ticket)) || null,
+              };
+            }),
+          )
           .onConflictDoNothing()
           .returning({ id: wikiPages.id, title: wikiPages.title, body: wikiPages.body })
       : [];
