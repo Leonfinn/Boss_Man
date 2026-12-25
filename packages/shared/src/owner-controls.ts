@@ -290,7 +290,7 @@ export const OWNER_CONTROLS = {
     // DR-099 (BOS-4677): the shares between companies on a subscription's card.
     "Set shares", "Change shares", "Save shares", "Remove all shares"],
   // Every stored credential: adding one (the Claude token included), granting and rotating it.
-  Secrets: ["Revoke", "Rotate", "Delete", "Check with Claude", "Check", "Remove"],
+  Secrets: ["Revoke", "Rotate", "Delete", "Check with Claude", "Check", "Remove", "Save end date"],
   // The "What this shows" card's button when there is too little data (BOS-1937).
   Workflow: ["Show the last …", "Download CSV", "Retry"],
   // The Spend page (BOS-2194). Its period and split choices are built from lists, so only the CSV button is listed.
@@ -511,7 +511,7 @@ export const OWNER_FIELDS = {
     "Lend it to the others as the week goes by (recommended)", "Keep it until the reset",
   ],
   // "Add" is the kind of credential to add (Claude token, GitHub token, Other…). "Ends on" is the token's own end date (BOS-2825).
-  Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "Rotate: new value"],
+  Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "This secret expires", "The new value expires", "Rotate: new value"],
   Workflow: ["Show each agent"],
 } as const satisfies Partial<Record<OwnerScreen, readonly string[]>>;
 
