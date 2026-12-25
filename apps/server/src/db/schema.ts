@@ -713,6 +713,8 @@ export const decisions = pgTable("decisions", {
   options: jsonb("options").notNull().default([]),
   /** Required for every decision an agent raises (R20). */
   recommendedOption: text("recommended_option").notNull(),
+  /** BOS-3849: the one-line reason for the recommended answer (at most 160 characters), shown as "Why: …" under its button. Null = none saved; the card looks as before. */
+  recommendedWhy: text("recommended_why"),
   raisedByAgentId: uuid("raised_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
   tier: decisionTier("tier").notNull().default("owner"),
   /** With tier "ceo": the agent (a plan approver per the review policy) this is put to instead of the CEO; the CEO can still answer. */
@@ -725,23 +727,18 @@ export const decisions = pgTable("decisions", {
   context: jsonb("context").notNull().default({}),
   createdAt: createdAt(),
   answeredAt: timestamp("answered_at", { withTimezone: true }),
-  /** An owner action made this open card possibly out of date (BOS-123); the author is woken to confirm or withdraw it. */
+  /**
+   * Retired by BOS-3984: these eight columns belonged to the card re-check (BOS-123, BOS-1193) and no code reads or
+   * writes them. They stay because the release before this one still selects them, and an update can switch back to it
+   * (docs/10-migrations.md, expand/contract); a later migration can drop them.
+   */
   staleAt: timestamp("stale_at", { withTimezone: true }),
   staleReason: text("stale_reason"),
-  /**
-   * Where a flagged card is in its re-check (BOS-1193, DR-054): "author" (the agent that raised it has 30 minutes),
-   * "ceo" (the CEO has a further 30), or "lapsed" (neither confirmed it, so it is back with the owner and says so).
-   * Null when the card is not being re-checked. The card stays `open` throughout, so holds and answers keep working.
-   */
   recheckStage: text("recheck_stage"),
-  /** When the card entered its current re-check stage; the deadline for the stage counts from here. */
   recheckStageAt: timestamp("recheck_stage_at", { withTimezone: true }),
-  /** When the last re-check confirmed the card still holds; events older than this don't flag it again. */
   recheckedAt: timestamp("rechecked_at", { withTimezone: true }),
-  /** The agent that confirmed it, and the one line on what they checked (kept for the card's history, never on its face). */
   recheckedByAgentId: uuid("rechecked_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
   recheckNote: text("recheck_note"),
-  /** How many times a re-check confirmed this card; a card confirmed twice and flagged again within a day goes straight to the CEO. */
   recheckCount: integer("recheck_count").notNull().default(0),
   /**
    * BOS-2555: the answer was information the card asked the owner for (a log, a screenshot, a value), so its
@@ -938,6 +935,9 @@ export const runs = pgTable("runs", {
   outputTokens: bigint("output_tokens", { mode: "number" }),
   cachedReadTokens: bigint("cached_read_tokens", { mode: "number" }),
   cachedWriteTokens: bigint("cached_write_tokens", { mode: "number" }),
+  /** Peak anonymous resident memory over the run, in bytes (BOS-4036): the agent program itself and separately the programs it started. */
+  peakAgentMemoryBytes: bigint("peak_agent_memory_bytes", { mode: "number" }),
+  peakChildrenMemoryBytes: bigint("peak_children_memory_bytes", { mode: "number" }),
   /**
    * The cost sanity check made when the run ended (BOS-1866): its recorded cost against its own tokens at list price.
    * "ok", "out_of_band", or "skipped:<reason>" (no list price for the model, no cost recorded, ...); null = not checked.
@@ -1203,6 +1203,22 @@ export const providerQuotaReadings = pgTable(
 );
 
 /**
+ * The whole reading of a provider that reports this cycle's balance (BOS-4260, Ollama Cloud), stored with the
+ * row so every figure the card shows survives a cached read and a restart. Null figures stay null rather than
+ * becoming 0, and a real 0 stays 0.
+ */
+export type ProviderAccountReadingDetail = {
+  remainingMicros: number | null;
+  allowanceMicros: number | null;
+  spentMicros: number | null;
+  periodStart: string | null;
+  periodEnd: string | null;
+  purchasedMicros: number | null;
+  windowSpentMicros: number | null;
+  windowRequests: number | null;
+};
+
+/**
  * One read of a provider's own usage endpoint with the key from Secrets (BOS-3337), per funding source:
  * the newest row is the figure shown beside Boss Man's own count on the Funding card. The key is never
  * stored; only the provider's numbers are. Pruned after 30 days like Synthetic's readings.
@@ -1212,11 +1228,13 @@ export const providerUsageReadings = pgTable(
   {
     id: id(),
     fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
-    /** What the figure measures: "key" (one API key, all time) or "account" (whole account, all time). */
+    /** What the figure measures: "key" (one API key, all time) or "account" (whole account, all time or this cycle). */
     scope: text("scope").notNull(),
     usedMicros: bigint("used_micros", { mode: "number" }).notNull(),
     /** The key's spending limit, only when the provider reported one. */
     limitMicros: bigint("limit_micros", { mode: "number" }),
+    /** BOS-4260: the full account reading (period, purchased credit, 7-day usage) on an "account" balance row; null on older rows. */
+    detail: jsonb("detail").$type<ProviderAccountReadingDetail>(),
     /** When the reading was taken from the provider (not when it was read from this table). */
     takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
   },

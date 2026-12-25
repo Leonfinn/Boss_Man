@@ -1221,6 +1221,41 @@ report_docker_facts() { # dir
     # shellcheck disable=SC2086 # docker's own ids, one per line
     dkr inspect -f '{{.RestartCount}}' $ids
   fi
+  # BOS-4108: memory in use per container (one `docker stats --no-stream`), then each container's memory limit, log
+  # path, driver and configured size. Root makes the same reads the reporter makes (container_facts in host-report.sh),
+  # over every container on the host (one unfiltered listing, with state and labels, so network guards, helpers and
+  # containers outside Compose are included and a failed inspect still leaves the labels known).
+  # Root also stats the log file itself, which the reporter (the checkout's owner) may not open, and hands its size
+  # over as BOSSMAN_REPORT_LOG_SIZES: one "<id> <bytes>" line per container whose log has a file.
+  local fmt_c='{{.ID}}\t{{.Names}}\t{{.State}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.launcher") "-"}}\t{{or (.Label "com.bossman.install") "-"}}'
+  dkr ps -a --format "$fmt_c"
+  local c_lst
+  dk_read ps -a --format "$fmt_c"; c_lst=$DK_OUT
+  local -a cids=()
+  local seen_c="" ccid ccname
+  while IFS=$'\t' read -r ccid ccname _; do
+    [[ $ccid =~ ^[0-9a-f]+$ && ${#ccid} -ge 6 && ${#ccid} -le 64 ]] || continue
+    [[ $ccname =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
+    [[ " $seen_c " == *" $ccname "* ]] && continue
+    seen_c+=" $ccname"; cids+=("$ccid")
+  done < <(printf '%s\n' "$c_lst")
+  local state_dir="${STATE:-$dir}"
+  # Reset every tick, so log sizes from containers that are gone are never handed over as today's.
+  : >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
+  if ((${#cids[@]})); then
+    dkr stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}"
+    local inspect_fmt='{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "boss-man.stack"}}|{{index .Config.Labels "boss-man.launcher"}}|{{index .Config.Labels "com.bossman.install"}}'
+    local loginfo logpath logsize
+    for ccid in "${cids[@]}"; do
+      dkr inspect -f "$inspect_fmt" "$ccid"
+      dk_read inspect -f "$inspect_fmt" "$ccid"; loginfo=$DK_OUT
+      logpath="${loginfo%%|*}"
+      if [[ -n $logpath && $logpath != "<no value>" ]]; then
+        logsize="$(stat -c %s "$logpath" 2>/dev/null)" || logsize=""
+        [[ $logsize =~ ^[0-9]+$ ]] && printf '%s %s\n' "$ccid" "$logsize"
+      fi
+    done >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
+  fi
   # The ntfy add-on: its name, its networks and start time, its subscriber count, and whether a server shares a network.
   dkr ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'
   dk_read ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'; ncont=${DK_OUT%%$'\n'*} # the first line
@@ -1305,7 +1340,7 @@ report_env_block() {
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
       BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
       BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES \
-      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_PENPOT_CONFIGURED BOSSMAN_REPORT_BACKUPS; do
+      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_LOG_SIZES BOSSMAN_REPORT_PROJECT BOSSMAN_REPORT_STACK BOSSMAN_REPORT_PENPOT_CONFIGURED BOSSMAN_REPORT_BACKUPS; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
@@ -1620,6 +1655,20 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   # never the owner's) and hands it over, so the panel keeps the "hold" size when a release is held after a rollback.
   BOSSMAN_REPORT_HOLD_SIZE="$(stat -c %s "$STATE/hold" 2>/dev/null)" || BOSSMAN_REPORT_HOLD_SIZE=""
   [[ $BOSSMAN_REPORT_HOLD_SIZE =~ ^[0-9]{1,15}$ ]] || BOSSMAN_REPORT_HOLD_SIZE=""
+  # BOS-4108: the containers' log files' sizes root read from report_docker_facts (the reporter may not open them).
+  if [[ -r "$STATE/report-log-sizes.txt" ]]; then
+    # shellcheck disable=SC2034 # read by name in report_env_block
+    BOSSMAN_REPORT_LOG_SIZES="$(cat "$STATE/report-log-sizes.txt" 2>/dev/null)" || BOSSMAN_REPORT_LOG_SIZES=""
+  else
+    # shellcheck disable=SC2034 # read by name in report_env_block
+    BOSSMAN_REPORT_LOG_SIZES=""
+  fi
+  # BOS-4108: this install's live Compose project and stack, so the report labels only its own server/database/runners.
+  # shellcheck disable=SC2034 # read by name in report_env_block
+  BOSSMAN_REPORT_PROJECT="$(compose_project 2>/dev/null || true)"
+  # shellcheck disable=SC2034 # read by name in report_env_block
+  BOSSMAN_REPORT_STACK="${BOSSMAN_STACK:-$(env_file_value BOSSMAN_STACK)}"
+  BOSSMAN_REPORT_STACK="${BOSSMAN_REPORT_STACK//[\'\"]/}"
   # BOS-3347: root hands over the network guard's allow lines, but only for a checkout root owns: there the reporter runs as
   # `nobody` and cannot open a private .env, and only root could have put a link or another file at that path. An ordinary owner's
   # reporter runs as that owner and reads its own .env; a by-hand run is the file's reader already.

@@ -232,16 +232,10 @@ export type Decision = {
   question: string;
   options: string[];
   recommendedOption: string | null;
+  /** BOS-3849: the one-line reason for the recommended answer (at most 160 characters); shown as "Why: …" under its button. */
+  recommendedWhy?: string | null;
   tier: "ceo" | "owner";
   createdAt: string;
-  /** An owner action made this card possibly out of date; the raising agent is checking it (BOS-123). */
-  staleAt?: string | null;
-  staleReason?: string | null;
-  /** BOS-1193: set while the card is being re-checked but still shown (urgent, a live run, a merge card): who is checking it. */
-  /** BOS-1691: `hidden` when it is off the main list for the re-check (a line shows in its place); `backBy` is the latest it returns. */
-  rechecking?: { by: string; stage: "author" | "ceo"; backBy?: string; hidden?: boolean } | null;
-  /** BOS-1193: set when nobody re-checked the card in an hour; says plainly who failed to. */
-  notRechecked?: string | null;
   companyName: string;
   agentName: string | null;
   /** The agent a CEO-tier decision is put to instead of the CEO (review policy). */
@@ -392,8 +386,6 @@ export type Ticket = {
   ownerQuestion?: string | null;
   /** The open card behind `ownerQuestion`, so the Board's button opens that exact card. */
   ownerQuestionId?: string | null;
-  /** The agent re-checking a card this ticket waits on (BOS-1193); the board says so instead of asking the owner to answer. */
-  recheckingBy?: string | null;
   approvedBy?: string | null;
 };
 /** A reviewer's "Passed, hold merge" (BOS-808): why, what it waits on, and the line the badge shows. */
@@ -471,6 +463,29 @@ export type FundingStatus = {
     usedMicros: number;
     limitMicros: number | null;
     /** Seconds since the reading was taken from the provider. */
+    ageSeconds: number;
+  } | null;
+  /**
+   * A provider that reports this cycle's balance (Ollama Cloud, BOS-4260): its own figure for the plan's spending
+   * period and for Boss Man's 7-day window, read from the provider with the key the funding source holds. Null for
+   * other providers, no readable key, or no reading yet, so the card falls back to Boss Man's own estimate.
+   */
+  providerAccount?: {
+    /** What is left of the plan's included credits this period; null when unknown. */
+    remainingMicros: number | null;
+    /** The period's whole included allowance; null when unknown. */
+    allowanceMicros: number | null;
+    /** Spent of the included allowance this period (allowance − remaining); null when unknown. */
+    spentMicros: number | null;
+    periodStart: string | null;
+    periodEnd: string | null;
+    /** Remaining unexpired purchased (top-up) credits; null when not sent. */
+    purchasedMicros: number | null;
+    /** The account's own spend in the same 7 days as the card's chart; null when unknown. */
+    windowSpentMicros: number | null;
+    /** Requests the account recorded in that window; null when not sent. */
+    windowRequests: number | null;
+    /** Seconds since the figure was read from the provider. */
     ageSeconds: number;
   } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
@@ -588,6 +603,9 @@ export type RunRow = {
   outputTokens?: number | null;
   cachedReadTokens?: number | null;
   cachedWriteTokens?: number | null;
+  /** Peak anonymous resident memory over the run, in bytes (BOS-4036): agent program itself and programs it started. */
+  peakAgentMemoryBytes?: number | null;
+  peakChildrenMemoryBytes?: number | null;
   /** "subscription" or "api_credit": subscriptions show tokens, API credit shows money. */
   fundingKind?: string | null;
   /** The cost check's result (BOS-1866/3381): "skipped:no_list_price" means this run's money is not counted. */

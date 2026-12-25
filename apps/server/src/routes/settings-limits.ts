@@ -17,6 +17,7 @@ import type { checkDispatcher } from "../services/check-dispatcher.js";
 import type { mainCiService } from "../services/main-ci.js";
 import { MEMORY_MB_MAX, MEMORY_MB_MIN, THREADS_MAX, type CheckWorkersService } from "../services/check-workers.js";
 import { dataHealthService, type BackupsReport, type DockerDf } from "../services/data-health.js";
+import type { HostContainerReading } from "../services/host-facts.js";
 import type { OwnerRoutesLastDay } from "../services/owner-route-timing.js";
 import type { GithubWriteLimiter } from "../services/github-write-limiter.js";
 import { checkMachineStats } from "../services/check-machine-stats.js";
@@ -52,6 +53,10 @@ export function settingsLimitsRoutes(
     checkWorkers?: CheckWorkersService;
     /** BOS-2919: Docker's disk use as the host last reported it, for the server health box's Docker line. */
     dockerDf?: () => Promise<DockerDf | null>;
+    /** BOS-4108: per-container memory and log readings from the host's newest report, for the Server health memory-by-part list. */
+    containers?: () => Promise<HostContainerReading[]>;
+    /** BOS-4108: true on an image install, which has no host report yet, so the panel says memory is not measured there. */
+    imageInstall?: () => boolean;
     /** BOS-3623: each owner screen's typical and slowest load over the last day, for the server health box's screen table. */
     screenSpeed?: () => OwnerRoutesLastDay;
     /** BOS-4053: database backup folder sizes as the host last reported them, for the server health breakdown and alert. */
@@ -62,7 +67,7 @@ export function settingsLimitsRoutes(
     now?: () => Date;
   },
 ) {
-  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, backupsReport, screenSpeed, githubWrites, now } = deps;
+  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, containers, imageInstall, backupsReport, screenSpeed, githubWrites, now } = deps;
 
   /** What each risk tier means, in the server's own words, for the help next to every risk picker (R61). */
   // With ?companyId the reviewer and sign-off come from that company's review policy.
@@ -301,8 +306,8 @@ export function settingsLimitsRoutes(
     w.disconnect(id, WORKER_OFF_CLOSE, "worker removed");
     return { ok: true };
   });
-  // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use. BOS-4053: with database backup sizes. BOS-4241: with GitHub write counts.
-  const dataHealth = dataHealthService(db, { dockerDf, backupsReport, githubWrites, now, screenSpeed });
+  // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use. BOS-4053: with database backup sizes. BOS-4108: with per-container memory. BOS-4241: with GitHub write counts.
+  const dataHealth = dataHealthService(db, { dockerDf, containers, imageInstall, backupsReport, githubWrites, now, screenSpeed });
   owner.get("/api/data-health", async () => dataHealth.read());
   // BOS-2373: each machine's last 7 days of checks (read-only; its own block).
   owner.get("/api/settings/check-workers/stats", async (req) => checkMachineStats(db, new Date(), z.object({ companyId: Uuid.optional() }).parse(req.query).companyId));

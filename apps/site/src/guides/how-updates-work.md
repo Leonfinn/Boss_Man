@@ -31,11 +31,12 @@ A blue/green install keeps two copies of the server, called blue and green, and 
 
 **Server update.** On the image install and on a [blue/green install](#what-blue-green-means), the new version starts beside the old one, and the pages keep working while it goes in (about 5 minutes). Then comes a **15-minute trial**: Boss Man watches the new version and switches back to the old one by itself if anything fails. On a single-server install, Boss Man is unreachable for a minute or two while it restarts. Runners keep running, and reconnect by themselves.
 
-**Runner update.** Agents that are working are allowed to finish. New runs and checks wait until the runners have been swapped. Boss Man swaps each company's runner as soon as that company has nothing running.
+**Runner update.** Agents that are working are allowed to finish. New runs and checks wait until the runners have been swapped. Boss Man swaps each company's runner as soon as that company has nothing running. It also waits for a merge that is going into main: up to 5 minutes if its check has just passed, and up to 20 minutes if it is being pushed.
 
 - When a runner update follows a server update, Boss Man asks agents to finish up by itself, 10 minutes before the server's trial ends. A banner says so and ends with "Nothing for you to press."
 - To make it quicker, choose **Ask agents to wrap up** (see [Stopping work](/guides/stopping-work#ask-agents-to-wrap-up)).
 - If work is still going after 30 minutes, a card asks what to do. **Swap as soon as these finish** is the usual answer. If nobody answers, new work starts again 90 minutes after the update began, and the swap still happens once each company is idle.
+- To see how much time updates took, look at the table **Updates and held starts** in **Settings → Server and runner → Updates**. It covers the last 14 days.
 
 ## On an image install
 
@@ -46,7 +47,7 @@ Once a day, Boss Man checks whether a new release is out.
 1. When one is, you get one notification: "Boss Man 0.2.0 is available" (with the new version's number). It goes to your phone too if you tick **Also send it to my phone**.
 2. Open **Settings → Server and runner → Updates**. The line at the top names the new version and links its **Release notes**.
 3. Choose **Install 0.2.0**. Boss Man backs up the database, starts the new version beside the old one and switches over. The line shows each step, such as "Backing up the database". You can leave the page; it may blink once when the new version takes over.
-4. When it ends, the line says what happened: updated, or went back and why. Choose **Got it** to clear it.
+4. When it ends, the line says what happened: updated, or went back and why. It can also show a notice from the updater, such as "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." That notice goes away once the connection is back, or when you choose **Got it**.
 
 If the line says "This server was made before the Install button existed", this one update is started from the machine (download the new files and start them; the updater installs the release by itself): follow [Install a release by hand](/guides/install-a-release-by-hand). The version that update brings has the button, so you do this only once.
 
@@ -60,7 +61,7 @@ On an image install, the runners update with the release: a working runner moves
 2. If the update also changes the runners, the card offers **Deploy, then update runners after the trial**. Choose it, and Boss Man does both, in order.
 3. About once a week, update the runners for new Claude Code releases: on the Updates page, under **Other actions**, choose **Build and update runners**.
 
-Some changes cannot be applied from the web page, such as changes to how Boss Man is installed. For those, the card lists the steps to run on the machine under **What you'll need to do**.
+Some changes cannot be applied from the web page, such as changes to how Boss Man is installed. For those, the card lists the steps to run on the machine under **What you'll need to do**. The card stays open after the update and shows which steps are left. It closes by itself once the machine confirms them all.
 
 **Without the host deployer**, you update from the machine's command line with `scripts/deploy.sh` and `scripts/update-runner.sh`. The steps are in [Updating and backups](/guides/updates-and-backups).
 
