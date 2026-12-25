@@ -783,8 +783,8 @@ const VENDOR_OWNS_PATH: readonly RegExp[] = (() => {
 
 /**
  * The outside site R19d judges a step on, or null. As `outsideSite`, but a vendor's name on a real Boss Man path is a
- * Boss Man control's own wording, not a place (Dougal, round 2): "Open Settings → Server and runner → Checks and tick
- * "Wait for GitHub CI before merging"". "On GitHub, open Settings → …" stays GitHub's, however the step names it.
+ * Boss Man control's own wording, not a place (Dougal, round 2): "Open Settings → Server and runner → Limits and checks
+ * and tick "Wait for GitHub CI before merging"". "On GitHub, open Settings → …" stays GitHub's, however the step names it.
  */
 function quoteSite(prose: string, serverHost: string | null | undefined): string | null {
   const site = outsideSite(prose, serverHost);
