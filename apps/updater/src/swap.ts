@@ -12,7 +12,7 @@ import { imageRef } from "./pull.js";
 import type { Release } from "./schema.js";
 import { colourName, colourNetworks, colourSpec, frontAlias, LABEL_COLOUR, LABEL_DIGEST, LABEL_RELEASE, LIVE_ALIAS, migrateSpec, otherColour, type Colour, type SwapReady } from "./spec.js";
 
-export type Ready = { ok: boolean; role?: string; commit?: string };
+export type Ready = { ok: boolean; role?: string; commit?: string; standbyReason?: string | null };
 /** GET /api/ready of a name on the front network (a colour's own alias, or the live one). null = no answer. */
 export type Probe = (host: string) => Promise<Ready | null>;
 export type Clock = { now(): number; sleep(ms: number): Promise<void> };
@@ -25,8 +25,8 @@ export const httpProbe: Probe = (host) =>
       res.on("data", (c: Buffer) => chunks.push(c));
       res.on("end", () => {
         try {
-          const j = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { ok?: boolean; role?: string; commit?: string };
-          resolve({ ok: res.statusCode === 200 && j.ok === true, role: j.role, commit: j.commit });
+          const j = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { ok?: boolean; role?: string; commit?: string; standbyReason?: string | null };
+          resolve({ ok: res.statusCode === 200 && j.ok === true, role: j.role, commit: j.commit, standbyReason: j.standbyReason });
         } catch {
           resolve(null);
         }

@@ -45,6 +45,8 @@ export type WatchStatus = {
   downSince: string | null;
   pausedUntil: string | null;
   lastIncident: WatchIncident | null;
+  /** Present only while this copy is held on purpose, in plain words. */
+  heldOnPurpose?: string;
 };
 
 export type SyncedNtfyRoute = {
@@ -58,7 +60,15 @@ export type AlertRouteInput = {
   ntfy: { url: string; topic: string; token: string | null } | null;
 };
 
-export type ProxyProbeResult = { ok: true } | { ok: false; reason: string };
+export type ProxyProbeResult = { ok: true } | { ok: false; reason: string; held?: true };
+
+export const HELD_ON_PURPOSE_WORDS =
+  "This copy was moved away and is held on purpose: the watch does not restart it, send alerts or ping the heartbeat until the mark is cleared.";
+
+/** A moved-away copy (BOS-4041): standby with a reason. Standby without one is still a failure. */
+function isHeld(r: { ok?: unknown; role?: unknown; standbyReason?: unknown } | null): boolean {
+  return r?.ok === true && r.role === "standby" && typeof r.standbyReason === "string" && r.standbyReason !== "";
+}
 export type ProxyProbe = () => Promise<ProxyProbeResult>;
 
 export type HttpSendRequest = {
@@ -100,6 +110,7 @@ type PersistedWatchState = {
   lastIncident: WatchIncident | null;
   checkedAt: string | null;
   state: WatchStateName;
+  held: boolean;
 };
 
 const emptyWatchState = (): PersistedWatchState => ({
@@ -114,6 +125,7 @@ const emptyWatchState = (): PersistedWatchState => ({
   lastIncident: null,
   checkedAt: null,
   state: "degraded",
+  held: false,
 });
 
 /** BOS-4025 redaction patterns: strips bearer/basic headers, tokens, passwords, API keys, and URL credentials. */
@@ -193,15 +205,16 @@ export function resolveLiveColour(cols: Colours, front: string, recordedLive: Co
 /** Evaluates a /api/ready response body using BOS-4025's exact leader check. */
 export function checkReadyResponse(statusCode: number, bodyText: string): ProxyProbeResult {
   if (statusCode === 200) {
-    let parsed: { ok?: unknown; role?: unknown } | null = null;
+    let parsed: { ok?: unknown; role?: unknown; standbyReason?: unknown } | null = null;
     try {
-      parsed = JSON.parse(bodyText) as { ok?: unknown; role?: unknown };
+      parsed = JSON.parse(bodyText) as { ok?: unknown; role?: unknown; standbyReason?: unknown };
     } catch {
       return { ok: false, reason: "ready endpoint returned invalid JSON" };
     }
     const ok = parsed?.ok === true;
     const role = typeof parsed?.role === "string" ? parsed.role : "";
     if (ok && role === "leader") return { ok: true };
+    if (isHeld(parsed)) return { ok: false, held: true, reason: "this copy was moved away and is held on purpose" };
     if (ok && role === "standby") return { ok: false, reason: "server answered in standby mode instead of leader" };
     return { ok: false, reason: `ready endpoint returned ok=${ok ? "true" : String(parsed?.ok ?? "empty")} role=${role || "unknown"}` };
   }
@@ -330,6 +343,7 @@ export function createWatchman(deps: WatchDeps) {
         activeAttempts: typeof parsed.activeAttempts === "number" && parsed.activeAttempts >= 0 ? Math.trunc(parsed.activeAttempts) : 0,
         restarts: Array.isArray(parsed.restarts) ? parsed.restarts.filter((x): x is number => typeof x === "number" && Number.isFinite(x)) : [],
         state: parsed.state === "healthy" || parsed.state === "degraded" || parsed.state === "down" || parsed.state === "paused" ? parsed.state : "degraded",
+        held: parsed.held === true,
       };
     } catch {
       ws = emptyWatchState();
@@ -402,6 +416,7 @@ export function createWatchman(deps: WatchDeps) {
       downSince: ws.downSince,
       pausedUntil: null,
       lastIncident: ws.lastIncident ? { ...ws.lastIncident } : null,
+      ...(cfg.watch.enabled && ws.held ? { heldOnPurpose: HELD_ON_PURPOSE_WORDS } : {}),
     };
   }
 
@@ -546,24 +561,26 @@ export function createWatchman(deps: WatchDeps) {
     }
   }
 
-  async function waitProxyLeader(seconds: number): Promise<boolean> {
+  async function waitProxyLeader(seconds: number): Promise<"leader" | "held" | "timeout"> {
     const end = clock.now() + seconds * 1000;
     const pollMs = Math.max(1, cfg.swap.pollSeconds) * 1000;
     for (;;) {
       const r = await proxyProbe();
-      if (r.ok) return true;
-      if (clock.now() >= end) return false;
+      if (r.ok) return "leader";
+      if (r.held) return "held";
+      if (clock.now() >= end) return "timeout";
       await clock.sleep(Math.min(pollMs, Math.max(1, end - clock.now())));
     }
   }
 
-  async function promoteIfStandby(colour: Colour, containerName: string, seconds: number): Promise<"leader" | "promoted" | "wrong_colour_leading" | "timeout"> {
+  async function promoteIfStandby(colour: Colour, containerName: string, seconds: number): Promise<"leader" | "promoted" | "wrong_colour_leading" | "held" | "timeout"> {
     const end = clock.now() + seconds * 1000;
     const pollMs = Math.max(1, cfg.swap.pollSeconds) * 1000;
     const other = otherColour(colour);
     for (;;) {
       const r = await probe(frontAlias(colour));
       if (r?.ok && r.role === "leader") return "leader";
+      if (isHeld(r)) return "held";
       if (r?.ok && r.role === "standby") {
         const otherR = await probe(frontAlias(other));
         if (otherR?.ok && otherR.role === "leader") return "wrong_colour_leading";
@@ -576,7 +593,8 @@ export function createWatchman(deps: WatchDeps) {
     }
   }
 
-  type RecoveryResult = { standAside?: boolean; cause: string; action: string; recovered: boolean; timedOut?: boolean };
+  type RecoveryResult = { standAside?: boolean; held?: boolean; cause: string; action: string; recovered: boolean; timedOut?: boolean };
+  const HELD: RecoveryResult = { held: true, cause: "", action: "none", recovered: false };
 
   async function doRecovery(): Promise<RecoveryResult> {
     if (isStandingAside()) return { standAside: true, cause: "", action: "none", recovered: false };
@@ -593,7 +611,9 @@ export function createWatchman(deps: WatchDeps) {
         log(`Watch: ${proxyName} is not running; starting proxy.`);
         await docker.start(proxyName);
         await clock.sleep(Math.max(1, cfg.swap.pollSeconds) * 1000);
-        if ((await proxyProbe()).ok) return { cause, action, recovered: true };
+        const after = await proxyProbe();
+        if (after.ok) return { cause, action, recovered: true };
+        if (after.held) return HELD;
       }
 
       // 2. Resolve live server colour (even if exited)
@@ -610,12 +630,14 @@ export function createWatchman(deps: WatchDeps) {
         log(`Watch: ${liveName} is not running; starting ${liveName}.`);
         await docker.start(liveName);
         const promo = await promoteIfStandby(live, liveName, cfg.watch.recoveryWaitSeconds);
+        if (promo === "held") return HELD;
         if (promo === "wrong_colour_leading") {
           log(`Watch: ${liveName} is standby while ${other} is leader; refusing to promote a second leader.`);
           return { cause: "wrong_colour_leading", action, recovered: false };
         }
       } else {
         const liveReady = await probe(frontAlias(live));
+        if (isHeld(liveReady)) return HELD;
         if (liveReady?.ok && liveReady.role === "standby") {
           const otherReady = await probe(frontAlias(other));
           if (otherReady?.ok && otherReady.role === "leader") {
@@ -633,6 +655,7 @@ export function createWatchman(deps: WatchDeps) {
           await docker.stop(liveName, cfg.swap.stopGraceSeconds);
           await docker.start(liveName);
           const promo = await promoteIfStandby(live, liveName, cfg.watch.recoveryWaitSeconds);
+          if (promo === "held") return HELD;
           if (promo === "wrong_colour_leading") {
             log(`Watch: ${liveName} is standby while ${other} is leader; refusing to promote a second leader.`);
             return { cause: "wrong_colour_leading", action, recovered: false };
@@ -640,10 +663,9 @@ export function createWatchman(deps: WatchDeps) {
         }
       }
 
-      if (await waitProxyLeader(cfg.watch.recoveryWaitSeconds)) {
-        return { cause, action, recovered: true };
-      }
-      return { cause, action, recovered: false };
+      const waited = await waitProxyLeader(cfg.watch.recoveryWaitSeconds);
+      if (waited === "held") return HELD;
+      return { cause, action, recovered: waited === "leader" };
     } catch (e) {
       const msg = String((e as Error)?.message ?? e);
       const timedOut = /did not answer|timeout|timed out/i.test(msg);
@@ -660,6 +682,30 @@ export function createWatchman(deps: WatchDeps) {
     ws.activePaged = false;
     ws.activeEvidenceTaken = false;
     ws.activeRecoveryDone = false;
+  }
+
+  async function liveServerHeld(): Promise<boolean> {
+    const cols = await findColours(docker).catch(() => null);
+    const live = cols && resolveLiveColour(cols, cfg.swap.frontNetwork, state.get().live);
+    return !!live && isHeld(await probe(frontAlias(live)));
+  }
+
+  /** Held on purpose: no alert, no "back up" notice and no heartbeat; an open outage is dropped unreported. */
+  function holdOnPurpose(nowIso: string): WatchStatus {
+    if (!ws.held) log(`Watch: ${HELD_ON_PURPOSE_WORDS}`);
+    if (ws.activeId) ws.lastIncident = null;
+    resetOutage();
+    ws.held = true;
+    ws.checkedAt = nowIso;
+    ws.state = "healthy";
+    saveState();
+    return status();
+  }
+
+  function endHold() {
+    if (!ws.held) return;
+    ws.held = false;
+    log("Watch: this copy is no longer held on purpose; watching normally again.");
   }
 
   async function tick(): Promise<WatchStatus> {
@@ -679,6 +725,7 @@ export function createWatchman(deps: WatchDeps) {
       // 1. Probe proxy /api/ready (must answer ok: true and role: "leader").
       const probeRes = await proxyProbe();
       if (probeRes.ok) {
+        endHold();
         if (ws.activePaged) {
           log(`Watch: Boss Man is answering again (was down since ${ws.downSince ?? "unknown"}); sending recovery notice.`);
           const sent = await sendAlert(
@@ -708,6 +755,10 @@ export function createWatchman(deps: WatchDeps) {
         }
         return status();
       }
+
+      // Once held, a proxy that stops answering is no outage while the server itself still says it is held.
+      if (probeRes.held || (ws.held && (await liveServerHeld()))) return holdOnPurpose(nowIso);
+      endHold();
 
       // 2. Probe failed. Stand aside while the updater is booting, updating, switching colours or rolling back.
       if (isStandingAside()) {
@@ -798,6 +849,7 @@ export function createWatchman(deps: WatchDeps) {
 
       if (!ws.activeRecoveryDone && ws.activeAttempts < cfg.watch.maxAttempts && daily < cfg.watch.maxDaily) {
         const rec = await doRecovery();
+        if (rec.held) return holdOnPurpose(new Date(clock.now()).toISOString());
         if (rec.standAside) {
           ws.checkedAt = nowIso;
           ws.state = "degraded";
