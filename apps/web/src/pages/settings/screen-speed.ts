@@ -53,6 +53,7 @@ const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/companies/:id/brief": "The project brief",
   "/api/projects/:id/brief": "The project brief",
   "/api/projects/:id/github-watch": "A project's GitHub watch",
+  "/api/projects/:id/instruction-review": "A project's agent instruction files",
   "/api/projects/:id/cost-repair": "A project's cost correction",
   "/api/projects/:id/spend": "A project's spending",
   "/api/companies/:id/spend-report": "The spending report",
