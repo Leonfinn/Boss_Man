@@ -45,8 +45,10 @@ case "$*" in
     if [ -n "${FAKE_PULL_FAIL:-}" ]; then echo "Error response from daemon: pull access denied for registry.invalid/me/boss-man-server, repository does not exist or may require 'docker login'" >&2; exit 1; fi
     case "$*" in *"run --rm setup"*) [ -z "${FAKE_SETUP_FAIL:-}" ] || { echo "Error response from daemon: pull access denied"; exit 1; } ;; esac
     case "$*" in *" up -d"*) exit 0 ;; esac
-    if [ -e "$FAKE_DIR/key-made" ]; then echo "Kept master.key (already there; not changed)"; echo "Kept db_password (already there; not changed)"
-    else touch "$FAKE_DIR/key-made"; echo "Created master.key"; echo "Created db_password"; fi
+    if [ -e "$FAKE_DIR/key-made" ]; then echo "Kept master.key (already there; not changed)"; echo "Kept db_password (already there; not changed)"; echo "Kept setup.code (already there; not changed)"
+    else touch "$FAKE_DIR/key-made"; echo "Created master.key"; echo "Created db_password"; echo "Created setup.code"; fi
+    echo "One-time setup code: ABCD-EFGH-JKLM-NPQR"
+    echo "Enter this code when you create the owner account. If you already have an owner account, ignore it: it no longer works."
     echo "Setup is done. Two small keys were made, and you need a copy of both:"
     echo "  (umask 077; docker run --rm -v boss-man_config:/from/config:ro tar czf - -C /from . > boss-man-keys.tgz)" ;;
   "compose version") [ -z "${NO_COMPOSE:-}" ] || exit 1 ;;
@@ -106,6 +108,8 @@ logged "docker compose --env-file images.env -f docker-compose.images.yml up -d"
 logged "curl -fsS http://192.168.1.50:3200/api/health" || fail "health not probed on the host and port"
 [ "$(grep -c 'api/health' "$FAKE_LOG")" -ge 2 ] || fail "the wait loop did not retry"
 said "http://192.168.1.50:3200" || fail "the final message lacks the address"
+said "One-time setup code: ABCD-EFGH-JKLM-NPQR" || fail "the final message lacks the one-time setup code"
+said "WARNING:" && fail "a private RFC 1918 address triggered the public-host warning"
 said "did not check the signatures: cosign is not installed" || fail "a missing cosign was not said"
 said "boss-man-keys.tgz" || fail "the key copy command was not shown after the keys were made"
 logged "cosign" && fail "cosign called when it is not installed"
@@ -521,4 +525,47 @@ said "Apps → Configuration → Choose Pool" || fail "TrueNAS: no hint for Dock
 "$S" --help | grep -q 'TrueNAS' || fail "--help does not mention TrueNAS"
 # --help works with nothing installed and prints the options.
 "$S" --help | grep -q -- '--host' || fail "--help does not list --host"
+
+# 13. Public --host warning (BOS-4208): warn on public IPv4 or 0.0.0.0 with public hostname -I; silent on private, loopback, link-local, Tailscale.
+rm -rf "$D" "$T/key-made"
+run --host 203.0.113.10 || fail "a run with a public IPv4 failed"
+said "WARNING: 203.0.113.10 resolves to a public internet address (203.0.113.10)." || fail "no public-address warning for 203.0.113.10"
+said "plain HTTP on the internet" || fail "public-address warning does not explain plain HTTP risk"
+said "One-time setup code: ABCD-EFGH-JKLM-NPQR" || fail "public-host run did not print the setup code"
+for priv in 127.0.0.1 10.0.0.5 172.16.0.5 192.168.10.20 169.254.1.2 100.64.1.2 100.100.100.100; do
+  rm -rf "$D" "$T/key-made"
+  run --host "$priv" || fail "a run with private/Tailscale address $priv failed"
+  said "WARNING:" && fail "private/Tailscale address $priv triggered the public-host warning"
+done
+# 0.0.0.0 inspects hostname -I: warn when a public address is present, stay silent when only private addresses are present.
+cat >"$T/bin/hostname" <<'FAKE'
+#!/usr/bin/env bash
+echo "${FAKE_HOST_IPS:-192.168.1.20 172.17.0.1}"
+FAKE
+chmod +x "$T/bin/hostname"
+rm -rf "$D" "$T/key-made"
+FAKE_HOST_IPS="198.51.100.5 172.17.0.1" run --host 0.0.0.0 || fail "0.0.0.0 with public IP failed"
+said "WARNING: 0.0.0.0 resolves to a public internet address (198.51.100.5)." || fail "0.0.0.0 with public IP did not warn"
+rm -rf "$D" "$T/key-made"
+FAKE_HOST_IPS="192.168.1.20 172.17.0.1" run --host 0.0.0.0 || fail "0.0.0.0 with private IPs failed"
+said "WARNING:" && fail "0.0.0.0 with only private IPs triggered the public-host warning"
+rm -f "$T/bin/hostname"
+# A host name is looked up: a public answer warns, a private one does not.
+cat >"$T/bin/getent" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *public.example.com) echo "203.0.113.20 STREAM public.example.com" ;;
+  *home.example.com) echo "192.168.1.30 STREAM home.example.com" ;;
+  *) exit 2 ;;
+esac
+FAKE
+chmod +x "$T/bin/getent"
+rm -rf "$D" "$T/key-made"
+run --host public.example.com || fail "a host name with a public address failed"
+said "WARNING: public.example.com resolves to a public internet address (203.0.113.20)." || fail "a host name with a public address did not warn"
+rm -rf "$D" "$T/key-made"
+run --host home.example.com || fail "a host name with a private address failed"
+said "WARNING:" && fail "a host name with a private address triggered the public-host warning"
+rm -f "$T/bin/getent"
+
 echo "install-images-script.test.sh: ok"

@@ -166,7 +166,9 @@ Run these in the folder with the two files.
    docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
    ```
 
-   It writes the master key into a Docker volume called `config` and the database password into a second one called `db-secret` (in a project named `boss-man`, they are `boss-man_config` and `boss-man_db-secret`). The database container gets only `db-secret`, so it never sees the master key. **Back up both volumes.** Without `master.key`, the secrets Boss Man stores cannot be read again, and without the database password the server cannot reach its database.
+   It writes the master key and a **one-time setup code** into a Docker volume called `config` and the database password into a second one called `db-secret` (in a project named `boss-man`, they are `boss-man_config` and `boss-man_db-secret`). The database container gets only `db-secret`, so it never sees the master key. The `setup` step prints the one-time setup code (`One-time setup code: XXXX-XXXX-XXXX-XXXX`); you will enter it on the "Create owner account" page so nobody else who reaches the server can claim it first. Once your owner account exists, the setup code stops working. **Back up both volumes.** Without `master.key`, the secrets Boss Man stores cannot be read again, and without the database password the server cannot reach its database.
+
+   When you use `install-images.sh`, it repeats the one-time setup code right below the web address at the end of the install, and prints a warning if the address you chose is a public internet address (rather than a private network address, loopback, or Tailscale `100.64.0.0/10`) because plain HTTP exposes sign-in traffic on the internet.
 
 2. If Boss Man is on a server or NAS, do this step. By default Boss Man listens only on the machine itself (`127.0.0.1`), so another computer cannot open it. This adds `BOSSMAN_BIND=0.0.0.0` (the page on every address of the machine) and `BOSSMAN_INSECURE_COOKIES=1` (login over plain `http://` on your home network; without it, login needs HTTPS) to the end of `images.env`, with no text editor. Keep the port off the internet.
 
@@ -208,7 +210,13 @@ Run these in the folder with the two files.
    hostname -I
    ```
 
-   Open `http://<that address>:3100` in a browser, for example `http://192.168.1.20:3100`, and create the owner account.
+   Open `http://<that address>:3100` in a browser, for example `http://192.168.1.20:3100`, enter the one-time setup code printed by `setup` (or `install-images.sh`), and create the owner account. Once the owner account exists, the setup code stops working.
+
+   Can't find the code? Run the command of step 1 again in the folder with `images.env`. It prints the same code and replaces nothing:
+
+   ```
+   docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
+   ```
 
 Company data (workspaces, agent sessions) lives in Docker volumes created by Boss Man's launcher, not in a folder you choose. List them with `docker volume ls`.
 
@@ -216,7 +224,7 @@ Company data (workspaces, agent sessions) lives in Docker volumes created by Bos
 
 Nothing installs by itself: Boss Man tells you about a new release (docs/23, "How you are told about a new release") and you press **Install** in Settings → Server and runner → Updates. Take a release from Boss Man's own update screen: the updater checks the signed release, downloads every image of it by digest, backs up the database, switches the server over, watches it for 15 minutes (going back by itself if it fails), and then moves the rest of the release: it checks the new network guard, replaces the launcher once no run is starting (it waits up to 10 minutes; if a run is still starting it tries again later and says so on the screen), and removes the previous release's runner and guard images that no container uses any more. Runners that are working are not touched; each one moves to the new runner and guard when it next restarts, and until then keeps the guard it has, so nothing opens up. Your data and keys stay, because they are in volumes.
 
-You do not run `docker compose pull` or `up -d` for a release any more, and you must not put an older `images.env` back over a running install: compose would start the older updater, which then moves itself forward to the release it recorded (it takes the release it last finished as the truth), but it is cleaner to leave the files alone. Do not run `setup` again; it is only for the first install (running it again is harmless, it keeps what exists).
+You do not run `docker compose pull` or `up -d` for a release any more, and you must not put an older `images.env` back over a running install: compose would start the older updater, which then moves itself forward to the release it recorded (it takes the release it last finished as the truth), but it is cleaner to leave the files alone. You do not need `setup` again; it is only for the first install, or to print a lost setup code before the owner account exists (running it again is harmless, it keeps what exists).
 
 **The updater updates itself last, and repairs its own network connection.** The new updater checks that its container is on the updater's own Docker network, under the right names, as soon as it has taken over from the old one, at every later start, and every 5 minutes while it runs. If it is not, it reconnects itself; you do nothing. If a reconnect fails, the updater records one notice: "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." The notice never replaces a different problem already recorded, and it clears by itself once the connection is back. The Updates screen shows the notice too, even after the updater has updated itself and is idle, until the connection is back or you press **Got it**. The updater's log stays useful for diagnosis: `ensuring self-network failed` is a failed try, and `re-attached` means it is connected again.
 
@@ -436,6 +444,8 @@ What you need: TrueNAS SCALE 24.10 or newer, with a pool chosen for apps (Apps �
    ```
    docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
    ```
+
+   Note down the one-time setup code it prints: you type it when you make the owner account in the browser. Running the command again prints the same code.
 
 4. Make the file for the Apps screen. This writes it to `boss-man-app.yaml` (the first line is `name: ix-boss-man`), then prints it:
 

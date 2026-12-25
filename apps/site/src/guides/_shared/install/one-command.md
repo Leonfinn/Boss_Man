@@ -33,5 +33,5 @@ If you have [cosign](https://docs.sigstore.dev/cosign/installation/) installed, 
 The automatic install test runs this command on a clean x86 and a clean arm64 machine after each release. A person has not yet run it on a real machine (5 December 2026).
 
 :::worked
-The last lines say `Boss Man is running. Open http://<your address>:3100 in a browser and make the owner account.`
+The last lines say `Boss Man is running. Open http://<your address>:3100 in a browser and make the owner account.` On a first install, a line starting `One-time setup code:` follows it: note the code down, you type it in the next step.
 :::
