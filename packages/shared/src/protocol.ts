@@ -116,8 +116,8 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     /**
      * BOS-4618: on an OpenCode run, whether every token figure came from OpenCode's own session store (true: complete
      * except the one title call), or some came from the reply's last-call figure because the store read failed or a
-     * reopened session had no starting reading (false). Absent from older runners and other agents; the server then
-     * falls back to the runner's store-use history.
+     * reopened session had no starting reading, or the run was cut off before its last turn was counted (false).
+     * Absent from older runners and other agents; the server then falls back to the runner's store-use history.
      */
     storeCounted: z.boolean().optional(),
     /** Peak anonymous resident memory over the run, in bytes (BOS-4036): the agent program itself and separately the programs it started. Absent from an older runner or hosts without /proc. */
@@ -642,7 +642,11 @@ export const RUN_SETUP_REPEAT_MS = 30_000;
 export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run"] as const;
 /** BOS-4508: the runner counts OpenCode runs from OpenCode's own session store (BOS-4505), so the server tells runs after this from older last-call-only runs. */
 export const OPENCODE_STORE_USAGE_FEATURE = "opencode-store-usage";
-/** BOS-4618: the runner sends a per-run storeCounted mark on run.ended; an older runner sends none and the server falls back to the runner's store-use history. */
+/**
+ * BOS-4618: information only. The runner announces this to say it sends the optional per-run storeCounted mark on
+ * run.ended; servers act on the field's presence, so an older server ignores the unknown feature and an older runner
+ * announces no feature and no field.
+ */
 export const OPENCODE_STORE_PER_RUN_FEATURE = "opencode-store-per-run";
 /** BOS-3379: the server sends Google sign-ins, readings and Google runs only to a runner whose hello lists this. */
 export const ANTIGRAVITY_FEATURE = "antigravity";

@@ -245,6 +245,11 @@ for (const { name: engine, browser: b } of engines) {
           const got = await p.evaluate(read);
           expect(got.lineText).toContain("read low by more than the one title call");
           expect(got.lineText).toContain("fell back to the last model call");
+          expect(got.lineText).toContain("cut off before its last turn was counted");
+          expect(got.lineText).toContain("Their tokens and cost read low and");
+          // BOS-4618: a fallback-only week makes the Ollama headline a lower bound, not an exact figure.
+          expect(got.text).toContain("at least $8.90 spent (Boss Man counts low)");
+          expect(got.text).not.toContain("$8.90 spent through Boss Man on Ollama Cloud");
           expect(got.text).not.toContain("recorded only the last model call");
           expect(got.lineVisible).toBe(true);
           expect(got.inside).toBe(true);

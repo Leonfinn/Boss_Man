@@ -1,7 +1,7 @@
 // BOS-4505: an OpenCode run's tokens are counted from OpenCode's own session store after each turn, not from the prompt
 // reply, which on 1.x carries only the turn's last model call (BOS-3540). The fake adapter keeps a store like OpenCode's
 // and answers every prompt with the last call's figure only, as 1.19.3 does.
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,13 @@ function setup(dataHome = mkdtempSync(path.join(tmpdir(), "bm-store-tokens-"))) 
     mcpUrl: "http://127.0.0.1:9/mcp",
     baseEnv: { PATH: process.env.PATH, XDG_DATA_HOME: dataHome },
     adapterBins: { opencode: fake, codex: fake },
-    resolveEnv: async (runId: string) => ({ TURNS: process.env[`TURNS_${runId}`] ?? "[]", NO_STORE: process.env[`NO_STORE_${runId}`] ?? "", NEW_SESSION_ID: process.env[`NEW_SESSION_${runId}`] ?? "ses_fake1" }),
+    resolveEnv: async (runId: string) => ({
+      TURNS: process.env[`TURNS_${runId}`] ?? "[]",
+      NO_STORE: process.env[`NO_STORE_${runId}`] ?? "",
+      NEW_SESSION_ID: process.env[`NEW_SESSION_${runId}`] ?? "ses_fake1",
+      PROMPT_STARTED: process.env[`PROMPT_STARTED_${runId}`] ?? "",
+      REFUSE_SESSION_NEW: process.env[`REFUSE_SESSION_${runId}`] ?? "",
+    }),
     log: (m) => logs.push(m),
     emit: (e) => {
       events.push(e);
@@ -35,18 +41,50 @@ function setup(dataHome = mkdtempSync(path.join(tmpdir(), "bm-store-tokens-"))) 
   return { manager, events, waiting, logs, dataHome, onStarted };
 }
 
-async function run(s: ReturnType<typeof setup>, runId: string, turns: Turn[], opts: { resume?: boolean; kind?: "opencode" | "codex"; noStore?: boolean; session?: string } = {}) {
+type RunOpts = { resume?: boolean; kind?: "opencode" | "codex"; noStore?: boolean; session?: string; promptStarted?: string; refuseSession?: boolean };
+
+function begin(s: ReturnType<typeof setup>, runId: string, turns: Turn[], opts: RunOpts = {}) {
   process.env[`TURNS_${runId}`] = JSON.stringify(turns);
   process.env[`NO_STORE_${runId}`] = opts.noStore ? "1" : "";
   process.env[`NEW_SESSION_${runId}`] = opts.session ?? "ses_fake1";
-  const ended = new Promise<void>((r) => s.waiting.set(runId, r));
+  process.env[`PROMPT_STARTED_${runId}`] = opts.promptStarted ?? "";
+  process.env[`REFUSE_SESSION_${runId}`] = opts.refuseSession ? "1" : "";
+  const ended = new Promise<Extract<RunnerEvent, { type: "run.ended" }>>((resolve) => {
+    s.waiting.set(runId, () => resolve(s.events.find((e): e is Extract<RunnerEvent, { type: "run.ended" }> => e.type === "run.ended" && e.runId === runId)!));
+  });
   s.manager.handle({
     type: "run.start", runId, agentId: "a1", agentKind: opts.kind ?? "opencode", model: null, fundingSourceId: "fs-1",
     cwd: mkdtempSync(path.join(tmpdir(), "bm-store-tokens-ws-")), prompt: "hi", mcpToken: "t",
     ...(opts.resume ? { resumeSessionId: opts.session ?? "ses_fake1" } : {}),
   } as never);
-  await ended;
-  return s.events.find((e): e is Extract<RunnerEvent, { type: "run.ended" }> => e.type === "run.ended" && e.runId === runId)!;
+  return ended;
+}
+
+async function run(s: ReturnType<typeof setup>, runId: string, turns: Turn[], opts: RunOpts = {}) {
+  return begin(s, runId, turns, opts);
+}
+
+const waitForFile = async (file: string, ms = 15_000) => {
+  const end = Date.now() + ms;
+  while (!existsSync(file)) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${file}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+
+/** Grows a session row in the store the way a turn's model calls do while the prompt is still in flight. */
+function growStore(dataHome: string, row: { id: string; input?: number; output?: number; reasoning?: number; cacheRead?: number; cacheWrite?: number }) {
+  const dir = path.join(dataHome, "opencode");
+  mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(path.join(dir, "opencode.db"));
+  try {
+    db.exec("create table if not exists session (id text primary key, parent_id text, tokens_input integer not null default 0, tokens_output integer not null default 0, tokens_reasoning integer not null default 0, tokens_cache_read integer not null default 0, tokens_cache_write integer not null default 0)");
+    db.prepare("insert or ignore into session (id, parent_id) values (?, ?)").run(row.id, null);
+    db.prepare("update session set tokens_input = tokens_input + ?, tokens_output = tokens_output + ?, tokens_reasoning = tokens_reasoning + ?, tokens_cache_read = tokens_cache_read + ?, tokens_cache_write = tokens_cache_write + ? where id = ?")
+      .run(row.input ?? 0, row.output ?? 0, row.reasoning ?? 0, row.cacheRead ?? 0, row.cacheWrite ?? 0, row.id);
+  } finally {
+    db.close();
+  }
 }
 
 describe("OpenCode run tokens come from its store (BOS-4505)", () => {
@@ -133,6 +171,47 @@ describe("OpenCode run tokens come from its store (BOS-4505)", () => {
     expect(ended.usage).toEqual({ inputTokens: 80, outputTokens: 9, cachedReadTokens: 0, cachedWriteTokens: 0 });
     expect(ended.storeCounted).toBe(false);
     expect(s.logs.join("\n")).toMatch(/couldn't read the session's tokens from OpenCode's store/);
+  }, 60_000);
+
+  it("marks a run killed mid-turn as not store-counted, since that turn's tokens were never read", async () => {
+    const s = setup();
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-store-midkill-"));
+    const started = path.join(dir, "prompt-started");
+    const gate = path.join(dir, "never");
+    const endedP = begin(s, "r1", [{ waitFor: gate }], { promptStarted: started });
+    await waitForFile(started);
+    // The turn's model calls are already in the store when the agent process dies.
+    growStore(s.dataHome, { id: "ses_fake1", input: 5000, output: 500 });
+    const pgid = [...s.manager.runGroups().entries()].find(([, id]) => id === "r1")?.[0];
+    process.kill(-pgid!, "SIGKILL");
+    const ended = await endedP;
+    s.manager.shutdown();
+    expect(ended.usage).toBeUndefined();
+    expect(ended.storeCounted).toBe(false);
+  }, 60_000);
+
+  it("marks a run stopped for memory mid-turn as not store-counted", async () => {
+    const s = setup();
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-store-midmem-"));
+    const started = path.join(dir, "prompt-started");
+    const gate = path.join(dir, "never");
+    const endedP = begin(s, "r1", [{ waitFor: gate }], { promptStarted: started });
+    await waitForFile(started);
+    growStore(s.dataHome, { id: "ses_fake1", input: 5000, output: 500 });
+    expect(s.manager.stopForMemory("r1", "the run's memory limit was reached")).toBe(true);
+    const ended = await endedP;
+    s.manager.shutdown();
+    expect(ended.error).toContain("memory limit");
+    expect(ended.usage).toBeUndefined();
+    expect(ended.storeCounted).toBe(false);
+  }, 60_000);
+
+  it("does not mark a run as reading low when session/new is refused and no prompt was sent", async () => {
+    const s = setup();
+    const ended = await run(s, "r1", [], { refuseSession: true });
+    s.manager.shutdown();
+    expect(ended.error).toMatch(/refused/);
+    expect(ended.storeCounted).not.toBe(false);
   }, 60_000);
 
   it("refuses a store that is a link, and counts the reply's figure instead", async () => {

@@ -645,7 +645,15 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     async endRun(runId: string, outcome: string, at: Date = new Date(), how: { interrupted?: boolean } = {}): Promise<boolean> {
       const [run] = await db.select().from(runs).where(and(eq(runs.id, runId), isNull(runs.endedAt)));
       if (!run) return false;
-      const ended = await db.transaction(async (tx) => markEnded(tx, runId, at, outcome));
+      // BOS-4618: an OpenCode run the server ends after its session opened carries no runner mark, and its store was
+      // not read for the turn still open, so mark it not store-counted instead of letting the runner's history file it
+      // under the title-call note. A run that never started made no model call and keeps the history fallback.
+      let storeCounted: boolean | undefined;
+      if (run.agentId && run.acpSessionId) {
+        const [agent] = await db.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, run.agentId));
+        if (agent?.agentKind === "opencode") storeCounted = false;
+      }
+      const ended = await db.transaction(async (tx) => markEnded(tx, runId, at, outcome, undefined, storeCounted));
       // Ended by someone else since the read above (BOS-4404): their end already ran the hooks.
       if (!ended) return false;
       await recordRunChangeAfterEnd(db, runId);

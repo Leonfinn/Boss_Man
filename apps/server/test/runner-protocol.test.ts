@@ -116,6 +116,27 @@ describe("runner protocol (R31)", () => {
     ws.close();
   });
 
+  it("marks a started OpenCode run the server ends as not store-counted, leaving a never-started run and other agents unmarked (BOS-4618)", async () => {
+    const [ocAgent] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Ollie", role: "worker", agentKind: "opencode" }).returning();
+    const [clAgent] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Claude", role: "worker", agentKind: "claude" }).returning();
+    const started = randomUUID();
+    const never = randomUUID();
+    const other = randomUUID();
+    await ctx.db.insert(runs).values([
+      { id: started, companyId: ctx.companyId, agentId: ocAgent!.id, acpSessionId: "ses-started", fundingSourceId: ctx.fundingId, startedAt: new Date() },
+      { id: never, companyId: ctx.companyId, agentId: ocAgent!.id, fundingSourceId: ctx.fundingId, startedAt: new Date() },
+      { id: other, companyId: ctx.companyId, agentId: clAgent!.id, acpSessionId: "ses-other", fundingSourceId: ctx.fundingId, startedAt: new Date() },
+    ]);
+    await ctx.built.runners.endRun(started, "lost: runner offline", new Date(), { interrupted: true });
+    await ctx.built.runners.endRun(never, "lost: never started", new Date());
+    await ctx.built.runners.endRun(other, "lost: runner offline", new Date(), { interrupted: true });
+    const rows = await waitFor(
+      () => ctx.db.select().from(runs).where(inArray(runs.id, [started, never, other])),
+      (r) => r.length === 3 && r.every((x) => x.endedAt != null),
+    );
+    expect(Object.fromEntries(rows.map((r) => [r.id, r.opencodeStoreCounted]))).toEqual({ [started]: false, [never]: null, [other]: null });
+  });
+
   it("updates the harness versions when a later message re-sends them, without a restart (BOS-3995)", async () => {
     const { conn } = runner();
     conn.start();

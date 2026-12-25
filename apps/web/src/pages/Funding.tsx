@@ -1430,7 +1430,7 @@ function CreditHeadline({ credit }: { credit: NonNullable<FundingStatus["credit"
  */
 function OllamaAccount({ s }: { s: FundingStatus }) {
   const a = s.providerAccount;
-  const lowReads = !!s.incompleteSince;
+  const lowReads = !!(s.incompleteSince || s.fallbackLowSince);
   const weekMicros = s.daily.reduce((n, d) => n + d.costMicros, 0);
   const usageLink = (
     <a href="https://ollama.com/settings/usage" target="_blank" rel="noreferrer">
@@ -1667,9 +1667,9 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
         <span className="muted" style={{ fontSize: 12 }}>
           Some OpenCode 1.x runs {lowRange(s.fallbackLowSince, s.fallbackLowUntil)} read low by more than the one title
           call: OpenCode's session store couldn't be read, or a reopened session had no starting reading, so they fell
-          back to the last model call for some of their work. Their tokens and cost read lower still and can't be
-          corrected after the fact. A runner built with OpenCode 2.x counts every call, title call included; this note
-          stays only while such runs remain in the week shown.
+          back to the last model call for some of their work, or the run was cut off before its last turn was counted.
+          Their tokens and cost read low and can't be corrected after the fact. A runner built with OpenCode 2.x counts
+          every call, title call included; this note stays only while such runs remain in the week shown.
         </span>
       )}
       {s.titleCallLowSince && (

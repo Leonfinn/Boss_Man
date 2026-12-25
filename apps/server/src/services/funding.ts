@@ -1016,7 +1016,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         titleCallLowSince: low.titleCallLowSince,
         /** BOS-4508: the latest complete store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
         titleCallLowUntil: low.titleCallLowUntil,
-        /** BOS-4618: the earliest OpenCode 1.x run that fell back to the reply's last-call figure because the store read failed or a reopened session had no starting reading; it read low by more than the title call. */
+        /** BOS-4618: the earliest OpenCode 1.x run that read low by more than the title call: the store read failed, a reopened session had no starting reading, or the run was cut off before its last turn was counted. */
         fallbackLowSince: low.fallbackLowSince,
         /** BOS-4618: the latest such fallback run in the window, so its note can bound itself to its runs. */
         fallbackLowUntil: low.fallbackLowUntil,
@@ -1073,7 +1073,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      *  - `titleCallLowSince`/`titleCallLowUntil`: 1.x (or unknown) runs counted completely from the store (BOS-4505),
      *    which hold every call except the one small title call OpenCode makes for each new session;
      *  - `fallbackLowSince`/`fallbackLowUntil`: BOS-4618 1.x runs on a store-counting runner whose store read failed or
-     *    had no starting reading, so they fell back to the reply's last-call figure and read low by more than the title call.
+     *    had no starting reading, so they fell back to the reply's last-call figure, or that were cut off before their
+     *    last turn was counted; they read low by more than the title call.
      * 2.x runs count every call and are never flagged. Each run's per-run `storeCounted` mark decides; an older runner
      * that sent no mark falls back to its store-use history at the run's start.
      */
@@ -1125,8 +1126,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       for (const r of rows) {
         const h = await historyOf(r.runnerId);
         if (majorAt(h.versions, r.startedAt) >= 2) continue;
-        // BOS-4618: a runner that sends the per-run mark decides (false = fell back to the last-call figure);
-        // an older runner sent none, so fall back to whether it was counting from the store when the run started.
+        // BOS-4618: a runner that sends the per-run mark decides (false = fell back to the last-call figure or was cut
+        // off before its last turn was counted); an older runner sent none, so fall back to whether it was counting from
+        // the store when the run started.
         if (r.storeCounted === false) {
           fallbackLowSince ??= r.startedAt;
           fallbackLowUntil = r.startedAt;

@@ -152,6 +152,32 @@ describe("Ollama card: ollama.com's own figure (BOS-4260)", () => {
     expect(text).not.toContain("$56.77");
   });
 
+  it("with a fallback-only week, the estimate says it reads low and is a lower bound (BOS-4618)", () => {
+    const text = textOf(renderToStaticMarkup(<SourceCard s={status({ ...withAccount, fallbackLowSince: "2026-12-08T09:00:00Z" })} />));
+    expect(text).toContain("Boss Man counts its own runs at $1.46 in the last 7 days");
+    expect(text).toContain("reads low while OpenCode 1.x is in use");
+    expect(text).toContain("at least $1.46");
+  });
+
+  it("with an API-credit source, no reading and only fallback runs, shows 'at least' spent and no credit balance (BOS-4618)", () => {
+    const text = textOf(
+      renderToStaticMarkup(
+        <SourceCard
+          s={status({
+            providerAccount: null,
+            credit: bossCredit,
+            fallbackLowSince: "2026-12-08T09:00:00Z",
+            source: { id: "s2", name: "Ollama credits", kind: "api_credit", provider: "ollama", monthlyGrantMicros: null },
+          })}
+        />,
+      ),
+    );
+    expect(text).toContain("at least $1.46 spent (Boss Man counts low)");
+    expect(text).toContain("Boss Man counts low while OpenCode 1.x is in use");
+    expect(text).not.toContain("left");
+    expect(text).not.toContain("$56.77");
+  });
+
   it("does not claim a figure is above when the reading has no headline", () => {
     const text = textOf(
       renderToStaticMarkup(
@@ -252,6 +278,7 @@ const devices = [
 
 const scenes = [
   { name: "subscription", s: status({ ...withAccount, incompleteSince: "2026-12-08T09:00:00Z", totalSpentMicros: 50_000_000 }), headline: "$56.77 of $60.00 left" },
+  { name: "fallback", s: status({ ...withAccount, fallbackLowSince: "2026-12-08T09:00:00Z", totalSpentMicros: 50_000_000 }), headline: "$56.77 of $60.00 left", atLeast: true },
   {
     name: "api-credit",
     s: status({ ...usedUpAccount, credit: bossCredit, source: { id: "s2", name: "Ollama credits", kind: "api_credit", provider: "ollama", monthlyGrantMicros: null } }),
@@ -288,6 +315,7 @@ for (const { name: engine, browser: b } of engines) {
             expect(got.inside).toBe(true);
             expect(got.overflow).toBeLessThanOrEqual(1);
             if (scene.estimate !== false) expect(got.text).toContain("Boss Man counts its own runs at $1.46");
+            if ("atLeast" in scene && scene.atLeast) expect(got.text).toContain("at least $1.46");
             const path = await shotPath(`${engine}-${d.name}${scene.name === "subscription" ? "" : `-${scene.name}`}`);
             if (path) await p.screenshot({ path, fullPage: true });
           }

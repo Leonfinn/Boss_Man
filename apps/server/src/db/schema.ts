@@ -946,7 +946,8 @@ export const runs = pgTable("runs", {
   /**
    * BOS-4618: per-run OpenCode store-counted mark from run.ended. True when every token figure came from OpenCode's
    * own session store (complete except the one title call), false when a turn fell back to the reply's last-call figure
-   * (store read failed or a reopened session had no starting reading), null when the runner sent none (older runner).
+   * (store read failed or a reopened session had no starting reading), or the run was cut off before its last turn was
+   * counted (agent died, memory stop, restart, or the server ended it), null when the runner sent none (older runner).
    */
   opencodeStoreCounted: boolean("opencode_store_counted"),
   /**
