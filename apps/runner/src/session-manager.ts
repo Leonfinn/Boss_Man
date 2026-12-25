@@ -180,37 +180,120 @@ export function traceToolFields(rawInput: unknown, rawText: string, title: strin
 
 /** How many characters of one reasoning streak are coalesced into a run.update before flushing (BOS-4755). */
 export const REASONING_FLUSH_CHARS = 500;
+/** BOS-4755: while a streak is past its cap, keep the run's last-event clock fresh with an empty marker at most this often. */
+export const REASONING_MARKER_MS = 60_000;
+
+const SECRET_ASSIGNMENT = /^[ \t]*[A-Za-z0-9_.-]*(?:password|passwd|secret|token|key|api[_-]?key|apikey|auth[_-]?token)[A-Za-z0-9_.-]*\s*[:=]/i;
+const SECRET_QUOTED_KEY = /"(?:password|passwd|secret|token|api[_-]?key|apikey|authorization|cookie)"\s*:/i;
+const SECRET_LINE_REST = /\b(?:cookie\s*[:=]|failed query:|bm_session=)/i;
+
+/**
+ * BOS-4755: where the current raw reasoning can safely be split for redaction. Anything that may still
+ * grow into a secret (a trailing token, the word after Bearer/Basic, an open PEM block, or a sensitive
+ * assignment line) is held back so redaction always sees the whole secret, never a half of it.
+ */
+function safeReasoningEnd(raw: string): number {
+  let cut = raw.length;
+  for (const m of raw.matchAll(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g)) {
+    if (raw.indexOf("-----END", m.index! + m[0].length) < 0) cut = Math.min(cut, m.index!);
+  }
+  const partial = raw.match(/-----BEGIN[^\n]*$/);
+  if (partial?.index != null) cut = Math.min(cut, partial.index);
+  const lineStart = raw.lastIndexOf("\n") + 1;
+  const tail = raw.slice(lineStart);
+  if (SECRET_ASSIGNMENT.test(tail)) cut = Math.min(cut, lineStart);
+  const quoted = SECRET_QUOTED_KEY.exec(tail);
+  if (quoted) cut = Math.min(cut, lineStart + quoted.index);
+  const lineRest = SECRET_LINE_REST.exec(tail);
+  if (lineRest) cut = Math.min(cut, lineStart + lineRest.index);
+  for (const m of raw.matchAll(/(^|[^A-Za-z0-9_])(bearer|basic)\b/gi)) {
+    const at = m.index! + m[1]!.length;
+    const rest = raw.slice(m.index! + m[0].length);
+    if (/^\s*(?:[A-Za-z0-9._~+/-]+=*)?$/.test(rest)) cut = Math.min(cut, at);
+  }
+  const token = raw.match(/\S+$/);
+  if (token?.index != null) cut = Math.min(cut, token.index);
+  return cut;
+}
 
 /**
  * BOS-4755: coalesces the adapter's agent_thought_chunk deltas into a few run.update events instead of one per
  * chunk, capped at TRACE_CLIP.reasoning chars per reasoning streak (the amount the live Thinking trace can show).
- * A timer flushes a short partial thought so the live trace stays responsive; reset() flushes and starts a new streak.
- * Exported so tests can check the cap and redaction without an agent.
+ * Redaction runs only on whole tokens/lines so a secret split across a chunk or flush boundary cannot leak its
+ * tail. A timer flushes a short partial thought so the live trace stays responsive; past the cap an empty
+ * reasoning marker is sent at most once a minute so the run still counts as alive; reset() flushes and starts a
+ * new streak. Exported so tests can check the cap and redaction without an agent.
  */
 export class ReasoningBuffer {
-  private pending = "";
+  private raw = "";
+  private seen = 0;
   private sent = 0;
+  private lastMarkerAt = -Infinity;
   private timer: ReturnType<typeof setTimeout> | undefined;
   constructor(
     private readonly send: (text: string) => void,
-    private readonly opts: { flushChars?: number; maxChars?: number; flushMs?: number } = {},
+    private readonly opts: { flushChars?: number; maxChars?: number; flushMs?: number; markerMs?: number; now?: () => number } = {},
   ) {}
-  add(chunk: string) {
-    const flushAt = this.opts.flushChars ?? REASONING_FLUSH_CHARS;
-    let rest = chunk;
-    while (rest) {
-      const room = (this.opts.maxChars ?? TRACE_CLIP.reasoning) - this.sent;
-      if (room <= 0) break;
-      const take = rest.slice(0, Math.min(room, Math.max(1, flushAt - this.pending.length)));
-      this.sent += take.length;
-      this.pending += take;
+  private get maxChars() {
+    return this.opts.maxChars ?? TRACE_CLIP.reasoning;
+  }
+  private get flushAt() {
+    return this.opts.flushChars ?? REASONING_FLUSH_CHARS;
+  }
+  private now() {
+    return (this.opts.now ?? Date.now)();
+  }
+  private sendPiece(text: string) {
+    let rest = text;
+    while (rest && this.sent < this.maxChars) {
+      const room = this.maxChars - this.sent;
+      const take = rest.slice(0, Math.min(room, this.flushAt));
       rest = rest.slice(take.length);
-      if (this.pending.length >= flushAt) this.flush();
+      this.sent += take.length;
+      if (take.trim()) this.send(take);
     }
-    if (this.pending && !this.timer) {
+  }
+  private maybeMarker() {
+    const at = this.now();
+    if (at - this.lastMarkerAt < (this.opts.markerMs ?? REASONING_MARKER_MS)) return;
+    this.lastMarkerAt = at;
+    this.send("");
+  }
+  private emitStable(force: boolean) {
+    const cut = safeReasoningEnd(this.raw);
+    if (cut <= 0) return;
+    if (!force && cut < this.flushAt) return;
+    const segment = this.raw.slice(0, cut);
+    this.raw = this.raw.slice(cut);
+    if (this.sent >= this.maxChars) return;
+    this.sendPiece(redact(segment));
+  }
+  add(chunk: string) {
+    if (!chunk) return;
+    const room = this.maxChars - this.seen;
+    if (room <= 0) {
+      this.maybeMarker();
+      return;
+    }
+    const take = chunk.slice(0, room);
+    const overflow = take.length < chunk.length;
+    this.seen += take.length;
+    this.raw += take;
+    this.emitStable(false);
+    if (this.sent >= this.maxChars) {
+      this.raw = "";
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+      this.maybeMarker();
+      return;
+    }
+    if (overflow || this.seen >= this.maxChars) this.maybeMarker();
+    if (this.raw && !this.timer) {
       this.timer = setTimeout(() => {
         this.timer = undefined;
-        this.flush();
+        this.emitStable(true);
       }, this.opts.flushMs ?? 750);
       this.timer.unref?.();
     }
@@ -220,14 +303,18 @@ export class ReasoningBuffer {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
-    if (!this.pending) return;
-    const text = redact(this.pending);
-    this.pending = "";
-    if (text.trim()) this.send(text);
+    this.emitStable(true);
   }
   reset() {
-    this.flush();
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (this.raw && this.sent < this.maxChars) this.sendPiece(redact(this.raw));
+    this.raw = "";
+    this.seen = 0;
     this.sent = 0;
+    this.lastMarkerAt = -Infinity;
   }
 }
 
@@ -579,6 +666,8 @@ type RunState = {
   openCalls: Set<string>;
   /** BOS-3731: the poll that sends session/cancel for a queued atNextStep message; set while one waits, so the cancel goes out once. */
   nextStepPoll?: ReturnType<typeof setInterval>;
+  /** BOS-4755: this run's emit wrapper, so steered messages flush pending reasoning before themselves. */
+  emit?: (event: RunnerEvent) => void;
 };
 
 /**
@@ -1279,9 +1368,10 @@ export class SessionManager {
           // message is never delivered twice; a run that ended meanwhile gets nothing.
           const runId = command.runId;
           const text = command.text;
+          const runEmit = run.emit ?? this.opts.emit;
           void steer(text).then((outcome) => {
             if (outcome === "injected") {
-              this.opts.emit({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length, steered: true } });
+              runEmit({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length, steered: true } });
             } else if (this.runs.get(runId) === run) {
               run.queued.push(text);
             } else {
@@ -1824,7 +1914,7 @@ export class SessionManager {
       stderr = hideAgyToken(stderr + String(d), env).slice(-4000);
     });
 
-    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
+    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();

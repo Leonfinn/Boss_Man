@@ -70,4 +70,59 @@ describe("reasoning chunk coalescing (BOS-4755)", () => {
     buf.reset();
     expect(sent.map((t) => t.length)).toEqual([500, 500, 200, 500, 500, 200]);
   });
+
+  it("never leaks a secret split across the flush boundary, sent whole or in small pieces", () => {
+    const body = "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J7k8L9z0";
+    const splitInto = (s: string, n: number) => s.match(new RegExp(`[\\s\\S]{1,${n}}`, "g")) ?? [];
+    const tailLeak = (out: string) => {
+      for (let n = body.length; n >= 6; n--) if (out.includes(body.slice(-n))) return n;
+      return 0;
+    };
+    for (const prefix of ["DB_PASSWORD=", "sk-", "Bearer "] as const) {
+      for (const mode of ["whole", "4-char"] as const) {
+        for (let pad = 440; pad < 500; pad++) {
+          const text = `${"word ".repeat(100).slice(0, pad - 1)} ${prefix}${body} then I go on.`;
+          const chunks = mode === "whole" ? [text] : splitInto(text, 4);
+          const sent: string[] = [];
+          const buf = new ReasoningBuffer((t) => sent.push(t), { flushChars: 500, flushMs: 60_000 });
+          for (const c of chunks) buf.add(c);
+          buf.reset();
+          const out = sent.join("");
+          expect(tailLeak(out), `${prefix} ${mode} pad ${pad}: ...${out.slice(-120)}`).toBe(0);
+        }
+      }
+    }
+  });
+
+  it("redacts a secret that crosses the cap boundary without leaking its tail", () => {
+    const body = "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J7k8L9z0";
+    for (const prefix of ["sk-", "Bearer "] as const) {
+      for (const pad of [1980, 1990, 1996, 1999]) {
+        const text = `${"word ".repeat(600).slice(0, pad - 1)} ${prefix}${body} then I go on.`;
+        const sent: string[] = [];
+        const buf = new ReasoningBuffer((t) => sent.push(t), { flushChars: 500, flushMs: 60_000 });
+        for (const c of text.match(/[\s\S]{1,7}/g) ?? []) buf.add(c);
+        buf.reset();
+        const out = sent.join("");
+        expect(out).not.toContain(body.slice(-8));
+        expect(out.length).toBeLessThanOrEqual(TRACE_CLIP.reasoning);
+      }
+    }
+  });
+
+  it("sends an empty reasoning marker at most once a minute after the cap", () => {
+    let clock = 0;
+    const sent: string[] = [];
+    const buf = new ReasoningBuffer((t) => sent.push(t), { maxChars: 100, flushChars: 50, flushMs: 60_000, markerMs: 60_000, now: () => clock });
+    const markers = () => sent.filter((t) => t === "").length;
+    buf.add("a ".repeat(80));
+    expect(markers()).toBe(1);
+    clock = 30_000;
+    buf.add("b ".repeat(20));
+    expect(markers()).toBe(1);
+    clock = 60_001;
+    buf.add("c ".repeat(20));
+    expect(markers()).toBe(2);
+    buf.reset();
+  });
 });
