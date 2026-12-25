@@ -802,20 +802,28 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   }
 
   /**
-   * BOS-3211: the project's release window is open and this ticket changes workflow files. Boss Man's own hold, with no
-   * waits, puts it in "Passed, held: release window (…)" with the approvals kept; releaseReadyHolds leaves it while the
-   * window is open, and the window's close starts the merge again. Null when the window doesn't hold it.
+   * BOS-3211 / BOS-4157: the project's release window is open and this ticket changes workflow files or the
+   * "Docs checked up to" line in CHANGELOG.md. Boss Man's own hold, with no waits, puts it in
+   * "Passed, held: release window (…)" with the approvals kept; releaseReadyHolds leaves it while the window is open,
+   * and the window's close (or a CEO override with a reason) starts the merge again. Null when the window doesn't hold it.
    */
   async function holdForWindow(ticketId: string): Promise<ReviewHeldError | null> {
     const w = await releaseWindowHold(db, ticketId);
     if (!w) return null;
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
-    const text = `Passed, held: ${w.label}. The Release Manager's docs check is on main, and a Release can't use it if main's workflow files change before the Release runs, so this change to the workflow files waits. It stays approved and merges by itself when the window closes; leave it in review.`;
+    const what = w.because === "docs_record" ? 'the "Docs checked up to" line in CHANGELOG.md' : "workflow files";
+    const whyHalfMade = w.halfMade
+      ? `A half-made release${w.halfMade.version ? ` of ${w.halfMade.version}` : ""} is waiting to be finished, and resuming it requires ${what} to stay as they are.`
+      : `The Release Manager's docs check is on main, and a Release can't use it if ${what} change before the Release runs.`;
+    const text = `Passed, held: ${w.label}. ${whyHalfMade} It stays approved and merges by itself when the window closes; leave it in review.`;
     if (!t) return new ReviewHeldError(text);
-    const { added } = await ensureSystemHold(db, t.id, [], `Release window: it changes workflow files, so it merges by itself once the next Release run ends.`);
+    const holdReason = w.halfMade
+      ? `Release window: a half-made release${w.halfMade.version ? ` of ${w.halfMade.version}` : ""} is waiting to be finished, so this change to ${what} waits until a Release run succeeds.`
+      : `Release window: it changes ${what}, so it merges by itself once the next Release run ends.`;
+    const { added } = await ensureSystemHold(db, t.id, [], holdReason);
     if (added) {
       await lineEvent(db, t, { event: "hold_started", hold: "release_window", note: w.label.slice(0, 200) });
-      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: ${w.label}. It changes workflow files, which would stop the next Release from using the docs check now on main. It merges by itself when the window closes; the reviews and any sign-off stand. Nothing to do.` });
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: ${w.label}. ${whyHalfMade} It merges by itself when the window closes; the reviews and any sign-off stand. Nothing to do.` });
     }
     return new ReviewHeldError(text);
   }

@@ -3689,7 +3689,8 @@ export async function buildApp(opts: AppOptions) {
     owner.get("/api/tickets/:id/hold", async (req) => ({ hold: await holdView(db, IdParam.parse(req.params).id) }));
     owner.post("/api/tickets/:id/hold/release", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      const r = await review.releaseHold(id, { name: await ownerName(req) }, { background: true }).catch(reviewErrors(reply));
+      const body = z.object({ reason: z.string().max(2000).optional() }).nullish().parse(req.body ?? undefined);
+      const r = await review.releaseHold(id, { name: await ownerName(req) }, { background: true, reason: body?.reason }).catch(reviewErrors(reply));
       if ((r as { approval?: { outcome?: string } } | undefined)?.approval?.outcome === "landing") reply.code(202);
       return r;
     });
