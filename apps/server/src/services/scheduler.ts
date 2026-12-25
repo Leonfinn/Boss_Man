@@ -970,7 +970,7 @@ export function schedulerService(
         if (note) lines.push("", (await openReviewProposal(db, t.t.companyId, t.t.id)) ? untrusted("state note on a skill review ticket", note) : note);
         // BOS-4051: the runner's last report of this ticket's kept scratch, so a run on an over-ceiling folder is told plainly.
         // A reply run works in its agent's folder, not this ticket's.
-        if (!reviewing && !isReplyLane(w.reason)) {
+        if (profile.reportsBackAs !== "reviewer" && !isReplyLane(w.reason)) {
           const scratchLine = scratchOverCeilingLine((await reportedScratch(db, now(), t.t.companyId)).get(t.t.id), "for this ticket");
           if (scratchLine) lines.push("", scratchLine);
         }
@@ -1021,7 +1021,7 @@ export function schedulerService(
       }
     }
     // BOS-4051: a run with no ticket keeps its scratch in its agent's own folder, which the runner measures too.
-    if (!w.ticketId && !reviewing && !isReplyLane(w.reason)) {
+    if (!w.ticketId && profile.reportsBackAs !== "reviewer" && !isReplyLane(w.reason)) {
       const scratchLine = scratchOverCeilingLine((await reportedScratch(db, now(), agent.companyId)).get(agent.id), "for your runs with no ticket");
       if (scratchLine) lines.push("", scratchLine);
     }
