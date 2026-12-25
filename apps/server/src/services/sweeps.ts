@@ -624,7 +624,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const needsLadder = !existingLadder || existingLadder.rung !== "ceo" || existingLadder.topRung !== "ceo";
       if (d.question !== e.question || JSON.stringify(d.options) !== JSON.stringify(e.options) || d.recommendedOption !== e.recommended || needsLadder) {
         const ladder: Ladder = existingLadder ? { ...existingLadder, rung: "ceo", topRung: "ceo" } : e.ctx.ladder!;
-        await db.update(decisions).set({ tier: "ceo", question: e.question, options: e.options, recommendedOption: e.recommended, context: { ...e.ctx, ladder } }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+        // BOS-3849: a changed recommended answer leaves the old reason about the wrong answer, so it goes.
+        await db
+          .update(decisions)
+          .set({ tier: "ceo", question: e.question, options: e.options, recommendedOption: e.recommended, context: { ...e.ctx, ladder }, ...(d.recommendedOption !== e.recommended ? { recommendedWhy: null } : {}) })
+          .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
       }
     }
     const toTell = new Map<string, string[]>();
