@@ -10,15 +10,15 @@
 // is an absolute time and its card is keyed on that deadline, so a restart neither resets the wait nor asks twice.
 // Nothing ever sends by itself without room: after 30 minutes the owner gets one card (keep waiting, update now
 // anyway, cancel), and a soft hold older than 3 hours lifts itself with a page so work can't stay capped for ever.
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { decisions, settings } from "../db/schema.js";
-import { AnswerError, CANCEL_UPDATE, KEEP_WAITING_MORE, UPDATE_NOW_ANYWAY, markDecisionNotificationRead } from "./decisions.js";
+import { AnswerError, CANCEL_UPDATE, DEPLOY, DEPLOY_AND_RUNNERS, KEEP_WAITING_MORE, QUIET_FIRST, UPDATE_NOW_ANYWAY, markDecisionNotificationRead } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { DIAGNOSIS_RESULT_WORDS, type Available, type DeployStatus, type Headroom } from "./self-deploy.js";
 import { DEPLOY_WAIT_KEY, quietRuns as envQuietRuns, softHold } from "./deploy-wait-hold.js";
-import { WAIT_RULES, serverWaitOf } from "./update-waits.js";
+import { WAIT_RULES, memoryInTheWay, quietWaitEnd, serverWaitOf } from "./update-waits.js";
 import { SERVER_HOLD_KIND, updateHoldHistory } from "./update-hold-history.js";
 import { stampCardEnd } from "./card-end.js";
 import { serverCompany } from "./server-company.js";
@@ -96,7 +96,7 @@ export type DeployWait = {
 /** BOS-4330: the words a wait gives when the caller named nobody (an older caller, a test). */
 export function startedByWords(origin: "approve" | "hand", by?: string | null, via?: string | null, commit?: string): string {
   const who = by && by !== "the owner" ? `the owner (${by})` : "the owner";
-  const how = via ?? (origin === "hand" ? `"make room first" on the to-do to apply ${commit ? short(commit) : "the update"} by hand` : `Deploy on the update card${commit ? ` for ${short(commit)}` : ""}`);
+  const how = via ?? (origin === "hand" ? `"${QUIET_FIRST}" on the to-do to apply ${commit ? short(commit) : "the update"} by hand` : `Deploy on the update card${commit ? ` for ${short(commit)}` : ""}`);
   return `${who}, ${how}`;
 }
 
@@ -139,6 +139,7 @@ export type DeployWaitDeps = {
   log?: (msg: string) => void;
 };
 
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const short = (sha: string) => sha.slice(0, 8);
 const gb = (mb: number) => `${(mb / 1024).toFixed(1)} GB`;
 
@@ -308,6 +309,23 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
   }
 
   /**
+   * BOS-4330: who started an update that went live with no wait row (adoptTrial below). An approval sent later by
+   * releaseHeldServer, or one whose wait had ended, comes from an answered update card, whose id is the request id the host
+   * reports back: the hold names that approval. "The host deployer" stands only for an update with no such card.
+   */
+  async function adoptedBy(s: DeployStatus): Promise<string> {
+    const [card] = UUID.test(s.id)
+      ? await db
+          .select({ context: decisions.context })
+          .from(decisions)
+          .where(and(eq(decisions.id, s.id), eq(decisions.status, "answered"), inArray(decisions.answer, [DEPLOY, DEPLOY_AND_RUNNERS]), sql`${decisions.context}->>'type' = 'self_deploy'`, sql`${decisions.context}->>'target' = 'server'`))
+      : [];
+    if (!card) return `the host deployer, which put ${short(s.to_commit)} live while no wait was on; Boss Man opened this trial hold itself`;
+    const commit = (card.context as { commit?: string }).commit;
+    return `${startedByWords("approve", null, null, commit)}; no wait was on when it went live, so Boss Man opened this trial hold itself`;
+  }
+
+  /**
    * BOS-2862: a server update the host put live, in its trial, with no wait row. Only an update that went through
    * begin() had a row, so any other way in had no trial hold at all: on 28 Nov e071cf14 went live by the host deployer
    * and three merge checks restarted on the company runner 35 to 50 s after the takeover. Ways in with no row: an
@@ -326,7 +344,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     const until = await deps.trialUntil();
     if (!until || Date.parse(until) <= now().getTime()) return null;
     const live = Number.isFinite(Date.parse(s.ended)) ? s.ended : now().toISOString();
-    const w: DeployWait = { decisionId: s.id || `trial:${s.to_commit}`, commit: s.to_commit, fromCommit: s.from_commit, approvedAt: live, phase: "window", deadline: until, minutes: WAIT_MINUTES, origin: "hand", windowUntil: until, adopted: true, startedBy: `the host deployer, which put ${short(s.to_commit)} live while no wait was on; Boss Man opened this trial hold itself` };
+    const w: DeployWait = { decisionId: s.id || `trial:${s.to_commit}`, commit: s.to_commit, fromCommit: s.from_commit, approvedAt: live, phase: "window", deadline: until, minutes: WAIT_MINUTES, origin: "hand", windowUntil: until, adopted: true, startedBy: await adoptedBy(s) };
     await save(w);
     await markSeen(s);
     deps.log?.(`deploy wait: ${short(s.to_commit)} is live in its trial with no wait; merge checks are held until ${until}`);
@@ -357,8 +375,10 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         // An earlier approval still waiting for quiet is replaced by this newer one: it keeps its place in the wait, and
         // the host deploys the newest checked commit from the approved one either way (BOS-753).
         if (have.phase === "waiting" && have.origin === "approve" && (input.origin ?? "approve") === "approve") {
-          const next: DeployWait = { ...have, decisionId: input.decisionId, commit: input.commit, fromCommit: input.fromCommit, startedBy: `${startedBy} (it replaced the waiting approval for ${short(have.commit)}${have.startedBy ? `, started by ${have.startedBy}` : ""})`, ...(have.thenRunners || input.thenRunners ? { thenRunners: true } : {}) };
+          const next: DeployWait = { ...have, decisionId: input.decisionId, commit: input.commit, fromCommit: input.fromCommit, startedBy: `${startedBy} (it replaced the waiting approval for ${short(have.commit)})`, ...(have.thenRunners || input.thenRunners ? { thenRunners: true } : {}) };
           await save(next);
+          // The first approval's own words go in the record once; nested in startedBy they grew with every replacement.
+          if (have.startedBy) await history.event(have.approvedAt, `Replaced by a newer approval for ${short(input.commit)}; before it: ${have.startedBy}`);
           await stampCardEnd(db, have.decisionId, { result: "replaced", message: `Replaced by a newer approval for ${short(input.commit)}`, by: input.decisionId }, now());
           deps.log?.(`deploy wait: approval for ${short(input.commit)} replaces the waiting one for ${short(have.commit)}`);
           return next;
@@ -418,14 +438,24 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         if (aged >= rule.expectedMin && !w.ceoWokenAt && deps.wakeCeo) {
           w = { ...w, ceoWokenAt: t.toISOString() };
           await save(w);
-          await deps.wakeCeo(`The server update to ${short(w.commit)} has waited ${Math.round(aged)} minutes for ${rule.words}${w.quiet?.why.length ? ` (${w.quiet.why.join("; ")})` : ""}. It ${rule.atEnd === "go-ahead" ? "goes ahead by itself" : "gives up and lifts its hold"} at ${new Date(Date.parse(stage.since) + rule.endMin * 60_000).toISOString().slice(11, 16)} UTC. You don't need to do anything; look only if it is still waiting after that.`).catch((err) => deps.log?.(`deploy wait: waking the CEO failed: ${(err as Error).message}`));
+          // BOS-4330: only an approved update goes ahead by itself, and only with enough memory; one applied by hand never does.
+          const at = `${new Date(Date.parse(stage.since) + rule.endMin * 60_000).toISOString().slice(11, 16)} UTC`;
+          const how = quietWaitEnd(w);
+          const ends =
+            how === "go-ahead"
+              ? `It goes ahead by itself at ${at}.`
+              : how === "if-memory"
+                ? `At ${at} it goes ahead only if the machine reports enough free memory; if not, it is not sent and the hold is lifted.`
+                : how === "by-hand"
+                  ? `The owner applies it by hand; if it hasn't been applied by ${at}, the hold is lifted.`
+                  : `It gives up and lifts its hold at ${at}.`;
+          await deps.wakeCeo(`The server update to ${short(w.commit)} has waited ${Math.round(aged)} minutes for ${rule.words}${w.quiet?.why.length ? ` (${w.quiet.why.join("; ")})` : ""}. ${ends} You don't need to do anything; look only if it is still waiting after that.`).catch((err) => deps.log?.(`deploy wait: waking the CEO failed: ${(err as Error).message}`));
         }
         if (aged >= rule.endMin) {
           if (w.phase === "waiting" && w.origin === "approve") {
             const q = await measure();
             // Going ahead is safe unless memory is what is short (the update builds a second server beside the live one, 3 Nov).
-            const memoryShort = q.why.some((x) => !/merge checks? (is|are) running|runs are going/.test(x));
-            if (!memoryShort) {
+            if (!memoryInTheWay(q.why)) {
               deps.log?.(`deploy wait: ${Math.round(aged)} min with checks or runs still going: sending the update now`);
               await deps.notify({ companyId: null, level: "note", title: `Update to ${short(w.commit)} is going ahead`, body: `It waited ${rule.endMin} minutes for the machine to be quiet. Memory is fine, so it is sent now; merge checks that were still going start again afterwards.`, link: "#/settings" });
               return sendNow({ ...w, quiet: q }, true);
@@ -548,17 +578,17 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
       if (!w) return { cancelled: false };
       if (w.phase === "window" || w.phase === "handover") {
         // The update is already live: cancelling only lifts the hold early.
-        await end("Hold lifted early by the owner, after the update went live",{ level: "note", title: "Update hold lifted", body: `The update to ${short(w.commit)} is already live. Merge checks and runs are back to normal; the trial carries on as usual.` });
+        await end("Hold lifted early by the owner, after the update went live", { level: "note", title: "Update hold lifted", body: `The update to ${short(w.commit)} is already live. Merge checks and runs are back to normal; the trial carries on as usual.` });
         return { cancelled: true };
       }
       // Sent and not in the inbox any more: the host has it, so it goes ahead and the hold stays until it ends.
       if (w.phase === "sent" && !(await deps.takeBack(w.decisionId))) return { cancelled: false, tooLate: true };
       if (w.origin === "hand") {
-        await end("The owner stopped making room for the update",{ level: "note", title: "Stopped making room for the update", body: `Merge checks and runs are back to normal. The to-do to apply the update to ${short(w.commit)} by hand is still on your queue.` });
+        await end("The owner stopped making room for the update", { level: "note", title: "Stopped making room for the update", body: `Merge checks and runs are back to normal. The to-do to apply the update to ${short(w.commit)} by hand is still on your queue.` });
         return { cancelled: true };
       }
       await stampCardEnd(db, w.decisionId, { result: "cancelled", message: "Cancelled by the owner before it was sent" }, now());
-      await end("Cancelled by the owner",{ level: "note", title: `Update to ${short(w.commit)} cancelled`, body: "Nothing was sent to the machine. Merge checks and runs are back to normal. The update is offered again in Settings → Server and runner → Updates." });
+      await end("Cancelled by the owner", { level: "note", title: `Update to ${short(w.commit)} cancelled`, body: "Nothing was sent to the machine. Merge checks and runs are back to normal. The update is offered again in Settings → Server and runner → Updates." });
       return { cancelled: true };
     },
 

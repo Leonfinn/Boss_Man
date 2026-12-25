@@ -840,6 +840,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           const minutes = opts.minutes ?? (deps.drainMinutes ?? 30);
           const up: Hold = { ...have, kind, reason: kind === "settings" ? SETTINGS_REASON : "runner update", minutes, deadline: new Date(now().getTime() + minutes * 60_000).toISOString() };
           await save(up);
+          if (opts.why) await history.event(up.since, `Why: ${opts.why}`); // BOS-4330: a takeover keeps what asked for it too
           await tellOnce(kind === "settings" ? WRAP_UP_SETTINGS : WRAP_UP, up);
           return (await getHold(db)) ?? up;
         }
@@ -882,6 +883,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           // The wrap-up's own record ends here (its start time is the key); the update opens a new one below.
           await history.close(have.since, { ok: true, title: "Taken over by a runner update (the wrap-up carries on as part of it)", body: "" });
           await save(up);
+          if (opts.why) await history.event(up.since, `Why: ${opts.why}`);
           await noteWrap(up);
           await tellOnce(kind === "settings" ? WRAP_UP_SETTINGS : WRAP_UP, up);
           return up;

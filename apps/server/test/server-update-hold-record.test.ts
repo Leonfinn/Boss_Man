@@ -11,6 +11,7 @@ import { softHold, softHoldReason } from "../src/services/deploy-wait-hold.js";
 import { activeWaits } from "../src/services/update-waits.js";
 import { SERVER_HOLD_KIND, updateHoldHistory } from "../src/services/update-hold-history.js";
 import { pausedHead } from "../src/services/merge-line-health.js";
+import { mergeQueueService } from "../src/services/merge-queue.js";
 import { driftWords } from "../src/services/check-limit.js";
 
 const MIN = 60_000;
@@ -156,10 +157,93 @@ describe("one end time for the banner and updateWaits (BOS-4330)", () => {
 
   it("the banner's sentence names who started it and says it goes ahead at that time", () => {
     const clockUtc = (iso: string) => iso.slice(11, 16);
-    expect(pausedHead({ reason: "a server update", since: "2026-12-16T17:42:18Z", until: "2026-12-16T18:42:18Z", startedBy: "the owner (alex), Deploy on the update card for 996d01a4", goesAhead: true }, clockUtc)).toBe(
+    expect(pausedHead({ reason: "a server update", since: "2026-12-16T17:42:18Z", until: "2026-12-16T18:42:18Z", startedBy: "the owner (alex), Deploy on the update card for 996d01a4", endsBy: "go-ahead" }, clockUtc)).toBe(
       "Paused for a server update since 17:42, started by the owner (alex), Deploy on the update card for 996d01a4; it goes ahead by 18:42 at the latest, and new checks start once it is done.",
     );
-    expect(pausedHead({ reason: "a server update", since: "2026-12-16T17:42:18Z", until: "2026-12-16T19:27:00Z" }, clockUtc)).toBe("Paused for a server update since 17:42; new checks start once it is done, by 19:27 at the latest.");
+    expect(pausedHead({ reason: "a server update", since: "2026-12-16T17:42:18Z", until: "2026-12-16T19:27:00Z" }, clockUtc)).toBe("Paused for a server update since 17:42; new checks start once it is done; the step it is on ends by 19:27 at the latest.");
+  });
+});
+
+// Round 3 of the review: the banner told every waiting update "it goes ahead", but one applied by hand is never sent by Boss
+// Man and one short of memory is marked "Not sent" at 60 minutes. Each case starts a real wait and reads the banner through
+// the merge queue's own view, so the words can't drift from the hold; then the end is let come, to see the words were true.
+describe("the banner, updateWaits and the CEO's wake say how this wait really ends (BOS-4330)", () => {
+  const NO_MEMORY = async () => ({ version: 1 as const, writtenAt: clock().toISOString(), availableMb: 100, needMb: 4096 });
+
+  async function banner(): Promise<{ text: string; endsBy?: string; until: string }> {
+    const [co] = await db.select().from(companies);
+    const view = await mergeQueueService(db, { runningMerges: () => [], limit: async () => 2, queueStatus: async () => ({ mode: "server", slots: 2, running: 0, waiting: 0 }), runnerConnected: async () => true, now: clock }).get(co!.id);
+    if (view.line?.state !== "paused") throw new Error(`expected a paused line, got ${view.line?.state}`);
+    return { text: pausedHead(view.line, (iso) => iso.slice(11, 16)), endsBy: view.line.endsBy, until: view.line.until };
+  }
+
+  it("an approved update with only a check in the way: it goes ahead, and does", async () => {
+    const d = deps();
+    const svc = deployWaitService(db, d);
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A, by: "alex" });
+    const b = await banner();
+    expect(b.text).toBe("Paused for a server update since 17:42, started by the owner (alex), Deploy on the update card for bbbbbbbb; it goes ahead by 18:42 at the latest, and new checks start once it is done.");
+    const [wait] = await activeWaits(db);
+    expect(wait).toMatchObject({ endsAt: b.until, atEnd: "go-ahead", endsWords: "goes ahead at 18:42 UTC at the latest" });
+    offset = 61 * MIN;
+    await svc.step();
+    expect(d.sent).toEqual([ID]);
+    // Sent: the time is now the build step's end, so nothing says the update "goes ahead" or the pause ends then.
+    const sent = await banner();
+    expect(sent.endsBy).toBeUndefined();
+    expect(sent.text).toMatch(/; new checks start once it is done; the step it is on ends by \d\d:\d\d at the latest\.$/);
+  });
+
+  it("an update applied by hand: nothing says it goes ahead, and at the end its hold just lifts", async () => {
+    const woken: string[] = [];
+    const d: ReturnType<typeof deps> = { ...deps(), wakeCeo: async (note) => void woken.push(note) };
+    const svc = deployWaitService(db, d);
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A, by: "alex", origin: "hand" });
+    const b = await banner();
+    expect(b.text).toBe(`Paused for a server update since 17:42, started by the owner (alex), "Quiet the machine first" on the to-do to apply bbbbbbbb by hand; it waits to be applied by hand, and if it hasn't been by 18:42, new checks start again.`);
+    const [wait] = await activeWaits(db);
+    expect(wait).toMatchObject({ endsAt: b.until, atEnd: "give-up", endsWords: "ends at 18:42 UTC and the hold is lifted" });
+    expect((await rows())[0]?.reason).toBe(`server update to bbbbbbbb, started by the owner (alex), "Quiet the machine first" on the to-do to apply bbbbbbbb by hand`);
+    offset = 31 * MIN;
+    await svc.step();
+    expect(woken).toHaveLength(1);
+    expect(woken[0]).toContain("The owner applies it by hand; if it hasn't been applied by 18:42 UTC, the hold is lifted.");
+    expect(woken[0]).not.toContain("goes ahead");
+    offset = 61 * MIN;
+    await svc.step();
+    expect(d.sent).toEqual([]);
+    expect((await softHold(db, clock())).on).toBe(false);
+  });
+
+  it("an approved update short of memory: it goes ahead only if that clears, and here it is not sent", async () => {
+    const woken: string[] = [];
+    const d: ReturnType<typeof deps> = { ...deps(), headroom: NO_MEMORY, wakeCeo: async (note) => void woken.push(note) };
+    const svc = deployWaitService(db, d);
+    await svc.begin({ decisionId: ID, commit: B, fromCommit: A, by: "alex" });
+    const b = await banner();
+    expect(b.text).toBe("Paused for a server update since 17:42, started by the owner (alex), Deploy on the update card for bbbbbbbb; it goes ahead by 18:42 only if the machine reports enough free memory; if not, it is not sent and new checks start again.");
+    const [wait] = await activeWaits(db);
+    expect(wait).toMatchObject({ endsAt: b.until, atEnd: "give-up", endsWords: "at 18:42 UTC it goes ahead only if the machine reports enough free memory; if not, it is not sent and the hold is lifted" });
+    offset = 31 * MIN;
+    await svc.step();
+    expect(woken).toHaveLength(1);
+    expect(woken[0]).toContain("At 18:42 UTC it goes ahead only if the machine reports enough free memory; if not, it is not sent and the hold is lifted.");
+    expect(woken[0]).not.toContain("goes ahead by itself");
+    offset = 61 * MIN;
+    await svc.step();
+    expect(d.sent).toEqual([]);
+    expect((await softHold(db, clock())).on).toBe(false);
+  });
+
+  it("a newer approval keeps the first one's own words in the record, once, however many replace it", async () => {
+    const svc = deployWaitService(db, deps());
+    const ids = [ID, "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"];
+    const commits = [B, "c".repeat(40), "d".repeat(40)];
+    for (const [i, decisionId] of ids.entries()) await svc.begin({ decisionId, commit: commits[i]!, fromCommit: A, by: "alex" });
+    expect((await svc.get())?.startedBy).toBe("the owner (alex), Deploy on the update card for dddddddd (it replaced the waiting approval for cccccccc)");
+    const all = await rows();
+    expect(all).toHaveLength(1);
+    expect(all[0]?.events.map((e) => e.text)).toContain("Replaced by a newer approval for cccccccc; before it: the owner (alex), Deploy on the update card for bbbbbbbb");
   });
 });
 

@@ -20,7 +20,7 @@ describe("merge line paused", () => {
   it("the banner names the reason and the latest end, with no time-to-clear estimate", () => {
     const { container } = render(<MergesStuckBanner stuck={null} slow={null} paused={pausedSummary(view)} companyId="c1" />);
     const text = container.textContent ?? "";
-    expect(text).toMatch(/Paused for a server update since \d\d:\d\d[^;]*; new checks start once it is done, by \d\d:\d\d[^,]* at the latest/);
+    expect(text).toMatch(/Paused for a server update since \d\d:\d\d[^;]*; new checks start once it is done; the step it is on ends by \d\d:\d\d[^,]* at the latest/);
     expect(text).toContain("2 of 5 slots in use: new checks paused");
     expect(text).not.toMatch(/slowly|stuck|to clear/);
     expect(screen.getByRole("status").getAttribute("data-merge-paused")).toBe("true");

@@ -215,7 +215,7 @@ describe("mergeLineHealth: a deliberate pause (R44)", () => {
     expect(mergeLineHealth(stalled(), { now: NOW }).state).toBe("stuck");
     const line = mergeLineHealth(stalled(), { now: NOW, pause });
     expect(line).toEqual({ state: "paused", ...pause, inUse: 2, slots: 5 });
-    expect(pausedText(line as never, (iso) => (iso === pause.since ? "08:52" : "11:52"))).toBe("Paused for a server update since 08:52; new checks start once it is done, by 11:52 at the latest. 2 of 5 slots in use: new checks paused.");
+    expect(pausedText(line as never, (iso) => (iso === pause.since ? "08:52" : "11:52"))).toBe("Paused for a server update since 08:52; new checks start once it is done; the step it is on ends by 11:52 at the latest. 2 of 5 slots in use: new checks paused.");
   });
 
   it("the jam notifier raises nothing while paused", async () => {

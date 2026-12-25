@@ -6,7 +6,7 @@
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
-import { DEPLOY_WAIT_KEY, serverWaitOf, type DeployWaitRow } from "./update-waits.js";
+import { DEPLOY_WAIT_KEY, quietWaitEnd, serverWaitOf, type DeployWaitRow, type QuietWaitEnd } from "./update-waits.js";
 
 export { DEPLOY_WAIT_KEY };
 export const DEFAULT_QUIET_RUNS = 3;
@@ -22,8 +22,9 @@ export function quietRuns(env: NodeJS.ProcessEnv = process.env): number {
 /**
  * `endsAt` (BOS-4330): when the wait the update is in now ends, by its own rule (update-waits.ts serverWaitOf), the same time
  * server_status updateWaits gives. `startedBy`: who or what started the update, in plain words, when the wait recorded it.
+ * `endsBy`: what happens at the end of the quiet wait (quietWaitEnd): it goes ahead, goes ahead only with memory, or just lifts.
  */
-export type SoftHold = { on: false } | { on: true; phase: string; maxRuns: number; approvedAt: string; endsAt?: string; startedBy?: string };
+export type SoftHold = { on: false } | { on: true; phase: string; maxRuns: number; approvedAt: string; endsAt?: string; startedBy?: string; endsBy?: QuietWaitEnd };
 
 /**
  * BOS-1634: a limit as saved and as enforced. `because`, `since` and `until` are set only when `inForce` is lower than
@@ -37,7 +38,7 @@ export type LimitInForce = { saved: number; inForce: number; because: string | n
  * the banner said 20:42 for a wait that went ahead at 18:42. The hold carries on into the next wait (the build, the trial),
  * and `until` then moves to that wait's end. `startedBy` is added only when the wait recorded it.
  */
-export function softHoldReason(h: Extract<SoftHold, { on: true }>): { because: string; since: string; until: string; startedBy?: string } {
+export function softHoldReason(h: Extract<SoftHold, { on: true }>): { because: string; since: string; until: string; startedBy?: string; endsBy?: QuietWaitEnd } {
   const because =
     h.phase === "waiting"
       ? "a server update is waiting for a quiet machine"
@@ -47,7 +48,7 @@ export function softHoldReason(h: Extract<SoftHold, { on: true }>): { because: s
   const cap = Date.parse(h.approvedAt) + SOFT_HOLD_MAX_MS;
   const own = h.endsAt ? Date.parse(h.endsAt) : NaN;
   const until = new Date(Number.isFinite(own) ? Math.min(own, cap) : cap).toISOString();
-  return { because, since: h.approvedAt, until, ...(h.startedBy ? { startedBy: h.startedBy } : {}) };
+  return { because, since: h.approvedAt, until, ...(h.startedBy ? { startedBy: h.startedBy } : {}), ...(h.endsBy ? { endsBy: h.endsBy } : {}) };
 }
 
 /** BOS-1634: `saved` as the hold leaves it (at most `capTo` while it is on), with the reason when that is lower. */
@@ -64,5 +65,6 @@ export async function softHold(db: Db, now: Date = new Date(), maxRuns: number =
   const since = Date.parse(w.approvedAt);
   if (!Number.isFinite(since) || now.getTime() - since > SOFT_HOLD_MAX_MS) return { on: false };
   const wait = serverWaitOf(w);
-  return { on: true, phase: w.phase ?? "waiting", maxRuns, approvedAt: w.approvedAt, ...(wait ? { endsAt: wait.endsAt } : {}), ...(w.startedBy ? { startedBy: w.startedBy } : {}) };
+  const endsBy = quietWaitEnd(w);
+  return { on: true, phase: w.phase ?? "waiting", maxRuns, approvedAt: w.approvedAt, ...(wait ? { endsAt: wait.endsAt } : {}), ...(w.startedBy ? { startedBy: w.startedBy } : {}), ...(endsBy ? { endsBy } : {}) };
 }

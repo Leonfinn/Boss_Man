@@ -1235,10 +1235,10 @@ export function mergeQueueService(
       const workerReady = deps.workerReady ? await deps.workerReady(companyId).catch(() => undefined) : undefined;
       const heldBehindFix = await heldBehindFixOf(db, prefix, heldWaits, { running, waiting });
       // R44: a server update holding new checks is a deliberate pause: its own verdict, with the reason and the latest end.
-      // BOS-4330: `until` is the end of the wait it is in now (the time updateWaits gives), who started it, and whether that end
-      // is a go-ahead (the quiet wait sends the update then; checks start after the update) rather than the hold lifting.
+      // BOS-4330: `until` is the end of the wait it is in now (the time updateWaits gives), who started it, and what that
+      // end brings (endsBy: the update is sent, sent only with enough memory, or the hold just lifts for one applied by hand).
       const why = soft.on ? softHoldReason(soft) : null;
-      const pause = soft.on && why ? { reason: "a server update", since: why.since, until: why.until, ...(why.startedBy ? { startedBy: why.startedBy } : {}), ...(soft.phase === "waiting" ? { goesAhead: true } : {}) } : null;
+      const pause = why ? { reason: "a server update", since: why.since, until: why.until, ...(why.startedBy ? { startedBy: why.startedBy } : {}), ...(why.endsBy ? { endsBy: why.endsBy } : {}) } : null;
       // BOS-2505: when the last one lands, from the same usual times as the landing estimates above (check time, GitHub wait).
       const mergeRunning = running.filter((r) => r.what === "merge_check");
       const queuedForCheck = waiting.filter((w) => w.actor === "system" && !w.decisionId && (w.state === "waiting_for_check_capacity" || w.state === "waiting_for_seat" || w.state === "waiting_for_slot")).length;

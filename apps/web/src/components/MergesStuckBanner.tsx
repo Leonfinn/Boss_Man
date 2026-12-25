@@ -16,37 +16,57 @@ export type MergeLine =
   | { state: "stuck"; cause: string; title: string; reason: string; fix: string; others: number }
   | { state: "over_capacity"; waiting: number; inQueue?: number; covered?: number; unreliable?: EstimateUnreliable | null; etaMinutes: number | null; etaAt?: string | null; lastLandedAt: string | null; advice: string | null }
   | { state: "held_behind_fix"; held: number; fixes: HeldFix[]; since: string | null }
-  | { state: "paused"; reason: string; since: string; until: string; startedBy?: string; goesAhead?: boolean; inUse: number; slots: number };
+  | { state: "paused"; reason: string; since: string; until: string; startedBy?: string; endsBy?: PauseEnd; inUse: number; slots: number };
+
+/**
+ * BOS-4330: what happens when an update's wait to start ends (the server's QuietWaitEnd): it goes ahead, it goes ahead only
+ * with enough free memory, or it waits for a person to apply it and the pause just lifts. Absent once it is under way.
+ */
+export type PauseEnd = "go-ahead" | "if-memory" | "by-hand";
 
 /**
  * R44: new checks are paused on purpose (a server update). BOS-4330: `until` is when the wait it is in now ends (the same
- * time server_status updateWaits gives), `startedBy` who or what started it, and `goesAhead` that the update goes ahead then.
+ * time server_status updateWaits gives), `startedBy` who or what started it, and `endsBy` what happens then.
  */
-export type PausedSummary = { reason: string; since: string; until: string; startedBy?: string; goesAhead?: boolean; inUse: number; slots: number };
+export type PausedSummary = { reason: string; since: string; until: string; startedBy?: string; endsBy?: PauseEnd; inUse: number; slots: number };
 
 /** The deliberate pause, or null: only the server's "paused" verdict counts. */
 export function pausedSummary(view: Pick<MergeHealthView, "line"> | null | undefined): PausedSummary | null {
   const l = view?.line;
-  return l?.state === "paused" ? { reason: l.reason, since: l.since, until: l.until, ...(l.startedBy ? { startedBy: l.startedBy } : {}), ...(l.goesAhead ? { goesAhead: true } : {}), inUse: l.inUse, slots: l.slots } : null;
+  return l?.state === "paused" ? { reason: l.reason, since: l.since, until: l.until, ...(l.startedBy ? { startedBy: l.startedBy } : {}), ...(l.endsBy ? { endsBy: l.endsBy } : {}), inUse: l.inUse, slots: l.slots } : null;
 }
 
 /**
- * "Paused for a server update since 08:52; new checks start once it is done, by 11:52 at the latest." BOS-4330: with who
- * started it ("…since 17:42, started by the owner (alex), Deploy on the update card for 996d01a4; …"), and for a wait that
- * goes ahead at its end, "it goes ahead by 18:42 at the latest, and new checks start once it is done." The server's
- * pausedHead (merge-line-health.ts) words it the same.
+ * BOS-4330: "Paused for a server update since 17:42, started by the owner (alex), Deploy on the update card for 996d01a4; it
+ * goes ahead by 18:42 at the latest, and new checks start once it is done." What follows the start depends on `endsBy`. The
+ * server's pausedHead (merge-line-health.ts) words it the same.
  */
 export function pausedText(p: PausedSummary): string {
   const by = p.startedBy ? `, started by ${p.startedBy}` : "";
-  return p.goesAhead
-    ? `Paused for ${p.reason} since ${clock(p.since)}${by}; it goes ahead by ${clock(p.until)} at the latest, and new checks start once it is done.`
-    : `Paused for ${p.reason} since ${clock(p.since)}${by}; new checks start once it is done, by ${clock(p.until)} at the latest.`;
+  const at = clock(p.until);
+  const end =
+    p.endsBy === "go-ahead"
+      ? `it goes ahead by ${at} at the latest, and new checks start once it is done.`
+      : p.endsBy === "if-memory"
+        ? `it goes ahead by ${at} only if the machine reports enough free memory; if not, it is not sent and new checks start again.`
+        : p.endsBy === "by-hand"
+          ? `it waits to be applied by hand, and if it hasn't been by ${at}, new checks start again.`
+          : `new checks start once it is done; the step it is on ends by ${at} at the latest.`;
+  return `Paused for ${p.reason} since ${clock(p.since)}${by}; ${end}`;
 }
 
-/** BOS-1800: what the pause waits for, so the owner need not ask whether to stop the running checks. */
+/**
+ * BOS-1800: what the pause waits for, so the owner need not ask whether to stop the running checks. BOS-4330: "can start
+ * now" and "is waiting for the checks" only for an update that starts by itself once they finish.
+ */
 export function pausedWaitText(p: PausedSummary): string {
+  const reason = `${p.reason.charAt(0).toUpperCase()}${p.reason.slice(1)}`;
+  const finish = p.inUse === 0 ? "" : p.inUse === 1 ? " The 1 running check finishes as usual; nothing needs stopping." : ` The ${p.inUse} running checks finish as usual; nothing needs stopping.`;
+  if (p.endsBy === "by-hand") return `${reason} is applied by hand, from its to-do in Decisions. No new merge starts until then.${finish}`;
+  if (p.endsBy === "if-memory") return `${reason} is waiting for enough free memory. No new merge starts until it is done or its wait ends.${finish}`;
+  if (!p.endsBy) return `${reason} is under way. No new merge starts until it is done.${finish}`;
   if (p.inUse === 0) return `Nothing is running, so ${p.reason} can start now. No new merge starts until it is done.`;
-  return `${p.reason.charAt(0).toUpperCase()}${p.reason.slice(1)} is waiting for ${p.inUse === 1 ? "the 1 running check" : `these ${p.inUse} running checks`} to finish; no new merges start until it's done. Nothing needs stopping.`;
+  return `${reason} is waiting for ${p.inUse === 1 ? "the 1 running check" : `these ${p.inUse} running checks`} to finish; no new merges start until it's done. Nothing needs stopping.`;
 }
 
 /** "2 of 5 in use: new checks paused": the slot line while the pause lasts. */

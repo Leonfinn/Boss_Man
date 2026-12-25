@@ -11,7 +11,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { settings } from "../src/db/schema.js";
+import { companies, decisions, settings, updateHolds } from "../src/db/schema.js";
+import { DEPLOY } from "../src/services/decisions.js";
 import { DEPLOY_WAIT_KEY, softHold } from "../src/services/deploy-wait-hold.js";
 import type { DeployWait } from "../src/services/deploy-wait.js";
 
@@ -73,6 +74,27 @@ describe("trial soft hold for a server update with no wait row (BOS-2862)", () =
     expect(await c.deployWait.step()).toBeNull();
     expect(await c.deployWait.step()).toBeNull(); // the same deploy is not adopted twice
     expect((await softHold(c.db, after)).on).toBe(false);
+  });
+
+  // BOS-4330: the hold's record must say who started it. The host reports the id of the request it was sent, which for an
+  // approval is the update card's own id; "the host deployer" is only true when no such card was answered.
+  it("names the approval when the update came from an answered update card", async () => {
+    const c = (ctx = await setup());
+    const id = randomUUID();
+    const [co] = await c.db.insert(companies).values({ name: "Home" }).returning();
+    await c.db.insert(decisions).values({ id, companyId: co!.id, kind: "question", question: "Update?", options: [DEPLOY], recommendedOption: DEPLOY, status: "answered", answer: DEPLOY, answeredAt: new Date(), context: { type: "self_deploy", target: "server", commit: DEPLOYED, changes: [] } });
+    await liveWithNoWait(c, Date.now(), 10_000, { id });
+    const w = await c.deployWait.step();
+    expect(w?.adopted).toBe(true);
+    expect(w?.startedBy).toBe("the owner, Deploy on the update card for e071cf14; no wait was on when it went live, so Boss Man opened this trial hold itself");
+    const [hold] = await c.db.select().from(updateHolds);
+    expect(hold?.reason).toContain("started by the owner, Deploy on the update card for e071cf14");
+  });
+
+  it("names the host deployer when no answered update card has that id", async () => {
+    const c = (ctx = await setup());
+    await liveWithNoWait(c, Date.now(), 10_000);
+    expect((await c.deployWait.step())?.startedBy).toBe("the host deployer, which put e071cf14 live while no wait was on; Boss Man opened this trial hold itself");
   });
 
   it("keeps a hold the owner lifted lifted for the rest of that trial", async () => {

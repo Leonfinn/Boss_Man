@@ -1726,8 +1726,8 @@ export function schedulerService(
      * The run limits the scheduler enforces and how many runs are going, across all companies and in this one, for
      * server_status (BOS-582). `limit` is the number in force; `saved` is the owner's Settings number (else the default).
      * While a server update's soft hold is on (BOS-420) the all-companies and background limits can be lower than saved,
-     * and then `because`, `since` and `until` say why, since when and the latest it lifts (BOS-1634); `mergeChecks` says
-     * whether new merge checks are paused by the same hold. Counts only: no other company's agents or tickets.
+     * and then `because`, `since` and `until` say why, since when and when the update's current step ends (BOS-1634,
+     * BOS-4330: the hold carries on into its next step); `mergeChecks` says whether new merge checks are paused by the same hold. Counts only: no other company's agents or tickets.
      */
     async runLimits(companyId: string) {
       const { maxCompany, inForce } = await limitsNow();

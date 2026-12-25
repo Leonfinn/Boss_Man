@@ -26,7 +26,7 @@ describe("Agents at once: saved and in force", () => {
     const line = await screen.findByTestId("run-limits-in-force");
     expect(line.textContent).toContain("Saved 16 · in force 3 until the update goes in");
     expect(line.textContent).toContain("Lower because a server update is waiting for a quiet machine since ");
-    expect(line.textContent).toContain("goes back to 16 by");
+    expect(line.textContent).toContain("goes back to 16 when the update's hold lifts");
     expect(line.textContent).toContain("Nothing to change");
     expect(line.querySelector("a")?.getAttribute("href")).toBe("#/settings/c1/updates");
     expect(screen.getByTestId("run-limits-background-in-force").textContent).toContain("Saved 2 · in force 0");

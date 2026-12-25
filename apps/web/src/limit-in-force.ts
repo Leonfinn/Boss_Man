@@ -12,9 +12,12 @@ export function inForceHeadline(l: LimitInForce | null | undefined): string | nu
   return `Saved ${l.saved} · in force ${l.inForce} until the update goes in`;
 }
 
-/** The reason in a sentence: why, since when, the latest it lifts, and that the owner has nothing to change. */
+/**
+ * The reason in a sentence: why, since when, when it ends, and that the owner has nothing to change. BOS-4330: `until` is the
+ * end of the step the update is on; the limit stays lower through the next step (the build, the trial), so it promises no more.
+ */
 export function inForceReason(l: LimitInForce): string {
   const since = l.since ? ` since ${clock(l.since)}` : "";
-  const until = l.until ? ` It goes back to ${l.saved} by ${clock(l.until)} at the latest.` : "";
+  const until = l.until ? ` It goes back to ${l.saved} when the update's hold lifts; the step it is on now ends by ${clock(l.until)} at the latest.` : "";
   return `Lower because ${l.because}${since}.${until} Nothing to change: runs already going carry on, and your number comes back by itself.`;
 }

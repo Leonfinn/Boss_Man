@@ -208,8 +208,27 @@ export type ActiveWait = {
 const plus = (since: string, min: number) => new Date(Date.parse(since) + min * 60_000).toISOString();
 const hhmm = (iso: string) => `${iso.slice(11, 16)} UTC`;
 
-export function describeWait(kind: WaitKind, since: string, detail?: string, endsAtOverride?: string, forUpdateOverride?: ActiveWait["forUpdate"]): ActiveWait {
-  const r = WAIT_RULES[kind];
+/**
+ * BOS-4330: what happens at the end of a server update's quiet wait, which its rule alone can't say (deploy-wait.ts step):
+ *  - "go-ahead": an approved update with only checks or runs in the way is sent then.
+ *  - "if-memory": an approved update while memory is short (or the host has not reported): it is sent only if that has
+ *    cleared by then, else it is marked "Not sent" and the hold lifts.
+ *  - "by-hand": the owner applies it by hand. Boss Man never sends it, so the hold just lifts.
+ */
+export type QuietWaitEnd = "go-ahead" | "if-memory" | "by-hand";
+
+/** Is anything but running checks and runs in the way: memory short, or a host that has not reported? The update is not sent then. */
+export const memoryInTheWay = (why: string[]): boolean => why.some((x) => !/merge checks? (is|are) running|runs are going/.test(x));
+
+/** How the wait a server update is in now ends; undefined past the quiet wait (the build, the trial and the hand-over end as their rules say). */
+export function quietWaitEnd(deploy: DeployWaitRow): QuietWaitEnd | undefined {
+  if (deploy.phase === "sent" || deploy.phase === "window" || deploy.phase === "handover") return undefined;
+  return deploy.origin === "hand" ? "by-hand" : memoryInTheWay(deploy.quiet?.why ?? []) ? "if-memory" : "go-ahead";
+}
+
+export function describeWait(kind: WaitKind, since: string, detail?: string, endsAtOverride?: string, forUpdateOverride?: ActiveWait["forUpdate"], endsBy?: QuietWaitEnd): ActiveWait {
+  const rule = WAIT_RULES[kind];
+  const r = endsBy && endsBy !== "go-ahead" ? { ...rule, atEnd: "give-up" as const } : rule;
   const endsAt = endsAtOverride ?? plus(since, r.endMin);
   return {
     kind,
@@ -219,12 +238,12 @@ export function describeWait(kind: WaitKind, since: string, detail?: string, end
     expectedAt: plus(since, r.expectedMin),
     endsAt,
     atEnd: r.atEnd,
-    endsWords: r.atEnd === "go-ahead" ? `goes ahead at ${hhmm(endsAt)} at the latest` : `ends at ${hhmm(endsAt)} and the hold is lifted`,
+    endsWords: endsBy === "if-memory" ? `at ${hhmm(endsAt)} it goes ahead only if the machine reports enough free memory; if not, it is not sent and the hold is lifted` : r.atEnd === "go-ahead" ? `goes ahead at ${hhmm(endsAt)} at the latest` : `ends at ${hhmm(endsAt)} and the hold is lifted`,
   };
 }
 
 /** The shape of the two settings rows this reads; only the fields it needs. */
-export type DeployWaitRow = { phase?: string; approvedAt?: string; sentAt?: string; windowUntil?: string; handoverSince?: string; quiet?: { why?: string[] } };
+export type DeployWaitRow = { phase?: string; origin?: string; approvedAt?: string; sentAt?: string; windowUntil?: string; handoverSince?: string; quiet?: { why?: string[] } };
 
 /**
  * BOS-4330: the wait a server update's row is in now, when it began and when it ends, from WAIT_RULES. The one place this is
@@ -334,7 +353,7 @@ export async function activeWaits(db: Db, opts: { landingSince?: string | null; 
   const serverEndsAt = server?.endsAt;
   if (deploy && server) {
     const why = deploy.quiet?.why?.join("; ");
-    out.push(describeWait(server.kind, server.since, server.kind === "server-quiet" ? why : undefined, server.endsAt));
+    out.push(describeWait(server.kind, server.since, server.kind === "server-quiet" ? why : undefined, server.endsAt, undefined, quietWaitEnd(deploy)));
   }
   if (hold?.since) {
     const isWrap = hold.kind === "wrapup";

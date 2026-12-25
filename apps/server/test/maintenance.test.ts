@@ -2286,6 +2286,21 @@ describe("early building hold (BOS-1955)", () => {
     expect(await c.titles()).toContain("note: Runner update building: new work held");
   });
 
+  it("BOS-4330: a setting change that takes over a building hold, and an update that takes over a wrap-up, keep why they were asked for", async () => {
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    await c.company("App Co", "app-co");
+    const events = async () => (await c.db.select().from(updateHolds)).flatMap((r) => r.events.map((e) => e.text));
+    await c.maintenance.start({ kind: "building" });
+    await c.maintenance.start({ kind: "settings", why: "the first test asked for it." });
+    expect(await events()).toContain("Why: the first test asked for it.");
+    expect(await c.maintenance.cancel()).toBe(true);
+    c.advance(MIN);
+    expect((await c.maintenance.start({ kind: "wrapup" })).kind).toBe("wrapup");
+    c.advance(MIN);
+    expect((await c.maintenance.start({ kind: "update", why: "the second test asked for it." })).kind).toBe("update");
+    expect(await events()).toContain("Why: the second test asked for it.");
+  });
+
   it("the real drain takes the hold over and keeps its start; its own deadline starts then", async () => {
     const c = (ctx = await setup({ reconnectMs: 1000 }));
     await c.company("App Co", "app-co");
