@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { shortValue, traceToolFields } from "../src/session-manager.js";
+import { TRACE_CLIP } from "@boss-man/shared";
+import { ReasoningBuffer, shortValue, traceToolFields } from "../src/session-manager.js";
 
 // The Thinking trace's short input (BOS-1368): what the runner forwards for a tool call, before the
 // server redacts and stores it. Kept tiny so a whole file pasted into a tool can't ride a run event.
@@ -38,5 +39,35 @@ describe("tool fields are redacted before they leave the runner (BOS-1368 securi
     const f = traceToolFields({ command: "curl -H 'Authorization: Bearer abc123secret' x" }, "ok", "run sk-abcdefghijklmnop");
     expect(f.inputSummary).not.toContain("abc123secret");
     expect(f.title).not.toContain("sk-abcdefghijklmnop");
+  });
+});
+
+// BOS-4755: thinking chunks arrive in tiny deltas; coalescing keeps a run from writing thousands of runner_events rows,
+// and one reasoning streak is capped at what the live Thinking trace can show.
+describe("reasoning chunk coalescing (BOS-4755)", () => {
+  it("joins consecutive chunks, redacts them and caps one streak at TRACE_CLIP.reasoning", () => {
+    const sent: string[] = [];
+    const buf = new ReasoningBuffer((t) => sent.push(t), { flushChars: 500, flushMs: 60_000 });
+    buf.add("I think ");
+    buf.add("the key is sk-abcdefghijklmnopqrstuvwx.");
+    buf.add("x".repeat(4000));
+    buf.add("more ignored after the cap");
+    buf.reset();
+    const joined = sent.join("");
+    expect(sent.length).toBeGreaterThan(1);
+    expect(joined).not.toContain("sk-abcdefghijklmnopqrstuvwx");
+    expect(joined).toContain("[redacted]");
+    expect(joined).not.toContain("more ignored after the cap");
+    expect(joined.length).toBeLessThanOrEqual(TRACE_CLIP.reasoning);
+  });
+
+  it("flushes in bounded pieces and starts a fresh cap after reset", () => {
+    const sent: string[] = [];
+    const buf = new ReasoningBuffer((t) => sent.push(t), { flushChars: 500, flushMs: 60_000 });
+    buf.add("a".repeat(1200));
+    buf.reset();
+    buf.add("b".repeat(1200));
+    buf.reset();
+    expect(sent.map((t) => t.length)).toEqual([500, 500, 200, 500, 500, 200]);
   });
 });

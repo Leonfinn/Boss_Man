@@ -358,6 +358,12 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     if (event.type !== "run.update") return event;
     const u = event.update as Record<string, unknown>;
     if (!u) return event;
+    // BOS-4755: the reasoning text is never read back from runner_events (the live Thinking trace uses this event
+    // before storage, and the Run page shows only the reasoning marker); store an empty marker so an older runner
+    // image sending one event per thought chunk cannot keep growing the table.
+    if (u.kind === "reasoning") {
+      return { ...event, update: { kind: "reasoning", ...(typeof u.at === "string" ? { at: u.at } : {}) } } as RunnerEvent;
+    }
     const redacted: Record<string, unknown> = { ...u };
     let changed = false;
     for (const k of ["inputSummary", "resultSummary", "text", "title"] as const) {

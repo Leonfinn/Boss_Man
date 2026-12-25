@@ -178,6 +178,59 @@ export function traceToolFields(rawInput: unknown, rawText: string, title: strin
   };
 }
 
+/** How many characters of one reasoning streak are coalesced into a run.update before flushing (BOS-4755). */
+export const REASONING_FLUSH_CHARS = 500;
+
+/**
+ * BOS-4755: coalesces the adapter's agent_thought_chunk deltas into a few run.update events instead of one per
+ * chunk, capped at TRACE_CLIP.reasoning chars per reasoning streak (the amount the live Thinking trace can show).
+ * A timer flushes a short partial thought so the live trace stays responsive; reset() flushes and starts a new streak.
+ * Exported so tests can check the cap and redaction without an agent.
+ */
+export class ReasoningBuffer {
+  private pending = "";
+  private sent = 0;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  constructor(
+    private readonly send: (text: string) => void,
+    private readonly opts: { flushChars?: number; maxChars?: number; flushMs?: number } = {},
+  ) {}
+  add(chunk: string) {
+    const flushAt = this.opts.flushChars ?? REASONING_FLUSH_CHARS;
+    let rest = chunk;
+    while (rest) {
+      const room = (this.opts.maxChars ?? TRACE_CLIP.reasoning) - this.sent;
+      if (room <= 0) break;
+      const take = rest.slice(0, Math.min(room, Math.max(1, flushAt - this.pending.length)));
+      this.sent += take.length;
+      this.pending += take;
+      rest = rest.slice(take.length);
+      if (this.pending.length >= flushAt) this.flush();
+    }
+    if (this.pending && !this.timer) {
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        this.flush();
+      }, this.opts.flushMs ?? 750);
+      this.timer.unref?.();
+    }
+  }
+  flush() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (!this.pending) return;
+    const text = redact(this.pending);
+    this.pending = "";
+    if (text.trim()) this.send(text);
+  }
+  reset() {
+    this.flush();
+    this.sent = 0;
+  }
+}
+
 /** The permission option kinds ACP defines; the runner answers with these only. */
 const KNOWN_PERMISSION_KINDS = new Set(["allow_once", "allow_always", "reject_once", "reject_always"]);
 /** Where `setAsideUnknownPermissionKinds` keeps every kind the agent offered. */
@@ -1459,7 +1512,19 @@ export class SessionManager {
   }
 
   private async start(cmd: StartCommand) {
-    const { emit } = this.opts;
+    const rawEmit = this.opts.emit;
+    const runId = cmd.runId;
+    const reasoning = new ReasoningBuffer((text) => rawEmit({ type: "run.update", runId, update: { kind: "reasoning", text, at: new Date().toISOString() } }));
+    const emit = (event: RunnerEvent) => {
+      if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "reasoning") {
+        reasoning.add(String((event.update as { text?: unknown }).text ?? ""));
+        return;
+      }
+      // A non-reasoning run.update (a tool call, reply, checkpoint or message) or the run's own boundary flushes the
+      // pending reasoning first and starts a new streak, so the Thinking trace keeps its step order (BOS-4755).
+      if (event.type === "run.update" || event.type === "run.ended" || event.type === "run.started" || event.type === "run.workspace" || event.type === "run.permission_request") reasoning.reset();
+      rawEmit(event);
+    };
     let lastCostMicros = 0;
     let costBaselineNeeded = false;
     let lastContextUsed = -Infinity;
@@ -1869,10 +1934,11 @@ export class SessionManager {
         case "agent_thought_chunk": {
           // The model's own reasoning (ACP's thought chunk; Claude Code, and some OpenCode and Codex
           // models, send it; where they don't, the tool calls still record). Sent as a separate
-          // reasoning update; the server joins consecutive chunks into one step.
+          // reasoning update; the server joins consecutive chunks into one step. BOS-4755 coalesces chunks
+          // and caps one streak at the Thinking trace's clip size, so a token stream is not thousands of rows.
           const content = u.content as { type?: string; text?: string } | undefined;
-          // Redacted before it is sent: this text is stored in runner_events whole (security review BOS-1368).
-          if (content?.type === "text" && content.text) emit({ type: "run.update", runId: cmd.runId, update: { kind: "reasoning", text: redact(content.text.slice(0, 4000)), at: new Date().toISOString() } });
+          // Redacted in ReasoningBuffer before it leaves the runner.
+          if (content?.type === "text" && content.text) emit({ type: "run.update", runId: cmd.runId, update: { kind: "reasoning", text: content.text, at: new Date().toISOString() } });
           return;
         }
         case "agent_message_chunk": {
