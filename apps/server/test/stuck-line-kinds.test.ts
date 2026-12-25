@@ -2050,7 +2050,16 @@ describe("replay: 24 hours of live merge-line rows through the ledger (BOS-4020)
     // 45-minute fallback (68 minutes allowed after the margin): any slot-stalled card it raises is for a check that ran
     // past that, and still uses that recorded source rather than a fixed number.
     expect(fired).toEqual([]);
-    for (const c of (await ctx.faultCards("merge-slot-stalled")).filter((c) => !isGroupedWakeAlert(c))) expect(c.question).toContain("usually takes about 45 minutes");
+    for (const c of await ctx.faultCards("merge-slot-stalled")) {
+      const wake = (c.context as { undeliveredWakes?: { grouped?: boolean; members?: Array<{ kind?: string; question?: string }> } }).undeliveredWakes;
+      if (wake?.grouped) {
+        const members = (wake.members ?? []).filter((m) => m.kind === "merge-slot-stalled");
+        expect(members.length).toBeGreaterThan(0);
+        for (const m of members) expect(m.question).toContain("usually takes about 45 minutes");
+      } else {
+        expect(c.question).toContain("usually takes about 45 minutes");
+      }
+    }
   }, 600_000);
 });
 
