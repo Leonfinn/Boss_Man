@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, decisions, failureSignatures, fundingSources, quotaSamples, runnerEvents, runners, runs, settings } from "../src/db/schema.js";
-import { failureSignaturesDays, KEEP_FOR_CONTEXT, measureRunnerEvents, pruneFailureSignatures, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsCeilingBytes, runnerEventsDays, runnerEventsMinDays, RUNNER_EVENTS_CEILING_BYTES, RUNNER_EVENTS_GROWTH_KEY, RUNNER_EVENTS_MIN_KEEP_DAYS } from "../src/services/housekeeping.js";
+import { failureSignaturesDays, KEEP_FOR_CONTEXT, measureRunnerEvents, pruneFailureSignatures, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsCeilingBytes, runnerEventsDays, runnerEventsMinDays, RUNNER_EVENTS_CEILING_BYTES, RUNNER_EVENTS_GROWTH_KEY, RUNNER_EVENTS_INDEX_ALLOWANCE, RUNNER_EVENTS_MIN_KEEP_DAYS } from "../src/services/housekeeping.js";
 import { serverStatusService } from "../src/services/server-status.js";
 
 const DAY = 86_400_000;
@@ -276,6 +276,66 @@ describe("runner events size ceiling (BOS-4755)", () => {
     expect(row?.dedupeKey).toBeNull();
     await pruneRunnerEvents(db, { ...base, ceilingBytes: Math.max(1, live - 1) });
     expect(raised).toHaveLength(2);
+    await close();
+  });
+
+  it("does not raise the could-not-get-under card when the size pass ran out of batches, and leaves alert keys alone", async () => {
+    const { db, close, now, co, rn } = await seed();
+    const cutoff = new Date(now.getTime() - 30 * DAY);
+    // A recent newest row is always protected; the old rows below it are the rows the ceiling can trim.
+    await db.insert(runnerEvents).values(event(rn.id, 1000, 1, now));
+    const baseLive = await measureRunnerEvents(db, { now, cutoff });
+    await db.insert(runnerEvents).values(
+      Array.from({ length: 10 }, (_, i) =>
+        event(rn.id, i + 1, 20 - i, now, {
+          payload: { runId: "00000000-0000-0000-0000-000000000000", update: { kind: "tool_call", title: `t${String(i).padStart(2, "0")} ${"x".repeat(200)}` } },
+        }),
+      ),
+    );
+    const allLive = await measureRunnerEvents(db, { now, cutoff });
+    const ceiling = Math.floor(((baseLive.heapBytes + allLive.heapBytes) / 2) * RUNNER_EVENTS_INDEX_ALLOWANCE);
+    const raised: Array<{ kind: string; question: string; companyId: string; dedupeKey: string }> = [];
+    const alert = async (input: { kind: string; question: string; companyId: string; dedupeKey: string }) => {
+      raised.push(input);
+      await db
+        .insert(decisions)
+        .values({ companyId: input.companyId, kind: "question", question: input.question, recommendedOption: "Got it", tier: "ceo", status: "open", dedupeKey: input.dedupeKey, context: { ladder: { kind: input.kind } } } as never);
+      return { id: "card" };
+    };
+    const base = { now, ceilingBytes: ceiling, batch: 1, alert: alert as never, homeCompany: async () => co.id };
+
+    // 10 eligible rows but only two batches: more to delete, still over, so no card and no keys touched.
+    await pruneRunnerEvents(db, { ...base, maxBatches: 2 });
+    expect(raised).toHaveLength(0);
+    expect(await rowCount(db)).toBe(9);
+
+    // A pass that can keep going finishes the trim and raises the trimmed-to-fit card.
+    await pruneRunnerEvents(db, { ...base, maxBatches: 100 });
+    expect(raised).toHaveLength(1);
+    expect(raised[0]!.dedupeKey).toContain("trimmed");
+    expect(raised[0]!.question).toContain("trimmed");
+    expect(await rowCount(db)).toBeGreaterThan(1);
+
+    // Once only rows younger than the minimum keep remain, a short batch proves nothing more can go: raise "over".
+    await pruneRunnerEvents(db, { ...base, ceilingBytes: 1 });
+    expect(raised).toHaveLength(2);
+    expect(raised[1]!.dedupeKey).toContain("over");
+    expect(raised[1]!.question).toContain("could not get under");
+
+    // Answer the cards, add more old rows, and run a pass that runs out of batches: neither key is freed and no card repeats.
+    await db.update(decisions).set({ status: "answered", answer: "Got it" });
+    await db.insert(runnerEvents).values(
+      Array.from({ length: 5 }, (_, i) =>
+        event(rn.id, 200 + i, 20 - i, now, {
+          payload: { runId: "00000000-0000-0000-0000-000000000000", update: { kind: "tool_call", title: `m${i} ${"y".repeat(200)}` } },
+        }),
+      ),
+    );
+    await pruneRunnerEvents(db, { ...base, ceilingBytes: 1, maxBatches: 1 });
+    expect(raised).toHaveLength(2);
+    const keys = await db.select({ dedupeKey: decisions.dedupeKey }).from(decisions);
+    expect(keys).toHaveLength(2);
+    expect(keys.every((r) => r.dedupeKey !== null)).toBe(true);
     await close();
   });
 

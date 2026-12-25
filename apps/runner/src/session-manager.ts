@@ -184,36 +184,112 @@ export const REASONING_FLUSH_CHARS = 500;
 export const REASONING_MARKER_MS = 60_000;
 
 const SECRET_ASSIGNMENT = /^[ \t]*[A-Za-z0-9_.-]*(?:password|passwd|secret|token|key|api[_-]?key|apikey|auth[_-]?token)[A-Za-z0-9_.-]*\s*[:=]/i;
-const SECRET_QUOTED_KEY = /"(?:password|passwd|secret|token|api[_-]?key|apikey|authorization|cookie)"\s*:/i;
-const SECRET_LINE_REST = /\b(?:cookie\s*[:=]|failed query:|bm_session=)/i;
+const SECRET_LINE_REST = /\b(?:cookie\s*[:=]|bm_session=)/i;
+const COOKIE_START = /\bcookie\s*[:=]/i;
+const SECRET_QUOTED_NAME = /"(?:password|passwd|secret|token|api[_-]?key|apikey|authorization|cookie)"/gi;
+const FAILED_QUERY = "failed query:";
+
+type ReasoningBoundary = { cut: number; openStart: number | null };
 
 /**
  * BOS-4755: where the current raw reasoning can safely be split for redaction. Anything that may still
- * grow into a secret (a trailing token, the word after Bearer/Basic, an open PEM block, or a sensitive
- * assignment line) is held back so redaction always sees the whole secret, never a half of it.
+ * grow into a secret (a trailing token, the word after Bearer/Basic, an open PEM block, a sensitive line
+ * whose value could be on the next line, a quoted key waiting for its closing quote, or a failed query)
+ * is held back so redaction always sees the whole secret, never a half of it. `openStart` names a held
+ * construct that redaction cannot match when it is unfinished (an open PEM, an unclosed quoted value or
+ * a failed query), so reset and the cap can emit a [redacted] marker instead of the raw text.
  */
-function safeReasoningEnd(raw: string): number {
+function reasoningBoundary(raw: string): ReasoningBoundary {
   let cut = raw.length;
+  let openStart: number | null = null;
+  const protectedRanges: Array<[number, number]> = [];
+  const hold = (at: number, open = false) => {
+    const pos = Math.max(0, at);
+    cut = Math.min(cut, pos);
+    if (open && (openStart === null || pos < openStart)) openStart = pos;
+  };
+
+  const endRe = /-----END [A-Z ]*PRIVATE KEY-----/;
   for (const m of raw.matchAll(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g)) {
-    if (raw.indexOf("-----END", m.index! + m[0].length) < 0) cut = Math.min(cut, m.index!);
+    const beginAt = m.index!;
+    const endMatch = endRe.exec(raw.slice(beginAt + m[0].length));
+    if (!endMatch) hold(beginAt, true);
+    else protectedRanges.push([beginAt, beginAt + m[0].length + endMatch.index + endMatch[0].length]);
   }
-  const partial = raw.match(/-----BEGIN[^\n]*$/);
-  if (partial?.index != null) cut = Math.min(cut, partial.index);
+  const partialBegin = /-----BEGIN(?: [A-Z ]*)?-{0,4}$/.exec(raw);
+  if (partialBegin?.index != null) hold(partialBegin.index, true);
+
+  for (const m of raw.matchAll(SECRET_QUOTED_NAME)) {
+    const nameStart = m.index!;
+    let p = nameStart + m[0].length;
+    while (p < raw.length && /\s/.test(raw[p]!)) p++;
+    if (p >= raw.length) {
+      hold(nameStart, true);
+      continue;
+    }
+    if (raw[p] !== ":") continue;
+    p++;
+    while (p < raw.length && /\s/.test(raw[p]!)) p++;
+    if (p >= raw.length) {
+      hold(nameStart, true);
+      continue;
+    }
+    if (raw[p] !== '"') continue;
+    const close = raw.indexOf('"', p + 1);
+    if (close < 0) hold(nameStart, true);
+    else protectedRanges.push([nameStart, close + 1]);
+  }
+
+  const failed = /failed query:/i.exec(raw);
+  if (failed?.index != null) hold(failed.index, true);
+  for (let len = Math.min(FAILED_QUERY.length, raw.length); len >= 1; len--) {
+    if (FAILED_QUERY.startsWith(raw.slice(raw.length - len).toLowerCase())) {
+      hold(raw.length - len);
+      break;
+    }
+  }
+
+  const lines: Array<{ start: number; end: number; text: string; nl: boolean }> = [];
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\n") {
+      lines.push({ start, end: i, text: raw.slice(start, i), nl: true });
+      start = i + 1;
+    }
+  }
+  lines.push({ start, end: raw.length, text: raw.slice(start), nl: false });
+
+  const pendingSecretLine = (text: string) => {
+    const assign = SECRET_ASSIGNMENT.exec(text);
+    if (assign && text.slice(assign[0].length).trim() === "") return true;
+    const cookie = COOKIE_START.exec(text);
+    return !!cookie && text.slice(cookie.index + cookie[0].length).trim() === "";
+  };
+  for (let i = 0; i < lines.length; i++) {
+    if (!pendingSecretLine(lines[i]!.text)) continue;
+    const next = lines.slice(i + 1).find((l) => l.text.trim() !== "");
+    if (!next || !next.nl) hold(lines[i]!.start);
+  }
+
   const lineStart = raw.lastIndexOf("\n") + 1;
   const tail = raw.slice(lineStart);
-  if (SECRET_ASSIGNMENT.test(tail)) cut = Math.min(cut, lineStart);
-  const quoted = SECRET_QUOTED_KEY.exec(tail);
-  if (quoted) cut = Math.min(cut, lineStart + quoted.index);
-  const lineRest = SECRET_LINE_REST.exec(tail);
-  if (lineRest) cut = Math.min(cut, lineStart + lineRest.index);
+  if (SECRET_ASSIGNMENT.test(tail)) hold(lineStart);
+  if (SECRET_LINE_REST.test(tail)) hold(lineStart);
+
   for (const m of raw.matchAll(/(^|[^A-Za-z0-9_])(bearer|basic)\b/gi)) {
     const at = m.index! + m[1]!.length;
     const rest = raw.slice(m.index! + m[0].length);
-    if (/^\s*(?:[A-Za-z0-9._~+/-]+=*)?$/.test(rest)) cut = Math.min(cut, at);
+    if (/^\s*(?:[A-Za-z0-9._~+/-]+=*)?\s*$/.test(rest)) hold(at);
   }
-  const token = raw.match(/\S+$/);
-  if (token?.index != null) cut = Math.min(cut, token.index);
-  return cut;
+  const token = raw.match(/(\S+)[ \t]*$/);
+  if (token?.index != null) hold(token.index);
+
+  for (const [from, to] of protectedRanges) {
+    if (cut <= from || cut >= to) continue;
+    if (openStart !== null && openStart >= from && openStart <= to) hold(from, true);
+    else cut = to;
+  }
+  return { cut, openStart };
 }
 
 /**
@@ -260,13 +336,20 @@ export class ReasoningBuffer {
     this.send("");
   }
   private emitStable(force: boolean) {
-    const cut = safeReasoningEnd(this.raw);
+    const { cut } = reasoningBoundary(this.raw);
     if (cut <= 0) return;
     if (!force && cut < this.flushAt) return;
     const segment = this.raw.slice(0, cut);
     this.raw = this.raw.slice(cut);
     if (this.sent >= this.maxChars) return;
     this.sendPiece(redact(segment));
+  }
+  private finalize() {
+    if (!this.raw) return;
+    const { openStart } = reasoningBoundary(this.raw);
+    const text = openStart !== null ? `${redact(this.raw.slice(0, openStart))}[redacted]` : redact(this.raw);
+    this.raw = "";
+    if (this.sent < this.maxChars) this.sendPiece(text);
   }
   add(chunk: string) {
     if (!chunk) return;
@@ -280,6 +363,15 @@ export class ReasoningBuffer {
     this.seen += take.length;
     this.raw += take;
     this.emitStable(false);
+    if (overflow || this.seen >= this.maxChars) {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+      this.finalize();
+      this.maybeMarker();
+      return;
+    }
     if (this.sent >= this.maxChars) {
       this.raw = "";
       if (this.timer) {
@@ -289,7 +381,6 @@ export class ReasoningBuffer {
       this.maybeMarker();
       return;
     }
-    if (overflow || this.seen >= this.maxChars) this.maybeMarker();
     if (this.raw && !this.timer) {
       this.timer = setTimeout(() => {
         this.timer = undefined;
@@ -310,7 +401,7 @@ export class ReasoningBuffer {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
-    if (this.raw && this.sent < this.maxChars) this.sendPiece(redact(this.raw));
+    this.finalize();
     this.raw = "";
     this.seen = 0;
     this.sent = 0;

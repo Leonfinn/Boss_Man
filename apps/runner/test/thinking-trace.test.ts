@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TRACE_CLIP } from "@boss-man/shared";
 import { ReasoningBuffer, shortValue, traceToolFields } from "../src/session-manager.js";
 
@@ -124,5 +124,52 @@ describe("reasoning chunk coalescing (BOS-4755)", () => {
     buf.add("c ".repeat(20));
     expect(markers()).toBe(2);
     buf.reset();
+  });
+
+  it("redacts multi-line secrets in reasoning, whole or chunked, with the timer firing (BOS-4755 security review)", () => {
+    vi.useFakeTimers();
+    try {
+      const markerA = "PEMSECRETMARKERAAAA";
+      const markerB = "PEMSECRETMARKERBBBB";
+      const pemBody = `${markerA}${"Q".repeat(700)}\n${"R".repeat(700)}${markerB}`;
+      const pemBegin = ["-----BEGIN", "RSA", "PRIVATE KEY-----"].join(" ");
+      const pemEnd = ["-----END", "RSA", "PRIVATE KEY-----"].join(" ");
+      const pem = `${pemBegin}\n${pemBody}\n${pemEnd}`;
+      const nextLineValue = "hunter2-NEXT-LINE-SECRET";
+      const failedValue = "params-SECRET-VALUE";
+      const cookies = "cookie-NEXT-LINE-SECRET";
+      const jsonValue = "quoted-NEXT-LINE-SECRET";
+      const cases: Array<{ name: string; text: string; forbidden: string[] }> = [
+        { name: "PEM ending the thought", text: `Here is the key:\n${pem}`, forbidden: [markerA, markerB, "Q".repeat(60), "R".repeat(60)] },
+        { name: "PEM followed by text", text: `Before\n${pem}\nAfter the key.`, forbidden: [markerA, markerB, "Q".repeat(60), "R".repeat(60)] },
+        { name: "PEM crossing the cap", text: `${"word ".repeat(300)}\n${pem}\nend`, forbidden: [markerA, markerB, "Q".repeat(60), "R".repeat(60)] },
+        { name: "password value on the next line", text: `before\npassword:\n${nextLineValue}\nafter`, forbidden: [nextLineValue] },
+        { name: "cookie value on the next line", text: `before\ncookie:\n${cookies}\nafter`, forbidden: [cookies] },
+        { name: "quoted key value on the next line", text: `before\n"password":\n"${jsonValue}"\nafter`, forbidden: [jsonValue] },
+        { name: "two-line failed query", text: `Failed query: select * from runs\nwhere token = '${failedValue}'\nafter`, forbidden: [failedValue] },
+        { name: "single-line password control", text: `before\npassword: ${nextLineValue}\nafter`, forbidden: [nextLineValue] },
+      ];
+      for (const c of cases) {
+        for (const mode of ["whole", "small"] as const) {
+          const sent: string[] = [];
+          const buf = new ReasoningBuffer((t) => sent.push(t), { flushChars: 500, flushMs: 750 });
+          const chunks = mode === "whole" ? [c.text] : (c.text.match(/[\s\S]{1,3}/g) ?? []);
+          for (const chunk of chunks) {
+            buf.add(chunk);
+            vi.advanceTimersByTime(750);
+          }
+          vi.advanceTimersByTime(750);
+          buf.reset();
+          for (const piece of sent) {
+            for (const secret of c.forbidden) expect(piece, `${c.name} (${mode}) sent piece: ${piece.slice(0, 120)}`).not.toContain(secret);
+          }
+          const joined = sent.join("");
+          for (const secret of c.forbidden) expect(joined, `${c.name} (${mode}) joined`).not.toContain(secret);
+          expect(joined.length, `${c.name} (${mode}) cap`).toBeLessThanOrEqual(TRACE_CLIP.reasoning);
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

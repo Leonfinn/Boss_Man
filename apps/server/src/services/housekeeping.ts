@@ -255,6 +255,7 @@ export async function pruneRunnerEvents(
   let heapBytes = measured?.heapBytes ?? 0;
   const overBefore = !!measured && heapBytes > heapCeiling;
   let trimmed = 0;
+  let lastBatchShort = false;
   if (!stopped && overBefore) {
     const minCutoff = new Date(at.getTime() - minDays * DAY_MS);
     for (let i = 0; i < maxBatches; i++) {
@@ -266,10 +267,19 @@ export async function pruneRunnerEvents(
       total += gone.n;
       trimmed += gone.n;
       heapBytes -= gone.bytes;
-      if (gone.n === 0 || gone.n < batch || heapBytes <= heapCeiling) break;
+      if (gone.n < batch) {
+        lastBatchShort = true;
+        break;
+      }
+      if (heapBytes <= heapCeiling) break;
     }
   }
   const stillOver = !stopped && !!measured && heapBytes > heapCeiling;
+  const overAlert = stillOver && lastBatchShort;
+  const ranOutOfBatches = stillOver && !lastBatchShort;
+  if (ranOutOfBatches) {
+    opts.log?.(`runner_events size clean-up continues tomorrow: still over the ceiling after ${maxBatches} batch(es) of ${batch}`);
+  }
   const fileBytes = stopped ? null : await runnerEventsTableBytes(db);
 
   if (measured) {
@@ -284,7 +294,7 @@ export async function pruneRunnerEvents(
     );
   }
 
-  const shouldAlert = !stopped && overBefore && (trimmed > 0 || stillOver);
+  const shouldAlert = !stopped && overBefore && (trimmed > 0 || overAlert) && !ranOutOfBatches;
   const clearlyUnder = !stopped && !!measured && !overBefore && measured.estimatedBytes * 10 < ceiling * 9;
   if (!stopped && opts.alert && (shouldAlert || clearlyUnder)) {
     let companyId = (await opts.homeCompany?.().catch(() => null)) ?? null;
@@ -292,20 +302,20 @@ export async function pruneRunnerEvents(
     if (companyId) {
       const overKey = `runner-events-size-over:${companyId}`;
       const trimmedKey = `runner-events-size-trimmed:${companyId}`;
-      const key = stillOver ? overKey : trimmedKey;
+      const key = overAlert ? overKey : trimmedKey;
       if (shouldAlert) {
         const [existing] = await db.select({ id: decisions.id }).from(decisions).where(eq(decisions.dedupeKey, key)).limit(1);
         if (!existing) {
           const top = topGrowthText(measured!.breakdown);
           const fileText = fileBytes === null ? "unknown" : formatBytes(fileBytes);
-          const action = stillOver
-            ? `The clean-up could not get under the ceiling: protected rows and rows younger than ${minDays} days already use that much. Check the daily growth log or server_status runnerEventsGrowth for the largest event types; if the minimum keep is the cause, the owner can lower BOSSMAN_RUNNER_EVENTS_MIN_DAYS or raise BOSSMAN_RUNNER_EVENTS_MAX_BYTES in the host's .env.`
-            : `The clean-up removed the oldest rows older than ${minDays} days (cutting into the ${days}-day keep) to get back under the ceiling. Check the daily growth log or server_status runnerEventsGrowth for the largest event types; the owner can raise BOSSMAN_RUNNER_EVENTS_MAX_BYTES or lower BOSSMAN_RUNNER_EVENTS_MIN_DAYS in the host's .env if that trade-off is not wanted.`;
+          const action = overAlert
+            ? `The clean-up could not get under the ceiling: protected rows and rows younger than ${minDays} days already use that much. Check the daily growth log or server_status runnerEventsGrowth for the largest event types; if the minimum keep is the cause, the owner can lower BOSSMAN_RUNNER_EVENTS_MIN_DAYS or raise BOSSMAN_RUNNER_EVENTS_MAX_BYTES in the host's .env (images.env on a packaged install).`
+            : `The clean-up removed the oldest rows older than ${minDays} days (cutting into the ${days}-day keep) to get back under the ceiling. Check the daily growth log or server_status runnerEventsGrowth for the largest event types; the owner can raise BOSSMAN_RUNNER_EVENTS_MAX_BYTES or lower BOSSMAN_RUNNER_EVENTS_MIN_DAYS in the host's .env (images.env on a packaged install) if that trade-off is not wanted.`;
           await opts.alert({
             companyId,
             kind: "runner_events_table_size",
             from: "ceo",
-            why: stillOver
+            why: overAlert
               ? `runner messages live data is over its ${formatBytes(ceiling)} ceiling and could not be trimmed under it`
               : `runner messages live data passed its ${formatBytes(ceiling)} ceiling and was trimmed to fit`,
             dedupeKey: key,
