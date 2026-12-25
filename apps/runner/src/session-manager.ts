@@ -4,27 +4,31 @@
 // and cost is reported as deltas (R34).
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
+import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv } from "./command-env.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
+import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
 import { addonList, checkAddons } from "./addons.js";
+import { AGY_SERVER_ENV_NAME, hideAgyToken, newAgyServerToken } from "./agy-server-check.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { MessageBlocks } from "./message-blocks.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
-import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
+import { gitAuthorEnv, isClone,RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 import { PlainGitError } from "./git-config-guard.js";
+import { storeEnv } from "./store.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
 
@@ -172,6 +176,237 @@ export function traceToolFields(rawInput: unknown, rawText: string, title: strin
     ...(input ? { inputSummary: redact(input) } : {}),
     ...(result.text ? { resultSummary: result } : {}),
   };
+}
+
+/** How many characters of one reasoning streak are coalesced into a run.update before flushing (BOS-4755). */
+export const REASONING_FLUSH_CHARS = 500;
+/** BOS-4755: while a streak is past its cap, keep the run's last-event clock fresh with an empty marker at most this often. */
+export const REASONING_MARKER_MS = 60_000;
+
+const SECRET_ASSIGNMENT = /^[ \t]*[A-Za-z0-9_.-]*(?:password|passwd|secret|token|key|api[_-]?key|apikey|auth[_-]?token)[A-Za-z0-9_.-]*\s*[:=]/i;
+const SECRET_LINE_REST = /\b(?:cookie\s*[:=]|bm_session=)/i;
+const COOKIE_START = /\bcookie\s*[:=]/i;
+const SECRET_QUOTED_NAME = /"(?:password|passwd|secret|token|api[_-]?key|apikey|authorization|cookie)"/gi;
+const FAILED_QUERY = "failed query:";
+
+type ReasoningBoundary = { cut: number; openStart: number | null };
+
+/**
+ * BOS-4755: where the current raw reasoning can safely be split for redaction. Anything that may still
+ * grow into a secret (a trailing token, the word after Bearer/Basic, an open PEM block, a sensitive line
+ * whose value could be on the next line, a quoted key waiting for its closing quote, or a failed query)
+ * is held back so redaction always sees the whole secret, never a half of it. `openStart` names a held
+ * construct that redaction cannot match when it is unfinished (an open PEM, an unclosed quoted value or
+ * a failed query), so reset and the cap can emit a [redacted] marker instead of the raw text.
+ */
+function reasoningBoundary(raw: string): ReasoningBoundary {
+  let cut = raw.length;
+  let openStart: number | null = null;
+  const protectedRanges: Array<[number, number]> = [];
+  const hold = (at: number, open = false) => {
+    const pos = Math.max(0, at);
+    cut = Math.min(cut, pos);
+    if (open && (openStart === null || pos < openStart)) openStart = pos;
+  };
+
+  const endRe = /-----END [A-Z ]*PRIVATE KEY-----/;
+  for (const m of raw.matchAll(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g)) {
+    const beginAt = m.index!;
+    const endMatch = endRe.exec(raw.slice(beginAt + m[0].length));
+    if (!endMatch) hold(beginAt, true);
+    else protectedRanges.push([beginAt, beginAt + m[0].length + endMatch.index + endMatch[0].length]);
+  }
+  const partialBegin = /-----BEGIN(?: [A-Z ]*)?-{0,4}$/.exec(raw);
+  if (partialBegin?.index != null) hold(partialBegin.index, true);
+
+  for (const m of raw.matchAll(SECRET_QUOTED_NAME)) {
+    const nameStart = m.index!;
+    let p = nameStart + m[0].length;
+    while (p < raw.length && /\s/.test(raw[p]!)) p++;
+    if (p >= raw.length) {
+      hold(nameStart, true);
+      continue;
+    }
+    if (raw[p] !== ":") continue;
+    p++;
+    while (p < raw.length && /\s/.test(raw[p]!)) p++;
+    if (p >= raw.length) {
+      hold(nameStart, true);
+      continue;
+    }
+    if (raw[p] !== '"') continue;
+    const close = raw.indexOf('"', p + 1);
+    if (close < 0) hold(nameStart, true);
+    else protectedRanges.push([nameStart, close + 1]);
+  }
+
+  const failed = /failed query:/i.exec(raw);
+  if (failed?.index != null) hold(failed.index, true);
+  for (let len = Math.min(FAILED_QUERY.length, raw.length); len >= 1; len--) {
+    if (FAILED_QUERY.startsWith(raw.slice(raw.length - len).toLowerCase())) {
+      hold(raw.length - len);
+      break;
+    }
+  }
+
+  const lines: Array<{ start: number; end: number; text: string; nl: boolean }> = [];
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\n") {
+      lines.push({ start, end: i, text: raw.slice(start, i), nl: true });
+      start = i + 1;
+    }
+  }
+  lines.push({ start, end: raw.length, text: raw.slice(start), nl: false });
+
+  const pendingSecretLine = (text: string) => {
+    const assign = SECRET_ASSIGNMENT.exec(text);
+    if (assign && text.slice(assign[0].length).trim() === "") return true;
+    const cookie = COOKIE_START.exec(text);
+    return !!cookie && text.slice(cookie.index + cookie[0].length).trim() === "";
+  };
+  for (let i = 0; i < lines.length; i++) {
+    if (!pendingSecretLine(lines[i]!.text)) continue;
+    const next = lines.slice(i + 1).find((l) => l.text.trim() !== "");
+    if (!next || !next.nl) hold(lines[i]!.start);
+  }
+
+  const lineStart = raw.lastIndexOf("\n") + 1;
+  const tail = raw.slice(lineStart);
+  if (SECRET_ASSIGNMENT.test(tail)) hold(lineStart);
+  if (SECRET_LINE_REST.test(tail)) hold(lineStart);
+
+  for (const m of raw.matchAll(/(^|[^A-Za-z0-9_])(bearer|basic)\b/gi)) {
+    const at = m.index! + m[1]!.length;
+    const rest = raw.slice(m.index! + m[0].length);
+    if (/^\s*(?:[A-Za-z0-9._~+/-]+=*)?\s*$/.test(rest)) hold(at);
+  }
+  const token = raw.match(/(\S+)[ \t]*$/);
+  if (token?.index != null) hold(token.index);
+
+  for (const [from, to] of protectedRanges) {
+    if (cut <= from || cut >= to) continue;
+    if (openStart !== null && openStart >= from && openStart <= to) hold(from, true);
+    else cut = to;
+  }
+  return { cut, openStart };
+}
+
+/**
+ * BOS-4755: coalesces the adapter's agent_thought_chunk deltas into a few run.update events instead of one per
+ * chunk, capped at TRACE_CLIP.reasoning chars per reasoning streak (the amount the live Thinking trace can show).
+ * Redaction runs only on whole tokens/lines so a secret split across a chunk or flush boundary cannot leak its
+ * tail. A timer flushes a short partial thought so the live trace stays responsive; past the cap an empty
+ * reasoning marker is sent at most once a minute so the run still counts as alive; reset() flushes and starts a
+ * new streak. Exported so tests can check the cap and redaction without an agent.
+ */
+export class ReasoningBuffer {
+  private raw = "";
+  private seen = 0;
+  private sent = 0;
+  private lastMarkerAt = -Infinity;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  constructor(
+    private readonly send: (text: string) => void,
+    private readonly opts: { flushChars?: number; maxChars?: number; flushMs?: number; markerMs?: number; now?: () => number } = {},
+  ) {}
+  private get maxChars() {
+    return this.opts.maxChars ?? TRACE_CLIP.reasoning;
+  }
+  private get flushAt() {
+    return this.opts.flushChars ?? REASONING_FLUSH_CHARS;
+  }
+  private now() {
+    return (this.opts.now ?? Date.now)();
+  }
+  private sendPiece(text: string) {
+    let rest = text;
+    while (rest && this.sent < this.maxChars) {
+      const room = this.maxChars - this.sent;
+      const take = rest.slice(0, Math.min(room, this.flushAt));
+      rest = rest.slice(take.length);
+      this.sent += take.length;
+      if (take.trim()) this.send(take);
+    }
+  }
+  private maybeMarker() {
+    const at = this.now();
+    if (at - this.lastMarkerAt < (this.opts.markerMs ?? REASONING_MARKER_MS)) return;
+    this.lastMarkerAt = at;
+    this.send("");
+  }
+  private emitStable(force: boolean) {
+    const { cut } = reasoningBoundary(this.raw);
+    if (cut <= 0) return;
+    if (!force && cut < this.flushAt) return;
+    const segment = this.raw.slice(0, cut);
+    this.raw = this.raw.slice(cut);
+    if (this.sent >= this.maxChars) return;
+    this.sendPiece(redact(segment));
+  }
+  private finalize() {
+    if (!this.raw) return;
+    const { openStart } = reasoningBoundary(this.raw);
+    const text = openStart !== null ? `${redact(this.raw.slice(0, openStart))}[redacted]` : redact(this.raw);
+    this.raw = "";
+    if (this.sent < this.maxChars) this.sendPiece(text);
+  }
+  add(chunk: string) {
+    if (!chunk) return;
+    const room = this.maxChars - this.seen;
+    if (room <= 0) {
+      this.maybeMarker();
+      return;
+    }
+    const take = chunk.slice(0, room);
+    const overflow = take.length < chunk.length;
+    this.seen += take.length;
+    this.raw += take;
+    this.emitStable(false);
+    if (overflow || this.seen >= this.maxChars) {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+      this.finalize();
+      this.maybeMarker();
+      return;
+    }
+    if (this.sent >= this.maxChars) {
+      this.raw = "";
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+      this.maybeMarker();
+      return;
+    }
+    if (this.raw && !this.timer) {
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        this.emitStable(true);
+      }, this.opts.flushMs ?? 750);
+      this.timer.unref?.();
+    }
+  }
+  flush() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.emitStable(true);
+  }
+  reset() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.finalize();
+    this.raw = "";
+    this.seen = 0;
+    this.sent = 0;
+    this.lastMarkerAt = -Infinity;
+  }
 }
 
 /** The permission option kinds ACP defines; the runner answers with these only. */
@@ -522,6 +757,8 @@ type RunState = {
   openCalls: Set<string>;
   /** BOS-3731: the poll that sends session/cancel for a queued atNextStep message; set while one waits, so the cancel goes out once. */
   nextStepPoll?: ReturnType<typeof setInterval>;
+  /** BOS-4755: this run's emit wrapper, so steered messages flush pending reasoning before themselves. */
+  emit?: (event: RunnerEvent) => void;
 };
 
 /**
@@ -556,6 +793,13 @@ export class SessionManager {
     this.sessionCosts.delete(sessionId);
     this.sessionCosts.set(sessionId, costMicros);
     if (this.sessionCosts.size > 500) this.sessionCosts.delete(this.sessionCosts.keys().next().value as string);
+  }
+  /** The last OpenCode token total counted per session id (BOS-4505): a resumed run counts from here. Capped, oldest dropped. */
+  private readonly sessionTokens = new Map<string, OpencodeTokens>();
+  private rememberSessionTokens(sessionId: string, tokens: OpencodeTokens) {
+    this.sessionTokens.delete(sessionId);
+    this.sessionTokens.set(sessionId, tokens);
+    if (this.sessionTokens.size > 500) this.sessionTokens.delete(this.sessionTokens.keys().next().value as string);
   }
   /** Short names of the temp folders live fenced runs use (BOS-1087), so two runs never share one and the sweep spares them. */
   private readonly liveTmpNames = new Set<string>();
@@ -710,13 +954,21 @@ export class SessionManager {
     agentId: string | null,
     fn: (ctx: { shouldYield: () => boolean }) => Promise<T>,
     maxHoldMs?: number,
+    /**
+     * BOS-4519: a bounded window for a database whose agent never goes idle by itself. The hold goes on at once (new runs
+     * for that database wait), the live run is given up to `waitMs` to end, then fn runs and shouldYield turns true after
+     * `workMs` (not when a run waits, since runs are already waiting by design). Resolves null, with the hold let go, when
+     * the live run did not end in time.
+     */
+    bounded?: { waitMs: number; workMs: number; pollMs?: number },
   ): Promise<T | null> {
     if (this.opencodeHeld) return null;
-    if (agentId !== null) {
-      if (this.opencodeAgentHolds.has(agentId) || [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)) return null;
-    } else {
-      if (this.opencodeSharedHold || [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced)) return null;
-    }
+    const live = () =>
+      agentId !== null
+        ? [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)
+        : [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced);
+    if (agentId !== null ? this.opencodeAgentHolds.has(agentId) : this.opencodeSharedHold) return null;
+    if (!bounded && live()) return null;
     let release = () => {};
     const hold = { promise: new Promise<void>((r) => (release = r)), waiting: false };
     if (agentId !== null) this.opencodeAgentHolds.set(agentId, hold);
@@ -731,11 +983,29 @@ export class SessionManager {
     };
     const backstop = maxHoldMs === undefined ? null : setTimeout(letGo, maxHoldMs);
     try {
+      if (bounded) {
+        const deadline = Date.now() + bounded.waitMs;
+        while (live()) {
+          if (Date.now() >= deadline) return null;
+          await new Promise((r) => setTimeout(r, bounded.pollMs ?? 1000));
+        }
+        const workEnds = Date.now() + bounded.workMs;
+        return await fn({ shouldYield: () => Date.now() >= workEnds });
+      }
       return await fn({ shouldYield: () => hold.waiting });
     } finally {
       if (backstop) clearTimeout(backstop);
       letGo();
     }
+  }
+
+  /**
+   * The agents that have a run live now, or one still in setup after run.start (the agent history clean-up skips their homes,
+   * BOS-3475: a starting run is about to reopen its session, so its transcript must not go). A run is in `startingAgents` from
+   * run.start until start() settles, and in `runs` from before start() settles until it ends, so there is no gap.
+   */
+  liveAgentIds(): string[] {
+    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...this.startingAgents.values()])];
   }
 
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
@@ -791,6 +1061,8 @@ export class SessionManager {
   }
 
   private starting = new Set<string>();
+  /** BOS-3475: run id -> agent id of each run between run.start and the end of its setup (see liveAgentIds). */
+  private startingAgents = new Map<string, string>();
   private cancelledEarly = new Set<string>();
   /** BOS-4404: the setup step each starting run is on, and its repeat timer, until run.started or its end. */
   private setupSteps = new Map<string, { step: RunSetupStep; timer: ReturnType<typeof setInterval> }>();
@@ -841,8 +1113,10 @@ export class SessionManager {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
+        this.startingAgents.set(command.runId, command.agentId);
         void this.start(command).finally(() => {
           this.starting.delete(command.runId);
+          this.startingAgents.delete(command.runId);
           this.setupDone(command.runId);
         });
         return;
@@ -898,7 +1172,7 @@ export class SessionManager {
         return;
       case "workspace.release":
         void this.opts.workspaces
-          ?.release({ projectId: command.projectId, ticketId: command.ticketId })
+          ?.release({ projectId: command.projectId, ticketId: command.ticketId }, { keepScratch: command.keepScratch })
           .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${command.ticketId}: ${String((err as Error)?.message ?? err)}` }));
         return;
       case "workspace.file": {
@@ -932,11 +1206,13 @@ export class SessionManager {
         const spec = { projectId: command.projectId, ticketId: command.ticketId };
         const ws = this.opts.workspaces;
         // A base diff with a default branch needs origin fetched: the merge secrets give that fetch its credential.
+        // BOS-4656: a later page of a review diff carries the base and head page 1 used, so the runner diffs that exact pair.
+        const pin = command.pinnedBase && command.pinnedHead ? { baseCommit: command.pinnedBase, head: command.pinnedHead } : undefined;
         const work = command.range === "last_turn"
           ? ws.lastTurnDiff(spec)
           : command.baseRef
-            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets))
-            : ws.diff(spec);
+            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets, pin))
+            : ws.diff(spec, undefined, undefined, {}, pin);
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
           (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err) }),
@@ -981,6 +1257,22 @@ export class SessionManager {
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
           .then((secrets) => ws.mergeLineConflicts({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.branches, secrets))
+          .then(
+            (data) => reply(command.requestId, { ok: true, data }),
+            (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+          );
+        return;
+      }
+      case "workspace.trialMerge": {
+        // BOS-4470: the read-only trial merge the same-files hold asks before it holds anything.
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
+          .then((secrets) => ws.trialMerge(command.projectId, command.target, command.items, command.fetch, secrets))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1128,7 +1420,8 @@ export class SessionManager {
         const reply = this.opts.reply ?? (() => {});
         (this.opts.resolveCompanyEnv?.("check") ?? Promise.resolve({} as Record<string, string>))
           .then(async (env) => {
-            while (command.agentKind === "opencode" && this.opencodeHeld) await this.opencodeHeld.promise; // BOS-616
+            // BOS-616, BOS-4519: the probe opens an OpenCode database too (the shared one), so it waits for that hold as well.
+            for (let h = this.opencodeHeld ?? this.opencodeSharedHold; command.agentKind === "opencode" && h; h = this.opencodeHeld ?? this.opencodeSharedHold) await h.promise;
             return env;
           })
           .then((env) => probeModels(command.agentKind, env, { baseEnv: this.opts.baseEnv, adapterBin: this.opts.adapterBins?.[command.agentKind] }))
@@ -1181,9 +1474,10 @@ export class SessionManager {
           // message is never delivered twice; a run that ended meanwhile gets nothing.
           const runId = command.runId;
           const text = command.text;
+          const runEmit = run.emit ?? this.opts.emit;
           void steer(text).then((outcome) => {
             if (outcome === "injected") {
-              this.opts.emit({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length, steered: true } });
+              runEmit({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length, steered: true } });
             } else if (this.runs.get(runId) === run) {
               run.queued.push(text);
             } else {
@@ -1243,6 +1537,10 @@ export class SessionManager {
     // The git credential stays with the daemon, which pushes and fetches itself (BOS-322): the session gets
     // every other granted secret, and a push from inside it fails fast instead of prompting.
     Object.assign(env, withoutGitCredentials(secrets), { GIT_TERMINAL_PROMPT: "0", DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
+    // BOS-4439: a tool server's login is never in the program's start-up environment, which every command inherits and which a
+    // command can read from /proc. The program gets it as a header from the runner's own copy of the secret (session set-up).
+    const toolLogins = leaveToolLoginsOut(env, cmd.agentKind, cmd.mcpServers);
+    for (const name of toolLogins.kept) this.opts.log?.(`run ${cmd.runId}: tool-server login ${name} is also this agent's own model login, so it stays in the program's environment`);
     if (cmd.agentKind === "claude" && cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
       // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
       env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
@@ -1251,12 +1549,18 @@ export class SessionManager {
       // Codex's default mode sends approvals to its own reviewer instead of Boss Man (spike S2).
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
-      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}) });
+      // BOS-4439: Codex keeps its own model login in the commands it runs unless its shell environment policy says otherwise.
+      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}), shell_environment_policy: codexShellPolicy(existing.shell_environment_policy) });
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
-    if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
+    if (cmd.agentKind === "opencode") {
+      Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
+      // BOS-4439: OpenCode starts its commands through $SHELL, so the wrapper takes the model login names out of them.
+      Object.assign(env, openCodeShellEnv(base.SHELL));
+    }
     // BOS-3379: Google's agy never updates itself; a new version is a reviewed change to agy-pin.ts.
-    if (cmd.agentKind === "antigravity") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+    // BOS-4616: and its local server answers only a caller with this run's own token. Both after the secrets, so none overrides them.
+    if (cmd.agentKind === "antigravity") Object.assign(env, { AGY_CLI_DISABLE_AUTO_UPDATE: "true", [AGY_SERVER_ENV_NAME]: newAgyServerToken() });
     if (this.opts.coordDir) Object.assign(env, checkQueueEnv(this.opts.coordDir, base.BOSSMAN_CHECK_SLOT));
     // Kept scratch (BOS-592): proofs and check logs that /tmp loses on every restart. Made here so a command
     // that only wants to write into it never has to, and reported as a warning when it can't be made.
@@ -1273,8 +1577,18 @@ export class SessionManager {
       try {
         mkdirSync(dir, { recursive: true });
         env.BOSSMAN_SCRATCH = dir;
+        // The sweep ages a scratch folder by its own mtime, so a run starting on it keeps it.
+        const now = new Date();
+        utimesSync(dir, now, now);
       } catch (err) {
-        this.opts.log?.(`couldn't make the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
+        this.opts.log?.(`couldn't make or refresh the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
+      }
+    } else if (!cmd.workspace && cmd.scratchId && typeof this.opts.workspaces?.openNoCheckoutScratch === "function") {
+      // BOS-4472: a run with no checkout (a no-repo ticket, or no ticket) had no BOSSMAN_SCRATCH at all, and the fence refuses /tmp.
+      try {
+        env.BOSSMAN_SCRATCH = this.opts.workspaces.openNoCheckoutScratch(cmd.scratchId);
+      } catch (err) {
+        this.opts.log?.(`couldn't make the kept scratch ${cmd.scratchId}: ${String((err as Error)?.message ?? err)}`);
       }
     }
     // Which ticket this run is for, so a check script that can't write the scratch itself (a fenced run) leaves its log
@@ -1337,7 +1651,7 @@ export class SessionManager {
     if (fence.pnpmStore) {
       // pnpm keeps the store's location in HOME's config; without this it starts a new store in the worktree.
       mkdirSync(fence.pnpmStore, { recursive: true });
-      env.npm_config_store_dir = fence.pnpmStore;
+      Object.assign(env, storeEnv(fence.pnpmStore));
       readWrite.push(fence.pnpmStore);
     }
     // The ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): the agent writes its proofs and logs there, and
@@ -1397,7 +1711,19 @@ export class SessionManager {
   }
 
   private async start(cmd: StartCommand) {
-    const { emit } = this.opts;
+    const rawEmit = this.opts.emit;
+    const runId = cmd.runId;
+    const reasoning = new ReasoningBuffer((text) => rawEmit({ type: "run.update", runId, update: { kind: "reasoning", text, at: new Date().toISOString() } }));
+    const emit = (event: RunnerEvent) => {
+      if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "reasoning") {
+        reasoning.add(String((event.update as { text?: unknown }).text ?? ""));
+        return;
+      }
+      // A non-reasoning run.update (a tool call, reply, checkpoint or message) or the run's own boundary flushes the
+      // pending reasoning first and starts a new streak, so the Thinking trace keeps its step order (BOS-4755).
+      if (event.type === "run.update" || event.type === "run.ended" || event.type === "run.started" || event.type === "run.workspace" || event.type === "run.permission_request") reasoning.reset();
+      rawEmit(event);
+    };
     let lastCostMicros = 0;
     let costBaselineNeeded = false;
     let lastContextUsed = -Infinity;
@@ -1474,9 +1800,10 @@ export class SessionManager {
       if (cmd.agentKind === "opencode" && secrets.SYNTHETIC_API_KEY) await refreshSyntheticModels();
       env = this.launchEnv(cmd, secrets);
     } catch (err) {
-      // The keys arrived; what failed is the agent's own settings: the OpenCode settings text says what to fix, and any
+      // BOS-4439: a tool-server list the strip can't read ends the run here, in its own words; it never starts with the login passed on.
+      // Otherwise the keys arrived and what failed is the agent's own settings: the OpenCode settings text says what to fix, and any
       // other fault (a bad CODEX_CONFIG in the runner's environment) gets a plain sentence before its raw message.
-      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: agentSettingsError(err) });
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: err instanceof CommandEnvError ? `This run was not started: ${err.message}.` : agentSettingsError(err) });
       return;
     }
 
@@ -1565,8 +1892,19 @@ export class SessionManager {
       mkdirSync(cmd.cwd, { recursive: true });
       if (cmd.agentKind === "antigravity") {
         const agy = this.opts.antigravity;
-        if (!agy?.installed()) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
+        if (!agy || (!agy.installed() && !agy.updateDue())) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
         bin = agy.binPath();
+        // BOS-4616: before the sign-in is copied anywhere, this agy must be known to keep other programs out of its local server.
+        const blocked = await agy.blocked(AGY_RUN_STOPPED);
+        if (this.cancelledEarly.delete(cmd.runId)) {
+          dropSkills();
+          emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
+          return;
+        }
+        if (blocked) {
+          agy.reportStop(); // before run.ended, so the server holds the put-back work with the reason instead of starting it again
+          throw new Error(blocked);
+        }
         agyDir = agy.runDir(cmd.runId);
         // agy reads its tool servers from its own config file, not from session/new (it advertises no MCP capability).
         const set = agy.launch(agyDir, antigravityServers(this.opts.mcpUrl, cmd, secrets, (m) => emit({ type: "runner.log", level: "warn", message: m })));
@@ -1682,10 +2020,10 @@ export class SessionManager {
     }
     let stderr = "";
     child.stderr?.on("data", (d) => {
-      stderr = (stderr + String(d)).slice(-4000);
+      stderr = hideAgyToken(stderr + String(d), env).slice(-4000);
     });
 
-    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
+    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();
@@ -1795,10 +2133,11 @@ export class SessionManager {
         case "agent_thought_chunk": {
           // The model's own reasoning (ACP's thought chunk; Claude Code, and some OpenCode and Codex
           // models, send it; where they don't, the tool calls still record). Sent as a separate
-          // reasoning update; the server joins consecutive chunks into one step.
+          // reasoning update; the server joins consecutive chunks into one step. BOS-4755 coalesces chunks
+          // and caps one streak at the Thinking trace's clip size, so a token stream is not thousands of rows.
           const content = u.content as { type?: string; text?: string } | undefined;
-          // Redacted before it is sent: this text is stored in runner_events whole (security review BOS-1368).
-          if (content?.type === "text" && content.text) emit({ type: "run.update", runId: cmd.runId, update: { kind: "reasoning", text: redact(content.text.slice(0, 4000)), at: new Date().toISOString() } });
+          // Redacted in ReasoningBuffer before it leaves the runner.
+          if (content?.type === "text" && content.text) emit({ type: "run.update", runId: cmd.runId, update: { kind: "reasoning", text: content.text, at: new Date().toISOString() } });
           return;
         }
         case "agent_message_chunk": {
@@ -1856,17 +2195,55 @@ export class SessionManager {
     const agent = connection.agent;
 
     // Token use over the run's turns, from each PromptResponse.usage (ACP marks it unstable) (R67).
-    let usage: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number } | undefined;
-    const countTokens = (response: unknown) => {
+    type RunUsage = { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number };
+    let usage: RunUsage | undefined;
+    const addUsage = (a: RunUsage | undefined, b: RunUsage) => ({
+      inputTokens: (a?.inputTokens ?? 0) + b.inputTokens,
+      outputTokens: (a?.outputTokens ?? 0) + b.outputTokens,
+      cachedReadTokens: (a?.cachedReadTokens ?? 0) + b.cachedReadTokens,
+      cachedWriteTokens: (a?.cachedWriteTokens ?? 0) + b.cachedWriteTokens,
+    });
+    /** The reply's own figure: what the agent says this turn used (OpenCode 1.x: only its last model call). */
+    const replyUsage = (response: unknown): RunUsage | undefined => {
       const u = (response as { usage?: { inputTokens?: number; outputTokens?: number; cachedReadTokens?: number | null; cachedWriteTokens?: number | null } | null } | null)?.usage;
-      if (!u || typeof u.inputTokens !== "number" || typeof u.outputTokens !== "number") return;
+      if (!u || typeof u.inputTokens !== "number" || typeof u.outputTokens !== "number") return undefined;
       const n = (v: number | null | undefined) => (typeof v === "number" && v > 0 ? Math.round(v) : 0);
-      usage = {
-        inputTokens: (usage?.inputTokens ?? 0) + n(u.inputTokens),
-        outputTokens: (usage?.outputTokens ?? 0) + n(u.outputTokens),
-        cachedReadTokens: (usage?.cachedReadTokens ?? 0) + n(u.cachedReadTokens),
-        cachedWriteTokens: (usage?.cachedWriteTokens ?? 0) + n(u.cachedWriteTokens),
-      };
+      return { inputTokens: n(u.inputTokens), outputTokens: n(u.outputTokens), cachedReadTokens: n(u.cachedReadTokens), cachedWriteTokens: n(u.cachedWriteTokens) };
+    };
+    // OpenCode (BOS-4505): the reply carries only the turn's last call, so the run's tokens are the growth of the session's
+    // running total in OpenCode's own store (opencode-usage.ts). `storeTokens` is the last total counted; null means there is
+    // none yet (a reopened session this runner has no figure for, and the baseline read at open failed): the next reading is
+    // then only a baseline. `unreadUsage` holds the reply figures of turns the store could not be read for; the next good reading
+    // covers those turns, so they count only if the run ends without one.
+    let storeTokens: OpencodeTokens | null = null;
+    let unreadUsage: RunUsage | undefined;
+    const readStore = async () => {
+      if (cmd.agentKind !== "opencode" || !state.sessionId) return null;
+      const dataHome = opencodeDataHomeOf(env);
+      if (!dataHome) return null;
+      const r = await readOpencodeSessionTokens({ dataHome, agentsRoot: this.opts.fence?.agentsRoot ?? null, sessionId: state.sessionId });
+      if ("why" in r) {
+        this.opts.log?.(`run ${cmd.runId}: couldn't read the session's tokens from OpenCode's store (${r.why}); counting the reply's figure`);
+        return null;
+      }
+      return r.tokens;
+    };
+    const countTokens = async (response: unknown) => {
+      const reply = replyUsage(response);
+      if (cmd.agentKind !== "opencode") {
+        if (reply) usage = addUsage(usage, reply);
+        return;
+      }
+      const now = await readStore();
+      if (!now) {
+        if (reply) unreadUsage = addUsage(unreadUsage, reply);
+        return;
+      }
+      unreadUsage = undefined;
+      if (storeTokens) usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
+      else if (reply) usage = addUsage(usage, reply);
+      storeTokens = now;
+      if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
@@ -1878,7 +2255,8 @@ export class SessionManager {
       for (const settle of state.pendingPermissions.values()) settle("deny");
       const reply = message.update();
       if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(usage ? { usage } : {}) });
+      const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
+      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}) });
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();
@@ -1937,7 +2315,7 @@ export class SessionManager {
         let pre = await mcpPreflight(this.opts.mcpUrl, cmd.mcpToken, { budgetMs, ...tuning });
         if (pre.ok || !this.runs.has(cmd.runId)) return pre;
         emit({ type: "runner.log", level: "warn", message: `mcp-preflight: Boss Man tools unreachable for run ${cmd.runId} after ${pre.attempts} tries over ${Math.round(pre.waitedMs / 1000)}s (${pre.lastError}); retrying once.` });
-        emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: "Boss Man tools didn't load, retrying." } });
+        emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: TOOLS_RETRY_NOTICE } });
         pre = await mcpPreflight(this.opts.mcpUrl, cmd.mcpToken, { budgetMs, ...tuning });
         if (!pre.ok) emit({ type: "runner.log", level: "error", message: `mcp-preflight: Boss Man tools still unreachable for run ${cmd.runId} (${pre.lastError}).` });
         return pre;
@@ -1946,7 +2324,7 @@ export class SessionManager {
         // An older server that doesn't send mcpRequired: wait, then start the turn anyway, saying so.
         const pre = await waitForBossMan(this.opts.mcpPreflightMs, this.opts.mcpPreflightTuning);
         if (!this.runs.has(cmd.runId)) return;
-        if (!pre.ok) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: "Boss Man tools could not be reached after a retry; this turn may run without them." } });
+        if (!pre.ok) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: TOOLS_UNREACHABLE_NOTICE } });
       }
       // agy advertises no MCP capability: its tool servers are in its own config file, written before it started (BOS-3379).
       const supported = cmd.agentKind === "antigravity" ? { http: true } : (init.agentCapabilities as { mcpCapabilities?: Record<string, boolean | undefined> } | undefined)?.mcpCapabilities;
@@ -2042,6 +2420,16 @@ export class SessionManager {
         return { ...(fresh as { sessionId: string; configOptions?: unknown[] | null }), resumed: false };
       };
       const session = await this.setupStep(cmd.runId, "session open", openSession);
+      // BOS-4616: agy's local server is up now and nothing has been asked of it yet. It must refuse a caller without the token.
+      if (cmd.agentKind === "antigravity") {
+        const open = await this.setupStep(cmd.runId, "session open", () => this.opts.antigravity!.checkRun(child.pid!, agyDir!, () => this.runs.has(cmd.runId)));
+        if (!this.runs.has(cmd.runId)) return;
+        if (open) {
+          killGroup(child, 0, mark); // at once: finish() gives a well-behaved agent 5 s, and this one is answering strangers
+          finish(null, open);
+          return;
+        }
+      }
       // Claude Code has read the file by now. Production runs are unfenced and share one user, so don't leave the token readable for the whole run (BOS-553 review).
       if (cmd.agentKind === "claude") dropMcp();
       state.sessionId = session.sessionId;
@@ -2049,6 +2437,14 @@ export class SessionManager {
         const earlier = this.sessionCosts.get(session.sessionId);
         if (earlier === undefined) costBaselineNeeded = true;
         else lastCostMicros = earlier;
+      }
+      // BOS-4505: where this session's token total stands before the first prompt, so a turn counts only what it added.
+      // A session the run just made holds nothing yet. A reopened one starts from the figure this runner last counted, or,
+      // after a runner restart, from a reading taken now (before any turn, so no turn is lost, and the history is never
+      // counted again); if that read fails the first reading after a turn is the baseline instead.
+      if (cmd.agentKind === "opencode") {
+        if (!session.resumed) storeTokens = NO_OPENCODE_TOKENS;
+        else storeTokens = this.sessionTokens.get(session.sessionId) ?? (await readStore());
       }
       state.cancel = () => void agent.notify(methods.agent.session.cancel, { sessionId: session.sessionId });
       // Steering (BOS-1016): claude-agent-acp and codex-acp advertise it; OpenCode doesn't, so its messages wait for the turn to end.
@@ -2131,25 +2527,27 @@ export class SessionManager {
       };
       let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: first }] });
       turnEnded();
-      countTokens(result);
+      await countTokens(result);
       await checkpoint("after a turn");
       // Messages that arrived during the turn continue the same session (R37).
       while (state.queued.length && this.runs.has(cmd.runId)) {
-        const text = state.queued.splice(0).join("\n\n");
+        const held = state.queued.splice(0);
+        const text = held.join("\n\n");
         // The step shown on the ticket's feed is short (the full text is in the conversation anyway),
         // but a long owner message should still be recognisable rather than cut after a couple of lines.
-        emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length } });
+        // One report per message (BOS-3656): a joined one is cut, and the chat would answer a message past the cut again.
+        for (const m of held) emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: m.slice(0, 4000), fullLength: m.length } });
         message.split();
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
         turnEnded();
-        countTokens(result);
+        await countTokens(result);
         await checkpoint("after a turn");
       }
       finish(result.stopReason, null);
     } catch (err) {
       // A dying agent shows first as "ACP connection closed"; wait briefly so its exit message (with stderr) is reported instead.
       if (child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 2000));
-      let message = String((err as Error)?.message ?? err);
+      let message = hideAgyToken(String((err as Error)?.message ?? err), env);
       if (cmd.agentKind === "antigravity") {
         // BOS-3379: any failure of a Google run gets a fresh reading at once (a used-up window or a lapsed sign-in
         // shows there; what agy says when a window runs out was never seen). agy's -32000 "Authentication required"
@@ -2158,6 +2556,9 @@ export class SessionManager {
         const code = (err as { code?: unknown })?.code;
         if (code === -32000 || /authentication required/i.test(message)) message = `${AGY_SIGNIN_NEEDED} ${message}`.slice(0, 500);
       }
+      // BOS-4505: a turn that failed (the provider refused a call, the agent died) still ran the calls before it, and
+      // OpenCode's store holds them; the reply that would have carried a figure never came.
+      if (cmd.agentKind === "opencode" && this.runs.has(cmd.runId)) await countTokens(undefined);
       if (this.runs.has(cmd.runId)) finish(null, sessionError(cmd.agentKind, message));
     }
   }

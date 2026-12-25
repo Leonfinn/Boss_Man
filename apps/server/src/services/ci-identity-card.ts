@@ -100,6 +100,7 @@ export async function ensureCiIdentityCard(db: Db, companyId: string, ciToken: s
       rollback: "Delete the GIT_CI_TOKEN secret in Settings → Secrets: the gate goes back to pushing with your token.",
       ofDecisionId: "system",
       extraOption: CI_KEEP_EMAILS,
+      repeat: "once",
     });
     return row ? "raised" : "none";
   } catch {

@@ -7,7 +7,7 @@ import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
-import { agents, decisions, reviewRequests, runners, ticketMessages, tickets } from "../db/schema.js";
+import { agents, decisions, reviewDiffPins, reviewRequests, runners, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { RunnerGone } from "./runners.js";
@@ -25,16 +25,45 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
+import { sendBackDetail } from "./boss-man-moves.js";
 
-/** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. */
-export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base"): Promise<WorkspaceDiff> {
+export type DiffPin = { runId: string; baseCommit: string; head: string; diffHash: string; staleBase: string | null };
+
+/** BOS-4656: the base, head and diff-text hash a reviewer's first page of this ticket's diff read, or null when they have not read one. */
+export async function diffPin(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewerAgentId: string | null | undefined): Promise<DiffPin | null> {
+  if (!reviewerAgentId) return null;
+  const [row] = await ctx.db
+    .select({ runId: reviewDiffPins.runId, baseCommit: reviewDiffPins.baseCommit, head: reviewDiffPins.head, diffHash: reviewDiffPins.diffHash, staleBase: reviewDiffPins.staleBase })
+    .from(reviewDiffPins)
+    .where(and(eq(reviewDiffPins.ticketId, ticketId), eq(reviewDiffPins.reviewerAgentId, reviewerAgentId)));
+  return row ?? null;
+}
+
+/** BOS-4656: remember the base, head and diff-text hash page 1 read, replacing any earlier pin for this reviewer and ticket. */
+export async function saveDiffPin(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewerAgentId: string | null | undefined, pin: DiffPin): Promise<void> {
+  if (!reviewerAgentId) return;
+  const values = { runId: pin.runId, baseCommit: pin.baseCommit, head: pin.head, diffHash: pin.diffHash, staleBase: pin.staleBase, updatedAt: new Date() };
+  await ctx.db
+    .insert(reviewDiffPins)
+    .values({ ticketId, reviewerAgentId, ...values })
+    .onConflictDoUpdate({ target: [reviewDiffPins.ticketId, reviewDiffPins.reviewerAgentId], set: values });
+}
+
+/** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. BOS-4656: a later page passes the base and head page 1 used so it cannot come from another diff. */
+export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base", pin?: DiffPin): Promise<WorkspaceDiff> {
   const { db, deps, ticketWithRepo } = ctx;
   const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId, companyId);
   if (!repoUrl) throw new ReviewError(422, "That ticket's project has no git repo, so there's no diff to review.");
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
   if (!runner) throw new ReviewError(409, "The company has no runner.");
   try {
-    return await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({ type: "workspace.diff", requestId, projectId: t.projectId, ticketId, ...(range === "last_turn" ? { range } : { baseRef: defaultBranch }) }));
+    return await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({
+      type: "workspace.diff",
+      requestId,
+      projectId: t.projectId,
+      ticketId,
+      ...(range === "last_turn" ? { range } : { baseRef: defaultBranch, ...(pin ? { pinnedBase: pin.baseCommit, pinnedHead: pin.head } : {}) }),
+    }));
   } catch (err) {
     throw new ReviewError(409, (err as Error).message);
   }
@@ -169,7 +198,7 @@ export async function submit(
 ) {
   // `reviewState`, not `state`: as in review.ts, the ctx's state keeps the name it had there.
   const { db, state: reviewState, landings, ticketWithRepo, landingStale, checkHoldInput, startHold } = ctx;
-  const { t, projectName } = await ticketWithRepo(ticketId, input.companyId);
+  const { t, repoUrl, projectName } = await ticketWithRepo(ticketId, input.companyId);
   // The owner approving over a reviewer's hold must hear that nothing merged, not get a quiet "approved" (BOS-808).
   if (!input.reviewerAgentId && input.verdict === "approved" && (await openHold(db, ticketId))) throw new ReviewHeldError();
   if (input.hold) {
@@ -280,14 +309,23 @@ export async function submit(
   if (ready.length > 1) throw new ReviewError(422, `You hold more than one review here (${ready.map((r) => r.kind).join(", ")}); say which with kind.`);
   const row = ready[0]!;
   const who = row.kind === "code" ? input.reviewer : `${input.reviewer}, ${row.kind} review`;
+  const needsBranchHead = !!repoUrl && !t.noCode && !!t.branch;
+  // BOS-4503: read the branch head cheaply via head() (one rev-parse on runners with "branch-head", falling back to diff()
+  // on older runners) instead of a full diff, and retry once if a transient runner error returns null on a code branch.
+  const readNowHead = async (): Promise<string | null> => {
+    const first = await this.head(ticketId).catch(() => null);
+    if (first || !needsBranchHead) return first;
+    return await this.head(ticketId).catch(() => null);
+  };
   if (input.verdict === "approved") {
-    // BOS-1528: stamp the head this reviewer approved on their own row, now, not whatever the branch is at when the last
-    // review of the round comes in. A runner that can't say leaves the row unstamped (it never blocks a review).
-    const nowHead = await this.diff(ticketId).then((x) => x.head || null, () => null);
+    // BOS-1528 / BOS-4503: stamp the head this reviewer approved on their own row, now, not whatever the branch is at when
+    // the last review of the round comes in. Prefer head() over diff() and preserve row.readHead when the runner transiently
+    // fails so an unchanged branch is never stamped with head: null and bounced at merge.
+    const nowHead = await readNowHead();
     // BOS-1567: stamp the head the reviewer READ (their last `review diff`). If the branch moved since, only clean merges of
-    // main (signoffCovers) may have come in; any other move refuses the approval, and the reviewer reads again. No diff read
-    // (null), or a runner that can't say now: the submit-time head, as before.
-    let approvedHead = nowHead;
+    // main (signoffCovers) may have come in; any other move refuses the approval, and the reviewer reads again. If the
+    // submit-time lookup transiently failed, fall back to row.readHead (the commit the reviewer actually read) and never wipe it.
+    let approvedHead = nowHead ?? row.readHead;
     if (row.readHead && nowHead && row.readHead !== nowHead) {
       const covered = (await this.signoffCovers(ticketId, row.readHead, nowHead).catch(() => null))?.covers === true;
       if (!covered) {
@@ -298,12 +336,17 @@ export async function submit(
       // "newest" and reopen reviewers already approved on the newer head.
       approvedHead = nowHead;
     }
-    await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead });
+    if (needsBranchHead && !approvedHead) {
+      // BOS-4503: never record an unstamped approval on a code branch when both submit-time head lookup and readHead are missing;
+      // doing so poisons passedHead() and bounces the entire round back to in_progress at merge.
+      throw new ReviewError(409, "Couldn't read the branch's current commit from the runner, so your approval wasn't recorded. Retry submitting your review (or read the diff again first).");
+    }
+    await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead ?? row.readHead });
     // "Passed, hold merge": the pass stands, and every path into a merge now waits for the hold to end (BOS-808).
     if (input.hold) await startHold(t, row, input.hold, who);
   } else {
     // BOS-1958: keep the head this verdict was given on, so a later move to review can tell whether the code changed since.
-    const askedHead = await this.diff(ticketId).then((x) => x.head || null, () => null);
+    const askedHead = (await readNowHead()) ?? row.readHead;
     await decide(db, row.id, { status: "changes_requested", notes: formatReviewComments(who, input.comments ?? [], diffText, input.summary), comments: input.comments ?? [], head: askedHead });
   }
   // BOS-3943 (companion to reversing R85's mover-skip): if this reviewer already had a queued review wake for this ticket (e.g. they moved it to review and answered in the same run), drop or trim it now.
@@ -336,7 +379,8 @@ export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets
       // head (passedHead and the merge pin would otherwise see mixed heads and send the ticket back at merge).
       if (!stale.length) for (const r of stamped) if (r.head !== newest) await db.update(reviewRequests).set({ head: newest }).where(eq(reviewRequests.id, r.id));
       if (stale.length) {
-        for (const r of stale) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null }).where(eq(reviewRequests.id, r.id));
+        const reopenedAt = new Date();
+        for (const r of stale) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null, createdAt: reopenedAt }).where(eq(reviewRequests.id, r.id));
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_reopened", summary: `The branch moved from ${stale.map((r) => r.head!.slice(0, 8)).join(", ")} to ${newest.slice(0, 8)} while the round was open, so ${stale.map((r) => (r.kind === "code" ? "the code" : `the ${r.kind}`)).join(" and ")} review${stale.length > 1 ? "s were" : " was"} reopened to read the newer code.` });
         const reopened = await latestRows(db, t.id);
         if (reviewState.wake) await wakeReviewers(db, t, activeRows(reopened).filter((r) => stale.some((s) => s.id === r.id)), (id, i) => reviewState.wake!(id, i), [], o.causedByRunId);
@@ -406,7 +450,7 @@ export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof ticket
       await record(db, { companyId: t.companyId, agentId: o.reviewerAgentId, ticketId, kind: "signoff_reused", summary: `The owner's sign-off from ${when(prior.reuse.at)} was reused: ${o.reviewer} approved the same commit ${head!.slice(0, 8)}, so it merges without asking again.` });
       return this.landApproved(ticketId, o);
     }
-    // A real conflict with a branch ahead in the merge line doesn't hold the card (BOS-1411): it adds a line
+    // A real conflict with a branch ahead in the merge queue doesn't hold the card (BOS-1411): it adds a line
     // saying a sign-off now will likely need signing again. A read-only probe; nothing is linked.
     const conflicts = await this.mergeLineClashes(ticketId);
     const conflictsBecause = conflicts.length ? conflictNote(conflicts) : undefined;
@@ -454,7 +498,10 @@ export async function reAskChangesRequested(this: ReviewSelf, ctx: ReviewCtx, ti
   const head = await this.diff(ticketId).then((x) => x.head || null, () => null);
   const again = asked.filter((r) => !r.head || !head || r.head !== head);
   if (!again.length) return [];
-  for (const r of again) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null, comments: [] }).where(eq(reviewRequests.id, r.id));
+  // BOS-4603: this is a fresh ask of the same round's row, so its clock restarts here; the runs from the
+  // earlier asks ended with their own verdicts and must not count against this one as no verdict.
+  const askedAgainAt = new Date();
+  for (const r of again) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null, comments: [], createdAt: askedAgainAt }).where(eq(reviewRequests.id, r.id));
   const names = await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, again.map((r) => r.reviewerAgentId!)));
   await record(db, { companyId: t.companyId, ticketId, kind: "review_reopened", summary: `The author moved the ticket to review again, so ${names.map((n) => n.name).join(" and ")} ${names.length > 1 ? "are" : "is"} asked to look again.` });
   const reopened = await latestRows(db, ticketId);
@@ -541,7 +588,15 @@ export async function withdrawStaleSignoff(this: ReviewSelf, ctx: ReviewCtx, tic
 export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, text: string, reviewer: string, causedByRunId?: string | null) {
   const { deps, ticketWithRepo, tellAgent } = ctx;
   const { t } = await ticketWithRepo(ticketId);
-  await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+  // BOS-4636: Boss Man's own sign-off/merge send-backs are marked structurally, so the stuck-work ledger skips them;
+  // a reviewer's changes-requested send-back is met by the review record, and an owner's or agent's move still raises it.
+  const bossMan = reviewer === "Boss Man";
+  await deps.work.updateTicket(ticketId, {
+    state: "in_progress",
+    overLimit: true,
+    internal: true,
+    ...(bossMan ? { moveReason: "Boss Man sent this back: a new review round is needed", moveDetail: sendBackDetail("new review round needed") } : {}),
+  });
   return tellAgent({ ...t, systemState: "in_progress" }, text, "review", causedByRunId);
 }
 

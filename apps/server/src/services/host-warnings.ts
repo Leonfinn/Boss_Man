@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { isFailingCheck } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
+import { releaseClearedKey } from "./card-keys.js";
 import { HOST_FACTS_KEY, HOST_REPORT_FRESH_MS, type HostFactsRecord } from "./host-facts.js";
 import { ownerFollowUp } from "./owner-follow-up.js";
 
@@ -18,20 +19,23 @@ export const hostWarningOwnerKey = (key: string) => `alert:host-warning-owner:${
 export const HOST_WARNING_OWNER_AFTER_MS = 30 * 60_000;
 
 /**
- * `cardId` (BOS-3369): the CEO's card raised for this run of reports. A streak gets one card: answering an `alert:` card frees
- * its dedupe key (decisions.ts), so the key alone let every later report raise a new card. The entry goes when the warning
- * does, so a warning that comes back starts a new streak, a new card, and a panel line without the old answer.
+ * `cardId` (BOS-3369): the CEO's card raised for this run of reports. A streak gets one card, so no later report raises
+ * another. The entry goes when the warning does, and the answered card's key is let go then (BOS-4788), so a warning that
+ * comes back starts a new streak, a new card, and a panel line without the old answer.
  */
 type Streaks = Record<string, { reports: number; since: string; cardId?: string }>;
 type Streak = { lastReportedAt: string | null; warnings: Streaks };
 
-/** The reported facts that are a warning now: a failing check, or an add-on that is not running. */
+/** Add-on states that are not a warning: running, or taken down on purpose (set up before, containers gone, BOS-4485). */
+export const ADDON_NOT_A_WARNING = new Set(["running", "taken_down"]);
+
+/** The reported facts that are a warning now: a failing check, or an add-on that is neither running nor taken down. */
 export function warningKeys(facts: Record<string, { value: string }>): string[] {
   const out: string[] = [];
   for (const [k, f] of Object.entries(facts)) {
     const v = f.value.trim();
     if (!v) continue;
-    if (k.startsWith("addon.") ? v.toLowerCase() !== "running" : isFailingCheck(k, v)) out.push(k);
+    if (k.startsWith("addon.") ? !ADDON_NOT_A_WARNING.has(v.toLowerCase()) : isFailingCheck(k, v)) out.push(k);
   }
   return out.sort();
 }
@@ -58,7 +62,7 @@ export type HostWarningDeps = {
   isOpen: (dedupeKey: string) => Promise<boolean>;
   /** The newest card with this dedupe key, open or answered (BOS-2721): when it was raised and what the CEO answered. */
   card?: (dedupeKey: string) => Promise<Card | null>;
-  /** BOS-3369: the card by id, answered or not (an answered card's dedupe key is freed, so `card` no longer finds it). */
+  /** BOS-3369: the card by id, answered or not (`card` no longer finds a card whose key was let go). */
   cardById?: (id: string) => Promise<Card | null>;
   /**
    * The open ticket that names this warning key, if any, with its assignee and the first work run they started on it (BOS-2737).
@@ -115,6 +119,11 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
         const value: Streak = { lastReportedAt: rec.reportedAt, warnings: next };
         await db.insert(settings).values({ key: STREAK_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
       };
+      for (const k of Object.keys(prev.warnings)) {
+        if (next[k]) continue;
+        await releaseClearedKey(db, hostWarningAlertKey(k));
+        await releaseClearedKey(db, hostWarningOwnerKey(k));
+      }
       if (fresh || JSON.stringify(next) !== JSON.stringify(prev.warnings)) await save();
       const raised: string[] = [];
       const lasting = keys.filter((k) => next[k]!.reports >= WARNING_REPORTS);
@@ -182,7 +191,7 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
      * never climbs by itself; one info notice goes to the owner's queue instead, and closes with the warning.
      */
     async escalate(companyId: string, k: string, value: string, raised: string[], cardId?: string): Promise<void> {
-      // BOS-3397: the streak's own card by id, so an answered card is seen as answered (its key is freed); else the open card by key.
+      // BOS-3397: the streak's own card by id, so an answered card is seen as answered; else the open card by key.
       const card = (cardId && deps.cardById ? await deps.cardById(cardId).catch(() => null) : null) ?? (await deps.card?.(hostWarningAlertKey(k)));
       const id = card?.id ?? cardId;
       if (!card || !id) return;
@@ -211,7 +220,7 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
       const out: Record<string, WarningHandling> = {};
       for (const [k, w] of Object.entries(s.warnings)) {
         const ticket = (await deps.ticketFor?.(k).catch(() => null)) ?? undefined;
-        // BOS-3369: this streak's own card by id (an answered card's key is freed); without one, the open card by key.
+        // BOS-3369: this streak's own card by id (by key, a later card could be found); without one, the open card by key.
         const own = w.cardId && deps.cardById ? await deps.cardById(w.cardId).catch(() => null) : null;
         const card = own ?? (await deps.card?.(hostWarningAlertKey(k)).catch(() => null)) ?? ((await deps.isOpen(hostWarningAlertKey(k))) ? { status: "open", createdAt: null, answer: null } : null);
         const alertedAt = card?.createdAt ? { alertedAt: card.createdAt.toISOString() } : {};

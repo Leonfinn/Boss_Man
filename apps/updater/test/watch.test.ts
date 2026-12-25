@@ -6,9 +6,22 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 import type { SwapReady } from "../src/spec.js";
+import { createUpdaterCoordinator } from "../src/scheduler.js";
 import { createServer } from "../src/server.js";
+import { runMove } from "../src/move.js";
 import { selfUpdate, newGate } from "../src/selfupdate.js";
-import { createWatchman, MAX_EVIDENCE_BYTES, parseAlertRoute, redactEvidence, resolveLiveColour, type HttpSendRequest, type ProxyProbeResult } from "../src/watch.js";
+import { redactEvidence } from "../src/redact.js";
+import {
+  createWatchman,
+  MAX_EVIDENCE_BYTES,
+  MAX_RECOVERY_NOTICE_ATTEMPTS,
+  NO_CHANNEL_LOG_THROTTLE_MS,
+  parseAlertRoute,
+  resolveLiveColour,
+  WATCH_STOP_GRACE_MAX_SECONDS,
+  type HttpSendRequest,
+  type ProxyProbeResult,
+} from "../src/watch.js";
 import { dockerClient, FakeDaemon, LABEL, stateStore, swapConfig, tmpDir } from "./fake-daemon.js";
 import { sha } from "./helpers.js";
 
@@ -35,12 +48,14 @@ function makeEnv(over: Record<string, string> = {}) {
   });
   const state = stateStore(stateDir, () => new Date(fake.time).toISOString());
   const sent: HttpSendRequest[] = [];
-  let httpStatus = 200;
+  let httpStatus: number | ((url: string) => number) = 200;
   let proxyOverride: (() => ProxyProbeResult) | null = null;
+  let portClosed = false;
+  const probe: typeof fake.probe = async (host) => (portClosed ? null : fake.probe(host));
   const proxyProbe = async (): Promise<ProxyProbeResult> => {
     if (proxyOverride) return proxyOverride();
     if (!proxy.running) return { ok: false, reason: "no response from /api/ready" };
-    const r = await fake.probe("server-live");
+    const r = await probe("server-live");
     if (!r) return { ok: false, reason: "no response from /api/ready" };
     if (r.ok && r.role === "leader") return { ok: true };
     if (r.ok && r.role === "standby") return { ok: false, reason: "server answered in standby mode instead of leader" };
@@ -48,20 +63,21 @@ function makeEnv(over: Record<string, string> = {}) {
   };
   let busy = false;
   let initialReady = true;
+  const logs: string[] = [];
   const watch = createWatchman({
     cfg,
     docker,
     state,
     clock: fake.clock,
-    probe: fake.probe,
+    probe,
     proxyProbe,
     httpSend: async (req) => {
       sent.push(req);
-      return httpStatus;
+      return typeof httpStatus === "number" ? httpStatus : httpStatus(req.url);
     },
     isBusy: () => busy,
     initialReady: () => initialReady,
-    log: () => undefined,
+    log: (m) => void logs.push(m),
   });
   return {
     cfg,
@@ -72,8 +88,12 @@ function makeEnv(over: Record<string, string> = {}) {
     state,
     watch,
     sent,
+    logs,
     stateDir,
-    setHttpStatus: (s: number) => void (httpStatus = s),
+    /** One answer for every request, or an answer by URL (ntfy refuses while the webhook works). */
+    setHttpStatus: (s: number | ((url: string) => number)) => void (httpStatus = s),
+    /** The server process runs but its port is not open: a slow boot, or a server that crashes on start. */
+    setPortClosed: (c: boolean) => void (portClosed = c),
     setProxyOverride: (fn: (() => ProxyProbeResult) | null) => void (proxyOverride = fn),
     setBusy: (b: boolean) => void (busy = b),
     setInitialReady: (r: boolean) => void (initialReady = r),
@@ -503,6 +523,35 @@ describe("updater watchman (BOS-4040)", () => {
     expect(t.fake.calls.some((c) => c.method === "POST" && c.path === "/networks/boss-man_egress/connect")).toBe(true);
   });
 
+  test("BOS-4610: selfUpdate keeps an unread end-of-release report and appends the updater-updated line", async () => {
+    const t = makeEnv();
+    t.fake.addPlain("updater", { [LABEL]: "test" }, `ghcr.io/leonfinn/boss-man-updater@${sha("1")}`);
+    const priorText = "Updated to 0.2.0. The launcher is still waiting to move.";
+    t.state.update({ report: { level: "problem", text: priorText, at: "2026-12-09T02:59:00.000Z", acknowledged: false } });
+    const gate = newGate();
+    const release = {
+      version: "0.2.0",
+      commit: "a".repeat(40),
+      registries: ["ghcr.io/leonfinn"],
+      images: { "boss-man-updater": { name: "boss-man-updater" as const, digest: sha("2"), platformDigest: sha("2") } },
+      missing: [],
+      packHash: null,
+      installLayout: 1,
+    };
+    t.fake.onStart = (name) => {
+      if (name !== "updater-next") return;
+      void (async () => {
+        for (let i = 0; i < 1000 && !gate.expecting; i++) await new Promise((r) => setImmediate(r));
+        await gate.expecting?.run().catch(() => undefined);
+      })();
+    };
+    expect(await selfUpdate({ cfg: t.cfg, docker: t.docker, state: t.state, gate }, release, null)).toBe("handed-over");
+    expect(t.state.get().stage).toBe("idle");
+    expect(t.state.get().report).toMatchObject({ level: "problem", acknowledged: false });
+    expect(t.state.get().report?.text).toContain(priorText);
+    expect(t.state.get().report?.text).toContain("The updater itself was updated to 0.2.0.");
+  });
+
   test("helpers: redactEvidence, parseAlertRoute, and resolveLiveColour handle edge cases", () => {
     const fakeNtfy = ["tk", "abcdefghijklmnopqrstuvwxyz123"].join("_");
     expect(redactEvidence(`Bearer abc123 token=xyz ${fakeNtfy} https://u:p@example.com/a`)).toBe(
@@ -511,5 +560,536 @@ describe("updater watchman (BOS-4040)", () => {
     expect(() => parseAlertRoute([])).toThrow(/JSON object/);
     expect(() => parseAlertRoute({ ntfy: null, extra: 1 })).toThrow(/only the ntfy/);
     expect(resolveLiveColour({}, "test_front", "blue")).toBeNull();
+  });
+
+  // ---- BOS-4180 + BOS-4212 hardening tests ----
+
+  test("BOS-4180: retries failed back-up notice on subsequent healthy ticks (persisted across restart, bounded to 10 attempts)", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "0", UPDATER_NTFY_ALERT_URL: "https://ntfy.example.com/t" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.healthy = false;
+
+    // Down alert succeeds
+    await t.watch.tick();
+    expect(t.sent).toHaveLength(1);
+    expect(t.sent[0]!.headers?.["Title"]).toBe("Boss Man is down (restart cap reached)");
+
+    // Server comes back up while ntfy fails (500) -> back-up notice is persisted and retried on subsequent healthy ticks
+    blue.healthy = true;
+    t.setHttpStatus(500);
+    t.advanceMin();
+    expect((await t.watch.tick()).state).toBe("healthy");
+    expect(t.sent).toHaveLength(2);
+    expect(t.sent[1]!.headers?.["Title"]).toBe("Boss Man is back up");
+
+    // Simulate updater restart reading persisted watch-state.json: still retries on next healthy tick
+    const sent2: HttpSendRequest[] = [];
+    let status2 = 500;
+    const watchAfterRestart = createWatchman({
+      cfg: t.cfg,
+      docker: t.docker,
+      state: t.state,
+      clock: t.fake.clock,
+      probe: t.fake.probe,
+      proxyProbe: async () => ({ ok: true }),
+      httpSend: async (req) => {
+        sent2.push(req);
+        return status2;
+      },
+      log: () => undefined,
+    });
+
+    t.advanceMin();
+    await watchAfterRestart.tick();
+    expect(sent2).toHaveLength(1);
+    expect(sent2[0]!.headers?.["Title"]).toBe("Boss Man is back up");
+
+    // Now ntfy succeeds (200) -> delivered once, stops retrying
+    status2 = 200;
+    t.advanceMin();
+    await watchAfterRestart.tick();
+    expect(sent2).toHaveLength(2);
+    t.advanceMin();
+    await watchAfterRestart.tick();
+    expect(sent2).toHaveLength(2);
+
+    // Bounded cap: if back-up notice keeps failing, stops after MAX_RECOVERY_NOTICE_ATTEMPTS (10)
+    const b = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "0", UPDATER_NTFY_ALERT_URL: "https://ntfy.example.com/t" });
+    const srv = b.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    srv.healthy = false;
+    await b.watch.tick();
+    expect(b.sent).toHaveLength(1);
+    srv.healthy = true;
+    b.setHttpStatus(500);
+    for (let i = 0; i < MAX_RECOVERY_NOTICE_ATTEMPTS + 4; i++) {
+      b.advanceMin();
+      await b.watch.tick();
+    }
+    const backUpAttempts = b.sent.filter((r) => r.headers?.["Title"] === "Boss Man is back up");
+    expect(backUpAttempts).toHaveLength(MAX_RECOVERY_NOTICE_ATTEMPTS);
+  });
+
+  test("BOS-4180: a move that begins mid-recovery stops it before the next stop or promote, and never between a stop and its start", async () => {
+    // 1. Update begins right before docker.stop -> abort before stop or start
+    const t1 = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1" });
+    const blue1 = t1.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue1.healthy = false;
+    const origProbe = t1.fake.probe;
+    const w1 = createWatchman({
+      cfg: t1.cfg,
+      docker: t1.docker,
+      state: t1.state,
+      clock: t1.fake.clock,
+      probe: async (host) => {
+        // Flip state into an active update right when direct probe runs inside doRecovery
+        t1.state.update({ stage: "pulling" });
+        return origProbe(host);
+      },
+      proxyProbe: async () => ({ ok: false, reason: "HTTP 503 from /api/ready" }),
+      httpSend: async () => 200,
+      log: () => undefined,
+    });
+    const st1 = await w1.tick();
+    expect(st1.state).toBe("degraded");
+    expect(t1.fake.calls.some((c) => c.path.includes("/stop") || c.path.includes("/start"))).toBe(false);
+
+    // 2. Update begins between docker.stop and docker.start -> the server is started again, then the watch lets go, and the attempt counts
+    const t2 = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1" });
+    const blue2 = t2.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue2.healthy = false;
+    t2.fake.failCall = (c) => {
+      if (c.method === "POST" && c.path.includes("/stop?")) t2.state.update({ stage: "pulling" });
+      return undefined;
+    };
+    const st2 = await t2.watch.tick();
+    expect(st2.state).toBe("degraded");
+    expect(t2.fake.calls.filter((c) => /\/(stop\?|start$)/.test(c.path)).map((c) => c.path.replace(/\?.*/, ""))).toEqual([
+      "/containers/server-blue/stop",
+      "/containers/server-blue/start",
+    ]);
+    expect(blue2.running).toBe(true);
+    expect(st2.lastIncident).toMatchObject({ cause: "server_unresponsive", action: "restart_server" });
+    const kept = JSON.parse(readFileSync(path.join(t2.stateDir, "watch-state.json"), "utf8")) as { activeAttempts: number; restarts: number[] };
+    expect(kept.activeAttempts).toBe(1);
+    expect(kept.restarts).toHaveLength(1);
+
+    // 3. Update begins before SIGUSR2 promotion -> abort before signal
+    const t3 = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1" });
+    const blue3 = t3.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue3.role = "standby";
+    let calls3 = 0;
+    const w3 = createWatchman({
+      cfg: t3.cfg,
+      docker: t3.docker,
+      state: t3.state,
+      clock: t3.fake.clock,
+      probe: async (host) => {
+        calls3 += 1;
+        if (calls3 === 2) t3.state.update({ stage: "pulling" }); // flips after checking other colour, right before SIGUSR2
+        return t3.fake.probe(host);
+      },
+      proxyProbe: async () => ({ ok: false, reason: "server answered in standby mode instead of leader" }),
+      httpSend: async () => 200,
+      log: () => undefined,
+    });
+    const st3 = await w3.tick();
+    expect(st3.state).toBe("degraded");
+    expect(t3.fake.signals).toEqual([]);
+  });
+
+  test("BOS-4180: throttles repeated no-channel alert logs to once per outage / 30 minutes and resets on recovery", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "0" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.healthy = false;
+
+    // 25 consecutive down ticks (25 minutes) with channel=none -> logged only ONCE
+    for (let i = 0; i < 25; i++) {
+      await t.watch.tick();
+      t.advanceMin();
+    }
+    const noChannelLogs1 = t.logs.filter((l) => l.includes("channel=none"));
+    expect(noChannelLogs1).toHaveLength(1);
+
+    // Advance past 30-minute throttle window -> logs one more time
+    t.fake.time += NO_CHANNEL_LOG_THROTTLE_MS;
+    await t.watch.tick();
+    const noChannelLogs2 = t.logs.filter((l) => l.includes("channel=none"));
+    expect(noChannelLogs2).toHaveLength(2);
+
+    // Recover -> throttle resets so a new outage logs immediately
+    blue.healthy = true;
+    t.advanceMin();
+    await t.watch.tick();
+    blue.healthy = false;
+    t.advanceMin();
+    await t.watch.tick();
+    const noChannelLogs3 = t.logs.filter((l) => l.includes("channel=none"));
+    expect(noChannelLogs3).toHaveLength(3);
+  });
+
+  test("BOS-4180: alertDeliveryProved stays false until 2xx delivery, survives idempotent re-sync, and resets on route change or clear", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "0" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.healthy = false;
+
+    t.watch.setAlertRoute({ ntfy: { url: "http://ntfy:80", topic: "topic_a", token: "tok_a" } });
+    expect(t.watch.status().alertDeliveryProved).toBe(false);
+
+    // Failed delivery (500) keeps alertDeliveryProved false
+    t.setHttpStatus(500);
+    await t.watch.tick();
+    expect(t.watch.status().alertDeliveryProved).toBe(false);
+
+    // Successful 2xx delivery flips alertDeliveryProved to true
+    t.setHttpStatus(200);
+    t.advanceMin();
+    await t.watch.tick();
+    expect(t.watch.status().alertDeliveryProved).toBe(true);
+
+    // Idempotent re-sync of the exact same route preserves alertDeliveryProved: true
+    t.watch.setAlertRoute({ ntfy: { url: "http://ntfy:80", topic: "topic_a", token: "tok_a" } });
+    expect(t.watch.status().alertDeliveryProved).toBe(true);
+
+    // Rotating token or changing topic resets alertDeliveryProved to false
+    t.watch.setAlertRoute({ ntfy: { url: "http://ntfy:80", topic: "topic_a", token: "tok_rotated" } });
+    expect(t.watch.status().alertDeliveryProved).toBe(false);
+
+    // Re-prove and then clear -> resets to false
+    blue.healthy = true;
+    t.advanceMin();
+    await t.watch.tick();
+    expect(t.watch.status().alertDeliveryProved).toBe(true);
+    t.watch.setAlertRoute({ ntfy: null });
+    expect(t.watch.status().alertDeliveryProved).toBe(false);
+  });
+
+  test("BOS-4180: a webhook that works never proves the ntfy route Settings shows, and the owner is told only once", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "0", UPDATER_WEBHOOK_URL: "https://hooks.example.com/a" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.healthy = false;
+    t.watch.setAlertRoute({ ntfy: { url: "http://ntfy:80", topic: "topic_a", token: "tok_a" } });
+    t.setHttpStatus((url) => (url.startsWith("https://hooks.example.com/") ? 200 : 403));
+
+    // ntfy refuses the down alert, the webhook takes it: told, so not sent again, but ntfy is not proved.
+    expect(await t.watch.tick()).toMatchObject({ alertChannel: "ntfy_local", alertDeliveryProved: false, lastIncident: { paged: true } });
+    t.advanceMin();
+    await t.watch.tick();
+    expect(t.sent.map((r) => r.url)).toEqual(["http://ntfy:80/topic_a", "https://hooks.example.com/a"]);
+
+    // The back-up notice goes the same way: one round, no retry, still not proved.
+    blue.healthy = true;
+    for (let i = 0; i < 3; i++) {
+      t.advanceMin();
+      expect(await t.watch.tick()).toMatchObject({ state: "healthy", alertDeliveryProved: false });
+    }
+    expect(t.sent).toHaveLength(4);
+
+    // Once ntfy itself answers 2xx it is proved, and a later refusal takes the proof back.
+    t.setHttpStatus(200);
+    blue.healthy = false;
+    t.advanceMin();
+    expect((await t.watch.tick()).alertDeliveryProved).toBe(true);
+    t.setHttpStatus((url) => (url.startsWith("https://hooks.example.com/") ? 200 : 403));
+    blue.healthy = true;
+    t.advanceMin();
+    expect((await t.watch.tick()).alertDeliveryProved).toBe(false);
+  });
+
+  test("BOS-4180: a webhook-only install stays proved while the server sends its empty ntfy route again every 5 minutes", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "0", UPDATER_WEBHOOK_URL: "https://hooks.example.com/a" });
+    t.fake.addLive("blue", "0.1.0", { running: true, live: true }).healthy = false;
+    expect(await t.watch.tick()).toMatchObject({ alertChannel: "webhook", alertDeliveryProved: true });
+    t.watch.setAlertRoute({ ntfy: null });
+    t.watch.setAlertRoute({ ntfy: null });
+    expect(t.watch.status()).toMatchObject({ alertChannel: "webhook", alertDeliveryProved: true });
+
+    // A new ntfy route becomes the shown channel and starts unproved.
+    t.watch.setAlertRoute({ ntfy: { url: "http://ntfy:80", topic: "topic_a", token: null } });
+    expect(t.watch.status()).toMatchObject({ alertChannel: "ntfy_local", alertDeliveryProved: false });
+  });
+
+  test("BOS-4180: a server that crashes on every start gets the usual two restarts, then one alert that names them", async () => {
+    const t = makeEnv({ UPDATER_READY_SECONDS: "120", UPDATER_WATCH_RECOVERY_WAIT_SECONDS: "45", UPDATER_NTFY_ALERT_URL: "https://ntfy.example.com/t" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    t.setPortClosed(true);
+    // Docker's restart policy starts it again every few seconds, so every look finds it running and only just started.
+    t.fake.failCall = () => {
+      blue.startedAt = new Date(t.fake.time - 3_000).toISOString();
+      return undefined;
+    };
+    const starts = () => t.fake.calls.filter((c) => c.path.endsWith("/start")).length;
+
+    let minutes = 0;
+    for (; minutes < 20 && t.sent.length === 0; minutes++) {
+      await t.watch.tick();
+      t.advanceMin();
+    }
+    expect(t.sent).toHaveLength(1);
+    expect(t.sent[0]!.headers?.["Title"]).toBe("Boss Man is down (recovery failed)");
+    expect(t.sent[0]!.body).toContain("tried: restart_server, 2/2 attempts");
+    expect(starts()).toBe(2);
+    expect(t.watch.status().lastIncident).toMatchObject({ action: "restart_server", outcome: "alerted", paged: true });
+
+    // Five more hours of the same: no further restart, no second alert, and the record keeps what was tried.
+    for (let i = 0; i < 300; i++) {
+      t.advanceMin();
+      await t.watch.tick();
+    }
+    expect(t.sent).toHaveLength(1);
+    expect(starts()).toBe(2);
+    expect(t.watch.status().lastIncident).toMatchObject({ action: "restart_server", outcome: "alerted" });
+  });
+
+  test("BOS-4180: waiting for a slow boot is not an attempt, and a stopped proxy started on the way counts as one", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_READY_SECONDS: "120", UPDATER_NTFY_ALERT_URL: "https://ntfy.example.com/t" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.startedAt = new Date(t.fake.time - 10_000).toISOString();
+    t.setPortClosed(true);
+    t.proxy.running = false;
+    const attempts = () => (JSON.parse(readFileSync(path.join(t.stateDir, "watch-state.json"), "utf8")) as { activeAttempts: number }).activeAttempts;
+
+    expect((await t.watch.tick()).lastIncident).toMatchObject({ cause: "proxy_stopped", action: "start_proxy", outcome: "ongoing" });
+    expect(attempts()).toBe(1);
+    // Next look: the proxy runs, the server is still inside its boot time. Nothing is touched, so nothing is counted.
+    await t.watch.tick();
+    expect(attempts()).toBe(1);
+    expect(t.fake.calls.some((c) => c.path.includes("/stop?"))).toBe(false);
+    t.setPortClosed(false);
+    expect((await t.watch.tick()).state).toBe("healthy");
+    expect(t.sent).toHaveLength(0);
+  });
+
+  test("BOS-4180: a standby server that stays standby after its signal is signalled once per attempt, not twice", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "1" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.role = "standby";
+    // The signal arrives and changes nothing.
+    t.fake.failCall = (c) => {
+      if (!c.path.includes("/kill?")) return undefined;
+      t.fake.signals.push(c.path);
+      return { status: 204, body: Buffer.alloc(0) };
+    };
+    expect((await t.watch.tick()).lastIncident).toMatchObject({ cause: "stuck_in_standby", action: "promote_standby" });
+    expect(t.fake.signals).toEqual(["/containers/server-blue/kill?signal=SIGUSR2"]);
+  });
+
+  test("BOS-4180: a hung server is given less time to stop than the updater waits for Docker, so it is always started again", async () => {
+    // Docker answers a stop only when it is over, and the updater drops any Docker call after 60 s.
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_STOP_GRACE_SECONDS: "60" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.healthy = false;
+    t.fake.onStart = () => void (blue.healthy = true);
+    expect((await t.watch.tick()).state).toBe("healthy");
+    const stop = t.fake.calls.find((c) => c.path.includes("/stop?"))!;
+    expect(stop.path).toBe(`/containers/server-blue/stop?t=${WATCH_STOP_GRACE_MAX_SECONDS}`);
+    expect(WATCH_STOP_GRACE_MAX_SECONDS).toBeLessThan(60);
+  });
+
+  test("BOS-4180: hides a secret that runs past the 300-character cut of an evidence line", async () => {
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1", UPDATER_WATCH_MAX_ATTEMPTS: "0" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
+    blue.healthy = false;
+    // The @ that shows these are credentials sits past character 300, so a line cut first looks harmless.
+    const url = `postgres://bossman:${"dbpw".repeat(10)}@db:5432/bossman`;
+    blue.logs = `${"x".repeat(270)} ${url}\n`;
+    await t.watch.tick();
+    const text = readFileSync(path.join(t.stateDir, "watch-evidence.log"), "utf8");
+    expect(text).toContain("x".repeat(270));
+    expect(text).not.toContain("dbpw");
+  });
+
+  test("BOS-4180: exposes tolerant configWarnings in GET /status without crashing startup", async () => {
+    const t = makeEnv({ UPDATER_HEARTBEAT_URL: "ftp://bad.example.com/secret_hb_123" });
+    const st = t.watch.status();
+    expect(st.enabled).toBe(true);
+    expect(st.heartbeatConfigured).toBe(false);
+    expect(st.configWarnings).toHaveLength(1);
+    expect(st.configWarnings![0]).toContain("HEARTBEAT_URL");
+    expect(st.configWarnings![0]).not.toContain("secret_hb_123");
+  });
+
+  test("BOS-4212 #2: slow-booting server is not killed a second time or falsely paged 'recovery failed' during boot grace window", async () => {
+    const t = makeEnv({
+      UPDATER_WATCH_DOWN_TICKS: "1",
+      UPDATER_WATCH_RECOVERY_WAIT_SECONDS: "45",
+      UPDATER_READY_SECONDS: "120",
+      UPDATER_WATCH_MAX_ATTEMPTS: "1",
+      UPDATER_NTFY_ALERT_URL: "https://ntfy.example.com/t",
+    });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: false, live: true });
+    let startedAt = 0;
+    t.fake.onStart = (name) => {
+      if (name === "server-blue") {
+        startedAt = t.fake.time;
+        blue.role = "standby";
+      }
+    };
+    // Simulate a slow boot: port 3100 is closed (probe returns null) for 75 seconds after start, then answers standby
+    const slowProbe = async (host: string) => {
+      if (!blue.running) return null;
+      if (t.fake.time - startedAt < 75_000) return null;
+      return t.fake.probe(host);
+    };
+    const slowProxyProbe = async (): Promise<ProxyProbeResult> => {
+      const r = await slowProbe("server-blue-front");
+      if (!r) return { ok: false, reason: "no response from /api/ready" };
+      if (r.ok && r.role === "leader") return { ok: true };
+      return { ok: false, reason: "server answered in standby mode instead of leader" };
+    };
+    const watch = createWatchman({
+      cfg: t.cfg,
+      docker: t.docker,
+      state: t.state,
+      clock: t.fake.clock,
+      probe: slowProbe,
+      proxyProbe: slowProxyProbe,
+      httpSend: async (req) => {
+        t.sent.push(req);
+        return 200;
+      },
+      log: () => undefined,
+    });
+
+    // Tick 1: starts server-blue, waits 45 s (still booting, port not open yet -> stillBooting, NO false "recovery failed" page!)
+    const afterStart = await watch.tick();
+    expect(afterStart.state).toBe("degraded");
+    expect(t.sent).toHaveLength(0);
+    expect(t.fake.calls.filter((c) => c.path.includes("/start"))).toHaveLength(1);
+    expect(t.fake.calls.filter((c) => c.path.includes("/stop"))).toHaveLength(0);
+
+    // Tick 2 (15 s later, T=60s): waits remaining boot time, at T=75s port opens in standby -> promotes via SIGUSR2 -> healthy!
+    t.fake.time += 15_000;
+    const recovered = await watch.tick();
+    expect(recovered.state).toBe("healthy");
+    expect(t.fake.calls.filter((c) => c.path.includes("/stop"))).toHaveLength(0);
+    expect(t.fake.calls.filter((c) => c.path.includes("/start"))).toHaveLength(1);
+    expect(t.fake.signals).toEqual(["server-blue SIGUSR2"]);
+    expect(t.sent).toHaveLength(0);
+  });
+
+  test("BOS-4212 #3: redactEvidence strips JSON-shaped secret fields and credentials in any URL scheme", () => {
+    const sample = [
+      '{"level":"info","token":"superSecretTok","api_key": "k_12345","password":"pw1","private_key":"pem-body"}',
+      "{'access_token': 'val_tok_99', 'passwd': 'pw2', 'secretKey': 'sk_val'}",
+      "DATABASE_URL=postgres://bossman:dbpw99@db:5432/bossman",
+      "postgresql://admin:pgsec1@pg.example.com:5432/app",
+      "redis://:redispass@cache.example.com:6379/0",
+      "rediss://user:rpass@cache.example.com:6380",
+      "amqp://guest:guestpw@mq.example.com:5672/",
+    ].join("\n");
+    const out = redactEvidence(sample);
+    expect(out).toContain('"level":"info"');
+    expect(out).toContain('"token":"[redacted]"');
+    expect(out).toContain('"api_key": "[redacted]"');
+    expect(out).toContain('"password":"[redacted]"');
+    expect(out).toContain('"private_key":"[redacted]"');
+    expect(out).toContain("'access_token': '[redacted]'");
+    expect(out).toContain("'passwd': '[redacted]'");
+    expect(out).toContain("'secretKey': '[redacted]'");
+    expect(out).toContain("postgres://[redacted]@db:5432/bossman");
+    expect(out).toContain("postgresql://[redacted]@pg.example.com:5432/app");
+    expect(out).toContain("redis://[redacted]@cache.example.com:6379/0");
+    expect(out).toContain("rediss://[redacted]@cache.example.com:6380");
+    expect(out).toContain("amqp://[redacted]@mq.example.com:5672/");
+    for (const secret of ["superSecretTok", "k_12345", "pw1", "pem-body", "val_tok_99", "pw2", "sk_val", "dbpw99", "pgsec1", "redispass", "rpass", "guestpw"]) {
+      expect(out).not.toContain(secret);
+    }
+  });
+
+  test("BOS-4212 #4: coordinator and runMove enforce mutual exclusion with watchman recovery in both directions", async () => {
+    const events: string[] = [];
+    const t = makeEnv({ UPDATER_WATCH_DOWN_TICKS: "1" });
+    const blue = t.fake.addLive("blue", "0.1.0", { running: false, live: true });
+    blue.healthy = false;
+
+    const gate: { watchSleep: (() => void) | null; moveWatch: (() => void) | null } = { watchSleep: null, moveWatch: null };
+    let resolveWatchSleepStarted!: () => void;
+    const watchSleepStarted = new Promise<void>((resolve) => {
+      resolveWatchSleepStarted = resolve;
+    });
+    const clock = {
+      now: () => t.fake.time,
+      sleep: async (ms: number) => {
+        t.fake.time += ms;
+        events.push("watch:sleeping");
+        resolveWatchSleepStarted();
+        await new Promise<void>((r) => {
+          gate.watchSleep = r;
+        });
+        events.push("watch:resumed");
+      },
+    };
+    let answering = false;
+    const starts = () => t.fake.calls.filter((c) => c.path.endsWith("/start")).length;
+    let coord!: ReturnType<typeof createUpdaterCoordinator>;
+    const watch = createWatchman({
+      cfg: t.cfg,
+      docker: t.docker,
+      state: t.state,
+      clock,
+      probe: t.fake.probe,
+      proxyProbe: async () => (answering ? { ok: true } : { ok: false, reason: "no response from /api/ready" }),
+      httpSend: async () => 200,
+      isBusy: () => coord.isBusy(),
+      initialReady: () => coord.isInitialReady(),
+      log: () => undefined,
+    });
+    coord = createUpdaterCoordinator({
+      watch,
+      initialReady: true,
+      runSettle: async () => {
+        events.push("settle:start");
+        expect(watch.isRecovering()).toBe(false);
+        // Watch tick fired while settle is running stands aside without starting recovery
+        answering = false;
+        expect(await coord.watchTick()).toBeUndefined();
+        expect(watch.status()).toMatchObject({ state: "degraded", consecutiveFails: 0 });
+        expect(starts()).toBe(1);
+        events.push("settle:end");
+      },
+    });
+
+    // Start watch recovery first, then trigger settle while watch is paused mid-recovery
+    const watchP = coord.watchTick();
+    await watchSleepStarted;
+    expect(watch.isRecovering()).toBe(true);
+    const settleP = coord.settle(false);
+    // Settle must wait for watch.waitIdle() before running runSettle
+    await Promise.resolve();
+    expect(events).not.toContain("settle:start");
+    expect(coord.isBusy()).toBe(true);
+    // The waiting settle does not cut the recovery short: it runs on until the server leads again, and is counted.
+    answering = true;
+    gate.watchSleep?.();
+    await Promise.all([watchP, settleP]);
+    expect(events).toEqual(["watch:sleeping", "watch:resumed", "settle:start", "settle:end"]);
+    expect(watch.status().lastIncident).toMatchObject({ cause: "server_exited", action: "start_server", outcome: "recovered" });
+    expect((JSON.parse(readFileSync(path.join(t.stateDir, "watch-state.json"), "utf8")) as { restarts: number[] }).restarts).toHaveLength(1);
+
+    // Also verify runMove awaits watch.waitIdle() after state.begin() sets stage into RUNNING_STAGES
+    const moveEvents: string[] = [];
+    let resolveWaitIdleEntered!: () => void;
+    const waitIdleEntered = new Promise<void>((resolve) => {
+      resolveWaitIdleEntered = resolve;
+    });
+    const fakeWatch = {
+      ...t.watch,
+      waitIdle: async () => {
+        moveEvents.push("move:waitIdle:start");
+        resolveWaitIdleEntered();
+        await new Promise<void>((r) => {
+          gate.moveWatch = r;
+        });
+        moveEvents.push("move:waitIdle:done");
+      },
+    };
+    t.state.begin("0.0.9", sha("9"));
+    const moveP = runMove({ cfg: t.cfg, docker: t.docker, state: t.state, watch: fakeWatch }, { version: "0.0.9", serverDigest: sha("9") });
+    await waitIdleEntered;
+    expect(t.state.get().stage).toBe("verifying");
+    gate.moveWatch?.();
+    await moveP;
+    moveEvents.push("move:done");
+    expect(moveEvents).toEqual(["move:waitIdle:start", "move:waitIdle:done", "move:done"]);
   });
 });

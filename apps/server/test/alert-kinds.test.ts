@@ -50,7 +50,9 @@ const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
   { file: "services/github-watch.ts", kind: "github_watch", why: "the GitHub watcher unable to read the repo (BOS-1393)" },
   { file: "services/github-calls.ts", kind: "github_calls_refused", why: "more than 5 GitHub calls refused in one hour (BOS-4245)" },
   { file: "services/github-calls.ts", kind: "github_calls_table_size", why: "github_call_counts over its 20 MB ceiling after daily prune (BOS-4245)" },
+  { file: "services/housekeeping.ts", kind: "runner_events_table_size", why: "runner_events over its 8 GB ceiling after daily age/size prune (BOS-4755)" },
   { file: "services/github-rate-limit.ts", kind: "github_rate_limited", why: "GitHub answered a call with a rate-limit refusal (BOS-4319)" },
+  { file: "services/merge-status.ts", kind: "ci_branch_sweep", why: "CI branch sweep saw > 25 live branches or > 5 consecutive delete failures (BOS-4308)" },
 ];
 
 /**
@@ -64,8 +66,9 @@ const UNTIERED_INSERTS: Record<string, number> = {
   // A permission ask and an undelivered-answer notice: the owner is who they ask. (The agent's own question
   // now names its tier: owner-only kinds stay with the owner, the rest go to the CEO first, BOS-1318.)
   "services/decisions.ts": 2,
-  // Disk, runner update, self-deploy, budget and cost-cap cards are the owner's own to answer.
-  "services/disk.ts": 2,
+  // Disk, runner update, self-deploy, budget and cost-cap cards are the owner's own to answer. The third is
+  // BOS-4051's "kept scratch is over 30 GiB" card, a disk alert like the other two.
+  "services/disk.ts": 3,
   // An engagement's "approve the work?" card: the owner's to answer (it was hidden by the old scan's loose spread test).
   "services/engagements.ts": 1,
   "services/maintenance.ts": 1,
@@ -137,7 +140,7 @@ describe("the alert kinds table (DR-017 A, BOS-469)", () => {
       expect(["scrum_master", "ceo", "owner"]).toContain(row.topRung);
     }
     // The alert kinds that must stop at the CEO (DR-017 A).
-    for (const kind of ["stalled_run", "self_wake", "chain_loop", "ticketless_limit", "nudge_loop", "could_not_start", "repeated_failure", "review_loop", "review_no_verdict", "review_stall", "silent_run", "unproven_cause", "ticketless_run", "looks_stuck", "watchdog_trip", "runner_boot", "quota_held", "opencode_vacuum_cut", "idle_slots"] as const) {
+    for (const kind of ["stalled_run", "self_wake", "chain_loop", "ticketless_limit", "nudge_loop", "could_not_start", "repeated_failure", "review_loop", "review_no_verdict", "review_stall", "silent_run", "unproven_cause", "ticketless_run", "looks_stuck", "watchdog_trip", "runner_boot", "quota_held", "opencode_vacuum_cut", "idle_slots", "ci_branch_sweep"] as const) {
       expect(kindCeiling(kind, undefined), kind).toBe("ceo");
       expect(kindRow(kind, undefined).topRung, kind).toBe("ceo");
     }

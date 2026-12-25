@@ -13,8 +13,12 @@ import { setStartHoldCounts } from "../src/services/agent-wip.js";
 import { EVENT_ARRIVED_REASON } from "../src/services/event-waits.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { MISSED_REASON } from "../src/services/scheduler.js";
-import { ownerActed, STALE_REASON } from "../src/services/stale-requests.js";
+import { ownerActed } from "../src/services/stale-requests.js";
 import { WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
+import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
+
+/** The retired re-read wake's reason (BOS-3682 books none; a copy queued from before must still be dropped while held). */
+const STALE_REASON = "checking an old card";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 let offset = 0;
@@ -33,7 +37,9 @@ async function setup() {
   const dev = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Dev" })).json() as { id: string };
   const other = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Other" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
-  return { ...built, db, close, co, dev, other, project, req };
+  // BOS-4470: only a real clash holds; here every shared file really clashes (the stand-in runner's trial merge).
+  const trial = await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
+  return { ...built, db, close, co, dev, other, project, req, trial };
 }
 
 beforeEach(async () => {
@@ -116,6 +122,11 @@ describe("a ticket held before review is not woken while it is held (BOS-3752)",
 
 describe("wake paths that previously bypassed holds (BOS-4177)", () => {
   const staleWakes = (id: string) => ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, id), eq(wakes.reason, STALE_REASON)));
+  // BOS-3682: an upstream action marks a plain waiter's note ("after this was written, …") and wakes nobody.
+  const markedNotWoken = async (id: string) => {
+    expect(await staleWakes(id)).toEqual([]);
+    expect((await row(id)).stateNoteStaleAt).toBeInstanceOf(Date);
+  };
 
   it("transitive merge/done behind an urgent yieldTo or manual blocker does not wake the held-before-review ticket", async () => {
     // Shape seen 9-10 Dec (BOS-4010 -> BOS-3889 -> BOS-4026/3475; BOS-4073 -> BOS-3603 -> BOS-3708):
@@ -138,12 +149,12 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     expect(await staleWakes(b.id)).toEqual([]);
     expect((await row(b.id)).stateNoteStaleAt).toBeNull();
 
-    // Also when A has a manual waits-on link to X and B is held behind A: X merging still wakes plain waiter A,
-    // but must not propagate across the overlap hold to wake B.
+    // Also when A has a manual waits-on link to X and B is held behind A: X merging still marks plain waiter A's note,
+    // but must not propagate across the overlap hold to B.
     const x = await mk("Manual upstream X", { systemState: "review", assigneeAgentId: ctx.other.id });
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: a.id, blockerTicketId: x.id, until: "merged" });
     await merge(x.id, "xxx1111");
-    expect(await staleWakes(a.id)).toHaveLength(1);
+    await markedNotWoken(a.id);
     expect(await staleWakes(b.id)).toEqual([]);
     expect((await row(b.id)).stateNoteStaleAt).toBeNull();
   });
@@ -158,7 +169,7 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     expect((await ctx.req("POST", `/api/tickets/${a1.id}/messages`, { text: "Please double-check the label" })).statusCode).toBe(201);
     expect(await staleWakes(b.id)).toEqual([]);
     expect((await row(b.id)).stateNoteStaleAt).toBeNull();
-    expect(await staleWakes(plain.id)).toHaveLength(1);
+    await markedNotWoken(plain.id);
 
     // Owner answers a decision card on a1 (decisions.ts -> ownerActed, like BOS-3609's Claude Max card).
     const card = await ctx.decisions.raise({ companyId: ctx.co.company.id, agentId: ctx.other.id, question: "Is a1 live on the page?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: a1.id, triedFirst: "Checked the page" });
@@ -167,12 +178,12 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     expect((await row(b.id)).stateNoteStaleAt).toBeNull();
 
     // Deploy event on a1 (deploys.ts -> ownerActed without skipOverlapHeld).
-    await ownerActed(ctx.db, { companyId: ctx.co.company.id, ticketIds: [a1.id], reason: "the deploy of v1 went live", now: clock(), wake: (i) => ctx.scheduler.notify(i.agentId, i) });
+    await ownerActed(ctx.db, { companyId: ctx.co.company.id, ticketIds: [a1.id], reason: "the deploy of v1 went live", now: clock() });
     expect(await staleWakes(b.id)).toEqual([]);
     expect((await row(b.id)).stateNoteStaleAt).toBeNull();
   });
 
-  it("closing an already-merged blocker does not wake a dependent that only waited until merged, but still wakes until-done", async () => {
+  it("closing an already-merged blocker does not mark a dependent that only waited until merged, but still marks until-done", async () => {
     const p = await mk("Prereq P", { systemState: "review", assigneeAgentId: ctx.other.id });
     const waitMerged = await mk("Waited until merged", { systemState: "review", stateNote: "Approved and merging." });
     const waitDone = await mk("Waited until done", { systemState: "blocked", stateNote: "Needs P to finish its watch." });
@@ -192,7 +203,7 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     await ctx.scheduler.onTicketDone(p.id);
     expect(await staleWakes(waitMerged.id)).toEqual([]);
     expect((await row(waitMerged.id)).stateNoteStaleAt).toBeNull();
-    expect(await staleWakes(waitDone.id)).toHaveLength(1);
+    await markedNotWoken(waitDone.id);
   });
 
   it("missedWork skips a Ready ticket held by a merge-line start hold, and wakes it once the line drains (BOS-3907 shape)", async () => {
@@ -238,7 +249,7 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     expect((await row(b.id)).monitorAt).toBeNull();
   });
 
-  it("scheduler drops stale system wakes queued for a ticket now held before review, while keeping message, nudge, review and card re-checks", async () => {
+  it("scheduler drops stale system wakes queued for a ticket now held before review (an old card re-check too, BOS-3682), while keeping a nudge", async () => {
     const { b } = await held();
     const dropReasons = [WATCHDOG_REWAKE_REASON, MISSED_REASON, "unblocked", EVENT_ARRIVED_REASON, "check due", STALE_REASON];
     const ids: string[] = [];
@@ -259,11 +270,7 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
       expect(droppedById.get(id)!.statusReason).toContain("held before review");
     }
 
-    // An open-card re-check wake (naming cards to confirm or withdraw) and a colleague nudge must NOT be dropped.
-    const [cardRecheck] = await ctx.db
-      .insert(wakes)
-      .values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: b.id, reason: STALE_REASON, note: "Your cards being re-checked now:\n- card-1", createdAt: new Date(T0 + 1000) })
-      .returning();
+    // A colleague nudge must NOT be dropped. (BOS-3682: no card re-check wake is booked any more, so none is kept.)
     const [nudge] = await ctx.db
       .insert(wakes)
       .values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: b.id, reason: "nudge", note: "Nudged by Other", createdAt: new Date(T0 + 2000) })
@@ -273,7 +280,6 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
 
     const keptRows = await ctx.db.select().from(wakes).where(eq(wakes.ticketId, b.id));
     const keptById = new Map(keptRows.map((r) => [r.id, r]));
-    expect(keptById.get(cardRecheck!.id)!.status).not.toBe("dropped");
     expect(keptById.get(nudge!.id)!.status).not.toBe("dropped");
   });
 });

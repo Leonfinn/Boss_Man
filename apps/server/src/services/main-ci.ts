@@ -15,7 +15,7 @@ import { findReleaseManager } from "./release-log.js";
 import { isBackgroundLaneTitle } from "./check-gate.js";
 import { CI_PAUSED, rerunRunWith } from "./ci-publish.js";
 import { ciPauseGate } from "./ci-token-pause.js";
-import { errorLines, jobTimeLimit, readFailureLog, MAX_LINE, MAX_LINES, type CommitComment, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
+import { errorLines, jobTimeLimit, readFailureLog, MAX_LINE, MAX_LINES, REHEARSAL_RUN_NAME, type CommitComment, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
 
 /** The owner's switch: absent means on. Server-wide, like the other background watchers. */
 export const MAIN_CI_SWITCH = "main_ci_watch";
@@ -37,6 +37,19 @@ const MAX_HICCUP_RERUNS = 1;
 /** BOS-2795: the website republish (BOS-2787) is this job of this workflow (.github/workflows/install-test.yml). */
 const SITE_WORKFLOW = "Install test";
 const SITE_JOB = "site";
+/**
+ * BOS-4139: the daily install test (.github/workflows/live-install-test.yml) runs the install commands the LIVE website shows. A red
+ * run is about the website and the release, not about the commit main happened to be at, so its ticket always goes to the CEO (never
+ * to whoever merged last) and carries no list of suspect commits.
+ */
+export const DAILY_INSTALL_WORKFLOW = "Daily install test";
+/** The one step that runs the page's commands. Only its failure says the website is broken (a test keeps it equal to the workflow). */
+export const DAILY_INSTALL_STEP = "Run the install commands from the live website, unchanged";
+const DAILY_INSTALL_JOB = /^live install/;
+const DAILY_GATE_JOB = /^gate\b/;
+/** GitHub's annotations when it loses or stops a machine: whatever step was running dies with it. */
+const MACHINE_LOST = /lost communication with the server|received a shutdown signal/i;
+const testsTheWebsite = (f: { job: string; step: string }) => DAILY_INSTALL_JOB.test(f.job) && (f.step === DAILY_INSTALL_STEP || f.step === "(timed out)");
 /** How many older runs are read to find the first one that broke. */
 const LOOK_BACK = 10;
 /** Runs per page, and the most pages read back to the last pass's mark (BOS-2468): 500 runs, many hours of a busy main. */
@@ -111,7 +124,8 @@ export type Suspect = { sha: string; message: string; reason: string };
  * and the gate can tell main's known failure from a branch's own. `scope`: repo path prefixes (redScope); null or
  * absent means unknown, and an unknown scope holds every merge, as before R40.
  */
-export type OpenFailure = { ticketId: string; workflow: string; runs: string[]; mainAt?: string; lastGreen?: string | null; suspects?: Suspect[]; job?: string; step?: string; named?: string[]; scope?: string[] | null };
+/** path (BOS-4205): the workflow's file (.github/workflows/x.yml), so an owner card linking it is matched; absent on older entries. */
+export type OpenFailure = { ticketId: string; workflow: string; runs: string[]; path?: string; mainAt?: string; lastGreen?: string | null; suspects?: Suspect[]; job?: string; step?: string; named?: string[]; scope?: string[] | null };
 /** Runs between two ids that were never read because they fell off the pages read (BOS-2468): the recorded reason they got no ticket. */
 export type ReadGap = { afterId: number; beforeId: number; at: string };
 /**
@@ -144,8 +158,14 @@ export type PublishFailureNotice = {
   failedSteps: Array<{ job: string; step: string }>;
 };
 
-/** BOS-4159: Release and Publish images workflows route to the Release Manager (else CEO), never main's newest merger. */
+/** BOS-4148: a run of release.yml that releases nothing (git-hosts.ts names it). Its file is the Release workflow's, so only the name tells. */
+export function isRehearsalWorkflow(name: string): boolean {
+  return name.trim().toLowerCase() === REHEARSAL_RUN_NAME.toLowerCase();
+}
+
+/** The Release itself (never a rehearsal of it): what someone waiting on a press is told about. */
 export function isReleaseWorkflow(name: string, path?: string): boolean {
+  if (isRehearsalWorkflow(name)) return false;
   const n = name.trim().toLowerCase();
   const p = (path ?? "").trim().toLowerCase();
   return n === "release" || p === "release.yml" || p.endsWith("/release.yml");
@@ -157,7 +177,8 @@ export function isPublishWorkflow(name: string, path?: string): boolean {
   return n === "publish images" || p === "publish.yml" || p.endsWith("/publish.yml");
 }
 
-export const isReleaseOrPublishWorkflow = (name: string, path?: string): boolean => isReleaseWorkflow(name, path) || isPublishWorkflow(name, path);
+/** BOS-4159: these never go to main's newest merger (releaseOwner: the Release Manager, else the CEO; a rehearsal, the CEO). */
+export const isReleaseOrPublishWorkflow = (name: string, path?: string): boolean => isRehearsalWorkflow(name) || isReleaseWorkflow(name, path) || isPublishWorkflow(name, path);
 
 const RELEASE_CARD_RE = /actions\/workflows\/release\.yml|\brelease\.yml\b|\bactions\s*(?:→|->|>)\s*release\b|\b(?:start|run|press|re-run|rerun|re-press|repress)\s+(?:the\s+)?release\b|\brelease\s*(?:→|->|>)\s*run workflow\b/i;
 
@@ -182,15 +203,54 @@ type ProjectState = {
   /** BOS-3969: run id → how many times the watcher asked GitHub to re-run a hiccup, capped at MAX_HICCUP_RERUNS. */
   reruns?: Record<string, number>;
   /** BOS-3969: open non-code hiccup tickets (refused/capped re-runs, or non-push startup_failure), kept apart from R40's `open`. */
-  hiccups?: Record<string, { ticketId: string; workflow: string; runs: string[] }>;
+  hiccups?: Record<string, OpenHiccup>;
   gaps?: ReadGap[];
   /** BOS-4154: the id of the newest commit comment read for failure reports (every comment up to it has been judged). */
   commentMark?: number;
   /** BOS-4159: newest finished Publish images run on main, read before a Release card is raised. */
   latestPublish?: LatestPublishRun;
+  /** BOS-4139: newest daily install test run on main that tested the website, green or red, shown by server_status. */
+  latestDailyInstall?: LatestPublishRun;
   /** BOS-4159: open ticket on the release owner's queue collecting cancelled Release runs when no press ticket is open. */
   cancelledReleaseTicketId?: string;
 };
+/** BOS-3969: an open hiccup ticket. `path` (BOS-4205): the workflow's file, on hiccups recorded since. */
+export type OpenHiccup = { ticketId: string; workflow: string; runs: string[]; path?: string };
+
+/** What server_status shows of the daily install test (BOS-4139): when it last ran, whether it passed, and where its output is. */
+export type DailyInstallResult = {
+  project: string;
+  result: "pass" | "fail";
+  /** When GitHub started the run (ISO). */
+  at: string;
+  runNumber?: number;
+  /** The run page: its job logs and the kept output (artifact) are linked from there. */
+  url: string;
+  headSha: string;
+  failedSteps: Array<{ job: string; step: string }>;
+};
+
+/** The newest daily install test run Boss Man has read on main for this company, across its projects, or null if none yet (BOS-4139). */
+export async function latestDailyInstall(db: Db, companyId: string): Promise<DailyInstallResult | null> {
+  const projRows = await db.select({ id: projects.id, name: projects.name }).from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt)));
+  let best: DailyInstallResult | null = null;
+  for (const p of projRows) {
+    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, STATE_KEY(p.id)));
+    const r = (row?.value as ProjectState | undefined)?.latestDailyInstall;
+    if (!r) continue;
+    if (best && Date.parse(best.at) >= Date.parse(r.createdAt)) continue;
+    best = {
+      project: p.name,
+      result: BAD.has(String(r.conclusion)) ? "fail" : "pass",
+      at: r.createdAt,
+      ...(r.runNumber ? { runNumber: r.runNumber } : {}),
+      url: r.url,
+      headSha: r.headSha,
+      failedSteps: r.failedSteps,
+    };
+  }
+  return best;
+}
 
 /** The newest failed Publish images run on main for this company (or one project), or null if green/unknown (BOS-4159). */
 export async function latestPublishFailure(db: Db, companyId: string, projectId?: string | null): Promise<PublishFailureNotice | null> {
@@ -248,6 +308,17 @@ export function formatPublishFailureWarning(pub: PublishFailureNotice): string {
 export async function mainCiFailures(db: Db, projectId: string): Promise<OpenFailure[]> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, STATE_KEY(projectId)));
   return Object.values((row?.value as ProjectState | undefined)?.open ?? {});
+}
+
+/**
+ * BOS-4205: every failure the watcher still holds open for a project, code failures and hiccups alike. An entry is
+ * dropped by the watcher on the next finished run of that workflow that no longer shows it, so "held" means "no run
+ * has passed since". Whether its ticket is still open is the caller's read.
+ */
+export async function mainCiHeldFailures(db: Db, projectId: string): Promise<{ failures: OpenFailure[]; hiccups: OpenHiccup[] }> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, STATE_KEY(projectId)));
+  const s = row?.value as ProjectState | undefined;
+  return { failures: Object.values(s?.open ?? {}), hiccups: Object.values(s?.hiccups ?? {}) };
 }
 
 /** The part of the repo a path belongs to (R40): `apps/<x>/`, `packages/<x>/`, else its top folder; a file at the root is itself. */
@@ -403,8 +474,9 @@ export function mainCiService(
   }
 
   /** The failing steps of one failed run: from the jobs, with the log's (or the annotations') error lines. */
-  async function failuresOf(cfg: GitHostConfig, token: string, run: WorkflowRun): Promise<Failure[]> {
-    const jobs: WorkflowJob[] = await deps.gitHosts.runJobs(cfg, token, run.id);
+  async function failuresOf(cfg: GitHostConfig, token: string, run: WorkflowRun, known?: WorkflowJob[]): Promise<Failure[]> {
+    const jobs: WorkflowJob[] = known ?? (await deps.gitHosts.runJobs(cfg, token, run.id));
+    const daily = run.name === DAILY_INSTALL_WORKFLOW;
     const out: Failure[] = [];
     let annotations: Awaited<ReturnType<typeof deps.gitHosts.commitAnnotations>> | null = null;
     for (const job of jobs) {
@@ -418,7 +490,9 @@ export function mainCiService(
             const log = await readFailureLog(cfg, job.id, () => deps.gitHosts.jobLog(cfg, token, job.id));
             const timeoutLine = `Job exceeded its ${limit}-minute timeout-minutes limit.`;
             const lines = log.readable && log.lines.length && log.lines[0] !== "(The job log was empty.)" ? [timeoutLine, ...log.lines].slice(0, MAX_LINES) : [timeoutLine];
-            out.push({ key: keyOf(run.name, job.name, "(timed out)"), workflow: run.name, job: job.name, step: "(timed out)", jobUrl: job.url || run.url, lines });
+            // A time limit reached anywhere but in the install step says nothing about the website, so it gets a name of its own.
+            const step = !daily || job.steps.some((s) => s.name === DAILY_INSTALL_STEP && s.conclusion === "cancelled") ? "(timed out)" : "(timed out outside the install)";
+            out.push({ key: keyOf(run.name, job.name, step), workflow: run.name, job: job.name, step, jobUrl: job.url || run.url, lines });
           }
         }
         continue;
@@ -452,15 +526,18 @@ export function mainCiService(
           const fromAnnotations = (annotations.find((a) => a.name === job.name)?.lines ?? []).slice(0, MAX_LINES).map((l) => redactForModel(l.slice(0, MAX_LINE)));
           if (fromAnnotations.length) lines = fromAnnotations;
         }
-        out.push({ key: keyOf(run.name, job.name, step.name), workflow: run.name, job: job.name, step: step.name, jobUrl: job.url || run.url, lines });
+        // A lost machine fails the step it was on. Its own name keeps it apart from a real failure of that step.
+        const lost = daily && typeof deps.gitHosts.jobAnnotations === "function" && MACHINE_LOST.test(JSON.stringify(await deps.gitHosts.jobAnnotations(cfg, token, job.id)));
+        const name = lost ? "(machine lost)" : step.name;
+        out.push({ key: keyOf(run.name, job.name, name), workflow: run.name, job: job.name, step: name, jobUrl: job.url || run.url, lines });
       }
     }
     return out;
   }
 
-  /** The company's live Release Manager, or the CEO when the company has none (BOS-4159). */
-  async function releaseOwner(companyId: string): Promise<{ agentId: string | null; name: string | null; isReleaseManager: boolean }> {
-    const rm = await findReleaseManager(db, companyId);
+  /** The company's live Release Manager, or the CEO when the company has none (BOS-4159). A rehearsal's red goes to the CEO (BOS-4148). */
+  async function releaseOwner(companyId: string, workflow = ""): Promise<{ agentId: string | null; name: string | null; isReleaseManager: boolean }> {
+    const rm = isRehearsalWorkflow(workflow) ? null : await findReleaseManager(db, companyId);
     if (rm) return { agentId: rm.id, name: rm.name, isReleaseManager: true };
     const [ceo] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
     return { agentId: ceo?.id ?? null, name: ceo?.name ?? null, isReleaseManager: false };
@@ -563,7 +640,11 @@ export function mainCiService(
   }
 
   /** The ticket whose merge produced `sha`: its assignee takes the failure; otherwise the CEO. */
-  async function breaker(projectId: string, companyId: string, sha: string): Promise<{ agentId: string | null; ticketTitle: string | null; byCeo: boolean; lead: string | null }> {
+  async function breaker(projectId: string, companyId: string, sha: string, workflow = ""): Promise<{ agentId: string | null; ticketTitle: string | null; byCeo: boolean; lead: string | null }> {
+    if (workflow === DAILY_INSTALL_WORKFLOW) {
+      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+      return { agentId: ceo?.id ?? null, ticketTitle: null, byCeo: true, lead: null };
+    }
     const [t] = await db.select({ assignee: tickets.assigneeAgentId, title: tickets.title }).from(tickets).where(and(eq(tickets.projectId, projectId), eq(tickets.mergeCommit, sha)));
     let lead: string | null = null;
     if (t?.assignee) {
@@ -666,6 +747,22 @@ export function mainCiService(
     return !!t;
   };
 
+  /** Drops the open failures of `workflow` that `passed` says this run is over, saying so on each ticket still open. */
+  async function clearFailures(state: ProjectState, workflow: string, run: WorkflowRun, passed: (o: OpenFailure, key: string) => boolean) {
+    for (const [key, o] of Object.entries(state.open)) {
+      if (o.workflow !== workflow || !passed(o, key)) continue;
+      if (await ticketOpen(o.ticketId)) {
+        const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, o.ticketId));
+        const text =
+          workflow === DAILY_INSTALL_WORKFLOW
+            ? `The daily install test is green again for this: ${DAILY_GATE_JOB.test(o.job ?? "") ? "its first job passed" : "the install commands ran and passed"} (${run.url}). You can close this ticket.`
+            : `Main's CI is green again for this: "${workflow}" passed (${run.url}). If your fix is what turned it green, you can close this ticket.`;
+        if (t) await say(t.companyId, o.ticketId, text);
+      }
+      delete state.open[key];
+    }
+  }
+
   /**
    * BOS-3969: opens (or updates) a plain-English ticket when a hiccup cannot be auto-resolved (refused re-run, capped
    * repeat, or non-push startup_failure such as broken YAML in release.yml/publish.yml). Kept in `state.hiccups`
@@ -690,7 +787,7 @@ export function mainCiService(
       return;
     }
     const owner = isReleaseOrPublishWorkflow(workflow, run.path)
-      ? await releaseOwner(p.companyId)
+      ? await releaseOwner(p.companyId, workflow)
       : await db
           .select({ id: agents.id, name: agents.name })
           .from(agents)
@@ -717,7 +814,7 @@ export function mainCiService(
       "Boss Man opens one ticket per workflow hiccup and says here when main is green again.",
     ].join("\n");
     const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: owner.agentId, urgent: isStartup, risk: "medium", state: "ready" });
-    hiccups[hKey] = { ticketId: t.id, workflow, runs: [run.url] };
+    hiccups[hKey] = { ticketId: t.id, workflow, runs: [run.url], ...(run.path ? { path: run.path } : {}) };
     await writeState(p.id, state);
     if (owner.agentId && deps.notify) {
       await tellOnce(`main CI hiccup ticket ${t.id}`, () => deps.notify!(owner.agentId!, { ticketId: t.id, reason: "main CI hiccup", note: `${title}: ${reason}`, priority: isStartup ? 2 : 1 }), deps.log);
@@ -793,7 +890,7 @@ export function mainCiService(
       // BOS-4159: Release and Publish images failures go to the Release Manager (else CEO), never main's newest merger.
       const who = isReleaseOrPublishWorkflow(report.workflow)
         ? await (async () => {
-            const ro = await releaseOwner(p.companyId);
+            const ro = await releaseOwner(p.companyId, report.workflow);
             return { agentId: ro.agentId, ticketTitle: await ticketOfCommit(p.id, c.sha), byCeo: !ro.isReleaseManager, lead: null };
           })()
         : await breaker(p.id, p.companyId, c.sha);
@@ -836,7 +933,7 @@ export function mainCiService(
 
   async function watchProject(p: { id: string; companyId: string; name: string; repoUrl: string | null; gitHost: string | null; gitApiBase: string | null; defaultBranch: string }) {
     const prev: ProjectState = (await readState(p.id)) ?? { status: { state: "green" as const, detail: "", at: "" }, open: {} };
-    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.commentMark !== undefined ? { commentMark: prev.commentMark } : {}), ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}), ...(prev.latestPublish ? { latestPublish: prev.latestPublish } : {}), ...(prev.cancelledReleaseTicketId ? { cancelledReleaseTicketId: prev.cancelledReleaseTicketId } : {}) };
+    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.commentMark !== undefined ? { commentMark: prev.commentMark } : {}), ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}), ...(prev.latestPublish ? { latestPublish: prev.latestPublish } : {}), ...(prev.latestDailyInstall ? { latestDailyInstall: prev.latestDailyInstall } : {}), ...(prev.cancelledReleaseTicketId ? { cancelledReleaseTicketId: prev.cancelledReleaseTicketId } : {}) };
     const stamp = now().toISOString();
     const setStatus = (s: MainCiStatus) => (state.status = { ...s, at: stamp });
     const addr = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
@@ -884,7 +981,8 @@ export function mainCiService(
     if (state.low === undefined || !reached) {
       try {
         const have = new Set(runs.filter((r) => r.status === "completed").map((r) => r.name));
-        const quiet = (await deps.gitHosts.quietWorkflowRuns?.(cfg, token, p.defaultBranch)) ?? [];
+        // BOS-4148: 100 a workflow, not the default 5: rehearsals share the Release's file and would crowd out its last real run.
+        const quiet = (await deps.gitHosts.quietWorkflowRuns?.(cfg, token, p.defaultBranch, 100)) ?? [];
         const added = new Map<string, WorkflowRun>();
         for (const r of quiet.sort((a, b) => b.id - a.id)) if (EVENTS.has(r.event) && r.status === "completed" && !have.has(r.name) && !added.has(r.name)) added.set(r.name, r);
         for (const r of added.values()) extra.add(r.id);
@@ -1046,10 +1144,40 @@ export function mainCiService(
         judged[run.id] = run.attempt;
         continue;
       }
+      // BOS-4148: a rehearsal that found nothing to rehearse ends green with its release job skipped. That says nothing
+      // either way, so an earlier red rehearsal stays open. BOS-4139: the same for a daily install test whose machines
+      // were skipped (nothing new on the website), which would otherwise call a broken install command fixed.
+      const dailyRun = workflow === DAILY_INSTALL_WORKFLOW;
+      const testingJob = isRehearsalWorkflow(workflow) ? /^release$/ : dailyRun ? DAILY_INSTALL_JOB : null;
+      // A red daily install run is judged by what its jobs did too: it may have tested nothing.
+      let jobs: WorkflowJob[] | undefined;
+      if (testingJob && (run.conclusion === "success" || dailyRun)) {
+        try {
+          jobs = await deps.gitHosts.runJobs(cfg, token, run.id);
+        } catch (err) {
+          deps.log?.(`main CI: couldn't read run ${run.id}: ${(err as Error).message}`);
+          break;
+        }
+      }
+      const gatePassed = !!jobs?.some((j) => DAILY_GATE_JOB.test(j.name) && j.conclusion === "success");
+      // Every machine must have run the page's commands and passed; one that could not run proves nothing about the other.
+      const installs = jobs?.filter((j) => testingJob?.test(j.name) && j.conclusion !== "skipped") ?? [];
+      const installPassed = installs.length > 0 && (run.conclusion === "success" || installs.every((j) => j.steps.some((s) => s.name === DAILY_INSTALL_STEP && s.conclusion === "success")));
+      if (run.conclusion === "success" && testingJob) {
+        if (!installs.length) {
+          if (dailyRun && gatePassed) await clearFailures(state, workflow, run, (o) => DAILY_GATE_JOB.test(o.job ?? ""));
+          judged[run.id] = run.attempt;
+          if (run.id === newest.id && !newestFailed && Object.values(state.open).some((o) => o.workflow === workflow)) {
+            newestFailed = true;
+            failing++;
+          }
+          continue;
+        }
+      }
       let found: Failure[] = [];
       if (bad || hiccup) {
         try {
-          found = await failuresOf(cfg, token, run);
+          found = await failuresOf(cfg, token, run, jobs);
         } catch (err) {
           // Try again next pass: the run isn't marked seen.
           deps.log?.(`main CI: couldn't read run ${run.id}: ${(err as Error).message}`);
@@ -1129,16 +1257,22 @@ export function mainCiService(
         if (run.id === newest.id) newestFound = found;
       }
       const isFailure = bad || found.length > 0;
-      const current = new Set(found.map((f) => f.key));
-      // Failures this workflow no longer shows: green again.
-      for (const [key, o] of Object.entries(state.open)) {
-        if (o.workflow !== workflow || current.has(key)) continue;
-        if (await ticketOpen(o.ticketId)) {
-          const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, o.ticketId));
-          if (t) await say(t.companyId, o.ticketId, `Main's CI is green again for this: "${workflow}" passed (${run.url}). If your fix is what turned it green, you can close this ticket.`);
-        }
-        delete state.open[key];
+      // BOS-4139: the newest run that really tested the website, for server_status (a green one too, so "passed at <time>" shows).
+      const broken = found.filter(testsTheWebsite);
+      if (dailyRun && (broken.length || installPassed) && run.id >= (state.latestDailyInstall?.runId ?? 0)) {
+        state.latestDailyInstall = {
+          runId: run.id,
+          ...(run.runNumber ? { runNumber: run.runNumber } : {}),
+          conclusion: !broken.length ? "success" : bad ? String(run.conclusion) : "failure",
+          createdAt: run.createdAt,
+          headSha: run.headSha,
+          url: run.url,
+          failedSteps: [...new Map(broken.map((f) => [f.key, { job: f.job, step: f.step }])).values()],
+        };
       }
+      const current = new Set(found.map((f) => f.key));
+      // Failures this workflow no longer shows: green again. A daily install run clears only what it got past.
+      await clearFailures(state, workflow, run, (o, key) => !current.has(key) && (!dailyRun || (DAILY_GATE_JOB.test(o.job ?? "") ? gatePassed : installPassed)));
       if (!isFailure && state.hiccups) {
         for (const [key, h] of Object.entries(state.hiccups)) {
           if (h.workflow !== workflow) continue;
@@ -1162,14 +1296,19 @@ export function mainCiService(
           continue;
         }
         if (known) delete state.open[f.key];
-        const title = `Main's CI is failing: ${f.workflow} / ${f.job} / ${f.step}`.slice(0, 200);
+        // BOS-4139: the daily install test is about the live website, so it is named for what a visitor loses, but only when
+        // the page's commands really ran and failed. Any other red step is the test's own fault, and not urgent.
+        const daily = f.workflow === DAILY_INSTALL_WORKFLOW;
+        const testFault = daily && !testsTheWebsite(f);
+        const heading = !daily ? "Main's CI is failing" : testFault ? "The daily install test could not run cleanly" : "The website's install command fails its daily test";
+        const title = `${heading}: ${daily ? "" : `${f.workflow} / `}${f.job} / ${f.step}`.slice(0, 200);
         // A ticket opened by hand for this same failure counts: don't open a second one (BOS-1703).
         // (Tickets this watcher opened carry its closing line in the body; one it called green earlier is not "by hand", so a second break opens a fresh one.)
         const [byHand] = (await db.select({ id: tickets.id, title: tickets.title, body: tickets.body }).from(tickets).where(and(eq(tickets.projectId, p.id), ne(tickets.systemState, "done"))))
-          .filter((t) => !(t.body ?? "").includes("Boss Man opens one ticket for each failing step") && t.title.toLowerCase().includes("main's ci is failing") && t.title.toLowerCase().includes(f.job.toLowerCase()) && t.title.toLowerCase().includes(f.step.toLowerCase()));
+          .filter((t) => !(t.body ?? "").includes("Boss Man opens one ticket for each failing step") && t.title.toLowerCase().includes(heading.toLowerCase()) &&t.title.toLowerCase().includes(f.job.toLowerCase()) && t.title.toLowerCase().includes(f.step.toLowerCase()));
         if (byHand) {
           if (isFailure && deps.joinFault) await deps.joinFault({ companyId: p.companyId, mainKey: f.key, url: run.url, line: `Main's CI failed at ${f.job} → ${f.step}.` }).catch((err: Error) => deps.log?.(`main CI: joining a check fault failed: ${err.message}`));
-          state.open[f.key] = { ticketId: byHand.id, workflow, runs: [run.url] };
+          state.open[f.key] = { ticketId: byHand.id, workflow, runs: [run.url], job: f.job, step: f.step, ...(run.path ? { path: run.path } : {}) };
           continue;
         }
         // BOS-4342: don't open a new ticket for a run on a commit older than a merged or done fix for the same check;
@@ -1192,23 +1331,63 @@ export function mainCiService(
         // BOS-1688: where main was is not what broke it (a scheduled run fails wherever main happens to be). The
         // ticket names both ends of the range and only calls a commit a suspect if it changed the failing job's files.
         const { first, green } = streak(runs, run);
-        const blame = await suspectsOf(cfg, token, f, first, green);
+        // BOS-4139: no suspect commits for the daily install test: it fails when the page, a release or GitHub changes, wherever main is.
+        const blame = daily ? { suspects: [], others: [], note: null } : await suspectsOf(cfg, token, f, first, green);
         const top = blame.suspects[0];
         // BOS-4159: Release and Publish images failures go to the Release Manager (else CEO), never main's newest merger.
-        const who = isReleaseOrPublishWorkflow(workflow, run.path)
+        // BOS-4139: the daily install test always goes to the CEO (breaker handles it), so it never takes the release path.
+        const who = !daily && isReleaseOrPublishWorkflow(workflow, run.path)
           ? await (async () => {
-              const ro = await releaseOwner(p.companyId);
+              const ro = await releaseOwner(p.companyId, workflow);
               const ticketTitle = await ticketOfCommit(p.id, top?.sha ?? first.headSha);
               return { agentId: ro.agentId, ticketTitle, byCeo: !ro.isReleaseManager, lead: null };
             })()
-          : await breaker(p.id, p.companyId, top?.sha ?? first.headSha);
+          : await breaker(p.id, p.companyId, top?.sha ?? first.headSha, f.workflow);
         const suspectLines = await Promise.all(
           blame.suspects.map(async (s, i) => {
             const from = await ticketOfCommit(p.id, s.sha);
             return `  ${i + 1}. ${short(s.sha, s.message)}: ${s.reason}${from ? ` (ticket "${from}")` : ""}`;
           }),
         );
-        const body = [
+        const body = testFault
+          ? [
+              `The daily install test in ${p.name} failed at a step that does not run the page's commands, or lost its machine. This does not say the website's install command is broken.`,
+              "",
+              `- Run: ${run.url} (${run.event}, ${run.createdAt})`,
+              `- Job: ${f.job}${f.jobUrl ? ` (${f.jobUrl})` : ""}`,
+              `- Step: ${f.step}`,
+              "- Likely causes: a GitHub fault (checkout, the cache, a lost machine), the Docker mirror, or a fault in the test itself. The next run tries again.",
+              "",
+              "Error lines (secrets redacted):",
+              "```",
+              ...f.lines,
+              "```",
+              "",
+              NEVER_WEAKEN,
+              "",
+              "Boss Man opens one ticket for each failing step and adds later failed runs here. It says here when a later run gets past this.",
+            ].join("\n")
+          : daily
+          ? [
+              `The daily install test failed in ${p.name}: a visitor who pastes the install command from the live website would not end up with a running Boss Man.`,
+              "",
+              `- Run: ${run.url} (${run.event}, ${run.createdAt})`,
+              `- Job: ${f.job}${f.jobUrl ? ` (${f.jobUrl})` : ""}`,
+              `- Step: ${f.step}`,
+              `- What it does: it reads the live install guide, runs each install command exactly as the page shows it on a clean machine and checks that Boss Man answers /api/health. This is about the live website and the newest release, not about the commit main was at (${short(run.headSha, run.headMessage)}).`,
+              `- Where to look: the run's artifacts (live-install-amd64 and live-install-arm64): result.json says why, output-N.log is the full output of command N.`,
+              "- Likely causes: the page shows a command that cannot work (a download that is a 404, a placeholder), the newest release lacks a file the command needs, GitHub changed, or an image or dependency moved.",
+              "",
+              "Error lines (secrets redacted):",
+              "```",
+              ...f.lines,
+              "```",
+              "",
+              NEVER_WEAKEN,
+              "",
+              "Boss Man opens one ticket for each failing step and adds later failed runs here. It says here when the test passes again.",
+            ].join("\n")
+          : [
           `GitHub CI is failing on ${p.defaultBranch} in ${p.name}.`,
           "",
           `- Run: ${run.url} (${run.event}, ${run.createdAt})`,
@@ -1239,12 +1418,12 @@ export function mainCiService(
           "",
           "Boss Man opens one ticket for each failing step and adds later failed runs here. It says here when main is green again.",
         ].join("\n");
-        const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: who.agentId, urgent: true, risk: "medium", state: "ready" });
+        const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: who.agentId, urgent: !testFault, risk: "medium", state: "ready" });
         // R40: what this red covers. One tree read per ticket opened; a failed read leaves the scope unknown (holds all).
         const named = namedFiles(f.lines);
         const tree = named.length ? await Promise.resolve().then(() => deps.gitHosts.treePaths(cfg, token, run.headSha)).catch(() => null) : null;
         const scope = redScope(named, run.path ?? null, tree);
-        state.open[f.key] = { ticketId: t.id, workflow, runs: [run.url], mainAt: run.headSha, lastGreen: green?.headSha ?? null, suspects: blame.suspects, job: f.job, step: f.step, named, scope };
+        state.open[f.key] = { ticketId: t.id, workflow, runs: [run.url], mainAt: run.headSha, lastGreen: green?.headSha ?? null, suspects: blame.suspects, job: f.job, step: f.step, named, scope, ...(run.path ? { path: run.path } : {}) };
         // Saved at once: if a later ticket in this pass fails, the next pass must not open this one again.
         await writeState(p.id, state);
         await record(db, { companyId: p.companyId, ticketId: t.id, kind: "main_ci_failure", summary: `Opened for a failing step on ${p.defaultBranch}`, at: now() });
@@ -1252,7 +1431,7 @@ export function mainCiService(
         // (its assignment and the missed-work sweep wake the agent on it).
         const notify = deps.notify;
         const agentId = who.agentId;
-        if (agentId && notify) await tellOnce(`main CI ticket ${t.id}`, () => notify(agentId, { ticketId: t.id, reason: "main CI failed", note: `Main's CI failed at ${f.job} → ${f.step}. ${NEVER_WEAKEN}`, priority: 2 }), deps.log);
+        if (agentId && notify) await tellOnce(`main CI ticket ${t.id}`, () => notify(agentId, { ticketId: t.id, reason: "main CI failed", note: `${daily ? heading : "Main's CI failed"} at ${f.job} → ${f.step}. ${NEVER_WEAKEN}`, priority: 2 }), deps.log);
         await wakeWatchers(db, deps.notify, "github_main_failed", `${f.job} → ${f.step} on ${p.defaultBranch}, ticket ${t.id}`, { exceptTicketId: t.id }).catch(() => undefined);
       }
       // BOS-4159: when a Release run fails and an open ticket is blocked on an owner card for that Release press,
@@ -1282,6 +1461,11 @@ export function mainCiService(
         }
       }
       judged[run.id] = run.attempt;
+      }
+      // BOS-4139: most daily install runs test nothing, so a failure still open after them means the website is still broken.
+      if (workflow === DAILY_INSTALL_WORKFLOW && !newestFailed && Object.values(state.open).some((o) => o.workflow === workflow)) {
+        newestFailed = true;
+        failing++;
       }
       if (!newestFailed && HICCUP.has(String(newest.conclusion)) && !runs.some((r) => r.name === workflow && r.id > newest.id)) hiccupWorkflows.push(workflow);
       // BOS-4159: record the newest finished Publish images run so Release card raisers see a failure before raising.

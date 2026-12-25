@@ -9,6 +9,7 @@ import { actsNext, holdsLine, type ActsNext } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, decisions, runs } from "../db/schema.js";
 import type { Ladder } from "./alert-ladder.js";
+import { faultHasAnyKind, matchingFaultKind } from "./fault-match.js";
 
 /** The fault kinds that mean merges are not moving (the rest are the CEO's to look at and do not turn the banner red). */
 export const BANNER_FAULT_KINDS = ["seat-no-check", "passed-not-landed", "check-over-limit", "no-landing", "merge-slot-stalled", "merge-line-stalled", "queue-growing", "shared-check-failure"] as const;
@@ -40,7 +41,7 @@ export async function openLineFaults(db: Db, companyId: string, at: Date = new D
         eq(decisions.companyId, companyId),
         eq(decisions.status, "open"),
         sql`(${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner')`,
-        sql`${decisions.context}->'fault'->>'kind' in (${sql.join(BANNER_FAULT_KINDS.map((k) => sql`${k}`), sql`, `)})`,
+        faultHasAnyKind(decisions.context, BANNER_FAULT_KINDS),
       ),
     )
     .orderBy(desc(decisions.createdAt))
@@ -67,7 +68,7 @@ export async function openLineFaults(db: Db, companyId: string, at: Date = new D
         holder = { acts, ranAt: r?.at ? r.at.toISOString() : null };
       }
     }
-    out.push({ id: d.id, kind: ctx.fault?.kind ?? "", words: d.question, since: d.createdAt.toISOString(), ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });
+    out.push({ id: d.id, kind: matchingFaultKind(d.context, BANNER_FAULT_KINDS) ?? ctx.fault?.kind ?? "", words: d.question, since: d.createdAt.toISOString(), ownerLevel: (d.context as { decisionsKind?: string }).decisionsKind === "alert:fault_owner", holder });
   }
   return out;
 }

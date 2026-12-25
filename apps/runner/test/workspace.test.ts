@@ -1,11 +1,12 @@
 // R38 against a real local "remote" repo: worktree per ticket, pinned base, patch save and
 // restore, serialised creation, and credentials that never touch disk.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
+import { SessionManager } from "../src/session-manager.js";
 import { branchFor, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
@@ -452,6 +453,52 @@ describe("git workspaces (R38)", () => {
     expect(ownerApprovedFiles(stale.files.map((f) => f.path))).toEqual(["CLAUDE.md", "scripts/check-all.sh", "scripts/check-threads.mjs"]);
   });
 
+  // BOS-4656: later pages of one diff must stay on page 1's base and head, never be served from another diff.
+  it("keeps a pinned diff on page 1's base and head, and refuses when the branch moved or the base is gone (BOS-4656)", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    // Main moves after the copy was made, and the branch merges it in, so page 1's merge-base is ahead of the
+    // ticket's recorded start (which the stale fallback below would use).
+    r.commit("main before");
+    git(w.path, "fetch", "-q", "origin");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-edit", "origin/main");
+    writeFileSync(path.join(w.path, "ticket.txt"), "ours\n");
+    git(w.path, "add", "ticket.txt");
+    git(w.path, "commit", "-qm", "Ticket work");
+    const page1 = await ws.diff(spec, undefined, "main");
+    expect(page1.baseCommit).not.toBe(w.baseCommit);
+    const pin = { baseCommit: page1.baseCommit, head: page1.head };
+
+    // Main moves and the fresh base can no longer be read: an unpinned call falls back to the recorded start,
+    // while a pinned page still diffs page 1's exact base and head.
+    r.commit("main moved");
+    const stale = await ws.diff(spec, undefined, "no-such-branch");
+    expect(stale.baseCommit).not.toBe(page1.baseCommit);
+    expect(stale.staleBase).toBeTruthy();
+    const pinned = await ws.diff(spec, undefined, "no-such-branch", {}, pin);
+    expect(pinned.baseCommit).toBe(page1.baseCommit);
+    expect(pinned.head).toBe(page1.head);
+    expect(pinned.files.map((f) => f.path)).toEqual(["ticket.txt"]);
+    expect(pinned.staleBase).toBeUndefined();
+
+    // A moved branch is refused, with the instruction to start again from page 1.
+    writeFileSync(path.join(w.path, "later.txt"), "later\n");
+    git(w.path, "add", "later.txt");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Later work");
+    const moved = await ws.diff(spec, undefined, "main", {}, pin).then(() => null, (e: Error) => e);
+    expect(moved?.message).toMatch(/branch moved since the first page/);
+    expect(moved?.message).toMatch(/no offset and no path/);
+    expect(moved?.message).toMatch(/start again from the first page/);
+
+    // A base commit that can no longer be read is refused the same way.
+    const gone = await ws.diff(spec, undefined, "main", {}, { baseCommit: "0".repeat(40), head: git(w.path, "rev-parse", "HEAD") }).then(() => null, (e: Error) => e);
+    expect(gone?.message).toMatch(/base commit of this diff/);
+    expect(gone?.message).toMatch(/no offset and no path/);
+    expect(gone?.message).toMatch(/start again from the first page/);
+  });
+
   it("reports the tree of the head it read, even when a commit lands mid-diff", async () => {
     const r = remote();
     const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
@@ -606,9 +653,65 @@ describe("kept scratch per ticket (BOS-592)", () => {
     writeFileSync(path.join(scratch, "old-proof.log"), "x");
     await again.release(spec);
     expect(existsSync(scratch)).toBe(true);
+    // BOS-4051: the sweep names the folder it removes and why, so the runner's log proves a released ticket's scratch went.
+    const logged: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((line: unknown) => void logged.push(String(line)));
     const released = await again.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000);
+    logSpy.mockRestore();
     expect(released.removed).toContain(ids.a);
     expect(existsSync(scratch)).toBe(false);
+    expect(logged.some((l) => l.includes(`removed kept scratch of ticket ${ids.a}`) && l.includes("its work is released"))).toBe(true);
+
+    // A release drops a long-quiet folder itself (a merged ticket's copy, BOS-3938), and says so the same way.
+    await again.ensure(spec);
+    mkdirSync(scratch, { recursive: true });
+    const quiet = new Date(Date.now() - RELEASED_SCRATCH_KEEP_MS - 1000);
+    utimesSync(scratch, quiet, quiet);
+    logged.length = 0;
+    const releaseSpy = vi.spyOn(console, "log").mockImplementation((line: unknown) => void logged.push(String(line)));
+    await again.release(spec);
+    releaseSpy.mockRestore();
+    expect(existsSync(scratch)).toBe(false);
+    expect(logged.some((l) => l.includes(`removed kept scratch of ticket ${ids.a}`) && l.includes("its work is released"))).toBe(true);
+  });
+
+  it("keeps a week-old scratch once a run with a checkout starts on it", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
+    const ws = new Workspaces(root);
+    await ws.ensure({ projectId: ids.project, ticketId: ids.a, repoUrl: remote().dir, baseRef: "main" });
+    const scratch = ws.scratchDir(ids.a);
+    mkdirSync(scratch, { recursive: true });
+    const old = new Date(Date.now() - SCRATCH_KEEP_MS - 24 * 3600_000);
+    utimesSync(scratch, old, old);
+
+    const m = new SessionManager({ mcpUrl: "http://127.0.0.1:1/mcp", baseEnv: { PATH: "/usr/bin" }, resolveEnv: async () => ({}), emit: () => {}, workspaces: ws });
+    const cmd = { type: "run.start", runId: ids.a, agentId: ids.a, agentKind: "claude", model: null, fundingSourceId: ids.a, cwd: root, prompt: "x", mcpToken: "bm_x", workspace: { projectId: ids.project, ticketId: ids.a } };
+    const env = (m as unknown as { launchEnv: (c: unknown, s: Record<string, string>) => NodeJS.ProcessEnv }).launchEnv(cmd, {});
+
+    expect(env.BOSSMAN_SCRATCH).toBe(scratch);
+    expect((await ws.housekeeping()).removed).not.toContain(ids.a);
+    expect(existsSync(scratch)).toBe(true);
+  });
+
+  it("keeps the scratch of a run with no checkout for the week after its last write, not the few hours of a released ticket (BOS-4472)", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
+    const ws = new Workspaces(root);
+    const dir = ws.openNoCheckoutScratch(ids.a);
+    expect(dir).toBe(ws.scratchDir(ids.a));
+    writeFileSync(path.join(dir, "payload.bin"), "x");
+    // Opening it again (the next run) leaves what is there.
+    expect(new Workspaces(root).openNoCheckoutScratch(ids.a)).toBe(dir);
+    expect(readFileSync(path.join(dir, "payload.bin"), "utf8")).toBe("x");
+    // It has no checkout to release, so past the released limit it is still there...
+    const day = await ws.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000);
+    expect(day.removed).not.toContain(ids.a);
+    expect(existsSync(dir)).toBe(true);
+    // ...and only the week without a write clears it.
+    const week = await ws.housekeeping(Date.now() + SCRATCH_KEEP_MS + 1000);
+    expect(week.removed).toContain(ids.a);
+    expect(existsSync(dir)).toBe(false);
+    // The name has to be an id: nothing can make a folder outside the scratch root.
+    expect(() => ws.openNoCheckoutScratch("../../etc")).toThrow();
   });
 
   it("only ever touches per-ticket folders of its own scratch, and counts them as used disk", async () => {

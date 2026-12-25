@@ -19,7 +19,10 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runs, watchdogActions } from "../db/schema.js";
 import { record } from "./activity.js";
 import type { ClearWhen } from "./alert-clearing.js";
+import { releaseAnsweredKey, type Repeat } from "./card-keys.js";
 import { adviceOf, CANCEL_RUN, checkAsk } from "./decisions.js";
+import { projectNames } from "./go-live-wait.js";
+import { openWorkflowReds } from "./ci-red-cards.js";
 import type { LintOverrideInput } from "./lint-override.js";
 import type { HostFacts } from "./steps.js";
 import type { Addon, AddonFacts } from "./addons.js";
@@ -100,6 +103,8 @@ export type AlertInput = {
   recommended?: string;
   context?: Record<string, unknown>;
   dedupeKey?: string;
+  /** BOS-4788: how soon after its answer the same key may raise again (default a day, or the kind's own). "once": never. */
+  repeat?: Repeat;
   /**
    * When the card's cause is gone, in a form the server can check (DR-016, BOS-470). The closer
    * (alert-clearing.ts) closes the card on any tier, the owner's included, with the reason. A raise
@@ -556,6 +561,7 @@ export function alertLadder(
           return { id: open.id, rung: ((open.context as { ladder: Ladder }).ladder.rung) };
         }
       }
+      if (groupKey) await releaseAnsweredKey(db, groupKey, input.repeat ?? row.repeat, now());
       const [d] = await db
         .insert(decisions)
         .values({
@@ -728,9 +734,10 @@ export function alertLadder(
       const [ceo] = await db.select().from(agents).where(and(eq(agents.id, ceoId), eq(agents.companyId, companyId), eq(agents.role, "ceo")));
       if (!ceo) throw new WatchdogError(403, "Only the CEO passes cards to the owner.");
       const { d, ladder } = await openAlert(companyId, input.alertId);
+      if ((d.context as { type?: string }).type === "stale_blocker") throw new WatchdogError(409, "Stale-blocker alerts are the CEO's alone and never go to the owner. Answer Chase, Reassign, Drop dependency or Leave it, or withdraw the card.");
       if (ladder.rung === "owner") throw new WatchdogError(409, "It's already with the owner.");
       // The card's own options are buttons the owner sees, so R7 accepts "press <option>" (BOS-421).
-      const ask = checkAsk({ ...input, options: d.options as string[], byCeo: true, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined });
+      const ask = checkAsk({ ...input, options: d.options as string[], byCeo: true, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(input.steps?.length ? { projects: await projectNames(db, companyId) } : {}), ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
       if (ask.error) throw new WatchdogError(422, ask.error);
       // Every permission card that reaches the owner carries the CEO's advice (BOS-233 item 2): what it's
       // needed for and what wouldn't get done if the owner denies it. Start from any advice the CEO already

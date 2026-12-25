@@ -221,7 +221,7 @@ const SUMMARY: { [K in MergeLineEvent["event"]]: (e: Extract<MergeLineEvent, { e
 const summaryOf = (e: MergeLineEvent) => (SUMMARY[e.event] as (x: MergeLineEvent) => string)(e);
 
 /** Events that say the line is still where it was: a retry or a repeat approval while held does not end the hold. */
-const PASSIVE = ["approved", "attempt", "takeover"];
+export const PASSIVE = ["approved", "attempt", "takeover"];
 
 /** The ticket's last merge_line row (or its last one that isn't passive), through the partial index on (ticket_id, at). */
 async function lastEvent(db: Db, ticketId: string, skipPassive = false): Promise<{ at: Date; detail: MergeLineEvent } | null> {
@@ -244,6 +244,20 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
     .select({ at: activity.at })
     .from(activity)
     .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), sql`${activity.detail}->>'event' = 'left'`))
+    .limit(1);
+  return !!row;
+}
+
+/**
+ * BOS-4223: true when the merge attempt was stopped (cancel_merge: a "left" row with to "cancelled") at or after `since`. A
+ * stopped attempt's merge check has nobody to reuse it (the ticket stays in review, but no new landing starts until a retry), so
+ * the landing cancels it even though the ticket is in review, unlike a ticket that went out of review and straight back.
+ */
+export async function stoppedSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
+  const [row] = await db
+    .select({ at: activity.at })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), sql`${activity.detail}->>'event' = 'left'`, sql`${activity.detail}->>'to' = ${CANCELLED}`))
     .limit(1);
   return !!row;
 }

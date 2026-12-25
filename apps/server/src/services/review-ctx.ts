@@ -3,7 +3,7 @@
 // moved to its own file takes it as `ctx`. The two values reassigned after building (the wake hook and the running
 // missed-merge sweep) live on `state`, because a destructured `let` can't be reassigned from another file.
 import { and, eq, gte, inArray, isNotNull, ne, sql } from "drizzle-orm";
-import { carryFailedOver, DEFAULT_GIT_TEMPLATES, deploysNothing, goLiveWaitWords, MERGE_MISSED_AFTER_MS, parseRepoUrl, readCriteria, riskOf, ruleFor, ticketRef, touchesRunnerCode, unreportedAfterMerge, type CarriedTicket, type GitHostKind } from "@boss-man/shared";
+import { carryFailedOver, DEFAULT_GIT_TEMPLATES, deploysNothing, goLiveWaitWords, MERGE_MISSED_AFTER_MS, parseRepoUrl, plainSetupStep, readCriteria,riskOf, ruleFor, ticketRef, touchesRunnerCode, unreportedAfterMerge, type CarriedTicket, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, deployTargets, projects, runners, runs, settings, tickets, wakes } from "../db/schema.js";
 import { moveTicket } from "./ticket-moves.js";
@@ -19,6 +19,7 @@ import { CI_TIMING, type CiTiming } from "./ci-publish.js";
 import type { GithubWriteLimiter } from "./github-write-limiter.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
 import type { GithubCallEvent } from "./github-calls.js";
+import type { AlertInput } from "./alert-ladder.js";
 import type { GithubRateLimitGate } from "./github-rate-limit.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
@@ -28,6 +29,7 @@ import { checkGate } from "./check-gate.js";
 import { checkQueue } from "./check-queue.js";
 import { scanListReader, type ScanListWarning } from "./scan-list.js";
 import { record } from "./activity.js";
+import { releaseAnsweredKey } from "./card-keys.js";
 import { wakeWatchers, type WatchNotify } from "./watch-triggers.js";
 import { leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
 import { priorityGroup } from "./priority-group.js";
@@ -84,6 +86,12 @@ export type ReviewDeps = {
     githubRateLimit?: GithubRateLimitGate;
     /** Where background review work logs a failure that would otherwise be silent (BOS-4242: a CI branch delete pass that could not delete). */
     log?: (message: string) => void;
+    /** BOS-4308: raises a CEO alert card when a CI branch sweep sees > 25 live branches or > 5 consecutive delete failures. */
+    alert?: (input: AlertInput) => Promise<unknown>;
+    /** BOS-4308: true while this process has an active GitHub CI pre-review run for the ticket, so the sweep keeps its branch. */
+    preflightActive?: (ticketId: string) => boolean;
+    /** Clock override for tests (used by the CI branch sweep and batcher). */
+    now?: () => Date;
 };
 
 /**
@@ -152,6 +160,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   // Tickets held by another ticket's open CI access or billing card in the same project: started again once CI reads work.
   // shortcut: lost on restart, harmless because the unmerged-approvals sweep starts the held tickets again and they rejoin the open card.
   const ciCardWaiting = new Map<string, Set<string>>();
+  // BOS-4308: per-repo consecutive CI branch-delete failure streak; shortcut: in memory, lost on restart, harmless because persistent failures hit the >5 threshold again across the next passes.
+  const ciSweepFailures = new Map<string, number>();
   const ciTiming = { ...CI_TIMING, ...deps.ciTiming };
   const beatNow = (ticketId: string) => {
     landingBeat.set(ticketId, Date.now());
@@ -364,6 +374,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     await lineEvent(db, t, { event: "hold_started", hold: "carried", carried: carried.map((c) => ({ ticketId: c.ticketId, title: c.title })) });
     const policy = await effectivePolicy(db, t);
     if (carried.some((c) => ruleFor(policy, c.risk).ownerSignoff)) {
+      const key = `carried:${t.id}:${carried.map((c) => c.ticketId).sort().join(",")}`;
+      await releaseAnsweredKey(db, key);
       const [d] = await db
         .insert(decisions)
         .values({
@@ -374,7 +386,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
           recommendedOption: "Got it",
           raisedByAgentId: o.reviewerAgentId,
           tier: "owner",
-          dedupeKey: `carried:${t.id}:${carried.map((c) => c.ticketId).sort().join(",")}`,
+          dedupeKey: key,
           context: { type: "carried", ticketId: t.id, carried: carried.map((c) => c.ticketId), risk: theirRisk },
         })
         .onConflictDoNothing()
@@ -450,7 +462,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     const text = `${t.mergeCommit ? `Merged as ${t.mergeCommit.slice(0, 12)}, and it is live now` : "It is live now"}${marked ? ` (the CEO marked it live: ${marked})` : runners ? ", with the runners rebuilt" : ""}. These checks can only be made now: ${quoted}. Report pass or fail for each and move the ticket to done. If only the owner can check one, put a card in front of them (raise_decision with blocksTicketId): answering it records their answer as that check's pass or fail, so you can close the ticket once they have. If a check fails on the live work, report it as fail and move the ticket to done: Boss Man opens the follow-up ticket for it, assigned to you, so don't make one by hand.`;
     // DR-080: the ticket stays in Watching, where it counts toward no limit: the agent is woken to report what it can now
     // see, and records a watch for a check that needs a later event (BOS-1171 used to move it to In progress).
-    const watch = " For a check that needs a later event (a week of real use, a scheduled job), call set_ticket_state with state watching, watching_for (one line: what you wait to see) and watch_until (an end date; 14 days from now if you give none): the ticket stays in Watching and nothing alerts before that date. If you report nothing, Boss Man closes the check at the watch end as not observed, which is not a fail.";
+    const watch = " For a check that needs a later event (a week of real use, a scheduled job), call set_ticket_state with state watching, watching_for (one line: what you wait to see), either watch_trigger (an event Boss Man records that wakes you) or watch_outside (one line on what Boss Man cannot see), and watch_until (an end date; if you give none, 14 days after go-live, or 7 for an event): the ticket stays in Watching and nothing alerts before that date. If you report nothing, Boss Man closes the check at the watch end as not observed, which is not a fail.";
     return !!(await tellAgent({ ...t, systemState: "in_progress" }, text + watch, "after merge").catch(() => null));
   }
 
@@ -527,7 +539,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     if (!(await priorityGroup(db, t.id)).every((m) => m.finished)) return;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
     const ref = ticketRef(c?.prefix ?? null, t.number);
-    const next = t.ownerSetup?.trim().split("\n")[0]?.slice(0, 200);
+    const next = plainSetupStep(t.ownerSetup?.trim().split("\n")[0] ?? "").slice(0, 200);
     await deps.notes?.notify({
       companyId: t.companyId,
       agentId: null,
@@ -739,7 +751,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * to throw, or null when the failure is this branch's own (or the fault could not be raised): the caller sends it back as
    * before. A failure to judge never stops the send-back.
    */
-  async function holdForSharedFailure(ticketId: string, f: FailureKey & { source: FailureSource; jobId?: string }): Promise<ReviewHeldError | null> {
+  async function holdForSharedFailure(ticketId: string, f: FailureKey & { source: FailureSource; jobId?: string; signature?: string | null }): Promise<ReviewHeldError | null> {
     try {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return null;
@@ -876,6 +888,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     gitRetried,
     ciPassedTrees,
     ciCardWaiting,
+    ciSweepFailures,
     ciTiming,
     beatNow,
     ticketWithRepo,

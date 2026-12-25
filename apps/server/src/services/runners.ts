@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, isInfiniteModel, OPENCODE_STORE_USAGE_FEATURE, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -10,7 +10,7 @@ import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, typ
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
-import { opencodeMajor, recordOpencodeMajor } from "./opencode-version.js";
+import { opencodeMajor, recordOpencodeMajor, recordOpencodeStore } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
 import { agents, costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
@@ -37,9 +37,23 @@ export class RunnerGone extends Error {
   }
 }
 
+/** BOS-4495: the runner did not answer within the wait (a silent runner, not an error reply about one request). */
+export class RunnerTimeout extends Error {
+  constructor(message = "The runner didn't answer in time.") {
+    super(message);
+    this.name = "RunnerTimeout";
+  }
+}
+
 export type CommandSender = (command: RunnerCommand) => boolean;
 
 export type PermissionHook = (runner: Runner, event: Extract<RunnerEvent, { type: "run.permission_request" }>) => Promise<unknown>;
+
+/**
+ * What a stored Google agy reading means for the cards. `lapsed`: the runner went from signed in to signed out unasked (BOS-3379).
+ * `stopped`: the runner isn't starting agy, and why; `wasStopped`: the reading before this one said so too (BOS-4616).
+ */
+export type GoogleReading = { signedIn: boolean | "unknown"; lapsed?: boolean; stopped?: { reason: string; sure: boolean }; wasStopped?: boolean; ownerSignedOut?: boolean };
 
 /** How long after a runner connects its queued runs are still starting up. */
 export const RUNNER_SETTLE_MS = 10 * 60_000;
@@ -48,7 +62,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   let onPermission: PermissionHook | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
-  let onGoogleSignin: ((companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) | null = null;
+  let onGoogleSignin: ((companyId: string, reading: GoogleReading) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -344,6 +358,12 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     if (event.type !== "run.update") return event;
     const u = event.update as Record<string, unknown>;
     if (!u) return event;
+    // BOS-4755: the reasoning text is never read back from runner_events (the live Thinking trace uses this event
+    // before storage, and the Run page shows only the reasoning marker); store an empty marker so an older runner
+    // image sending one event per thought chunk cannot keep growing the table.
+    if (u.kind === "reasoning") {
+      return { ...event, update: { kind: "reasoning", ...(typeof u.at === "string" ? { at: u.at } : {}) } } as RunnerEvent;
+    }
     const redacted: Record<string, unknown> = { ...u };
     let changed = false;
     for (const k of ["inputSummary", "resultSummary", "text", "title"] as const) {
@@ -454,7 +474,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
                 question: `"${eng.title}" has used its $${(eng.budgetCapMicros / 1e6).toFixed(2)} cost cap. Further work on it is charged to the providing company.`,
                 options: ["Got it"],
                 recommendedOption: "Got it",
-                dedupeKey: `engagement-cap:${eng.id}`,
+                // Once per cap: the cap never moves by itself, so a new one is the only way to reach it again.
+                dedupeKey: `engagement-cap:${eng.id}:${eng.budgetCapMicros}`,
                 context: { type: "question" },
               })
               .onConflictDoNothing();
@@ -473,7 +494,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "runner.antigravity": {
         // BOS-3379: the sign-in state and what is left; the lapse card (or its closing) follows after commit (app.ts).
         const r = await funding.recordAntigravity(runner.id, event, tx);
-        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, event.signedIn, r.lapsed)] : [];
+        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, { signedIn: event.signedIn, lapsed: r.lapsed, wasStopped: r.wasStopped, stopped: event.stopped, ownerSignedOut: event.ownerSignedOut })] : [];
       }
       case "run.permission_request":
         // Kept out of the transaction: it may send a verdict over the socket and wake the CEO. Its
@@ -668,7 +689,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       timer.unref();
     },
 
-    async touch(runner: Runner, imageVersion: string | null, harnessVersions?: Record<string, string>, imageCommit?: string, toolchain?: { fingerprint: string; tools: Record<string, string> }) {
+    async touch(runner: Runner, imageVersion: string | null, harnessVersions?: Record<string, string>, imageCommit?: string, toolchain?: { fingerprint: string; tools: Record<string, string> }, features?: string[]) {
       // An older runner sends none: keep what we last knew rather than blanking it. A new image with no
       // commit (built outside a checkout) clears the old one, so a stale commit never vouches for it (BOS-764).
       const [before] = await db.select({ commit: runners.imageCommit }).from(runners).where(eq(runners.id, runner.id));
@@ -676,6 +697,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       await db.update(runners).set({ lastSeenAt: new Date(), imageVersion, imageCommit: next, toolchain: toolchain ?? null, ...(harnessVersions ? { harnessVersions } : {}) }).where(eq(runners.id, runner.id));
       // BOS-3540: keep when this runner's OpenCode major changed, so a run is judged by the version that served it.
       if (harnessVersions) await recordOpencodeMajor(db, runner.id, opencodeMajor(harnessVersions.opencode)).catch(() => {});
+      // BOS-4508: keep since when this runner counts OpenCode runs from OpenCode's own store, so the Funding note
+      // does not call store-counted 1.x runs last-call-only (they miss only the one title call per session).
+      await recordOpencodeStore(db, runner.id, !!features?.includes(OPENCODE_STORE_USAGE_FEATURE)).catch(() => {});
       // BOS-1161: a hello that brings a different image commit is a finished rebuild; the caller flags the cards it makes moot.
       return { imageChanged: !!next && next !== (before?.commit ?? null) };
     },
@@ -787,7 +811,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(requestId);
-          reject(new Error("The runner didn't answer in time."));
+          reject(new RunnerTimeout());
         }, timeoutMs);
         pending.set(requestId, { resolve: resolve as (d: unknown) => void, reject, timer, runnerId });
         if (!connected.get(runnerId)?.(build(requestId))) {
@@ -847,8 +871,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
       onUnpricedAlert = hook;
     },
-    /** BOS-3379: a Google agy reading after it is stored; `lapsed` says the runner went from signed in to signed out unasked. */
-    setGoogleSigninHook(hook: (companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) {
+    /** BOS-3379: a Google agy reading after it is stored. */
+    setGoogleSigninHook(hook: (companyId: string, reading: GoogleReading) => Promise<unknown>) {
       onGoogleSignin = hook;
     },
     setPermissionHook(hook: PermissionHook) {

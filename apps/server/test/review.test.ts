@@ -8,13 +8,16 @@ import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { SUPERSEDED_TEXT } from "../src/services/check-queue.js";
+import { MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "../src/services/check-queue.js";
 import { activity, checkJobs, projects, reviewRequests, checkResults, decisions, runs, tickets, ticketDependencies, wakes } from "../src/db/schema.js";
 import { checkNeverFinished, checkQueueStuck, checkWaitedForLock, INFRA_RETRY_ATTEMPTS, LOCK_RETRY_ATTEMPTS, setInfraRetryBase, setLockRetryBase, landingText } from "../src/services/review.js";
 import { supersedeSignoffs } from "../src/services/decisions.js";
+import { recordCancelled } from "../src/services/merge-line.js";
 import { MERGE_CHECK_LIMIT_KEY } from "../src/services/check-gate.js";
 import { settings } from "../src/db/schema.js";
 import { approveAndWait } from "./helpers.js";
+import { logSignature } from "../src/services/known-failure-signature.js";
+import { recordKnownFailure } from "../src/services/known-failures.js";
 import { fakeGitea, landByPullRequest, pushed } from "./helpers/pr-landing.js";
 import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
 
@@ -27,13 +30,15 @@ let app: ReturnType<typeof buildApp> | undefined;
 beforeAll(async () => {
   shared = await sharedDatabase();
 });
-let stopQueue: (() => void) | undefined;
+let stopQueues: Array<() => void> = [];
+let cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
-  stopQueue?.();
-  stopQueue = undefined;
-  // A fake-runner reply still held open would let a landing run on into the next test's emptied tables.
-  ctx?.held.splice(0).forEach((release) => release());
-  if (ctx) await new Promise((resolve) => setTimeout(resolve, 50));
+  // Let every scenario in the test finish before emptying its tables: release held fake-runner replies, then wait for
+  // any background landing's marker to reach finished, so no background work is still writing when the database closes.
+  const todos = cleanups.splice(0);
+  for (const cleanup of todos) await cleanup();
+  for (const stop of stopQueues.splice(0)) stop();
+  if (todos.length) await new Promise((resolve) => setTimeout(resolve, 50));
   ctx = undefined;
 });
 afterAll(async () => {
@@ -64,6 +69,8 @@ let fetchFake: typeof globalThis.fetch = (...a) => globalThis.fetch(...a);
 async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean; queue?: boolean; pr?: boolean } = {}) {
   const held: Array<() => void> = [];
   const answers: Answers = { merge: { status: "merged", commit: "c".repeat(40) }, migrations: { needed: false, reason: "No other branch uses this ticket's migration numbers." }, ...opts.answers };
+  // A test may call setup twice: stop the earlier scenario's queue timer before emptying the tables under it.
+  for (const stop of stopQueues.splice(0)) stop();
   await shared.reset();
   const { db } = shared;
   fetchFake = opts.pr ? fakeGitea() : (...a) => globalThis.fetch(...a);
@@ -79,7 +86,7 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
   const sent: RunnerCommand[] = [];
   // afterEach stops it.
   const queue = opts.queue ? playQueue(built.checks, reg.runnerId, () => answers.verify as CheckAnswer, opts.hold ? held : undefined) : null;
-  stopQueue = queue?.stop;
+  if (queue) stopQueues.push(queue.stop);
   if (opts.online !== false) {
     // A fake runner that answers diff requests.
     built.runners.connect(reg.runnerId, (c) => {
@@ -95,7 +102,8 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
       if (c.type === "workspace.merge") {
         const prepare = opts.queue && typeof answers.merge !== "function" && (c as { phase?: string }).phase === "prepare";
         const data = prepare ? QUEUE_PREPARED : typeof answers.merge === "function" ? (answers.merge as (c: unknown) => unknown)(c) : answers.merge;
-        queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data }));
+        // A promise answer (BOS-4223) is awaited first, so a test can act in the middle of a step before it is answered.
+        void Promise.resolve(data).then((d) => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: d }));
       }
       if (c.type === "workspace.carried") {
         const a = answers.carried as { error?: string } | undefined;
@@ -110,6 +118,20 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
   await db.update(tickets).set({ branch: `bossman/${ticket.id}` }).where(eq(tickets.id, ticket.id));
   await db.delete(wakes);
+  cleanups.push(async () => {
+    // A fake-runner reply still held open would let a landing run on into the next test's emptied tables.
+    held.splice(0).forEach((release) => release());
+    const rows = await db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, company.id)).catch(() => []);
+    for (const row of rows) {
+      await vi.waitFor(
+        async () => {
+          const { landing } = (await req("GET", `/api/tickets/${row.id}/landing`)).json() as { landing?: { state?: string } | null };
+          expect(landing?.state ?? null).not.toBe("running");
+        },
+        { timeout: 10_000 },
+      );
+    }
+  });
   return { ...built, db, req, company, ceo, worker, project, ticket, sent, answers, held };
 }
 
@@ -366,6 +388,20 @@ describe("landing an approved ticket (R46, R47)", () => {
     expect(w).toMatchObject({ reason: "verify failed", agentId: c.worker.id });
     expect(w!.note).toContain("`pnpm test` exited with code 1");
     expect(w!.note).toContain("expected 1000 got 100");
+    // BOS-3671: no known-failures record matches, so no "Seen before" line.
+    expect(w!.note).not.toContain("Seen before");
+  });
+
+  it("adds one Seen before line to a failed check whose signature was recorded before (BOS-3671)", async () => {
+    const output = "FAIL src/limit.test.ts\n  expected 1000 got 100";
+    const c = (ctx = await setup({ queue: true, answers: { verify: { ok: false, exitCode: 1, timedOut: false, output, ms: 900 } } }));
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
+    const found = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Found it first" })).json() as { id: string; number: number };
+    await recordKnownFailure(c.db, { companyId: c.company.id, signature: logSignature(output)!, cause: "The limit test reads a stale constant", fix: "Import LIMIT from src/limit.ts", foundTicketId: found.id, agentId: null });
+    expect((await approve(c)).json()).toMatchObject({ outcome: "verify_failed" });
+    const [w] = await c.db.select().from(wakes).where(eq(wakes.reason, "verify failed"));
+    expect(w!.note!.split("Seen before:")).toHaveLength(2);
+    expect(w!.note).toMatch(/Seen before: The limit test reads a stale constant\. Fix: Import LIMIT from src\/limit\.ts\. Found on [A-Z]+-\d+\./);
   });
 
 describe("server-owned check queue (BOS-316)", () => {
@@ -442,6 +478,51 @@ describe("server-owned check queue (BOS-316)", () => {
       throw new Error("no open job was queued");
     };
     const cards = (c: Awaited<ReturnType<typeof setup>>) => c.db.select().from(decisions).where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'check_stuck'`));
+
+    it("raises no card when the job was stopped with its merge attempt (cancel_merge, BOS-4223)", async () => {
+      const c = (ctx = await setup({ answers: { merge: mergeAnswers } }));
+      await on(c);
+      const res = approve(c);
+      await finishJob(c, { state: "cancelled", reason: MERGE_CANCELLED_CHECK_TEXT });
+      // Ends as a left-review stop (merge-attempt.ts reports that as check_stuck too), never with a stuck check's card.
+      expect((await res).json()).toMatchObject({ outcome: "check_stuck" });
+      expect(await cards(c)).toHaveLength(0);
+      expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `merge-stuck:${c.ticket.id}`))).toHaveLength(0);
+      expect((await state(c)).systemState).toBe("review");
+    });
+
+    // BOS-4223 review: a stop that lands while the merge is still being prepared finds no job for cancelMerge to stop. The ticket
+    // stays in review, so the old left-review cancel left the job queued after it with nobody waiting for it.
+    it("queues no merge check when the merge was stopped while it was being prepared (BOS-4223)", async () => {
+      let c!: Awaited<ReturnType<typeof setup>>;
+      const answers = (m: { phase?: string }) => (m.phase === "prepare" ? state(c).then((row) => recordCancelled(c.db, row, "the CEO (Ada)")).then(() => prepared) : { status: "merged", commit: prepared.commit });
+      c = ctx = await setup({ answers: { merge: answers } });
+      await on(c);
+      await approve(c);
+      const live = (await c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, c.ticket.id), eq(checkJobs.kind, "merge")))).filter((j) => j.state === "queued" || j.state === "running");
+      expect(live).toEqual([]);
+      expect(await cards(c)).toHaveLength(0);
+      expect((await state(c)).systemState).toBe("review");
+    });
+
+    it("stops the merge check of an attempt stopped after its job was queued, though the ticket is still in review (BOS-4223)", async () => {
+      const c = (ctx = await setup({ answers: { merge: mergeAnswers } }));
+      await on(c);
+      const res = approve(c);
+      let job: typeof checkJobs.$inferSelect | undefined;
+      for (let i = 0; i < 40 && !job; i++) {
+        [job] = await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id));
+        if (!job) await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(job).toBeDefined();
+      // Only the stored "left" row, as when cancelMerge's own job lookup ran just before the job was queued.
+      await recordCancelled(c.db, await state(c), "the owner (Cy)");
+      await res;
+      const [after] = await c.db.select().from(checkJobs).where(eq(checkJobs.id, job!.id));
+      expect(after).toMatchObject({ state: "cancelled", reason: MERGE_CANCELLED_CHECK_TEXT });
+      expect(await cards(c)).toHaveLength(0);
+      expect((await state(c)).systemState).toBe("review");
+    });
 
     it("still raises the card when the job was cancelled for any other reason (BOS-970)", async () => {
       const c = (ctx = await setup({ answers: { merge: mergeAnswers } }));
@@ -986,6 +1067,18 @@ describe("a branch that carries another open ticket's work (BOS-130)", () => {
     expect(await c.review.land(other.id, "Reviewer")).toMatchObject({ outcome: "merged" });
     await vi.waitFor(async () => expect(await state(c)).toMatchObject({ systemState: "done" }));
     expect((await c.db.select().from(decisions).where(eq(decisions.id, card!.id)))[0]).toMatchObject({ status: "withdrawn" });
+  });
+
+  it("tells the owner again when the same carried work holds the merge a day after that card was answered (BOS-4788)", async () => {
+    const c = (ctx = await setup());
+    const other = await otherTicket(c, "Permission gate", "high");
+    for (const id of [c.ticket.id, other.id]) await c.db.insert(reviewRequests).values({ ticketId: id, kind: "code", reviewerAgentId: c.ceo.id, round: 1, seq: 0, status: "approved" });
+    c.answers.carried = { carried: [{ ticketId: other.id, branch: other.branch }] };
+    await c.review.land(c.ticket.id, "Reviewer");
+    const cards = async () => (await c.db.select().from(decisions)).filter((d) => (d.context as { type?: string }).type === "carried");
+    await c.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date(Date.now() - 25 * 60 * 60_000) }).where(eq(decisions.id, (await cards())[0]!.id));
+    await c.review.land(c.ticket.id, "Reviewer");
+    expect((await cards()).map((d) => d.status).sort()).toEqual(["answered", "open"]);
   });
 
   it("lands an approved ticket together with the one that holds all of it (fast-forward case, BOS-372)", async () => {
