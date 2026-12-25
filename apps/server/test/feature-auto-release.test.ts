@@ -441,6 +441,45 @@ describe("the merge/ticket events keep the table up to date", () => {
     expect((await ctx.feat(f.id)).status).toBe("in_progress");
   });
 
+  it("BOS-3632: a Plan ticket created on a feature reopened by hand does not lift the hold", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    const doneAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, doneAt);
+    await ctx.db.update(tickets).set({ createdAt: doneAt, stateChangedAt: doneAt }).where(eq(tickets.id, t.id));
+    expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json().status).toBe("in_progress");
+    const res = await ctx.req("POST", `/api/features/${f.id}/tickets`, { projectId: ctx.project.id, title: "Plan (dark mode, round two)" });
+    expect(res.statusCode).toBe(201);
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+  });
+
+  it("BOS-3632: linking a Plan ticket to a feature reopened by hand does not lift the hold", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    const doneAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, doneAt);
+    await ctx.db.update(tickets).set({ createdAt: doneAt, stateChangedAt: doneAt }).where(eq(tickets.id, t.id));
+    expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json().status).toBe("in_progress");
+    const plan = await ctx.ticket({ title: "Plan (dark mode, round two)", systemState: "ready", noCode: true });
+    await ctx.req("PATCH", `/api/tickets/${plan.id}`, { featureId: f.id });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    expect((await ctx.feat(f.id)).statusSetAt).not.toBeNull();
+  });
+
+  it("BOS-3632: linking and retitling a ticket to a Plan title in one write does not lift the hold", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    const doneAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, doneAt);
+    await ctx.db.update(tickets).set({ createdAt: doneAt, stateChangedAt: doneAt }).where(eq(tickets.id, t.id));
+    expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json().status).toBe("in_progress");
+    const other = await ctx.ticket({ title: "Backfill features", systemState: "ready", noCode: true });
+    await ctx.req("PATCH", `/api/tickets/${other.id}`, { featureId: f.id, title: "Plan (dark mode, round two)" });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    expect((await ctx.feat(f.id)).statusSetAt).not.toBeNull();
+  });
+
   it("BOS-3632: Create task on an idea feature moves it to Planned without a hand-set hold", async () => {
     const f = await ctx.feature({ status: "idea" });
     const res = await ctx.req("POST", `/api/features/${f.id}/tickets`, { projectId: ctx.project.id });

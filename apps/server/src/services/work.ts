@@ -43,6 +43,7 @@ import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixT
 import { workingHoursNotes } from "./working-hours-note.js";
 import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
+import { isDeliveryTicket } from "./feedback.js";
 
 export { WorkError };
 
@@ -794,7 +795,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (featureExceptionReason && featureId) await record(db, { companyId: p.companyId, ticketId: t!.id, agentId: input.createdByAgentId ?? null, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, featureId)))[0]?.title ?? featureId}" as an exception: ${featureExceptionReason}`, at: now() });
       if (parent) await this.waitOnSubtask(parent, t!.id, input.createdByAgentId ?? null);
       // BOS-3632: a delivery ticket added to the feature lifts a hand-set status hold.
-      if (featureId && !parent) await db.update(features).set({ statusSetAt: null }).where(and(eq(features.id, featureId), isNotNull(features.statusSetAt)));
+      if (featureId && isDeliveryTicket(t!)) await db.update(features).set({ statusSetAt: null }).where(and(eq(features.id, featureId), isNotNull(features.statusSetAt)));
       if (featureId) await hooks.onFeature?.(featureId);
       if (t!.assigneeAgentId && t!.systemState !== "done") await hooks.onAssigned?.(t!);
       return t!;
@@ -1045,9 +1046,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // so a fresh note never reads as stale because the clock ticked between the two.
       const at = now();
       // BOS-3632: linking an existing delivery ticket to a feature lifts a hand-set status hold.
-      const nextParentId = newParent !== undefined ? newParent : t.parentTicketId;
       const linkedFeature = fields.featureId !== undefined && fields.featureId !== t.featureId ? fields.featureId : null;
-      if (linkedFeature && !nextParentId) await db.update(features).set({ statusSetAt: null }).where(and(eq(features.id, linkedFeature), isNotNull(features.statusSetAt)));
       const { ticket: updated } = await moveTicket(db, ticketId, target, {
         by: patch.byAgentId,
         expectedVersion: expected,
@@ -1064,6 +1063,12 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         hooks,
         now: at,
       });
+      // BOS-3632: only a delivery ticket lifts the hold, judged on the ticket as it was written (new title and parent),
+      // and only after the write succeeded. Re-check the feature now so the lift takes effect on this write.
+      if (linkedFeature && isDeliveryTicket(updated!)) {
+        await db.update(features).set({ statusSetAt: null }).where(and(eq(features.id, linkedFeature), isNotNull(features.statusSetAt)));
+        await hooks.onFeature?.(linkedFeature);
+      }
       // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.
       // work.updateTicket with fixesLive is only reachable from owner routes and manager-only update_ticket, so it is trusted.
       if (patch.fixesLive !== undefined) {
