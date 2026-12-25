@@ -437,6 +437,18 @@ export class MergeTrain {
     return j < 0 ? null : this.members[j]!;
   }
 
+  /** The member at `i` is built, directly or through members between, on a skipped member's commit. */
+  private onBypassed(i: number): boolean {
+    let base = this.members[i]!.base;
+    for (let j = i - 1; j >= 0; j--) {
+      const x = this.members[j]!;
+      if (!base || x.commit !== base) continue;
+      if (this.bypassed.has(x.ticketId)) return true;
+      base = x.base;
+    }
+    return false;
+  }
+
   /**
    * BOS-3859: true while the unproven cap keeps the next ticket out of a free seat, so the stall clock doesn't read it as an
    * empty seat. A merge-line fix (priority 0, not head-only) is never held by the cap.
@@ -546,7 +558,8 @@ export class MergeTrain {
     if (i === 0) return { wait: false, base: null };
     const ahead = this.baseMember(i);
     if (!ahead) return { wait: false, base: null };
-    return ahead.commit ? { wait: false, base: ahead.commit } : { wait: true };
+    // A copy holding a skipped member's commit is about to be rebuilt: wait for the new one.
+    return ahead.commit && !this.onBypassed(this.index(ahead.ticketId)) ? { wait: false, base: ahead.commit } : { wait: true };
   }
 
   /**
@@ -664,7 +677,11 @@ export class MergeTrain {
     // BOS-4550: only a failure still waiting on a member ahead makes this commit a base to skip. A failure whose turn has come
     // (every member ahead passed) is re-run once (DR-059 3b) or sent back: those behind keep waiting on it and are not restacked.
     const i = this.index(ticketId);
-    if (this.members.slice(0, i).some((x) => x.status !== "passed") && !this.stale(ticketId)) this.bypassed.add(ticketId);
+    if (this.members.slice(0, i).every((x) => x.status === "passed") || this.stale(ticketId) || this.onBypassed(i)) return;
+    this.bypassed.add(ticketId);
+    // A failure behind, built on this commit, was inherited from it, even when it was reported first. Left skipped, those
+    // further back rebuilt without it and then again once it rebuilt, and the second restack backed off 15 s.
+    for (let k = i + 1; k < this.members.length; k++) if (this.onBypassed(k)) this.bypassed.delete(this.members[k]!.ticketId);
   }
 
   /**
