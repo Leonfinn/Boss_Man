@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { companies, decisions, runners, serverSizeReadings, settings } from "../src/db/schema.js";
+import { agents, companies,decisions, projects, runners, serverSizeReadings, settings, tickets } from "../src/db/schema.js";
 import { limitCounts, recordLimitHit, resetLimitCounts } from "../src/db/limit-counts.js";
 import { makeLimitWatcher, dbPoolLimits } from "../src/db/client.js";
-import { maskQuery, dataHealthService, type DockerDf } from "../src/services/data-health.js";
+import { maskQuery, dataHealthService, HEALTH_LIMITS, type BackupsReport, type DockerDf } from "../src/services/data-health.js";
 import type { RunnerFolders } from "../src/services/disk-breakdown.js";
 
 const GB = 1024 ** 3;
@@ -19,7 +19,7 @@ afterEach(async () => {
 // reservedGb: space the filesystem keeps back for root, as free blocks a normal user cannot use (bfree − bavail). Left out: no free-block count at all.
 const disk = (freeGb: number, totalGb = 100, reservedGb?: number) => () => ({ bsize: 1024, blocks: (totalGb * GB) / 1024, bavail: (freeGb * GB) / 1024, ...(reservedGb === undefined ? {} : { bfree: ((freeGb + reservedGb) * GB) / 1024 }) });
 
-async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null> } = {}) {
+async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null>; backupsReport?: () => Promise<BackupsReport | null> } = {}) {
   const opened = await openPglite();
   close = opened.close;
   let clock = opts.at ?? new Date("2026-11-23T09:00:00Z");
@@ -32,6 +32,7 @@ async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: num
     // The tests that do not look at the new parts get none, so the figures they check stay as they were.
     runnerFolders: opts.runnerFolders ?? (async () => []),
     backupsBytes: opts.backupsBytes ?? (async () => null),
+    backupsReport: opts.backupsReport ?? (async () => null),
   });
   return { db: opened.db, svc, companyId: co!.id, setClock: (d: Date) => (clock = d) };
 }
@@ -110,14 +111,63 @@ describe("server health", () => {
     expect(h.database.bytes).toBeNull();
   });
 
-  it("warns below 10% or 5 GB free, once a day per company", async () => {
+  it("warns below 10% or 5 GB free, with one open card per company", async () => {
     const low = await setup({ freeGb: 9 }); // 9% of 100 GB
     expect(await low.svc.checkWarnings()).toBe(1);
     expect(await low.svc.checkWarnings()).toBe(0);
     const [d] = await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId));
     expect(d!.question).toMatch(/9\.0 GB free of 100\.0 GB/);
     low.setClock(new Date("2026-11-24T09:00:00Z"));
-    expect(await low.svc.checkWarnings()).toBe(1);
+    expect(await low.svc.checkWarnings()).toBe(0);
+  });
+
+  it("raises again when the disk is fixed and fills up again the same day, and a day after an answer (BOS-4788)", async () => {
+    let freeGb = 9;
+    const at = new Date("2026-11-23T09:00:00Z");
+    const low = await setup({ at });
+    const svc = dataHealthService(low.db, { now: () => clock, statfs: () => disk(freeGb)(), workspacesBytes: async () => null, runnerFolders: async () => [], backupsBytes: async () => null, backupsReport: async () => null });
+    let clock = at;
+    const cards = async () => (await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId))).filter((d) => d.question.startsWith("The server's data disk is running low"));
+    const answer =() => low.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: clock }).where(eq(decisions.status, "open"));
+    expect(await svc.checkWarnings()).toBe(1);
+    await answer();
+    expect(await svc.checkWarnings()).toBe(0);
+    // Hovering just over the 10 GB level is not "fixed".
+    freeGb = 10.5;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 9;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 50;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 9;
+    expect(await svc.checkWarnings()).toBe(1);
+    // Unchanged and answered: quiet for a day, then asked again.
+    await answer();
+    clock = new Date(at.getTime() + DAY - 1);
+    expect(await svc.checkWarnings()).toBe(0);
+    clock = new Date(at.getTime() + DAY);
+    expect(await svc.checkWarnings()).toBe(1);
+    expect(await cards()).toHaveLength(3);
+  });
+
+  it("closes an unpressed disk card once the space is back, so the next shortage is a new card (BOS-4788)", async () => {
+    let freeGb = 9;
+    const low = await setup();
+    const svc = dataHealthService(low.db, { statfs: () => disk(freeGb)(), workspacesBytes: async () => null, runnerFolders: async () => [], backupsBytes: async () => null, backupsReport: async () => null });
+    const cards = async () => (await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId))).filter((d) => d.question.startsWith("The server's data disk is running low"));
+    expect(await svc.checkWarnings()).toBe(1);
+    // Hovering just over the 10 GB level leaves the card open.
+    freeGb = 10.5;
+    await svc.checkWarnings();
+    expect((await cards()).map((d) => d.status)).toEqual(["open"]);
+    freeGb = 50;
+    await svc.checkWarnings();
+    expect((await cards()).map((d) => d.status)).toEqual(["withdrawn"]);
+    freeGb = 1;
+    expect(await svc.checkWarnings()).toBe(1);
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("1.0 GB free");
   });
 
   it("does not warn at 10% or more, and warns on under 5 GB of a small disk", async () => {
@@ -411,6 +461,36 @@ describe("where the used space goes (BOS-3455)", () => {
     expect(b.mostlyNotItemised).toBe(false); // 40 of 250 GB
   });
 
+  it("says what each folder is made of, adds two runners' parts of the same name, and says it once on the working data line that OpenCode databases are there (BOS-3475)", async () => {
+    const one = hostFolders({
+      folders: [
+        { key: "runnerData", bytes: 87 * GB, inDockerVolume: false, inside: [{ name: "OpenCode history in agent homes", bytes: 60 * GB }, { name: "opencode-prune", bytes: 20 * GB }] },
+        { key: "opencode", bytes: 10 * GB, inDockerVolume: false, inside: [{ name: "snapshot", bytes: 9 * GB }] },
+      ],
+      opencodeDatabases: { databases: 20, bytes: 60 * GB, freeBytes: 40 * GB, notIncremental: 18, sessions: 3000, oldestDays: 40, largestBytes: 9 * GB },
+    });
+    const two = hostFolders({
+      folders: [{ key: "runnerData", bytes: 3 * GB, inDockerVolume: false, inside: [{ name: "opencode-prune", bytes: 2 * GB }, { name: "OpenCode history in agent homes", bytes: 1 * GB }] }],
+      opencodeDatabases: { databases: 1, bytes: 1 * GB, freeBytes: 0, notIncremental: 0, sessions: 10, oldestDays: 2, largestBytes: 1 * GB },
+    });
+    const { svc } = await setup({ ...base, runnerFolders: async () => [one, two] });
+    const b = (await svc.read()).breakdown!;
+    const data = part(b, "runnerData")!;
+    expect(data.value).toBe(90 * GB);
+    // No ceiling yet: the review found the homes hold far more than OpenCode, so it is set from a reading (the growth watch covers it until then).
+    expect(data.ceiling ?? null).toBeNull();
+    expect(data.note).toMatch(/Inside: OpenCode history in agent homes 61\.0 GB, opencode-prune 22\.0 GB/);
+    expect(data.note).toMatch(/21 agents' own OpenCode databases take 61\.0 GB \(largest 9\.0 GB\), 40\.0 GB of that space not yet given back; 18 not yet set up to shrink, so deleting old sessions does not make them smaller; 3010 sessions, the oldest 40 days old/);
+    // The OpenCode line says it is the runner's own folder and that agents' own databases are counted under working data, not here.
+    const oc = part(b, "opencode")!;
+    expect(oc.ceiling).toBe(15 * GB);
+    expect(oc.note).toMatch(/agents' own databases are in Runner working data, not counted here too/);
+    expect(oc.note).toMatch(/Inside: snapshot 9\.0 GB/);
+    expect(oc.note).not.toMatch(/OpenCode databases? takes?/);
+    // Nothing is added twice: the parts' sum is still the folders' sizes, however much the notes say.
+    expect(b.sum).toBe((45 + 90 + 10) * GB);
+  });
+
   it("shows the space the filesystem keeps back for root as its own part", async () => {
     // 25 GB reserved: the disk's used figure (total − available) counts it, and nothing stored uses it.
     const { svc } = await setup({ ...base, reservedGb: 25, runnerFolders: async () => [hostFolders()], backupsBytes: async () => 3 * GB });
@@ -514,6 +594,74 @@ describe("where the used space goes (BOS-3455)", () => {
     expect(t.map((x) => x.bytes)).toEqual([...t.map((x) => x.bytes)].sort((a, b) => b - a));
   });
 
+  it("names tickets whose kept scratch is over the 5 GiB ceiling, biggest first (BOS-4051)", async () => {
+    const opened = await openPglite();
+    close = opened.close;
+    const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning({ id: companies.id });
+    const [proj] = await opened.db.insert(projects).values({ companyId: co!.id, name: "App" }).returning({ id: projects.id });
+    const now = new Date();
+    const [soak]= await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 1, title: "OpenCode soak" }).returning({ id: tickets.id });
+    const [proofs] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 2, title: "Long proof run" }).returning({ id: tickets.id });
+    const [small] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 3, title: "Small job" }).returning({ id: tickets.id });
+    const [dev] = await opened.db.insert(agents).values({ companyId: co!.id, name: "Busy Developer", role: "worker", agentKind: "claude_code" }).returning({ id: agents.id });
+    // The runner's last report: 23, 7 and 6 GiB (over the ceiling, the last from an agent's runs with no ticket) and 1 GiB (under it).
+    await opened.db.insert(runners).values({
+      companyId: co!.id,
+      tokenHash: "hash-one",
+      diskCheckedAt: now,
+      diskScratch: [{ ticketId: proofs!.id, bytes: 7 * GB }, { ticketId: dev!.id, bytes: 6 * GB }, { ticketId: small!.id, bytes: 1 * GB }, { ticketId: soak!.id, bytes: 23 * GB }],
+    });
+    const svc = dataHealthService(opened.db, { now: () => now, statfs: disk(50), dockerDf: async () => null, workspacesBytes: async () => null });
+    const scratch = (await svc.read()).scratch;
+    expect(scratch).toEqual([
+      { ticketId: soak!.id, title: "OpenCode soak", bytes: 23 * GB },
+      { ticketId: proofs!.id, title: "Long proof run", bytes: 7 * GB },
+      { ticketId: dev!.id, title: "Busy Developer's runs with no ticket", bytes: 6 * GB },
+    ]);
+  });
+
+  // BOS-4051: the per-ticket scratch rows are a list beside the disk card, not parts of it: kept scratch already sits inside
+  // "Runner workspaces", so naming the tickets must not add a figure or move "Not itemised". A fixture shaped like the case that
+  // was reported (one ticket's folder 23 GiB, another 7.4 GiB, on a 500 GB disk with 250 GB used) shows the parts, "Not itemised"
+  // and the total still add up with the rows present, and are the same figures as with no scratch list at all.
+  it("lists the over-ceiling scratch tickets without changing the card's parts, 'Not itemised' or total (BOS-4051)", async () => {
+    const opened = await openPglite();
+    close = opened.close;
+    const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning({ id: companies.id });
+    const [proj] = await opened.db.insert(projects).values({ companyId: co!.id, name: "App" }).returning({ id: projects.id });
+    const now = new Date();
+    const [soak]= await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 1, title: "OpenCode soak" }).returning({ id: tickets.id });
+    const [proofs] = await opened.db.insert(tickets).values({ companyId: co!.id, projectId: proj!.id, number: 2, title: "Long proof run" }).returning({ id: tickets.id });
+    const soakBytes = 23 * GB;
+    const proofsBytes = Math.round(7.4 * GB);
+    const [runner] = await opened.db.insert(runners).values({ companyId: co!.id, tokenHash: "hash-one", diskCheckedAt: now, diskFolders: hostFolders() }).returning({ id: runners.id });
+    const svc = dataHealthService(opened.db, { now: () => now, statfs: disk(250, 500), dockerDf: async () => df, workspacesBytes: async () => null, backupsBytes: async () => 3 * GB });
+
+    const without = await svc.read();
+    expect(without.scratch).toEqual([]);
+
+    await opened.db.update(runners).set({ diskScratch: [{ ticketId: proofs!.id, bytes: proofsBytes }, { ticketId: soak!.id, bytes: soakBytes }] }).where(eq(runners.id, runner!.id));
+    const withRows = await svc.read();
+    const b = withRows.breakdown!;
+    // The rows are there, biggest first.
+    expect(withRows.scratch).toEqual([
+      { ticketId: soak!.id, title: "OpenCode soak", bytes: soakBytes },
+      { ticketId: proofs!.id, title: "Long proof run", bytes: proofsBytes },
+    ]);
+    // The card: 45 GB Docker + 162 GB runner folders + 3 GB backups = 210 GB counted, "Not itemised" 40 GB, total 250 GB.
+    expect(b.total).toBe(250 * GB);
+    expect(b.sum).toBe(210 * GB);
+    expect(b.remainder).toBe(40 * GB);
+    expect(b.sum + b.remainder).toBe(b.total);
+    expect(b.parts.reduce((a, p) => a + p.value, 0)).toBe(b.sum);
+    // No part of the card is a scratch row: the tickets' folders are inside the Runner workspaces figure, which is big enough to hold them.
+    expect(b.parts.map((p) => p.key)).toEqual(["images", "buildCache", "volumes", "containers", "workspaces", "runnerData", "opencode", "claude", "backups"]);
+    expect(soakBytes + proofsBytes).toBeLessThanOrEqual(part(b, "workspaces")!.value);
+    // Naming the tickets changed none of the card's figures.
+    const w = without.breakdown!;
+    expect({ total: b.total, sum: b.sum, remainder: b.remainder, parts: b.parts.map((p) => [p.key, p.value]) }).toEqual({ total: w.total, sum: w.sum, remainder: w.remainder, parts: w.parts.map((p) => [p.key, p.value]) });
+  });
+
   it("BOS-3476: keeps the day's ten biggest tables, and shows each one's size from the week-old row", async () => {
     const { svc, db } = await setup();
     const first = (await svc.read()).biggestTables;
@@ -539,5 +687,136 @@ describe("where the used space goes (BOS-3455)", () => {
     const { svc, db } = await setup();
     await db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, tables: { some_old_table: 5 } });
     expect((await svc.read()).biggestTables.every((x) => x.weekAgoBytes === null)).toBe(true);
+  });
+});
+
+// BOS-4053: backup folders' total from the host report, 35 GiB ceiling, and >20% 7-day growth alert.
+describe("database backup ceiling and disk alert (BOS-4053)", () => {
+  const makeBackups = (bossmanGb: number, rebuildGb: number, dailyGb: number): BackupsReport => ({
+    totalBytes: Math.round((bossmanGb + rebuildGb + dailyGb) * GB),
+    bossman: { bytes: Math.round(bossmanGb * GB), files: 8 },
+    rebuild: { bytes: Math.round(rebuildGb * GB), files: 2 },
+    daily: { bytes: Math.round(dailyGb * GB), files: 8 },
+  });
+
+  it("raises the disk alert card over 35 GiB with the three folder sizes, and not at or under 35 GiB", async () => {
+    // Under 35 GiB (34 GiB): no alert card raised.
+    const under = await setup({ backupsReport: async () => makeBackups(15, 2, 17) });
+    const hUnder = await under.svc.read();
+    expect(hUnder.warnings).toEqual([]);
+    expect(hUnder.backups?.ceilingBytes).toBe(HEALTH_LIMITS.backupsMaxBytes);
+    expect(hUnder.breakdown?.parts.find((p) => p.key === "backups")).toMatchObject({
+      label: "Database backups",
+      value: 34 * GB,
+      ceiling: 35 * GB,
+    });
+    expect(await under.svc.checkWarnings()).toBe(0);
+    expect(await under.db.select().from(decisions)).toHaveLength(0);
+    await close?.();
+
+    // At exactly 35 GiB: still not over the limit.
+    const exact = await setup({ backupsReport: async () => makeBackups(16, 2, 17) });
+    expect(await exact.svc.checkWarnings()).toBe(0);
+    await close?.();
+
+    // Over 35 GiB (36 GiB): raises the disk alert card naming all three folder sizes.
+    const over = await setup({ backupsReport: async () => makeBackups(16, 3, 17) });
+    expect(await over.svc.checkWarnings()).toBe(1);
+    expect(await over.svc.checkWarnings()).toBe(0); // deduped once per day
+    const [card] = await over.db.select().from(decisions).where(eq(decisions.companyId, over.companyId));
+    expect(card!.question).toMatch(/Database backups use 36\.0 GB, over the 35\.0 GB limit/);
+    expect(card!.question).toMatch(/update backups 16\.0 GB \(8\)/);
+    expect(card!.question).toMatch(/rebuild backups 3\.0 GB \(2\)/);
+    expect(card!.question).toMatch(/daily backups 17\.0 GB \(8\)/);
+  });
+
+  it("raises the disk alert card when backups grow more than 20% in 7 days even under 35 GiB, and not at 15%", async () => {
+    const { svc, db, companyId } = await setup({ backupsReport: async () => makeBackups(12, 1, 12) }); // 25 GiB today
+    await db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, parts: { allBackups: 20 * GB } }); // +25% in 7 days
+    expect(await svc.checkWarnings()).toBe(1);
+    const [card] = await db.select().from(decisions).where(eq(decisions.companyId, companyId));
+    expect(card!.question).toMatch(/Database backups grew 25% in 7 days, from 20\.0 GB to 25\.0 GB/);
+    expect(card!.question).toMatch(/update backups 12\.0 GB \(8\), rebuild backups 1\.0 GB \(2\), daily backups 12\.0 GB \(8\)/);
+    await close?.();
+
+    // 15% growth (20 -> 23 GiB): no alert.
+    const ok = await setup({ backupsReport: async () => makeBackups(11, 1, 11) });
+    await ok.db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, parts: { allBackups: 20 * GB } });
+    expect(await ok.svc.checkWarnings()).toBe(0);
+  });
+
+  const weekAgo = (db: Awaited<ReturnType<typeof setup>>["db"], bytes: number) => db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, parts: { allBackups: bytes } });
+  const question = async (s: Awaited<ReturnType<typeof setup>>) => (await s.db.select().from(decisions).where(eq(decisions.companyId, s.companyId))).map((c) => c.question).join("\n");
+
+  it("says nothing about a new install filling its first weeks of backups: growth counts only over half the limit", async () => {
+    const small = await setup({ backupsReport: async () => makeBackups(0.2, 0, 0.2) }); // about 400 MB today, 50 MB a week ago
+    await weekAgo(small.db, 50 * 1024 ** 2);
+    expect(await small.svc.checkWarnings()).toBe(0);
+    await close?.();
+
+    const file = 6 * 1024 ** 2; // one small file a week ago, eight today
+    const few = await setup({ backupsReport: async () => ({ totalBytes: 8 * file, bossman: { bytes: 0, files: 0 }, rebuild: { bytes: 0, files: 0 }, daily: { bytes: 8 * file, files: 8 } }) });
+    await weekAgo(few.db, file);
+    expect(await few.svc.checkWarnings()).toBe(0);
+    await close?.();
+
+    // Doubled, but still at half of 35 GiB; a little over half does raise it.
+    const half = await setup({ backupsReport: async () => makeBackups(8, 0, 9.5) });
+    await weekAgo(half.db, 8 * GB);
+    expect(await half.svc.checkWarnings()).toBe(0);
+    await close?.();
+    const past = await setup({ backupsReport: async () => makeBackups(8, 0, 10) });
+    await weekAgo(past.db, 8 * GB);
+    expect(await past.svc.checkWarnings()).toBe(1);
+  });
+
+  it("works to the limit set in .env as the host reports it: 60 GiB", async () => {
+    const limitBytes = 60 * GB;
+    const under = await setup({ backupsReport: async () => ({ ...makeBackups(25, 0, 25), limitBytes }) });
+    const h = await under.svc.read();
+    expect(h.warnings).toEqual([]);
+    expect(h.backups?.ceilingBytes).toBe(limitBytes);
+    expect(h.breakdown?.parts.find((p) => p.key === "backups")?.ceiling).toBe(limitBytes);
+    expect(await under.svc.checkWarnings()).toBe(0);
+    await close?.();
+
+    const over = await setup({ backupsReport: async () => ({ ...makeBackups(31, 0, 30), limitBytes }) });
+    expect(await over.svc.checkWarnings()).toBe(1);
+    expect(await question(over)).toMatch(/Database backups use 61\.0 GB, over the 60\.0 GB limit/);
+  });
+
+  it("raises no size alert when the limit is off, and still says when a large total grows fast", async () => {
+    const off = await setup({ backupsReport: async () => ({ ...makeBackups(40, 0, 40), limitBytes: 0 }) });
+    const h = await off.svc.read();
+    expect(h.warnings).toEqual([]);
+    expect(h.backups?.ceilingBytes).toBeNull();
+    expect(h.breakdown?.parts.find((p) => p.key === "backups")?.ceiling).toBeNull();
+    await weekAgo(off.db, 40 * GB);
+    expect(await off.svc.checkWarnings()).toBe(1);
+    const text = await question(off);
+    expect(text).toMatch(/Database backups grew 100% in 7 days, from 40\.0 GB to 80\.0 GB/);
+    expect(text).not.toMatch(/over the .* limit/);
+  });
+
+  it("does not raise again for a reading that dips just under its limit after an answer (BOS-4788)", async () => {
+    let backupsGb = 36;
+    const s = await setup({ freeGb: 50, backupsReport: async () => makeBackups(backupsGb, 0, 0) });
+    const bytes = (await s.svc.read()).database.bytes!;
+    await s.db.delete(serverSizeReadings);
+    await s.db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 1, diskTotalBytes: 100 * GB });
+    // Sets how much the database and the used disk grew over the last 7 days.
+    const grown = (database: number, diskGb: number) =>
+      s.db.update(serverSizeReadings).set({ dbBytes: Math.floor(bytes / (1 + database)), diskUsedBytes: Math.round((50 - diskGb) * GB) }).where(eq(serverSizeReadings.day, "2026-11-16"));
+    const check = async (database: number, diskGb: number, backups: number) => {
+      backupsGb = backups;
+      await grown(database, diskGb);
+      return s.svc.checkWarnings();
+    };
+    expect(await check(0.6, 6, 36)).toBe(3);
+    await s.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date("2026-11-23T09:00:00Z") });
+    expect(await check(0.47, 4.8, 34)).toBe(0);
+    expect(await check(0.6, 6, 36)).toBe(0);
+    expect(await check(0.2, 1, 10)).toBe(0);
+    expect(await check(0.6, 6, 36)).toBe(3);
   });
 });

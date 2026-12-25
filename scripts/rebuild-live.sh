@@ -89,9 +89,10 @@ mkdir -p "$BACKUP_DIR"
 (set -o pipefail; umask 077; docker compose exec -T db pg_dump -U bossman bossman | gzip >"$backup.partial") || { rm -f "$backup.partial"; die "the backup failed; nothing was changed."; }
 { [[ -s $backup.partial ]] && gzip -t "$backup.partial"; } || { rm -f "$backup.partial"; die "the backup is empty or damaged; nothing was changed."; }
 mv "$backup.partial" "$backup"
-# Same retention as deploy.sh and the host deployer: only rebuild-*.sql.gz, newest 14 kept.
-old="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'rebuild-*.sql.gz' -printf '%T@ %p\n' | sort -rn | tail -n +15 | cut -d' ' -f2-)"
-[[ -z $old ]] || while IFS= read -r f; do rm -f -- "$f"; done <<<"$old"
+# BOS-4053: unified retention and byte-ceiling prune across bossman-*, rebuild-* and daily/*.
+if [[ -f scripts/prune-backups.sh && ! -L scripts/prune-backups.sh ]]; then
+  BOSSMAN_BACKUP_DIR="$BACKUP_DIR" bash scripts/prune-backups.sh || true
+fi
 ls -l "$backup"
 
 step "2/5 Build server-$colour"

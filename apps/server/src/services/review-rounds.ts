@@ -7,7 +7,7 @@ import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
-import { activity, agents, companies, decisions, reviewRequests, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
+import { activity, agents, companies, decisions, reviewDiffPins, reviewRequests, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { RunnerGone } from "./runners.js";
@@ -28,15 +28,43 @@ import { termsOnBranch } from "./branch-owner-terms.js";
 import { sendBackDetail } from "./boss-man-moves.js";
 import { OVERLAP_RETURN_KIND, RETEST_RELEASED_KIND } from "./overlap-return.js";
 
-/** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. */
-export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base"): Promise<WorkspaceDiff> {
+export type DiffPin = { runId: string; baseCommit: string; head: string; diffHash: string; staleBase: string | null };
+
+/** BOS-4656: the base, head and diff-text hash a reviewer's first page of this ticket's diff read, or null when they have not read one. */
+export async function diffPin(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewerAgentId: string | null | undefined): Promise<DiffPin | null> {
+  if (!reviewerAgentId) return null;
+  const [row] = await ctx.db
+    .select({ runId: reviewDiffPins.runId, baseCommit: reviewDiffPins.baseCommit, head: reviewDiffPins.head, diffHash: reviewDiffPins.diffHash, staleBase: reviewDiffPins.staleBase })
+    .from(reviewDiffPins)
+    .where(and(eq(reviewDiffPins.ticketId, ticketId), eq(reviewDiffPins.reviewerAgentId, reviewerAgentId)));
+  return row ?? null;
+}
+
+/** BOS-4656: remember the base, head and diff-text hash page 1 read, replacing any earlier pin for this reviewer and ticket. */
+export async function saveDiffPin(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewerAgentId: string | null | undefined, pin: DiffPin): Promise<void> {
+  if (!reviewerAgentId) return;
+  const values = { runId: pin.runId, baseCommit: pin.baseCommit, head: pin.head, diffHash: pin.diffHash, staleBase: pin.staleBase, updatedAt: new Date() };
+  await ctx.db
+    .insert(reviewDiffPins)
+    .values({ ticketId, reviewerAgentId, ...values })
+    .onConflictDoUpdate({ target: [reviewDiffPins.ticketId, reviewDiffPins.reviewerAgentId], set: values });
+}
+
+/** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. BOS-4656: a later page passes the base and head page 1 used so it cannot come from another diff. */
+export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base", pin?: DiffPin): Promise<WorkspaceDiff> {
   const { db, deps, ticketWithRepo } = ctx;
   const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId, companyId);
   if (!repoUrl) throw new ReviewError(422, "That ticket's project has no git repo, so there's no diff to review.");
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
   if (!runner) throw new ReviewError(409, "The company has no runner.");
   try {
-    return await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({ type: "workspace.diff", requestId, projectId: t.projectId, ticketId, ...(range === "last_turn" ? { range } : { baseRef: defaultBranch }) }));
+    return await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({
+      type: "workspace.diff",
+      requestId,
+      projectId: t.projectId,
+      ticketId,
+      ...(range === "last_turn" ? { range } : { baseRef: defaultBranch, ...(pin ? { pinnedBase: pin.baseCommit, pinnedHead: pin.head } : {}) }),
+    }));
   } catch (err) {
     throw new ReviewError(409, (err as Error).message);
   }
@@ -509,7 +537,7 @@ export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof ticket
       await record(db, { companyId: t.companyId, agentId: o.reviewerAgentId, ticketId, kind: "signoff_reused", summary: `The owner's sign-off from ${when(prior.reuse.at)} was reused: ${o.reviewer} approved the same commit ${head!.slice(0, 8)}, so it merges without asking again.` });
       return this.landApproved(ticketId, o);
     }
-    // A real conflict with a branch ahead in the merge line doesn't hold the card (BOS-1411): it adds a line
+    // A real conflict with a branch ahead in the merge queue doesn't hold the card (BOS-1411): it adds a line
     // saying a sign-off now will likely need signing again. A read-only probe; nothing is linked.
     const conflicts = await this.mergeLineClashes(ticketId);
     const conflictsBecause = conflicts.length ? conflictNote(conflicts) : undefined;
