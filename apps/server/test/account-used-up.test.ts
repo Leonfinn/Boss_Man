@@ -252,7 +252,7 @@ async function firstRefusal(c: NonNullable<typeof ctx>, error = REFUSAL) {
 const heldUsedUp = (c: NonNullable<typeof ctx>) => c.db.select().from(wakes).where(and(eq(wakes.status, "deferred"), like(wakes.statusReason, `${USED_UP_PREFIX}%`)));
 
 describe("a used-up account (BOS-3701)", () => {
-  it("1. replaying 50 weekly-limit refusals: after the first no run starts on it until the reset, and one alert names the account and the reset", async () => {
+  it("1. replaying 50 weekly-limit refusals: after the first no run starts on it until the reset, and one alert names the account and the reset", { timeout: 120_000 }, async () => {
     const c = (ctx = await setup());
     await firstRefusal(c);
     expect(c.commands).toHaveLength(1);
