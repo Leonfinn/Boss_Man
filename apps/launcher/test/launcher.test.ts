@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DockerError } from "../src/docker.js";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher, launcherServer } from "../src/launcher.js";
-import { containerSpec, netguardSpec, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
+import { containerSpec, netguardSpec, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parsePackageImportMethod, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
 
 const KEY = "k".repeat(43);
 const TOKEN = `bmr_${"t".repeat(43)}`;
@@ -212,6 +212,11 @@ describe("the runner launcher (R55)", () => {
     expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_OPENCODE_SESSION_DAYS");
     expect(containerSpec({ ...config(), opencodeSessionDays: 0 }, "app-co").Env).toContain("BOSSMAN_OPENCODE_SESSION_DAYS=0");
     expect([parseOpencodeSessionDays(undefined), parseOpencodeSessionDays(" "), parseOpencodeSessionDays("0"), parseOpencodeSessionDays("30")]).toEqual([undefined, undefined, 0, 30]);
+    // BOS-3475: the same for the Claude transcript keep-for in agents' homes.
+    expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_AGENT_HISTORY_DAYS");
+    expect(containerSpec({ ...config(), agentHistoryDays: 30 }, "app-co").Env).toContain("BOSSMAN_AGENT_HISTORY_DAYS=30");
+    expect([parseAgentHistoryDays(undefined), parseAgentHistoryDays("0"), parseAgentHistoryDays("30")]).toEqual([undefined, 0, 30]);
+    expect(() => parseAgentHistoryDays("soon")).toThrow(/BOSSMAN_AGENT_HISTORY_DAYS/);
     expect(() => parseOpencodeSessionDays("-1")).toThrow();
     expect(() => parseOpencodeSessionDays("two weeks")).toThrow();
     // BOS-4049: the OpenCode per-database size cap reaches the runner only when set; 0 (size cap off) is passed on too.
@@ -227,6 +232,13 @@ describe("the runner launcher (R55)", () => {
     expect(containerSpec({ ...config(), cpuLanes: "on" }, "app-co").Env).toContain("BOSSMAN_CHECK_CPU_LANES=on");
     expect([parseCpuLanes(undefined), parseCpuLanes(" "), parseCpuLanes("off"), parseCpuLanes("ON")]).toEqual([undefined, undefined, undefined, "on"]);
     expect(() => parseCpuLanes("yes")).toThrow(/on or off/);
+    // BOS-3938: the hard links' off switch reaches the runner under pnpm's own name, only when set; a method pnpm doesn't know is refused.
+    expect(containerSpec(config(), "app-co").Env.join()).not.toContain("package_import_method");
+    expect(containerSpec({ ...config(), packageImportMethod: "auto" }, "app-co").Env).toContain("npm_config_package_import_method=auto");
+    expect([parsePackageImportMethod(undefined), parsePackageImportMethod(" "), parsePackageImportMethod(" Auto ")]).toEqual([undefined, undefined, "auto"]);
+    expect(["auto", "hardlink", "copy", "clone", "clone-or-copy"].map(parsePackageImportMethod)).toEqual(["auto", "hardlink", "copy", "clone", "clone-or-copy"]);
+    expect(() => parsePackageImportMethod("hardlnk")).toThrow(/BOSSMAN_PACKAGE_IMPORT_METHOD should be one of auto, hardlink/);
+    expect(() => parsePackageImportMethod("off")).toThrow(/should be one of/);
     expect(parseCpuShares(undefined)).toBe(512);
     expect(parseCpuShares("1024")).toBe(1024);
     expect(() => parseCpuShares("1")).toThrow();

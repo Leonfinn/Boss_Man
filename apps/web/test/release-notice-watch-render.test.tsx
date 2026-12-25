@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
-import { ReleaseNoticeBody, type ReleaseWatchView, type UpdaterWatchStatus } from "../src/pages/settings/ReleaseNotice";
+import { ReleaseNoticeBody, type ComposeLogCaps, type ReleaseWatchView, type UpdaterWatchStatus } from "../src/pages/settings/ReleaseNotice";
 import { contentEdgeProblems } from "./content-edge";
 
 // BOS-4040: real-browser geometry check of the Server watch & Outside heartbeat block in Settings → Server and runner → Updates.
@@ -57,7 +57,7 @@ const baseWatch: UpdaterWatchStatus = {
   lastIncident: null,
 };
 
-const makeView = (watch: UpdaterWatchStatus): Active => ({
+const makeView = (watch: UpdaterWatchStatus, composeLogCaps?: ComposeLogCaps | null): Active => ({
   active: true,
   current: "0.9.0-beta.3",
   channel: "beta",
@@ -68,7 +68,7 @@ const makeView = (watch: UpdaterWatchStatus): Active => ({
   available: null,
   install: {
     linked: true,
-    updater: { stage: "idle", version: null, error: null, report: null, watch },
+    updater: { stage: "idle", version: null, error: null, report: null, watch, ...(composeLogCaps ? { composeLogCaps } : {}) },
   },
 });
 
@@ -82,28 +82,30 @@ const devices = [
   { name: "narrow-380", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
 
-const variants: Array<{ label: string; watch: UpdaterWatchStatus }> = [
-  { label: "healthy + ntfy_local + heartbeat not set", watch: { ...baseWatch, state: "healthy", alertChannel: "ntfy_local", heartbeatConfigured: false } },
-  { label: "healthy + ntfy_url + heartbeat set", watch: { ...baseWatch, state: "healthy", alertChannel: "ntfy_url", heartbeatConfigured: true } },
-  { label: "degraded + webhook + heartbeat not set", watch: { ...baseWatch, state: "degraded", alertChannel: "webhook", heartbeatConfigured: false } },
+const variants: Array<{ label: string; watch: UpdaterWatchStatus; composeLogCaps?: ComposeLogCaps }> = [
+  { label: "healthy + ntfy_local (Route saved) + heartbeat not set", watch: { ...baseWatch, state: "healthy", alertChannel: "ntfy_local", alertDeliveryProved: false, heartbeatConfigured: false } },
+  { label: "healthy + ntfy_url (Connected) + heartbeat set", watch: { ...baseWatch, state: "healthy", alertChannel: "ntfy_url", alertDeliveryProved: true, heartbeatConfigured: true } },
+  { label: "degraded + webhook (Route saved) + config warnings + uncapped compose log caps", watch: { ...baseWatch, state: "degraded", alertChannel: "webhook", alertDeliveryProved: false, heartbeatConfigured: false, configWarnings: ["HEARTBEAT_URL (UPDATER_HEARTBEAT_URL) must start with http:// or https://; outside heartbeat pings were disabled."] }, composeLogCaps: { uncapped: ["db", "backup", "proxy"], ceilingMb: 30, checkedAt: "2026-12-22T19:00:00Z" } },
   { label: "down + none + heartbeat not set", watch: { ...baseWatch, state: "down", alertChannel: "none", heartbeatConfigured: false } },
   { label: "paused/disabled + none + heartbeat set", watch: { ...baseWatch, enabled: false, state: "paused", alertChannel: "none", heartbeatConfigured: true } },
 ];
 
-describe.skipIf(!browser)("updater watch block in Settings (BOS-4040)", () => {
+describe.skipIf(!browser)("updater watch block in Settings (BOS-4040, BOS-4180, BOS-4126)", () => {
   for (const d of devices) {
-    it(`${d.name}: every finite watch state, alert channel and heartbeat setting stays inside the content edge`, async () => {
+    it(`${d.name}: every finite watch state, alert channel, config warning and compose log-cap notice stays inside the content edge`, async () => {
       const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         for (const variant of variants) {
-          await p.setContent(renderPage(makeView(variant.watch)), { waitUntil: "load" });
+          await p.setContent(renderPage(makeView(variant.watch, variant.composeLogCaps)), { waitUntil: "load" });
           const problems = await p.evaluate(contentEdgeProblems, { boxSelector: ".card" });
           expect(problems, `${d.name} (${variant.label})`).toEqual([]);
           const metrics = await p.evaluate(() => {
             const box = document.querySelector('[data-testid="updater-watch"]') as HTMLElement;
             const r = box.getBoundingClientRect();
+            const notice = document.querySelector('[data-testid="compose-log-cap-notice"]') as HTMLElement | null;
             return {
               text: box.innerText,
+              noticeText: notice?.innerText ?? "",
               visible: r.width > 0 && r.height > 0,
               overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
             };
@@ -112,8 +114,15 @@ describe.skipIf(!browser)("updater watch block in Settings (BOS-4040)", () => {
           expect(metrics.overflow, variant.label).toBeLessThanOrEqual(1);
           expect(metrics.text).toContain(variant.watch.heartbeatConfigured ? "Outside heartbeat: Set" : "Outside heartbeat: Not set");
           expect(metrics.text).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+          if (variant.watch.alertChannel !== "none") {
+            expect(metrics.text).toContain(variant.watch.alertDeliveryProved ? "Phone alerts: Connected" : "Phone alerts: Route saved");
+          }
           if (!variant.watch.heartbeatConfigured) {
             expect(metrics.text).toContain("download the newer docker-compose.images.yml from the release page first");
+          }
+          if (variant.composeLogCaps?.uncapped.length) {
+            expect(metrics.noticeText).toContain("docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy");
+            expect(metrics.noticeText).toContain("Boss Man is offline while that happens");
           }
         }
       } finally {

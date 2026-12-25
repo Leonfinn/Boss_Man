@@ -7,6 +7,9 @@ import type { tickets } from "../db/schema.js";
 import { moveTicket } from "./ticket-moves.js";
 import { WorkError } from "./ticket-links.js";
 
+/** The reason on the move a launch makes by itself; readers of the history use it to tell that move from real progress. */
+export const STARTED_ON_WAKE = "Boss Man: started on the wake";
+
 /**
  * Moves the ticket to `to` only if it is now in one of the `from` states (any state when `from` is left out). Returns the updated row, or null when
  * the guard didn't match or the ticket is gone (nothing changes and nothing is recorded). Writes "<old> -> <new>: <reason>".

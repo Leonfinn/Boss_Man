@@ -221,7 +221,7 @@ const SUMMARY: { [K in MergeLineEvent["event"]]: (e: Extract<MergeLineEvent, { e
 const summaryOf = (e: MergeLineEvent) => (SUMMARY[e.event] as (x: MergeLineEvent) => string)(e);
 
 /** Events that say the line is still where it was: a retry or a repeat approval while held does not end the hold. */
-const PASSIVE = ["approved", "attempt", "takeover"];
+export const PASSIVE = ["approved", "attempt", "takeover"];
 
 /** The ticket's last merge_line row (or its last one that isn't passive), through the partial index on (ticket_id, at). */
 async function lastEvent(db: Db, ticketId: string, skipPassive = false): Promise<{ at: Date; detail: MergeLineEvent } | null> {
