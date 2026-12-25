@@ -263,7 +263,7 @@ done
 cp "$S" "$T/web/install-images.sh"
 printf '#!/usr/bin/env bash\necho "192.168.7.9 172.17.0.1"\n' >"$T/bin/hostname"; chmod +x "$T/bin/hostname"
 echo "" >"$T/answer"
-paste() { : >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls"; mkdir -p "$T/paste" "$T/home"; (cd "$T/paste" && BOSSMAN_INSTALL_TTY="$T/answer" bash -o pipefail -c "$1") >"$T/out" 2>&1 </dev/null; }
+paste() { : >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls"; mkdir -p "$T/paste" "$T/home"; (cd "$T/paste" && BOSSMAN_INSTALL_TTY="${PASTE_TTY:-$T/answer}" bash -o pipefail -c "$1") >"$T/out" 2>&1 </dev/null; }
 nothing_downloaded() {
   said "Nothing was downloaded: the newest Boss Man release could not be found." || fail "a release that could not be found was not said in plain words: $1"
   logged "releases/download" && fail "something was downloaded with no release found: $1"
@@ -289,6 +289,29 @@ for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one
   done < <(grep '^V=.*/install-images\.sh"' "$repo_root/$g")
 done
 [ "$commands" = 5 ] || fail "expected the 5 pasted commands (2 on the website, 3 in docs/35), ran $commands"
+# BOS-4825: with no terminal, what the refusal says to type, typed into the pasted command where it says, is accepted.
+follow() { # follow <command> <placeholder> <value>: sets $followed
+  local option anchor
+  option="$(sed -n "s/.*type '\([^']*\)' right after '.*/\1/p" "$T/out")"
+  anchor="$(sed -n "s/.*' right after '\([^']*\)'.*/\1/p" "$T/out")"
+  if [ -z "$option" ] || [ -z "$anchor" ]; then fail "the refusal does not say what to type and where"; fi
+  [[ $1 == *"$anchor"* ]] || fail "the pasted command has no '$anchor' to type after"
+  option=${option//"$2"/$3}
+  followed=${1/"$anchor"/$anchor $option}
+}
+one="$(grep -m1 '^V=.*/install-images\.sh"' "$repo_root/apps/site/src/guides/_shared/install/one-command.md")"
+if PASTE_TTY="$T/no-such-terminal" paste "$one"; then fail "the pasted command went on with no address and no terminal"; fi
+follow "$one" "<address>" 192.168.7.9
+PASTE_TTY="$T/no-such-terminal" paste "$followed" || fail "the address advice, followed, was not accepted: $followed"
+said "http://192.168.7.9:3100" || fail "the address typed as advised was not used"
+mkdir -p "$T/pools/tank"
+tpaste() { BOSSMAN_INSTALL_HOST=truenas BOSSMAN_INSTALL_POOLS="$T/pools" PASTE_TTY="$T/no-such-terminal" paste "$1"; }
+if tpaste "$one"; then fail "TrueNAS: the pasted command went on with no folder and no terminal"; fi
+follow "$one" "/mnt/<your pool>" "$T/pools/tank"
+if tpaste "$followed"; then fail "TrueNAS: the pasted command went on with no address and no terminal"; fi
+follow "$followed" "<address>" 192.168.7.9
+tpaste "$followed" || fail "TrueNAS: the folder and address advice, followed, was not accepted: $followed"
+[ -s "$T/pools/tank/boss-man/images.env" ] || fail "TrueNAS: the folder typed as advised was not used"
 # The by-hand lines that fetch the two files hold to the same rule.
 for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/get-the-files.md; do
   # shellcheck disable=SC2016 # the sed pattern holds a literal $(

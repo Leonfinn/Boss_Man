@@ -128,7 +128,7 @@ if [ "$hostkind" = truenas ]; then
       read -r dir <"$tty_file" || true
       [ -n "$dir" ] || die "no folder given. Nothing was made; run this again."
     else
-      die "there is no terminal to ask for the folder on. Run this again and give it: add '-s -- --dir /mnt/<your pool>/boss-man' after 'bash' (TrueNAS keeps your storage pools in /mnt; the home folder is on the boot disk, so it is not used). Nothing was made."
+      die "there is no terminal to ask for the folder on. Run this again and give it: in the command you pasted, type '--dir /mnt/<your pool>/boss-man' right after '--version \"\$V\"' (if you run the saved file, add it after the file's name). TrueNAS keeps your storage pools in /mnt; the home folder is on the boot disk, so it is not used. Nothing was made."
     fi
   fi
   case "$dir" in
@@ -204,7 +204,7 @@ if [ "$fresh" = 1 ] && [ -z "$host" ]; then
     host="${host:-127.0.0.1}"
     valid_host "$host" || die "'$host' is not an address or host name. Nothing was made; run this again."
   else
-    die "there is no terminal to ask for the address on. Run this again and give it: add '-s -- --host <address>' after 'bash' (the address is this machine's address on your network, or 0.0.0.0 for every address, or 127.0.0.1 for this machine only). Nothing was made."
+    die "there is no terminal to ask for the address on. Run this again and give it: in the command you pasted, type '--host <address>' right after '--version \"\$V\"' (if you run the saved file, add it after the file's name). The address is this machine's address on your network, or 0.0.0.0 for every address, or 127.0.0.1 for this machine only. Nothing was made."
   fi
 fi
 
