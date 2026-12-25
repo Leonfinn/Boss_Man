@@ -79,6 +79,12 @@ BOSSMAN_BACKUP_KEEP=14 "$here/daily-backup.sh" --once >/dev/null
 [[ -e $t/backups/daily-2001-02-01-0300.sql.gz && ! -e $t/backups/daily-2001-01-15-0300.sql.gz ]] || fail "wrong files pruned"
 for k in bossman-a.sql.gz rebuild-a.sql.gz restore-test-a.sql.gz penpot-a.tar; do [[ -e $t/backups/$k ]] || fail "deleted $k"; done
 
+# BOS-4053: someone who asked for 30 daily backups gets 30. The service sees only this folder, not the total, so it never
+# cuts it by a size nobody set (it names the limit it works with).
+for d in $(seq 1 31); do touch -d "$((d + 1)) days ago" "$t/backups/daily-2002-01-$(printf %02d "$d")-0300.sql.gz"; done
+out="$(BOSSMAN_BACKUP_KEEP=30 "$here/daily-backup.sh" --once)"
+[[ $(count) -eq 30 && $out == *"ceiling off"* ]] || fail "30 daily backups asked for, $(count) kept: $out"
+
 # A failed dump says so in plain words on the way out.
 rm -f "$t"/backups/daily-*
 out="$(FAKE_DUMP=fail "$here/daily-backup.sh" --once 2>&1 || true)"

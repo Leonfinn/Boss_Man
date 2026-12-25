@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, readShareHold, shareHoldLine, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -725,6 +725,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   const waitsCut = useCut(waitsRef, waitsFull, open);
   const ticketRefText = t.number ? ticketRef(prefix, t.number) : t.title;
   const hover = (cut: boolean, text: string) => (cut && !open ? text : undefined);
+  const shareHold = readShareHold(t.quotaHeldReason); // DR-099
   const first = who ? name.split(" ")[0]! : name;
   return (
     <article className={`ticket${quiet ? " quietcard" : ""}${mine ? " mine" : ""}${t.working?.length ? " live" : ""}${open ? " open" : ""}`} id={bodyId} data-ticket-id={t.id} data-shortcut-card tabIndex={-1}>
@@ -868,8 +869,8 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         ))}
       {t.quotaHeldUntil && !t.working?.length && (
-        <span className="note" role="status">
-          Held by the quota hold{t.quotaHeldReason ? ` (${t.quotaHeldReason.replace(/^subscription /, "").replace(/ window nearly used up$/, "")})` : ""}.{" "}
+        <span className="note" role="status" data-testid="board-quota-hold">
+          {shareHold ? shareHoldLine(shareHold) : `Held by the quota hold${t.quotaHeldReason ? ` (${t.quotaHeldReason.replace(/^subscription /, "").replace(/ window nearly used up$/, "")})` : ""}.`}{" "}
           <button type="button" className="linkish" disabled={runState?.busy} onClick={() => onRunNow(t.id)}>
             Run now
           </button>
@@ -1328,6 +1329,16 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const agents = new Map(companies.flatMap((c) => c.agents.map((a) => [a.id, a] as const)));
   const tiers = useRiskTiers(current?.companyId);
   const [setupLeft, setSetupLeft] = useState<string | null>(null);
+  const [firstScreenId, setFirstScreenId] = useState<string | null>(null);
+  // BOS-3864: a company made from the company list lands here before any project exists. This is the company's first
+  // screen, so it offers the purpose (when skipped) and then the starter team here rather than asking for a project
+  // name first (and rather than burying the purpose in Settings).
+  // BOS-4646: hooks stay above the empty-company early return; companies load as [] then [company], so a hook after
+  // the return would throw "Rendered more hooks than during the previous render".
+  const neededFirstScreen = needsFirstScreen(companies, !!current, setupLeft);
+  useEffect(() => {
+    if (neededFirstScreen) setFirstScreenId(neededFirstScreen.id);
+  }, [neededFirstScreen?.id]);
 
   if (companies.length === 0) {
     return (
@@ -1344,12 +1355,12 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       </State>
     );
   }
-  // BOS-3864: a company made from the company list lands here before any project exists. This is the company's first
-  // screen, so it offers the purpose (when skipped) and then the starter team here rather than asking for a project
-  // name first (and rather than burying the purpose in Settings).
-  const firstScreen = needsFirstScreen(companies, !!current, setupLeft);
+  // BOS-4646: hiring the starter team makes the company "already hired", so needsFirstScreen would drop the screen at
+  // once (and show "No projects yet") before the owner saw who was hired. Hold it until the owner moves on.
+  const heldFirstScreen = !current && !setupLeft && companies.length === 1 && firstScreenId === companies[0]!.id ? companies[0]! : null;
+  const firstScreen = neededFirstScreen ?? heldFirstScreen;
   if (projects.data && firstScreen) {
-    return <FirstScreenSetup key={firstScreen.id} company={firstScreen} onChanged={onCompaniesChanged} onDone={() => setSetupLeft(firstScreen.id)} />;
+    return <FirstScreenSetup key={firstScreen.id} company={firstScreen} onChanged={onCompaniesChanged} onDone={() => { setSetupLeft(firstScreen.id); setFirstScreenId(null); }} />;
   }
   if (projects.data && !current) {
     return (
