@@ -54,6 +54,7 @@ export async function raiseCiPauseCard(db: Db, companyId: string, pause: { said:
     const row = await raiseOwnerTodo(db, {
       companyId,
       key: ciPauseCardKey(companyId, pause.episodeAt),
+      repeat: "once",
       ofDecisionId: "system",
       question: `GitHub refused the second account's token for Boss Man (it said: "${pause.said}"). Boss Man has stopped using that token for sending merge copies to GitHub, re-running checks and cancelling them, and it will not use your own token in its place, so your account is not put at the same risk. GitHub CI is paused: merges that wait for GitHub's checks are held, and Boss Man's own checks still run. Boss Man asks GitHub about the second account again after about ${utc(pause.until)}, or as soon as you give it a new second-account token. You only need to act to get the merges moving sooner. To merge without waiting for GitHub CI, press Edit settings next to the project on the Projects page, set "GitHub CI" to "Only before review of CI and image changes", "Before a release only" or "Off" and press Save: that project's held merges then start again by themselves, and every project is set on its own.`,
       steps: [

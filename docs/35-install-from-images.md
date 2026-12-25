@@ -323,12 +323,16 @@ Pushes to your phone through your own ntfy server come as one more release file,
 
 The built-in `updater` container checks Boss Man every minute (through `proxy` at `/api/ready`, requiring a leader answer). It stands aside during initial boot, updates, colour switches, soaking trials and rollbacks.
 
+**Not yet confirmed on a real host (24 Dec 2026).** The automatic restart, the promotion and the limit on a server that keeps crashing, as described below, have been tested against a fake Docker only.
+
 If Boss Man stops answering for 3 consecutive minutes (about 3 minutes):
 
 - The updater saves redacted diagnostics (container states, exit codes and the last 40 log lines of the live server) into its `updater-state` volume (`watch-evidence.log`, rotated once to `watch-evidence.prev.log`, capped at 256 KiB per file / 512 KiB total).
 - If the database container is stopped or unhealthy, the updater does **not** restart the server or database — it alerts your phone straight away.
-- Otherwise, it makes up to 2 automatic start or restart attempts per outage (at most 3 in any rolling 24-hour window), promoting a restarted server colour if it boots in standby.
-- If automatic recovery does not restore Boss Man, the updater sends **one** urgent alert to your phone (and **one** notice when Boss Man answers again). Once you configure ntfy in Settings → Notifications, Boss Man automatically shares that publish route with the updater; you can also set `NTFY_ALERT_URL` or `WEBHOOK_URL` in `images.env`.
+- Otherwise, it makes up to 2 automatic start or restart attempts per outage (at most 3 in any rolling 24-hour window), promoting a restarted server colour if it boots in standby. A server that starts and stops again and again counts as the same outage: after the 2 attempts you are alerted.
+- If automatic recovery does not restore Boss Man, the updater sends **one** urgent alert to your phone (and **one** notice when Boss Man answers again; if a back-up notice fails to send, the updater retries it automatically on subsequent healthy minutes up to 10 times). Once you configure ntfy in Settings → Notifications, Boss Man automatically shares that publish route with the updater; you can also set `NTFY_ALERT_URL` or `WEBHOOK_URL` in `images.env`. With both a phone route and a webhook, either one taking the message counts as told, so you are not sent it twice.
+- Settings → Server and runner → Updates shows **Route saved** until a real alert has been delivered on the route it names, then **Connected**. A webhook taking the message does not make ntfy read Connected, and a later failure on the route turns it back to Route saved.
+- A typo or invalid value in an optional watch setting in `images.env` (`HEARTBEAT_URL`, `WEBHOOK_URL`, `NTFY_ALERT_*`, `WATCH_*`, or `UPDATER_EGRESS_NETWORK`) never stops the updater from starting: only that setting is ignored or falls back to its default, and a warning names the setting on Settings → Server and runner → Updates.
 
 **Known limit — stuck Docker daemon or dead host:** because the updater runs inside Docker, it cannot see or report a stuck Docker daemon or a dead host. An outside dead-man-switch heartbeat (`HEARTBEAT_URL` in `images.env`, pinged on every healthy minute) is the only cover for a stuck Docker daemon or a dead host on an images install. Settings → Server and runner → Updates shows whether your outside heartbeat is set. The `updater` container joins a dedicated `egress` network so it can reach outside heartbeat and alert addresses (even when `HEARTBEAT_URL` is not set).
 
@@ -356,28 +360,30 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 | `BOSSMAN_RUNNER_MEMORY` and the other `BOSSMAN_RUNNER_*` | Runner limits; see "Memory limits" in [docs/00-first-time-install.md](00-first-time-install.md). |
 | `BOSSMAN_LOG_MAX_SIZE`, `BOSSMAN_LOG_MAX_FILE` | How much log Docker keeps for each compose service (default 10m and 3 files, so at most 30 MB each). Docker enforces it, so a container cannot pass it. The containers Boss Man makes itself keep the fixed 10m × 3. |
 | `HEARTBEAT_URL` | Optional dead-man-switch URL pinged by the updater on every healthy minute. Covers a stuck Docker daemon or dead host (the updater itself runs inside Docker and cannot see those). Settings → Server and runner → Updates shows whether this is set. Installs made before this release must download the newer `docker-compose.images.yml` from the release page first. |
-| `WATCH_ENABLED` | `1` (default) keeps the updater's server watchman on; `0` turns it off. |
+| `WATCH_ENABLED` | `1` (default) keeps the updater's server watchman on; `0` turns it off. `true`/`false`, `yes`/`no` and `on`/`off` work too. |
 | `WATCH_DOWN_TICKS`, `WATCH_RECOVERY_WAIT_SECONDS`, `WATCH_MAX_ATTEMPTS`, `WATCH_MAX_DAILY`, `WATCH_NOTIFY_ON_RECOVERY` | Optional watchman limits: consecutive missed minutes before recovery (`3`, range `1`–`30`), recovery wait (`45`, range `5`–`300`), max restarts per outage (`2`, range `0`–`10`), max restarts per 24 hours (`3`, range `0`–`50`), and whether to send a phone notice even on silent auto-recovery (`0` or `1`). |
 | `NTFY_ALERT_URL`, `NTFY_ALERT_TOPIC`, `NTFY_ALERT_TOKEN`, `WEBHOOK_URL` | Optional explicit phone/webhook outage alert targets for the updater watchman (used instead of or alongside the ntfy route synced automatically from Settings → Notifications). |
 
 #### Container log limit: when an existing install gets it
 
-Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) of log; Docker enforces it, so no alert is needed.
+Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) of log; Docker enforces it once applied, so no runtime growth alert is needed.
 
-- **A new install** has the limit on every container from the first start, and keeps it across restarts and updates.
-- **An install made before it existed** gets it in three parts, because different things recreate different containers:
-  1. **`db`, `backup`, `proxy`:** compose owns them, and pressing **Install** never recreates them. Download the new `docker-compose.images.yml` from the release page into the install folder and run this once. It names the three services so it cannot touch the updater, which the updater replaces itself and which a bare `up -d` could start again from an older image. (`setup` is not in the list: it only runs when you ask for it, so it takes the limit the next time you run it.)
+- **A new install** has the 30 MB limit on every container from the first start, and keeps it across restarts and updates. Nothing extra is needed from you.
+- **An install made before it existed** is checked automatically by the updater (read-only: it never touches your database volume or backups). If `db`, `backup` or `proxy` has no log limit at all, Docker keeps its log until the disk fills, so Boss Man shows a notice on **Settings → Server and runner → Updates** and sends one alert, both naming the containers and the exact one-off command below (`setup` is named beside them if its container is still there). A limit you set yourself with `BOSSMAN_LOG_MAX_SIZE` and `BOSSMAN_LOG_MAX_FILE`, larger or smaller than 30 MB, is a limit: no notice. An older install picks the limit up in three parts, because different things recreate different containers:
+  1. **`db`, `backup`, `proxy`:** compose owns them, and pressing **Install** never recreates them. Download the new `docker-compose.images.yml` from the [release page](https://github.com/Leonfinn/Boss_Man/releases) into the install folder and run this once. **It restarts the database, so Boss Man is offline while that happens**, usually under a minute (16 and 17 seconds on GitHub's two test machines, 23 Dec 2026): pick a quiet moment. It names the three services so it cannot touch the updater, which the updater replaces itself and which a bare `up -d` could start again from an older image, and it leaves your `db-data` volume and `backups` volume untouched. Once applied, the Updates-page notice clears by itself on the next check, about 5 minutes later. (`setup` is not in the list: it only runs when you ask for it, so it takes the limit the next time you run it.)
 
      ```
      docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy
      ```
 
+     On a [TrueNAS app install](#truenas-scale) this changes the containers but not the file saved on the Apps screen. If TrueNAS makes the app again from that file, the limit is lost and the notice comes back: run the command again. Read from TrueNAS's documentation and code, not yet confirmed on a real TrueNAS machine (24 Dec 2026).
+
   2. **Each company's network guard:** it gets the limit when that company's runner next restarts after the update that brings the new launcher.
-  3. **`launcher` and `updater`:** the updater recreates them, and the first update after this change is still made by the older updater, so they get the limit at the next update after that one. Pressing **Install** as usual does steps 2 and 3; only step 1 needs the command.
+  3. **`launcher` and `updater`:** the updater recreates them, and the first update after this change is still made by the older updater, so they get the limit at the next update after that one. Pressing **Install** as usual does steps 2 and 3; only step 1 needs the one-off command.
 
   The server's two colours and the runners already had the limit.
 
-*Not yet confirmed on a real host by hand.* Every GitHub run of `scripts/install-images.test.sh` runs the command in step 1 as written, on clean plain-Linux machines (amd64 and arm64). It first gives `db`, `backup` and `proxy` a different cap, then runs the command and checks they keep 3 files of 10 MB, the updater is not recreated and the server still answers.
+*Not yet confirmed on a real host by hand, 24 Dec 2026.* Every GitHub run of `scripts/install-images.test.sh` runs the command in step 1 as written, on clean plain-Linux machines (amd64 and arm64). It first gives `db`, `backup` and `proxy` a different cap, then runs the command and checks they keep 3 files of 10 MB, the updater is not recreated and the server still answers.
 
 ## Claude Code is downloaded from Anthropic on first start
 

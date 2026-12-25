@@ -19,6 +19,7 @@ import { namedFiles } from "./main-ci.js";
 import { isShellTest, repoRelative, SAFE_TEST_PATH } from "./ci-flake.js";
 import { failingTestFiles } from "./main-rerun.js";
 import { suspectMain } from "./main-rot.js";
+import { faultHasKindAndKeyPrefix, matchingFaultKey } from "./fault-match.js";
 import type { LineFound } from "./stuck-line-rules.js";
 
 export const CHECK_FAILURE_KIND = "check_failure_key";
@@ -116,10 +117,10 @@ export async function noteCheckFailure(
   db: Db,
   deps: { fault?: LineFound; open?: (companyId: string, key: string) => Promise<{ id: string } | null>; ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean> },
   t: { id: string; companyId: string; projectId: string; title: string },
-  f: FailureKey & { source: FailureSource; jobId?: string; at?: Date; /** Whether to raise or hold; false records the failure only (the pre-review bounce). */ judge?: boolean },
+  f: FailureKey & { source: FailureSource; jobId?: string; at?: Date; /** BOS-3671: the known-failures signature, kept so record_failure records what the bounce matched on. */ signature?: string | null; /** Whether to raise or hold; false records the failure only (the pre-review bounce). */ judge?: boolean },
 ): Promise<SharedOutcome> {
   const at = f.at ?? new Date();
-  await record(db, { companyId: t.companyId, ticketId: t.id, kind: CHECK_FAILURE_KIND, summary: `A check failed: ${f.key.slice(0, 200)}`, detail: { key: f.key, source: f.source, files: f.files, ...(f.tests?.length ? { tests: f.tests } : {}), ...(f.jobId ? { jobId: f.jobId } : {}) }, at });
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: CHECK_FAILURE_KIND, summary: `A check failed: ${f.key.slice(0, 200)}`, detail: { key: f.key, source: f.source, files: f.files, ...(f.tests?.length ? { tests: f.tests } : {}), ...(f.jobId ? { jobId: f.jobId } : {}), ...(f.signature ? { signature: f.signature } : {}) }, at });
   // BOS-3567 rule A: a second ticket failing the same test file neither branch changes re-runs it on main's tip. Whatever the key
   // (the first failing line may differ), and for every source, the pre-review bounce included. A failure here never stops the rest.
   if (f.tests?.length) await suspectMain(db, t, f.tests, at).catch((err: Error) => console.warn(`main re-run for ${t.id}: ${err.message}`));
@@ -151,19 +152,19 @@ export async function joinMainCiFailure(
   if (!deps.fault) return false;
   const base = `ci:${p.mainKey}`.toLowerCase();
   const [open] = await db
-    .select({ key: sql<string>`${decisions.context}->'fault'->>'key'` })
+    .select({ context: decisions.context })
     .from(decisions)
     .where(
       and(
         eq(decisions.companyId, p.companyId),
         eq(decisions.status, "open"),
         sql`(${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner')`,
-        sql`${decisions.context}->'fault'->>'kind' = 'shared-check-failure'`,
-        sql`(${decisions.context}->'fault'->>'key' = ${base} or ${decisions.context}->'fault'->>'key' like ${`${base} > %`})`,
+        faultHasKindAndKeyPrefix(decisions.context, "shared-check-failure", base),
       ),
     )
     .limit(1);
-  if (!open) return false;
-  await deps.fault("shared-check-failure", { companyId: p.companyId, subject: open.key, ref: { key: open.key, words: `${p.line} It is failing on main too (${p.url}), so it is not any one ticket's branch.`, signedOffHeld: false } });
+  const key = open ? matchingFaultKey(open.context, "shared-check-failure", (k) => k === base || k.startsWith(`${base} > `)) : null;
+  if (!key) return false;
+  await deps.fault("shared-check-failure", { companyId: p.companyId, subject: key, ref: { key, words: `${p.line} It is failing on main too (${p.url}), so it is not any one ticket's branch.`, signedOffHeld: false } });
   return true;
 }

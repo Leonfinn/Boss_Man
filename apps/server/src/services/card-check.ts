@@ -267,6 +267,7 @@ export const OWNER_ONLY_ANSWER_TYPES = new Set([
   "rename",
   "standing_rules",
   "model_change",
+  "skill_removal",
   "team_plan",
   "risk_review",
   "budget_limit",

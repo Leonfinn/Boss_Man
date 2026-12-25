@@ -1,5 +1,5 @@
 {
-  "id": "2cef1ba2-72d5-41cc-91ae-db645c4f38d2",
+  "id": "99d9168e-bfda-4a84-bb69-1c1bba47d3b0",
   "prevId": "924bb806-4268-43ed-9696-bc106d4db8d5",
   "version": "7",
   "dialect": "postgresql",
@@ -9330,7 +9330,7 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true,
-          "default": "'off'"
+          "default": "'every_merge'"
         },
         "github_writes_per_hour": {
           "name": "github_writes_per_hour",
@@ -14303,6 +14303,12 @@
         },
         "not_before": {
           "name": "not_before",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "share_held_at": {
+          "name": "share_held_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false

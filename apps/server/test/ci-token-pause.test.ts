@@ -108,6 +108,8 @@ describe("the owner's card", () => {
       const t0 = new Date();
       await refusedAt(db, id, t0);
       await markDone(db, id);
+      // Older than the usual day's quiet: this card is once per pause, not once per day (BOS-4788).
+      await db.update(decisions).set({ answeredAt: new Date(t0.getTime() - 30 * 86_400_000) }).where(eq(decisions.companyId, id));
       await refusedAt(db, id, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS - 1));
       expect(await statuses(db, id)).toEqual(["answered"]);
     });

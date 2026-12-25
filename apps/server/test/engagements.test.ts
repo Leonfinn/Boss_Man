@@ -176,6 +176,22 @@ describe("engagement lifecycle (R23)", () => {
     });
     expect(bad.statusCode).toBe(422);
   });
+
+  it("lets either side set an agreed later date, shown in the view, and refuses one in the past or too far ahead (BOS-4301)", async () => {
+    ctx = await setup();
+    const e = await ctx.request();
+    const future = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 10);
+    const set = await ctx.act(e.id, "provider", { action: "quiet", quietUntil: future, message: "Check runs until then" });
+    expect(set.statusCode).toBe(200);
+    const view = (await ctx.req("GET", `/api/engagements/${e.id}`)).json() as { quietUntil: string | null };
+    expect(view.quietUntil).toContain(future);
+    const past = await ctx.act(e.id, "requester", { action: "quiet", quietUntil: "2020-01-01" });
+    expect(past.statusCode).toBe(422);
+    expect(past.json().message).toMatch(/future/);
+    const tooFar = await ctx.act(e.id, "requester", { action: "quiet", quietUntil: new Date(Date.now() + 60 * 86_400_000).toISOString().slice(0, 10) });
+    expect(tooFar.statusCode).toBe(422);
+    expect(tooFar.json().message).toMatch(/at most 30 days/);
+  });
 });
 
 describe("charge-back (R26)", () => {
@@ -204,6 +220,12 @@ describe("charge-back (R26)", () => {
     const alerts = await ctx.db.select().from(decisions).where(eq(decisions.kind, "budget"));
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toMatchObject({ companyId: ctx.appCo.company.id, question: '"Deploy v1.4" has used its $1.00 cost cap. Further work on it is charged to the providing company.' });
+
+    // BOS-4788: a raised cap that is reached again after the first notice was answered warns again.
+    await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date() }).where(eq(decisions.id, alerts[0]!.id));
+    await ctx.db.update(engagements).set({ budgetCapMicros: 2_000_000 }).where(eq(engagements.id, e.id));
+    await cost(1.5);
+    expect(await ctx.db.select().from(decisions).where(eq(decisions.kind, "budget"))).toHaveLength(2);
   });
 
   it("launches provider tickets as engagement runs", async () => {

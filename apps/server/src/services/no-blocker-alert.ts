@@ -11,6 +11,7 @@ import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, tickets } from "../db/schema.js";
 import { ticketBlockerOpenSql } from "./blocker-sql.js";
+import { faultHasKey } from "./fault-match.js";
 import type { DetectedFault } from "./stuck-ledger-detectors.js";
 import { blockedHolds, lastBlockerFinishedAt, type BlockedHold } from "./ticket-links.js";
 
@@ -81,7 +82,7 @@ export async function alertNoBlocker(db: Db, now: Date, fault: (f: DetectedFault
   let raised = 0;
   for (const t of await noBlockerTickets(db, now)) {
     const key = noBlockerKey(t.id, t.since);
-    const [seen] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.companyId, t.companyId), sql`${decisions.context}->'fault'->>'key' = ${key}`)).limit(1);
+    const [seen] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.companyId, t.companyId), faultHasKey(decisions.context, key))).limit(1);
     if (seen) continue;
     const holds = await blockedHolds(db, t.id, { now });
     const minutes = Math.floor((now.getTime() - t.since.getTime()) / 60_000);

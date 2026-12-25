@@ -7,10 +7,11 @@ import { signIn } from "./helpers.js";
 import { dayIn, lastSevenDays, summarizeWeek, type WeekRow } from "../src/services/notification-week.js";
 
 const NOW = new Date("2026-11-23T01:30:00Z");
-const row = (o: Partial<Omit<WeekRow, "createdAt" | "pushedAt">> & { createdAt: string; pushedAt?: string }): WeekRow => ({
+const row = (o: Partial<Omit<WeekRow, "createdAt" | "pushedAt" | "pushAttemptedAt">> & { createdAt: string; pushedAt?: string; pushAttemptedAt?: string }): WeekRow => ({
   id: o.id ?? "n1",
   createdAt: new Date(o.createdAt),
   pushedAt: o.pushedAt ? new Date(o.pushedAt) : null,
+  pushAttemptedAt: o.pushAttemptedAt ? new Date(o.pushAttemptedAt) : null,
   demotedBy: o.demotedBy ?? null,
   pushError: o.pushError ?? null,
   agentId: o.agentId ?? null,
@@ -42,6 +43,18 @@ it("counts pushed, quiet-hours, cap and failed per day and in total", () => {
   expect(s.days.find((d) => d.day === "2026-11-22")).toMatchObject({ notices: 3, quiet: 1, cap: 1, failed: 1, pushed: 0 });
   expect(s.topAgents.map((a) => [a.name, a.notices, a.pushed])).toEqual([["Ann", 2, 1], ["Bo", 2, 0]]);
   expect(s.lastFailure).toMatchObject({ id: "d", error: "502 from ntfy", link: "#/notifications/d" });
+});
+
+it("dates the latest failure by the latest push attempt, not when the row was made (BOS-3724)", () => {
+  const s = summarizeWeek(
+    [
+      row({ id: "old", createdAt: "2026-11-22T09:00:00Z", pushAttemptedAt: "2026-11-23T00:30:00Z", pushError: "late failure", link: "#/late" }),
+      row({ id: "new", createdAt: "2026-11-22T18:00:00Z", pushAttemptedAt: "2026-11-22T18:00:00Z", pushError: "earlier failure", link: "#/early" }),
+    ],
+    "UTC",
+    NOW,
+  );
+  expect(s.lastFailure).toMatchObject({ id: "old", at: "2026-11-23T00:30:00.000Z", error: "late failure", link: "#/late" });
 });
 
 it("an empty week has zero totals and no failure", () => {

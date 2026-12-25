@@ -880,7 +880,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     },
 
     /** Hires an agent, optionally from a template; the template fills in what isn't given. */
-    async hire(companyId: string, input: { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; reportsTo?: string | null; duty?: string | null }, byAgentId: string | null = null) {
+    async hire(companyId: string, input: { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; reportsTo?: string | null; duty?: string | null }, byAgentId: string | null = null, hireOpts: { starterJobs?: boolean } = {}) {
       const tpl = input.template ? AGENT_TEMPLATES.find((x) => x.id === input.template) : undefined;
       if (input.template && !tpl) throw new AgentError(422, `There's no template called ${input.template}.`);
       // A plain role (no template) may carry a duty so the starter-team card finds it on a later visit (BOS-3258).
@@ -927,7 +927,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       await giveBuiltinsToAgent(db, companyId, a!.id, tpl?.id);
       await record(a!, "hired", null, { name: a!.name, title: a!.title, template: a!.template }, byAgentId);
       if (becomesWatchdogScrumMaster) await logActivity(db, { companyId, kind: "settings", summary: `${a!.name} was hired as the Scrum Master, so the watchdog's Scrum Master is now ${a!.name}`, detail: { scrumMasterAgentId: a!.id, previous: null, automatic: true } });
-      await Promise.resolve(opts.onHired?.(companyId, a!)).catch(() => undefined);
+      // BOS-4645: a recommended-setup team Apply suppresses the automatic starter jobs, which have their own rows.
+      if (hireOpts.starterJobs !== false) await Promise.resolve(opts.onHired?.(companyId, a!)).catch(() => undefined);
       return a!;
     },
 
