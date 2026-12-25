@@ -118,7 +118,14 @@ Your sign-in stays in Google's tool on the runner. It is never sent to Boss Man'
 
 With more than one company, each company's runner has its own sign-in. A company's Google agents wait until its runner is signed in. To sign in the next company's runner, press **Sign in to Google** again. **Sign out of Google** signs out every runner.
 
-**Agents can read this sign-in.** Google's tool must read its sign-in to work, so an agent running on a Google model can read it too, and could use it from elsewhere. Each Google run gets its own copy, deleted when the run ends, and never sees other runs' conversations, but the copy is still the real sign-in. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects (read from the sign-in link of Google's tool, version 1.5.23, on 4 December 2026). So sign in with a Google Account you keep only for this, with no Google Cloud projects or billing on it.
+**Who can read this sign-in.** Google's tool must read its sign-in to work, so each Google run gets its own copy, deleted when the run ends. The copy is the real sign-in: anyone who reads it could use it from elsewhere.
+
+- **With the agent fence on** (**Settings → Permissions**), the agent's commands can't open the copy, or the logins of the tool servers the run uses. Boss Man also refuses the agent's file tools on both. One gap is left: an agent that tried on purpose could swap a file for a link at the right moment and get past the file check.
+- **With the fence off**, or on a machine that can't fence, the agent's commands can read both.
+
+Before the first Google run, Boss Man tests Google's tool on your runner with made-up logins. If the tool doesn't keep to these limits, no Google run starts. This test needs a Linux kernel of 5.5 or newer, with the fence on or off. Hooks and tool servers that a project's own Antigravity files start don't run, because they could read the sign-in without asking you.
+
+The sign-in reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects (read from the sign-in link of Google's tool, version 1.5.23, on 4 December 2026). So sign in with a Google Account you keep only for this, with no Google Cloud projects or billing on it.
 
 Google uses these conversations to improve its products unless you turn that off in Antigravity's settings. (Where exactly: not yet confirmed.)
 
