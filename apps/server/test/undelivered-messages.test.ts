@@ -179,6 +179,57 @@ describe("BOS-4289: hourly nudge cap preserves message and tells sender", () => 
     }
   });
 
+  it("keeps a message older than 24 hours for an agent that has never run, in prompt, brief and grouping", async () => {
+    const now = new Date();
+    const old = new Date(now.getTime() - 25 * 3_600_000);
+    const t = await mkTicket("Old question for a new hire", { number: 118, assigneeAgentId: ctx.rack.id });
+    expect(ctx.rack.briefSeenAt).toBeNull();
+
+    // An ordinary old change on the same ticket stays out of the 24-hour Changes window.
+    await record(ctx.db, {
+      companyId: ctx.companyId,
+      agentId: ctx.hatch.id,
+      ticketId: t.id,
+      kind: "state",
+      summary: "Ordinary change older than a day",
+      at: new Date(old.getTime() - 60_000),
+    });
+
+    const drop = (text: string, at: Date) =>
+      recordUndeliveredMessage(ctx.db, {
+        companyId: ctx.companyId,
+        toAgentId: ctx.rack.id,
+        toName: ctx.rack.name,
+        fromAgentId: ctx.hatch.id,
+        fromName: ctx.hatch.name,
+        ticketId: t.id,
+        dropKind: "nudge_cap",
+        dropReason: "hourly nudge cap (1/h)",
+        reason: "nudge",
+        text,
+        at,
+      });
+    expect(await drop("Old question one?", old)).toBe(true);
+    expect(await drop("Old question two?", new Date(old.getTime() + 60_000))).toBe(true);
+
+    // Grouped into one row because the recipient has never run (no briefSeenAt lower bound).
+    const rows = await ctx.db
+      .select()
+      .from(activity)
+      .where(and(eq(activity.kind, "undelivered_message"), eq(activity.ticketId, t.id)));
+    expect(rows).toHaveLength(1);
+    expect((rows[0]!.detail as { entries?: unknown[] }).entries).toHaveLength(2);
+
+    const prompt = (await undeliveredPromptLines(ctx.db, { companyId: ctx.companyId, agentId: ctx.rack.id, since: null, now })).join("\n");
+    expect(prompt).toContain("Old question one?");
+    expect(prompt).toContain("Old question two?");
+
+    const brief = await buildBrief(ctx.db, { companyId: ctx.companyId, agentId: ctx.rack.id, role: "worker", since: null, now });
+    expect(brief).toContain("Old question one?");
+    expect(brief).toContain("Old question two?");
+    expect(brief).not.toContain("Ordinary change older than a day");
+  });
+
   it("keeps two different messages dropped at the same moment, both onto an existing row and as the first two", async () => {
     const t = await mkTicket("Parallel drops", { number: 116, assigneeAgentId: ctx.ceo.id });
     const t2 = await mkTicket("Parallel first drops", { number: 117, assigneeAgentId: ctx.ceo.id });
@@ -418,6 +469,67 @@ describe("BOS-4289: wake chain guard preserves message, tells sender without loo
     const brief = await buildBrief(ctx.db, { companyId: ctx.companyId, agentId: ctx.ceo.id, role: "ceo", since: null, now });
     expect(brief).toContain("company Other Co");
     expect(brief).not.toContain("Zane");
+  });
+});
+
+describe("BOS-4289: a refused or chain-cut message is not progress by the sender", () => {
+  const startedRun = async (agentId: string, ticketId: string, depth = 0) => {
+    const runId = randomUUID();
+    await ctx.db.insert(runs).values({
+      id: runId,
+      companyId: ctx.companyId,
+      agentId,
+      ticketId,
+      purpose: "ticket",
+      startedAt: new Date(Date.now() - 60_000),
+      endedAt: new Date(),
+      outcome: "end_turn",
+    });
+    await ctx.db.insert(wakes).values({
+      companyId: ctx.companyId,
+      agentId,
+      ticketId,
+      reason: "nudge",
+      status: "launched",
+      causationDepth: depth,
+      runId,
+    });
+    return runId;
+  };
+
+  it("a run whose only act is a nudge refused by the hourly cap leaves monitorAt null and monitorAttempts unchanged", async () => {
+    expect((await ctx.req("PATCH", `/api/companies/${ctx.companyId}`, { nudgesPerHour: 1 })).statusCode).toBe(200);
+    const t = await mkTicket("Cap-refused question is not progress", { number: 119, assigneeAgentId: ctx.hatch.id });
+    await ctx.db.update(tickets).set({ monitorAttempts: 2 }).where(eq(tickets.id, t.id));
+    const runId = await startedRun(ctx.hatch.id, t.id);
+    // Use up the company hourly cap from another agent so Hatch's run's only act is the refused nudge.
+    await ctx.db.insert(nudges).values({ companyId: ctx.companyId, fromAgentId: ctx.rack.id, toAgentId: ctx.ceo.id, why: "Use cap" });
+    const refused = await ctx.scheduler.nudge({ runId, fromAgentId: ctx.hatch.id, to: ctx.ceo.name, ticketId: t.id, why: "Which DNS target?" });
+    expect(refused.ok).toBe(false);
+
+    await ctx.scheduler.afterTicketRun(runId);
+    const row = (await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!;
+    expect(row.monitorAt).toBeNull();
+    expect(row.monitorAttempts).toBe(2);
+  });
+
+  it("a run whose only act is a chain-cut wake leaves monitorAt null and monitorAttempts unchanged", async () => {
+    const t = await mkTicket("Chain-cut question is not progress", { number: 120, assigneeAgentId: ctx.hatch.id });
+    await ctx.db.update(tickets).set({ monitorAttempts: 2 }).where(eq(tickets.id, t.id));
+    const runId = await startedRun(ctx.hatch.id, t.id, 2);
+    const w = await ctx.scheduler.wake({
+      agentId: ctx.ceo.id,
+      ticketId: t.id,
+      reason: "chased",
+      causedByRunId: runId,
+      note: "Chain-cut question?",
+    });
+    expect(w.status).toBe("dropped");
+
+    await ctx.scheduler.afterTicketRun(runId);
+    const row = (await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!;
+    expect(row.monitorAt).toBeNull();
+    expect(row.monitorAttempts).toBe(2);
   });
 });
 

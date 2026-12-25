@@ -77,7 +77,7 @@ const snippet = (s: string, max = 180) => {
  * run (in the prompt and in `whats_new` / brief "Changes") without queuing another wake.
  *
  * Drops from the same sender to the same recipient on the same ticket within the recipient's current
- * unread stretch (since `briefSeenAt`, or last 24h when null) are grouped in one row. Identical
+ * unread stretch (since `briefSeenAt`, or all history when the recipient has never run) are grouped in one row. Identical
  * normalised texts fold into one entry with a repeat count; distinct texts are kept in a bounded
  * list (MAX_UNDELIVERED_DISTINCT), with any beyond it counted as left out. Returns false when the
  * message was not kept because the bound was reached, so the sender can be told.
@@ -117,7 +117,7 @@ export async function recordUndeliveredMessage(
       .where(eq(agents.id, input.toAgentId))
       .limit(1)
       .for("update");
-    const unreadFrom = recipient?.briefSeenAt ?? new Date(input.at.getTime() - 24 * 3_600_000);
+    const unreadFrom = recipient?.briefSeenAt ?? null;
 
     const [existing] = await tx
       .select({ id: activity.id, detail: activity.detail })
@@ -131,7 +131,7 @@ export async function recordUndeliveredMessage(
             : and(isNull(activity.agentId), sql`${activity.detail}->>'fromCompanyName' is not distinct from ${fromCompanyName}`),
           input.ticketId ? eq(activity.ticketId, input.ticketId) : isNull(activity.ticketId),
           sql`${activity.detail}->>'toAgentId' = ${input.toAgentId}`,
-          gt(activity.at, unreadFrom),
+          unreadFrom ? gt(activity.at, unreadFrom) : undefined,
         ),
       )
       .orderBy(desc(activity.at))
@@ -251,11 +251,10 @@ export async function undeliveredPromptLines(
   db: Db,
   input: { companyId: string; agentId: string; since: Date | null; now: Date },
 ): Promise<string[]> {
-  const from = input.since ?? new Date(input.now.getTime() - 24 * 3_600_000);
   const where = and(
     eq(activity.companyId, input.companyId),
     eq(activity.kind, UNDELIVERED_MESSAGE_KIND),
-    gt(activity.at, from),
+    input.since ? gt(activity.at, input.since) : undefined,
     lte(activity.at, input.now),
     sql`${activity.detail}->>'toAgentId' = ${input.agentId}`,
   );

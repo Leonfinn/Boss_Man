@@ -69,6 +69,9 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
   const from = since ?? new Date(now.getTime() - 24 * 3_600_000);
   // BOS-4289: undelivered nudges / chain-cut wakes addressed to this agent (or chain-cut wakes they sent)
   // always appear in Changes even if the ticket isn't in their open list or has no ticket.
+  const undeliveredToMe = agentId
+    ? sql`${activity.kind} = ${UNDELIVERED_MESSAGE_KIND} and ${activity.detail}->>'toAgentId' = ${agentId}`
+    : undefined;
   const undeliveredForMe = agentId
     ? sql`${activity.kind} = ${UNDELIVERED_MESSAGE_KIND} and (${activity.detail}->>'toAgentId' = ${agentId} or (${activity.detail}->>'fromAgentId' = ${agentId} and ${activity.detail}->>'dropKind' = 'chain_guard'))`
     : undefined;
@@ -83,6 +86,9 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
   const changes = async (relevant: string[] | null) => {
     if (relevant && !relevant.length && !undeliveredForMe) return [];
     const scope = relevant === null ? undefined : relevant.length ? (undeliveredForMe ? or(inArray(activity.ticketId, relevant), undeliveredForMe) : inArray(activity.ticketId, relevant)) : undeliveredForMe;
+    // BOS-4289: an agent that has never run (since null) can still have an old message held by a guard.
+    // Lift the 24-hour limit for undelivered messages addressed to that agent; ordinary changes keep it.
+    const timeScope = !since && undeliveredToMe ? or(gt(activity.at, from), undeliveredToMe) : gt(activity.at, from);
     const rows = await db
       .select({
         at: activity.at,
@@ -97,7 +103,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .leftJoin(agents, eq(agents.id, activity.agentId))
       .leftJoin(tickets, eq(tickets.id, activity.ticketId))
       // The merge-line timeline (BOS-769) is a record for measuring jams, not news: the "state" rows already say it moved.
-      .where(and(eq(activity.companyId, companyId), gt(activity.at, from), notInArray(activity.kind, [MERGE_LINE_KIND, CHECK_REUSED_KIND]), notMe, scope))
+      .where(and(eq(activity.companyId, companyId), timeScope, notInArray(activity.kind, [MERGE_LINE_KIND, CHECK_REUSED_KIND]), notMe, scope))
       .orderBy(desc(activity.at));
     if (!agentId) return rows;
     // Prioritise undelivered messages addressed to this agent ahead of the Changes cap so busy activity cannot hide them.
