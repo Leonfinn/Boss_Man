@@ -17,7 +17,8 @@
 import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { ticketRef, untrusted } from "@boss-man/shared";
-import { agents, companies, decisions, feedbackNotes, githubAlertTickets, githubWatches, projects, tickets } from "../db/schema.js";
+import { agents, companies, feedbackNotes, githubAlertTickets, githubWatches, projects, tickets } from "../db/schema.js";
+import { releaseClearedKey } from "./card-keys.js";
 import { redact } from "./error-buffer.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { classifyGithubHttpResult, type GithubCallEvent } from "./github-calls.js";
@@ -361,6 +362,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
   }
 
   const alertCardKey = (projectId: string) => `github-alerts:${projectId}`;
+  const writeCardKey = (projectId: string) => `github-alerts-write:${projectId}`;
   type Risk = "low" | "medium" | "high" | "critical";
   const RISK_ORDER: Risk[] = ["low", "medium", "high", "critical"];
   const RISKS = new Set<string>(RISK_ORDER);
@@ -570,11 +572,14 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
       });
       const ceo = await ceoOf(row.companyId);
       if (ceo) await deps.notify(ceo.id, { reason: "github alerts unreadable", priority: 1, note: `The GitHub watcher can't read ${repo}'s security alerts: the token lacks ${problem}. An owner card says so; nothing else to do.` }).catch(() => undefined);
-    } else if (!problem && row.alertsError && !row.alertsError.startsWith(WRITE_ERROR)) {
+    } else if (!problem && !row.alertsError?.startsWith(WRITE_ERROR)) {
       // (A write-refused marker is cleared only by a close that works: reading the alerts says nothing about writing them.)
-      await db.update(githubWatches).set({ alertsError: null }).where(eq(githubWatches.projectId, row.projectId));
-      row.alertsError = null;
-      await deps.clearCard(alertCardKey(row.projectId), "The GitHub watcher can read the security alerts again.");
+      if (row.alertsError) {
+        await db.update(githubWatches).set({ alertsError: null }).where(eq(githubWatches.projectId, row.projectId));
+        row.alertsError = null;
+        await deps.clearCard(alertCardKey(row.projectId), "The GitHub watcher can read the security alerts again.");
+      }
+      await releaseClearedKey(db, alertCardKey(row.projectId));
     }
   }
 
@@ -614,14 +619,12 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
 
   async function writeRefused(tg: AlertTarget, why: string) {
     const problem = tg.kind === "secret" ? "Secret scanning alerts (write)" : "Dependabot alerts (write)";
-    const [cur] = await db.select({ e: githubWatches.alertsError }).from(githubWatches).where(eq(githubWatches.projectId, tg.projectId));
-    if (cur?.e?.startsWith(WRITE_ERROR)) return;
     await db.update(githubWatches).set({ alertsError: `${WRITE_ERROR}${problem}` }).where(eq(githubWatches.projectId, tg.projectId));
     await deps.alert({
       companyId: tg.companyId,
       question: `Boss Man couldn't close a security alert on ${tg.repo}: the GitHub token saved on the Secrets page (${WATCH_TOKEN_ENV}) lacks the repository permission ${problem}. In GitHub, open that fine-grained token's settings and set "Secret scanning alerts" and "Dependabot alerts" to "Read and write", then save. It means Boss Man will be able to change alert state on GitHub (close or dismiss alerts), nothing else. No other step: the next time the security reviewer closes an alert it works, and Boss Man withdraws this card. (GitHub said: ${oneLine(why, 120)})`,
       kind: "github_watch",
-      dedupeKey: alertCardKey(tg.projectId),
+      dedupeKey: writeCardKey(tg.projectId),
       options: ["Got it"],
     });
   }
@@ -746,10 +749,15 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     const proof = tg.kind === "secret" ? (input.reason === "revoked" ? `Rotation: ${rotation}` : `Location checked: ${location}`) : `Why: ${note}`;
     await record(db, { companyId, ticketId, agentId: who.id, kind: "security_alert", summary: `${who.name} closed the GitHub ${tg.kind === "secret" ? "secret-scanning" : "Dependabot"} alert #${tg.n} as ${input.reason}`, detail: { alert: `${tg.kind}:${tg.n}`, reason: input.reason, closedBy: who.name, proof } });
     // A write that works proves the permission: withdraw the owner's card if it was about writing.
+    const proven = "Boss Man could close a GitHub security alert, so the token has the permission it needs.";
+    await deps.clearCard(writeCardKey(tg.projectId), proven);
+    await releaseClearedKey(db, writeCardKey(tg.projectId));
     const [cur] = await db.select({ e: githubWatches.alertsError }).from(githubWatches).where(eq(githubWatches.projectId, tg.projectId));
     if (cur?.e?.startsWith(WRITE_ERROR)) {
       await db.update(githubWatches).set({ alertsError: null }).where(eq(githubWatches.projectId, tg.projectId));
-      await deps.clearCard(alertCardKey(tg.projectId), "Boss Man could close a GitHub security alert, so the token has the permission it needs.");
+      // Cards raised before writing had its own key sit under the read one.
+      await deps.clearCard(alertCardKey(tg.projectId), proven);
+      await releaseClearedKey(db, alertCardKey(tg.projectId));
     }
     // A ticket that covers more alerts stays open until the last one is closed; the next close call takes the next open alert.
     if (tg.others.length) return { ok: true, text: `Closed alert #${tg.n} on GitHub as ${input.reason}, and recorded it on the ticket. The ticket stays open: ${tg.others.length} more alert${tg.others.length === 1 ? "" : "s"} on it (${tg.others.slice(0, 20).map((k) => `#${k.split(":")[1]}`).join(", ")}${tg.others.length > 20 ? ", ..." : ""}). Read the next one with its \`alert\` number before closing it.` };
@@ -852,7 +860,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
 
   const replyCardKey = (projectId: string) => `github-replies:${projectId}`;
 
-  /** GitHub refused a write: one owner card per episode (a fixed dedupe key, unique in the decisions table, so a repeat raises nothing). */
+  /** GitHub refused a write: one owner card per episode (a fixed dedupe key, freed when a write works or a day after its answer). */
   async function replyRefused(tg: ReplyTarget, why: string) {
     await deps.alert({
       companyId: tg.companyId,
@@ -928,7 +936,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     await record(db, { companyId, agentId: who.id, ticketId: null, kind: "github_reply", summary: `${who.name} answered ${where} on ${tg.repo}${input.close ? ` and closed it (${input.close})` : ""}`, detail: { noteId, repo: tg.repo, item: `${tg.kind}:${tg.ghId}`, closed: input.close ?? null, chars: body.length } });
     // A write that works proves the permission: withdraw the owner's card, and free its key so a later episode can raise one again.
     await deps.clearCard(replyCardKey(tg.projectId), "Boss Man could answer on GitHub, so the token has the permission it needs.");
-    await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, replyCardKey(tg.projectId)), ne(decisions.status, "open")));
+    await releaseClearedKey(db, replyCardKey(tg.projectId));
     return { ok: true, text: `Posted the reply on ${where} (${tg.repo})${input.close ? `, closed it as ${input.close} and marked the note processed` : "; the note stays as it was (close it once the outcome is known)"}.` };
   }
 
@@ -993,6 +1001,8 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
         .set({ status: "ok", lastError: null, failures: 0, backoffUntil: ctx.limitedUntil, lastRunAt: now(), lastNewNotes: out.created, updatedAt: now() })
         .where(eq(githubWatches.projectId, row.projectId));
       if (row.failures > 0 || row.status === "error") await deps.clearCard(cardKey(row.projectId), "The GitHub watcher can read the repository again.");
+      // Not only after a failure: saving a new repository resets the count.
+      await releaseClearedKey(db, cardKey(row.projectId));
     } catch (e) {
       const we = e instanceof WatchError ? e : new WatchError("other", "The GitHub watcher hit an unexpected error");
       if (!(e instanceof WatchError)) log(`github watch ${projectId}: ${redact(e instanceof Error ? e.message : String(e))}`);

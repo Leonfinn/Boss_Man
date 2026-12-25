@@ -21,6 +21,7 @@ import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisi
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
+import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
 import { droppedCardWakeSummary, settledCardView, settledCardWake } from "./settled-card-wakes.js";
 import { AFTER_MERGE_REASON, coveredAfterMergeWake } from "./after-merge-wake.js";
 import { WATCH_TRIGGER_REASON } from "./watch-triggers.js";
@@ -1493,8 +1494,9 @@ export function schedulerService(
         deps.log?.(`${agent.name}'s run started without its ${given.n} skill(s): the ${agent.agentKind} harness can't load skills.`, w.companyId);
       }
     }
+    if (skillSet.length) await db.delete(settings).where(or(...skillSet.map((s) => sql`starts_with(${settings.key}, ${`addon-missing:${runner.id}:${s.name}:`})`)));
     for (const h of withheld) {
-      // Told once per skill and missing set. shortcut: never re-told after the add-on recovers and breaks again; clear the key on a healthy report (docs/12 step 2).
+      // Told once per skill and missing set, until a run finds the skill's add-ons working again.
       const told = await db.insert(settings).values({ key: `addon-missing:${runner.id}:${h.name}:${h.missing.join(",")}`, value: true }).onConflictDoNothing().returning();
       if (told.length) await deps.alert(w.companyId, `${agent.name}'s skill "${h.name}" is left out of its runs: it needs the ${h.missing.join(" and ")} add-on, which this company's runner doesn't have working. See Settings → Server and runner → Runner → Add-ons.`, {
           // Fixing the runner needs host access: past the Scrum Master's actions, so the CEO first.
@@ -1631,6 +1633,8 @@ export function schedulerService(
           options: ["Got it"],
           recommended: "Got it",
           dedupeKey: `budget-not-measurable:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}`,
+          // One per cap and window.
+          repeat: "once",
           cause: { companyId },
         },
       );
@@ -2783,6 +2787,7 @@ export function schedulerService(
             .where(and(eq(runs.ticketId, w.ticketId), sql`${runs.origin} is distinct from ${WATCH_REASON}`));
           const total = Number(spent?.total ?? 0);
           if (total >= ticketCap) {
+            await releaseAnsweredKey(db, `ticket-cap:${w.ticketId}:${ticketCap}`, REPEAT_AFTER_MS, t);
             await db
               .insert(decisions)
               .values({
@@ -3115,6 +3120,7 @@ export function schedulerService(
           await systemMoveTicket(db, { ticketId, from: ["blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now() });
           return true;
         }
+        await releaseAnsweredKey(db, `unblocked-unassigned:${cur.id}`);
         const rows = await db
           .insert(decisions)
           .values({

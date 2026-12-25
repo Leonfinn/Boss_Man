@@ -215,15 +215,33 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]!.question).toContain("40.0 GB free of 500.0 GB");
     expect(rows[0]!.question).toContain("starts them again by itself");
-    // Small disk: under 5 GB counts as low even when that is over 10%.
+    // BOS-4788: an unanswered card is not repeated the next day. Small disk: under 5 GB counts as low even when that is over 10%.
     c.advance(DAY);
     await c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes: 3 * GB, totalBytes: 20 * GB, holding: false });
-    expect(await cards()).toHaveLength(2);
-    // Held: the card says so.
-    c.advance(DAY);
+    expect(await cards()).toHaveLength(1);
+    // Held is worse news: its own card, even with the first still open.
     await c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes: 300 * 1024 ** 2, totalBytes: 20 * GB, holding: true });
     expect((await cards()).at(-1)!.question).toContain("300 MB free");
     expect((await cards()).at(-1)!.question).toContain("are being held now");
+    expect(await cards()).toHaveLength(2);
+  });
+
+  it("raises a new low-disk card when space is freed and runs out again the same day (BOS-4788)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Big one");
+    const cards = () => c.db.select().from(decisions).where(eq(decisions.kind, "question"));
+    const at = (freeBytes: number) => c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes, totalBytes: 500 * GB });
+    await at(40 * GB);
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    // Still low an hour after the answer: nothing.
+    c.advance(3_600_000);
+    await at(40 * GB);
+    expect(await cards()).toHaveLength(1);
+    await at(200 * GB);
+    await at(40 * GB);
+    expect((await cards()).filter((d) => d.status === "open")).toHaveLength(1);
+    expect(await cards()).toHaveLength(2);
   });
 
   it("never releases another company's ticket on a runner's say-so", async () => {

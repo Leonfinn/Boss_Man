@@ -500,7 +500,7 @@ describe("the alert ladder (BOS-64)", () => {
     expect((row.context as { ladder: Ladder }).ladder).toMatchObject({ rung: "ceo", topRung: "ceo", parked: expect.stringMatching(/hourly limit|wake was dropped/) });
   });
 
-  it("a looping agent raises one climbing alert while it is open, and a fresh one once it's answered", async () => {
+  it("a looping agent raises one climbing alert while it is open, and a fresh one an hour after it's answered", async () => {
     await ctx.switchOn();
     const d = await wakeChain();
     await wakeChain();
@@ -508,8 +508,13 @@ describe("the alert ladder (BOS-64)", () => {
     expect(await ctx.db.select().from(decisions).where(eq(decisions.companyId, ctx.companyId))).toHaveLength(1);
     expect(await alertWakes()).toHaveLength(1);
     await ctx.decisions.answer(d.id, "Got it");
+    const openCards = () => ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
     await wakeChain();
-    const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
+    expect(await openCards()).toHaveLength(0);
+    // The answer's time is the real clock's, so it is moved back rather than the test clock forward.
+    await ctx.db.update(decisions).set({ answeredAt: new Date(ctx.now().getTime() - 61 * 60_000) }).where(eq(decisions.id, d.id));
+    await wakeChain();
+    const open = await openCards();
     expect(open).toHaveLength(1);
     expect(open[0]!.id).not.toBe(d.id);
   });

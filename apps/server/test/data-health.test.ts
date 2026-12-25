@@ -111,14 +111,38 @@ describe("server health", () => {
     expect(h.database.bytes).toBeNull();
   });
 
-  it("warns below 10% or 5 GB free, once a day per company", async () => {
+  it("warns below 10% or 5 GB free, with one open card per company", async () => {
     const low = await setup({ freeGb: 9 }); // 9% of 100 GB
     expect(await low.svc.checkWarnings()).toBe(1);
     expect(await low.svc.checkWarnings()).toBe(0);
     const [d] = await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId));
     expect(d!.question).toMatch(/9\.0 GB free of 100\.0 GB/);
     low.setClock(new Date("2026-11-24T09:00:00Z"));
-    expect(await low.svc.checkWarnings()).toBe(1);
+    expect(await low.svc.checkWarnings()).toBe(0);
+  });
+
+  it("raises again when the disk is fixed and fills up again the same day, and a day after an answer (BOS-4788)", async () => {
+    let freeGb = 9;
+    const at = new Date("2026-11-23T09:00:00Z");
+    const low = await setup({ at });
+    const svc = dataHealthService(low.db, { now: () => clock, statfs: () => disk(freeGb)(), workspacesBytes: async () => null, runnerFolders: async () => [], backupsBytes: async () => null, backupsReport: async () => null });
+    let clock = at;
+    const cards = () => low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId));
+    const answer = () => low.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: clock }).where(eq(decisions.status, "open"));
+    expect(await svc.checkWarnings()).toBe(1);
+    await answer();
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 50;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 9;
+    expect(await svc.checkWarnings()).toBe(1);
+    // Unchanged and answered: quiet for a day, then asked again.
+    await answer();
+    clock = new Date(at.getTime() + DAY - 1);
+    expect(await svc.checkWarnings()).toBe(0);
+    clock = new Date(at.getTime() + DAY);
+    expect(await svc.checkWarnings()).toBe(1);
+    expect(await cards()).toHaveLength(3);
   });
 
   it("does not warn at 10% or more, and warns on under 5 GB of a small disk", async () => {
