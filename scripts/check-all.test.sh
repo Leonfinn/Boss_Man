@@ -719,7 +719,8 @@ mkdir -p "$wt/tc/a" "$wt/tc/b"
 echo '{"scripts":{"typecheck":"tsc"}}' | tee "$wt/tc/a/package.json" >"$wt/tc/b/package.json"
 typecheck_case() { # typecheck_case <step that fails, or none>: runs the block with a stub step; its status is in tc_rc
   tc_rc=0
-  # shellcheck disable=SC1091,SC2034
+  # step() is called by the sourced block, which ShellCheck cannot see (SC2317).
+  # shellcheck disable=SC1091,SC2034,SC2317
   (set -euo pipefail; pkg_dirs=("$wt/tc/a" "$wt/tc/b"); bad=$1; step() { echo "ran $1"; [ "$1" != "$bad" ]; }; . "$wt/typecheck-block.sh"; echo "went on") >"$wt/tc.out" 2>&1 || tc_rc=$?
 }
 typecheck_case typecheck:a
