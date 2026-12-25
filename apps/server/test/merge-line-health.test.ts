@@ -204,6 +204,41 @@ describe("the jam alert reads the same verdict", () => {
     // R43: the banner's words for the same figure (mergeQueue.behindIt).
     expect(c.sent[0]!.body).toContain("2 more behind it.");
   });
+
+  it("BOS-4118: a stuck line with no body reason starts with the fix, never a stray full stop", async () => {
+    const stuck = { state: "stuck", cause: "no_landing", title: "One sentence fault.", reason: "", fix: "Get the line moving again.", others: 2 };
+    const c = await setup({ line: stuck });
+    expect(await c.service.run()).toMatchObject({ alerted: 1 });
+    expect(c.sent[0]!.body).toBe("Fix: Get the line moving again. 2 more behind it.");
+  });
+});
+
+describe("mergeLineHealth: a fault's headline and body (BOS-4118)", () => {
+  const fault = (words: string) => ({ id: "f1", kind: "seat-no-check", words, since: NOW.toISOString(), ownerLevel: false, holder: null });
+  const lineOf = (words: string) => mergeLineHealth(input({ recent: [merged(5, 1)] }), { now: NOW, faults: [fault(words)] }) as { title: string; reason: string; fix: string };
+
+  it("keeps a long single sentence whole in the headline, so the fault's words are never cut away", () => {
+    const ticket = "Make the merge queue explain why a very long ticket title that easily passes two hundred characters is waiting for a slot and still has no merge check running";
+    const words = `"${ticket}" has held a merge slot since 14:00 UTC and no merge check has started for it (a merge slot should have a check within 3 minutes).`;
+    expect(words.length).toBeGreaterThan(200);
+    const line = lineOf(words);
+    expect(line.title).toBe(words);
+    expect(line.reason).toBe("");
+  });
+
+  it("does not split the headline on a full stop inside a quoted ticket title", () => {
+    const words = `"Fix the thing. Then ship it" has held a merge slot since 14:00 UTC and no merge check has started for it (a merge slot should have a check within 3 minutes).`;
+    const line = lineOf(words);
+    expect(line.title).toBe(words);
+    expect(line.reason).toBe("");
+  });
+
+  it("puts the second sentence in the body and keeps the first sentence whole in the headline", () => {
+    const words = 'Nothing has merged in "Site" since 14:00 UTC (45 minutes). Look at the merge queue before anything is moved.';
+    const line = lineOf(words);
+    expect(line.title).toBe('Nothing has merged in "Site" since 14:00 UTC (45 minutes).');
+    expect(line.reason).toBe("Look at the merge queue before anything is moved.");
+  });
 });
 
 describe("mergeLineHealth: a deliberate pause (R44)", () => {

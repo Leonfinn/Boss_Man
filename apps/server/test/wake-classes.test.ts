@@ -130,6 +130,11 @@ describe("wake classes: the table", () => {
     expect(["ticket watch", "check due", "tree stopped", "missed work", "resume", "watchdog"].map(wakeClass).every((c) => c === "scheduled")).toBe(true);
     expect(["nudge", "assigned", "unblocked", "feedback"].map(wakeClass).every((c) => c === "agent")).toBe(true);
   });
+
+  it("BOS-4118: the old merge-stall reason stays an alias so a wake queued across the rename is not downgraded", () => {
+    expect(wakeClass("merge line stalled")).toBe("waiting");
+    expect(CEO_WAKE_TREATMENT["merge line stalled"]).toBe("immediate");
+  });
 });
 
 describe("wake classes: loop protection raises an alert for someone who is waiting", () => {
@@ -445,7 +450,7 @@ describe("wake classes: a wake about an open urgent or fixes-live ticket passes 
 
 describe("wake classes: reasonsOfClass", () => {
   it("returns each class its own reasons", () => {
-    expect(reasonsOfClass("waiting")).toEqual(expect.arrayContaining(["decision", "alert", "review requested", "woken by owner", "priority watch", "merge queue stalled"]));
+    expect(reasonsOfClass("waiting")).toEqual(expect.arrayContaining(["decision", "alert", "review requested", "woken by owner", "priority watch", "merge queue stalled", "merge line stalled"]));
     expect(reasonsOfClass("scheduled")).toEqual(expect.arrayContaining(["ticket watch", "check due", "resume", "watchdog", "github feedback"]));
     expect(reasonsOfClass("agent")).toEqual(expect.arrayContaining(["nudge", "assigned", "unblocked", "feedback"]));
     // Only the table's own reasons, never another class's.

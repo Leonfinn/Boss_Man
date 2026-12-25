@@ -199,6 +199,20 @@ describe("Stuck-merges banner", () => {
     expect(within(banner).getByRole("link").getAttribute("href")).toBe("#/merge-queue/c1");
   });
 
+  it("BOS-4118: a one-sentence fault (empty body reason) shows its headline and fix without a stray full stop", () => {
+    const single = { title: 'BOS-12 has held a merge slot since 14:00 UTC and no merge check has started for it (a merge slot should have a check within 3 minutes).', reason: "", fix: "Infra has it and has not started a run on it yet.", others: 0 };
+    const { container } = render(<MergesStuckBanner stuck={single} companyId="c1" />);
+    const banner = screen.getByRole("status");
+    expect(banner.textContent).toContain(`Merges are stuck: ${single.title}`);
+    expect(banner.textContent).not.toContain("..");
+    expect(banner.textContent).not.toContain(": . Fix");
+    expect(banner.textContent).toContain("Fix: Infra has it and has not started a run on it yet.");
+    // The Dashboard line also does not double the headline's full stop.
+    const line = healthLines({ health: {}, merges: view({ waitingCount: 3 }), stuck: single, slow: null, running: 0, companyId: "c1" }).find((l) => l.key === "merges")!;
+    expect(line.text).toBe(`${single.title} 3 in the merge queue.`);
+    expect(container.textContent).not.toContain("..");
+  });
+
   it("BOS-1715: one queue state, badge and banner: 31 in the queue, 21 waiting for Boss Man, no clear time yet", () => {
     const line: MergeLine = { state: "over_capacity", waiting: 21, inQueue: 31, etaMinutes: null, lastLandedAt: null, advice: null };
     const v = view({ waitingCount: 31, lineCount: 31, line });

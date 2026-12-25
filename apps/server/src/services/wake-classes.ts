@@ -35,8 +35,10 @@ const WAKE_TABLE = {
   "failed update": "waiting",
   // Priority watch (BOS-1514): the CEO is told an urgent ticket has no next step under way. Never dropped.
   "priority watch": "waiting",
-  // Merge stall (BOS-1515): the CEO is told the merge train has an empty seat or no landing while tickets wait. Never dropped.
+  // Merge stall (BOS-1515): the CEO is told the merge queue has an empty slot or no landing while tickets wait. Never dropped.
   "merge queue stalled": "waiting",
+  // BOS-4118: the old name, kept so a wake queued before the rename still gets its class.
+  "merge line stalled": "waiting",
   // BOS-3667: report-only note that a live run repeats itself or spends with nothing to show; once per run. Never dropped.
   "run repeating": "waiting",
   // A milestone the owner put in the CEO's hands turned At risk or Late (BOS-2581): the CEO plans a remedy. Never dropped.
@@ -242,6 +244,8 @@ const CEO_TREATMENT = {
   // "The CEO must hear it", often against a deadline.
   "priority watch": "immediate",
   "merge queue stalled": "immediate",
+  // BOS-4118: the old name, kept so a wake queued before the rename gets the same "immediate" treatment.
+  "merge line stalled": "immediate",
   // BOS-3667: a live run is repeating or spending with nothing to show; the CEO should hear while it is still running.
   "run repeating": "immediate",
   "milestone at risk": "immediate",

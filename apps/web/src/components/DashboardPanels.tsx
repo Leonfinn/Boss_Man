@@ -79,7 +79,8 @@ export function healthLines(input: { health: HealthData | null | undefined; merg
   if (!merges) mergesLine = { key: "merges", tone: "unknown", symbol: "?", state: "Merges: couldn't check", pill: "Merges not known", text: "The server didn't answer. Trying again in 20 s.", href: `#/merge-queue/${companyId}`, linkText: "Merge queue" };
   else if (stuck) {
     const behind = inLineOf(merges) > 0 ? ` ${figureText("mergeQueue.inLine", inLineOf(merges))}.` : "";
-    mergesLine = { key: "merges", tone: "bad", symbol: "!", state: "Merges stuck", pill: "Merges stuck", text: `${stuck.title}.${behind}`, href: `#/merge-queue/${companyId}`, linkText: "Merge queue" };
+    const title = /[.!?]$/.test(stuck.title) ? stuck.title : `${stuck.title}.`;
+    mergesLine = { key: "merges", tone: "bad", symbol: "!", state: "Merges stuck", pill: "Merges stuck", text: `${title}${behind}`, href: `#/merge-queue/${companyId}`, linkText: "Merge queue" };
   } else if (slow) {
     mergesLine = { key: "merges", tone: "warn", symbol: "…", state: "Merging, but slowly", pill: "Merging slowly", text: slowText(slow), href: `#/merge-queue/${companyId}`, linkText: "Merge queue" };
   } else if (pausedSummary(merges)) {

@@ -28,7 +28,7 @@ export function scanListReader(deps: ScanListWarning & { read: () => Promise<str
       const set = deps.isSet ? await deps.isSet().catch(() => true) : true;
       if (!failing) {
         failing = true;
-        deps.log?.(`merge-line scan: the owner's private-details list could not be read (${reason}); the scan runs its secret rules only`);
+        deps.log?.(`merge queue scan: the owner's private-details list could not be read (${reason}); the scan runs its secret rules only`);
       }
       if (set && !told) {
         told = true;
@@ -46,7 +46,7 @@ export function scanListReader(deps: ScanListWarning & { read: () => Promise<str
     if (failing) {
       failing = false;
       told = false;
-      deps.log?.("merge-line scan: the owner's private-details list can be read again");
+      deps.log?.("merge queue scan: the owner's private-details list can be read again");
     }
     return list ?? undefined;
   }

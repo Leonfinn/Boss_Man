@@ -49,7 +49,7 @@ export async function recordFailedAttempt(db: Db, deps: MergeFailureDeps, t: { i
       companyId: t.companyId,
       subject: reason,
       ticketId: t.id,
-      ref: { reason, count: n, words: `Merges keep failing for the same reason: ${FAIL_REASON_TEXT[reason]} (${n} failed attempts in the last 30 minutes). Look at the merge queue (server_status, mergeFailures) and the tickets it names. This closes by itself once 30 minutes pass with no more of these.` },
+      ref: { reason, count: n, words: `Merges keep failing for the same reason: ${FAIL_REASON_TEXT[reason]} (${n} failed attempts in the last 30 minutes). Look at the merge queue and the tickets it names. This closes by itself once 30 minutes pass with no more of these.` },
     });
   } catch (err) {
     // Recording must never stop the merge line; say so in the server log so a broken alert doesn't vanish silently.

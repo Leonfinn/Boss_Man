@@ -184,7 +184,7 @@ const SUMMARY: { [K in MergeLineEvent["event"]]: (e: Extract<MergeLineEvent, { e
   check_queued: (e) => `Merge queue: check waiting for a slot${e.reused ? " (reused an earlier result)" : ""}${e.train ? ` (merge queue, place ${e.train.place})` : ""}`,
   restacked: (e) =>
     e.why === "cap"
-      ? `Merge queue: left the merge queue after ${e.restacks} restacks; it tries again later`
+      ? `Merge queue: gave up its place in the merge queue after ${e.restacks} fresh start${e.restacks === 1 ? "" : "s"}; it tries again later`
       : e.why === "fix_first"
       ? "Merge queue: moved back to wait, keeping its place, while the fix for the broken main lands first; it is checked again on the fixed main"
       : `Merge queue: restacked (${e.why === "main_moved" ? "main moved outside the queue" : e.why === "ahead_left" ? "a ticket ahead left the queue" : "a ticket ahead was prepared again"})`,

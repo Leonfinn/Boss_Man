@@ -157,7 +157,7 @@ export function mergeStallService(
     const who = (ids: string[]) => (ids.length ? ids.map((id) => label(n.get(id), id)).join(", ") : "none");
     const facts = `${f.seats} merge slot${f.seats === 1 ? "" : "s"}; holding: ${who(f.seated)}; waiting: ${who(f.waiting)}`;
     const heldText = (h: TrainFacts["heldAlone"][number]) =>
-      `${label(n.get(h.ticketId), h.ticketId)} is held to land on main alone${h.clash ? `: it clashed with ${clashWords(h.clash.with.map((id) => label(n.get(id), id)), h.clash.files)}` : ""}${h.holdsLine ? `, and ${h.passed} ticket${h.passed === 1 ? " has" : "s have"} passed it, so it holds the line until the merge queue ahead lands` : ""}`;
+      `${label(n.get(h.ticketId), h.ticketId)} is held to land on main alone${h.clash ? `: it clashed with ${clashWords(h.clash.with.map((id) => label(n.get(id), id)), h.clash.files)}` : ""}${h.holdsLine ? `, and ${h.passed} ticket${h.passed === 1 ? " has" : "s have"} passed it, so it holds the line until the tickets ahead of it in the merge queue land` : ""}`;
     const held = f.heldAlone.map(heldText);
     if (cause === "empty_seat") {
       const blocking = f.heldAlone.filter((h) => h.holdsLine).map(heldText);
@@ -165,7 +165,7 @@ export function mergeStallService(
       return `Merge queue stalled: a merge slot has been empty for ${ageWords(at - since)} while tickets wait (${facts}). Cause: ${why}.`;
     }
     if (cause === "thrash") {
-      return `Merge queue stalled: tickets in the merge queue have been restacking in a loop for ${ageWords(at - since)}, each going stale before its check could run (${facts}). Each now backs off up to ${Math.round(TRAIN_RESTACK_BACKOFF_MAX_MS / 60_000)} minutes between tries. Likely a fault in the queue's idea of main: check the merge queue records (restacked rows); turning the merge queue off in Settings → Server and runner → Limits and checks lands tickets one at a time meanwhile.`;
+      return `Merge queue stalled: tickets in the merge queue have been restacking in a loop for ${ageWords(at - since)}, each going stale before its check could run (${facts}). Each now backs off up to ${Math.round(TRAIN_RESTACK_BACKOFF_MAX_MS / 60_000)} minutes between tries. Likely a fault in the queue's idea of main: check the merge queue records (restacked rows); turning off "Merge approved work in the order it was approved" in Settings → Server and runner → Limits and checks lands tickets one at a time meanwhile.`;
     }
     const running = f.seated.length
       ? await db.select({ ticketId: checkJobs.ticketId, startedAt: checkJobs.startedAt }).from(checkJobs).where(and(inArray(checkJobs.ticketId, f.seated), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")))

@@ -1105,7 +1105,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         while (!train.seated(ticketId)) {
           if (!held) {
             held = true;
-            await lineEvent(db, t, { event: "hold_started", hold: "train", note: headOnly ? "waiting to land on main alone, after the merge queue ahead" : "waiting for a place in the merge queue" });
+            await lineEvent(db, t, { event: "hold_started", hold: "train", note: headOnly ? "waiting to land on main alone, after the tickets ahead of it in the merge queue" : "waiting for a place in the merge queue" });
           }
           await pause();
           await refreshSpare();
@@ -1398,7 +1398,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               // quick check passed, the full check runs now, before the push; a failure stands as the head's own.
               if (!why && (await addFullCheckIfSwitched())) {
                 const more = await round(queuedChecks.length - 1);
-                if (more.status === "stopped" || more.status === "refreshed") throw new Error("A merge-train full check round was stopped or refreshed, which the train doesn't run it for.");
+                if (more.status === "stopped" || more.status === "refreshed") throw new Error("A merge queue full check round was stopped or refreshed, which the merge queue doesn't run it for.");
                 if (more.status === "restack") why = more.why;
                 else if (more.status !== "passed") {
                   if (more.status === "check_failed") train.failed(ticketId);

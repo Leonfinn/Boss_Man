@@ -186,12 +186,30 @@ export const SETTLED_FACTS: SettledFact[] = [
     ownerWords: "It should say merge queue, British English remember - merge line makes no more sense than merge train",
     ruledOn: "2026-12-10",
     source: "owner, 10 Dec on BOS-4118; BOS-3642, BOS-3650 and BOS-3647 renamed merge train and train seat to merge line, which the owner also rejected",
-    banned: [/\bmerge line\b/i, /\bmerge trains?\b/i, /\btrain seats?\b/i],
+    banned: [
+      /\bmerge line\b/i,
+      /\bmerge trains?\b/i,
+      /\btrain seats?\b/i,
+      // Hyphenated prose ("merge-line scan", "merge-train seat"), never identifiers such as merge-line-stalled or merge-train.ts.
+      /(?<![-\w/])merge-line(?![-_/\w])(?!\.[a-z0-9])/i,
+      /(?<![-\w/])merge-train(?:s)?(?![-_/\w])(?!\.[a-z0-9])/i,
+    ],
     bannedExample: { file: "apps/web/src/components/MergesStuckBanner.tsx", text: "The merge line has grown for an hour and new starts are not held." },
     answeredBy: { file: "packages/shared/src/owner-figures.ts", name: "mergeQueueWords" },
     scan: ["web", "server", "shared", "guides", "docs"],
     cardLint: true,
-    allowed: [],
+    allowed: [
+      {
+        file: "apps/server/src/services/wake-classes.ts",
+        text: "merge line stalled",
+        why: "BOS-4118: the old wake reason kept as an alias so a wake queued before the rename still gets its class and treatment",
+      },
+      {
+        file: "apps/web/src/pages/settings/System.tsx",
+        text: "merge-train",
+        why: "BOS-4118: the checkbox's existing data-testid is a code identifier, not owner-facing text",
+      },
+    ],
   },
 ];
 

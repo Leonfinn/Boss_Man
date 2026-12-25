@@ -91,11 +91,9 @@ export function mergeJamService(
   /** The stuck verdict in the alert's words: what is stuck, why, and the one step that fixes it, then how many wait behind it. */
   function stuckLine(s: StuckLine): { title: string; body: string } {
     const end = (t: string) => (/[.!?]$/.test(t) ? t : `${t}.`);
-    return {
-      title: s.title,
-      // R43: the banner's own words for this figure (mergeQueue.behindIt).
-      body: `${end(s.reason)} Fix: ${end(s.fix)}${s.others > 0 ? ` ${figureText("mergeQueue.behindIt", s.others)}.` : ""}`,
-    };
+    // R43: the banner's own words for this figure (mergeQueue.behindIt).
+    const parts = [s.reason.trim() ? end(s.reason.trim()) : "", `Fix: ${end(s.fix.trim())}`, s.others > 0 ? `${figureText("mergeQueue.behindIt", s.others)}.` : ""];
+    return { title: s.title, body: parts.filter(Boolean).join(" ") };
   }
 
   /**

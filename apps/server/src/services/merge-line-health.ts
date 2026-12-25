@@ -132,6 +132,22 @@ const SYSTEM_WAIT_STATES = new Set(["waiting_for_check_capacity", "waiting_for_s
 const upFirst = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s);
 const refOf = (r: { ref: string | null; title: string }) => r.ref ?? `"${r.title}"`;
 
+/** Split a fault's words at the first sentence end outside a quoted ticket title; the whole words stay the headline when there is only one sentence. */
+function faultHeadline(words: string): { title: string; reason: string } {
+  let inQuote = false;
+  let end = -1;
+  for (let i = 0; i < words.length; i++) {
+    const ch = words[i]!;
+    if (ch === '"') inQuote = !inQuote;
+    else if (!inQuote && /[.!?]/.test(ch) && (i + 1 === words.length || /\s/.test(words[i + 1]!))) {
+      end = i + 1;
+      break;
+    }
+  }
+  if (end < 0) return { title: upFirst(words), reason: "" };
+  return { title: upFirst(words.slice(0, end).trim()), reason: words.slice(end).trim() };
+}
+
 /** Pure. The state of the merge line, from the Merge queue read and (optionally) the train and worker facts. */
 export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineHealth {
   const nowMs = opts.now.getTime();
@@ -153,10 +169,7 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
   // fault covers yet (a deadline not reached).
   if (opts.faults?.length) {
     const f = opts.faults[0]!;
-    const words = f.words.trim();
-    const split = /^([\s\S]+?[.!?])(?:\s+([\s\S]+))?$/.exec(words);
-    const title = upFirst(split?.[1] ?? words).slice(0, 200);
-    const reason = split?.[2]?.trim() ?? "";
+    const { title, reason } = faultHeadline(f.words.trim());
     return { state: "stuck", cause: "fault", title, reason, fix: faultFixText(f), others: opts.faults.length - 1, ownerLevel: f.ownerLevel };
   }
 

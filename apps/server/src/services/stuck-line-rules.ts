@@ -328,7 +328,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       const lastPass = last ? Math.max(last.endedAt.getTime(), last.ci?.at.getTime() ?? 0) : row.startedAt.getTime();
       // The clock started later than the pass when it waited behind a check ahead: say when that check ended.
       const ahead = row.startedAt.getTime() > lastPass ? `, the merge check ahead of it ended at ${hhmm(row.startedAt)}` : "";
-      return `${await ticketTitle(db, row.subject)} ${passed}${ahead}, and has not landed (a passed merge slot should land within ${PASSED_NOT_LANDED_MIN} minutes). Look at the merge queue before anything is moved.`;
+      return `${await ticketTitle(db, row.subject)} ${passed}${ahead}, and has not landed (a ticket that has passed its check should land within ${PASSED_NOT_LANDED_MIN} minutes). Look at the merge queue before anything is moved.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => row.subject,
