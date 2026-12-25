@@ -187,14 +187,19 @@ export function ntfySetupSaver(deps: {
     const current = await notes.getSettings();
     let tokenSecretId = current.ntfy?.tokenSecretId ?? null;
     const saved = tokenSecretId ? await secretsSvc.reveal(tokenSecretId).catch(() => null) : null;
+    let tokenChanged = false;
     if (saved !== token) {
       const rotated = tokenSecretId ? await secretsSvc.rotate(tokenSecretId, token, { acceptUnusualFormat: true }) : null;
       tokenSecretId = rotated ? tokenSecretId : (await secretsSvc.create({ name: "ntfy access token", kind: "generic", value: token })).secret.id;
+      tokenChanged = true;
     }
     const url = current.ntfy?.url ?? BUNDLED_NTFY_URL;
     const keptTopic = current.ntfy?.topic ?? topic;
-    if (current.ntfy?.url === url && current.ntfy.topic === keptTopic && current.ntfy.tokenSecretId === tokenSecretId) return;
-    await notes.setSettings({ ...current, ntfy: { url, topic: keptTopic, tokenSecretId } });
+    const settingsChanged = current.ntfy?.url !== url || current.ntfy.topic !== keptTopic || current.ntfy.tokenSecretId !== tokenSecretId;
+    if (!settingsChanged && !tokenChanged) return;
+    if (settingsChanged) {
+      await notes.setSettings({ ...current, ntfy: { url, topic: keptTopic, tokenSecretId } });
+    }
     await onNtfySaved?.({ url, topic: keptTopic, token }).catch(() => undefined);
   };
 }
@@ -247,16 +252,26 @@ export function notificationSettingsRoutes(
     }
     const saved = await notes.setSettings({ ...b, ntfy: b.ntfy ? { url: b.ntfy.url, topic: b.ntfy.topic, tokenSecretId } : null });
     if (onNtfySaved) {
-      const revealedToken = !saved.ntfy
-        ? null
-        : b.ntfy?.token === null
-          ? null
-          : b.ntfy?.token
-            ? b.ntfy.token
-            : tokenSecretId
-              ? await secretsSvc.reveal(tokenSecretId).catch(() => null)
-              : null;
-      await onNtfySaved(saved.ntfy ? { url: saved.ntfy.url, topic: saved.ntfy.topic, token: revealedToken } : null).catch(() => undefined);
+      if (!saved.ntfy) {
+        await onNtfySaved(null).catch(() => undefined);
+      } else if (b.ntfy?.token === null) {
+        await onNtfySaved({ url: saved.ntfy.url, topic: saved.ntfy.topic, token: null }).catch(() => undefined);
+      } else if (b.ntfy?.token) {
+        await onNtfySaved({ url: saved.ntfy.url, topic: saved.ntfy.topic, token: b.ntfy.token }).catch(() => undefined);
+      } else if (tokenSecretId) {
+        // BOS-4212: if the saved token can't be read, don't overwrite the updater's working route with one that has no token.
+        // BOS-4180: unless the owner has just moved to another address or topic. The updater's old token was for the old one, and
+        // outage alerts would go on being "delivered" where nobody reads them any more. Sent without a token the new route may be
+        // refused, and Updates then says "Route saved", not "Connected".
+        const revealed = await secretsSvc.reveal(tokenSecretId).catch(() => null);
+        const token = typeof revealed === "string" && revealed.trim().length > 0 ? revealed : null;
+        const moved = current.ntfy?.url !== saved.ntfy.url || current.ntfy.topic !== saved.ntfy.topic;
+        if (token !== null || moved) {
+          await onNtfySaved({ url: saved.ntfy.url, topic: saved.ntfy.topic, token }).catch(() => undefined);
+        }
+      } else {
+        await onNtfySaved({ url: saved.ntfy.url, topic: saved.ntfy.topic, token: null }).catch(() => undefined);
+      }
     }
     return { ...saved, ntfy: saved.ntfy ? { url: saved.ntfy.url, topic: saved.ntfy.topic, hasToken: !!saved.ntfy.tokenSecretId } : null, approve: await approveStatus(saved), phoneAddress: await phoneNtfyAddress(), phoneContainer: await phoneNtfyContainer(), phoneTest: await notes.testStatus(), phoneLogin: await phoneLoginStatus() };
   });

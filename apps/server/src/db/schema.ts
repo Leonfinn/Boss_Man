@@ -267,6 +267,11 @@ export const runners = pgTable("runners", {
     /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
     opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
   }>(),
+  /**
+   * BOS-4051: each ticket's kept scratch size (BOSSMAN_SCRATCH) from the runner's last report that had them (null until then), so
+   * the next run on a ticket over the ceiling is told how big its folder is. The whole list goes with the disk report.
+   */
+  diskScratch: jsonb("disk_scratch").$type<{ ticketId: string; bytes: number }[]>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
@@ -506,6 +511,10 @@ export const tickets = pgTable(
     watchUntil: timestamp("watch_until", { withTimezone: true }),
     /** BOS-2288: the event (WATCH_TRIGGERS) that wakes this watching ticket's assignee; null = daily re-read. */
     watchTrigger: text("watch_trigger"),
+    /** BOS-3707: with no watchTrigger, one line on what Boss Man can't see that this watch waits for; only such a watch gets the daily re-read. */
+    watchOutside: text("watch_outside"),
+    /** BOS-3707: when the assignee of a watch with neither a trigger nor an outside reason was asked once to name one or end it. */
+    watchAskedAt: timestamp("watch_asked_at", { withTimezone: true }),
     liveEvidence: text("live_evidence"),
     /** The merge commit the checks ran on and that was pushed, when the gate checks the merged result (BOS-313). */
     checkedCommit: text("checked_commit"),
@@ -788,6 +797,11 @@ export const engagements = pgTable(
     counterTerms: jsonb("counter_terms"),
     /** What the provider handed over: a summary plus git refs, artifact links or instructions. */
     delivery: jsonb("delivery"),
+    /**
+     * BOS-4301: an agreed later date. While it is in the future the idle-engagement sweep stays quiet on
+     * this engagement (e.g. a check running until a set day), set through the engagement tool by either side.
+     */
+    quietUntil: timestamp("quiet_until", { withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [check("engagements_distinct_companies", sql`${t.requesterCompanyId} <> ${t.providerCompanyId}`)],
@@ -928,6 +942,12 @@ export const runs = pgTable("runs", {
    */
   costCheck: text("cost_check"),
   purpose: text("purpose"),
+  /**
+   * BOS-4547: whether this run was given the company's tool servers, decided once by the scheduler when it made the run
+   * (runCapabilities().skillsAndToolServers). The server hands a run the logins of the company's tool servers only when
+   * this is true; null (a run from before this column), false or no run row all mean "hand none over" (secrets.resolveCompanyEnv).
+   */
+  toolServersGiven: boolean("tool_servers_given"),
   /**
    * BOS-2088: the run started while an update held other work, because its ticket is urgent or fixes a live problem
    * (wake-classes.ts duringUpdate). No update waits for it (runner-busy.ts updateWaitCountsRun): the swap cuts it off and
@@ -1729,6 +1749,30 @@ export const failureSignatures = pgTable(
     index("failure_signatures_lookup").on(t.ticketId, t.signature, t.createdAt),
     index("failure_signatures_company_recent").on(t.companyId, t.createdAt),
   ],
+);
+
+/**
+ * BOS-3671: check failures whose cause an agent found, so the next ticket that fails the same way is told the cause and fix on
+ * its bounce ("Seen before"). The signature is the failed step and what failed there (known-failure-signature.ts). At most 500 per
+ * company; a row not matched in 90 days is dropped.
+ */
+export const knownFailures = pgTable(
+  "known_failures",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    signature: text("signature").notNull(),
+    cause: text("cause").notNull(),
+    fix: text("fix").notNull(),
+    /** The ticket whose failure was diagnosed. */
+    foundTicketId: uuid("found_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
+    recordedByAgentId: uuid("recorded_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
+    /** When a failed check last matched it (or when it was recorded): the 90-day drop and the 500-row cap go by this. */
+    lastMatchedAt: timestamp("last_matched_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: createdAt(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("known_failures_signature").on(t.companyId, t.signature), index("known_failures_last_matched").on(t.companyId, t.lastMatchedAt)],
 );
 
 /** Agent-to-agent nudges (R86), kept for the pair rate limit and ping-pong detection. */

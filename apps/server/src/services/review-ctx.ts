@@ -29,6 +29,7 @@ import { checkGate } from "./check-gate.js";
 import { checkQueue } from "./check-queue.js";
 import { scanListReader, type ScanListWarning } from "./scan-list.js";
 import { record } from "./activity.js";
+import { releaseAnsweredKey } from "./card-keys.js";
 import { wakeWatchers, type WatchNotify } from "./watch-triggers.js";
 import { leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
 import { priorityGroup } from "./priority-group.js";
@@ -373,6 +374,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     await lineEvent(db, t, { event: "hold_started", hold: "carried", carried: carried.map((c) => ({ ticketId: c.ticketId, title: c.title })) });
     const policy = await effectivePolicy(db, t);
     if (carried.some((c) => ruleFor(policy, c.risk).ownerSignoff)) {
+      const key = `carried:${t.id}:${carried.map((c) => c.ticketId).sort().join(",")}`;
+      await releaseAnsweredKey(db, key);
       const [d] = await db
         .insert(decisions)
         .values({
@@ -383,7 +386,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
           recommendedOption: "Got it",
           raisedByAgentId: o.reviewerAgentId,
           tier: "owner",
-          dedupeKey: `carried:${t.id}:${carried.map((c) => c.ticketId).sort().join(",")}`,
+          dedupeKey: key,
           context: { type: "carried", ticketId: t.id, carried: carried.map((c) => c.ticketId), risk: theirRisk },
         })
         .onConflictDoNothing()
@@ -461,7 +464,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     const text = `${t.mergeCommit ? `Merged as ${t.mergeCommit.slice(0, 12)}, and it is live now` : "It is live now"}${marked ? ` (the CEO marked it live: ${marked})` : runners ? ", with the runners rebuilt" : ""}. These checks can only be made now: ${quoted}. Report pass or fail for each and move the ticket to done. If only the owner can check one, put a card in front of them (raise_decision with blocksTicketId): answering it records their answer as that check's pass or fail, so you can close the ticket once they have. If a check fails on the live work, report it as fail and move the ticket to done: Boss Man opens the follow-up ticket for it, assigned to you, so don't make one by hand.`;
     // DR-080: the ticket stays in Watching, where it counts toward no limit: the agent is woken to report what it can now
     // see, and records a watch for a check that needs a later event (BOS-1171 used to move it to In progress).
-    const watch = " For a check that needs a later event (a week of real use, a scheduled job), call set_ticket_state with state watching, watching_for (one line: what you wait to see) and watch_until (an end date; 14 days from now if you give none): the ticket stays in Watching and nothing alerts before that date. If you report nothing, Boss Man closes the check at the watch end as not observed, which is not a fail.";
+    const watch = " For a check that needs a later event (a week of real use, a scheduled job), call set_ticket_state with state watching, watching_for (one line: what you wait to see), either watch_trigger (an event Boss Man records that wakes you) or watch_outside (one line on what Boss Man cannot see), and watch_until (an end date; if you give none, 14 days after go-live, or 7 for an event): the ticket stays in Watching and nothing alerts before that date. If you report nothing, Boss Man closes the check at the watch end as not observed, which is not a fail.";
     return !!(await tellAgent({ ...t, systemState: "in_progress" }, text + watch, "after merge").catch(() => null));
   }
 
@@ -750,7 +753,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * to throw, or null when the failure is this branch's own (or the fault could not be raised): the caller sends it back as
    * before. A failure to judge never stops the send-back.
    */
-  async function holdForSharedFailure(ticketId: string, f: FailureKey & { source: FailureSource; jobId?: string }): Promise<ReviewHeldError | null> {
+  async function holdForSharedFailure(ticketId: string, f: FailureKey & { source: FailureSource; jobId?: string; signature?: string | null }): Promise<ReviewHeldError | null> {
     try {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return null;
