@@ -88,7 +88,7 @@ Every worker image can already run the full merge check: it carries the same bro
 - **A week on:** nothing, unless the Checks panel says "Out of date" after a real toolchain change; then press Redeploy on that worker's host.
 - **You away:** a worker that goes offline is dropped after a short grace period and merges carry on on the runner, as before.
 
-Two guards keep the image able to do this: a test (`apps/runner/test/addons.test.ts`) fails if the Dockerfile stops adding the browsers to a worker build or CI stops running the whole suite in it, and the `check-worker-image` CI job runs the project's typecheck and tests inside the built worker image with `BOSSMAN_REQUIRE_BROWSER=1`, so a missing browser fails instead of being skipped.
+Two guards keep the image able to do this: a test (`apps/runner/test/addons.test.ts`) fails if the Dockerfile stops adding the browsers to a worker build or CI stops running the whole suite in it, and the `check-worker-image` CI job runs the project's typecheck and tests inside the built worker image with `BOSSMAN_REQUIRE_BROWSER=1`, so a missing browser fails instead of being skipped. Since BOS-4826 that job runs as two parts on two GitHub machines, the server package on one and every other package on the other, because the whole suite no longer fitted one machine's time limit. A new package joins the second part by itself, and `apps/server/test/ci-worker-image-parts.test.ts` fails if the two parts stop covering every package. Each part writes a "test minutes by package" note on the run's page.
 
 ## CPU: how a worker stays within its share (BOS-3867)
 
