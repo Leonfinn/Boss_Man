@@ -444,6 +444,30 @@ out="$(pick)"
 broken_main; for c in "$C1" "$C2" "$C3"; do echo "$skipped" >"$S/fake/ci/$c"; done
 out="$(pick)"
 case "$out" in refuse=*"no real run of check found"*) ;; *) fail "with no real run of the tests the commit must be refused, got: $out" ;; esac
+# The nightly on the commit is still going and has already failed check: an older pass must not release it.
+broken_main; good "$C3"; echo '{"event":"schedule","status":"in_progress","jobs":{"changes":"success","check":"failure","web-browser":null}}' >>"$S/fake/ci/$C4"
+out="$(pick)"
+[ "$(field "$out" sha)" != "$C4" ] || fail "a commit whose nightly has already failed a test must not be released, got: $out"
+# The run before it is merely still going, and nothing failed: a skip that says what it waits for (a green run), not a refusal.
+waits() { # <label>
+  out="$(pick)"
+  case "$out" in skip=*"${C4:0:12}"*"the CI run of ${C3:0:12} is"*) ;; *) fail "$1: should skip and name the run it waits for, got: $out" ;; esac
+  [ "$(echo "$out" | wc -l)" = 1 ] || fail "$1: the skip is exactly one line, got: $out"
+}
+broken_main; echo '{"status":"in_progress"}' >"$S/fake/ci/$C3"
+waits "earlier run still going"
+# The same with a newer green commit whose docs are not checked: a missing docs check is not what holds the release.
+reset; echo '{"status":"in_progress"}' >"$S/fake/ci/$C2"; echo "$skipped" >"$S/fake/ci/$C3"; published "$C3"; good "$C4"; touch "$S/fake/uncovered/$C4"
+out="$(pick)"
+case "$out" in skip=*"${C3:0:12}"*"the CI run of ${C2:0:12} is"*) ;; *) fail "a newer unchecked commit must not turn the wait into a refusal, got: $out" ;; esac
+# The same with an older failure the unfinished run may clear, and with a failed nightly being re-run.
+broken_main; echo '{"status":"in_progress"}' >"$S/fake/ci/$C3"; echo "$broken" >"$S/fake/ci/$C2"; echo "$C1" >"$S/fake/target"
+waits "an older commit failed"
+broken_main; echo "$skipped" >"$S/fake/ci/$C3"; echo '{"event":"schedule","status":"queued","attempt":2,"jobs":{}}' >>"$S/fake/ci/$C3"
+waits "the failed nightly is being re-run"
+# Something else can go meanwhile: it goes.
+broken_main; echo '{"status":"in_progress"}' >"$S/fake/ci/$C3"; echo "$C1" >"$S/fake/target"
+[ "$(field "$(pick)" sha)" = "$C2" ] || fail "an older checked commit that passed should still go while a newer one waits"
 # GitHub's CI list can't be read: the run stops as an outage and never chooses an older commit.
 broken_main
 if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_CI_503=1 RETRY_PAUSE=0 RETRY_TRIES=2 \

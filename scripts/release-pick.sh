@@ -62,7 +62,8 @@ latest_beta() {
 }
 
 # BOS-4846: the rule is release-candidate.sh's, so the weekly pick, the docs-check record and the pressed Release can't
-# disagree. Exit 0 passed, 1 not passed (the reason in CI_WHY), 75 GitHub can't be read: only then is it asked again.
+# disagree. Returns 0 passed, 1 not passed, 3 not yet (nothing failed, a CI run is still going), the reason in CI_WHY. When
+# GitHub can't be read (75), and only then, it is asked again.
 CI_WHY=""
 ci_passed() {
   local rc=0 err="$RELEASE_CANDIDATE_CACHE/why"
@@ -70,12 +71,11 @@ ci_passed() {
   if [ "$rc" = 75 ]; then
     rc=0
     "$RETRY" --label "read main's CI results" -- "$CAND" ci "$1" >/dev/null 2>"$err" || rc=$?
-    [ "$rc" = 0 ] || [ "$rc" = 1 ] || cat "$err" >&2
+    case "$rc" in 0 | 1 | 3) ;; *) cat "$err" >&2 ;; esac
   fi
   CI_WHY="$(grep "^${1:0:12}: " "$err" | tail -n 1 | sed "s/^${1:0:12}: //")" || CI_WHY=""
   case "$rc" in
-    0) return 0 ;;
-    1) return 1 ;;
+    0 | 1 | 3) return "$rc" ;;
     *) die "could not read the CI runs of $1: $(tail -n 1 "$err")" ;;
   esac
 }
@@ -138,7 +138,7 @@ cmd_pick() {
   fi
   version="$core-beta.$((n + 1))"
 
-  local uncovered="" wf_old="" ci_bad="" ci_bad_why="" why list
+  local uncovered="" wf_old="" ci_bad="" ci_bad_why="" ci_bad_rc=0 why list rc
   # BOS-3203 (RCA-012 G3): main's commits back to the one the docs check names, not a fixed newest 30. The check is local
   # and comes first, so GitHub's API is asked about CI only for covered commits and until the newest green uncovered one
   # is known: a walk of hundreds of commits costs no more API calls than before.
@@ -152,13 +152,16 @@ cmd_pick() {
       if [ -z "$uncovered" ] && ci_passed "$sha"; then uncovered="$sha"; fi
       continue
     fi
-    if ! ci_passed "$sha"; then
+    rc=0; ci_passed "$sha" || rc=$?
+    # A commit that only waits for a CI run, but whose workflow files changed since, can't be released however that run ends:
+    # the workflow check below says so.
+    if [ "$rc" = 1 ] || { [ "$rc" = 3 ] && git diff --quiet "$sha" origin/main -- .github/workflows/; }; then
       say "${sha:0:12}: main CI has not passed on it: $CI_WHY"
-      # A commit with no finished green run is waited for, as before. One whose tests really failed (or never really ran) is
-      # a commit someone must act on, so the newest such commit is remembered for the refusal below.
+      # A commit with no finished green run is waited for, as before. The newest other one is remembered for the end of the
+      # walk: someone must act when its tests really failed (or never really ran), and it is waited for when nothing failed.
       case "$CI_WHY" in
         "no green CI run"*) ;;
-        *) [ -n "$ci_bad" ] || { ci_bad="$sha"; ci_bad_why="$CI_WHY"; } ;;
+        *) [ -n "$ci_bad" ] || { ci_bad="$sha"; ci_bad_why="$CI_WHY"; ci_bad_rc="$rc"; } ;;
       esac
       continue
     fi
@@ -192,9 +195,14 @@ cmd_pick() {
   fi
 
   # BOS-4846: a checked commit newer than the last beta failed its tests and nothing newer than that beta can go instead:
-  # refuse, so the run fails and people hear of it, rather than a quiet skip.
+  # refuse, so the run fails and people hear of it, rather than a quiet skip. When nothing failed and only a CI run is still
+  # going, nobody has to act: skip, and the next scheduled run (or the press) looks again.
   if [ -n "$ci_bad" ] && ! already_released "$ci_bad" "$prev" \
     && { [ -z "$chosen" ] || { [ "$REHEARSAL" != 1 ] && already_released "$chosen" "$prev"; }; }; then
+    if [ "$ci_bad_rc" = 3 ]; then
+      echo "skip=Weekly release skipped: ${ci_bad:0:12} has its docs checked, but $ci_bad_why The next scheduled run does that by itself."
+      return 0
+    fi
     echo "refuse=Weekly release refused: ${ci_bad:0:12} has its docs checked, but $ci_bad_why"
     return 0
   fi

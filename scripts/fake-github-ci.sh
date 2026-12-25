@@ -5,8 +5,8 @@
 #   FAKE=<folder> fake-github-ci.sh <path after /repos/<owner>/<repo>, with its query>
 #
 # $FAKE/ci/<sha> holds the CI runs of one commit, oldest first, one JSON object per line. What a line leaves out is filled
-# in: {} is a push run on main that passed with every job run. Fields: event, status, conclusion, branch,
-# jobs ({"<job>": "<conclusion>"}).
+# in: {} is a push run on main that passed with every job run. Fields: event, status, conclusion, branch, attempt (2 = a
+# re-run), jobs ({"<job>": "<conclusion>"}, null for a job that has not finished; an unfinished run lists its jobs so).
 # $FAKE/ci-error answers every call with the body GitHub gives for a repository the token can't see.
 # Every path asked for is added to $FAKE/calls.
 set -euo pipefail
@@ -27,9 +27,11 @@ runs="$(jq -n -c '
     | (.status // "completed") as $status
     | {id: (1000 + $n), head_sha: .sha, head_branch: (.branch // "main"), event: (.event // "push"), status: $status,
        conclusion: (if $status == "completed" then (.conclusion // "success") else null end),
+       run_attempt: (.attempt // 1),
        created_at: "2026-01-01T00:00:0\($nth)Z", html_url: "https://github.example/runs/\(1000 + $n)",
-       jobs: ((.jobs // {"changes": "success", "web-browser": "success", "check": "success", "images (amd64)": "success"})
-         | to_entries | map({name: .key, status: "completed", conclusion: .value}))})' "$FAKE"/ci/* /dev/null)"
+       jobs: ((.jobs // ({"changes": "success", "web-browser": "success", "check": "success", "images (amd64)": "success"}
+           | if $status == "completed" then . else map_values(null) end))
+         | to_entries | map({name: .key, status: (if .value then "completed" else "queued" end), conclusion: .value}))})' "$FAKE"/ci/* /dev/null)"
 
 case "$path" in
   /actions/workflows/ci.yml/runs\?*)

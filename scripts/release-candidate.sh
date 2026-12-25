@@ -9,7 +9,7 @@
 #   1. a green push CI run for the commit (the repository's CI workflow, ci.yml by default), in which every job's newest real
 #      run, on that commit or before it on main, passed (BOS-4846: a push skips the jobs it does not touch, and GitHub calls
 #      such a run a success). Push, nightly and by-hand runs on main count, pull requests never. An earlier push run that is
-#      still going, or that ended before its tests ran, means no;
+#      still going, any run being re-run, and one that ended before its tests ran, mean no;
 #   2. every published image for linux/amd64 AND linux/arm64 (PUBLISH_IMAGES, the same list publish.yml builds);
 #   3. the commit's .github/workflows/ files equal main's (GitHub refuses a Release from a commit whose workflow files
 #      differ, HTTP 403).
@@ -22,8 +22,9 @@
 #                                              when it passes all three; exit 1 with the plain reason when it fails any. This
 #                                              is what the docs-record gate (scripts/docs-record-gate.sh) runs on a branch.
 #   release-candidate.sh ci <sha>              rule 1 alone: the weekly pick (release-pick.sh) and the pressed Release run it.
-#                                              Exit 0 passed; 1 refused, naming each job, commit and run on stderr; 75 GitHub
-#                                              or main's history could not be read.
+#                                              Exit 0 passed; 1 refused, naming each job, commit and run on stderr; 3 not yet:
+#                                              nothing failed, but a CI run still going has to answer first; 75 GitHub or main's
+#                                              history could not be read.
 #
 # Settings are read from the environment, never a repo file (so it works for any repo and any host):
 #   GITHUB_REPOSITORY       owner/repo (also what GitHub's own context gives)
@@ -91,7 +92,7 @@ api() {
 }
 
 # A list of CI runs, kept in $CACHE/<name>: line 1 is "#<runs GitHub sent>", then one tab-separated line per run that counts:
-# id, commit, event, status, conclusion, created, link. Only push, scheduled and by-hand runs on main count: a pull request
+# id, commit, event, status, conclusion, created, link, attempt (2 or more = a re-run). Only push, scheduled and by-hand runs on main count: a pull request
 # from a fork whose branch is called main is listed as branch main too. "-" stands for an empty field.
 runs_file() { # <name> <query>
   local f="$CACHE/$1" body
@@ -103,7 +104,7 @@ runs_file() { # <name> <query>
     if (.workflow_runs | type) != "array" then error("no workflow_runs") else . end
     | "#\(.workflow_runs | length)", (.workflow_runs[]
       | select(.head_branch == "main" and (.event | IN("push", "schedule", "workflow_dispatch")))
-      | [.id, .head_sha, .event, .status, .conclusion // "-", .created_at // "-", .html_url // "-"] | @tsv)' >"$f.part"; then
+      | [.id, .head_sha, .event, .status, .conclusion // "-", .created_at // "-", .html_url // "-", .run_attempt // 1] | @tsv)' >"$f.part"; then
     rm -f "$f.part"
     echo "could not read the CI runs from GitHub (its answer holds no list of runs)" >&2
     return 1
@@ -111,7 +112,7 @@ runs_file() { # <name> <query>
   mv "$f.part" "$f"
 }
 
-# The jobs of one finished run, kept in $CACHE/jobs-<id>: "<group><tab><job><tab><conclusion>" per job, skipped ones too.
+# The jobs of one run (its newest attempt; "no result" while a job has not finished), kept in $CACHE/jobs-<id>: "<group><tab><job><tab><conclusion>" per job, skipped ones too.
 # A group is the name before " (": the parts of a matrix job, a job split into numbered parts, and the image join are one.
 jobs_file() { # <run id>
   local f="$CACHE/jobs-$1" body
@@ -133,29 +134,43 @@ join_with() { # <separator> <word>...
   printf '%s' "$out"
 }
 
+# The parts of a job group that ended in anything but a pass, as one reason; nothing when there are none.
+bad_parts() { # <run id> <group> <commit> <link> [a conclusion to leave out too]
+  awk -F'\t' -v g="$2" -v at="$3" -v url="$4" -v but="${5:-}" '
+    $1 == g && $3 != "skipped" && $3 != "success" && $3 != but { printf "%s%s ended in %s on %s (%s)", sep, $2, $3, at, url; sep = "; " }' "$CACHE/jobs-$1"
+}
+
 # One run's answer for the job groups in OPEN (those with no real run found yet). A group that really ran leaves OPEN, and
-# a part that did not pass adds a reason to BAD. Returns 1 only when GitHub can't be read.
-judge_run() { # <id> <sha> <event> <status> <conclusion> <created> <link>
-  local id="$1" at="${2:0:12}" event="$3" status="$4" conclusion="$5" url="$7" g left=() ran bad succeeded
+# a part that did not pass adds a reason to BAD. A run whose answer is still to come adds a reason to WAIT and ends the walk:
+# an older pass must not stand in for it. Returns 1 only when GitHub can't be read.
+judge_run() { # <id> <sha> <event> <status> <conclusion> <created> <link> <attempt>
+  local id="$1" at="${2:0:12}" event="$3" status="$4" conclusion="$5" url="$7" attempt="$8" g left=() ran bad succeeded doing
+  jobs_file "$id" || return 1
   if [ "$status" != completed ]; then
-    # A push run still going may yet fail a job it owes, and a commit that skips everything finishes long before it. A
-    # nightly or by-hand run is extra, so an unfinished one is left out.
-    [ "$event" = push ] || return 0
-    BAD+=("the CI run of $at is still going, so there is no result yet for $(join_with ', ' "${OPEN[@]}") ($url)")
+    # A job that has already failed counts at once, whatever the rest of the run does.
+    for g in "${OPEN[@]}"; do
+      bad="$(bad_parts "$id" "$g" "$at" "$url" "no result")"
+      if [ -n "$bad" ]; then BAD+=("$bad"); else left+=("$g"); fi
+    done
+    OPEN=("${left[@]}")
+    # A push run may yet fail a job it owes, and a commit that skips everything finishes long before it. A re-run replaces a
+    # result GitHub no longer lists here, most often a failure. A first nightly or by-hand run is extra: the runs before it
+    # still answer for what it has not failed.
+    if [ "$attempt" -gt 1 ]; then doing="being re-run"; elif [ "$event" = push ]; then doing="still going"; else return 0; fi
+    [ "${#OPEN[@]}" = 0 ] || WAIT+=("the CI run of $at is $doing, so there is no result yet for $(join_with ', ' "${OPEN[@]}") ($url)")
     OPEN=()
     return 0
   fi
-  jobs_file "$id" || return 1
   for g in "${OPEN[@]}"; do
     ran="$(awk -F'\t' -v g="$g" '$1 == g && $3 != "skipped" { n++ } END { print n + 0 }' "$CACHE/jobs-$id")"
     if [ "$ran" = 0 ]; then left+=("$g"); continue; fi
-    bad="$(awk -F'\t' -v g="$g" -v at="$at" -v url="$url" '
-      $1 == g && $3 != "skipped" && $3 != "success" { printf "%s%s ended in %s on %s (%s)", sep, $2, $3, at, url; sep = "; " }' "$CACHE/jobs-$id")"
+    bad="$(bad_parts "$id" "$g" "$at" "$url")"
     [ -z "$bad" ] || BAD+=("$bad")
   done
   OPEN=("${left[@]}")
-  # A push run that stopped before its tests started lists them as skipped, or not at all. They were owed, not left out.
-  if [ "${#OPEN[@]}" -gt 0 ] && [ "$event" = push ]; then
+  # A push run that stopped before its tests started lists them as skipped, or not at all. They were owed, not left out. So
+  # were those of a re-run: it hides the result it was started to replace.
+  if [ "${#OPEN[@]}" -gt 0 ] && { [ "$event" = push ] || [ "$attempt" -gt 1 ]; }; then
     succeeded="$(awk -F'\t' '$3 == "success" { ok++ } $3 != "success" && $3 != "skipped" { bad++ } END { print (ok ? "some" : "none") (bad ? "" : " and nothing failed") }' "$CACHE/jobs-$id")"
     case "$conclusion/$succeeded" in
       success/some*) ;;
@@ -190,11 +205,11 @@ history_file() { # <full sha>
 # itself or before it on main, passed. CI on main skips the jobs a push does not touch, and GitHub calls a run with skipped
 # jobs a success: b79a6b5f (25 Dec 2026) "succeeded" with every test skipped, right after a68a6a42 had failed them.
 # The jobs are those GitHub lists for the commit's own run, so a new, split or renamed job needs no change here.
-# Prints nothing and returns 0 when it passes; the reason and 1 when it does not; "could not read ..." and 75 when GitHub or
-# main's history can't be read.
+# Prints nothing and returns 0 when it passes; the reason and 1 when it does not; the reason and 3 when nothing failed and a
+# CI run that is still going has yet to answer; "could not read ..." and 75 when GitHub or main's history can't be read.
 ci_reason() {
-  local sha own green id at event status conclusion created url
-  local OPEN=() BAD=()
+  local sha own green id at event status conclusion created url attempt
+  local OPEN=() BAD=() WAIT=()
   sha="$(git rev-parse --verify -q "$1^{commit}")" || sha="$1"
   own="$CACHE/own-$sha"
   if ! runs_file "own-$sha" "head_sha=$sha&branch=main&per_page=100"; then echo "could not read the CI runs"; return 75; fi
@@ -208,23 +223,24 @@ ci_reason() {
     return 75
   fi
   # The commit's own runs first: its nightly may have run what its push skipped.
-  while IFS=$'\t' read -r id at event status conclusion created url; do
+  while IFS=$'\t' read -r id at event status conclusion created url attempt; do
     [ "${#OPEN[@]}" -gt 0 ] || break
-    judge_run "$id" "$at" "$event" "$status" "$conclusion" "$created" "$url" || { echo "could not read the CI runs"; return 75; }
+    judge_run "$id" "$at" "$event" "$status" "$conclusion" "$created" "$url" "$attempt" || { echo "could not read the CI runs"; return 75; }
   done < <(grep -v '^#' "$own" | sort -t $'\t' -k6,6r)
   if [ "${#OPEN[@]}" -gt 0 ]; then
     if ! history_file "$sha"; then echo "could not read the CI runs"; return 75; fi
-    while IFS=$'\t' read -r _ id at event status conclusion created url; do
+    while IFS=$'\t' read -r _ id at event status conclusion created url attempt; do
       [ "${#OPEN[@]}" -gt 0 ] || break
-      judge_run "$id" "$at" "$event" "$status" "$conclusion" "$created" "$url" || { echo "could not read the CI runs"; return 75; }
+      judge_run "$id" "$at" "$event" "$status" "$conclusion" "$created" "$url" "$attempt" || { echo "could not read the CI runs"; return 75; }
     done <"$CACHE/before-$sha"
     for id in "${OPEN[@]}"; do
       BAD+=("no real run of $id found in the $(wc -l <"$CACHE/before-$sha") CI runs on main before it")
     done
   fi
-  [ "${#BAD[@]}" -gt 0 ] || return 0
-  echo "not every CI job has a real pass on it or before it: $(join_with '; ' "${BAD[@]}")"
-  return 1
+  [ "$((${#BAD[@]} + ${#WAIT[@]}))" -gt 0 ] || return 0
+  echo "not every CI job has a real pass on it or before it: $(join_with '; ' "${BAD[@]}" "${WAIT[@]}")"
+  [ "${#BAD[@]}" = 0 ] || return 1
+  return 3
 }
 
 # Rule 2: every image there for both architectures, as a digest per image. Prints nothing when it passes.
@@ -392,6 +408,7 @@ cmd_ci() {
   why="$(ci_reason "$sha")" || rc=$?
   case "$rc" in
     0) echo "${sha:0:12}: every CI job's newest real run passed"; return 0 ;;
+    3) echo "${sha:0:12}: $why. Nothing has failed: try again when that CI run has finished." >&2 ;;
     75) echo "${sha:0:12}: $why, so whether its tests passed is unknown" >&2 ;;
     *) echo "${sha:0:12}: $why. Wait for or re-run that CI run on GitHub, or release a later main commit whose jobs have all passed." >&2 ;;
   esac

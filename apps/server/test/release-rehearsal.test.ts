@@ -335,7 +335,7 @@ describe("a pressed Release on a commit whose CI run skipped its tests", () => {
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   const skipped = '{"jobs":{"changes":"success","check":"skipped"}}';
 
-  function press(earlier: string) {
+  function press(earlier: string, own = skipped) {
     const dir = sandbox({
       "bin/curl": ["cat > /dev/null", 'url="${@: -1}"', 'exec "$HOME/scripts/fake-github-ci.sh" "${url#*/repos/acme/boss-man}"'],
       "bin/docker": ['echo "$*" >> "$HOME/docker-calls"', 'echo "ERROR: not found" >&2', "exit 1"],
@@ -350,7 +350,7 @@ describe("a pressed Release on a commit whose CI run skipped its tests", () => {
     git("update-ref", "refs/remotes/origin/main", sha);
     mkdirSync(join(dir, "ci"));
     writeFileSync(join(dir, "ci", before), `${earlier}\n`);
-    writeFileSync(join(dir, "ci", sha), `${skipped}\n`);
+    writeFileSync(join(dir, "ci", sha), `${own}\n`);
     const r = runStep(dir, "Pick the commit to release", {
       VERSION: "0.1.0-beta.9",
       COMMIT_INPUT: sha,
@@ -382,6 +382,24 @@ describe("a pressed Release on a commit whose CI run skipped its tests", () => {
     const r = press('{"jobs":{"changes":"success","check":"success"}}');
     expect(r.status, r.out).toBe(0);
     expect(r.githubOutput).toContain(`sha=${r.sha}\n`);
+  });
+
+  // The advice comes last, so a cut meant for short reasons would drop it and leave only the list of failures.
+  it("keeps what to do next on the run page however many jobs failed", { timeout: 60_000 }, () => {
+    const names = Array.from({ length: 12 }, (_, i) => `test-job-${i}`);
+    const jobs = (conclusion: string) => JSON.stringify({ jobs: { changes: "success", ...Object.fromEntries(names.map((n) => [n, conclusion])) } });
+    const pressed = press(jobs("failure"), jobs("skipped"));
+    expect(pressed.status, pressed.out).toBe(1);
+    const reason = /::error title=Release blocked by main's test results::(.*)/.exec(pressed.out)![1]!.trim();
+    for (const n of names) expect(reason).toContain(`${n} ended in failure`);
+    expect(reason).toMatch(/release a later main commit whose jobs have all passed\.$/);
+
+    for (const [REHEARSAL, status, title] of [["0", 1, "::error title=Release refused::"], ["1", 0, "::warning title=Release rehearsal not run: nothing can be released yet::"]] as const) {
+      const dir = sandbox({ "scripts/release-pick.sh": [`echo "refuse=Weekly release refused: ${reason}"`] });
+      const weekly = runStep(dir, "Pick the commit and the version", { REHEARSAL, GITHUB_EVENT_NAME: "schedule" });
+      expect(weekly.status, weekly.out).toBe(status);
+      expect(weekly.out).toContain(`${title}Weekly release refused: ${reason}`);
+    }
   });
 
   it("may read main's CI runs", () => {

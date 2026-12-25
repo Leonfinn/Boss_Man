@@ -270,8 +270,9 @@ jobs:
           # BOS-2666: green commits but no recorded docs check is a refusal, not a quiet skip: the run fails, so Boss Man's
           # main-CI watcher tells the CEO. Nothing has been tagged or released at this point.
           refuse="$(printf '%s\n' "$out" | sed -n 's/^refuse=//p' | head -n 1)"
+          # 3000 (GitHub shows about 4,000): the reason names every failed CI job and says last what to do (BOS-4846).
           if [ -n "$refuse" ] && [ "$REHEARSAL" != 1 ]; then
-            echo "::error title=Release refused::$(printf '%s' "$refuse" | tr '\n' ' ' | cut -c1-400)"
+            echo "::error title=Release refused::$(printf '%s' "$refuse" | tr '\n' ' ' | cut -c1-3000)"
             exit 1
           fi
           skip="$(printf '%s\n' "$out" | sed -n 's/^skip=//p')"
@@ -287,7 +288,7 @@ jobs:
             # BOS-4148: with nothing to rehearse (a workflow change just pushed has no images yet) the run ends green and
             # says so: not a pass, as there is no PASSED line, and not a fault. The watcher takes it as neither.
             if [ "$REHEARSAL" = 1 ]; then
-              echo "::warning title=Release rehearsal not run: nothing can be released yet::$(printf '%s' "$skip" | tr '\n' ' ' | cut -c1-400)"
+              echo "::warning title=Release rehearsal not run: nothing can be released yet::$(printf '%s' "$skip" | tr '\n' ' ' | cut -c1-3000)"
             else
               echo "::notice title=Weekly release skipped::$skip"
             fi
@@ -344,7 +345,7 @@ jobs:
           # BOS-4846: GitHub calls a CI run that skipped its test jobs a success, so each job's newest real run on this commit
           # or before it on main must have passed: the rule the weekly run uses. Also when GitHub can't be read: refuse.
           if ! scripts/release-candidate.sh ci "$SHA" 2> "$RUNNER_TEMP/err"; then
-            echo "::error title=Release blocked by main's test results::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600)"; exit 1
+            echo "::error title=Release blocked by main's test results::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-3000)"; exit 1
           fi
           echo "Releasing commit $SHA"
           {

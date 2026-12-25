@@ -207,10 +207,10 @@ printf '%s' "$why" | grep -q "images missing (no boss-man-launcher image)" || fa
 # main skips the jobs a push does not touch, and GitHub calls a run with skipped jobs a success. C4 is such a commit.
 SKIPPED='{"jobs":{"changes":"success","check":"skipped","web-browser":"skipped","images (${{ matrix.arch }})":"skipped"}}'
 runs_of() { local sha="$1"; shift; printf '%s\n' "$@" >"$S/fake/ci/$sha"; } # one JSON line per run, oldest first
-refused() { # <label> <words the reason must hold>...
+refused() { # <label> <words the reason must hold>... ; CODE=3 when nothing failed and the result is only not in yet
   local label="$1" rc=0 why out word; shift
   out="$(run ci "$C4")" || rc=$?
-  [ "$rc" = 1 ] || fail "$label: ci should refuse C4 with exit 1, got $rc: $out $(cat "$S/err")"
+  [ "$rc" = "${CODE:-1}" ] || fail "$label: ci should refuse C4 with exit ${CODE:-1}, got $rc: $out $(cat "$S/err")"
   why="$(cat "$S/err")"
   for word in "$@"; do printf '%s' "$why" | grep -qF -- "$word" || fail "$label: the reason should say '$word', got: $why"; done
   ! printf '%s' "$why" | grep -q "could not read" || fail "$label: a refusal must not read as 'could not read' (the docs gate would skip it): $why"
@@ -269,7 +269,12 @@ refused "one part of a split job failed" "check (2) ended in failure on ${C3:0:1
 # 9e. The run before it is still going, or ended before its tests ran: there is no answer yet, so no.
 reset_fake; good "$C2"; runs_of "$C4" "$SKIPPED"
 runs_of "$C3" '{"status":"in_progress"}'
-refused "earlier run still going" "the CI run of ${C3:0:12} is still going" "check"
+CODE=3 refused "earlier run still going" "the CI run of ${C3:0:12} is still going" "check"
+runs_of "$C3" '{"status":"queued","jobs":{}}'
+CODE=3 refused "earlier run queued" "the CI run of ${C3:0:12} is still going"
+# One of its jobs has already failed: that is a refusal, not a wait.
+runs_of "$C3" '{"status":"in_progress","jobs":{"changes":"success","check":"failure","web-browser":null}}'
+refused "earlier run going, a job failed" "check ended in failure on ${C3:0:12}"
 runs_of "$C3" '{"conclusion":"cancelled","jobs":{}}'
 refused "earlier run cancelled at once" "the CI run of ${C3:0:12} ended in cancelled before"
 runs_of "$C3" '{"conclusion":"cancelled","jobs":{"changes":"success","check":"skipped","web-browser":"skipped","images (${{ matrix.arch }})":"skipped"}}'
@@ -277,7 +282,7 @@ refused "earlier run cancelled before its tests" "the CI run of ${C3:0:12} ended
 runs_of "$C3" '{"conclusion":"cancelled","jobs":{"changes":"success","check":"cancelled","web-browser":"success","images (amd64)":"success"}}'
 refused "earlier test cancelled" "check ended in cancelled on ${C3:0:12}"
 
-# 9f. The nightly and by-hand runs on main count. An unfinished one is ignored: the push runs below it still answer.
+# 9f. The nightly and by-hand runs on main count. One still going is extra: with no failure in it, the runs below it answer.
 reset_fake; runs_of "$C4" "$SKIPPED"; runs_of "$C2" '{"conclusion":"failure","jobs":{"changes":"success","check":"failure","web-browser":"success","images (amd64)":"success"}}'
 runs_of "$C3" "$SKIPPED" '{"event":"schedule","jobs":{"changes":"success","check":"success","web-browser":"success"}}'
 accepted "a nightly after the failure passed"
@@ -285,6 +290,26 @@ runs_of "$C3" "$SKIPPED" '{"event":"workflow_dispatch","status":"in_progress"}'
 refused "an unfinished by-hand run" "check ended in failure on ${C2:0:12}"
 runs_of "$C4" "$SKIPPED" '{"event":"schedule","conclusion":"failure","jobs":{"changes":"success","check":"failure","web-browser":"success","images (amd64)":"success"}}'
 refused "the nightly on the commit itself failed" "check ended in failure on ${C4:0:12}"
+# An older pass must not stand in for a nightly that has already failed a job, or whose failure is being re-run (the re-run
+# has no results of its own yet, and the refusal tells people to press it).
+for at in "$C4" "$C3"; do
+  nightly() { reset_fake; good "$C2"; for c in "$C3" "$C4"; do runs_of "$c" "$SKIPPED"; done; runs_of "$at" "$SKIPPED" "$1"; }
+  nightly '{"event":"schedule","status":"in_progress"}'
+  accepted "a first nightly still going, nothing failed"
+  nightly '{"event":"schedule","status":"in_progress","jobs":{"changes":"success","check":"failure","web-browser":null,"images (${{ matrix.arch }})":"skipped"}}'
+  refused "a nightly still going, a job already failed" "check ended in failure on ${at:0:12}"
+  nightly '{"event":"schedule","status":"queued","attempt":2,"jobs":{}}'
+  CODE=3 refused "a nightly being re-run, no jobs listed yet" "the CI run of ${at:0:12} is being re-run" "check"
+  nightly '{"event":"workflow_dispatch","status":"in_progress","attempt":3}'
+  CODE=3 refused "a by-hand run being re-run" "the CI run of ${at:0:12} is being re-run"
+  nightly '{"event":"schedule","status":"in_progress","attempt":2,"jobs":{"changes":"success","check":"failure","web-browser":null}}'
+  refused "a re-run that failed again" "check ended in failure on ${at:0:12}"
+  # A re-run stopped before its tests started hides the first failure just the same.
+  nightly '{"event":"schedule","conclusion":"cancelled","attempt":2,"jobs":{"changes":"cancelled"}}'
+  refused "a re-run cancelled before its tests" "the CI run of ${at:0:12} ended in cancelled before"
+  nightly '{"event":"schedule","attempt":2,"jobs":{"changes":"success","check":"success","web-browser":"success","images (${{ matrix.arch }})":"skipped"}}'
+  accepted "a re-run that passed"
+done
 
 # 9g. A pull request's run never counts: a fork's branch can be called main too. Nor does a run on another branch.
 reset_fake; good "$C2"; runs_of "$C4" "$SKIPPED"
