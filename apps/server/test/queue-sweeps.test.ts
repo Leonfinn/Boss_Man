@@ -1135,6 +1135,19 @@ describe("stalled runs (R32)", () => {
     await ctx.scheduler.tick();
     expect(await live(ctx.worker.id)).toEqual([]);
     expect(await live(designer.id)).toEqual([]);
+
+    // BOS-4788: the card is answered, then another agent's run never starts on the same boot: a new card names it.
+    expect((await ctx.req("POST", `/api/decisions/${cards[0]!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    const writer = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Writer" })).json() as { id: string };
+    await ctx.ticket({ title: "Help page", assigneeAgentId: writer.id });
+    for (let round = 1; round <= 3; round++) {
+      await ctx.scheduler.tick();
+      ctx.advance(3 * 60_000);
+      await ctx.sweep();
+    }
+    const open = (await card()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain('Writer on "Help page"');
   });
 
   it("a 'runner offline' launch failure raises no card, and the wake still starts once the runner is back", async () => {
