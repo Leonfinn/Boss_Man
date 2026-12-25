@@ -25,18 +25,19 @@
 //  - BOS-3663: either way B gets one line, "No longer held before review" only when nothing else holds it; otherwise
 //    "Still held" naming what does (another same-files hold, a waits-on link, a card, a date).
 //  - BOS-4383: every link records its origin ("overlap_hold", "remerge_hold" or "manual"). A hold cleanup removes only
-//    the links the hold made; a hand-made link, or an older one with no origin recorded, is kept.
+//    the links the hold made; a hand-made link, or an older one that no hold record can claim, is kept. Links written
+//    before the column (null) are attributed from their hold record by migration 0263 and a repeatable sweep step, so an
+//    older server's links during a blue/green swap are stamped before any release reads or removes them.
 //
 // Which links this made is read from the database, never memory: each hold writes an activity row (kind
 // "overlap_hold", detail { blockerIds, files }) and the link's origin column. Nothing here changes assignment or how
 // approvals reset on a new head.
 import { and, count, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { githubCiMode, ticketRef, usesGithubCi } from "@boss-man/shared";
+import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, companies, decisions, projects, reviewHoldWaits, settings, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
+import { activity, companies, decisions, reviewHoldWaits, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets, type BranchOverlap } from "./branch-overlaps.js";
-import { activeCiPause } from "./ci-token-pause.js";
 import { closeWaits } from "./event-waits.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
 import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
@@ -112,8 +113,6 @@ export const heldStateNote = (behind: string, file?: string) =>
 
 const isUrgent = (t: { urgent: boolean | null; fixesLive: string | null }) => !!t.urgent || !!t.fixesLive?.trim();
 
-const WAIT_FOR_CI_KEY = "wait_for_ci";
-
 /** Blocker IDs from clash-remerge yield links (remerge-pending.ts, BOS-3889): bounded to 4h, not an indefinite block. */
 async function remergeYieldBlockers(db: Db, ticketId: string): Promise<Set<string>> {
   const rows = await db
@@ -187,12 +186,8 @@ export async function aheadBlockedReason(db: Db, ticketId: string, now: Date = n
     }
   }
 
-  const [waitCi] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, WAIT_FOR_CI_KEY));
-  if (waitCi?.value !== false) {
-    const [proj] = await db.select({ githubCi: projects.githubCi }).from(projects).where(eq(projects.id, t.projectId));
-    if (usesGithubCi(githubCiMode(proj?.githubCi)) && (await activeCiPause(db, t.companyId, now))) return "GitHub CI is paused";
-  }
-
+  // A company-wide GitHub CI pause holds every merge, so it does not make one ticket ahead "blocked" while another can
+  // move: releasing same-files holds on it would open reviews for tickets that still cannot merge (BOS-4383 review).
   if (t.blockedUntil && t.blockedUntil.getTime() > now.getTime()) return "is blocked until a later time";
 
   return null;
@@ -203,11 +198,13 @@ export async function aheadBlockedReason(db: Db, ticketId: string, now: Date = n
  * names each ticket and why it is blocked; `still` names what holds this ticket after that. "No longer held" is said
  * only when `still` is empty.
  */
-export function overlapBlockedAheadNote(blocked: Array<{ name: string; why: string }>, still: string[]): string {
+export function overlapBlockedAheadNote(blocked: Array<{ name: string; why: string }>, still: string[], left: string[] = []): string {
   const one = blocked.length === 1;
   const uniqueReasons = [...new Set(blocked.map((b) => b.why))];
   const whyText = uniqueReasons.length === 1 ? uniqueReasons[0]! : blocked.map((b) => `${b.name} (${b.why})`).join("; ");
-  const lifted = `${list(blocked.map((b) => b.name))} ${one ? "is itself" : "are themselves"} blocked (${whyText})`;
+  const blockedPart = blocked.length ? `${list(blocked.map((b) => b.name))} ${one ? "is itself" : "are themselves"} blocked (${whyText})` : "";
+  const leftPart = left.length ? `${list(left)} left the merge line without merging` : "";
+  const lifted = [leftPart, blockedPart].filter(Boolean).join(", and ");
   if (!still.length) return `No longer held before review: ${lifted}, so this ticket is released (it may need one merge of main later).`;
   return stillHeldNote(lifted, still);
 }
@@ -265,6 +262,8 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
       return { ...none, tested: "unavailable" };
     }
     await recordClashes(db, t, answer, now());
+    // BOS-4383: stamp any link an old server wrote without an origin before this hold cleans links up.
+    await attributeLegacyHoldLinks(db, t.id);
     const clashOf = new Map(answer.clashes.map((c) => [c.ticketId, c.files]));
     // A ticket ahead the answer says nothing about (approved since it was asked for) is no better known than an unreadable one.
     const unreadable = inLine.map((a) => a.ticketId).filter((id) => !clashOf.has(id) && !answer.clean.includes(id));
@@ -454,7 +453,8 @@ export async function overlapHoldBlockers(db: Db, ticketId: string): Promise<Set
 
 /**
  * BOS-4383: the blockers of this ticket's same-files hold that still have a link the hold itself made (origin overlap_hold).
- * An old record with no maker recorded, or a link a person took over (origin manual), is not the hold's own.
+ * A link with no maker recorded (null) that a hold record names is still the hold's own: an update must not read a live
+ * hold as lifted before the backfill/attribution stamps it. A link a person took over (origin manual) is not the hold's own.
  */
 async function ownedHoldBlockers(db: Db, ticketId: string): Promise<Set<string>> {
   const blockers = await overlapHoldBlockers(db, ticketId);
@@ -462,8 +462,47 @@ async function ownedHoldBlockers(db: Db, ticketId: string): Promise<Set<string>>
   const rows = await db
     .select({ blockerId: ticketDependencies.blockerTicketId })
     .from(ticketDependencies)
-    .where(and(eq(ticketDependencies.blockedTicketId, ticketId), inArray(ticketDependencies.blockerTicketId, [...blockers]), eq(ticketDependencies.origin, LINK_ORIGIN_OVERLAP_HOLD)));
+    .where(and(eq(ticketDependencies.blockedTicketId, ticketId), inArray(ticketDependencies.blockerTicketId, [...blockers]), or(eq(ticketDependencies.origin, LINK_ORIGIN_OVERLAP_HOLD), isNull(ticketDependencies.origin))));
   return new Set(rows.flatMap((r) => (r.blockerId ? [r.blockerId] : [])));
+}
+
+/**
+ * BOS-4383: stamp origins on links an older server wrote before the origin column (null) when a hold's own activity row
+ * names the pair. The migration does this once at upgrade; this repeatable step covers an old colour still writing null
+ * links during a blue/green swap. A pair with a later hand-made dependency row is left null (maker unknown: kept).
+ * A remerge yield row (remerge=true) is remerge_hold; every other hold row is overlap_hold.
+ */
+export async function attributeLegacyHoldLinks(db: Db, ticketId?: string): Promise<void> {
+  await db.execute(sql`
+    UPDATE "ticket_dependencies" AS d
+    SET "origin" = CASE
+      WHEN EXISTS (
+        SELECT 1 FROM "activity" AS a
+        WHERE a."ticket_id" = d."blocked_ticket_id"
+          AND a."kind" = 'overlap_hold'
+          AND a."detail"->'blockerIds' @> jsonb_build_array(d."blocker_ticket_id"::text)
+          AND a."detail"->>'remerge' = 'true'
+      ) THEN 'remerge_hold'
+      ELSE 'overlap_hold'
+    END
+    WHERE d."origin" IS NULL
+      AND d."blocker_ticket_id" IS NOT NULL
+      ${ticketId ? sql`AND d."blocked_ticket_id" = ${ticketId}::uuid` : sql``}
+      AND EXISTS (
+        SELECT 1 FROM "activity" AS a
+        WHERE a."ticket_id" = d."blocked_ticket_id"
+          AND a."kind" = 'overlap_hold'
+          AND a."detail"->'blockerIds' @> jsonb_build_array(d."blocker_ticket_id"::text)
+          AND NOT EXISTS (
+            SELECT 1 FROM "activity" AS h
+            WHERE h."ticket_id" = d."blocked_ticket_id"
+              AND h."kind" = 'dependency'
+              AND h."at" > a."at"
+              AND (h."summary" LIKE 'Now waits on ticket ' || d."blocker_ticket_id"::text || ' %'
+                   OR h."summary" LIKE 'Waits on ticket ' || d."blocker_ticket_id"::text || ' %')
+          )
+      )
+  `);
 }
 
 /**
@@ -475,11 +514,12 @@ export async function heldBeforeReviewBy(db: Db, ticketId: string): Promise<Arra
   const overlap = await overlapHoldBlockers(db, ticketId);
   if (!overlap.size) return [];
   // Two reads, not a join: the move-rules ratchet (DR-061) allows no new dependency→blocker joins; "finished" is still
-  // decided by the canonical linkFinished below. BOS-4383: only a link the hold made itself keeps the reviews shut.
+  // decided by the canonical linkFinished below. BOS-4383: only a link the hold made itself keeps the reviews shut; a null
+  // origin named by its hold record counts as its own until attributed, so an upgrade never releases a live hold.
   const deps = await db
     .select({ blockerId: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
     .from(ticketDependencies)
-    .where(and(eq(ticketDependencies.blockedTicketId, ticketId), inArray(ticketDependencies.blockerTicketId, [...overlap]), eq(ticketDependencies.origin, LINK_ORIGIN_OVERLAP_HOLD)));
+    .where(and(eq(ticketDependencies.blockedTicketId, ticketId), inArray(ticketDependencies.blockerTicketId, [...overlap]), or(eq(ticketDependencies.origin, LINK_ORIGIN_OVERLAP_HOLD), isNull(ticketDependencies.origin))));
   if (!deps.length) return [];
   const blockers = await db
     .select({ id: tickets.id, number: tickets.number, title: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt })
@@ -698,9 +738,11 @@ export async function settleHeldBeforeReview(db: Db, release: (ticketId: string)
  * review), or whose blocker is itself blocked (BOS-4383: an open waits-on link, a merge-stopping card, a merge stopped
  * for an outside cause), no longer holds anything back: the hold's own link is removed and the held ticket released
  * with a note saying why. BOS-4383: only a link the hold made itself is removed; a link someone chose, or one with no
- * maker recorded, is kept. Returns how many links were removed.
+ * maker recorded that no hold record claims, is kept. Returns how many links were removed.
  */
 export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string) => Promise<unknown>, now: () => Date = () => new Date(), o: ReleaseWait = {}): Promise<number> {
+  // BOS-4383: an old colour can still write a live hold's link without an origin during a swap: stamp it before releasing.
+  await attributeLegacyHoldLinks(db);
   const rows = await db
     .selectDistinct({ ticketId: tickets.id, companyId: tickets.companyId })
     .from(activity)
@@ -750,7 +792,8 @@ export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string
     const still = await stillHeldBy(db, r.ticketId, c?.prefix ?? null, at);
     if (blocked.length) {
       const blockedList = blocked.map((b) => ({ name: ticketRef(c?.prefix, b.number) ?? `"${b.title}"`, why: b.why }));
-      await post(db, r.companyId, r.ticketId, overlapBlockedAheadNote(blockedList, still), at);
+      const leftNames = left.map((g) => ticketRef(c?.prefix, g.number) ?? `"${g.title}"`);
+      await post(db, r.companyId, r.ticketId, overlapBlockedAheadNote(blockedList, still, leftNames), at);
     } else {
       const names = left.map((g) => ticketRef(c?.prefix, g.number) ?? `"${g.title}"`);
       await post(db, r.companyId, r.ticketId, overlapLeftNote(names, still), at);

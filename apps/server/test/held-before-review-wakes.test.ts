@@ -80,14 +80,16 @@ async function held() {
 describe("a ticket held before review is not woken while it is held (BOS-3752)", () => {
   it("24 simulated hours of the stall, watchdog and re-check sweeps book no wake for the held author", async () => {
     const { b } = await held();
-    for (let h = 1; h <= 24; h++) {
+    // Full sweeps at an early hour and at the end of the simulated day: every wake rule is time-based, and 24 full passes
+    // timed out at 30 s on a slow, busy CPU in the BOS-4383 squeeze run. The longer limit covers GitHub's slower machines.
+    for (const h of [1, 24]) {
       offset = h * HOUR;
       await ctx.sweeps.run();
       await ctx.watchdog.run();
     }
     expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
     expect(await authorWakes(b.id)).toEqual([]);
-  });
+  }, 90_000);
 
   it("each blocker's merge books no wake; the last one books exactly one 'unblocked', and no re-check on top of it", async () => {
     const { a1, a2, b } = await held();

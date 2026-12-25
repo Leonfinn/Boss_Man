@@ -23,7 +23,7 @@ import { activity, checkJobs, companies, ticketDependencies, ticketMessages, tic
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
-import { OVERLAP_HOLD_KIND } from "./overlap-hold.js";
+import { attributeLegacyHoldLinks, OVERLAP_HOLD_KIND } from "./overlap-hold.js";
 import { priorSignoff } from "./signoff.js";
 import { addTicketDependency, LINK_ORIGIN_REMERGE_HOLD, ticketBlockerFinished } from "./ticket-links.js";
 
@@ -209,6 +209,8 @@ export function remergeYieldReleasedNote(a: Named): string {
  * outage of any length. Returns how many links were removed.
  */
 export async function releaseStrandedRemergeYields(db: Db, at: Date = new Date()): Promise<number> {
+  // BOS-4383: stamp remerge links written without an origin by an older server before removing the stranded ones.
+  await attributeLegacyHoldLinks(db);
   // Only the rows whose link still exists, on the partial index activity_remerge_yield: a released yield costs nothing later.
   // BOS-4383: only the link this clash wait made itself; a link a person added (origin manual) or one with no maker recorded (null) is kept.
   const links = await db
@@ -224,7 +226,7 @@ export async function releaseStrandedRemergeYields(db: Db, at: Date = new Date()
   for (const l of links) {
     if (!l.blocker || !l.blocked || ticketBlockerFinished(l)) continue;
     if (await holdsSameFilesPlace(db, l.blocker, at)) continue;
-    const gone = await db.delete(ticketDependencies).where(eq(ticketDependencies.id, l.id)).returning({ id: ticketDependencies.id });
+    const gone = await db.delete(ticketDependencies).where(and(eq(ticketDependencies.id, l.id), eq(ticketDependencies.origin, LINK_ORIGIN_REMERGE_HOLD))).returning({ id: ticketDependencies.id });
     if (!gone.length) continue;
     removed++;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, l.companyId));

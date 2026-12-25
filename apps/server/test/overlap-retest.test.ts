@@ -70,10 +70,10 @@ async function heldBehindOne(n: number) {
   await oldHold(held, a.id);
   return { a, held };
 }
-/** What a hold under the old rule wrote: its record (files only, no trial) and a waits-on link. */
+/** What a hold under the old rule wrote: its record (files only, no trial) and a waits-on link with no maker recorded. */
 async function oldHold(ids: string[], blocker: string) {
   await ctx.db.insert(activity).values(ids.map((id) => ({ companyId: ctx.co.company.id, ticketId: id, kind: OVERLAP_HOLD_KIND, summary: "Held before review", detail: { blockerIds: [blocker], files: FILES }, at: new Date(Date.now() - 3_600_000) })));
-  await ctx.db.insert(ticketDependencies).values(ids.map((id) => ({ blockedTicketId: id, blockerTicketId: blocker, until: "merged" as const, origin: "overlap_hold" })));
+  await ctx.db.insert(ticketDependencies).values(ids.map((id) => ({ blockedTicketId: id, blockerTicketId: blocker, until: "merged" as const })));
 }
 
 describe("go-live re-test of today's same-files holds (BOS-4470)", () => {

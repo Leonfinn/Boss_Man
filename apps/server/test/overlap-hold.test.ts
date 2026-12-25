@@ -7,12 +7,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, projects, reviewRequests, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { record } from "../src/services/activity.js";
 import { sweepNoReviewerCards } from "../src/services/signoff.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
-import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
+import { attributeLegacyHoldLinks, OVERLAP_HOLD_KIND, overlapBlockedAheadNote, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
 import { createHold } from "../src/services/review-holds.js";
 import { REMERGE_PENDING_MS, endRemergePending, markRemergePending } from "../src/services/remerge-pending.js";
 import { addTicketDependency } from "../src/services/ticket-links.js";
@@ -266,6 +266,11 @@ describe("overlapLeftNote (BOS-3663)", () => {
     expect(overlapLeftNote(["APP-1"], [])).toBe("No longer held before review: APP-1 left the merge line without merging, so it is no longer ahead. Move this ticket to review again when it's ready.");
     expect(overlapLeftNote(["APP-1", "APP-2"], ["APP-3"])).toBe("Still held: APP-1 and APP-2 left the merge line without merging, so they are no longer ahead, but this ticket still waits on APP-3. Leave it where it is: it is released when that clears.");
     expect(overlapLeftNote(["APP-1"], ["APP-3", "an open card"])).toContain("still waits on APP-3 and an open card. Leave it where it is: it is released when those clear.");
+  });
+  it("names both a blocker that left the line and one that is itself blocked in the same pass", () => {
+    expect(overlapBlockedAheadNote([{ name: "APP-2", why: "has an open waits-on link" }], [], ["APP-1"])).toBe(
+      "No longer held before review: APP-1 left the merge line without merging, and APP-2 is itself blocked (has an open waits-on link), so this ticket is released (it may need one merge of main later).",
+    );
   });
 });
 
@@ -690,18 +695,79 @@ describe("BOS-4383: blocked ticket ahead, and hand-made links", () => {
     expect((await row(b.id)).systemState).toBe("ready");
   });
 
-  it("keeps an older link that has no maker recorded when a hold cleanup runs", async () => {
+  it("stamps an old-format hold link (no maker recorded) from its hold record and removes it when its blocker leaves the line", async () => {
     const files = ["src/head-legacy.ts"];
     const a = await mk("Approved A", { diffFiles: files, assigneeAgentId: ctx.other.id });
     await approve(a.id);
     const b = await mk("Held B legacy", { diffFiles: files });
     await ctx.scheduler.onTicketReview(b.id, null);
-    // Simulate a link written before the origin column existed: no maker recorded.
+    // A link an older server wrote before the origin column existed: its hold record names the pair, no maker recorded.
     await ctx.db.update(ticketDependencies).set({ origin: null, createdAt: null }).where(eq(ticketDependencies.blockedTicketId, b.id));
+    await attributeLegacyHoldLinks(ctx.db);
+    expect(await origins(b.id)).toEqual([[a.id, "overlap_hold"]]);
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
+
+    expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(1);
+    expect(await deps(b.id)).toEqual([]);
+    expect((await row(b.id)).systemState).toBe("ready");
+  });
+
+  it("keeps a legacy link with no hold record, and one with a later hand-made dependency record, even when cleanup runs", async () => {
+    const files = ["src/head-legacy-hand.ts"];
+    const a = await mk("Approved A", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    // Pair with no hold record at all: a link written by an older server by hand, no maker recorded.
+    const manual = await mk("Manual legacy", { diffFiles: files });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: manual.id, blockerTicketId: a.id, until: "merged" });
+    // Pair whose hold record exists, but a hand-made dependency row comes after it.
+    const b = await mk("Held B legacy hand", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    await ctx.db.update(ticketDependencies).set({ origin: null, createdAt: null }).where(eq(ticketDependencies.blockedTicketId, b.id));
+    await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: "dependency", summary: `Now waits on ticket ${a.id} until it is merged`, at: new Date(Date.now() + 60_000) });
+    await attributeLegacyHoldLinks(ctx.db);
+    expect((await deps(manual.id)).map((d) => d.origin)).toEqual([null]);
+    expect(await origins(b.id)).toEqual([[a.id, null]]);
+
     await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
     await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
 
     expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(0);
-    expect((await deps(b.id)).map((d) => [d.blockerTicketId, d.origin])).toEqual([[a.id, null]]);
+    expect((await deps(manual.id)).map((d) => [d.blockerTicketId, d.origin])).toEqual([[a.id, null]]);
+    expect(await origins(b.id)).toEqual([[a.id, null]]);
+    // Still counted as held (a null link a hold record names is not read as lifted), so nothing releases it blindly.
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+  });
+
+  it("stamps and removes an old-format clash-remerge wait link when its 4-hour place lapses", async () => {
+    const { b } = await sentBackForClash(["src/head-lapse-legacy.ts"]);
+    await ctx.db.update(ticketDependencies).set({ origin: null, createdAt: null }).where(eq(ticketDependencies.blockedTicketId, b.id));
+    await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, b.id));
+    const later = new Date(Date.now() + REMERGE_PENDING_MS + 60_000);
+
+    expect(await endRemergePending(ctx.db, async () => undefined, () => later)).toBe(1);
+
+    expect(await deps(b.id)).toEqual([]);
+    expect((await notes(b.id)).at(-1)).toContain("No longer waits");
+    expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(true);
+    expect((await row(b.id)).systemState).toBe("ready");
+  });
+
+  it("a company-wide GitHub CI pause does not release a same-files hold: the ticket behind could not merge either", async () => {
+    const files = ["src/held-ci-pause.ts"];
+    const a = await mk("Approved A under CI pause", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B under CI pause", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    await ctx.db.update(projects).set({ githubCi: "every_merge" }).where(eq(projects.id, ctx.project.id));
+    const now = Date.now();
+    await ctx.db.insert(settings).values({ key: `ci_token_pause:${ctx.co.company.id}`, value: { episodeAt: new Date(now).toISOString(), until: new Date(now + 3_600_000).toISOString(), said: "GitHub refused the second account", at: new Date(now).toISOString() } });
+
+    await ctx.sweeps.run();
+
+    expect(await origins(b.id)).toEqual([[a.id, "overlap_hold"]]);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect(await reviews(b.id)).toEqual([]);
   });
 });

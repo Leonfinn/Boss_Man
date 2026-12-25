@@ -822,7 +822,7 @@ export const ticketDependencies = pgTable(
     untilReason: text("until_reason"),
     /** BOS-3480: when the waiting ticket's assignee was woken once, at the blocker's merge, to confirm an "until done" link. */
     doneConfirmWokenAt: timestamp("done_confirm_woken_at", { withTimezone: true }),
-    /** BOS-4383: who made the link: "manual" (a person or agent), "overlap_hold" / "remerge_hold" (Boss Man's own ordering holds), or null on links that predate this column (maker unknown: kept, never removed by a hold cleanup). */
+    /** BOS-4383: who made the link: "manual" (a person or agent), "overlap_hold" / "remerge_hold" (Boss Man's own ordering holds), or null when the maker is unknown (made before this column and no hold record claims it, or an older server's link kept when unsure). Hold links from before the column are stamped by migration 0263 and the attribution sweep step. */
     origin: text("origin"),
     /** BOS-4383: when the link was made; null on links that predate this column. */
     createdAt: timestamp("created_at", { withTimezone: true }),
