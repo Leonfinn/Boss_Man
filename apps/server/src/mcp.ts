@@ -99,6 +99,8 @@ import { registerMergeLineExport } from "./mcp-merge-line.js";
 import { registerSecurityAlert } from "./mcp-security-alert.js";
 import { registerGithubReply } from "./mcp-github-reply.js";
 import type { githubWatchService } from "./services/github-watch.js";
+import type { fundingService } from "./services/funding.js";
+import { registerFiguresReading } from "./mcp-figures.js";
 import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
 import { registerAgentSetup } from "./mcp-agent-setup.js";
@@ -208,6 +210,10 @@ export type Services = {
   alerts: ReturnType<typeof alertLadder>;
   retro: ReturnType<typeof retroService>;
   serverStatus: ReturnType<typeof serverStatusService>;
+  /** The funding service, for figures_reading (BOS-4579). */
+  funding: ReturnType<typeof fundingService>;
+  /** The server clock, for readings that pin a window (BOS-4579); absent: the real clock. */
+  now?: () => Date;
   /** request_check (DR-003, BOS-316); absent where the queue is not wired. */
   checkRequests?: ReturnType<typeof checkRequestService>;
   /** What each host recorded about itself (BOS-427), for the owner-card lint's R6. */
@@ -289,6 +295,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerCompanySettings(server, db, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   registerAgentSetup(server, db, scope);
+  registerFiguresReading(server, db, { funding: services.funding, now: services.now, readDiff: (ticketId, companyId) => services.review.diff(ticketId, companyId) }, scope);
   return server;
 }
 
@@ -1912,6 +1919,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   registerViewImage(server, images, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   registerAgentSetup(server, db, scope);
+  registerFiguresReading(server, db, { funding: services.funding, now: services.now, readDiff: (ticketId, companyId) => services.review.diff(ticketId, companyId) }, scope);
   const ownTicket = async (id: string) => (await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, id), eq(tickets.companyId, scope.companyId))))[0] ?? null;
   const workFail = (err: unknown) => {
     if (err instanceof WorkError) return fail(err.message);
