@@ -28,6 +28,17 @@ import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyT
  * deployer never reported or is late. Then the button is disabled with this one line, and nothing on the panel says "press".
  * Kept here, not in updates.tsx, because App.tsx loads updates.tsx on first load and this belongs to the lazy Settings page.
  */
+/** BOS-3850: Settings -> Updates' waiting block (what is waiting, why, when Boss Man asks again). */
+export function DeployWaiting({ w }: { w: NonNullable<UpdateStatus["deployWaiting"]> }) {
+  return (
+    <div className="upd-deploy-waiting" data-testid="deploy-waiting">
+      <p className="upd-waiting-say" data-testid="deploy-waiting-say">{w.say}</p>
+      <p className="upd-waiting-why" data-testid="deploy-waiting-why">{w.why}</p>
+      {w.asksAgain && <p className="upd-waiting-again" data-testid="deploy-waiting-again">{w.asksAgain}</p>}
+    </div>
+  );
+}
+
 export function runnerPressBlocked(v: SelfDeployView): string | null {
   const d = v.deployer;
   if (v.available || (d?.reportedAt && !d.late)) return null;
@@ -834,13 +845,7 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
             </div>
           )}
           {st.more && <p className="muted" style={{ fontSize: 14 }}>{st.more}</p>}
-          {st.deployWaiting && (
-            <div className="upd-deploy-waiting" data-testid="deploy-waiting">
-              <p className="upd-waiting-say" data-testid="deploy-waiting-say">{st.deployWaiting.say}</p>
-              <p className="upd-waiting-why" data-testid="deploy-waiting-why">{st.deployWaiting.why}</p>
-              {st.deployWaiting.asksAgain && <p className="upd-waiting-again" data-testid="deploy-waiting-again">{st.deployWaiting.asksAgain}</p>}
-            </div>
-          )}
+          {st.deployWaiting && <DeployWaiting w={st.deployWaiting} />}
           {st.next && <p style={{ fontSize: 14 }} data-testid="update-next">{st.next}</p>}
           {v && <TrialLines trial={v.trial ?? null} wait={v.deployWait ?? null} now={now} queue={v.runnerQueue ?? null} cancelled={v.queueCancelled ?? null} held={v.heldDeploy ?? null} failureHolds={v.failureHolds ?? []} wrapNamesRunner={!!wrap?.wrapTie?.runner} pressBlocked={!!runnersBlocked} runnerUpdate={v.runnerUpdate ?? null} />}
           {st.raw && (
