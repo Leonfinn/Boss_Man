@@ -267,6 +267,11 @@ export const runners = pgTable("runners", {
     /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
     opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
   }>(),
+  /**
+   * BOS-4051: each ticket's kept scratch size (BOSSMAN_SCRATCH) from the runner's last report that had them (null until then), so
+   * the next run on a ticket over the ceiling is told how big its folder is. The whole list goes with the disk report.
+   */
+  diskScratch: jsonb("disk_scratch").$type<{ ticketId: string; bytes: number }[]>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
@@ -1729,6 +1734,30 @@ export const failureSignatures = pgTable(
     index("failure_signatures_lookup").on(t.ticketId, t.signature, t.createdAt),
     index("failure_signatures_company_recent").on(t.companyId, t.createdAt),
   ],
+);
+
+/**
+ * BOS-3671: check failures whose cause an agent found, so the next ticket that fails the same way is told the cause and fix on
+ * its bounce ("Seen before"). The signature is the failed step and what failed there (known-failure-signature.ts). At most 500 per
+ * company; a row not matched in 90 days is dropped.
+ */
+export const knownFailures = pgTable(
+  "known_failures",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    signature: text("signature").notNull(),
+    cause: text("cause").notNull(),
+    fix: text("fix").notNull(),
+    /** The ticket whose failure was diagnosed. */
+    foundTicketId: uuid("found_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
+    recordedByAgentId: uuid("recorded_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
+    /** When a failed check last matched it (or when it was recorded): the 90-day drop and the 500-row cap go by this. */
+    lastMatchedAt: timestamp("last_matched_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: createdAt(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("known_failures_signature").on(t.companyId, t.signature), index("known_failures_last_matched").on(t.companyId, t.lastMatchedAt)],
 );
 
 /** Agent-to-agent nudges (R86), kept for the pair rate limit and ping-pong detection. */
