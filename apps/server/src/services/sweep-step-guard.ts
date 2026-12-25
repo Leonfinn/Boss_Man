@@ -3,7 +3,8 @@
 // keeps that behaviour (the step returns its fallback and the other steps still run) and adds: a log line with
 // the step name and the redacted error, the step's name in the pass result's `failedSteps`, and, after
 // FAIL_PASSES passes in a row, one alert per step that closes itself after the step's next success. It starts with
-// the CEO, except for OWNER_FIRST_STEPS (BOS-4786).
+// the CEO, except for OWNER_FIRST_STEPS (BOS-4786). If it is answered while the step still fails, it comes back
+// within REMIND_PASSES passes.
 // The count of failing passes lives in one `settings` row, so a restart does not reset it.
 // BOS-3051: a step also gives up after STEP_TIMEOUT_MS. A promise that never settles used to hold the pass at
 // that step forever, so none of the steps after it ran (on 27 Nov that silenced the milestone-risk wake) and,
@@ -12,13 +13,15 @@
 // is not cancelled (a running promise can't be safely), so a late finish still runs: that is harmless, because
 // `step` has already answered with the fallback and nothing later in the pass waits on the step's promise, and
 // each step is idempotent within a pass (it re-reads and re-settles what it works on).
-import { eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { redact } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { settings } from "../db/schema.js";
+import { decisions, settings } from "../db/schema.js";
 import type { AlertInput } from "./alert-ladder.js";
 
 export const FAIL_PASSES = 3;
+/** About a day of one-minute sweeps: how often a step that is still failing raises its alert again. */
+export const REMIND_PASSES = 24 * 60;
 /** How long one step may run before it is given up on (BOS-3051). Well under the sweep's one-minute interval. */
 export const STEP_TIMEOUT_MS = 20_000;
 const KEY = "sweep-step-failures";
@@ -56,6 +59,20 @@ export type StepGuardOpts = {
   homeCompany?: () => Promise<string | null>;
 };
 
+class StepStillRunning extends Error {}
+
+/**
+ * What the alert may say about a throw: its class and error code. Never the message, which for a database error
+ * holds the query's parameters and so may carry another company's data (error-buffer.ts).
+ */
+function safeReason(err: unknown): string {
+  if (err instanceof StepStillRunning) return err.message;
+  if (!(err instanceof Error)) return "unknown error";
+  const codes = [(err as { code?: unknown }).code, (err.cause as { code?: unknown } | undefined)?.code];
+  const code = codes.find((c): c is string => typeof c === "string" && /^[A-Z0-9_]{3,40}$/.test(c));
+  return `${err.constructor.name}${code ? `, code ${code}` : ""}`;
+}
+
 /**
  * BOS-3150: a timed-out step is not cancelled (above), so the next pass would start the same work again on top of it; on
  * 30 Nov the "check hold" step's runner requests piled up that way while the runner was busiest. Made once per sweep
@@ -68,7 +85,7 @@ export function stepAlone(clock: () => number = Date.now) {
   return function alone<T>(name: string, fn: () => Promise<T>): () => Promise<T> {
     return async () => {
       const since = startedAt.get(name);
-      if (since !== undefined) throw new Error(`its run from an earlier pass is still going (${Math.round((clock() - since) / 1000)} s), so it was not started again`);
+      if (since !== undefined) throw new StepStillRunning(`its run from an earlier pass is still going (${Math.round((clock() - since) / 1000)} s), so it was not started again`);
       startedAt.set(name, clock());
       try {
         return await fn();
@@ -84,7 +101,7 @@ export async function sweepStepGuard(db: Db, opts: StepGuardOpts) {
   const before = await readCounts(db).catch(() => ({}) as Record<string, number>);
   const failed = new Set<string>(); // lost on restart, harmless because it lives for one pass and the counts are in settings
   const seen = new Set<string>(); // lost on restart, harmless because it lives for one pass and the counts are in settings
-  const timedOutSteps = new Set<string>(); // lost on restart, harmless: it only picks the card's wording for this pass
+  const reasons = new Map<string, { timedOut: boolean; why: string }>(); // lost on restart, harmless: it only words the card for this pass
   return {
     failed: () => [...failed],
     /**
@@ -104,13 +121,14 @@ export async function sweepStepGuard(db: Db, opts: StepGuardOpts) {
         const out = await Promise.race([Promise.resolve().then(fn), timeLimit]);
         if (out === TIMEOUT) {
           failed.add(name);
-          timedOutSteps.add(name);
+          reasons.set(name, { timedOut: true, why: `no answer within ${Math.round(limit / 1000)} s` });
           opts.log?.(`sweep step "${name}" timed out after ${Math.round(limit / 1000)} s`);
           return fallback;
         }
         return out;
       } catch (err) {
         failed.add(name);
+        reasons.set(name, { timedOut: false, why: safeReason(err) });
         try {
           opts.log?.(`sweep step "${name}" failed: ${redact(err instanceof Error ? err.message : String(err)).slice(0, 300)}`);
         } catch {
@@ -121,14 +139,14 @@ export async function sweepStepGuard(db: Db, opts: StepGuardOpts) {
         clearTimeout(timer);
       }
     },
-    /** Saves the counts, raises the alert for a step at its third failing pass, and lets the closer see the ones that recovered. */
+    /** Saves the counts, raises the alert for a step at its third failing pass (and again every REMIND_PASSES), and lets the closer see the ones that recovered. */
     async finish() {
       const after = { ...before };
       const raise: string[] = [];
       for (const name of seen) {
         if (failed.has(name)) {
           after[name] = (before[name] ?? 0) + 1;
-          if (after[name] === FAIL_PASSES) raise.push(name);
+          if (after[name] >= FAIL_PASSES && (after[name] - FAIL_PASSES) % REMIND_PASSES === 0) raise.push(name);
         } else delete after[name];
       }
       if (JSON.stringify(after) !== JSON.stringify(before)) {
@@ -139,17 +157,21 @@ export async function sweepStepGuard(db: Db, opts: StepGuardOpts) {
       if (!companyId) return;
       for (const name of raise) {
         // BOS-3051: say "timed out" when that was this pass's reason; otherwise "failed".
-        const how = timedOutSteps.has(name) ? "timed out" : "failed";
+        const { timedOut, why } = reasons.get(name)!;
+        const passes = after[name]!;
+        const span = passes < 120 ? `${passes} minutes` : `${Math.round(passes / 60)} hours`;
         const ownerFirst = OWNER_FIRST_STEPS.includes(name);
+        // An answered alert keeps its dedupe key, which would stop this step from ever raising another.
+        await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, sweepStepKey(name)), ne(decisions.status, "open"))).catch((err) => opts.log?.(`sweep step alert key not freed: ${redact(String(err?.message ?? err)).slice(0, 200)}`));
         await opts
           .alert({
             companyId,
             kind: "sweep_step_failing",
-            question: `A background safety step of Boss Man, "${name}", has ${how} in ${FAIL_PASSES} sweeps in a row (about ${FAIL_PASSES} minutes). What it checks is not being checked until it succeeds again. The reason is in the server's error log (search for: sweep step "${name}" ${how}). This closes by itself after the step's next success; if it keeps failing it needs a fix or a server restart.`,
+            question: `A background safety step of Boss Man, "${name}", has ${timedOut ? "timed out" : "failed"} in ${passes} sweeps in a row (about ${span}). What it checks is not being checked until it succeeds again. Last reason: ${why}. This closes by itself after the step's next success; if it keeps failing it needs a fix or a server restart.`,
             from: ownerFirst ? "owner" : "ceo",
             why: ownerFirst
               ? "alerts climbing or the CEO being woken depends on this step, so the CEO might never see it"
-              : "the CEO can read the error, then wait for the step's next success or open a fix ticket",
+              : "the CEO can read the reason on the card, then wait for the step's next success or open a fix ticket",
             dedupeKey: sweepStepKey(name),
             clearWhen: [{ kind: "sweepStepOk", step: name }],
             about: [],

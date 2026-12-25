@@ -2548,7 +2548,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     run: async (_noProgressRun: (t: Date) => Promise<{ raised: number }> = (t) => noProgress.run(t)): Promise<Pass> => {
       const t = now();
       // BOS-2160: each caught step below goes through `step`, which logs the failure, names it in `failedSteps` and,
-      // after three failing passes in a row, raises one owner card that closes itself after the step's next success.
+      // after three failing passes in a row, raises one alert that closes itself after the step's next success.
       const guard = await sweepStepGuard(db, { log: opts.log, alert: opts.alert, homeCompany: opts.homeCompany });
       const step = guard.step;
       // While the update hold is on nothing can start, so an idle ticket is not forgotten work. A hold that can't be
