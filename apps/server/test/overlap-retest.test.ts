@@ -225,6 +225,23 @@ describe("go-live re-test of today's same-files holds (BOS-4470)", () => {
     expect(lifted[0]).toContain(`a trial merge found a real clash with ${ref(a.number)}, but this ticket is urgent`);
   });
 
+  it("an urgent held ticket while the ticket ahead is in its merge check: lifted, no link either way, and the note says who lands first (BOS-4657)", async () => {
+    const { a, held } = await heldBehindOne(1);
+    const b = held[0]!;
+    await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: a.id, kind: "merge", scope: "full", commit: "c-running", tree: "t-running", state: "running" });
+    await ctx.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, b));
+    ctx.trial.setRule(() => ["apps/server/src/app.ts"]);
+
+    expect(await pass()).toMatchObject({ released: 1, stillHeld: 0 });
+
+    expect((await row(b)).reviewHeldAt).toBeNull();
+    expect(await deps(b)).toEqual([]);
+    expect(await deps(a.id)).toEqual([]);
+    const lifted = (await notes(b)).filter((n) => n.startsWith("No longer held before review"));
+    expect(lifted).toHaveLength(1);
+    expect(lifted[0]).toContain(`${ref(a.number)} still lands first, because its merge check is already under way`);
+  });
+
   it("a database error lifts nothing and says nothing to the ticket; the CEO is told it was Boss Man's own step, and the next good pass releases it", async () => {
     const { held } = await heldBehindOne(1);
     ctx.trial.setRule(() => []);

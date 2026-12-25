@@ -75,6 +75,8 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "quick-check-overdue": "a stuck-work ledger expectation key, not a setting",
   "github-rate-limited": "a card dedupe key for a GitHub rate-limit refusal alert, not a setting (BOS-4319)",
   "ci-branch-sweep": "a card dedupe key for the leftover CI branch sweep alert, not a setting (BOS-4308)",
+  "runner-events-size-over": "a card dedupe key for the runner messages size alert, not a setting (BOS-4755)",
+  "runner-events-size-trimmed": "a card dedupe key for the runner messages size alert, not a setting (BOS-4755)",
 };
 
 /**

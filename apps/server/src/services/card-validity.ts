@@ -17,6 +17,7 @@ import { openBlockers } from "./ticket-links.js";
 import { mergeContext } from "./decision-context.js";
 import { record } from "./activity.js";
 import { revokeApproveTokens } from "./approve-tokens.js";
+import { releaseClearedKey } from "./card-keys.js";
 import { leaveClosedNotice, systemClosedNotice } from "./closed-notice.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import type { NotifyInput } from "./notifications.js";
@@ -171,6 +172,19 @@ export async function closeCardBySystem(db: Db, d: { id: string; companyId: stri
   await leaveSystemNotice(db, d.id, note, deps, at);
   await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "closed by Boss Man", detail: note });
   return true;
+}
+
+/**
+ * BOS-4788: the code saw the problem gone. Closes the card still open under `key` (left unanswered it would hide the next
+ * one) and frees an answered one, so the problem's return is a new card with that day's figures.
+ */
+export async function closeClearedCard(db: Db, key: string, note: string, deps: CloseDeps = {}): Promise<void> {
+  const [open] = await db
+    .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question })
+    .from(decisions)
+    .where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open")));
+  if (open) await closeCardBySystem(db, open, note, deps);
+  await releaseClearedKey(db, key);
 }
 
 /**

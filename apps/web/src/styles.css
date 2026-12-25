@@ -225,6 +225,7 @@ p { margin: 0; }
 .field select { min-width: 0; text-overflow: ellipsis; }
 .field label { font-size: 13px; font-weight: 500; }
 .field input, .field select { min-height: 40px; padding: 6px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--field); color: var(--ink); }
+.funding-key-field select { padding: 6px 12px 6px 8px; font-size: 14px; }
 
 /* ---------- Auth ---------- */
 .auth { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
@@ -265,6 +266,11 @@ p { margin: 0; }
 .decision .rec-tag { margin-left: 6px; }
 /* On the filled button a darker chip keeps white text above 4.5:1 (a lighter one dropped it to about 3.9). */
 .decision .btn.primary .rec-tag { background: rgba(0, 0, 0, 0.28); color: #fff; }
+/* BOS-3849: the "Why: …" line (160 characters at most) directly under the recommended button. Only a card that saved a reason has the wrapper, so every other card is unchanged. */
+.decision .rec-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1 1 100%; min-width: 0; }
+.decision .rec-why { margin: 0; font-size: 14px; line-height: 1.4; color: var(--ink); overflow-wrap: anywhere; max-width: 100%; }
+.decision .actions.stacked .answer .rec-why { grid-column: 1 / -1; }
+.decision .actions.wide .rec-wrap { align-items: stretch; }
 /* A question's own options: full-width rows, left-aligned, long text wrapping inside. */
 .decision .actions.wide { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
 .decision .actions.wide .btn { width: 100%; text-align: left; height: auto; white-space: normal; overflow-wrap: anywhere; }
@@ -277,7 +283,7 @@ p { margin: 0; }
 .decision .advice-row .field { flex: 1 1 240px; min-width: 0; }
 .decision .advice-row .actions { flex: none; }
 @media (max-width: 640px) { .decision .advice-row .field { flex-basis: 100%; } }
-@media (max-width: 520px) { .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .body { padding: 14px 16px 16px; } }
+@media (max-width: 520px) { .decision .rec-wrap { align-items: stretch; } .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .body { padding: 14px 16px 16px; } }
 
 /* (BOS-809) Closed cards fold to one clipped line each inside the "Closed (N)" group, so the full-size
    card (and its narrow "A newer update card covers this one" column that wrapped one word per line) is
@@ -626,6 +632,9 @@ tbody tr { border-top: 1px solid var(--line); }
 @media (max-width: 640px) {
   table.stack-table { min-width: 0; }
   table.stack-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  /* The header stays readable to screen readers but wraps inside its 1px box, so a longer label like "Times loaded"
+     cannot widen the hidden header past the row's content edge on a phone. */
+  table.stack-table thead th { padding: 0; white-space: normal; overflow-wrap: anywhere; }
   table.stack-table tbody tr { display: block; padding: 8px 0; }
   table.stack-table td { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 8px; padding: 2px 0; min-width: 0; overflow-wrap: anywhere; }
   table.stack-table td::before { content: attr(data-label); color: var(--muted); font-size: 13px; }
@@ -1674,6 +1683,13 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .host-facts-list dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 /* A last resort: a comma list breaks after its commas, and a single over-long word breaks anywhere. */
 .host-fact-value { overflow-wrap: anywhere; word-break: break-word; }
+/* BOS-4563: on a phone the label column would take nearly all the width and squeeze values into two-letter
+   lines, so each value goes under its name. The laptop layout stays two columns. */
+@media (max-width: 640px) {
+  .host-facts-list { grid-template-columns: minmax(0, 1fr); gap: 2px 0; }
+  .host-facts-list dd { margin-bottom: 8px; }
+  .host-facts-list dd:last-child { margin-bottom: 0; }
+}
 /* BOS-2828: the "More options" fold on the task page, and the sideways-scroll hint over the board. */
 .more-options > summary { cursor: pointer; color: var(--muted); font-size: 14px; padding: 4px 0; }
 .more-options[open] > summary { margin-bottom: 6px; }

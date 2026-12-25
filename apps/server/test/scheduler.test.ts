@@ -1214,6 +1214,57 @@ describe("scheduler", () => {
       expect(await unblockedWakes(waiting.id)).toHaveLength(0);
       await ctx.req("POST", "/api/sweep");
       expect(await notices()).toHaveLength(1);
+      // BOS-4788: answered without assigning anyone, then it waits on more work that finishes a day later.
+      await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date(Date.now() - 25 * 60 * 60_000) }).where(eq(decisions.id, (await notices())[0]!.id));
+      const y = await mk("Y");
+      await ctx.req("POST", `/api/tickets/${waiting.id}/dependencies`, { ticketId: y.id });
+      await ctx.req("PATCH", `/api/tickets/${y.id}`, { state: "done" });
+      const open = async () => (await ctx.db.select().from(decisions)).filter((d) => d.question.includes('"Orphan" was waiting') && d.status === "open");
+      expect(await open()).toHaveLength(1);
+      // Freed again while that card is still open: one card, and answering it settles that freeing too.
+      const z = await mk("Z");
+      await ctx.req("POST", `/api/tickets/${waiting.id}/dependencies`, { ticketId: z.id });
+      await ctx.req("PATCH", `/api/tickets/${z.id}`, { state: "done" });
+      expect(await open()).toHaveLength(1);
+      await ctx.req("POST", `/api/decisions/${(await open())[0]!.id}/answer`, { answer: "Got it" });
+      await ctx.req("POST", "/api/sweep");
+      expect(await open()).toHaveLength(0);
+    });
+
+    it("leaves an unchanged, unassigned ticket quiet a day after its card was answered (BOS-4788)", async () => {
+      ctx = await setup();
+      const x = await mk("X");
+      const waiting = await mk("Orphan");
+      await ctx.req("POST", `/api/tickets/${waiting.id}/dependencies`, { ticketId: x.id });
+      await ctx.req("PATCH", `/api/tickets/${x.id}`, { state: "done" });
+      const cards = async (part: string) => (await ctx.db.select().from(decisions)).filter((d) => d.question.includes(part));
+      const [card] = await cards('"Orphan" was waiting');
+      const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000);
+      // The blocker merged, the card was raised and answered a day ago, and the blocker was only marked done since.
+      await ctx.db.update(tickets).set({ stateChangedAt: hoursAgo(28) }).where(eq(tickets.id, waiting.id));
+      await ctx.db.update(ticketDependencies).set({ until: "merged" }).where(eq(ticketDependencies.blockedTicketId, waiting.id));
+      await ctx.db.update(tickets).set({ mergeCommit: "a".repeat(40), mergedAt: hoursAgo(27), stateChangedAt: hoursAgo(1) }).where(eq(tickets.id, x.id));
+      await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", createdAt: hoursAgo(26), answeredAt: hoursAgo(25) }).where(eq(decisions.id, card!.id));
+      for (let pass = 0; pass < 2; pass++) expect(((await ctx.req("POST", "/api/sweep")).json() as { releasedUnblocked: { released: number } }).releasedUnblocked.released).toBe(0);
+      expect((await cards('"Orphan" was waiting')).map((d) => d.status)).toEqual(["answered"]);
+      expect(await cards("have been started")).toHaveLength(0);
+      // Mid-merge (commit written, merge time not yet): not news until the time is there.
+      await ctx.db.update(tickets).set({ mergedAt: null, systemState: "review" }).where(eq(tickets.id, x.id));
+      await ctx.req("POST", "/api/sweep");
+      expect((await cards('"Orphan" was waiting')).map((d) => d.status)).toEqual(["answered"]);
+    });
+
+    it("does not report an unassigned ticket as started when the sweep raises its card (BOS-4788)", async () => {
+      ctx = await setup();
+      const x = await mk("X");
+      const waiting = await mk("Orphan");
+      await ctx.req("POST", `/api/tickets/${waiting.id}/dependencies`, { ticketId: x.id });
+      await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, x.id));
+      expect(((await ctx.req("POST", "/api/sweep")).json() as { releasedUnblocked: { released: number } }).releasedUnblocked.released).toBe(0);
+      expect(await stateOf(waiting.id)).toBe("backlog");
+      const questions = (await ctx.db.select().from(decisions)).map((d) => d.question);
+      expect(questions.filter((q) => q.includes('"Orphan" was waiting'))).toHaveLength(1);
+      expect(questions.filter((q) => q.includes("have been started"))).toHaveLength(0);
     });
 
     it("the sweep releases an already-stuck ticket exactly once", async () => {
