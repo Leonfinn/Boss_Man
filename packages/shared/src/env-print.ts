@@ -38,6 +38,8 @@ export const mayShowEnvironment = (text: string) => {
 
 /** /proc/<any process>/environ, however it is spelled; `inProc`: the command changed into /proc first, so a bare `environ` counts. */
 export function isEnvironFile(w: Word, inProc: boolean): boolean {
+  // Asked about every word of every program a wrapper may run. Neither rewrite below can make "proc" where there was none.
+  if (!inProc && !w.text.includes("proc")) return false;
   const path = w.text.replace(/\$\([^()]*\)|`[^`]*`/g, "1").replace(/\/(?:\.?\/)+/g, "/");
   if (/\s/.test(path)) return false;
   if (inProc && /^(?:[^=]*\/)?environ$/.test(path)) return true;
