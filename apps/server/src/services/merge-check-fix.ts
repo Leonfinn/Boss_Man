@@ -60,9 +60,13 @@ async function mayWakeAgain(db: Db, ticketId: string, agentId: string, at: Date)
 type Start = { ticketId: string; byAgentId: string | null; runId: string | null; sweepAt?: Date };
 
 async function start(db: Db, wake: Wake | undefined, input: Start): Promise<{ said: string; woke: boolean }> {
-  const done = (said: string, woke = false) => ({ said, woke });
+  let lifted = false;
+  const done = (said: string, woke = false) => ({ said: lifted ? `${said} Its park date was cleared.` : said, woke });
   const [t] = await db.select().from(tickets).where(eq(tickets.id, input.ticketId));
   if (!t || !["backlog", "ready", "blocked"].includes(t.systemState)) return done("");
+  const unpark = () => db.update(tickets).set({ blockedUntil: null, blockedUntilReason: null }).where(eq(tickets.id, t.id));
+  const until = t.systemState === "backlog" ? t.blockedUntil : null;
+  const parked = !!until && until.getTime() > (input.sweepAt?.getTime() ?? Date.now());
   const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
   // Once per fix and situation: the sweep passes every minute, and each CEO wake can start a paid run.
   const tellCeo = async (situation: string, note: string) => {
@@ -71,6 +75,15 @@ async function start(db: Db, wake: Wake | undefined, input: Start): Promise<{ sa
     if (ceo.id === input.byAgentId) return;
     await Promise.resolve(wake(ceo.id, { reason: MERGE_FIX_MARKED_REASON, ticketId: t.id, causedByRunId: input.runId, priority: WAKE_PRIORITY, note: `"${t.title}" is marked as the fix for the merge check${note}` })).catch(() => forgetMergeFix(db, t.id));
   };
+  // A date someone parked it until holds against the sweep; marking it by hand lifts it.
+  if (parked) {
+    if (input.sweepAt) {
+      await tellCeo(`parked ${until.toISOString()}`, `, but it is parked in Backlog until ${until.toISOString().slice(0, 16).replace("T", " ")} UTC, so it was not started. Mark it as the fix again to start it now, or mark another ticket.`);
+      return done("");
+    }
+    await unpark();
+    lifted = true;
+  }
   if (!t.assigneeAgentId) {
     await tellCeo("unassigned", `, but nobody is assigned, so nobody will start it. Assign it to someone now: the banner on Decisions says merges are stuck until it lands.`);
     return done("It is marked as the fix, but nobody is assigned, so nobody will start it: assign it now.");
@@ -100,6 +113,8 @@ async function start(db: Db, wake: Wake | undefined, input: Start): Promise<{ sa
       return done(`It is marked as the fix, but it could not be moved out of Backlog, so ${who} was not woken.`);
     }
     moved = "moved from Backlog to Ready, ";
+    // A date that has passed goes too, so the re-check sweep doesn't wake the assignee a second time.
+    if (until && !parked) await unpark();
   }
   if (assignee?.paused || assignee?.retiredAt) {
     const gone = assignee.retiredAt ? "has been retired" : "is paused";
