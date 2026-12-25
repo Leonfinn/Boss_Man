@@ -23,6 +23,7 @@ import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
 import { SessionManager } from "./session-manager.js";
 import { Antigravity } from "./antigravity.js";
+import { agyCommandCheck } from "./agy-canary.js";
 import { assertSeparateStore, gateStoreDir, storeEnv } from "./store.js";
 import { safeRunnerToken } from "./token.js";
 import { Workspaces } from "./workspace.js";
@@ -141,6 +142,8 @@ function claudePackAdapterVersion(): string | undefined {
 const antigravity = new Antigravity({
   root: path.join(dataDir, "antigravity"),
   fence: sandbox.level,
+  // BOS-4549: made-up runs of that very agy before any real one; no Google run starts unless they pass.
+  commandCheck: (bin) => agyCommandCheck(bin, { fence: sandbox.level, dir: path.join(dataDir, "antigravity", "check"), log }),
   emit: (reading) => connection.emit(reading),
   emitModels: (models) => connection.emit({ type: "runner.models", agentKind: "antigravity", models }),
   // BOS-3995: agy is installed by the first Google sign-in, after hello. Send the tool-version list again so the

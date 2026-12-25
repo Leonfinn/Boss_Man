@@ -54,7 +54,7 @@ const one: ReleaseWindow = {
   project: "Development",
   label: "release window (closes when the next Release run ends, or at 3 Dec 22:00 UTC)",
   closes: "closes when the next Release run ends, or at 3 Dec 22:00 UTC",
-  why: "The docs check up to 0123456789ab reached main at 2 Dec 10:00 UTC. A Release can only use it while main's workflow files stay as they are, so approved changes to .github/workflows/ wait until the next Release run ends.",
+  why: "The docs check up to 0123456789ab reached main at 2 Dec 10:00 UTC. A Release can only use it while main's workflow files and the docs-check line in CHANGELOG.md stay as they are, so approved changes to .github/workflows/ and that line wait until the next Release run ends.",
   closesBy: "2026-12-03T22:00:00.000Z",
 };
 const two: ReleaseWindow = { ...one, projectId: "p2", project: "Website", closes: "closes when the Release run going now ends" };
@@ -91,7 +91,7 @@ describe.skipIf(!browser)("merge queue release window line in a real browser (BO
         await p.setContent(page([one]), { waitUntil: "load" });
         const [line, ...rest] = await p.evaluate(read);
         expect(rest).toHaveLength(0);
-        expect(line!.text).toMatch(/^Release window open: changes to workflow files wait\. The docs check up to 0123456789ab reached main/);
+        expect(line!.text).toMatch(/^Release window open: changes to workflow files or the docs-check line wait\. The docs check up to 0123456789ab reached main/);
         expect(line!.text).toContain("It closes when the next Release run ends, or at 3 Dec 22:00 UTC.");
         expect(line!.role).toBe("status");
         expect(line!.inside).toBe(true);

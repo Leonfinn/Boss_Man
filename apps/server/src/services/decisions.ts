@@ -1,7 +1,7 @@
 // Decisions (R19–R22, R32): permission requests the policy engine escalates, questions
 // agents raise, engagement offers, stale blockers and stalled runs. Answering one resumes
 // whatever was waiting on it. The open queue is ranked by an explainable score (R20).
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createPermissionLog, type PermissionLog } from "./permission-log.js";
 import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner, recheckBackBy as backByAt, recheckLine, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
 import type { NotifyInput } from "./notifications.js";
@@ -10,6 +10,7 @@ import { heldTicketForAnswer } from "./answer-held-ticket.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
+import { matchingFaultKind } from "./fault-match.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
   effectiveDueDate,
@@ -87,6 +88,7 @@ import type { Db } from "../db/client.js";
 import type { SecondOpinionCard, SecondOpinionResult } from "./second-opinion.js";
 import { actVerdict, createActCap } from "./act.js";
 import { record, record as recordActivity } from "./activity.js";
+import { releaseAnsweredKey, releaseClearedKey, type Repeat } from "./card-keys.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { REVIEW_REASON } from "./review-kinds.js";
 import { signoffFacts, type SignoffFacts } from "./signoff-facts.js";
@@ -124,6 +126,7 @@ import { planCostRange, type PlanCostRange } from "./plan-cost-range.js";
 import { cardInvalidReason, closeCardBySystem, isCheckableCard, hiddenWhileRechecked, holdsLiveRun, RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "./card-validity.js";
 import { runFolder } from "./run-folder.js";
 import { ensureFaultHold, heldTicketIds } from "./review-holds.js";
+import { notifyStaleHoldWording } from "./hold-wording.js";
 import { runCapabilities } from "./run-capabilities.js";
 
 /**
@@ -351,7 +354,7 @@ export type DecisionContext =
    * The owner's sign-off (R48). `head` and `risk` are what was reviewed when the card was raised; "Approve and merge"
    * by the owner copies them into `signedOff`, so a later round on the same commit reuses it (DR-013).
    */
-  | ({ type: "risk_review"; ticketId: string; reviewer: string; head?: string; risk?: string; signedOff?: { head: string; risk: string | null; at: string; by: "owner" }; /** A real conflict with a branch ahead in the merge line (BOS-1411): one line, never a hold. */ conflictsBecause?: string } & Partial<SignoffFacts>)
+  | ({ type: "risk_review"; ticketId: string; reviewer: string; head?: string; risk?: string; signedOff?: { head: string; risk: string | null; at: string; by: "owner" }; /** A real conflict with a branch ahead in the merge queue (BOS-1411): one line, never a hold. */ conflictsBecause?: string } & Partial<SignoffFacts>)
   /** The merge check was killed or timed out: the owner's call, not the agent's. */
   | { type: "check_stuck"; ticketId: string; command: string; output: string }
   /** A lesson learned from a sent-back review (R-review-lessons), awaiting the owner's call. */
@@ -371,6 +374,8 @@ export type DecisionContext =
   /** A permission rule the CEO drafted from the owner's plain request; added when they answer ADD_RULE. A "question" kind, so the owner can also answer in their own words. */
   /** A skill the CEO proposed (services/skill-proposals.ts); the owner's answer installs or refuses it. */
   | { type: "skill"; proposalId: string }
+  /** BOS-3819: the CEO asks to take skills out of the library. Only the owner's press on SKILL_REMOVE removes them; the result is posted on `ticketId`. */
+  | { type: "skill_removal"; skills: { id: string; name: string; source: string; pack: string | null }[]; why: string; byAgentId: string; ticketId?: string; result?: { at: string; removed: string[]; left: { name: string; why: string }[] } }
   | { type: "rule_proposal"; rule: { name: string; match: PolicyMatch; outcome: PolicyOutcome } }
   /** A change a workflow retro proposed (workflow_changes); Apply carries it out, Skip leaves things as they are. */
   | { type: "workflow_change"; changeId: string }
@@ -474,11 +479,11 @@ const STALE_ONLY_WITHDRAW_TYPES = new Set(["review_loop", "check_stuck"]);
 /** BOS-3825: proposal cards the CEO may withdraw itself while nobody has answered them. Not deploys, sign-offs, permissions or skills. */
 const CEO_OWN_PROPOSAL_TYPES = new Set(["model_change", "instructions", "rename", "team_plan"]);
 
-/** BOS-4263: an open shared-fault card from BOS-3247 (stuck-work ledger, kind shared-check-failure). */
+/** BOS-4263 / BOS-4538: an open shared-fault card from BOS-3247 (stuck-work ledger, kind shared-check-failure, directly or grouped). */
 function isSharedFaultCard(d: { raisedByAgentId: string | null; context: unknown }): boolean {
   if (d.raisedByAgentId !== null) return false;
-  const c = d.context as { decisionsKind?: unknown; fault?: { kind?: unknown } } | null;
-  return (c?.decisionsKind === "alert:fault" || c?.decisionsKind === "alert:fault_owner") && c?.fault?.kind === "shared-check-failure";
+  const c = d.context as { decisionsKind?: unknown } | null;
+  return (c?.decisionsKind === "alert:fault" || c?.decisionsKind === "alert:fault_owner") && matchingFaultKind(d.context, ["shared-check-failure"]) !== null;
 }
 
 /** BOS-4263: an open GitHub CI-pause card from BOS-4238 (owner to-do keyed owner-todo:ci-token-paused:<companyId>…). */
@@ -725,7 +730,7 @@ export function ceoFirstMergeNote(title: string, cardId: string, what: string) {
  */
 export async function raiseOwnerTodo(
   db: Db,
-  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean; launcher?: boolean }; /** BOS-2887: queue the runner update once the host runs this to-do's commit. */ thenRunners?: boolean },
+  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean; launcher?: boolean }; /** BOS-2887: queue the runner update once the host runs this to-do's commit. */ thenRunners?: boolean; /** BOS-4788: "once" for a card that must never come back for this key. */ repeat?: Repeat },
 ) {
   // BOS-2336: Boss Man's own cards pass the same step checks as an agent's card and a ticket's setup (R19, R19b, R19c,
   // the host fences). A refused step list never reaches the owner: the CEO gets a card with the findings instead.
@@ -736,6 +741,7 @@ export async function raiseOwnerTodo(
   const options = [...(t.quietFirst ? [QUIET_FIRST] : []), TODO_DONE, ...(t.extraOption ? [t.extraOption] : []), ...(sendsToSite ? [SCREEN_DIFFERENT_OPTION] : []), TODO_FAILED];
   const steps = await vetOwnerTodoSteps(db, { companyId: t.companyId, key: t.key, question: t.question, steps: t.steps, options, facts });
   if (!steps) return null;
+  await releaseAnsweredKey(db, t.key, t.repeat, new Date(), t.extraOption);
   const [row] = await db
     .insert(decisions)
     .values({
@@ -780,6 +786,7 @@ export async function raiseHandApplyTodo(db: Db, d: { id: string; companyId: str
     companyId: d.companyId,
     question: `Next step: run the update${ctx.commit ? ` (${ctx.commit.slice(0, 8)})` : ""} on the machine that runs Boss Man. You approved it, but nothing has run yet. Do the numbered steps below in order, then answer "${TODO_DONE}". If the machine is busy, answer "${QUIET_FIRST}" first: Boss Man waits until it is quiet enough, and shows you when.${thenRunners ? " Once the server runs it, Boss Man updates the runners (and the launcher) by itself after the trial; you don't need to press Build and update runners." : ""}`,
     key: `${HAND_APPLY_KEY}${ctx.commit}`,
+    repeat: "once",
     steps: steps.length ? steps : ["Apply the approved change by hand on the server that runs Boss Man."],
     ...(thenRunners ? { thenRunners: true } : {}),
     check: ctx.check,
@@ -954,6 +961,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
   // BOS-1650: every step was a `[when <fact>]` step whose fact is false, so there is nothing for the owner to do.
   // No card; the ticket says why. (The pass runs again at the next go-live, which settles the facts afresh.)
   if (!check.steps.length && check.dropped.length) {
+    await closeSetupFix(db, t.tickets, "Nothing left in the setup steps for the owner to do.");
     await record(db, { companyId: t.companyId, ticketId: first.ticketId, kind: "decision_raised", summary: `No setup card for "${first.title}": Boss Man checked its record at go-live and ${[...new Set(check.dropped.map((d) => d.fact))].map((f) => `"${f}" is not true`).join(", ")}, so there is nothing for the owner to do.`, at: new Date() });
     return null;
   }
@@ -984,7 +992,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
     .returning({ id: decisions.id, companyId: decisions.companyId });
   if (!row) return null;
   // The steps went out, so a CEO card about them is done with (DR-052).
-  for (const x of t.tickets) await clearOwnerTodo(db, ownerSetupFixKey(x.ticketId), `The fixed setup steps went to the owner.`);
+  await closeSetupFix(db, t.tickets, `The fixed setup steps went to the owner.`);
   await record(db, {
     companyId: row.companyId,
     ticketId: first.ticketId,
@@ -997,6 +1005,13 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
 
 /** The dedupe key for the CEO's card about a live ticket whose setup steps failed the card check (DR-052). */
 export const ownerSetupFixKey = (ticketId: string) => `owner-setup-fix:${ticketId}`;
+
+async function closeSetupFix(db: Db, covered: { ticketId: string }[], why: string) {
+  for (const x of covered) {
+    await clearOwnerTodo(db, ownerSetupFixKey(x.ticketId), why);
+    await releaseClearedKey(db, ownerSetupFixKey(x.ticketId));
+  }
+}
 export const OWNER_SETUP_FIX_PREFIX = "owner-setup-fix:";
 
 /**
@@ -1010,6 +1025,7 @@ async function raiseOwnerSetupFix(db: Db, t: { companyId: string; tickets: { tic
   const nums = await db.select({ id: tickets.id, number: tickets.number }).from(tickets).where(inArray(tickets.id, t.tickets.map((x) => x.ticketId)));
   const refOf = (x: { ticketId: string; title: string }) => ticketRef(co?.prefix, nums.find((n) => n.id === x.ticketId)?.number) ?? `"${x.title}"`;
   const names = t.tickets.map(refOf).join(", ");
+  await releaseAnsweredKey(db, ownerSetupFixKey(first.ticketId));
   const [row] = await db
     .insert(decisions)
     .values({
@@ -1119,6 +1135,9 @@ export const TEAM_NOT_NOW = "Not now";
 export const MODEL_APPROVE = "Approve";
 export const MODEL_EDIT = "Edit";
 export const MODEL_REJECT = "Reject";
+/** BOS-3819: the two choices on a skill-removal card. */
+export const SKILL_REMOVE = "Remove them";
+export const SKILL_KEEP = "Keep them";
 
 export type AnswerExtra = {
   /** A team plan: which proposed hires (by position) the owner ticked; all of them when absent. */
@@ -1315,6 +1334,8 @@ export type DeployWaitHook = {
 
 type TeamPlanHook = (ctx: Extract<DecisionContext, { type: "team_plan" }>, companyId: string, picks: number[]) => Promise<unknown>;
 type SkillHook = (ctx: Extract<DecisionContext, { type: "skill" }>, companyId: string, answer: string, by: string) => Promise<unknown>;
+/** BOS-3819: removes the skills of an approved removal card (services/skills.ts removeApproved). */
+type SkillRemovalHook = (ctx: Extract<DecisionContext, { type: "skill_removal" }>, companyId: string) => Promise<{ removed: { id: string; name: string; source: string; pack: string | null }[]; left: { name: string; why: string }[] }>;
 /** The workflow retro's side of its decisions (services/retro.ts): a check before Apply, and what to do once answered. */
 export type RetroHook = {
   problemApplying(changeId: string): Promise<string | null>;
@@ -1582,6 +1603,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   let retroHook: RetroHook | null = null;
   let onTeamPlan: TeamPlanHook | null = null;
   let onSkill: SkillHook | null = null;
+  let onSkillRemoval: SkillRemovalHook | null = null;
   let loopHooks: LoopHooks | null = null;
   let selfDeploy: SelfDeployHook | null = null;
   let deployWait: DeployWaitHook | null = null;
@@ -2905,6 +2927,34 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       onSkill = hook;
     },
 
+    setSkillRemovalHook(hook: SkillRemovalHook) {
+      onSkillRemoval = hook;
+    },
+
+    /**
+     * BOS-3819: the CEO's one card to remove skills from the library. Owner-tier and in OWNER_ONLY_ANSWER_TYPES, so the CEO
+     * can neither answer it nor withdraw it as a duplicate. The same set of skills asked twice is the same card.
+     */
+    async raiseSkillRemoval(input: { companyId: string; agentId: string; ticketId?: string; skills: { id: string; name: string; source: string; pack: string | null }[]; why: string }) {
+      const dedupeKey = `skill_removal:${createHash("sha256").update(input.skills.map((s) => s.id).sort().join(",")).digest("hex")}`;
+      const names = input.skills.map((s) => s.name).sort();
+      const question = [
+        `The CEO asks to remove ${names.length === 1 ? "this skill" : `these ${names.length} skills`} from the skill library: ${names.join(", ")}.`,
+        `Why: ${input.why.replace(/\s+/g, " ").trim()}`,
+        `No agent has ${names.length === 1 ? "it" : "them"}. "${SKILL_REMOVE}" takes ${names.length === 1 ? "it" : "them"} out of the library for good: to get ${names.length === 1 ? "it" : "one"} back, ${names.length === 1 ? "it" : "that skill"} has to be proposed and security-reviewed again. "${SKILL_KEEP}" changes nothing.`,
+      ].join("\n\n");
+      // A card that ended (kept, removed, withdrawn) must not block asking about the same skills again.
+      await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, dedupeKey), ne(decisions.status, "open")));
+      const [row] = await db
+        .insert(decisions)
+        .values({ companyId: input.companyId, kind: "approval", tier: "owner", question, options: [SKILL_REMOVE, SKILL_KEEP], recommendedOption: SKILL_REMOVE, raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill_removal", skills: input.skills, why: input.why, byAgentId: input.agentId, ...(input.ticketId ? { ticketId: input.ticketId } : {}) } })
+        .onConflictDoNothing()
+        .returning({ id: decisions.id });
+      if (row) return { id: row.id, existing: false };
+      const [open] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open")));
+      return open ? { id: open.id, existing: true } : null;
+    },
+
     /**
      * The owner's call on a proposed skill. One open decision per proposal. A card that ended
      * without installing (answered after a crash, withdrawn or expired) keeps its dedupe key
@@ -3615,6 +3665,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (adviceOf(d.context)?.state === "asking") return { id, advice: adviceOf(d.context)! };
       // The CEO proposed the skill on this card, so it must not get to reword the card the owner decides on (BOS-168).
       if (d.kind === "skill") throw new AnswerError("The CEO proposed this skill, so it can't rewrite this card. If something is unclear, ask the CEO about it in chat.");
+      // BOS-3819: the CEO asked to remove these skills, so it must not get to reword the card (and hide which skills go).
+      if ((d.context as DecisionContext).type === "skill_removal") throw new AnswerError("The CEO asked to remove these skills, so it can't rewrite this card. If something is unclear, ask the CEO about it in chat.");
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       if (!ceo || !wake) throw new AnswerError("This company has no CEO to ask.");
       const advice: Advice = { state: "asking", askedAt: now().toISOString(), ...(note ? { note } : {}), ...(adviceOf(d.context)?.originalQuestion ? { originalQuestion: adviceOf(d.context)!.originalQuestion } : {}) };
@@ -3716,6 +3768,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (d.kind === "permission") throw new AnswerError("A permission request has its command and options already. Use outcome advice to tell the owner what it does and whether to allow it.");
         // The CEO proposed this skill, so it must not get to reword the card the owner decides on (BOS-168).
         if (d.kind === "skill") throw new AnswerError("The CEO proposed this skill, so it can't rewrite this card. If something is unclear, the owner can ask the CEO about it in chat.");
+        // BOS-3819: the CEO asked to remove these skills, so it must not get to reword the card (and hide which skills go).
+        if ((d.context as DecisionContext).type === "skill_removal") throw new AnswerError("The CEO asked to remove these skills, so it can't rewrite this card. If something is unclear, the owner can ask the CEO about it in chat.");
         const ctx = d.context as DecisionContext;
         const asking = sql`${decisions.context}->'advice'->>'state' = 'asking'`;
         // The CEO's urgent mark (BOS-1097, BOS-1110): the same stored field escalate sets, so the card pushes once it is on the owner's tier.
@@ -4120,6 +4174,23 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       await validate(d, answer, extra);
       if (handOff) return handToCeo(d);
       const ctx = d.context as DecisionContext;
+      // BOS-4290: an owner's sign-off or plan approval may end a hold named in the ticket, plan or card. Read the source
+      // wording now, before answering updates any state note, and check it once the answer has gone through.
+      const ownerDecided = !extra.settledBy && !extra.settledByJudge && extra.by !== "ceo";
+      const planApproved = (ctx as { plan?: boolean }).plan === true && (answer === APPROVE_PLAN || answer === ALLOW);
+      const signoffApproved = ctx.type === "risk_review" && answer === APPROVE_MERGE;
+      const otherApproval = ctx.type === "question" && !(ctx as { plan?: boolean }).plan && !!(ctx as { ticketId?: string | null }).ticketId && /^\s*(?:approve(?:d)?|sign(?:ed)?[\s-]?off)\b/i.test(answer);
+      const holdAction = ownerDecided ? (signoffApproved ? ("sign-off" as const) : planApproved ? ("plan approval" as const) : otherApproval ? ("approval" as const) : null) : null;
+      let holdSource: { ticketId: string | null; texts: string[] } | null = null;
+      if (holdAction) {
+        const sourceCtx = ctx as { ticketId?: string | null; planText?: string | null };
+        const tid = sourceCtx.ticketId ?? null;
+        const [tt] = tid ? await db.select({ title: tickets.title, body: tickets.body, stateNote: tickets.stateNote, plan: tickets.plan, ceoPlan: tickets.ceoPlan }).from(tickets).where(eq(tickets.id, tid)) : [];
+        holdSource = {
+          ticketId: tid,
+          texts: [d.question, sourceCtx.planText, tt?.title, tt?.body, tt?.stateNote, tt?.plan, tt?.ceoPlan].filter((x): x is string => typeof x === "string" && !!x.trim()),
+        };
+      }
       // What came in while the card was open, so every later write keeps it (BOS-376). Once the answer is
       // known each repeat is marked settled, and every later write keeps those marks (so a delivery that
       // fails and is re-sent doesn't lose the audit of what this one answer settled).
@@ -4192,13 +4263,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const close = async (h: typeof db) => {
       const [row] = await h
         .update(decisions)
-        // A stale-blocker row frees its key so the blocker can be flagged again if it stalls again; so does a
-        // loop alert (alert-ladder.ts), whose key only stops a repeat while it is open.
+        // A stale-blocker row frees its key so the blocker can be flagged again if it stalls again. Every other
+        // key is let go by the next raise, after the quiet period (card-keys.ts).
         .set({
           status: "answered",
           answer,
           answeredAt: now(),
-          ...(ctx.type === "stale_blocker" || ctx.type === "check_stuck" || ctx.type === "review_stall" || d.dedupeKey?.startsWith("alert:") ? { dedupeKey: null } : {}),
+          ...(ctx.type === "stale_blocker" || ctx.type === "check_stuck" || ctx.type === "review_stall" ? { dedupeKey: null } : {}),
           ...(extra.handled
             ? { context: mergeContext({ advice: { ...adviceOf(d.context), state: "handled", ...extra.handled }, ...(ownerNote ? { answerNote: ownerNote } : {}) }) }
             : settled
@@ -4252,7 +4323,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // for the result is set. Their own answer only; a CEO settling it is answering for them.
       if (infoAsk) {
         try {
-          await startedInfoAnswer(db, d, infoWhy!, { notify: notifyFeed, log, now: now() });
+          await startedInfoAnswer(db, d, infoWhy!, { log, now: now() });
         } catch (err) {
           log(`answering decision ${id} was saved, but telling the owner their answer was received failed: ${(err as Error).message}`);
         }
@@ -4419,6 +4490,38 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
               throw new AnswerError(`${reason} Boss Man closed this card instead of applying it, so nothing was changed.`);
             }
             throw err instanceof AnswerError ? err : new AnswerError((err as Error).message);
+          }
+        }
+      } else if (ctx.type === "skill_removal") {
+        // BOS-3819: only the owner's press on SKILL_REMOVE removes anything (the CEO can't answer this card: OWNER_ONLY_ANSWER_TYPES).
+        let ceoNote: string;
+        if (answer === SKILL_REMOVE) {
+          try {
+            const done = (await onSkillRemoval?.(ctx, d.companyId)) ?? { removed: [], left: ctx.skills.map((s) => ({ name: s.name, why: "removal is not set up on this server" })) };
+            const removed = done.removed.map((s) => s.name);
+            await db.update(decisions).set({ context: mergeContext({ result: { at: now().toISOString(), removed, left: done.left } }) }).where(eq(decisions.id, id));
+            for (const s of done.removed) await record(db, { companyId: d.companyId, ticketId: ctx.ticketId, kind: "skill.removed_by_owner", summary: `The owner removed the skill ${s.name} from the library on the CEO's request. No agent had it.`, detail: { skillId: s.id, name: s.name, source: s.source, pack: s.pack } });
+            const lines = [removed.length ? `Removed from the skill library: ${removed.join(", ")}.` : "Nothing was removed.", ...(done.left.length ? [`Left in the library: ${done.left.map((l) => `${l.name} (${l.why})`).join("; ")}`] : [])];
+            if (ctx.ticketId) {
+              await db.insert(ticketMessages).values({ companyId: d.companyId, ticketId: ctx.ticketId, author: "system", agentId: null, runId: null, delivery: null, text: lines.join("\n") });
+            }
+            ceoNote = `The owner pressed "${SKILL_REMOVE}". ${lines.join(" ")}`;
+          } catch (err) {
+            // Not an expected refusal: keep the card open so the owner can press again.
+            await db.update(decisions).set({ status: "open", answer: null, answeredAt: null, context: d.context as object }).where(eq(decisions.id, id));
+            throw err;
+          }
+        } else {
+          const keptNames = ctx.skills.map((s) => s.name).sort().join(", ");
+          ceoNote = `The owner pressed "${SKILL_KEEP}" on your request to remove ${keptNames}. Every skill stays in the library.`;
+        }
+        if (wake && ctx.byAgentId) {
+          try {
+            const [raiser] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, ctx.byAgentId), isNull(agents.retiredAt)));
+            const ownerNote = extra.note?.trim();
+            if (raiser) await wake({ agentId: raiser.id, ticketId: ctx.ticketId ?? null, reason: "skill decided", priority: 2, note: `${ceoNote}${ownerNote ? ` Their note: ${ownerNote}` : ""}` });
+          } catch (err) {
+            log(`waking the CEO after skill_removal decision ${id} failed: ${(err as Error).message}`);
           }
         }
       } else if (ctx.type === "skill") {
@@ -4593,6 +4696,15 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         } catch (err) {
           log(`answering decision ${id} was saved, but handing the owner's note to the CEO failed: ${(err as Error).message}`);
         }
+      }
+      if (holdAction && holdSource && wake) {
+        await notifyStaleHoldWording(db, {
+          companyId: d.companyId,
+          trigger: { action: holdAction, ticketId: holdSource.ticketId, cardTitle: d.question },
+          texts: holdSource.texts,
+          wake: (w) => wake!({ agentId: w.agentId, reason: w.reason, priority: w.priority, note: w.note }),
+          now: now(),
+        }).catch((err) => log(`answering decision ${id} was saved, but checking stale hold wording failed: ${(err as Error).message}`));
       }
       // BOS-4304: agent:ticket pairs the wakes below already reached, so the parked-ahead loop does not wake them twice.
       const parkedWoken = new Set<string>();
