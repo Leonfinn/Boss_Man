@@ -29,7 +29,7 @@ const company = { id: "c1", name: "Boss Man Co", mission: null, paused: false, t
 const ticket = {
   id: "t1", ref: "BOS-1", title: "Keep the rate limiter honest", number: 1, systemState: "review", outcome: null, assigneeAgentId: "a1", assignee: "Penfold", assignedToOwner: false,
   dueDate: null, blockedBy: [], blockedUntil: null, blockedUntilReason: null, branch: "bossman/fix-rate-limit", risk: "low", size: 2, planFirst: false, plan: null, planApprovedAt: null,
-  featureId: null, milestoneId: null, body: "A short description of the work.", lastActivityAt: "2026-12-24T12:00:00.000Z", createdAt: "2026-12-24T09:00:00.000Z",
+  featureId: null, milestoneId: null, body: "A short description of the work.", lastActivityAt: new Date(Date.now() - 3_600_000).toISOString(), createdAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
   waitingOnOwner: false, reviewStage: "awaiting_review", projectId: "p1", project: "Development", companyId: "c1", repoUrl: "https://github.com/example/example.git", defaultBranch: "main",
   mergeCommit: null, landing: "merge", verifyCommand: null, ownerSignoff: false, pullRequestUrl: null, pullRequestNumber: null, pullRequestNote: null, watcherAgentId: null,
   watchEveryMinutes: null, watchedAt: null, monitorAt: null, monitorNote: null, monitorAttempts: 0, monitorMax: 0, acceptanceCriteria: [], ownerSetup: null, noCode: false, urgent: false, stateNote: null,
