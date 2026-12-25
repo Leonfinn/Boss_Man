@@ -251,23 +251,21 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
   return !!row;
 }
 
-/**
- * Teardown rows an exiting landing can write after a "left" row (BOS-4110): they do not start a new pass through the line,
- * so `lastLineLeft` looks past them when checking whether a landing still owns the ticket's merge check. `landing_turn` is
- * here for its "ended" row; its other actions only come inside an attempt, whose own "attempt" row is newer than the "left".
- */
-const TEARDOWN = ["check_ended", "ci_wait_ended", "landing_turn"];
+/** The rows that start a pass through the line (an approval, a merge attempt) or end it unmerged. */
+const PASS_EDGES = ["approved", "attempt", "left"];
 
 /**
- * BOS-4110: returns the ticket's latest "left" row when no newer non-teardown merge-line event (such as a fresh "attempt")
- * has followed it, or null otherwise. Lets the orphan sweep tell whether a landing owns a merge check job even while the
- * ticket stays in review (e.g. after cancel_merge). Through the partial index on (ticket_id, at).
+ * BOS-4110: the ticket's latest "left" row when no "approved" or "attempt" row has followed it, or null otherwise. Lets the
+ * orphan sweep tell whether a landing owns a merge check job even while the ticket stays in review (e.g. after cancel_merge).
+ * Only those rows count: an exiting landing can still write others after "left" (its check's start or end, its landing
+ * turn's end), and they start no new pass. An adopted merge (BOS-1371) writes no "attempt", but the attempt it carries on
+ * did, after any earlier "left". Through the partial index on (ticket_id, at).
  */
 export async function lastLineLeft(db: Db, ticketId: string): Promise<{ at: Date; to: string; by?: string } | null> {
   const [row] = await db
     .select({ at: activity.at, detail: activity.detail })
     .from(activity)
-    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), notInArray(sql`${activity.detail}->>'event'`, TEARDOWN)))
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, PASS_EDGES)))
     .orderBy(desc(activity.at))
     .limit(1);
   if (!row) return null;
@@ -516,14 +514,7 @@ export async function recordCancelled(db: Db, t: { id: string; companyId: string
  * still retried as before. An approval after the stop also ends the skip: it is a fresh decision to merge.
  */
 export async function lastAttemptCancelled(db: Db, ticketId: string): Promise<boolean> {
-  const [row] = await db
-    .select({ detail: activity.detail })
-    .from(activity)
-    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["approved", "attempt", "left"])))
-    .orderBy(desc(activity.at))
-    .limit(1);
-  const e = row?.detail as unknown as MergeLineEvent | undefined;
-  return e?.event === "left" && e.to === CANCELLED;
+  return (await lastLineLeft(db, ticketId))?.to === CANCELLED;
 }
 
 const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>

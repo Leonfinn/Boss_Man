@@ -49,17 +49,11 @@ export type StoppedMergeCheck = { id: string; was: "queued" | "running" };
 
 /** Plain-language summary of any merge checks stopped by cancelMerge (BOS-4110). */
 export function stoppedChecksNote(stopped: StoppedMergeCheck[]): string {
-  const running = stopped.filter((c) => c.was === "running").map((c) => c.id);
-  const queued = stopped.filter((c) => c.was === "queued").map((c) => c.id);
-  if (running.length && queued.length) {
-    return `Stopped running merge check ${running.join(", ")} (freed its slot) and cancelled queued merge check ${queued.join(", ")}.`;
-  }
-  if (running.length) {
-    return `Stopped running merge check ${running.join(", ")} and freed its slot.`;
-  }
-  if (queued.length) {
-    return `Cancelled queued merge check ${queued.join(", ")} (no check was running).`;
-  }
+  const running = stopped.some((c) => c.was === "running");
+  const queued = stopped.some((c) => c.was === "queued");
+  if (running && queued) return "Its running merge check was stopped and the slot freed, and its queued one was cancelled.";
+  if (running) return "Its running merge check was stopped and the slot freed.";
+  if (queued) return "Its queued merge check was cancelled (none was running).";
   return "No merge check was running or queued.";
 }
 
@@ -81,21 +75,28 @@ export async function cancelMerge(
   const { t } = await ticketWithRepo(ticketId, input.companyId);
   if (t.systemState !== "review") throw new ReviewError(409, "That ticket isn't in review, so it has no merge attempt to stop.");
   if (landings.get(ticketId)?.state !== "running") throw new ReviewError(409, "No merge attempt is running on that ticket, so there is nothing to stop.");
+  // Read before the "left" row: the landing polls for that row and may stop its own check first, which must still be reported.
+  const before = await liveMergeChecks(db, ticketId).catch(() => []);
   await recordCancelled(db, t, input.by);
-  const stoppedChecks = await stopMergeChecks(ctx, ticketId);
+  const stoppedChecks = await stopMergeChecks(ctx, ticketId, before);
   const checkSuffix = stoppedChecks.length ? ` ${stoppedChecksNote(stoppedChecks)}` : "";
   await record(db, { companyId: t.companyId, ...(input.byAgentId ? { agentId: input.byAgentId } : {}), ticketId, kind: "merge_cancelled", summary: `${input.by} stopped the merge attempt, so it gave up its place in the merge queue.${checkSuffix} The ticket is still approved and in review; the merge can be started again.`, detail: { runId: input.runId ?? null } });
   return { stopped: true, stoppedChecks };
 }
+
+type LiveMergeCheck = { id: string; state: string };
+const liveMergeChecks = (db: ReviewCtx["db"], ticketId: string): Promise<LiveMergeCheck[]> =>
+  db.select({ id: checkJobs.id, state: checkJobs.state }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
 
 /**
  * BOS-4110 / BOS-4223: a stopped merge attempt gives up its merge check too, queued or running. The ticket stays in review,
  * so the landing's own left-review cancel (merge-rounds.ts) leaves the job alone: it only cancels a job of a ticket that is
  * out of review, since one back in review gets a new landing that reuses the job. Nothing starts a new landing after a stop,
  * so the job ran on with nobody waiting for it, holding a runner slot and blocking runner updates waiting for checks to drain.
- * A later retry_merge reuses a pass on the same tree as before; only the half-run check is lost.
+ * A later retry_merge reuses a pass on the same tree as before; only the half-run check is lost. `before` is the live jobs
+ * read before the stop was recorded: one the landing cancelled by itself since then is reported too.
  */
-async function stopMergeChecks(ctx: ReviewCtx, ticketId: string): Promise<StoppedMergeCheck[]> {
+async function stopMergeChecks(ctx: ReviewCtx, ticketId: string, before: LiveMergeCheck[]): Promise<StoppedMergeCheck[]> {
   const { db, deps, queue } = ctx;
   const cancel = deps.cancelCheck
     ? (id: string, reason: string) => deps.cancelCheck!(id, reason)
@@ -105,10 +106,12 @@ async function stopMergeChecks(ctx: ReviewCtx, ticketId: string): Promise<Stoppe
   if (!cancel) return [];
   const stoppedChecks: StoppedMergeCheck[] = [];
   try {
-    const live = await db.select({ id: checkJobs.id, state: checkJobs.state }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
-    for (const j of live) {
-      const cancelled = await cancel(j.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => null);
-      if (cancelled !== null) stoppedChecks.push({ id: j.id, was: j.state === "running" ? "running" : "queued" });
+    const live = await liveMergeChecks(db, ticketId);
+    for (const j of [...live, ...before.filter((b) => !live.some((l) => l.id === b.id))]) {
+      await cancel(j.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => null);
+      // Its state now, not the cancel's answer: the landing may have stopped it a moment sooner, or it may have just finished.
+      const [now] = await db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.id, j.id));
+      if (now?.state === "cancelled") stoppedChecks.push({ id: j.id, was: j.state === "running" ? "running" : "queued" });
     }
   } catch {
     // Best effort: a job left running still ends by itself or on the orphan sweep.

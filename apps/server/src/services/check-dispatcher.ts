@@ -596,22 +596,21 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         await ended(job);
       }
       // BOS-1757 / BOS-4110: a merge check (queued or running) lives only while a landing owns it. Cancel any merge job
-      // whose ticket is no longer in review, or whose latest non-teardown merge-line row is "left" (any `to`, including a
-      // stopped merge whose ticket stayed in review). The landing or cancel_merge normally stops it itself; this catches the
-      // rest (a landing lost to a restart, a race during cancel, a CI stop that left the job running). Its slot frees at once.
+      // whose ticket is no longer in review, or whose merge-line rows say it left with no approval or attempt since (any `to`:
+      // a stopped merge whose ticket stayed in review, or a ticket that went out and came back). The landing or cancel_merge
+      // normally stops it itself; this catches the rest (a landing lost to a restart, a race during cancel, a CI stop that
+      // left the job running). Its slot frees at once.
       const openMerge = await db
         .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, systemState: tickets.systemState })
         .from(checkJobs)
         .innerJoin(tickets, eq(tickets.id, checkJobs.ticketId))
         .where(and(eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
-      const lineLeft = new Map<string, { to: string } | null>();
       for (const o of openMerge) {
         if (o.systemState !== "review") {
           await cancelJob(o.id, LEFT_REVIEW_TEXT).catch(() => null);
           continue;
         }
-        if (!lineLeft.has(o.ticketId)) lineLeft.set(o.ticketId, await lastLineLeft(db, o.ticketId));
-        const left = lineLeft.get(o.ticketId);
+        const left = await lastLineLeft(db, o.ticketId); // read just before the cancel, so a fresh attempt written meanwhile keeps its check
         if (left) {
           await cancelJob(o.id, left.to === CANCELLED ? MERGE_CANCELLED_CHECK_TEXT : LEFT_REVIEW_TEXT).catch(() => null);
         }

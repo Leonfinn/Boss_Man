@@ -267,7 +267,7 @@ describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", (
     expect(await runnerChecks(s.db, new Date())).toEqual([]);
   });
 
-  // BOS-4110: cancel_merge's reply says whether a running check was stopped (and names the job id).
+  // BOS-4110: cancel_merge's reply says whether a running check was stopped, in plain words (no job id).
   it("cancel_merge MCP reply reports whether a running check was stopped, a queued check was cancelled, or none was active", async () => {
     const s = await setup();
     const [ceo] = await s.db.insert(agents).values({ companyId: s.co.id, name: "Ada", role: "ceo", agentKind: "claude" }).returning();
@@ -286,14 +286,33 @@ describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", (
     const queued = (await checkQueue(s.db).enqueue({ companyId: s.co.id, projectId: s.project.id, ticketId: t.id, kind: "merge", scope: "full", commit: "cq", tree: "tree-q" } as never)).job;
     const qReply = (await call({ action: "cancel_merge", ticketId: t.id })) as { isError?: boolean; content: Array<{ text: string }> };
     expect(qReply.isError).toBeFalsy();
-    expect(qReply.content[0]!.text).toContain(`Cancelled queued merge check ${queued.id} (no check was running).`);
+    expect(qReply.content[0]!.text).toContain("Its queued merge check was cancelled (none was running).");
+    expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, queued.id)))[0]!.state).toBe("cancelled");
 
     // Case 3: running merge check
     const running = (await checkQueue(s.db).enqueue({ companyId: s.co.id, projectId: s.project.id, ticketId: t.id, kind: "merge", scope: "full", commit: "cr", tree: "tree-r" } as never)).job;
     await s.db.update(checkJobs).set({ state: "running", startedAt: new Date() }).where(eq(checkJobs.id, running.id));
     const rReply = (await call({ action: "cancel_merge", ticketId: t.id })) as { isError?: boolean; content: Array<{ text: string }> };
     expect(rReply.isError).toBeFalsy();
-    expect(rReply.content[0]!.text).toContain(`Stopped running merge check ${running.id} and freed its slot.`);
+    expect(rReply.content[0]!.text).toContain("Its running merge check was stopped and the slot freed.");
+    expect(rReply.content[0]!.text).not.toContain(running.id);
+  });
+
+  // BOS-4110: the landing polls for the "left" row and may cancel its own check before cancel_merge gets to it.
+  it("still reports the running check when the landing stopped it first", async () => {
+    const s = await setup();
+    const t = await s.ticket("review");
+    const q = checkQueue(s.db);
+    const j = (await q.enqueue({ companyId: s.co.id, projectId: s.project.id, ticketId: t.id, kind: "merge", scope: "full", commit: "c1", tree: "tree-1" } as never)).job;
+    await s.db.update(checkJobs).set({ state: "running", startedAt: new Date() }).where(eq(checkJobs.id, j.id));
+    s.landings.set(t.id, { state: "running", startedAt: new Date().toISOString() });
+    // The landing's cancel lands between the stop being asked for and cancelMerge's own: its answer is then "nothing to cancel".
+    s.ctx.deps.cancelCheck = async (id: string, reason: string) => {
+      await q.cancel(id, "The ticket left review, so its merge check was stopped.");
+      return q.cancel(id, reason);
+    };
+    const r = await cancelMerge.call(s.self, s.ctx, t.id, { by: "the CEO (Ada)", byAgentId: s.worker.id, companyId: s.co.id });
+    expect(r.stoppedChecks).toEqual([{ id: j.id, was: "running" }]);
   });
 
   // BOS-4223: 11 Dec 11:30:09, the CEO stopped BOS-4128's merge while its merge check ran; the ticket stayed in review, so

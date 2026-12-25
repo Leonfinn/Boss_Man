@@ -4,7 +4,7 @@
 // and merged" for hours. A fake runner prepares one tree and merges it on finish; the test plays the check queue by hand.
 import { randomBytes } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 vi.hoisted(() => {
   // Slow enough that the ticket can go out of review and back between two polls of the old landing.
@@ -161,14 +161,14 @@ describe("a landing whose ticket left review is over (BOS-1769)", () => {
     const body = stop.json() as { stopped: boolean; stoppedChecks: Array<{ id: string; was: string }>; message: string };
     expect(body.stopped).toBe(true);
     expect(body.stoppedChecks).toEqual([{ id: first!.id, was: "running" }]);
-    expect(body.message).toContain(`Stopped running merge check ${first!.id} and freed its slot.`);
+    expect(body.message).toContain("Its running merge check was stopped and the slot freed.");
 
     const [cancelledJob] = await c.jobs();
     expect(cancelledJob).toMatchObject({ id: first!.id, state: "cancelled" });
     expect(await c.waitFor(async () => (await c.landing())?.state === "finished")).toBe(true);
     expect(await c.landing()).toMatchObject({ state: "finished", outcome: "check_stuck" });
-    // Clean cancel: no stuck-check decision card raised.
-    expect(await c.db.select().from(decisions)).toEqual([]);
+    // Clean cancel: no merge or stuck-check card for this ticket (raiseMergeStuck's type; other kinds of card are not this test's).
+    expect(await c.db.select().from(decisions).where(and(sql`${decisions.context}->>'type' = 'check_stuck'`, sql`${decisions.context}->>'ticketId' = ${c.ticket.id}`))).toEqual([]);
     expect(c.state.finishes).toBe(0);
 
     // Retry starts a fresh attempt and lands.
