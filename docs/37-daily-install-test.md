@@ -37,7 +37,7 @@ The run goes red and the output is kept. Boss Man's main CI watcher (`apps/serve
 
 The output of each machine is the run's artifact `live-install-amd64` or `live-install-arm64`: `result.json` (time, pass or fail, why, each command's seconds), `commands.json`, one `output-N.log` per command with the full output, and copies of the pages read.
 
-The anonymous GitHub release lookup in the page's command is limited to 60 an hour per address, and GitHub's machines share addresses, so another project's job can use it up before this run starts. Before a command that asks GitHub's API, the test reads what is left (`https://api.github.com/rate_limit`, which costs none of it); with fewer than 5 requests left it waits for the reset time GitHub names, up to 45 minutes in all for the run (`LIVE_INSTALL_QUOTA_WAIT_SECONDS`). A reset further off than that is not waited for: the command runs and fails. When a command's output still shows the limit, the test tries again (3 tries, 90 seconds apart, each after the same reading); any other failure is reported at once.
+The anonymous GitHub release lookup in the page's command is limited to 60 an hour per address, and GitHub's machines share addresses. When a command's output shows that limit, the test tries again (3 tries, 90 seconds apart); any other failure is reported at once.
 
 ## Settings (optional)
 
