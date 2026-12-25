@@ -49,9 +49,10 @@ export type ClearWhen =
   | { kind: "ceoCardAnswered"; decisionId: string }
   /**
    * A token-expiry card (BOS-2825): the secret has a newer version than the one the card named, so a new value
-   * was saved. The date closing it would miss a token replaced early but saved without a new date.
+   * was saved; or its end date no longer matches the one the card named (changed or cleared, BOS-4012). The
+   * version alone would miss a token replaced early but saved without a new date, and a date changed on its own.
    */
-  | { kind: "secretReplaced"; secretId: string; version: number }
+  | { kind: "secretReplaced"; secretId: string; version: number; expiresAt?: string | null }
   /** The cost repair's held card (BOS-3206): the owner applied it anyway, so the held marker is gone. */
   | { kind: "costRepairReleased"; companyId: string }
   /** The Google sign-in card (BOS-3379): agy on the company's runner says it is signed in again. */
@@ -329,6 +330,15 @@ export const ALERT_KINDS = {
   // opencode-vacuum.ts (BOS-622): the runner killed the OpenCode prune's one-off VACUUM at its cap. One card per runner per day.
   opencode_vacuum_cut: {
     topRung: "ceo",
+  },
+  // runner-oom.ts (BOS-4036): the runner container's cgroup oom_kill counter rose (a process in the runner was killed for memory).
+  // Stops at the CEO; folds repeated kills into the open card for the same runner so the CEO is told once.
+  runner_oom_kill: {
+    topRung: "ceo",
+    // Raised only when a new kill happens, never for one already told: a kill after the answer is always news.
+    repeat: 0,
+    groupBy: (c) => (c.runnerId ? `runner-oom:${c.runnerId}` : null),
+    title: (_c, n) => `Runner killed processes for memory (${n} incidents)`,
   },
   // watchdog.ts spareCapacity (BOS-659): the company is under-used while work waits, and picking the
   // next ticket is a judgement call. Stops at the CEO; one card per company folds the stretches together.

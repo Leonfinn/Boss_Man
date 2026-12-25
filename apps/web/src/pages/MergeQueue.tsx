@@ -38,7 +38,7 @@ export function ReleaseWindowLines({ windows }: { windows: ReleaseWindow[] }) {
     <>
       {windows.map((w) => (
         <p key={w.projectId} className="mq-held-fix" role="status" data-release-window="true">
-          <strong>Release window open{windows.length > 1 ? ` in ${w.project}` : ""}: changes to workflow files wait.</strong> {w.why} It {w.closes}.
+          <strong>Release window open{windows.length > 1 ? ` in ${w.project}` : ""}: changes to workflow files or the docs-check line wait.</strong> {w.why} It {w.closes}.
         </p>
       ))}
     </>

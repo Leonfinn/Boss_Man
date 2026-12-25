@@ -4,7 +4,7 @@
 # beside docker-compose.images.yml and images.env, so nothing needs a checkout of the source:
 #
 #   curl -fsSL "https://github.com/<owner>/<repo>/releases/download/<newest tag>/install-images.sh" | bash
-#   (the guide's command finds the newest tag itself; to give options, end it with: | bash -s -- --host <address>)
+#   (the guide's command finds the newest tag itself and passes it on: | bash -s -- --version <tag>, with any other options after it)
 #
 # It needs only Docker with the Compose plugin, curl and bash: no openssl, git, sudo or source code. It makes the folder, downloads
 # the release's compose file and images.env (and checks their signatures when cosign is installed), asks for the address the web
@@ -128,7 +128,7 @@ if [ "$hostkind" = truenas ]; then
       read -r dir <"$tty_file" || true
       [ -n "$dir" ] || die "no folder given. Nothing was made; run this again."
     else
-      die "there is no terminal to ask for the folder on. Run this again and give it: add '-s -- --dir /mnt/<your pool>/boss-man' after 'bash' (TrueNAS keeps your storage pools in /mnt; the home folder is on the boot disk, so it is not used). Nothing was made."
+      die "there is no terminal to ask for the folder on. Run this again and give it: in the command you pasted, type '--dir /mnt/<your pool>/boss-man' right after '--version \"\$V\"' (if you run the saved file, add it after the file's name). TrueNAS keeps your storage pools in /mnt; the home folder is on the boot disk, so it is not used. Nothing was made."
     fi
   fi
   case "$dir" in
@@ -186,6 +186,48 @@ fi
 # from the terminal; with no terminal to ask on (a pipe from another program, a script) and no --host, the command stops here, before
 # it makes the folder, so nothing is left half-installed. --yes says "this machine only" instead of asking.
 loopback() { case "$1" in 127.*|localhost) return 0 ;; esac; return 1; }
+is_ipv4() {
+  local IFS=. a b c d
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  read -r a b c d <<<"$1"
+  [ "$a" -le 255 ] && [ "$b" -le 255 ] && [ "$c" -le 255 ] && [ "$d" -le 255 ]
+}
+# Private, loopback, link-local and Tailscale/CGNAT IPv4 ranges are not public internet addresses (BOS-4208).
+is_private_ipv4() {
+  local IFS=. a b c d
+  is_ipv4 "$1" || return 1
+  read -r a b c d <<<"$1"
+  [ "$a" -eq 127 ] && return 0
+  [ "$a" -eq 10 ] && return 0
+  [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] && return 0
+  [ "$a" -eq 192 ] && [ "$b" -eq 168 ] && return 0
+  [ "$a" -eq 169 ] && [ "$b" -eq 254 ] && return 0
+  [ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ] && return 0
+  return 1
+}
+public_host_addrs() {
+  local h="$1" ip addrs="" out=()
+  [ "$h" = localhost ] && return 0
+  if [ "$h" = 0.0.0.0 ]; then
+    addrs="$(hostname -I 2>/dev/null || true)"
+  elif is_ipv4 "$h"; then
+    addrs="$h"
+  else
+    addrs="$(getent ahostsv4 "$h" 2>/dev/null | awk '{print $1}' | sort -u || true)"
+    [ -n "$addrs" ] || addrs="$(getent hosts "$h" 2>/dev/null | awk '{print $1}' | sort -u || true)"
+  fi
+  for ip in $addrs; do
+    if is_ipv4 "$ip" && ! is_private_ipv4 "$ip"; then out+=("$ip"); fi
+  done
+  [ "${#out[@]}" -eq 0 ] || printf '%s\n' "${out[*]}"
+}
+warn_public_host() {
+  local h="$1" addrs="$2" p="${3:-3100}"
+  say "WARNING: $h resolves to a public internet address ($addrs)."
+  say "Boss Man will listen on plain HTTP on the internet. Anyone who can reach port $p can see the sign-in page and your login password in transit."
+  say "Prefer a private network address, Tailscale (100.64.0.0/10), a firewall, or an HTTPS reverse proxy in front of Boss Man."
+  say "A one-time setup code is still required to create the first owner account."
+}
 if [ "$fresh" = 1 ] && [ -z "$host" ]; then
   if [ "$yes" = 1 ]; then
     host=127.0.0.1
@@ -204,7 +246,7 @@ if [ "$fresh" = 1 ] && [ -z "$host" ]; then
     host="${host:-127.0.0.1}"
     valid_host "$host" || die "'$host' is not an address or host name. Nothing was made; run this again."
   else
-    die "there is no terminal to ask for the address on. Run this again and give it: add '-s -- --host <address>' after 'bash' (the address is this machine's address on your network, or 0.0.0.0 for every address, or 127.0.0.1 for this machine only). Nothing was made."
+    die "there is no terminal to ask for the address on. Run this again and give it: in the command you pasted, type '--host <address>' right after '--version \"\$V\"' (if you run the saved file, add it after the file's name). The address is this machine's address on your network, or 0.0.0.0 for every address, or 127.0.0.1 for this machine only. Nothing was made."
   fi
 fi
 
@@ -229,11 +271,12 @@ fetch_release_files() {
     tag="v$version"
   else
     say "looking for the newest release of $repo"
-    local json
-    json="$(curl -fsS "https://api.github.com/repos/$repo/releases")" \
-      || die "GitHub did not answer the question for the newest release, often because it limits how often one address can ask. Wait a few minutes and run this again, or pick one with --version."
-    # The same read as the guide's by-hand line: the API lists releases newest first, pre-releases included.
-    tag="$(grep -m1 '"tag_name"' <<<"$json" | cut -d '"' -f 4 || true)"
+    local feed
+    # The releases feed, not api.github.com: the API answers one address only 60 times an hour, shared by everyone behind it (BOS-4825).
+    feed="$(curl -fsSL "https://github.com/$repo/releases.atom")" \
+      || die "GitHub did not answer the question for the newest release. Wait a few minutes and run this again, or pick one with --version."
+    # The same read as the guide's by-hand line: the feed lists releases newest first, pre-releases included.
+    tag="$(grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' <<<"$feed" | head -n 1 | cut -d / -f 3 || true)"
     [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "could not read a release tag from GitHub's answer (got '${tag:0:40}'). Run this again with --version <x.y.z>."
   fi
   base="https://github.com/$repo/releases/download/$tag"
@@ -287,6 +330,11 @@ else
   port="$(grep -s '^BOSSMAN_HOST_PORT=' images.env | tail -n 1 | cut -d= -f2- || true)"
 fi
 port="${port:-$(grep -s '^BOSSMAN_HOST_PORT=' images.env | tail -n 1 | cut -d= -f2- || true)}"; port="${port:-3100}"
+public_addrs="$(public_host_addrs "$host" || true)"
+if [ -n "$public_addrs" ]; then
+  echo
+  warn_public_host "$host" "$public_addrs" "$port"
+fi
 
 # 4. The keys. The setup step never replaces a file that exists, and says which it made and which it kept.
 say "making the keys (safe to repeat: it never replaces a key that exists)"
@@ -301,6 +349,7 @@ if ! dc run --rm setup >"$setup_log" 2>&1; then
 fi
 if grep -q '^Created ' "$setup_log"; then made+=("made the keys: $(grep '^Created ' "$setup_log" | sed 's/^Created //' | paste -sd, - | sed 's/,/, /g')"); fi
 if grep -q '^Kept ' "$setup_log"; then kept+=("the keys: $(grep '^Kept ' "$setup_log" | sed 's/^Kept \(.*\) (already.*$/\1/' | paste -sd, - | sed 's/,/, /g') (never replaced)"); fi
+setup_code="$(grep -m1 '^One-time setup code: ' "$setup_log" | sed 's/^One-time setup code: //' || true)"
 
 # 5. Start. Compose starts the database, its backup, the proxy and the updater; the updater makes the server and the launcher.
 say "starting Boss Man (the first start downloads the images and takes a few minutes)"
@@ -340,6 +389,14 @@ if [ "$host" = 0.0.0.0 ]; then
   fi
 else
   say "Boss Man is running. Open http://$shown:$port in a browser and make the owner account."
+fi
+if [ -n "$setup_code" ]; then
+  say "One-time setup code: $setup_code"
+  say 'Enter this code on the "Create owner account" page. If you already have an owner account, ignore it: it no longer works.'
+fi
+if [ -n "$public_addrs" ]; then
+  echo
+  warn_public_host "$host" "$public_addrs" "$port"
 fi
 if [ "$hostkind" = lxc ]; then
   echo
