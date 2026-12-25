@@ -22,6 +22,7 @@ needed_path() {
     .dockerignore) return 0 ;; # scripts/host-deployer.test.sh checks it IS a hand-apply path and excludes .env
     package.json | pnpm-lock.yaml | pnpm-workspace.yaml) return 0 ;;
     docs/35-install-from-images.md) return 0 ;; # scripts/install-images.test.sh checks the guide exists
+    docs/31-phone-notifications.md | docs/33-public-portal-cloudflare.md) return 0 ;; # scripts/install-images-script.test.sh runs their release lookup (BOS-4825)
     docs/00-first-time-install.md) return 0 ;; # scripts/install-images-script.test.sh checks it has no placeholder on an install-images.sh line (BOS-4137)
     docs/32-proxmox.md) return 0 ;; # scripts/install-images-script.test.sh checks it names the Nesting setting (BOS-3691)
     docs/06-install-truenas.md | docs/15-penpot.md | docs/23-updating.md | docs/29-tune-and-troubleshoot.md) return 0 ;; # scripts/host-deployer-backup-modes.test.sh checks their manual backup and lock-down commands (BOS-4367)

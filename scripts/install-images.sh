@@ -4,7 +4,7 @@
 # beside docker-compose.images.yml and images.env, so nothing needs a checkout of the source:
 #
 #   curl -fsSL "https://github.com/<owner>/<repo>/releases/download/<newest tag>/install-images.sh" | bash
-#   (the guide's command finds the newest tag itself; to give options, end it with: | bash -s -- --host <address>)
+#   (the guide's command finds the newest tag itself and passes it on: | bash -s -- --version <tag>, with any other options after it)
 #
 # It needs only Docker with the Compose plugin, curl and bash: no openssl, git, sudo or source code. It makes the folder, downloads
 # the release's compose file and images.env (and checks their signatures when cosign is installed), asks for the address the web
@@ -128,7 +128,7 @@ if [ "$hostkind" = truenas ]; then
       read -r dir <"$tty_file" || true
       [ -n "$dir" ] || die "no folder given. Nothing was made; run this again."
     else
-      die "there is no terminal to ask for the folder on. Run this again and give it: add '-s -- --dir /mnt/<your pool>/boss-man' after 'bash' (TrueNAS keeps your storage pools in /mnt; the home folder is on the boot disk, so it is not used). Nothing was made."
+      die "there is no terminal to ask for the folder on. Run this again and give it: in the command you pasted, type '--dir /mnt/<your pool>/boss-man' right after '--version \"\$V\"' (if you run the saved file, add it after the file's name). TrueNAS keeps your storage pools in /mnt; the home folder is on the boot disk, so it is not used. Nothing was made."
     fi
   fi
   case "$dir" in
@@ -204,7 +204,7 @@ if [ "$fresh" = 1 ] && [ -z "$host" ]; then
     host="${host:-127.0.0.1}"
     valid_host "$host" || die "'$host' is not an address or host name. Nothing was made; run this again."
   else
-    die "there is no terminal to ask for the address on. Run this again and give it: add '-s -- --host <address>' after 'bash' (the address is this machine's address on your network, or 0.0.0.0 for every address, or 127.0.0.1 for this machine only). Nothing was made."
+    die "there is no terminal to ask for the address on. Run this again and give it: in the command you pasted, type '--host <address>' right after '--version \"\$V\"' (if you run the saved file, add it after the file's name). The address is this machine's address on your network, or 0.0.0.0 for every address, or 127.0.0.1 for this machine only. Nothing was made."
   fi
 fi
 
@@ -229,11 +229,12 @@ fetch_release_files() {
     tag="v$version"
   else
     say "looking for the newest release of $repo"
-    local json
-    json="$(curl -fsS "https://api.github.com/repos/$repo/releases")" \
-      || die "GitHub did not answer the question for the newest release, often because it limits how often one address can ask. Wait a few minutes and run this again, or pick one with --version."
-    # The same read as the guide's by-hand line: the API lists releases newest first, pre-releases included.
-    tag="$(grep -m1 '"tag_name"' <<<"$json" | cut -d '"' -f 4 || true)"
+    local feed
+    # The releases feed, not api.github.com: the API answers one address only 60 times an hour, shared by everyone behind it (BOS-4825).
+    feed="$(curl -fsSL "https://github.com/$repo/releases.atom")" \
+      || die "GitHub did not answer the question for the newest release. Wait a few minutes and run this again, or pick one with --version."
+    # The same read as the guide's by-hand line: the feed lists releases newest first, pre-releases included.
+    tag="$(grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' <<<"$feed" | head -n 1 | cut -d / -f 3 || true)"
     [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "could not read a release tag from GitHub's answer (got '${tag:0:40}'). Run this again with --version <x.y.z>."
   fi
   base="https://github.com/$repo/releases/download/$tag"
