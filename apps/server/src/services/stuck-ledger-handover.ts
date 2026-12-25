@@ -17,6 +17,7 @@ import type { Db } from "../db/client.js";
 import { activity, agents, decisions, reviewRequests, runs, ticketReviews, tickets } from "../db/schema.js";
 import { APPROVE_MERGE, APPROVE_WORK } from "./decisions.js";
 import { openBlockers } from "./ticket-links.js";
+import { BOSS_MAN_SEND_BACK } from "./boss-man-moves.js";
 import type { ExpectRule } from "./stuck-ledger.js";
 
 export const HANDOVER_KINDS = ["blocked-until-passed", "review-no-verdict", "signed-off-not-in-review", "backwards-move"] as const;
@@ -247,12 +248,24 @@ async function signoffStarts(db: Db, at: Date): Promise<StartInput[]> {
   return cards.filter((c) => c.at && c.ticketId).map((c) => ({ companyId: c.companyId, kind: "signed-off-not-in-review" as const, subject: c.ticketId!, ref: {}, startedAt: c.at! }));
 }
 
-/** "backwards-move" starts: a move out of review by a person or agent (not Boss Man's own step) on a ticket whose round had passed. */
+/**
+ * "backwards-move" starts: a move out of review by a person or agent (not Boss Man's own step) on a ticket whose round had
+ * passed. BOS-4636: Boss Man's own send-backs are recognised by the structured mark on their state row (`detail.source`),
+ * not by wording; the old ": Boss Man" summary check stays only so rows written before that mark are still skipped.
+ */
 async function backwardsStarts(db: Db, at: Date): Promise<StartInput[]> {
   const moves = await db
     .select({ ticketId: activity.ticketId, companyId: activity.companyId, summary: activity.summary, at: activity.at })
     .from(activity)
-    .where(and(eq(activity.kind, "state"), sql`${activity.summary} ~ '^review -> (in_progress|ready|backlog)'`, sql`${activity.summary} !~ ': Boss Man'`, gte(activity.at, new Date(at.getTime() - LOOKBACK_MS))));
+    .where(
+      and(
+        eq(activity.kind, "state"),
+        sql`${activity.summary} ~ '^review -> (in_progress|ready|backlog)'`,
+        sql`coalesce(${activity.detail}->>'source', '') <> ${BOSS_MAN_SEND_BACK}`,
+        sql`${activity.summary} !~ ': Boss Man'`,
+        gte(activity.at, new Date(at.getTime() - LOOKBACK_MS)),
+      ),
+    );
   const out: StartInput[] = [];
   for (const m of moves) {
     if (!m.ticketId) continue;
