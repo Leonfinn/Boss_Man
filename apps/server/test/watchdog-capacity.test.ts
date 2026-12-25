@@ -152,6 +152,31 @@ describe("idle-capacity rules 3 and 4 (BOS-659)", () => {
     expect((await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "spare_capacity_alert")))).toHaveLength(2);
   });
 
+  it("raises a new spare-capacity card after a busy stretch even when the last one was answered (BOS-4788)", async () => {
+    await ctx.switchOn();
+    await ctx.busy(8);
+    await ctx.ticket({ title: "Shipped work", systemState: "review" });
+    await ctx.watchdog.run();
+    await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: ctx.now() }).where(eq(decisions.id, (await ctx.cards())[0]!.id));
+    const open = async () => (await ctx.db.select().from(decisions)).filter((d) => d.status === "open" && d.question.includes("run slots are busy"));
+    const busyThenQuiet = async (minutes: number) => {
+      await ctx.free();
+      await ctx.busy(9);
+      ctx.advance(minutes);
+      await ctx.watchdog.run();
+      await ctx.free();
+      await ctx.busy(8);
+      ctx.advance(5);
+      await ctx.watchdog.run();
+    };
+    await busyThenQuiet(5);
+    expect(await open()).toHaveLength(0);
+    // Still quiet once the hour is over: the refused raise must not have counted as telling the CEO.
+    ctx.advance(60);
+    await ctx.watchdog.run();
+    expect(await open()).toHaveLength(1);
+  });
+
   it("stays quiet when the company is busy enough, or nothing is waiting", async () => {    await ctx.switchOn();
     // 9 busy (rule 3/4 clear) with ready work waiting: nothing to say.
     await ctx.busy(9);

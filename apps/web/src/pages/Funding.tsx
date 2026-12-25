@@ -1,7 +1,7 @@
-import { useState } from "react";
-import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { api, usd, type BudgetRow, type Company, type FundingSharesView, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { byCompanyBreakdown, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, whoUsedItBreakdown, windowHasReset, windowLabel } from "@boss-man/shared";
+import { byCompanyBreakdown, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
@@ -805,18 +805,20 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
           {message.text}
         </span>
       )}
-      {/* Security round 1 (B2): agy must read its own sign-in, so an agent on a Gemini model can too. Scopes read from
+      {/* Security round 1 (B2): agy must read its own sign-in. BOS-4549: with the agent fence on, the runner keeps an agent's
+          commands and file tools from it, but for a swapped link at the right moment; with it off, commands can read it. The
+          card says both, since each runner may differ. Scopes read from
           agy 1.5.23's own sign-in link on 4 Dec 2026: cloud-platform and offline access, among others. BOS-4144: the
           warning stays one line with the "!" mark; the rest of it and Google's terms fold under "About this sign-in",
           which opens by itself until Google is signed in (design BOS-4131 section 4.1). */}
       <span className="card-warning">
         <span>
-          <strong>Agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
+          <strong>With the agent fence off, agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
         </span>
       </span>
       <Fold stateKey={fundingFoldKey(source.id, "about-signin")} label="About this sign-in" meta="why, and Google's terms" forceOpen={state !== "signed_in" || !!link}>
         <span style={{ fontSize: 12 }}>
-          Google's tool needs it on the runner, so an agent running there can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
+          Google's tool needs it on the runner. With the agent fence on (Settings → Permissions), Boss Man keeps an agent's commands and file tools away from it, though an agent that tried on purpose might still find a way. With the fence off, an agent can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
         </span>
         <span className="muted" style={{ fontSize: 12 }}>
           Agents on this subscription run through Google's own Antigravity tool on your runner, as Google's terms allow; the sign-in stays there and never reaches Boss Man's server. Use a personal Google Account (not Workspace), for your own subscription only. Google uses these conversations to improve its products unless you turn that off in Antigravity's settings (where exactly: not yet confirmed). Boss Man's own model calls stay on your other funding sources.
@@ -863,6 +865,526 @@ function CardTokens({ s }: { s: FundingStatus }) {
 /** The provider's own name for its usage figure (BOS-3337): "OpenRouter says: $x used". */
 const providerName = (p: string) => (p === "openrouter" ? "OpenRouter" : p.charAt(0).toUpperCase() + p.slice(1));
 
+/** "Sat 22:00": a reset time, short, for the shares block (DR-099, BOS-4677). */
+const resetShort = (iso: string | null) => {
+  if (!iso) return "the reset";
+  const d = new Date(iso);
+  return `${d.toLocaleDateString(undefined, { weekday: "short" })} ${d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false })}`;
+};
+/** "07:10 today", "07:10 yesterday", else "Wed 23 Dec, 07:10": when a reading was taken (DR-099 state 6). */
+const readingWhen = (iso: string) => {
+  const d = new Date(iso);
+  const now = new Date();
+  const day = (x: Date) => x.toLocaleDateString(undefined, { year: "numeric", month: "2-digit", day: "2-digit" });
+  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+  if (day(d) === day(now)) return `${time} today`;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (day(d) === day(yesterday)) return `${time} yesterday`;
+  return when(iso);
+};
+type SharesWeek = NonNullable<FundingStatus["weeklyShares"]>[number];
+type SharesMeter = SharesWeek & { steps: ShareStep[]; weekLeft: number };
+type RowStanding = ShareStanding & Partial<Pick<CompanyStanding, "held" | "inside">>;
+type ShareRow = { key: string; name: string; companyIds: string[]; together: boolean; percent: number; standing: RowStanding };
+
+/** A weekly meter's hourly stretches, for shareLending (the hold's own rule). */
+function sharesMeters(s: FundingStatus): SharesMeter[] {
+  return (s.weeklyShares ?? []).filter((w): w is SharesMeter => Array.isArray(w.steps) && typeof w.weekLeft === "number");
+}
+/** The fullest weekly meter is shown by name; any others fold away (DR-099 question 7). */
+function pickSharesMeter(s: FundingStatus): { main: SharesMeter; others: SharesMeter[] } | null {
+  const meters = sharesMeters(s);
+  if (!meters.length) return null;
+  const sorted = [...meters].sort((a, b) => b.total - a.total || (a.window === "seven_day" ? -1 : b.window === "seven_day" ? 1 : a.window.localeCompare(b.window)));
+  return { main: sorted[0]!, others: sorted.slice(1) };
+}
+/**
+ * Standings from the shared rule the hold uses: no separate arithmetic on the page. For saved shares the server's
+ * `standing` already holds used, kept and whether work is held (BOS-4676), so the card takes them as they are.
+ * Only while the saved view matches the server's: after a Save the server's `standing` is for the old shares until
+ * the status reloads, so the card works the new shares out with shareLending just as the hold does.
+ */
+function shareStandings(
+  s: FundingStatus,
+  view: FundingSharesView,
+  lending: boolean,
+  percents: Record<string, number>,
+  meter: SharesMeter,
+  useServerStanding = false,
+): { companies: Record<string, RowStanding>; spare: number } {
+  if (useServerStanding && meter.standing) return { companies: meter.standing, spare: 0 };
+  return shareLending({
+    holdAt: Math.round((s.source.quotaHoldAt ?? 0.95) * 100),
+    lending,
+    shares: percents,
+    companies: [...view.shares, ...view.noShare].map((c) => c.companyId),
+    steps: meter.steps,
+    weekLeft: meter.weekLeft,
+  });
+}
+const savedPercents = (view: FundingSharesView) => Object.fromEntries(view.shares.map((c) => [c.companyId, c.percent]));
+function shareRows(view: FundingSharesView, result: { companies: Record<string, RowStanding> }): ShareRow[] {
+  const rows: ShareRow[] = [];
+  for (const c of view.shares) {
+    const standing = result.companies[c.companyId];
+    if (standing) rows.push({ key: c.companyId, name: c.name, companyIds: [c.companyId], together: false, percent: c.percent, standing });
+  }
+  if (view.noShare.length) {
+    const standing = result.companies[view.noShare[0]!.companyId];
+    if (standing) {
+      rows.push({
+        key: "no-share",
+        name: `Companies with no share (${view.noShare.length})`,
+        companyIds: view.noShare.map((c) => c.companyId),
+        together: true,
+        percent: Math.max(0, 100 - view.total),
+        standing,
+      });
+    }
+  }
+  return rows;
+}
+/** Borrowing or held companies come first; with more than five companies the rest fold (DR-099 question 7). */
+function orderShareRows(rows: ShareRow[]): ShareRow[] {
+  const priority = (r: ShareRow) => (r.standing.why === "borrowing" || !r.standing.mayStart ? 0 : 1);
+  return rows.map((r, i) => ({ r, i })).sort((a, b) => priority(a.r) - priority(b.r) || a.i - b.i).map((x) => x.r);
+}
+
+/**
+ * "Shares between companies" on a subscription's card (DR-099, BOS-4677; design BOS-4672): saved shares per company,
+ * the lending switch, and the week's figures from shareLending - the same rule the hold uses. Shown for a Claude
+ * subscription (weekly reset, known prices) with two or more companies, or one company that still holds a saved share
+ * (the hold still applies to it; other plans wait for BOS-4678).
+ */
+function SharesBlock({ s, onSaved }: { s: FundingStatus; onSaved?: () => void }) {
+  const saved = s.shares ?? null;
+  const serverKey = JSON.stringify(saved);
+  const [override, setOverride] = useState<FundingSharesView | null>(null);
+  const savedKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (!override) return;
+    // Drop the local Save answer once the server has it, or when a newer server answer arrives (another tab's save).
+    if (JSON.stringify(override) === serverKey || serverKey !== savedKeyRef.current) setOverride(null);
+  }, [override, serverKey]);
+  const view = override ?? saved;
+  const useServerStanding = view === saved;
+  const [mode, setMode] = useState<"view" | "edit">("view");
+  const [raw, setRaw] = useState<Record<string, string>>({});
+  const [lend, setLend] = useState(saved?.lending ?? true);
+  const [foldOpen, setFoldOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const actionRef = useRef<HTMLButtonElement>(null);
+  const refocusRef = useRef(false);
+  useEffect(() => {
+    if (mode === "view" && refocusRef.current) {
+      refocusRef.current = false;
+      actionRef.current?.focus();
+    }
+  }, [mode, view]);
+
+  if (!view || s.source.kind !== "subscription" || s.source.provider !== "anthropic") return null;
+  const all = [
+    ...view.shares.map((c) => ({ companyId: c.companyId, name: c.name, saved: c.percent })),
+    ...view.noShare.map((c) => ({ companyId: c.companyId, name: c.name, saved: 0 })),
+  ];
+  if (all.length < 2 && view.shares.length === 0) return null;
+
+  const meter = pickSharesMeter(s);
+  const main = meter?.main ?? null;
+  const reset = resetShort(main ? (main.weekEndsAt ?? main.resetsAt) : null);
+  const windowOff = (window: string) => (s.source.quotaDisabledWindows ?? []).includes(window);
+  const disabledWindow = !!main && windowOff(main.window);
+
+  const startEdit = () => {
+    const next: Record<string, string> = {};
+    for (const c of all) next[c.companyId] = c.saved > 0 ? String(c.saved) : "";
+    setRaw(next);
+    setLend(view.lending);
+    setFoldOpen(false);
+    setError(null);
+    setMode("edit");
+  };
+  const cancelEdit = () => {
+    setError(null);
+    refocusRef.current = true;
+    setMode("view");
+  };
+
+  /* ---------- editing ---------- */
+  const parsed: Record<string, { percent?: number; problem?: string }> = {};
+  const proposed: Record<string, number> = {};
+  let total = 0;
+  let anyProblem = false;
+  if (mode === "edit") {
+    for (const c of all) {
+      const text = (raw[c.companyId] ?? "").trim();
+      if (text === "") continue;
+      const n = readNumber(text);
+      if (n === undefined || !Number.isInteger(n) || n < 0 || n > 100) {
+        parsed[c.companyId] = { problem: "Use a whole number from 0 to 100." };
+        anyProblem = true;
+      } else if (n > 0) {
+        parsed[c.companyId] = { percent: n };
+        proposed[c.companyId] = n;
+        total += n;
+      }
+    }
+  }
+  const over = mode === "edit" && total > 100 ? `Shares add up to ${total}%. Take off ${total - 100}% to save.` : null;
+  const noShareEdit = mode === "edit" ? all.filter((c) => !(proposed[c.companyId]! > 0)) : [];
+  const remainder = Math.max(0, 100 - total);
+  const canSave = mode === "edit" && !anyProblem && !over && total > 0 && !saving;
+  const enabledMeters = sharesMeters(s).filter((w) => !windowOff(w.window));
+  const previewMeters = mode === "edit" && !anyProblem && !over && Object.keys(proposed).length ? enabledMeters : [];
+  const warningLines: string[] = [];
+  if (previewMeters.length) {
+    const seen = new Set<string>();
+    const namedLimit = previewMeters.length > 1;
+    for (const m of previewMeters) {
+      const res = shareStandings(s, view, lend, proposed, m);
+      const mReset = resetShort(m.weekEndsAt ?? m.resetsAt);
+      const lead = namedLimit ? `${windowLabel(m.window).name}: ` : "";
+      const thisWeek = namedLimit ? "" : " this week";
+      const entries: Array<{ key: string; name: string; id: string; plural: boolean }> = [];
+      for (const c of all) if (proposed[c.companyId]! > 0) entries.push({ key: c.companyId, name: c.name, id: c.companyId, plural: false });
+      const noShareNow = all.filter((c) => !(proposed[c.companyId]! > 0));
+      if (noShareNow.length && total < 100) entries.push({ key: "no-share", name: "Companies with no share", id: noShareNow[0]!.companyId, plural: true });
+      for (const e of entries) {
+        const st = res.companies[e.id];
+        if (!st || !(st.used > st.line + 1e-9)) continue;
+        const waiting = st.mayStart === false;
+        const dedup = `${m.window}:${e.key}:${waiting ? `wait:${mReset}` : "borrow"}`;
+        if (seen.has(dedup)) continue;
+        seen.add(dedup);
+        const its = e.plural ? "their" : "its";
+        if (waiting) {
+          warningLines.push(
+            lend
+              ? `${lead}${e.name} already used more than ${its} new share${thisWeek}, so ${e.plural ? "their" : "its"} routine work will wait for spare allowance, or until ${mReset}.`
+              : `${lead}${e.name} already used more than ${its} new share${thisWeek}, so routine work will wait until ${mReset}.`,
+          );
+        } else {
+          warningLines.push(
+            `${lead}${e.name} already used more than ${its} new share${thisWeek} and ${e.plural ? "are" : "is"} borrowing from the others.`,
+          );
+        }
+      }
+    }
+  }
+  const totalLine =
+    noShareEdit.length > 0
+      ? total === 100
+        ? lend
+          ? "Shares add up to 100%. Companies with no share can only borrow."
+          : "Shares add up to 100%. Companies with no share can't start routine work on this plan."
+        : `Shares add up to ${total}%. The other ${100 - total}% goes to companies with no share.`
+      : total < 100
+        ? lend
+          ? `Shares add up to ${total}%. The other ${100 - total}% can be borrowed by any company.`
+          : `Shares add up to ${total}%. Routine work won't use the other ${100 - total}%, because nothing is lent.`
+        : total === 100 && !lend
+          ? "Shares add up to 100%. A company you add later can't start routine work on this plan until you give it a share."
+          : `Shares add up to ${total}%.`;
+
+  const saveShares = async () => {
+    if (!canSave) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const next = await api<FundingSharesView>(`/api/funding-sources/${s.source.id}/shares`, {
+        method: "PUT",
+        body: { shares: Object.entries(proposed).map(([companyId, percent]) => ({ companyId, percent })), lending: lend },
+      });
+      savedKeyRef.current = serverKey;
+      setOverride(next);
+      onSaved?.();
+      refocusRef.current = true;
+      setMode("view");
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const removeAll = async () => {
+    if (!window.confirm("Remove all shares for this subscription? Every company will use the plan as it needs to.")) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const next = await api<FundingSharesView>(`/api/funding-sources/${s.source.id}/shares`, { method: "PUT", body: { shares: [] } });
+      savedKeyRef.current = serverKey;
+      setOverride(next);
+      onSaved?.();
+      refocusRef.current = true;
+      setMode("view");
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const boxRow = (c: { companyId: string; name: string }) => {
+    const p = parsed[c.companyId] ?? {};
+    const id = `share-${s.source.id}-${c.companyId}`;
+    return (
+      <div key={c.companyId} className="share-edit-row">
+        <label htmlFor={id}>{c.name}</label>
+        <span className="share-edit-box">
+          <NumberField
+            id={id}
+            aria-label={c.name}
+            className="share-input"
+            value={raw[c.companyId] ?? ""}
+            onChange={(v) => setRaw((cur) => ({ ...cur, [c.companyId]: v }))}
+            aria-invalid={p.problem ? true : undefined}
+            aria-describedby={p.problem ? `${id}-err` : undefined}
+          />
+          <span aria-hidden="true">%</span>
+        </span>
+        {p.problem && (
+          <span id={`${id}-err`} role="alert" className="error share-box-error">
+            {p.problem}
+          </span>
+        )}
+      </div>
+    );
+  };
+  const mainCompanies = view.shares.length > 0 ? all.filter((c) => view.shares.some((x) => x.companyId === c.companyId)) : all;
+  const foldCompanies = view.shares.length > 0 ? all.filter((c) => view.noShare.some((x) => x.companyId === c.companyId)) : [];
+  const foldProblem = mode === "edit" && foldCompanies.some((c) => parsed[c.companyId]?.problem);
+
+  /* ---------- in use ---------- */
+  const savedResult = main ? shareStandings(s, view, view.lending, savedPercents(view), main, useServerStanding) : null;
+  const rows = main && savedResult ? orderShareRows(shareRows(view, savedResult)) : [];
+  const visibleRows: ShareRow[] = [];
+  const hiddenRows: ShareRow[] = [];
+  let shownCompanies = 0;
+  for (const row of rows) {
+    const count = row.companyIds.length;
+    if (hiddenRows.length === 0 && (visibleRows.length === 0 || shownCompanies + count <= 5)) {
+      visibleRows.push(row);
+      shownCompanies += count;
+    } else hiddenRows.push(row);
+  }
+  const hiddenCompanyCount = hiddenRows.reduce((n, r) => n + r.companyIds.length, 0);
+
+  const renderRow = (row: ShareRow, prefix = "", disabled = disabledWindow) => {
+    const st = row.standing;
+    const line = st.line;
+    const usedPct = line > 0 ? Math.round((st.used / line) * 100) : 0;
+    const keptPct = line > 0 ? Math.max(0, Math.round((st.kept / line) * 100)) : 0;
+    const noOwnShare = row.percent <= 0;
+    const isOver = st.used > line + 1e-9;
+    const bluePct = Math.max(0, Math.min(100, isOver ? (st.used > 0 ? (line / st.used) * 100 : 0) : line > 0 ? (st.used / line) * 100 : 0));
+    const borrowedPct = isOver ? Math.max(0, Math.min(100, st.used > 0 ? ((st.used - line) / st.used) * 100 : 0)) : 0;
+    // The pill follows the hold's own answer (BOS-4676), which counts runs going and doubt; the bar is what the meter saw.
+    const wholePlan = st.why === "plan_full";
+    const held = !disabled && (wholePlan || (st.held !== undefined ? st.held !== null : !st.mayStart));
+    const borrowing = st.why === "borrowing" && !(noOwnShare && st.used <= 0);
+    const pill = held ? "Routine work held" : borrowing ? "Borrowing" : null;
+    const their = row.together ? "their" : "its";
+    const them = row.together ? "them" : "it";
+    const detail = held
+      ? st.why === "plan_full"
+        ? `Whole plan at its hold line. Routine work waits until ${reset}.`
+        : row.together
+          ? noOwnShare
+            ? view.lending
+              ? "Waiting for spare allowance. Starts by itself when there is some."
+              : "No share left for them. Routine work can't start on this plan."
+            : view.lending
+              ? `Waiting for spare allowance. Starts by itself, or at ${reset}.`
+              : `None left. Routine work waits until ${reset}.`
+          : noOwnShare
+            ? view.lending
+              ? "Waiting for spare allowance. Starts by itself when there is some."
+              : "Its share is 0%. Routine work can't start on this plan."
+            : view.lending
+              ? `Waiting for spare allowance. Starts by itself, or at ${reset}.`
+              : `None left. Routine work waits until ${reset}.`
+      : borrowing
+        ? noOwnShare
+          ? "Borrowing from the others"
+          : `Used all of ${their} share, and borrowing from the others`
+        : noOwnShare
+          ? "Can borrow what is spare"
+          : view.lending
+            ? `${keptPct}% still kept for ${them}`
+            : `${keptPct}% left`;
+    const own = row.together ? (row.percent > 0 ? `${row.percent}% between them` : view.lending ? "can only borrow" : "no share") : `Share ${row.percent}%`;
+    return (
+      <div key={`${prefix}-${row.key}`} className="share-row" data-testid={`share-row-${prefix ? `${prefix}-` : ""}${row.key}`}>
+        <div className="share-row-top">
+          <span className="share-name">
+            {row.name}
+            {pill && <span className="pill amber">{pill}</span>}
+          </span>
+          <span className="mono share-used">{noOwnShare ? `${Math.round(st.used)}% of plan used` : `${usedPct}% used`}</span>
+        </div>
+        <div className="share-bar" aria-hidden="true">
+          {bluePct > 0 && <span className="share-bar-used" style={{ width: `${bluePct}%` }} />}
+          {borrowedPct > 0 && <span className="share-bar-borrowed" style={{ width: `${borrowedPct}%` }} />}
+        </div>
+        <div className="share-row-foot">
+          <span className="muted share-detail">{detail}</span>
+          <span className="muted share-own">{own}</span>
+        </div>
+      </div>
+    );
+  };
+
+  const wholePlan = main ? Math.round(main.total / 10) : 0;
+  const otherMeters = meter ? meter.others.filter((w) => !windowOff(w.window)) : [];
+
+  return (
+    <section className="shares-block" data-testid="funding-shares" aria-labelledby={`shares-h-${s.source.id}`}>
+      <div className="shares-head">
+        <h3 id={`shares-h-${s.source.id}`} className="shares-title">
+          Shares between companies
+          {mode === "view" && view.shares.length === 0 ? <span className="muted">: none set</span> : null}
+        </h3>
+        {mode === "view" && (
+          <button ref={actionRef} type="button" className="btn small" onClick={startEdit}>
+            {view.shares.length === 0 ? "Set shares" : "Change shares"}
+          </button>
+        )}
+      </div>
+
+      {mode === "view" && view.shares.length === 0 ? (
+        <>
+          <p className="muted shares-line">Every company uses this plan as it needs to.</p>
+          {!main && <p className="muted shares-line">Waiting for this plan's first reading. Shares start to apply once it arrives; nothing is held by them until then.</p>}
+        </>
+      ) : mode === "edit" ? (
+        <>
+          <div className="share-edit-list">{mainCompanies.map((c) => boxRow(c))}</div>
+          {foldCompanies.length > 0 && (
+            <details
+              className="share-noshares"
+              open={foldOpen || foldProblem}
+              onToggle={(e) => {
+                if (foldProblem && !e.currentTarget.open) {
+                  e.currentTarget.open = true;
+                  return;
+                }
+                setFoldOpen(e.currentTarget.open);
+              }}
+            >
+              <summary>
+                <span className="share-noshares-label">
+                  Companies with no share ({noShareEdit.length})
+                  {noShareEdit.length > 0 && (
+                    <span className="muted">{remainder > 0 ? `${remainder}% between them` : "nothing left"}</span>
+                  )}
+                </span>
+              </summary>
+              <div className="share-noshares-body">{foldCompanies.map((c) => boxRow(c))}</div>
+            </details>
+          )}
+          {over ? (
+            <p className="error share-total" role="alert">
+              {over}
+            </p>
+          ) : (
+            <p className="muted share-total" role="status" aria-live="polite">
+              {totalLine}
+            </p>
+          )}
+          {warningLines.map((line) => (
+            <p key={line} className="card-warning share-warning" role="status">
+              <span>{line}</span>
+            </p>
+          ))}
+          <fieldset className="share-choice">
+            <legend className="share-choice-legend">When a company isn't using its share</legend>
+            <label className="share-option">
+              <input type="radio" name={`share-lend-${s.source.id}`} checked={lend} onChange={() => setLend(true)} />
+              <span className="share-option-main">
+                Lend it to the others as the week goes by (recommended).
+                <span className="muted">What a company doesn't use each day can be borrowed; its share of the days still to come is kept for it.</span>
+              </span>
+            </label>
+            <label className="share-option">
+              <input type="radio" name={`share-lend-${s.source.id}`} checked={!lend} onChange={() => setLend(false)} />
+              <span className="share-option-main">
+                Keep it until the reset.
+                <span className="muted">Others stop at their own share, even if some of the plan goes unused.</span>
+              </span>
+            </label>
+          </fieldset>
+          <div className="share-actions">
+            <button type="button" className="btn primary" disabled={!canSave} onClick={() => void saveShares()}>
+              Save shares
+            </button>
+            <button type="button" className="btn" disabled={saving} onClick={cancelEdit}>
+              Cancel
+            </button>
+            {view.shares.length > 0 && (
+              <button type="button" className="linkish share-remove" disabled={saving} onClick={() => void removeAll()}>
+                Remove all shares
+              </button>
+            )}
+          </div>
+          {error && (
+            <p className="error share-error" role="alert">
+              {error}
+            </p>
+          )}
+        </>
+      ) : (
+        <>
+          {main?.state === "estimated" && (
+            <p className="shares-estimated" role="status">
+              No new reading from {s.source.provider === "anthropic" ? "Claude" : "the account"} since {readingWhen(main.readAt)}. These figures are estimated from the runs since then.
+            </p>
+          )}
+          {!main ? (
+            <p className="muted shares-line">Waiting for this plan's first reading. Shares start to apply once it arrives; nothing is held by them until then.</p>
+          ) : (
+            <>
+              <p className="muted shares-line">
+                {windowLabel(main.window).name}, resets {reset}. Whole plan {wholePlan}% used.
+              </p>
+              {disabledWindow && <p className="muted shares-line">This limit is switched off in Hold settings, so shares don't hold routine work on it.</p>}
+              <div className="share-rows">
+                {visibleRows.map((r) => renderRow(r))}
+                {hiddenRows.length > 0 && (
+                  <Fold stateKey={fundingFoldKey(s.source.id, "shares-more")} label={`${hiddenCompanyCount} more ${hiddenCompanyCount === 1 ? "company" : "companies"}`}>
+                    {hiddenRows.map((r) => renderRow(r))}
+                  </Fold>
+                )}
+              </div>
+              {main.outside > 0 && (
+                <p className="muted shares-outside">
+                  Outside Boss Man or not itemised: {tenthsText(main.outside)} of the plan.
+                </p>
+              )}
+              <p className="muted shares-note">Each bar is that company's own share. Worked out from each company's runs, so these are close estimates.</p>
+              {meter && otherMeters.length > 0 && (
+                <Fold stateKey={fundingFoldKey(s.source.id, "shares-other")} label={`Other weekly limits (${otherMeters.length})`}>
+                  {otherMeters.map((w) => {
+                    const res = shareStandings(s, view, view.lending, savedPercents(view), w, useServerStanding);
+                    return (
+                      <div key={w.window} className="share-other">
+                        <span className="share-other-title">
+                          {windowLabel(w.window).name} · Whole plan {Math.round(w.total / 10)}% used
+                        </span>
+                        <div className="share-rows">{shareRows(view, res).map((r) => renderRow(r, w.window, windowOff(w.window)))}</div>
+                      </div>
+                    );
+                  })}
+                </Fold>
+              )}
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 /**
  * The provider's own read-only figure beside Boss Man's count (BOS-3337). It is never the same period:
  * a key endpoint reports the key's all-time usage and a credits endpoint the account's, so the line says
@@ -882,7 +1404,7 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   );
 }
 
-export function SourceCard({ s }: { s: FundingStatus }) {
+export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundingChanged?: () => void }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
     <section className="card source-card" aria-labelledby={`fs-${s.source.id}`}>
@@ -979,6 +1501,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
         </span>
       )}
       <ProviderUsageLine s={s} />
+      <SharesBlock s={s} onSaved={onFundingChanged} />
       {s.source.kind === "subscription" && <QuotaSettings s={s} />}
       <UnpricedRuns s={s} />
       <Daily s={s} />
@@ -1077,7 +1600,7 @@ export function FundingCards() {
       ) : sources.data.length === 0 ? (
         <p className="muted">No funding sources yet.</p>
       ) : (
-        <div className="grid-cards">{sources.data.map((s) => <SourceCard key={s.source.id} s={s} />)}</div>
+        <div className="grid-cards">{sources.data.map((s) => <SourceCard key={s.source.id} s={s} onFundingChanged={sources.reload} />)}</div>
       )}
     </>
   );
