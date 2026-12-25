@@ -2,7 +2,8 @@
 // cannot stop the whole pass (BOS-611), but a step that fails every minute used to do so silently. This guard
 // keeps that behaviour (the step returns its fallback and the other steps still run) and adds: a log line with
 // the step name and the redacted error, the step's name in the pass result's `failedSteps`, and, after
-// FAIL_PASSES passes in a row, one owner alert per step that closes itself after the step's next success.
+// FAIL_PASSES passes in a row, one alert per step that closes itself after the step's next success. It starts with
+// the CEO, except for OWNER_FIRST_STEPS (BOS-4786).
 // The count of failing passes lives in one `settings` row, so a restart does not reset it.
 // BOS-3051: a step also gives up after STEP_TIMEOUT_MS. A promise that never settles used to hold the pass at
 // that step forever, so none of the steps after it ran (on 27 Nov that silenced the milestone-risk wake) and,
@@ -23,6 +24,19 @@ export const STEP_TIMEOUT_MS = 20_000;
 const KEY = "sweep-step-failures";
 
 export const sweepStepKey = (step: string) => `sweep-step:${step}`;
+
+/**
+ * BOS-4786: the steps the alert ladder or the CEO's wake depends on; while one fails, a CEO-first alert might never
+ * climb or be read, so it starts with the owner. Climbing and handing out wakes are loops in main.ts, not sweep steps.
+ */
+export const OWNER_FIRST_STEPS: readonly string[] = [
+  "close cards", // the ladder's pass runs the same closer first, and a throw there stops any alert climbing
+  "update hold", // the same hold read gates the scheduler handing out wakes
+  "unconfirmed cancels", // this and the next three end dead runs, which otherwise keep the CEO busy
+  "never-started runs",
+  "lost runs",
+  "hung runs",
+];
 
 async function readCounts(db: Db): Promise<Record<string, number>> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, KEY));
@@ -126,13 +140,16 @@ export async function sweepStepGuard(db: Db, opts: StepGuardOpts) {
       for (const name of raise) {
         // BOS-3051: say "timed out" when that was this pass's reason; otherwise "failed".
         const how = timedOutSteps.has(name) ? "timed out" : "failed";
+        const ownerFirst = OWNER_FIRST_STEPS.includes(name);
         await opts
           .alert({
             companyId,
             kind: "sweep_step_failing",
-            question: `A background safety step of Boss Man, "${name}", has ${how} in ${FAIL_PASSES} sweeps in a row (about ${FAIL_PASSES} minutes). Nothing it guards is being checked while it fails. The server's error log has the reason (search for: sweep step "${name}" ${how}). This closes by itself after the step's next success.`,
-            from: "owner",
-            why: "a broken safety step needs a fix or a server restart, which only the owner can do",
+            question: `A background safety step of Boss Man, "${name}", has ${how} in ${FAIL_PASSES} sweeps in a row (about ${FAIL_PASSES} minutes). What it checks is not being checked until it succeeds again. The reason is in the server's error log (search for: sweep step "${name}" ${how}). This closes by itself after the step's next success; if it keeps failing it needs a fix or a server restart.`,
+            from: ownerFirst ? "owner" : "ceo",
+            why: ownerFirst
+              ? "alerts climbing or the CEO being woken depends on this step, so the CEO might never see it"
+              : "the CEO can read the error, then wait for the step's next success or open a fix ticket",
             dedupeKey: sweepStepKey(name),
             clearWhen: [{ kind: "sweepStepOk", step: name }],
             about: [],

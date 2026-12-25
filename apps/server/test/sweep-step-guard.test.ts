@@ -1,11 +1,15 @@
 // BOS-2160: a background sweep step that throws is logged, named in failedSteps, and after three failing passes
 // raises one owner card that closes after the step's next success; the other steps still run (BOS-611).
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
+import { buildApp } from "../src/app.js";
 import { openPglite, type Db } from "../src/db/client.js";
-import { agents, companies, projects, tickets } from "../src/db/schema.js";
+import { agents, companies, decisions, projects, tickets } from "../src/db/schema.js";
+import { signedInOwner } from "./helpers/owner-session.js";
 import { sweepService } from "../src/services/sweeps.js";
-import { sweepStepGuard, sweepStepKey, sweepStepOkReason, STEP_TIMEOUT_MS } from "../src/services/sweep-step-guard.js";
+import { OWNER_FIRST_STEPS, sweepStepGuard, sweepStepKey, sweepStepOkReason, STEP_TIMEOUT_MS } from "../src/services/sweep-step-guard.js";
 import type { AlertInput } from "../src/services/alert-ladder.js";
 
 let ctx: { db: Db; close: () => Promise<void> } | undefined;
@@ -35,7 +39,7 @@ describe("sweepStepGuard", () => {
     expect(logs[0]).not.toContain("made-up-value-12345");
   });
 
-  it("raises one owner alert at the third failing pass, not before and not again, and the closer sees the recovery", async () => {
+  it("raises one CEO-first alert at the third failing pass, not before and not again, and the closer sees the recovery", async () => {
     const { db, companyId } = await setup();
     const raised: AlertInput[] = [];
     const opts = { alert: async (i: AlertInput) => (raised.push(i), { id: "a" }), homeCompany: async () => companyId };
@@ -49,7 +53,7 @@ describe("sweepStepGuard", () => {
     expect(raised).toHaveLength(0);
     await pass(true);
     expect(raised).toHaveLength(1);
-    expect(raised[0]).toMatchObject({ companyId, kind: "sweep_step_failing", from: "owner", dedupeKey: "sweep-step:run time limit", clearWhen: [{ kind: "sweepStepOk", step: "run time limit" }] });
+    expect(raised[0]).toMatchObject({ companyId, kind: "sweep_step_failing", from: "ceo", dedupeKey: "sweep-step:run time limit", clearWhen: [{ kind: "sweepStepOk", step: "run time limit" }] });
     expect(await sweepStepOkReason(db, "run time limit")).toBeNull();
     await pass(true);
     expect(raised).toHaveLength(1);
@@ -184,6 +188,85 @@ describe("the sweep pass", () => {
     const pass = await sweeps.run(async () => ({ raised: 0 }));
     expect(pass.failedSteps).toContain("backlog re-check");
     expect(milestoneRan).toBe(1);
+  });
+});
+
+// BOS-4786: through the real app's alert ladder, so "not on the owner's queue" is what the owner's screen reads.
+describe("who a failing step's alert reaches", () => {
+  async function app() {
+    let clock = new Date();
+    const { db, close } = await openPglite();
+    const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock });
+    ctx = { db, close: async () => (await built.app.close(), await close()) };
+    const cookie = await signedInOwner(db);
+    const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+    const companyId = ((await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } }).company.id;
+    await req("POST", `/api/companies/${companyId}/runner`);
+    const [ceo] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+    const opts = { alert: (i: AlertInput) => built.alerts.raise(i), homeCompany: async () => companyId };
+    const pass = async (step: string, fails: boolean) => {
+      const g = await sweepStepGuard(db, opts);
+      await g.step(step, async () => { if (fails) throw new Error("x"); }, undefined);
+      await g.finish();
+    };
+    const card = async (step: string) => (await db.select().from(decisions)).find((d) => d.question.includes(`"${step}"`))!;
+    const ownerQueue = async () => ((await req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((d) => d.id);
+    const advance = (minutes: number) => (clock = new Date(clock.getTime() + minutes * 60_000));
+    return { ...built, db, companyId, ceo: ceo!, opts, pass, card, ownerQueue, advance };
+  }
+
+  const failThrice = async (c: Awaited<ReturnType<typeof app>>, step: string) => {
+    for (let i = 0; i < 3; i++) await c.pass(step, true);
+    return c.card(step);
+  };
+
+  it("starts with the CEO, off the owner's queue, and closes itself after the step's next success", async () => {
+    const c = await app();
+    const card = await failThrice(c, "landed unrecorded");
+    expect(card.tier).toBe("ceo");
+    expect(await c.ownerQueue()).not.toContain(card.id);
+    await c.alerts.sweep();
+    expect((await c.card("landed unrecorded")).status).toBe("open");
+    await c.pass("landed unrecorded", false);
+    await c.alerts.sweep();
+    expect((await c.card("landed unrecorded")).status).toBe("withdrawn");
+    expect(await c.ownerQueue()).not.toContain(card.id);
+  });
+
+  it("reaches the owner when the CEO escalates it", async () => {
+    const c = await app();
+    const card = await failThrice(c, "landed unrecorded");
+    await c.alerts.escalate(c.companyId, c.ceo.id, { alertId: card.id, triedFirst: "Read the error in the server log; it needs a server restart" });
+    expect(await c.ownerQueue()).toContain(card.id);
+  });
+
+  it("reaches the owner when the CEO's handover runs out", async () => {
+    const c = await app();
+    const card = await failThrice(c, "landed unrecorded");
+    c.advance(29); // the company's alert time is 30 minutes by default
+    await c.alerts.sweep();
+    expect(await c.ownerQueue()).not.toContain(card.id);
+    c.advance(2);
+    await c.alerts.sweep();
+    expect(await c.ownerQueue()).toContain(card.id);
+  });
+
+  it("starts with the owner when the step is one the ladder depends on (\"close cards\")", async () => {
+    const c = await app();
+    const sweeps = sweepService(c.db, {
+      ...c.opts, wake: async () => ({}), isConnected: () => true, endRun: async () => ({}), endUnconfirmedCancels: async () => ({}),
+      clearAlerts: async () => { throw new Error("closer read failed"); },
+    });
+    for (let i = 0; i < 3; i++) await sweeps.run(async () => ({ raised: 0 }));
+    const card = await c.card("close cards");
+    expect(card.tier).toBe("owner");
+    expect(await c.ownerQueue()).toContain(card.id);
+  });
+
+  it("names only steps the sweep really has", () => {
+    const source = readFileSync(new URL("../src/services/sweeps.ts", import.meta.url), "utf8");
+    expect(OWNER_FIRST_STEPS.length).toBeGreaterThan(0);
+    for (const name of OWNER_FIRST_STEPS) expect(source).toContain(`step("${name}"`);
   });
 });
 

@@ -419,8 +419,9 @@ export const ALERT_KINDS = {
     clearWhen: () => [],
     followsCeoCard: "host_warning",
   },
-  // sweep-step-guard.ts (BOS-2160): a background safety step failed in 3 sweeps in a row. Only the owner can fix or
-  // restart the server; one card per step, closes by itself (sweepStepOk) after the step's next success.
+  // sweep-step-guard.ts (BOS-2160): a background safety step failed in 3 sweeps in a row. One card per step, closes by
+  // itself (sweepStepOk) after the step's next success. It can reach the owner, who alone can restart the server; where
+  // it starts is the guard's call (BOS-4786).
   sweep_step_failing: {
     topRung: "owner",
   },

@@ -433,6 +433,43 @@ describe("BOS-3690: a finished report the owner asked for raises a Got it card",
     expect(still!.status).toBe("open");
   });
 
+  // BOS-4786: the owner's queue holds what needs them, so an unread report card does not sit there for good.
+  const reportCard = async (c: Awaited<ReturnType<typeof setup>>) => {
+    await c.db.delete(wakes);
+    const t = await c.askInChat("Write the recommendation.");
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, t.id));
+    await c.closeTicket(t.id);
+    const read = async () => (await c.db.select().from(decisions)).find((d) => (d.context as { type?: string }).type === "report_ready")!;
+    const age = async (days: number) => {
+      const d = await read();
+      await c.db.update(decisions).set({ context: { ...(d.context as object), raisedAt: new Date(Date.now() - days * 86_400_000).toISOString() } as never }).where(eq(decisions.id, d.id));
+    };
+    const sweep = async () => expect((await c.sweeps.run()).failedSteps).toEqual([]);
+    return { read, age, sweep };
+  };
+
+  it("stays on the owner's queue for 7 days, then closes itself with a recorded reason", async () => {
+    const c = await setup();
+    const card = await reportCard(c);
+    await card.age(6.9);
+    await card.sweep();
+    expect(await card.read()).toMatchObject({ status: "open", tier: "owner" });
+    await card.age(7);
+    await card.sweep();
+    const closed = await card.read();
+    expect(closed.status).toBe("withdrawn");
+    expect((closed.context as { withdrawn?: { by: string; note: string } }).withdrawn).toMatchObject({ by: "system", note: expect.stringContaining("Nobody answered this report card in 7 days") });
+  });
+
+  it("is not closed when the owner has asked a question on it", async () => {
+    const c = await setup();
+    const card = await reportCard(c);
+    expect((await c.req("POST", `/api/decisions/${(await card.read()).id}/ask-advice`, { note: "What does this cost?" })).statusCode).toBe(200);
+    await card.age(30);
+    await card.sweep();
+    expect((await card.read()).status).toBe("open");
+  });
+
   it("a second close of the same ticket gives no second card; a marked code ticket with no page gives none", async () => {
     const c = await setup();
     await c.db.delete(wakes);
