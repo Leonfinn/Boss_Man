@@ -23,6 +23,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { AGY_RUN_STOPPED, parseAgyUsage, type AgyUsage } from "@boss-man/shared";
+import { gatedAgyPid } from "./agy-command-fence.js";
 import { AGY_PIN, agyPlatform, type AgyPin, type AgyPlatform } from "./agy-pin.js";
 import { AGY_SERVER_ENV_NAME, agyStopText, checkAgyProgram, checkAgyServer, fileHash, hideAgyToken, newAgyServerToken, readFileCall, type AgyVerdict } from "./agy-server-check.js";
 import type { FenceLevel } from "./fence.js";
@@ -73,6 +74,12 @@ export type AntigravityOpts = {
   fence?: FenceLevel;
   /** How long one check of agy's local server waits for a clear answer (default 30 s; the program check tries twice). */
   serverCheckTimeoutMs?: number;
+  /**
+   * BOS-4549: whole made-up runs of the program at `bin`, to see that an agent's commands and agy's own tools can't reach the
+   * sign-in or the tool-server logins (agyCommandCheck in agy-canary.ts, passed by main.ts). Asked after the local-server check
+   * passes, once per program file; anything but "enforced" keeps every Google run from starting.
+   */
+  commandCheck?: (bin: string) => Promise<AgyVerdict>;
 };
 
 /** agy prints Google's sign-in link; the first https link in its output is it. */
@@ -201,23 +208,29 @@ export class Antigravity {
       for (let i = 0; i < 2 && verdict.state === "unknown"; i++) {
         verdict = await checkAgyProgram(this.binPath(), path.join(this.opts.root, "check"), (home) => this.env(home), { timeoutMs: this.opts.serverCheckTimeoutMs ?? 30_000, fence: this.opts.fence });
       }
+      if (verdict.state === "enforced" && this.opts.commandCheck) {
+        verdict = await this.opts.commandCheck(this.binPath());
+        if (verdict.state === "unknown") verdict = await this.opts.commandCheck(this.binPath());
+      }
       if (verdict.state !== "unknown") this.verdicts.set(hash, verdict);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       verdict = { state: "unknown", reason: `the check couldn't run${code ? ` (${code})` : ""}` };
     }
-    this.opts.log?.(`agy ${this.pin.version} local server check: ${verdict.state}${verdict.state === "unknown" ? ` (${verdict.reason})` : ""}`);
+    this.opts.log?.(`agy ${this.pin.version} check: ${verdict.state}${verdict.state === "unknown" ? ` (${verdict.reason})` : ""}`);
     return verdict;
   }
 
   /**
    * The same question put to a run's own agy once its session (and so its ports) is open and before any prompt: it reads a
    * harmless file of ours, never the sign-in. Null when it refuses; otherwise the reason, and the caller must end that agy.
+   * `gatePid`: the run's start gate, whose only child is agy (agy-command-fence.ts).
    */
-  async checkRun(pid: number, runDir: string, running: () => boolean): Promise<string | null> {
+  async checkRun(gatePid: number, runDir: string, running: () => boolean): Promise<string | null> {
     const file = path.join(runDir, "server-check.txt");
     writeFileSync(file, "Boss Man reads this file to check that agy's local server refuses it.\n", { mode: 0o600 });
-    const v = await checkAgyServer(pid, [readFileCall(file), readFileCall(file, newAgyServerToken())], { timeoutMs: this.opts.serverCheckTimeoutMs ?? 30_000, running });
+    const pid = gatedAgyPid(gatePid);
+    const v: AgyVerdict = pid === null ? { state: "unknown", reason: "it stopped before its local ports could be checked" } : await checkAgyServer(pid, [readFileCall(file), readFileCall(file, newAgyServerToken())], { timeoutMs: this.opts.serverCheckTimeoutMs ?? 30_000, running });
     if (v.state === "open") {
       if (this.checkedHash) this.verdicts.set(this.checkedHash, v);
       const text = this.stopFor(AGY_RUN_STOPPED, v);
@@ -537,13 +550,22 @@ export class Antigravity {
 
   /** Clears every Google run and check folder: at start-up none is live, and a leftover run folder holds an old run's token. */
   clearRunDirs() {
-    for (const d of ["runs", "check"]) rmSync(path.join(this.opts.root, d), { recursive: true, force: true });
+    for (const d of ["runs", "commands", "check"]) rmSync(path.join(this.opts.root, d), { recursive: true, force: true });
+  }
+
+  private ofRun(kind: "runs" | "commands", runId: string): string {
+    if (!/^[0-9a-f-]{36}$/i.test(runId)) throw new Error("the run id isn't a UUID");
+    return path.join(this.opts.root, kind, runId);
+  }
+
+  /** Where a Google run's own `bash` and `sh` go (agy-command-fence.ts writes them): beside the run's agy folder, never in it, since agy may write that one. */
+  commandsDir(runId: string): string {
+    return this.ofRun("commands", runId);
   }
 
   /** A Google run's own agy folder, `<root>/runs/<runId>` (0700, a leftover of the same run cleared first). */
   runDir(runId: string): string {
-    if (!/^[0-9a-f-]{36}$/i.test(runId)) throw new Error("the run id isn't a UUID");
-    const dir = path.join(this.opts.root, "runs", runId);
+    const dir = this.ofRun("runs", runId);
     mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { mode: 0o700 });
@@ -570,6 +592,9 @@ export class Antigravity {
     const mcpServers = Object.fromEntries(servers.map((s) => [s.name, { serverUrl: s.url, headers: Object.fromEntries(s.headers.map((h) => [h.name, h.value])), disabled: false }]));
     writeFileSync(path.join(gemini, "config", "mcp_config.json"), JSON.stringify({ mcpServers }), { mode: 0o600 });
     this.copySignIn(path.join(gemini, "antigravity-cli"));
+    // BOS-4549: the one part of agy's folder a command may use (artifacts, long command output), made before the command fence grants it.
+    mkdirSync(path.join(gemini, "antigravity-cli", "brain"), { recursive: true, mode: 0o700 });
+    // Never --dangerously-skip-permissions: it turns off agy's own block on its sign-in file (BOS-4451). A test pins these arguments.
     return { args: ["acp", "--gemini-dir", gemini], readWrite: [], readOnly: [path.dirname(this.binPath())] };
   }
 

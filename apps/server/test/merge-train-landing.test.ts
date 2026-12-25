@@ -16,11 +16,12 @@ import { buildApp } from "../src/app.js";
 import { createLeader } from "../src/leader.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, checkJobs, projects, reviewRequests, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, projects, reviewRequests, settings, ticketMessages, tickets } from "../src/db/schema.js";
 import { checkQueue } from "../src/services/check-queue.js";
 import { resetTrains, trainFor } from "../src/services/merge-train.js";
 import { DEC16_LINE } from "./fixtures/merge-line-15-16-dec.js";
 import { DEC21_INCIDENT } from "./fixtures/merge-line-21-dec.js";
+import { DEC25_INCIDENT } from "./fixtures/merge-line-24-25-dec.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: ReturnType<typeof buildApp> | undefined;
@@ -899,6 +900,160 @@ describe("merge train: a failed test main's new commits don't touch is sent back
     expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, b)))[0]!.state).toBe("done");
     expect(await c.events(a, "rerun")).toEqual([]);
   }, 90_000);
+});
+
+// BOS-4792 (25 Dec, BOS-3722): a merge that did not compile was checked twice, 80 minutes in all.
+describe("merge train: a check that failed to compile gets no second try on the same code (BOS-4792)", () => {
+  const COMPILE_ERROR = "src/scheduler.ts(10,5): error TS2304: Cannot find name 'reviewing'.";
+  const compileLogs = {
+    "the quick check": ["FAIL  typecheck @boss-man/server (exit 2)", `      ${COMPILE_ERROR}`, "SKIP  tests related to @boss-man/server changes: a typecheck failed, so this merge check ends without it", "check-quick: FAILED"].join("\n"),
+    "the full check": [COMPILE_ERROR, "check-all: step typecheck:server took 40s (exit 2, at 00:12:00 UTC)", "SKIP  build, tests, ShellCheck, shell tests: a typecheck failed"].join("\n"),
+  };
+  const mergeJobs = (c: Awaited<ReturnType<typeof setup>>, id: string) => c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, id), eq(checkJobs.kind, "merge")));
+
+  for (const [name, log] of Object.entries(compileLogs)) {
+    it(`${name}: a failed typecheck sends the ticket back with the compile error, and nothing is queued a second time`, async () => {
+      const c = await setup();
+      const a = await c.ticket("A");
+      await c.approve(a);
+      expect(await c.waitFor(async () => (await mergeJobs(c, a)).length === 1)).toBe(true);
+      const stop = c.runJobs(() => true, { log: () => log });
+      expect(await c.outcome(a)).toBe("verify_failed");
+      stop();
+      expect(await mergeJobs(c, a)).toHaveLength(1);
+      expect(await c.events(a, "rerun")).toEqual([]);
+      expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, a)))[0]!.state).toBe("in_progress");
+      const notes = (await c.db.select({ text: ticketMessages.text }).from(ticketMessages).where(eq(ticketMessages.ticketId, a))).map((m) => m.text).join("\n");
+      expect(notes).toContain("Merge check bounced");
+      expect(notes).toContain(COMPILE_ERROR);
+    }, 30_000);
+  }
+
+  const secondTries = {
+    "a missing compiler": "FAIL  typecheck @boss-man/server (exit 127)\n      sh: 1: tsc: not found",
+    "a failed install": "FAIL  install packages (fresh tree, no node_modules) (exit 1)\n      ERR_PNPM_FETCH_503",
+    "a failed test that prints a compiler error": `PASS  typecheck @boss-man/server\nFAIL  tests related to @boss-man/server changes (exit 1)\n      ${COMPILE_ERROR}`,
+  };
+  for (const [name, log] of Object.entries(secondTries)) {
+    it(`${name} still gets the one automatic second try`, async () => {
+      const c = await setup();
+      const a = await c.ticket("A");
+      await c.approve(a);
+      expect(await c.waitFor(async () => (await mergeJobs(c, a)).length === 1)).toBe(true);
+      const stop = c.runJobs((_has, _who, run) => run === 1, { log: () => log });
+      expect(await c.outcome(a)).toBe("merged");
+      stop();
+      expect(c.runs.get("A")).toBe(2);
+      expect(await c.events(a, "rerun")).toEqual([expect.objectContaining({ passed: true })]);
+    }, 30_000);
+  }
+
+  it("a compile failure is checked again when main has moved since, as a new merge and not as a flaky re-run", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await mergeJobs(c, a)).length === 1)).toBe(true);
+    // Running, so the queued-wait refresh leaves it: main moves while this very tree is being checked.
+    await c.db.update(checkJobs).set({ state: "running", startedAt: new Date(), lastOutputAt: new Date() }).where(eq(checkJobs.ticketId, a));
+    c.git.outside("H");
+    const stop = c.runJobs((_has, _who, run) => run === 1, { log: () => compileLogs["the quick check"] });
+    expect(await c.outcome(a)).toBe("merged");
+    stop();
+    expect((await mergeJobs(c, a)).map((j) => j.tree).sort()).toEqual(["tree:A", "tree:A,H"]);
+    expect(await c.events(a, "restacked")).toEqual([expect.objectContaining({ why: "main_moved" })]);
+    expect(await c.events(a, "rerun")).toEqual([]);
+  }, 30_000);
+
+  for (const slots of [1, 3, 5]) {
+    it(`behind the head at ${slots} slot${slots > 1 ? "s" : ""}: the member that does not compile is checked once and sent back, and the one behind it restacks and lands`, async () => {
+      let releaseA = false;
+      const c = await setup({ slots });
+      const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
+      await approveInOrder(c, [a]);
+      await c.approve(b);
+      expect(await c.waitFor(async () => (await c.events(b, "attempt")).length === 1)).toBe(true);
+      await c.approve(d);
+      const stop = c.runJobs((has, who) => (has.includes("B") ? true : who === "A" && !releaseA ? null : false), { log: () => compileLogs["the quick check"] });
+      if (slots > 1) {
+        expect(await c.waitFor(() => c.runs.get("B") === 1)).toBe(true);
+        expect(await c.events(b, "attempt_failed")).toEqual([]);
+      }
+      releaseA = true;
+      expect([await c.outcome(a), await c.outcome(b), await c.outcome(d)]).toEqual(["merged", "verify_failed", "merged"]);
+      stop();
+      expect(await mergeJobs(c, b)).toHaveLength(1);
+      expect(await c.events(b, "rerun")).toEqual([]);
+      expect(await c.events(d, "attempt_failed")).toEqual([]);
+      expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "C"]);
+    }, 60_000);
+  }
+
+  for (const slots of [1, 3, 5]) {
+    it(`replay of 25 Dec at ${slots} slot${slots > 1 ? "s" : ""}: one check for the merge that does not compile, and the three stacked behind it restack and land`, async () => {
+      let releaseAhead = false;
+      const c = await setup({ slots });
+      const { ahead, uncompiled, behind } = DEC25_INCIDENT;
+      const who = [...ahead, uncompiled, ...behind];
+      const ids: string[] = [];
+      for (const w of who) ids.push(await c.ticket(w));
+      for (const [i, id] of ids.entries()) {
+        await c.approve(id);
+        expect(await c.waitFor(async () => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === who[i]) || (await c.events(id, "hold_started")).some((e) => e.hold === "train"))).toBe(true);
+      }
+      const stop = c.runJobs((has, w) => (has.includes(uncompiled) ? true : ahead.includes(w) && !releaseAhead ? null : false), { log: () => compileLogs["the full check"] });
+      const failed = ids[ahead.length]!;
+      if (slots > ahead.length) {
+        expect(await c.waitFor(() => c.runs.get(uncompiled) === 1)).toBe(true);
+        expect(await c.events(failed, "attempt_failed")).toEqual([]);
+      }
+      releaseAhead = true;
+      const outcomes: Array<string | undefined> = [];
+      for (const id of ids) outcomes.push(await c.outcome(id));
+      stop();
+      expect(outcomes).toEqual(["merged", "merged", "verify_failed", "merged", "merged", "merged"]);
+      expect(await mergeJobs(c, failed)).toHaveLength(1);
+      expect(await c.events(failed, "rerun")).toEqual([]);
+      expect(c.git.pushes.map((p) => p.ticket)).toEqual([...ahead, ...behind]);
+      for (const id of ids.slice(ahead.length + 1)) expect(await c.events(id, "attempt_failed")).toEqual([]);
+    }, 60_000);
+  }
+
+  it("server restart while the member behind waits with its compile failure: the same tree is not queued a second time", async () => {
+    let releaseA = false;
+    const c = await setup();
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    await c.db.insert(reviewRequests).values([
+      { ticketId: a, kind: "code", reviewerAgentId: c.workerId, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 120_000) },
+      { ticketId: b, kind: "code", reviewerAgentId: c.workerId, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 60_000) },
+    ]);
+    await approveInOrder(c, [a, b]);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 2)).toBe(true);
+    const stop = c.runJobs((_has, who) => (who === "B" ? true : releaseA ? false : null), { log: () => compileLogs["the full check"] });
+    expect(await c.waitFor(async () => (await mergeJobs(c, b))[0]?.state === "failed")).toBe(true);
+    await c.restart();
+    const resumed = await c.sweeps.resumeMergesOnPromotion(new Date());
+    expect(resumed.started).toBeGreaterThan(0);
+    expect(await c.waitFor(() => c.git.seen.filter((s) => s.phase === "prepare" && s.ticket === "B").length >= 2)).toBe(true);
+    releaseA = true;
+    expect([await c.outcome(a), await c.outcome(b)]).toEqual(["merged", "verify_failed"]);
+    stop();
+    expect(await mergeJobs(c, b)).toHaveLength(1);
+    expect(await c.events(b, "rerun")).toEqual([]);
+  }, 90_000);
+
+  it("once sent back, a later approval of the same code is checked afresh", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await mergeJobs(c, a)).length === 1)).toBe(true);
+    const stop = c.runJobs((_has, _who, run) => run === 1, { log: () => compileLogs["the quick check"] });
+    expect(await c.outcome(a)).toBe("verify_failed");
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, a));
+    await c.approve(a);
+    expect(await c.waitFor(async () => c.git.pushes.length === 1, 15_000)).toBe(true);
+    stop();
+    expect(await mergeJobs(c, a)).toHaveLength(2);
+  }, 30_000);
 });
 
 // BOS-4336 (16 Dec 17:31 to 18:08): a retry_merge 11 to 16 s after a cancel_merge joined while the stopped landing still ran;

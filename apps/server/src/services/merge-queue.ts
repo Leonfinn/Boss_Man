@@ -774,7 +774,8 @@ export function mergeQueueService(
       for (const l of live) if (!slotOf.has(l.ticketId) && l.ciBudget) ciBudgetWait.set(l.ticketId, l.ciBudget);
       for (const l of live) if (!slotOf.has(l.ticketId) && l.turn) turnWait.set(l.ticketId, l.turn);
       // BOS-2479: a push to main under way holds no slot (its check is over) but is what a runner update waits for, so it
-      // stays in Running now: whenever the update banner says a merge is being pushed, this tab shows it.
+      // stays in Running now. The update banner's merges "going into main" can also hold one whose check has just passed
+      // (BOS-4360, at most 5 minutes): until its push begins, this tab shows that one in the queue, waiting for its turn.
       live = live.filter((l) => slotOf.has(l.ticketId) || !!l.pushingSince);
       // BOS-1757: a running merge job is what holds a slot, so it is listed even when no landing marker owns it (the ticket
       // was sent back, or the server restarted). The Checks panel counts the same rows, so the two screens can't disagree.
@@ -1002,7 +1003,8 @@ export function mergeQueueService(
         // BOS-3211: the release window holds a workflow-file change (Boss Man's own hold, or none placed yet).
         const window = holds.find((h): h is Extract<typeof h, { kind: "release_window" }> => h.kind === "release_window");
         if (window && (!hold || (hold.system && !waitIds.length))) {
-          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${window.label}`, stuck: false, next: "It changes workflow files, so it merges by itself when the release window closes. Nobody needs to review it again.", actor: "system", decisionId: null });
+          const what = window.because === "docs_record" ? 'the "Docs checked up to" line in CHANGELOG.md' : "workflow files";
+          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${window.label}`, stuck: false, next: `It changes ${what}, so it merges by itself when the release window closes. Nobody needs to review it again.`, actor: "system", decisionId: null });
           continue;
         }
         if (hold) {

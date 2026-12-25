@@ -59,13 +59,14 @@ describe("followUpInheritsLine (BOS-2682)", () => {
 });
 
 describe("anyLeft (BOS-2783)", () => {
-  it("is true while either by-hand step is still to do", () => {
-    expect(anyLeft({ deployer: true, runner: true })).toBe(true);
-    expect(anyLeft({ deployer: true, runner: false })).toBe(true);
-    expect(anyLeft({ deployer: false, runner: true })).toBe(true);
+  it("is true while any by-hand step is still to do", () => {
+    expect(anyLeft({ deployer: true, launcher: false, runner: true })).toBe(true);
+    expect(anyLeft({ deployer: true, launcher: false, runner: false })).toBe(true);
+    expect(anyLeft({ deployer: false, launcher: false, runner: true })).toBe(true);
+    expect(anyLeft({ deployer: false, launcher: true, runner: false })).toBe(true);
   });
 
   it("is false only when nothing is left", () => {
-    expect(anyLeft({ deployer: false, runner: false })).toBe(false);
+    expect(anyLeft({ deployer: false, launcher: false, runner: false })).toBe(false);
   });
 });

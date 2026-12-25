@@ -9,6 +9,9 @@ import { servedAccounts } from "./served-account.js";
 import { coverageFromRows, pricedCoverage } from "./cost-check.js";
 import type { runnersService } from "./runners.js";
 
+/** BOS-2780 / BOS-4583: stop reason when ending an idle run on a finished ticket so the agent's Ready ticket can start. */
+export const IDLE_FINISHED_TICKET_STOP = "its ticket is in review or done and the agent has a Ready ticket waiting";
+
 /**
  * How a run says what it was doing when it has no ticket (BOS-118): the reason it started,
  * the sender and words of the nudge that started it, and the ticket it was about without
@@ -363,6 +366,11 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
     async cancel(runId: string, companyId?: string, reason?: string) {
       const { run, runnerId } = await load(runId, companyId);
       if (run.endedAt) throw new RunError(409, "That run has already ended.");
+      // BOS-4583: do not stop a run for "its ticket is in review or done" if the ticket has already moved back (e.g. to In progress) when the stop is applied.
+      if (run.ticketId && reason === IDLE_FINISHED_TICKET_STOP) {
+        const [ticket] = await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, run.ticketId));
+        if (ticket && ticket.state !== "review" && ticket.state !== "done") return { cancelled: false };
+      }
       if (reason) await db.update(runs).set({ stopReason: reason }).where(eq(runs.id, runId));
       if (!runnerId || !deps.runners.send(runnerId, { type: "run.cancel", runId })) {
         // Nobody can confirm, so the server ends the run itself.
