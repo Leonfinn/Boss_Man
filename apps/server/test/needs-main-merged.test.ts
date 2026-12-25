@@ -222,7 +222,7 @@ describe("BOS-4542: late and overlapping releases", () => {
     expect(await unblocked(b.id)).toEqual([]);
 
     // The late release, as a pass that read the ticket while it was still held would call it.
-    expect(await ctx.scheduler.releaseHeldReview(stale)).toBe(true);
+    expect(await ctx.scheduler.releaseHeldReview(stale)).toBe(false);
     const after = await row(b.id);
     expect(after).toMatchObject({ systemState: "review", reviewHeldAt: null, needsMainMergedAt: null });
     expect(await unblocked(b.id)).toEqual([]);
@@ -234,7 +234,7 @@ describe("BOS-4542: late and overlapping releases", () => {
     await standIn({ status: "conflicts", delay: 15 });
     const b = await heldInReview(a.id, "Overlapping clash");
     const results = await Promise.all([ctx.scheduler.releaseIfUnblocked(b.id), ctx.scheduler.releaseIfUnblocked(b.id)]);
-    expect(results).toEqual([true, true]);
+    expect(results.filter(Boolean)).toHaveLength(1);
     const after = await row(b.id);
     expect(after).toMatchObject({ systemState: "review", reviewHeldAt: null });
     expect(after.needsMainMergedAt).not.toBeNull();
@@ -250,7 +250,7 @@ describe("BOS-4542: late and overlapping releases", () => {
     ctx.setHead(NEW_HEAD);
     const b = await heldInReview(a.id, "Overlapping new head");
     const results = await Promise.all([ctx.scheduler.releaseIfUnblocked(b.id), ctx.scheduler.releaseIfUnblocked(b.id)]);
-    expect(results).toEqual([true, true]);
+    expect(results.filter(Boolean)).toHaveLength(1);
     const after = await row(b.id);
     expect(after).toMatchObject({ systemState: "review", reviewHeldAt: null });
     expect(after.needsMainMergedAt).not.toBeNull();

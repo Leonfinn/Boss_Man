@@ -13,9 +13,11 @@ import { wakeUpdateWatchers, wakeWatchers } from "./watch-triggers.js";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { releaseClearedKey } from "./card-keys.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { priorityGroup } from "./priority-group.js";
-import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, TODO_FAILED, UPDATE_RUNNERS, clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
+import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, QUIET_FIRST, TODO_DONE, TODO_FAILED, UPDATE_RUNNERS,clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseHandApplyTodo, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
 import { currentHold, endHold, FAILED_UPDATE_REASON, heldFor, holdCardLead, holdMinutes, holdStamp, linkNewDiagnosis, markWoken, openHold, pickupOf, pickupWords, PICKUP_CHASE_MS, timeOutHolds, type HoldSubject, type OwnerHold } from "./owner-holds.js";
 import { atWords, leaveClosedNotice, liveNotice, newerNotice, replacedNotice, NOTICE_MS, type ClosedNotice } from "./closed-notice.js";
@@ -23,14 +25,14 @@ import { sh, step, type HostFacts, type SelfDeployFacts } from "./steps.js";
 import { getHold, runnerCardHold } from "./maintenance.js";
 import { stampCardEnd } from "./card-end.js";
 import { DEPLOY_WAIT_KEY } from "./deploy-wait-hold.js";
-import { allMergeOrder, commitIsLive, liveServerRecord, serverContains, serverHas } from "./go-live-wait.js";
+import { allMergeOrder, builtCommitIsLive, commitIsLive, liveServerRecord, serverContains, serverHas } from "./go-live-wait.js";
 import type { ReleaseHow, ReleaseLog } from "./release-log.js";
 import { runnerImageCommit, runnerOnlyTickets } from "./runner-image.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { withStagingLock } from "./staging-lock.js";
 import { runnerUpdateNeed, wakeCeoIfRunnerNeedUnknown, type RunnerNeed } from "./runner-update-need.js";
 import { oldestCompany, serverCeo, serverCompany } from "./server-company.js";
-import { anyLeft, DEPLOYER_BY_DEPLOY, handStepsLeft, leftNames, leftSentence, newerCardLine, type HandEvidence, type HandLeft } from "./hand-steps-left.js";
+import { anyLeft, asHandLeft, DEPLOYER_BY_DEPLOY, handCardQuestion, handProgress, handStepsLeft, leftSentence, newerCardLine, NOTHING_LEFT, type HandEvidence, type HandLeft, type HandProgress, type LauncherEvidence } from "./hand-steps-left.js";
 
 type SelfDeployContext = Extract<DecisionContext, { type: "self_deploy" }>;
 
@@ -277,6 +279,8 @@ const DEPLOYER_COPY_GRACE_MS = 15 * 60_000;
 /** BOS-2783: the one card holding a by-hand update's steps the host hasn't confirmed once its server part is live. */
 const HAND_LEFT_CARD = "self-deploy:hand-left";
 const HAND_LEFT_LABEL = "Finish the by-hand update";
+/** The one step on a by-hand card whose every remaining step is already under way on another card or in the queue. */
+const WAIT_STEP = "Nothing to run here: the update that is already under way does the rest. This card closes by itself once the host confirms it.";
 /**
  * BOS-3039: the card for a source checkout moved ahead of the running server with no other card covering it, keyed per
  * checkout commit (`<prefix>:<commit>`): an owner's answer keeps a card's key, so one fixed key would block every later one.
@@ -289,6 +293,17 @@ export type DeployerScriptState = { state: "current" | "behind" | "unknown" | "n
 // Never a guide's folder (BOS-417): docs/06 is TrueNAS-only, and an owner card must not send them to a doc.
 const NO_SRC = "Boss Man can't tell where it is installed, because the machine hasn't reported its install folder, so no command is shown here. Ask us on this ticket for the exact commands.";
 const NO_HOST = "Boss Man hasn't been told this machine's name yet, so it can't say where a command runs. Open Settings → Server and runner → This server and ask us on this ticket for the exact commands.";
+/**
+ * BOS-4512: the launcher rebuild step of a by-hand update. The build is stamped with the update's commit (the card's first step
+ * pinned the checkout to it), so the image's label says which commit it was built from and the host's report confirms this
+ * step by itself. A commit that isn't a full sha is left off, and the owner marks the step done.
+ */
+const launcherRebuildStep = (src: string | null, host: string | null, commit: string | null | undefined) =>
+  src
+    ? host
+      ? step("Rebuild the launcher with this command, on the same machine. Runners keep their old limits until the next runner update.", sh(`cd ${src} && ${commit && isSha(commit) ? `BOSSMAN_COMMIT=${commit} ` : ""}docker compose build launcher && docker compose up -d --no-deps launcher`, { host, as: "root" }))
+      : `The launcher changed and has to be rebuilt, but ${NO_HOST}`
+    : `The launcher changed and has to be rebuilt, but ${NO_SRC}`;
 
 const short = (sha: string) => sha.slice(0, 8);
 /** BOS-1805: the CEO's wake when an owner's approved server update left the live commit unchanged (wake-classes.ts). */
@@ -310,7 +325,7 @@ const holdSubject = (target: "server" | "runner"): HoldSubject => (target === "s
 /** BOS-2554 (DR-076 A): what the CEO is told about a hold Boss Man just opened, and how to release it. */
 const RELEASE_HOW = `If someone else diagnoses it, link the hold to their ticket (deploy tool, action link_hold, ticketId) so its assignee can release it; only you or that assignee can. When the cause is known, call the deploy tool with action release_hold, outcome retry_safe (the same version can go out again) or do_not_retry (only a newer one), and ownerText: what was wrong and why the next step is safe, in plain words for the owner; it goes on their card.`;
 
-export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: NotifyInput) => Promise<unknown>; /** The live-commit record and the Release Manager's wake (BOS-284). */ releaseLog?: ReleaseLog; /** What each host recorded about itself (BOS-427): its name goes on every command's block. */ hosts?: () => Promise<HostFacts[]>; /** BOS-990: the deployer script fingerprints from the host's report; null = no report. */ deployerScript?: () => Promise<{ scriptSha: string; repoSha: string } | null>; /** The settings record's facts as key → value (BOS-419): used for what the update file doesn't say. */ facts?: () => Promise<Record<string, string>>; /** True when nothing is running that a few seconds' outage would cut short (BOS-487); absent = always quiet. */ hostQuiet?: () => Promise<boolean>; /** Both colours' health, the same probe as GET /api/bluegreen (DR-020 E): the trial ends as soon as the standby is stopped (BOS-953). */ colours?: () => Promise<BlueGreen | null>; /** Wakes an agent (the CEO) when Boss Man can't tell whether a runner update is needed (BOS-1648), and the diagnosis of a failed update (BOS-2609). */ wake?: (agentId: string, input: { reason: string; note: string; ticketId?: string | null; priority?: number }) => Promise<unknown>; /** BOS-2609: opens the diagnosis ticket for a failed update (work.createTicket). Absent: the CEO is woken with no ticket. */ createTicket?: (projectId: string, input: { title: string; body: string; assigneeAgentId: string; urgent: true; risk: "medium"; state: "ready" }) => Promise<{ id: string }>; log?: (msg: string) => void }) {
+export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: NotifyInput) => Promise<unknown>; /** The live-commit record and the Release Manager's wake (BOS-284). */ releaseLog?: ReleaseLog; /** What each host recorded about itself (BOS-427): its name goes on every command's block. */ hosts?: () => Promise<HostFacts[]>; /** BOS-990: the deployer script fingerprints from the host's report; null = no report. */ deployerScript?: () => Promise<{ scriptSha: string; repoSha: string } | null>; /** BOS-4512: the commit the running launcher image was built from; undefined = no launcher here, null = it can't say. */ launcherCommit?: () => Promise<string | null | undefined>; /** The settings record's facts as key → value (BOS-419): used for what the update file doesn't say. */ facts?: () => Promise<Record<string, string>>; /** True when nothing is running that a few seconds' outage would cut short (BOS-487); absent = always quiet. */ hostQuiet?: () => Promise<boolean>; /** Both colours' health, the same probe as GET /api/bluegreen (DR-020 E): the trial ends as soon as the standby is stopped (BOS-953). */ colours?: () => Promise<BlueGreen | null>; /** Wakes an agent (the CEO) when Boss Man can't tell whether a runner update is needed (BOS-1648), and the diagnosis of a failed update (BOS-2609). */ wake?: (agentId: string, input: { reason: string; note: string; ticketId?: string | null; priority?: number }) => Promise<unknown>; /** BOS-2609: opens the diagnosis ticket for a failed update (work.createTicket). Absent: the CEO is woken with no ticket. */ createTicket?: (projectId: string, input: { title: string; body: string; assigneeAgentId: string; urgent: true; risk: "medium"; state: "ready" }) => Promise<{ id: string }>; log?: (msg: string) => void }) {
   const dir = deps.dir;
   const inboxFile = dir && path.join(dir, "inbox", "request.json");
   const readJson = async <T>(file: string, schema: z.ZodType<T>): Promise<T | null> => {
@@ -643,15 +658,18 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    */
   const availableAsRunning = async (): Promise<Available | null> => asRunning(await available(), await status());
 
-  /** A by-hand server update the owner may be following: an open hand card, or an approved hand-apply to-do. */
-  async function handUnderway(): Promise<boolean> {
-    if ((await openFor("server")).some((d) => !!(d.context as SelfDeployContext).infra)) return true;
-    const [todo] = await db
-      .select({ id: decisions.id })
+  /**
+   * A by-hand server update the owner may be following: an open hand card, or an approved hand-apply to-do. One whose server
+   * part `running` (asRunning) already has is not: only its steps outside the server are left, so it covers no rebuild.
+   */
+  async function handUnderway(running: Available | null): Promise<boolean> {
+    const pending = (c: { fromCommit?: string; commit?: string }) => !running?.deployed || !todoReached(c, running);
+    if ((await openFor("server")).some((d) => !!(d.context as SelfDeployContext).infra && pending(d.context as SelfDeployContext))) return true;
+    const todos = await db
+      .select({ key: decisions.dedupeKey, context: decisions.context })
       .from(decisions)
-      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`))
-      .limit(1);
-    return !!todo;
+      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
+    return todos.some((t) => t.key !== HAND_LEFT_CARD && pending(t.context as { fromCommit?: string; commit?: string }));
   }
 
   /** The source checkout is pinned ahead of (or away from) the running server: a by-hand update is part-way through. */
@@ -665,7 +683,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    * `Merge "<title>" (<ticket id>)`, so each one maps back to its ticket and title. Commits that
    * aren't a ticket keep their subject line. Long ranges keep the first KEEP_TICKETS tickets and count the rest.
    */
-  async function updateFor(commit: string, fromCommit: string, a: Available | null, extras: { handBecause?: string; handFiles?: string[]; handEffect?: DeployUpdate["handEffect"]; needsDeployerCopy?: boolean; needsRunnerUpdate?: boolean; risks: string[] }): Promise<DeployUpdate | undefined> {
+  async function updateFor(commit: string, fromCommit: string, a: Available | null, extras: { handBecause?: string; handFiles?: string[]; handEffect?: DeployUpdate["handEffect"]; needsDeployerCopy?: boolean; needsLauncherRebuild?: boolean; needsRunnerUpdate?: boolean; risks: string[] }): Promise<DeployUpdate | undefined> {
     const commits = a?.commits ?? [];
     if (!commits.length) return undefined;
     const entries = commits.flatMap((c) => (c.subject ? [{ subject: c.subject, ticketId: mergedTicket(c.subject) }] : []));
@@ -707,6 +725,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       ...(extras.handFiles?.length ? { handFiles: extras.handFiles } : {}),
       ...(extras.handEffect ? { handEffect: extras.handEffect } : {}),
       ...(extras.needsDeployerCopy !== undefined ? { needsDeployerCopy: extras.needsDeployerCopy } : {}),
+      ...(extras.needsLauncherRebuild !== undefined ? { needsLauncherRebuild: extras.needsLauncherRebuild } : {}),
       ...(extras.needsRunnerUpdate !== undefined ? { needsRunnerUpdate: extras.needsRunnerUpdate } : {}),
       risks: extras.risks,
     };
@@ -1062,14 +1081,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (ownerChanged.length) handSteps.push(`The steps above do not apply the ${ownerChanged.map((s) => `${SERVICE_WORDS[s]}'s`).join(" or ")} new settings, and never restart ${ownerChanged.length === 2 ? "them" : "it"}. A separate card follows, with a backup first.`);
       else if (a!.servicesChecked === false && a!.infraPaths.some((p) => /^docker-compose[^/]*\.ya?ml$|^deploy\//.test(p)))
         handSteps.push("Boss Man could not compare this host's service settings, so it can't say whether the database or proxy change. The steps above never restart them.");
-      if (launcherChanged)
-        handSteps.push(
-          src
-            ? host
-              ? step("Rebuild the launcher with this command, on the same machine. Runners keep their old limits until the next runner update.", cmd(`cd ${src} && docker compose build launcher && docker compose up -d --no-deps launcher`))
-              : `The launcher changed and has to be rebuilt, but ${noHost}`
-            : `The launcher changed and has to be rebuilt, but ${noSrc}`,
-        );
+      if (launcherChanged) handSteps.push(launcherRebuildStep(src, host, commit));
       // No step names a blue/green colour (R31c, BOS-2619): scripts/rebuild-live.sh above already waits for /api/ready and
       // tells the new copy to take charge, and the live colour can flip between the card being written and read.
       // Only when the runner's files changed: the same flag drives the summary line on the card.
@@ -1124,7 +1136,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       ...(handBecause ? { handBecause } : {}),
       ...(infra ? { handFiles: a!.infraPaths } : {}),
       ...(handEffect ? { handEffect } : {}),
-      ...(infra ? { needsDeployerCopy: hostDeployerChanged } : {}),
+      ...(infra ? { needsDeployerCopy: hostDeployerChanged, needsLauncherRebuild: launcherChanged } : {}),
       ...(target === "server" ? { needsRunnerUpdate: infra ? !!a?.runnerChanged : deployRunnersNeeded } : {}),
       risks,
     });
@@ -1147,7 +1159,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
             const c = r.context as DecisionContext;
             if (c.type === "self_deploy" || c.type === "deploy") return false;
             if (c.type === "question") return !!c.steps?.length && c.resetsOnRestart === true;
-            if (c.type === "owner_todo") return !c.target;
+            // BOS-4512: a by-hand update's own card that still waits on the host is listed too (it held this place as the old "hand-left" card).
+            if (c.type === "owner_todo") return !c.target || !!(c.handLeft && anyLeft(asHandLeft(c.handLeft)));
             return false;
           })
           .slice(0, 10)
@@ -1191,9 +1204,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // BOS-2783: a server card raised while the last by-hand update's steps are still to do names them (the remaining
     // card is also in its "do first" list, through doAfter above), so a newer card never drops them. Before the staging
     // line, which stagingTick rewrites at the end of the question.
-    const [handLeft] = target === "server" ? await db.select({ context: decisions.context }).from(decisions).where(and(eq(decisions.dedupeKey, HAND_LEFT_CARD), eq(decisions.status, "open"))) : [];
-    const leftNow = (handLeft?.context as Extract<DecisionContext, { type: "owner_todo" }> | undefined)?.handLeft;
-    const handLine = leftNow && anyLeft(leftNow) ? `\n\n${newerCardLine(leftNow, HAND_LEFT_LABEL)}` : "";
+    // BOS-4512: the by-hand update's own card now holds them (it stays open), so the line reads the open to-dos.
+    const leftNow = target === "server" ? (await openHandTodos()).map((t) => t.left).reduce((all, l) => ({ deployer: all.deployer || l.deployer, launcher: all.launcher || l.launcher, runner: all.runner || l.runner }), NOTHING_LEFT) : NOTHING_LEFT;
+    const handLine = anyLeft(leftNow) ? `\n\n${newerCardLine(leftNow, HAND_LEFT_LABEL)}` : "";
     const [row] = await db
       .insert(decisions)
       .values({
@@ -1227,8 +1240,14 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // BOS-3038: "reached" is about what runs, which the card's fromCommit now names; the checkout can be ahead of it.
       const runsNow = runningServer(a, await status()) ?? a?.deployed;
       const reached = (d: (typeof older)[number]) => { const c = d.context as SelfDeployContext; return !!c.infra && !!runsNow && runsNow !== c.fromCommit; };
-      const left = older.some(reached) ? await handLeftNote(asRunning(a, await status())) : undefined;
-      for (const d of older) await withdrawOpen(d.id, (steps) => newerNotice({ newerId: row.id, label, steps, now: new Date(), ...(left && reached(d) ? { left } : {}) }));
+      // BOS-4512: a reached hand card that was never approved hands its steps to a to-do of its own (which stays open until the
+      // host confirms every one), and its notice names that card.
+      const lefts = new Map<string, { text: string; stepsLeft: boolean }>();
+      for (const d of older.filter(reached)) {
+        const n = await handCardNote(asRunning(a, await status()), d);
+        if (n) lefts.set(d.id, n);
+      }
+      for (const d of older) await withdrawOpen(d.id, (steps) => newerNotice({ newerId: row.id, label, steps, now: new Date(), ...(lefts.has(d.id) ? { left: lefts.get(d.id)! } : {}) }));
       // BOS-1086: an open runner card is NOT closed here any more. Runners are built from the version the server runs
       // when the update starts (BOS-947), so the card stays valid; closing and re-raising it on every deploy is what
       // starved the owner's runner update.
@@ -1237,16 +1256,23 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // cleared with a note naming the new card, instead of sitting beside it. A to-do for the same commit is left
       // alone (the new card is the same update, not a newer one). A runner to-do is left alone: it is its own thing.
       // BOS-3461: any company, as openFor() reads: one raised before the owner chose another company is still covered.
+      // BOS-4512: first, so a by-hand to-do the server has just reached already says what is left (below, it is not covered).
+      await syncHandTodos(asRunning(a, await status())).catch((err: Error) => deps.log?.(`self-deploy: the by-hand steps left failed: ${err.message}`));
       const todos = await db
         .select({ id: decisions.id, context: decisions.context })
         .from(decisions)
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
       const includes = carried.length ? ` It includes ${carried.join("; ")}.` : "";
       const newerLabel = "Apply this update on the machine that runs Boss Man";
+      const ran = asRunning(a, await status());
       for (const t of todos) {
         const c = t.context as Extract<DecisionContext, { type: "owner_todo" }>;
         // A phone card is for an earlier commit than the hand to-do it sits beside: it does not cover it (BOS-2901).
         if (!c.commit || c.commit === commit || pair.phone) continue;
+        // BOS-4512: a by-hand update whose server part is live and whose other steps the host hasn't confirmed is the card the owner
+        // is following: it stays, beside this one, until each step is confirmed (the line above says which this card does itself).
+        // Read from what the card asked for, not from handLeft: a refused rewrite leaves none.
+        if (ran?.deployed && todoReached(c, ran) && anyLeft(handNeeds(c))) continue;
         const r = await clearOwnerTodo(db, `owner-todo:self-deploy:${c.commit}`, `Covered by the newer update card ("${newerLabel}"): applying ${short(commit)} brings this in too.${includes} Marked done.`);
         if (r) {
           // BOS-739: leave a notice where the card was, so an owner part-way through its steps knows why
@@ -1265,8 +1291,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   /** A card closed by the product, not answered: its notification is marked read here (BOS-413). */
   async function withdrawOpen(id: string, notice?: ClosedNotice | ((steps?: string[]) => ClosedNotice)) {
     const [row] = await db.select({ context: decisions.context }).from(decisions).where(eq(decisions.id, id));
-    await db.update(decisions).set({ status: "withdrawn", answeredAt: new Date(), dedupeKey: null }).where(and(eq(decisions.id, id), eq(decisions.status, "open")));
+    const [closed] = await db.update(decisions).set({ status: "withdrawn", answeredAt: new Date(), dedupeKey: null }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning({ id: decisions.id, companyId: decisions.companyId });
     await markDecisionNotificationRead(db, id);
+    if (closed) await notifyCeoPlansCardClosed(db, closed.companyId, closed.id, { how: "closed by Boss Man", detail: "the card is no longer needed" });
     // BOS-739: a card the system closed leaves a notice where it was, so an owner part-way through its
     // hand steps knows why it closed (and where to carry on). Its steps stay readable with the notice.
     const ctx = row?.context as SelfDeployContext | undefined;
@@ -1904,6 +1931,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         companyId,
         question: `This update changes the ${word}'s settings, and they are not applied yet. Apply them when you are ready: Boss Man is unreachable for a few seconds.`,
         key: `${SERVICE_KEY}${svc}:${a.deployed}`,
+        repeat: "once",
         steps: serviceSteps(svc, a.deployed, a, host),
         check: `Settings → Server and runner → This server: Role reads ${ROLE_EXPECTED}, and this card clears by itself once the host sees the ${word} running with its new settings.`,
         rollback: serviceRollback(svc),
@@ -1960,11 +1988,24 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   // The live commit proves only the server part. Before any hand card closes on it, the steps the host hasn't confirmed
   // move to one card of their own, which closes by itself on the host's evidence for each.
   type TodoCtx = Extract<DecisionContext, { type: "owner_todo" }>;
-  const NOTHING_LEFT: HandLeft = { deployer: false, runner: false };
 
-  /** What the host says about the steps outside the server. */
-  async function handEvidence(a: Available | null): Promise<HandEvidence> {
+  /**
+   * What the host says about the steps outside the server. `commit` is the update's own commit: the launcher counts as done
+   * when its image was built from that commit or a later merge (the same rule as the runner image, BOS-764).
+   */
+  async function handEvidence(a: Available | null, commit: string | null | undefined): Promise<HandEvidence> {
     const deployer = (await deployerScriptState()).state;
+    // BOS-4512: the launcher says which commit it was built from. No launcher here (undefined): nothing to rebuild. A launcher that can't
+    // say (null: not running, or built before it reported a commit) keeps the step open for the owner to mark done.
+    const built = await deps.launcherCommit?.().catch(() => null);
+    let launcher: LauncherEvidence = null;
+    if (built !== undefined) {
+      if (built === null) launcher = "unknown";
+      else {
+        const companyId = commit ? await repoCompany() : null;
+        launcher = (await builtCommitIsLive(db, companyId, built, commit)) ? "current" : "behind";
+      }
+    }
     const [card] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, DEPLOYER_SCRIPT_CARD), eq(decisions.status, "open")));
     const need = await runnerNeed(a).catch(() => null);
     // The host's deployed commit is what runs now; the release log's record of it can lag a pass behind a hand-apply
@@ -1974,39 +2015,78 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const st = await status();
     const runnerCovered =
       (await openFor("runner")).length > 0 || (await pendingRunnerRequest()) || (st?.result === "running" && st.target === "runner") || !!(await getSetting<RunnerDue>(RUNNER_DUE))?.pressed;
-    return { deployer, deployerCard: !!card, runner, runnerCovered };
+    return { deployer, deployerCard: !!card, launcher, runner, runnerCovered, runnerRebuilt: !!need?.image && need.image === live };
   }
 
-  /** The open hand cards (an approved to-do, or a hand card not yet approved) whose server part the host has reached, not yet carried. */
-  async function reachedHandCards(a: Available) {
-    const out: Array<{ id: string; needs: HandLeft }> = [];
-    const todos = await db
-      .select({ id: decisions.id, context: decisions.context })
+  /** What a by-hand card asked for outside the server: a deployer copy, a launcher rebuild, a runner rebuild. */
+  const handNeeds = (c: { update?: DeployUpdate; steps?: string[]; handSteps?: string[]; handProgress?: HandProgress }): HandLeft => ({
+    deployer: !!c.update?.needsDeployerCopy,
+    // A card from before BOS-4512 has no flag: its launcher step is read from its own text, and after a rewrite (which drops a
+    // step that is under way) from the progress that rewrite recorded.
+    launcher: c.update?.needsLauncherRebuild ?? (c.handProgress?.launcher !== undefined || [...(c.steps ?? []), ...(c.handSteps ?? [])].some((s) => /docker compose build launcher/.test(s))),
+    runner: !!c.update?.needsRunnerUpdate,
+  });
+
+  /** The open by-hand to-dos whose server part the host runs, with what the host has not confirmed yet. */
+  async function openHandTodos() {
+    const rows = await db
+      .select({ id: decisions.id, key: decisions.dedupeKey, context: decisions.context })
       .from(decisions)
-      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
-    for (const t of todos) {
-      const c = t.context as TodoCtx & { handLeftCarried?: true };
-      const caughtUp = c.fromCommit ? a.deployed !== c.fromCommit : c.commit === a.deployed;
-      if (caughtUp && !c.handLeftCarried) out.push({ id: t.id, needs: { deployer: !!c.update?.needsDeployerCopy, runner: !!c.update?.needsRunnerUpdate } });
-    }
-    for (const d of await openFor("server")) {
-      const c = d.context as SelfDeployContext & { handLeftCarried?: true };
-      if (c.infra && a.deployed !== c.fromCommit && !c.handLeftCarried) out.push({ id: d.id, needs: { deployer: !!c.update?.needsDeployerCopy, runner: !!c.update?.needsRunnerUpdate } });
-    }
-    return out;
+      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->'handLeft' is not null`));
+    return rows.map((r) => ({ id: r.id, key: r.key, ctx: r.context as TodoCtx, left: asHandLeft((r.context as TodoCtx).handLeft) }));
   }
 
-  /** The remaining-steps card's text and steps, on the recorded host and folders. */
-  async function handLeftCard(live: string, left: HandLeft) {
+  /** A to-do for this commit exists for an approved hand card whose server part the host has reached. */
+  const todoReached = (c: { fromCommit?: string; commit?: string }, a: Available) => (c.fromCommit ? a.deployed !== c.fromCommit : c.commit === a.deployed);
+
+  /**
+   * The card's steps for what is still to do, on the recorded host and folders: the deployer copy, the launcher rebuild, the runner
+   * rebuild. A step another card or a queued update already does is not listed (the card's words say it is under way and waits).
+   */
+  async function handCardSteps(p: HandProgress, commit: string | undefined) {
     const rec = (await deps.facts?.().catch(() => ({} as Record<string, string>))) ?? {};
     const host = (await deps.hosts?.())?.[0]?.name ?? null;
-    const dep = left.deployer ? deployerScriptCard(rec, host) : null;
-    const steps = [...(dep?.steps ?? []), ...(left.runner ? [`${RUNNER_STEP[0]!.toUpperCase()}${RUNNER_STEP.slice(1)}.`] : [])];
-    const names = leftNames(left);
-    const one = names.length === 1;
-    const question = `${HAND_LEFT_LABEL}: the server already runs ${short(live)}, but the host hasn't confirmed ${one ? "this step" : "these steps"} of the by-hand update yet: ${names.join("; and ")}. This card holds only ${one ? "that step" : "those steps"} and closes by itself once the host confirms ${one ? "it" : "each one"}. If you have just done ${one ? "it" : "them"}, give it a couple of minutes.${left.deployer ? ` ${DEPLOYER_BY_DEPLOY}` : ""}`;
-    const checks = [...(left.deployer ? ['Settings → Server and runner → This server says "Deployer script: current"'] : []), ...(left.runner ? ["the runners report the version the server runs (Settings → Server and runner → Updates)"] : [])];
-    return { question, steps, check: `This card closes by itself once ${checks.join(" and ")}.`, ...(dep ? { rollback: dep.rollback } : {}) };
+    const dep = p.deployer === "todo" ? deployerScriptCard(rec, host) : null;
+    const steps = [
+      ...(dep?.steps ?? []),
+      ...(p.launcher === "todo" ? [launcherRebuildStep(folder(rec["paths.src"]), host, commit)] : []),
+      ...(p.runner === "todo" ? [`${RUNNER_STEP[0]!.toUpperCase()}${RUNNER_STEP.slice(1)}.`] : []),
+    ];
+    const waits = [
+      ...(p.deployer && p.deployer !== "done" ? ['Settings → Server and runner → This server says "Deployer script: current"'] : []),
+      ...(p.launcher && p.launcher !== "done" ? ["the launcher reports it was built from this update"] : []),
+      ...(p.runner && p.runner !== "done" ? ["the runners report the version the server runs (Settings → Server and runner → Updates)"] : []),
+    ];
+    const note = p.deployer === "todo" ? ` ${DEPLOYER_BY_DEPLOY}` : "";
+    return { steps, note, check: `This card closes by itself once ${waits.join(" and ")}.`, rollback: dep?.rollback };
+  }
+
+  /**
+   * BOS-4512: the by-hand to-do the owner is following, brought up to what the host confirms. Called when its server part is live:
+   * the card stays open, its words say what is done and what is left, and its steps shrink to the ones still to do. Nothing is
+   * withdrawn and no other card takes the steps. Returns what is left (nothing left: the caller closes it) and the evidence.
+   */
+  async function settleHandCard(row: { id: string; key: string | null; ctx: TodoCtx }, needs: HandLeft, a: Available) {
+    const e = await handEvidence(a, row.ctx.commit);
+    const p = handProgress(e, needs);
+    const left = handStepsLeft(e, needs);
+    if (!anyLeft(left)) return { left, e, needs };
+    const now = JSON.stringify(p);
+    if (row.ctx.handProgress && JSON.stringify(row.ctx.handProgress) === now && row.ctx.handLeft) return { left, e, needs };
+    const companyId = await cardCompany();
+    if (!companyId) return { left, e, needs };
+    const c = await handCardSteps(p, row.ctx.commit);
+    const question = handCardQuestion(short(a.deployed), p, HAND_LEFT_LABEL) + c.note;
+    const [cur] = await db.select({ options: decisions.options }).from(decisions).where(eq(decisions.id, row.id));
+    // The server part is live, so there is no update left to wait for a quiet machine for.
+    const options = ((cur?.options as string[] | undefined) ?? []).filter((o) => o !== QUIET_FIRST);
+    // Checked like a new card (BOS-2336); a refused list leaves the card as it is and the CEO gets the findings.
+    const steps = c.steps.length ? await vetOwnerTodoSteps(db, { companyId, key: row.key ?? HAND_LEFT_CARD, question, steps: c.steps, options }) : [WAIT_STEP];
+    if (!steps) return { left, e, needs };
+    const { quiet: _quiet, ...kept } = row.ctx;
+    const ctx: TodoCtx = { ...kept, steps, check: c.check, handLeft: left, handProgress: p, ...(!row.ctx.rollback && c.rollback ? { rollback: c.rollback } : {}) };
+    await db.update(decisions).set({ question, context: ctx, options, recommendedOption: TODO_DONE }).where(and(eq(decisions.id, row.id), eq(decisions.status, "open")));
+    return { left, e, needs };
   }
 
   /**
@@ -2052,51 +2132,80 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
 
   /**
-   * BOS-2783: raises, trims or closes the one remaining-steps card. Hand cards the host has reached hand over the steps
-   * they needed; each pass drops the steps the host now confirms, and the card closes once none is left. Returns the
-   * steps still to do and the evidence, so a closing hand card's notice can say the same.
+   * BOS-4512 (replaces BOS-2783's separate "Finish the by-hand update" card): each pass brings the by-hand cards up to what the
+   * host confirms. An approval card the server has reached, with steps outside the server, hands them to a to-do of its own; every
+   * open by-hand to-do whose server part is live has its words and steps rewritten in place. A card from before this change that
+   * held only the leftovers is trimmed the same way and closes once none is left. The approved to-do itself is closed by
+   * clearDoneOwnerTodos, only when the host has confirmed every step it asked for.
    */
-  async function syncHandLeft(reported: Available | null): Promise<{ left: HandLeft; e: HandEvidence } | null> {
+  async function syncHandTodos(reported: Available | null) {
     // What runs, not the checkout (BOS-2783, 28 Nov): every caller gets the same answer, whatever `a` it holds.
     const a = asRunning(reported, await status());
-    if (!a?.deployed) return null;
-    // First, so a runner update queued here covers the runner step below (runnerCovered) instead of listing it.
+    if (!a?.deployed) return;
+    // First, so a runner update queued here is seen as covering the runner step (underway) instead of listing it.
     await queueHandRunners(a, a.deployed);
-    const [open] = await db.select({ id: decisions.id, question: decisions.question, options: decisions.options, context: decisions.context }).from(decisions).where(and(eq(decisions.dedupeKey, HAND_LEFT_CARD), eq(decisions.status, "open")));
-    const reached = await reachedHandCards(a);
-    if (!open && !reached.length) return null;
-    const was = open ? ((open.context as TodoCtx).handLeft ?? NOTHING_LEFT) : NOTHING_LEFT;
-    const needs: HandLeft = { deployer: was.deployer || reached.some((r) => r.needs.deployer), runner: was.runner || reached.some((r) => r.needs.runner) };
-    const e = await handEvidence(a);
-    const left = handStepsLeft(e, needs);
-    if (!anyLeft(left)) {
-      if (open) await clearOwnerTodo(db, HAND_LEFT_CARD, `${leftSentence(left, e, null)} Marked done.`);
-      return { left, e };
+    // A card withdrawn while the card check held its to-do is tried again too.
+    const held = await db.select().from(decisions).where(and(eq(decisions.status, "withdrawn"), sql`${decisions.context}->>'type' = 'self_deploy'`, sql`${decisions.context}->>'handTodoHeld' = 'true'`));
+    for (const d of [...(await openFor("server")), ...held]) {
+      const c = d.context as SelfDeployContext & { handTodoRaised?: true };
+      if (c.infra && a.deployed !== c.fromCommit && !c.handTodoRaised) await adoptHandCard(a, d).catch((err: Error) => deps.log?.(`self-deploy: handing a by-hand card's steps on failed: ${err.message}`));
     }
-    const companyId = await cardCompany();
-    if (!companyId) return { left, e };
-    if (!open || was.deployer !== left.deployer || was.runner !== left.runner) {
-      const c = await handLeftCard(a.deployed, left);
-      if (open) {
-        // Fewer steps (or another hand card's added): the same card, rewritten, checked like a new one (BOS-2336).
-        const checked = await vetOwnerTodoSteps(db, { companyId, key: HAND_LEFT_CARD, question: c.question, steps: c.steps, options: (open.options as string[] | undefined) ?? [] });
-        if (checked) await db.update(decisions).set({ question: c.question, context: { ...(open.context as TodoCtx), steps: checked, check: c.check, handLeft: left, ...(c.rollback ? { rollback: c.rollback } : {}) } }).where(and(eq(decisions.id, open.id), eq(decisions.status, "open")));
-      } else {
-        await raiseOwnerTodo(db, { companyId, question: c.question, key: HAND_LEFT_CARD, steps: c.steps, check: c.check, ...(c.rollback ? { rollback: c.rollback } : {}), ofDecisionId: "system", handLeft: left });
-      }
+    const rows = await db
+      .select({ id: decisions.id, key: decisions.dedupeKey, context: decisions.context })
+      .from(decisions)
+      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`(${decisions.context}->>'target' = 'server' or ${decisions.dedupeKey} = ${HAND_LEFT_CARD})`));
+    for (const r of rows) {
+      const ctx = r.context as TodoCtx;
+      const legacy = r.key === HAND_LEFT_CARD;
+      if (!legacy && !todoReached(ctx, a)) continue;
+      const needs = legacy ? asHandLeft(ctx.handLeft) : handNeeds(ctx);
+      if (!anyLeft(needs)) continue;
+      const res = await settleHandCard({ id: r.id, key: r.key, ctx }, needs, a).catch((err: Error) => (deps.log?.(`self-deploy: the by-hand steps left failed: ${err.message}`), null));
+      // A card from before BOS-4512 that held only the leftovers closes once the host confirms them (it is not an update of its own).
+      if (legacy && res && !anyLeft(res.left)) await clearOwnerTodo(db, HAND_LEFT_CARD, `${leftSentence(res.left, res.e, needs, null)} Marked done.`);
     }
-    // Each reached hand card hands its steps over once, so an owner's "Done" on the remaining card is never undone.
-    for (const r of reached) await db.update(decisions).set({ context: sql`${decisions.context} || '{"handLeftCarried": true}'::jsonb` }).where(eq(decisions.id, r.id));
-    return { left, e };
   }
 
-  /** The sentence a hand card closing on the live commit carries instead of "You don't need to finish these steps" (BOS-2783). */
-  async function handLeftNote(a: Available | null): Promise<{ text: string; stepsLeft: boolean } | undefined> {
-    const r = await syncHandLeft(a).catch((err: Error) => (deps.log?.(`self-deploy: the by-hand steps left failed: ${err.message}`), null));
-    if (!r) return undefined;
-    const [open] = await db.select({ context: decisions.context }).from(decisions).where(and(eq(decisions.dedupeKey, HAND_LEFT_CARD), eq(decisions.status, "open")));
-    const left = open ? ((open.context as TodoCtx).handLeft ?? NOTHING_LEFT) : NOTHING_LEFT;
-    return { text: leftSentence(left, r.e, open ? HAND_LEFT_LABEL : null), stepsLeft: anyLeft(left) };
+  /**
+   * An approval card the server has reached hands its steps outside the server to a to-do (kept open), once per card. The card
+   * check may hold the to-do: the card is then marked held, and each pass tries again, even after the card is withdrawn.
+   */
+  async function adoptHandCard(a: Available, d: typeof decisions.$inferSelect) {
+    const c = d.context as SelfDeployContext;
+    const needs = handNeeds({ update: c.update, handSteps: c.handSteps });
+    if (!anyLeft(needs)) return;
+    let out = !anyLeft(handStepsLeft(await handEvidence(a, c.commit), needs));
+    if (!out) {
+      const raised = await raiseHandApplyTodo(db, { id: d.id, companyId: d.companyId, question: d.question, raisedByAgentId: d.raisedByAgentId }, c as Parameters<typeof raiseHandApplyTodo>[2], false);
+      out = !!raised || !!(await db.select({ id: decisions.id }).from(decisions).where(eq(decisions.dedupeKey, `owner-todo:self-deploy:${c.commit}`)))[0];
+    }
+    const mark = out ? { handTodoRaised: true, handTodoHeld: false } : { handTodoHeld: true };
+    await db.update(decisions).set({ context: sql`${decisions.context} || ${JSON.stringify(mark)}::jsonb` }).where(eq(decisions.id, d.id));
+  }
+
+  /**
+   * The sentence a hand approval card that closes because the server runs its commit carries instead of "You don't need to finish
+   * these steps": the steps still to do (now on a to-do of their own, which stays open) or that nothing is left.
+   */
+  async function handCardNote(reported: Available | null, d: typeof decisions.$inferSelect): Promise<{ text: string; stepsLeft: boolean } | undefined> {
+    const a = asRunning(reported, await status());
+    if (!a?.deployed) return undefined;
+    const c = d.context as SelfDeployContext;
+    const needs = handNeeds({ update: c.update, handSteps: c.handSteps });
+    try {
+      const e = await handEvidence(a, c.commit);
+      const left = handStepsLeft(e, needs);
+      if (anyLeft(left)) {
+        await adoptHandCard(a, d);
+        await syncHandTodos(a);
+      }
+      // The notice names the card only when it is really on the owner's queue.
+      const onCard = (await openHandTodos()).some((t) => t.key === `owner-todo:self-deploy:${c.commit}`);
+      return { text: leftSentence(left, e, needs, onCard ? HAND_LEFT_LABEL : null), stepsLeft: anyLeft(left) };
+    } catch (err) {
+      deps.log?.(`self-deploy: the by-hand steps left failed: ${(err as Error).message}`);
+      return undefined;
+    }
   }
 
   /**
@@ -2122,7 +2231,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // A card raised from this checkout (fromCommit) is for main's tip, which the host lists as ahead of it: a fast-forward.
     // BOS-3038: a card raised while the checkout is ahead starts from what runs, and its range holds the checkout too.
     const covered = async (commit: string) =>
-      (await handUnderway()) ||
+      (await handUnderway(asRunning(a, s))) ||
       (await openFor("server")).some((d) => {
         const ctx = d.context as SelfDeployContext;
         const c = ctx.commit.toLowerCase();
@@ -2162,7 +2271,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const c = await finishRebuildCard(a!, checkout, live);
     // Marked seen even when the card check holds the card (the CEO gets the fix card then): never one per minute.
     await putSetting(FINISH_REBUILD_SEEN, { commit: checkout });
-    await raiseOwnerTodo(db, { companyId, question: c.question, key: `${FINISH_REBUILD_CARD}:${checkout}`, steps: c.steps, check: c.check, ...(c.rollback ? { rollback: c.rollback } : {}), ofDecisionId: "system", commit: checkout, fromCommit: live });
+    await raiseOwnerTodo(db, { companyId, question: c.question, key: `${FINISH_REBUILD_CARD}:${checkout}`, steps: c.steps, check: c.check, ...(c.rollback ? { rollback: c.rollback } : {}), ofDecisionId: "system", commit: checkout, fromCommit: live, repeat: "once" });
     deps.log?.(`self-deploy: the checkout is at ${short(checkout)} but the server runs ${short(live)} and no card covers it; raised "${FINISH_REBUILD_LABEL}"`);
   }
 
@@ -2279,6 +2388,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (!w) return;
     if (w.alertChannel !== "none") {
       await clearOwnerTodo(db, WATCH_ALERT_CHANNEL_CARD, "An outside alert channel is now active for the host watchman. Marked done.");
+      await releaseClearedKey(db, WATCH_ALERT_CHANNEL_CARD);
       return;
     }
     const companyId = await cardCompany();
@@ -2299,12 +2409,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const st = await deployerScriptState();
     if (st.state === "current") {
       await clearOwnerTodo(db, DEPLOYER_SCRIPT_CARD, "The host reports it runs the live deployer script. Marked done.");
+      await releaseClearedKey(db, DEPLOYER_SCRIPT_CARD);
       return;
     }
     if (st.state === "none") return;
     // BOS-2783: the remaining steps of a by-hand update already hold the copy step; one card for it, not two.
-    const [handLeft] = await db.select({ context: decisions.context }).from(decisions).where(and(eq(decisions.dedupeKey, HAND_LEFT_CARD), eq(decisions.status, "open")));
-    if ((handLeft?.context as TodoCtx | undefined)?.handLeft?.deployer) return;
+    // BOS-4512: the by-hand update's own card now holds it (any open by-hand to-do that still waits on the deployer copy).
+    if ((await openHandTodos()).some((t) => t.left.deployer)) return;
     // An update's own copy step needs a few minutes to be applied; an old deployer that can't report is behind already.
     if (st.state === "behind" && Date.now() - Date.parse(st.since!) < DEPLOYER_COPY_GRACE_MS) return;
     const companyId = await cardCompany();
@@ -2476,12 +2587,19 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       let cleared = 0;
       // BOS-2783: the live commit proves only the server part; the steps outside it move to their own card first, and
       // the notice says which are left (once, for every to-do closing in this pass).
-      let left: Awaited<ReturnType<typeof handLeftNote>> | null = null;
       for (const todo of todos) {
         const ctx = todo.context as Extract<DecisionContext, { type: "owner_todo" }>;
         const caughtUp = ctx.fromCommit ? a.deployed !== ctx.fromCommit : ctx.commit === a.deployed;
         if (!caughtUp) continue;
-        if (left === null) left = await handLeftNote(a);
+        // BOS-4512: the live commit proves only the server part. The card the owner follows stays open while the host hasn't
+        // confirmed a step it asked for (deployer copy, launcher rebuild, runner rebuild); settleHandCard rewrites it in place.
+        const needs = handNeeds(ctx);
+        let left: { text: string; stepsLeft: boolean } | undefined;
+        if (anyLeft(needs)) {
+          const res = await settleHandCard({ id: todo.id, key: `owner-todo:self-deploy:${ctx.commit}`, ctx }, needs, a);
+          if (anyLeft(res.left)) continue;
+          left = { text: leftSentence(res.left, res.e, needs, null), stepsLeft: false };
+        }
         const r = await clearOwnerTodo(db, `owner-todo:self-deploy:${ctx.commit}`, `The approved change to ${short(a.deployed)} is applied: the host reports it running.${left ? ` ${left.text}` : ""} Marked done.`);
         if (r) {
           // BOS-739: leave a notice where the card was, so an owner part-way through its steps knows why
@@ -2520,7 +2638,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // BOS-2783: a by-hand update's steps outside the server move to their own card before any hand card closes, and
       // that card loses each step the host confirms. Before the to-dos below, which close on the live commit.
       // Both read what the server runs (runningServer), not the checkout a hand card's first step pinned (BOS-2783).
-      await syncHandLeft(a).catch((err: Error) => deps.log?.(`self-deploy: the by-hand steps left failed: ${err.message}`));
+      await syncHandTodos(a).catch((err: Error) => deps.log?.(`self-deploy: the by-hand steps left failed: ${err.message}`));
       // A to-do clears as soon as what runs is the approved commit, even if the rest below returns early.
       if (a) await this.clearDoneOwnerTodos(a, s).catch((err) => deps.log?.(`self-deploy: clearing done to-dos failed: ${(err as Error).message}`));
       await syncDeployerScript().catch((err) => deps.log?.(`self-deploy: deployer script check failed: ${(err as Error).message}`));
@@ -2553,7 +2671,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // part-way through. Its card is the one the owner is following: never withdraw it as "already live", and never
       // raise a newer card over it, whose change list would start from the checkout and miss what isn't running yet.
       // With the checkout already at main's tip, the open cards are for a version that doesn't run either.
-      if (checkoutAheadOfServer(a, s) && (a.tip === a.deployed || (await handUnderway()))) {
+      if (checkoutAheadOfServer(a, s) && (a.tip === a.deployed || (await handUnderway(asRunning(a, s))))) {
         deps.log?.(`self-deploy: the checkout is at ${short(a.deployed)} but the server runs ${short(runningServer(a, s) ?? "")}; the by-hand update's card stays until the server runs it`);
         return woken;
       }
@@ -2563,9 +2681,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         const liveAt = s?.result === "deployed" && s.to_commit === a.deployed && Number.isFinite(Date.parse(s.ended)) ? new Date(s.ended) : new Date(a.checkedAt);
         const cards = await openFor("server");
         // BOS-2783: a hand card's notice says which of its steps outside the server are still to do, or that none are.
-        const left = cards.some((d) => (d.context as SelfDeployContext).infra) ? await handLeftNote(a) : undefined;
         for (const d of cards) {
           const c = d.context as SelfDeployContext;
+          const left = c.infra && a.deployed !== c.fromCommit ? await handCardNote(a, d) : undefined;
           const changeCount = c.update?.total || c.changes?.length || 0;
           const label = changeCount > 0 ? `${changeCount} ${changeCount === 1 ? "change" : "changes"}` : undefined;
           await withdrawOpen(d.id, (steps) => liveNotice({ commit: a.deployed, liveAt, ...(label ? { label } : {}), steps, now: new Date(), ...(left ? { left } : {}) }));

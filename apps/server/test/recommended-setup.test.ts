@@ -229,6 +229,61 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     expect((await c.list(r.company.id)).some((i) => i.kind === "team")).toBe(true);
   });
 
+  it("BOS-4645: applying the starter team starts no regular jobs or wiki pages, and Undo puts everything back", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Team Only Co");
+    await c.withModel(co);
+    await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    // The purpose is written straight to the row, as before BOS-3264: no starter job has run yet.
+    await c.db.update(companies).set({ purpose: "code" }).where(eq(companies.id, co.id));
+    const ticketIds = async () => (await c.db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, co.id))).map((t) => t.id).sort();
+    const pageIds = async () => (await c.db.select({ id: wikiPages.id }).from(wikiPages).where(eq(wikiPages.companyId, co.id))).map((p) => p.id).sort();
+    const ticketsBefore = await ticketIds();
+    const pagesBefore = await pageIds();
+    expect((await c.apply(co.id, "team")).statusCode).toBe(200);
+    // Only the roles were hired: no regular-job tickets and no log wiki pages.
+    expect(await ticketIds()).toEqual(ticketsBefore);
+    expect(await pageIds()).toEqual(pagesBefore);
+    // The job rows stay on the list, now applyable with the Product Manager hired.
+    const rows = await c.list(co.id);
+    expect(rows.find((i) => i.key === "job:feature-review")).toMatchObject({ status: "todo", canApply: true });
+    expect(rows.find((i) => i.key === "job:milestone-review")).toMatchObject({ status: "todo", canApply: true });
+    expect(rows.find((i) => i.key === "team")!.status).toBe("applied");
+    expect((await c.undo(co.id, "team")).statusCode).toBe(200);
+    expect(await ticketIds()).toEqual(ticketsBefore);
+    expect(await pageIds()).toEqual(pagesBefore);
+    expect((await c.list(co.id)).find((i) => i.key === "team")!.status).toBe("todo");
+  });
+
+  it("BOS-4645: with the purpose set through the API, team Apply hands the cock-ups review to the senior developer and Undo gives it back to the CEO", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Handover Co");
+    await c.withModel(co);
+    await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    expect((await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" })).statusCode).toBe(200);
+    const cockUps = async () => (await c.db.select().from(tickets).where(and(eq(tickets.companyId, co.id), eq(tickets.title, "Weekly cock-ups review"))))[0]!;
+    expect((await cockUps()).assigneeAgentId).toBe(co.ceoId);
+    const jobsBefore = (await c.db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, co.id))).map((t) => t.id).sort();
+    expect((await c.apply(co.id, "team")).statusCode).toBe(200);
+    const senior = (await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co.id), eq(agents.template, "senior-dev"))))[0]!;
+    expect((await cockUps()).assigneeAgentId).toBe(senior.id);
+    // Apply added no jobs beyond the two the purpose already started for the CEO.
+    expect((await c.db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, co.id))).map((t) => t.id).sort()).toEqual(jobsBefore);
+    expect((await c.undo(co.id, "team")).statusCode).toBe(200);
+    expect((await cockUps()).assigneeAgentId).toBe(co.ceoId);
+  });
+
+  it("BOS-4645: the team row is disabled with the reason when the CEO has no funding", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Unfunded Co");
+    await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    const row = (await c.list(co.id)).find((i) => i.key === "team")!;
+    expect(row.canApply).toBe(false);
+    expect(row.blockedBy).toContain("Set what pays for the CEO first");
+    expect((await c.apply(co.id, "team")).statusCode).toBe(409);
+  });
+
   it("refuses an item that is not on the list", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Nothing Co");

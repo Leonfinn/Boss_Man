@@ -129,12 +129,6 @@ Small labels at the top of a card say why it matters:
 
 A card with none of these labels holds nothing up. The labels do not change the order.
 
-### Being re-checked
-
-An amber **Being re-checked** strip means someone is confirming the card is still needed, for example because the work moved on since it was raised. If it is not needed, the card closes by itself. You can still answer it now.
-
-A red **Not re-checked** strip means nobody re-checked the card in time. It says who should have.
-
 ## Answering a card
 
 ![A Decisions card showing what is being asked, what the agent already tried, a recommended option and the option buttons.](/img/card-wide.webp =1600x567 "A Decisions card, with its options as buttons.")
