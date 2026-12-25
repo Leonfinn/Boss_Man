@@ -6,6 +6,7 @@ import { Funding, Settings } from "../src/pages/Settings";
 import { ProjectBudgets } from "../src/pages/settings/Funding";
 import { FundingCards } from "../src/pages/Funding";
 import { OLLAMA_PRICE_SOURCE } from "@boss-man/shared";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -30,7 +31,7 @@ describe("funding source provider", () => {
   });
 
   it("gives a local Ollama an address a runner can reach and says how to allow it (BOS-4797)", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("[]", { status: 200 })));
+    stubFetchByUrl({ "/api/funding-sources": [] });
     render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: [] } as Company} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("What the provider controls"));
     const text = (screen.getByText("What the provider controls").closest("details") as HTMLDetailsElement).textContent ?? "";
