@@ -15,7 +15,7 @@ import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import type { HostFacts, Ownership } from "./steps.js";
 import { FOLDER_ROLES } from "./steps.js";
-import type { DockerDf } from "./data-health.js";
+import type { BackupsReport, DockerDf } from "./data-health.js";
 
 /** One folder's ownership as the host recorded it. Read with `stat` only: owner and group are names, mode is octal.
  * `roles` says what the host uses the folder for (BOS-541); folded to a single `role` below, which is what R6
@@ -44,6 +44,8 @@ const HostRecord = z.object({
   paths: z.object({ install: z.string(), src: z.string(), deployer: z.string() }).optional().catch(undefined),
   /** BOS-990: sha256 of the script the deployer runs from, and of the copy in the checkout (the live version). Empty = unreadable. */
   deployer: z.object({ scriptSha: z.string().regex(/^[0-9a-f]{64}$/).or(z.literal("")).default(""), repoSha: z.string().regex(/^[0-9a-f]{64}$/).or(z.literal("")).default("") }).optional().catch(undefined),
+  /** BOS-4512: the commit the running launcher image was built from (its image label), so a by-hand update's launcher step closes on evidence. Empty = no launcher running, or an image without the label. */
+  launcher: z.object({ imageCommit: z.string().regex(/^[0-9a-f]{40}$/).or(z.literal("")).default("") }).optional().catch(undefined),
   compose: z.object({ files: z.array(z.string()).default([]), bluegreen: z.boolean().default(false), liveColour: z.string().default("") }).optional().catch(undefined),
   /** DR-052: the .env file the stack is started with, as the deployer knows it (never worked out on the server from
    * the src folder: that is right on one host and not on every host). Absent from an older deployer. */
@@ -90,6 +92,18 @@ const HostRecord = z.object({
       volumes: z.object({ size: z.number().int().nonnegative(), reclaimable: z.number().int().nonnegative() }).optional().catch(undefined),
       containers: z.object({ size: z.number().int().nonnegative(), reclaimable: z.number().int().nonnegative() }).optional().catch(undefined),
       probeWhy: z.string().default("").optional(),
+    })
+    .optional()
+    .catch(undefined),
+  /** BOS-4053: database backup folder sizes in bytes and file counts (update, rebuild and daily dumps), and the size limit
+   * the clean-up works to (0: off). A limit in another shape reads as absent, never as no sizes at all. */
+  backups: z
+    .object({
+      totalBytes: z.number().int().nonnegative(),
+      limitBytes: z.number().int().nonnegative().optional().catch(undefined),
+      bossman: z.object({ bytes: z.number().int().nonnegative(), files: z.number().int().nonnegative() }),
+      rebuild: z.object({ bytes: z.number().int().nonnegative(), files: z.number().int().nonnegative() }),
+      daily: z.object({ bytes: z.number().int().nonnegative(), files: z.number().int().nonnegative() }),
     })
     .optional()
     .catch(undefined),
@@ -152,6 +166,7 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
   }
   if (r.paths) { o["paths.install"] = r.paths.install; o["paths.src"] = r.paths.src; o["paths.deployer"] = r.paths.deployer; }
   if (r.deployer) { if (r.deployer.scriptSha) o["deployer.scriptSha"] = r.deployer.scriptSha; if (r.deployer.repoSha) o["deployer.repoSha"] = r.deployer.repoSha; }
+  if (r.launcher?.imageCommit) o["launcher.imageCommit"] = r.launcher.imageCommit;
   if (r.compose) { o["compose.files"] = csv(r.compose.files); o["compose.bluegreen"] = String(r.compose.bluegreen); o["compose.liveColour"] = r.compose.liveColour; }
   if (r.env) o["env.file"] = r.env.file;
   const cmd = composeCommand(r);
@@ -174,6 +189,17 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
     }
     // BOS-2919: why Docker's disk use is missing, the way repo.probeWhy works: empty when it was read.
     if (r.docker.probeWhy) o["docker.probeWhy"] = r.docker.probeWhy;
+  }
+  // BOS-4053: database backup folder sizes in bytes and counts (update, rebuild and daily dumps).
+  if (r.backups) {
+    o["backups.totalBytes"] = String(r.backups.totalBytes);
+    if (r.backups.limitBytes !== undefined) o["backups.limitBytes"] = String(r.backups.limitBytes);
+    o["backups.bossman.bytes"] = String(r.backups.bossman.bytes);
+    o["backups.bossman.files"] = String(r.backups.bossman.files);
+    o["backups.rebuild.bytes"] = String(r.backups.rebuild.bytes);
+    o["backups.rebuild.files"] = String(r.backups.rebuild.files);
+    o["backups.daily.bytes"] = String(r.backups.daily.bytes);
+    o["backups.daily.files"] = String(r.backups.daily.files);
   }
   for (const [k, v] of Object.entries(r.addons ?? {})) o[`addon.${k}`] = v;
   for (const [check, fields] of Object.entries(r.checks ?? {}))
@@ -315,6 +341,14 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return { scriptSha: rec.facts["deployer.scriptSha"]?.value ?? "", repoSha: rec.facts["deployer.repoSha"]?.value ?? "", reportedAt: rec.reportedAt };
   }
 
+  /** BOS-4512: the commit the host's running launcher image was built from, or null when the host doesn't say (no report, no launcher running, or an image built without the label). */
+  async function launcherImageCommit(): Promise<string | null> {
+    const rec = await sync();
+    if (!rec.reportedAt) return null;
+    const v = rec.facts["launcher.imageCommit"]?.value;
+    return v && /^[0-9a-f]{40}$/.test(v) ? v : null;
+  }
+
   /** BOS-2890 review, item 5: is the "This host" report older than HOST_REPORT_STALE_MS? Read from the live file (not
    * the kept record, which outlives a report that stops coming), so a stuck report is noticed on the panel rather than
    * only when a card happens to want a fact. null when there is no report at all (the panel says that already) or it
@@ -342,5 +376,11 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return Object.keys(out).length ? out : null;
   }
 
-  return { read, hosts, serverHost, deployerScript, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf };
+  /** BOS-4053: database backup folder sizes as the host last reported them, for the disk breakdown and alert. */
+  async function backupsReport(): Promise<BackupsReport | null> {
+    const r = await read();
+    return r?.backups ?? null;
+  }
+
+  return { read, hosts, serverHost, deployerScript, launcherImageCommit, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf, backupsReport };
 }

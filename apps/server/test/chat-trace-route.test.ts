@@ -89,6 +89,9 @@ describe("Thinking trace in the owner chat (BOS-1368)", () => {
     expect(payload).not.toContain("hunter2");
     // The step itself is still kept (redacted, not dropped).
     expect(payload).toContain("redacted");
+    // BOS-4755: stored reasoning is only a marker (its text is never read back; the live trace above still had it).
+    const reasoning = stored.find((r) => (r.payload as { update?: { kind?: string } }).update?.kind === "reasoning");
+    expect((reasoning?.payload as { update?: { text?: string } }).update?.text).toBeUndefined();
   });
 
   it("saves no trace for a reply with no steps, and shows a worker's trace too", async () => {

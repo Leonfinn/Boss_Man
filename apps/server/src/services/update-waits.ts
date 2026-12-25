@@ -77,7 +77,7 @@ export const WAIT_RULES: Record<WaitKind, WaitRule> = {
   "runner-queued": { forUpdate: "runner", waitsFor: [], blocks: [], expectedMin: 60, endMin: 180, atEnd: "give-up", words: "the update in front of it" },
   "runner-building": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 45, atEnd: "give-up", words: "the new runner image to be built" },
   "runner-drain": { forUpdate: "runner", waitsFor: ["agent-run", "chat", "quick-check-runner", "merge-check", "full-check"], blocks: ["agent-run", "quick-check-runner", "merge-check", "full-check"], expectedMin: 30, endMin: 60, atEnd: "go-ahead", words: "running agents and checks to finish" },
-  "runner-landing": { forUpdate: "runner", waitsFor: ["merge-landing"], blocks: ["merge-landing"], expectedMin: 10, endMin: 20, atEnd: "go-ahead", words: "a merge that is being pushed to main" },
+  "runner-landing": { forUpdate: "runner", waitsFor: ["merge-landing"], blocks: ["merge-landing"], expectedMin: 10, endMin: 20, atEnd: "go-ahead", words: "a merge that is going into main" },
   "runner-settle": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run"], expectedMin: 3, endMin: 5, atEnd: "go-ahead", words: "a scheduling pass to end" },
   "runner-launcher": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run"], expectedMin: 5, endMin: 15, atEnd: "give-up", words: "the runner launcher to answer" },
   "runner-reconnect": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run"], expectedMin: 3, endMin: 5, atEnd: "go-ahead", words: "the new runner to connect" },
@@ -90,8 +90,9 @@ export const WAIT_RULES: Record<WaitKind, WaitRule> = {
 /** BOS-2058: a merge landing counts as "being pushed" for at most this long. Past it the swap goes ahead (DR-014: a restart fails an in-flight merge at once, and the gate retries it). */
 export const LANDING_END_MS = WAIT_RULES["runner-landing"].endMin * 60_000;
 /**
- * Which running landings a runner swap still waits on, before the heartbeat test (merge-status.ts landingMergeIds).
- * BOS-2479: one positive rule. A landing counts only while its call that can push to main is going (`pushingSince`, set by
+ * Which running landings a runner swap waits on for their push, before the heartbeat test (merge-status.ts countedLandings).
+ * BOS-4360 added one more kind beside it, on purpose and bounded: a check that has just passed (justPassedLandings below).
+ * BOS-2479: one positive rule. A landing counts here only while its call that can push to main is going (`pushingSince`, set by
  * merge-rounds.ts whilePushing), and for at most LANDING_END_MS from that call's start. Everything before the push (a train
  * seat, a landing turn, a check slot, the check, GitHub CI) is not counted: the swap's own hold can stall each of those, so
  * waiting for them made the swap wait on a merge that waited on the swap. This replaces the list of exceptions that grew one
@@ -102,6 +103,28 @@ export function landingsThatCount(ids: string[], facts: { pushingSince: (id: str
   return ids.filter((id) => {
     const since = facts.pushingSince(id);
     return since !== undefined && !(facts.now - since > LANDING_END_MS);
+  });
+}
+
+/**
+ * BOS-4360: how long a running landing whose merge check has just passed holds a runner swap before its push has begun. The gate
+ * reads the job row every few seconds (CHECK_JOB_POLL_MS) and then starts the push, which landingsThatCount counts. In that gap
+ * nothing counted: on 17 Dec 04:49 UTC a setting-change recreate came 3 s after BOS-4331's full check passed and cut its push
+ * off. Short on purpose: a passed head normally pushes within seconds, and a member behind it, or one waiting for GitHub CI,
+ * stops holding the swap after this (BOS-2479: the swap must not wait on merges its own hold stalls).
+ *
+ * This takes back part of BOS-2479, whose rule was "only a push holds the swap": a passed merge that then waits for its turn
+ * now holds it too, but for these 5 minutes from its pass at most, never the 20 that BOS-2479 fixed. The hold stops new
+ * checks from starting, so no new passes can keep it going. It holds a forced swap ("update now", or the drain's own end)
+ * as well, and that is intended: a push does the same (BOS-1645), and 5 minutes costs less than a check of 30 minutes or more
+ * run again with every merge behind it.
+ */
+export const PASS_TO_PUSH_MS = 5 * 60_000;
+/** BOS-4360: the running landings whose merge check passed less than PASS_TO_PUSH_MS ago (passedAt: the job's end, from check_jobs). */
+export function justPassedLandings(ids: string[], facts: { passedAt: (id: string) => number | undefined; now: number }): string[] {
+  return ids.filter((id) => {
+    const at = facts.passedAt(id);
+    return at !== undefined && facts.now - at < PASS_TO_PUSH_MS;
   });
 }
 

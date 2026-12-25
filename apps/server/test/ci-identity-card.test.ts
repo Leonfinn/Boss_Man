@@ -102,6 +102,9 @@ describe("ensureCiIdentityCard", () => {
       expect(card!.question).not.toContain('answer "A step failed": Boss Man will not ask again');
       await db.update(decisions).set({ status: "answered", answer: CI_KEEP_EMAILS }).where(eq(decisions.companyId, co!.id));
       expect(await ensureCiIdentityCard(db, co!.id, undefined)).toBe("none");
+      // Once ever, whatever the answer and however old it is (BOS-4788).
+      await db.update(decisions).set({ answer: "Done, it's applied", answeredAt: new Date(Date.now() - 30 * 86_400_000) }).where(eq(decisions.companyId, co!.id));
+      expect(await ensureCiIdentityCard(db, co!.id, undefined)).toBe("none");
       expect(await db.select().from(decisions).where(eq(decisions.companyId, co!.id))).toHaveLength(1);
     } finally {
       await close();

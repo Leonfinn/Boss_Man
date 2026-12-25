@@ -4,16 +4,18 @@
 // and cost is reported as deltas (R34).
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
-import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv } from "./command-env.js";
+import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv, toolLoginNames } from "./command-env.js";
+import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
+import { agyPermissionGuard } from "./agy-permission-guard.js";
 import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
@@ -26,9 +28,10 @@ import { addonList, checkAddons } from "./addons.js";
 import { AGY_SERVER_ENV_NAME, hideAgyToken, newAgyServerToken } from "./agy-server-check.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { MessageBlocks } from "./message-blocks.js";
-import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
+import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel, type FenceRules } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 import { PlainGitError } from "./git-config-guard.js";
+import { storeEnv } from "./store.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
 
@@ -176,6 +179,237 @@ export function traceToolFields(rawInput: unknown, rawText: string, title: strin
     ...(input ? { inputSummary: redact(input) } : {}),
     ...(result.text ? { resultSummary: result } : {}),
   };
+}
+
+/** How many characters of one reasoning streak are coalesced into a run.update before flushing (BOS-4755). */
+export const REASONING_FLUSH_CHARS = 500;
+/** BOS-4755: while a streak is past its cap, keep the run's last-event clock fresh with an empty marker at most this often. */
+export const REASONING_MARKER_MS = 60_000;
+
+const SECRET_ASSIGNMENT = /^[ \t]*[A-Za-z0-9_.-]*(?:password|passwd|secret|token|key|api[_-]?key|apikey|auth[_-]?token)[A-Za-z0-9_.-]*\s*[:=]/i;
+const SECRET_LINE_REST = /\b(?:cookie\s*[:=]|bm_session=)/i;
+const COOKIE_START = /\bcookie\s*[:=]/i;
+const SECRET_QUOTED_NAME = /"(?:password|passwd|secret|token|api[_-]?key|apikey|authorization|cookie)"/gi;
+const FAILED_QUERY = "failed query:";
+
+type ReasoningBoundary = { cut: number; openStart: number | null };
+
+/**
+ * BOS-4755: where the current raw reasoning can safely be split for redaction. Anything that may still
+ * grow into a secret (a trailing token, the word after Bearer/Basic, an open PEM block, a sensitive line
+ * whose value could be on the next line, a quoted key waiting for its closing quote, or a failed query)
+ * is held back so redaction always sees the whole secret, never a half of it. `openStart` names a held
+ * construct that redaction cannot match when it is unfinished (an open PEM, an unclosed quoted value or
+ * a failed query), so reset and the cap can emit a [redacted] marker instead of the raw text.
+ */
+function reasoningBoundary(raw: string): ReasoningBoundary {
+  let cut = raw.length;
+  let openStart: number | null = null;
+  const protectedRanges: Array<[number, number]> = [];
+  const hold = (at: number, open = false) => {
+    const pos = Math.max(0, at);
+    cut = Math.min(cut, pos);
+    if (open && (openStart === null || pos < openStart)) openStart = pos;
+  };
+
+  const endRe = /-----END [A-Z ]*PRIVATE KEY-----/;
+  for (const m of raw.matchAll(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g)) {
+    const beginAt = m.index!;
+    const endMatch = endRe.exec(raw.slice(beginAt + m[0].length));
+    if (!endMatch) hold(beginAt, true);
+    else protectedRanges.push([beginAt, beginAt + m[0].length + endMatch.index + endMatch[0].length]);
+  }
+  const partialBegin = /-----BEGIN(?: [A-Z ]*)?-{0,4}$/.exec(raw);
+  if (partialBegin?.index != null) hold(partialBegin.index, true);
+
+  for (const m of raw.matchAll(SECRET_QUOTED_NAME)) {
+    const nameStart = m.index!;
+    let p = nameStart + m[0].length;
+    while (p < raw.length && /\s/.test(raw[p]!)) p++;
+    if (p >= raw.length) {
+      hold(nameStart, true);
+      continue;
+    }
+    if (raw[p] !== ":") continue;
+    p++;
+    while (p < raw.length && /\s/.test(raw[p]!)) p++;
+    if (p >= raw.length) {
+      hold(nameStart, true);
+      continue;
+    }
+    if (raw[p] !== '"') continue;
+    const close = raw.indexOf('"', p + 1);
+    if (close < 0) hold(nameStart, true);
+    else protectedRanges.push([nameStart, close + 1]);
+  }
+
+  const failed = /failed query:/i.exec(raw);
+  if (failed?.index != null) hold(failed.index, true);
+  for (let len = Math.min(FAILED_QUERY.length, raw.length); len >= 1; len--) {
+    if (FAILED_QUERY.startsWith(raw.slice(raw.length - len).toLowerCase())) {
+      hold(raw.length - len);
+      break;
+    }
+  }
+
+  const lines: Array<{ start: number; end: number; text: string; nl: boolean }> = [];
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\n") {
+      lines.push({ start, end: i, text: raw.slice(start, i), nl: true });
+      start = i + 1;
+    }
+  }
+  lines.push({ start, end: raw.length, text: raw.slice(start), nl: false });
+
+  const pendingSecretLine = (text: string) => {
+    const assign = SECRET_ASSIGNMENT.exec(text);
+    if (assign && text.slice(assign[0].length).trim() === "") return true;
+    const cookie = COOKIE_START.exec(text);
+    return !!cookie && text.slice(cookie.index + cookie[0].length).trim() === "";
+  };
+  for (let i = 0; i < lines.length; i++) {
+    if (!pendingSecretLine(lines[i]!.text)) continue;
+    const next = lines.slice(i + 1).find((l) => l.text.trim() !== "");
+    if (!next || !next.nl) hold(lines[i]!.start);
+  }
+
+  const lineStart = raw.lastIndexOf("\n") + 1;
+  const tail = raw.slice(lineStart);
+  if (SECRET_ASSIGNMENT.test(tail)) hold(lineStart);
+  if (SECRET_LINE_REST.test(tail)) hold(lineStart);
+
+  for (const m of raw.matchAll(/(^|[^A-Za-z0-9_])(bearer|basic)\b/gi)) {
+    const at = m.index! + m[1]!.length;
+    const rest = raw.slice(m.index! + m[0].length);
+    if (/^\s*(?:[A-Za-z0-9._~+/-]+=*)?\s*$/.test(rest)) hold(at);
+  }
+  const token = raw.match(/(\S+)[ \t]*$/);
+  if (token?.index != null) hold(token.index);
+
+  for (const [from, to] of protectedRanges) {
+    if (cut <= from || cut >= to) continue;
+    if (openStart !== null && openStart >= from && openStart <= to) hold(from, true);
+    else cut = to;
+  }
+  return { cut, openStart };
+}
+
+/**
+ * BOS-4755: coalesces the adapter's agent_thought_chunk deltas into a few run.update events instead of one per
+ * chunk, capped at TRACE_CLIP.reasoning chars per reasoning streak (the amount the live Thinking trace can show).
+ * Redaction runs only on whole tokens/lines so a secret split across a chunk or flush boundary cannot leak its
+ * tail. A timer flushes a short partial thought so the live trace stays responsive; past the cap an empty
+ * reasoning marker is sent at most once a minute so the run still counts as alive; reset() flushes and starts a
+ * new streak. Exported so tests can check the cap and redaction without an agent.
+ */
+export class ReasoningBuffer {
+  private raw = "";
+  private seen = 0;
+  private sent = 0;
+  private lastMarkerAt = -Infinity;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  constructor(
+    private readonly send: (text: string) => void,
+    private readonly opts: { flushChars?: number; maxChars?: number; flushMs?: number; markerMs?: number; now?: () => number } = {},
+  ) {}
+  private get maxChars() {
+    return this.opts.maxChars ?? TRACE_CLIP.reasoning;
+  }
+  private get flushAt() {
+    return this.opts.flushChars ?? REASONING_FLUSH_CHARS;
+  }
+  private now() {
+    return (this.opts.now ?? Date.now)();
+  }
+  private sendPiece(text: string) {
+    let rest = text;
+    while (rest && this.sent < this.maxChars) {
+      const room = this.maxChars - this.sent;
+      const take = rest.slice(0, Math.min(room, this.flushAt));
+      rest = rest.slice(take.length);
+      this.sent += take.length;
+      if (take.trim()) this.send(take);
+    }
+  }
+  private maybeMarker() {
+    const at = this.now();
+    if (at - this.lastMarkerAt < (this.opts.markerMs ?? REASONING_MARKER_MS)) return;
+    this.lastMarkerAt = at;
+    this.send("");
+  }
+  private emitStable(force: boolean) {
+    const { cut } = reasoningBoundary(this.raw);
+    if (cut <= 0) return;
+    if (!force && cut < this.flushAt) return;
+    const segment = this.raw.slice(0, cut);
+    this.raw = this.raw.slice(cut);
+    if (this.sent >= this.maxChars) return;
+    this.sendPiece(redact(segment));
+  }
+  private finalize() {
+    if (!this.raw) return;
+    const { openStart } = reasoningBoundary(this.raw);
+    const text = openStart !== null ? `${redact(this.raw.slice(0, openStart))}[redacted]` : redact(this.raw);
+    this.raw = "";
+    if (this.sent < this.maxChars) this.sendPiece(text);
+  }
+  add(chunk: string) {
+    if (!chunk) return;
+    const room = this.maxChars - this.seen;
+    if (room <= 0) {
+      this.maybeMarker();
+      return;
+    }
+    const take = chunk.slice(0, room);
+    const overflow = take.length < chunk.length;
+    this.seen += take.length;
+    this.raw += take;
+    this.emitStable(false);
+    if (overflow || this.seen >= this.maxChars) {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+      this.finalize();
+      this.maybeMarker();
+      return;
+    }
+    if (this.sent >= this.maxChars) {
+      this.raw = "";
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+      this.maybeMarker();
+      return;
+    }
+    if (this.raw && !this.timer) {
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        this.emitStable(true);
+      }, this.opts.flushMs ?? 750);
+      this.timer.unref?.();
+    }
+  }
+  flush() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.emitStable(true);
+  }
+  reset() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.finalize();
+    this.raw = "";
+    this.seen = 0;
+    this.sent = 0;
+    this.lastMarkerAt = -Infinity;
+  }
 }
 
 /** The permission option kinds ACP defines; the runner answers with these only. */
@@ -528,6 +762,8 @@ type RunState = {
   openCalls: Set<string>;
   /** BOS-3731: the poll that sends session/cancel for a queued atNextStep message; set while one waits, so the cancel goes out once. */
   nextStepPoll?: ReturnType<typeof setInterval>;
+  /** BOS-4755: this run's emit wrapper, so steered messages flush pending reasoning before themselves. */
+  emit?: (event: RunnerEvent) => void;
 };
 
 /**
@@ -768,6 +1004,15 @@ export class SessionManager {
     }
   }
 
+  /**
+   * The agents that have a run live now, or one still in setup after run.start (the agent history clean-up skips their homes,
+   * BOS-3475: a starting run is about to reopen its session, so its transcript must not go). A run is in `startingAgents` from
+   * run.start until start() settles, and in `runs` from before start() settles until it ends, so there is no gap.
+   */
+  liveAgentIds(): string[] {
+    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...this.startingAgents.values()])];
+  }
+
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
   activeSessionIds(): string[] {
     return [...this.runs.values()].flatMap((r) => (r.sessionId ? [r.sessionId] : []));
@@ -821,6 +1066,8 @@ export class SessionManager {
   }
 
   private starting = new Set<string>();
+  /** BOS-3475: run id -> agent id of each run between run.start and the end of its setup (see liveAgentIds). */
+  private startingAgents = new Map<string, string>();
   private cancelledEarly = new Set<string>();
   /** BOS-4404: the setup step each starting run is on, and its repeat timer, until run.started or its end. */
   private setupSteps = new Map<string, { step: RunSetupStep; timer: ReturnType<typeof setInterval> }>();
@@ -871,8 +1118,10 @@ export class SessionManager {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
+        this.startingAgents.set(command.runId, command.agentId);
         void this.start(command).finally(() => {
           this.starting.delete(command.runId);
+          this.startingAgents.delete(command.runId);
           this.setupDone(command.runId);
         });
         return;
@@ -928,7 +1177,7 @@ export class SessionManager {
         return;
       case "workspace.release":
         void this.opts.workspaces
-          ?.release({ projectId: command.projectId, ticketId: command.ticketId })
+          ?.release({ projectId: command.projectId, ticketId: command.ticketId }, { keepScratch: command.keepScratch })
           .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${command.ticketId}: ${String((err as Error)?.message ?? err)}` }));
         return;
       case "workspace.file": {
@@ -962,11 +1211,13 @@ export class SessionManager {
         const spec = { projectId: command.projectId, ticketId: command.ticketId };
         const ws = this.opts.workspaces;
         // A base diff with a default branch needs origin fetched: the merge secrets give that fetch its credential.
+        // BOS-4656: a later page of a review diff carries the base and head page 1 used, so the runner diffs that exact pair.
+        const pin = command.pinnedBase && command.pinnedHead ? { baseCommit: command.pinnedBase, head: command.pinnedHead } : undefined;
         const work = command.range === "last_turn"
           ? ws.lastTurnDiff(spec)
           : command.baseRef
-            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets))
-            : ws.diff(spec);
+            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets, pin))
+            : ws.diff(spec, undefined, undefined, {}, pin);
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
           (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err) }),
@@ -1228,9 +1479,10 @@ export class SessionManager {
           // message is never delivered twice; a run that ended meanwhile gets nothing.
           const runId = command.runId;
           const text = command.text;
+          const runEmit = run.emit ?? this.opts.emit;
           void steer(text).then((outcome) => {
             if (outcome === "injected") {
-              this.opts.emit({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length, steered: true } });
+              runEmit({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length, steered: true } });
             } else if (this.runs.get(runId) === run) {
               run.queued.push(text);
             } else {
@@ -1338,8 +1590,11 @@ export class SessionManager {
       try {
         mkdirSync(dir, { recursive: true });
         env.BOSSMAN_SCRATCH = dir;
+        // The sweep ages a scratch folder by its own mtime, so a run starting on it keeps it.
+        const now = new Date();
+        utimesSync(dir, now, now);
       } catch (err) {
-        this.opts.log?.(`couldn't make the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
+        this.opts.log?.(`couldn't make or refresh the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
       }
     } else if (!cmd.workspace && cmd.scratchId && typeof this.opts.workspaces?.openNoCheckoutScratch === "function") {
       // BOS-4472: a run with no checkout (a no-repo ticket, or no ticket) had no BOSSMAN_SCRATCH at all, and the fence refuses /tmp.
@@ -1409,7 +1664,7 @@ export class SessionManager {
     if (fence.pnpmStore) {
       // pnpm keeps the store's location in HOME's config; without this it starts a new store in the worktree.
       mkdirSync(fence.pnpmStore, { recursive: true });
-      env.npm_config_store_dir = fence.pnpmStore;
+      Object.assign(env, storeEnv(fence.pnpmStore));
       readWrite.push(fence.pnpmStore);
     }
     // The ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): the agent writes its proofs and logs there, and
@@ -1465,11 +1720,23 @@ export class SessionManager {
     // BOS-3379: a Google run is granted its own agy folder (with its private copy of the sign-in), never the shared one.
     if (extra) readWrite.push(...extra.readWrite);
     const rules = fenceProfile({ cwd: cmd.cwd, home, tmp, repo, readOnly, readWrite });
-    return { command: fencedCommand(rules, bin, args), tmp };
+    return { command: fencedCommand(rules, bin, args), tmp, rules };
   }
 
   private async start(cmd: StartCommand) {
-    const { emit } = this.opts;
+    const rawEmit = this.opts.emit;
+    const runId = cmd.runId;
+    const reasoning = new ReasoningBuffer((text) => rawEmit({ type: "run.update", runId, update: { kind: "reasoning", text, at: new Date().toISOString() } }));
+    const emit = (event: RunnerEvent) => {
+      if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "reasoning") {
+        reasoning.add(String((event.update as { text?: unknown }).text ?? ""));
+        return;
+      }
+      // A non-reasoning run.update (a tool call, reply, checkpoint or message) or the run's own boundary flushes the
+      // pending reasoning first and starts a new streak, so the Thinking trace keeps its step order (BOS-4755).
+      if (event.type === "run.update" || event.type === "run.ended" || event.type === "run.started" || event.type === "run.workspace" || event.type === "run.permission_request") reasoning.reset();
+      rawEmit(event);
+    };
     let lastCostMicros = 0;
     let costBaselineNeeded = false;
     let lastContextUsed = -Infinity;
@@ -1631,9 +1898,13 @@ export class SessionManager {
     let bin: string;
     // BOS-3379: a Google run's own agy folder (its tool-server config and its copy of the sign-in), removed when it ends.
     let agyDir: string | null = null;
+    // BOS-4549: the folder with the run's own `bash`, which agy starts its commands with (agy-command-fence.ts).
+    let agyCommands = "";
     let agyGrant: { readWrite: string[]; readOnly: string[] } | undefined;
     let launchArgs = adapterArgs(cmd.agentKind);
-    const dropAgy = () => agyDir && rmSync(agyDir, { recursive: true, force: true });
+    const dropAgy = () => {
+      for (const d of [agyDir, agyCommands]) if (d) rmSync(d, { recursive: true, force: true });
+    };
     try {
       mkdirSync(cmd.cwd, { recursive: true });
       // BOS-4629: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start.
@@ -1665,7 +1936,8 @@ export class SessionManager {
         // agy reads its tool servers from its own config file, not from session/new (it advertises no MCP capability).
         const set = agy.launch(agyDir, antigravityServers(this.opts.mcpUrl, cmd, secrets, (m) => emit({ type: "runner.log", level: "warn", message: m })));
         launchArgs = set.args;
-        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: set.readOnly };
+        agyCommands = agy.commandsDir(cmd.runId);
+        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: [...set.readOnly, agyCommands] };
       } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
       // BOS-4629: the real Codex adapter starts behind the hook that stops it trusting the project folder.
       if (cmd.agentKind === "codex" && !this.opts.adapterBins?.codex) {
@@ -1683,31 +1955,49 @@ export class SessionManager {
     let launch = { bin, args: launchArgs };
     let fenced: boolean | undefined;
     let runTmp: string | null = null;
-    if (cmd.fence) {
-      fenced = false;
-      if ((this.opts.fence?.level ?? "unavailable") === "unavailable") {
-        emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
-      } else {
-        try {
+    const dropTmp = () => {
+      dropAgy();
+      if (!runTmp) return;
+      rmSync(runTmp, { recursive: true, force: true });
+      this.liveTmpNames.delete(path.basename(runTmp));
+    };
+    try {
+      let outer: FenceRules | null = null;
+      if (cmd.fence) {
+        fenced = false;
+        if ((this.opts.fence?.level ?? "unavailable") === "unavailable") {
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
+        } else {
           const set = this.fenceRun(cmd, env, bin, launch.args, skillsDir, agyGrant);
           launch = set.command;
           runTmp = set.tmp;
+          outer = set.rules;
           fenced = true;
-        } catch (err) {
-          dropSkills();
-          dropAgy();
-          emit({
-            type: "run.ended",
-            runId: cmd.runId,
-            stopReason: null,
-            error: withDetails(
-              "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
-              String((err as Error)?.message ?? err).slice(0, 500),
-            ),
-          });
-          return;
         }
       }
+      // BOS-4549: fence on or off, agy may start only the run's own `bash` and `sh`; with a fence, commands get one of their own
+      // inside it, without the run's agy folder (agy-command-fence.ts).
+      if (agyDir) {
+        writeAgyCommandFence({ dir: agyCommands, outer, agyDir, binDir: path.dirname(bin), stripNames: toolLoginNames(cmd.mcpServers) });
+        launch = gatedAgyCommand({ bin, dir: agyCommands }, launch);
+      }
+    } catch (err) {
+      dropSkills();
+      dropTmp();
+      emit({
+        type: "run.ended",
+        runId: cmd.runId,
+        stopReason: null,
+        // BOS-4549: a Google run whose commands can't be kept from its logins never starts.
+        error:
+          err instanceof CommandEnvError
+            ? `This run was not started: ${err.message}.`
+            : withDetails(
+                "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
+                String((err as Error)?.message ?? err).slice(0, 500),
+              ),
+      });
+      return;
     }
     // BOS-4044: an unfenced OpenCode run (owner chat on a runner that can't fence) reads the runner's own config folder; closed the same way.
     if (cmd.agentKind === "opencode" && !fenced) {
@@ -1727,12 +2017,6 @@ export class SessionManager {
     // A proof or log an older run of this ticket left in /tmp moves into its kept scratch, which the restart
     // and the tmp sweep leave alone: /tmp is gone at the next restart, and so is the session's own temp folder.
     if (cmd.workspace) this.rescueTmp(cmd.workspace.ticketId, [tmpdir(), ...(runTmp ? [runTmp] : [])]);
-    const dropTmp = () => {
-      dropAgy();
-      if (!runTmp) return;
-      rmSync(runTmp, { recursive: true, force: true });
-      this.liveTmpNames.delete(path.basename(runTmp));
-    };
     // Where this run's MCP config file lives (Claude only): its own 0700 folder, removed when the run ends.
     let mcpDir: string | null = null;
     const dropMcp = () => mcpDir && rmSync(mcpDir, { recursive: true, force: true });
@@ -1780,11 +2064,19 @@ export class SessionManager {
       }
     }
     let stderr = "";
+    let gateText = "";
     child.stderr?.on("data", (d) => {
       stderr = hideAgyToken(stderr + String(d), env).slice(-4000);
+      if (!agyDir) return;
+      // BOS-4549: what the start gate kept agy from starting, so an owner whose project has hooks or tool servers of its own can see why they don't run.
+      gateText += String(d);
+      for (const name of gateSkips(gateText)) {
+        emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: Google's agy tried to start ${name === "sh" ? "a hook" : `"${name}"`} by itself, which a hook or tool server in the project's files can ask for. Boss Man skipped it: it would run without a permission request, where this run's logins can be read.` });
+      }
+      gateText = gateText.slice(gateText.lastIndexOf("\n") + 1).slice(-200);
     });
 
-    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
+    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();
@@ -1805,6 +2097,16 @@ export class SessionManager {
       const detail = (textOf(req.toolCall.content) || seen?.text || planOf(rawInput) || "").slice(0, 20_000);
       const offeredMeta = (req._meta as Record<string, unknown> | null | undefined)?.[OFFERED_KINDS_META];
       const offeredKinds = Array.isArray(offeredMeta) ? offeredMeta.map(String) : req.options.map((o) => o.kind as string);
+      // BOS-4549: on a Google run, run_workflow and a tool naming the run's agy folder (its sign-in copy, its tool-server logins)
+      // are refused here, before the request is sent: no company rule, approval or card ever sees it (agy-permission-guard.ts).
+      if (agyDir) {
+        const guard = agyPermissionGuard({ name: req.toolCall.name, title: req.toolCall.title, kind: req.toolCall.kind, rawInput, locations: req.toolCall.locations }, { agyDir, cwd: cmd.cwd, home: env.HOME });
+        if (guard.refuse) {
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${(req.toolCall.title ?? req.toolCall.kind ?? "a tool").slice(0, 120)} was refused: ${guard.reason}.` });
+          const reject = pick("reject_once") ?? pick("reject_always");
+          return reject ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } };
+        }
+      }
       // Register for the verdict before announcing the request, so a fast verdict can't be lost.
       const verdict = new Promise<RequestPermissionResponse>((resolve) => {
         const settle = (v: "allow" | "deny") => {
@@ -1894,10 +2196,11 @@ export class SessionManager {
         case "agent_thought_chunk": {
           // The model's own reasoning (ACP's thought chunk; Claude Code, and some OpenCode and Codex
           // models, send it; where they don't, the tool calls still record). Sent as a separate
-          // reasoning update; the server joins consecutive chunks into one step.
+          // reasoning update; the server joins consecutive chunks into one step. BOS-4755 coalesces chunks
+          // and caps one streak at the Thinking trace's clip size, so a token stream is not thousands of rows.
           const content = u.content as { type?: string; text?: string } | undefined;
-          // Redacted before it is sent: this text is stored in runner_events whole (security review BOS-1368).
-          if (content?.type === "text" && content.text) emit({ type: "run.update", runId: cmd.runId, update: { kind: "reasoning", text: redact(content.text.slice(0, 4000)), at: new Date().toISOString() } });
+          // Redacted in ReasoningBuffer before it leaves the runner.
+          if (content?.type === "text" && content.text) emit({ type: "run.update", runId: cmd.runId, update: { kind: "reasoning", text: content.text, at: new Date().toISOString() } });
           return;
         }
         case "agent_message_chunk": {
@@ -2075,7 +2378,7 @@ export class SessionManager {
         let pre = await mcpPreflight(this.opts.mcpUrl, cmd.mcpToken, { budgetMs, ...tuning });
         if (pre.ok || !this.runs.has(cmd.runId)) return pre;
         emit({ type: "runner.log", level: "warn", message: `mcp-preflight: Boss Man tools unreachable for run ${cmd.runId} after ${pre.attempts} tries over ${Math.round(pre.waitedMs / 1000)}s (${pre.lastError}); retrying once.` });
-        emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: "Boss Man tools didn't load, retrying." } });
+        emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: TOOLS_RETRY_NOTICE } });
         pre = await mcpPreflight(this.opts.mcpUrl, cmd.mcpToken, { budgetMs, ...tuning });
         if (!pre.ok) emit({ type: "runner.log", level: "error", message: `mcp-preflight: Boss Man tools still unreachable for run ${cmd.runId} (${pre.lastError}).` });
         return pre;
@@ -2084,7 +2387,7 @@ export class SessionManager {
         // An older server that doesn't send mcpRequired: wait, then start the turn anyway, saying so.
         const pre = await waitForBossMan(this.opts.mcpPreflightMs, this.opts.mcpPreflightTuning);
         if (!this.runs.has(cmd.runId)) return;
-        if (!pre.ok) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: "Boss Man tools could not be reached after a retry; this turn may run without them." } });
+        if (!pre.ok) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: TOOLS_UNREACHABLE_NOTICE } });
       }
       // agy advertises no MCP capability: its tool servers are in its own config file, written before it started (BOS-3379).
       const supported = cmd.agentKind === "antigravity" ? { http: true } : (init.agentCapabilities as { mcpCapabilities?: Record<string, boolean | undefined> } | undefined)?.mcpCapabilities;
@@ -2291,10 +2594,12 @@ export class SessionManager {
       await checkpoint("after a turn");
       // Messages that arrived during the turn continue the same session (R37).
       while (state.queued.length && this.runs.has(cmd.runId)) {
-        const text = state.queued.splice(0).join("\n\n");
+        const held = state.queued.splice(0);
+        const text = held.join("\n\n");
         // The step shown on the ticket's feed is short (the full text is in the conversation anyway),
         // but a long owner message should still be recognisable rather than cut after a couple of lines.
-        emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length } });
+        // One report per message (BOS-3656): a joined one is cut, and the chat would answer a message past the cut again.
+        for (const m of held) emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: m.slice(0, 4000), fullLength: m.length } });
         message.split();
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
         turnEnded();
