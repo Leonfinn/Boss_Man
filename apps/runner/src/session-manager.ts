@@ -2254,6 +2254,10 @@ export class SessionManager {
     // covers those turns, so they count only if the run ends without one.
     let storeTokens: OpencodeTokens | null = null;
     let unreadUsage: RunUsage | undefined;
+    // BOS-4618: per-run mark for the server's Funding note. True only while every token figure came from the store's
+    // growth; false once a turn used the reply's last-call figure (no starting reading) or the store stayed unread.
+    let storeComplete = cmd.agentKind === "opencode";
+    let unreadTurns = false;
     const readStore = async () => {
       if (cmd.agentKind !== "opencode" || !state.sessionId) return null;
       const dataHome = opencodeDataHomeOf(env);
@@ -2273,12 +2277,19 @@ export class SessionManager {
       }
       const now = await readStore();
       if (!now) {
+        unreadTurns = true;
         if (reply) unreadUsage = addUsage(unreadUsage, reply);
         return;
       }
       unreadUsage = undefined;
-      if (storeTokens) usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
-      else if (reply) usage = addUsage(usage, reply);
+      if (storeTokens) {
+        usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
+      } else {
+        // No starting reading: this total is only a baseline, so the turn falls back to the reply's last-call figure.
+        storeComplete = false;
+        if (reply) usage = addUsage(usage, reply);
+      }
+      unreadTurns = false;
       storeTokens = now;
       if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
@@ -2293,7 +2304,15 @@ export class SessionManager {
       const reply = message.update();
       if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
       const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}) });
+      const storeCounted = cmd.agentKind === "opencode" ? storeComplete && !unreadTurns : undefined;
+      emit({
+        type: "run.ended",
+        runId: cmd.runId,
+        stopReason,
+        error,
+        ...(counted ? { usage: counted } : {}),
+        ...(storeCounted !== undefined ? { storeCounted } : {}),
+      });
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();

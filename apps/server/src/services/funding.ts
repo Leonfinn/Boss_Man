@@ -841,10 +841,14 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         incompleteSince: low.incompleteSince,
         /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */
         incompleteUntil: low.incompleteUntil,
-        /** BOS-4508: the earliest OpenCode 1.x run served by a runner counting from OpenCode's own store; normally misses only the one title call per session (a failed store read falls back to the last model call). */
+        /** BOS-4508: the earliest OpenCode 1.x run counted completely from OpenCode's own store; normally misses only the one title call per session. */
         titleCallLowSince: low.titleCallLowSince,
-        /** BOS-4508: the latest store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
+        /** BOS-4508: the latest complete store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
         titleCallLowUntil: low.titleCallLowUntil,
+        /** BOS-4618: the earliest OpenCode 1.x run that fell back to the reply's last-call figure because the store read failed or a reopened session had no starting reading; it read low by more than the title call. */
+        fallbackLowSince: low.fallbackLowSince,
+        /** BOS-4618: the latest such fallback run in the window, so its note can bound itself to its runs. */
+        fallbackLowUntil: low.fallbackLowUntil,
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -895,22 +899,31 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * change or after a rollback:
      *  - `incompleteSince`/`incompleteUntil`: 1.x (or unknown) runs not counted from OpenCode's store, which hold only
      *    the last model call;
-     *  - `titleCallLowSince`/`titleCallLowUntil`: 1.x (or unknown) runs counted from the store (BOS-4505), which hold
-     *    every call except the one small title call OpenCode makes for each new session. BOS-4618 tracks runs whose
-     *    store read failed and fell back to the last model call, which the note must not claim complete.
-     * 2.x runs count every call and are never flagged. Each run is judged by the runner's histories at its start.
+     *  - `titleCallLowSince`/`titleCallLowUntil`: 1.x (or unknown) runs counted completely from the store (BOS-4505),
+     *    which hold every call except the one small title call OpenCode makes for each new session;
+     *  - `fallbackLowSince`/`fallbackLowUntil`: BOS-4618 1.x runs on a store-counting runner whose store read failed or
+     *    had no starting reading, so they fell back to the reply's last-call figure and read low by more than the title call.
+     * 2.x runs count every call and are never flagged. Each run's per-run `storeCounted` mark decides; an older runner
+     * that sent no mark falls back to its store-use history at the run's start.
      */
     async opencodeLowSince(
       id: string,
       now = new Date(),
       days = 7,
       timeZone = "Europe/London",
-    ): Promise<{ incompleteSince: Date | null; incompleteUntil: Date | null; titleCallLowSince: Date | null; titleCallLowUntil: Date | null }> {
+    ): Promise<{
+      incompleteSince: Date | null;
+      incompleteUntil: Date | null;
+      titleCallLowSince: Date | null;
+      titleCallLowUntil: Date | null;
+      fallbackLowSince: Date | null;
+      fallbackLowUntil: Date | null;
+    }> {
       const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       // A funding source is shared across companies and a runner is per company, so each OpenCode run is judged by the
       // histories of the runner of the company it ran for. `runners.company_id` is unique, so the join is one row.
       const rows = await db
-        .select({ startedAt: runs.startedAt, runnerId: runners.id })
+        .select({ startedAt: runs.startedAt, runnerId: runners.id, storeCounted: runs.opencodeStoreCounted })
         .from(runs)
         .innerJoin(agents, eq(agents.id, runs.agentId))
         .leftJoin(runners, eq(runners.companyId, runs.companyId))
@@ -936,10 +949,17 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       let incompleteUntil: Date | null = null;
       let titleCallLowSince: Date | null = null;
       let titleCallLowUntil: Date | null = null;
+      let fallbackLowSince: Date | null = null;
+      let fallbackLowUntil: Date | null = null;
       for (const r of rows) {
         const h = await historyOf(r.runnerId);
         if (majorAt(h.versions, r.startedAt) >= 2) continue;
-        if (storeCountedAt(h.stores, r.startedAt)) {
+        // BOS-4618: a runner that sends the per-run mark decides (false = fell back to the last-call figure);
+        // an older runner sent none, so fall back to whether it was counting from the store when the run started.
+        if (r.storeCounted === false) {
+          fallbackLowSince ??= r.startedAt;
+          fallbackLowUntil = r.startedAt;
+        } else if (r.storeCounted === true || storeCountedAt(h.stores, r.startedAt)) {
           titleCallLowSince ??= r.startedAt;
           titleCallLowUntil = r.startedAt;
         } else {
@@ -947,7 +967,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           incompleteUntil = r.startedAt;
         }
       }
-      return { incompleteSince, incompleteUntil, titleCallLowSince, titleCallLowUntil };
+      return { incompleteSince, incompleteUntil, titleCallLowSince, titleCallLowUntil, fallbackLowSince, fallbackLowUntil };
     },
 
     /**

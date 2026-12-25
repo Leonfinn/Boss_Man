@@ -218,11 +218,14 @@ describe("funding card says OpenCode runs read low on a 1.x runner (BOS-3540)", 
     t.db.insert(settings).values({ key: `opencode-store-log:${runnerId}`, value: steps } as never).onConflictDoUpdate({ target: settings.key, set: { value: steps } as never });
 
   /** A 1.x runner with a history starting 1 Nov for the company, and an OpenCode run at `startedAt` paid from `sourceId`. */
-  async function opencodeRun(appCo: string, sourceId: string, startedAt: Date) {
+  async function opencodeRun(appCo: string, sourceId: string, startedAt: Date, opts: { storeCounted?: boolean } = {}) {
     const runner = await seedRunner(appCo, "1.19.3");
     await recordHistory(runner.id, [{ major: 1, at: "2026-11-01T00:00:00Z" }]);
     const [agent] = await t.db.insert(agents).values({ companyId: appCo, name: `Freddy ${Math.random()}`, role: "worker", agentKind: "opencode", fundingSourceId: sourceId } as never).returning();
-    const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: agent!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt }).returning();
+    const [run] = await t.db
+      .insert(runs)
+      .values({ companyId: appCo, agentId: agent!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt, ...(opts.storeCounted !== undefined ? { opencodeStoreCounted: opts.storeCounted } : {}) })
+      .returning();
     await t.db.insert(costEvents).values({ fundingSourceId: sourceId, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
     return { runner, agent: agent!, run: run! };
   }
@@ -236,6 +239,8 @@ describe("funding card says OpenCode runs read low on a 1.x runner (BOS-3540)", 
         incompleteUntil?: string | null;
         titleCallLowSince?: string | null;
         titleCallLowUntil?: string | null;
+        fallbackLowSince?: string | null;
+        fallbackLowUntil?: string | null;
       };
     } finally {
       vi.useRealTimers();
@@ -443,6 +448,48 @@ describe("funding card says OpenCode runs read low on a 1.x runner (BOS-3540)", 
     const status = await statusAt(ollama.id, "2026-12-05T12:00:00Z");
     expect(status.incompleteSince ?? null).toBeNull();
     expect(status.titleCallLowSince ?? null).toBeNull();
+  });
+
+  it("uses the per-run store-counted mark: a fallback run reads low by more than the title call while a complete run still misses only the title call (BOS-4618)", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "1.19.3");
+    await recordHistory(runner.id, [{ major: 1, at: "2026-11-01T00:00:00Z" }]);
+    await recordStore(runner.id, [{ store: true, at: "2026-12-03T00:00:00Z" }]);
+    const complete = new Date("2026-12-04T10:00:00Z");
+    const fallback = new Date("2026-12-05T10:00:00Z");
+    await opencodeRun(appCo, ollama.id, complete, { storeCounted: true });
+    await opencodeRun(appCo, ollama.id, fallback, { storeCounted: false });
+    const status = await statusAt(ollama.id, "2026-12-06T12:00:00Z");
+    expect(status.incompleteSince ?? null).toBeNull();
+    expect(status.titleCallLowSince).toBe(complete.toISOString());
+    expect(status.titleCallLowUntil).toBe(complete.toISOString());
+    expect(status.fallbackLowSince).toBe(fallback.toISOString());
+    expect(status.fallbackLowUntil).toBe(fallback.toISOString());
+  });
+
+  it("lets a newer runner's per-run mark decide both ways, while an older runner without one still follows its history (BOS-4618)", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "1.19.3");
+    await recordHistory(runner.id, [{ major: 1, at: "2026-11-01T00:00:00Z" }]);
+    // Runner history says it is not store-counting, but the newer runner's complete per-run mark is trusted.
+    await recordStore(runner.id, [{ store: false, at: "2026-12-01T00:00:00Z" }]);
+    const markedComplete = new Date("2026-12-02T10:00:00Z");
+    const unmarked = new Date("2026-12-03T10:00:00Z");
+    await opencodeRun(appCo, ollama.id, markedComplete, { storeCounted: true });
+    await opencodeRun(appCo, ollama.id, unmarked); // no per-run mark: old runner history says last-call-only
+    // Now the runner history says it is store-counting, but the newer runner marks this run as a fallback.
+    await recordStore(runner.id, [{ store: false, at: "2026-12-01T00:00:00Z" }, { store: true, at: "2026-12-04T00:00:00Z" }]);
+    const markedFallback = new Date("2026-12-05T10:00:00Z");
+    await opencodeRun(appCo, ollama.id, markedFallback, { storeCounted: false });
+    const status = await statusAt(ollama.id, "2026-12-06T12:00:00Z");
+    expect(status.titleCallLowSince).toBe(markedComplete.toISOString());
+    expect(status.titleCallLowUntil).toBe(markedComplete.toISOString());
+    expect(status.incompleteSince).toBe(unmarked.toISOString());
+    expect(status.incompleteUntil).toBe(unmarked.toISOString());
+    expect(status.fallbackLowSince).toBe(markedFallback.toISOString());
+    expect(status.fallbackLowUntil).toBe(markedFallback.toISOString());
   });
 });
 

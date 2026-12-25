@@ -939,6 +939,12 @@ export const runs = pgTable("runs", {
   cachedReadTokens: bigint("cached_read_tokens", { mode: "number" }),
   cachedWriteTokens: bigint("cached_write_tokens", { mode: "number" }),
   /**
+   * BOS-4618: per-run OpenCode store-counted mark from run.ended. True when every token figure came from OpenCode's
+   * own session store (complete except the one title call), false when a turn fell back to the reply's last-call figure
+   * (store read failed or a reopened session had no starting reading), null when the runner sent none (older runner).
+   */
+  opencodeStoreCounted: boolean("opencode_store_counted"),
+  /**
    * The cost sanity check made when the run ended (BOS-1866): its recorded cost against its own tokens at list price.
    * "ok", "out_of_band", or "skipped:<reason>" (no list price for the model, no cost recorded, ...); null = not checked.
    */

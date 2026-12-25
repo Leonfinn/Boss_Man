@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import WebSocket from "ws";
 import { Journal, RunnerConnection } from "@boss-man/runner";
 import type { RunnerCommand } from "@boss-man/shared";
@@ -82,6 +82,38 @@ describe("runner protocol (R31)", () => {
     const history = await waitFor(() => opencodeStoreTransitions(ctx.db, ctx.reg.runnerId), (h) => h.length > 0);
     expect(history[history.length - 1]!.store).toBe(true);
     conn.stop();
+  });
+
+  it("stores the per-run storeCounted mark a newer runner sends on run.ended (BOS-4618)", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const complete = randomUUID();
+    const fallback = randomUUID();
+    await ctx.db.insert(runs).values([
+      { id: complete, companyId: ctx.companyId, fundingSourceId: ctx.fundingId, startedAt: new Date() },
+      { id: fallback, companyId: ctx.companyId, fundingSourceId: ctx.fundingId, startedAt: new Date() },
+    ]);
+    conn.emit({ type: "run.ended", runId: complete, stopReason: "end_turn", error: null, storeCounted: true });
+    conn.emit({ type: "run.ended", runId: fallback, stopReason: "end_turn", error: null, storeCounted: false });
+    const rows = await waitFor(() => ctx.db.select().from(runs).where(inArray(runs.id, [complete, fallback])), (r) => r.length === 2 && r.every((x) => x.endedAt != null));
+    expect(Object.fromEntries(rows.map((r) => [r.id, r.opencodeStoreCounted]))).toEqual({ [complete]: true, [fallback]: false });
+    conn.stop();
+  });
+
+  it("keeps an older runner's run mark null so the server falls back to its store-use history (BOS-4618)", async () => {
+    // An older runner announces the old store-use feature but not the per-run one, and sends no storeCounted field.
+    const ws = new WebSocket(ctx.url, { headers: { authorization: `Bearer ${ctx.reg.token}` } });
+    await new Promise((r) => ws.once("open", r));
+    ws.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, runnerVersion: "old", imageVersion: null, features: ["opencode-store-usage"] }));
+    const history = await waitFor(() => opencodeStoreTransitions(ctx.db, ctx.reg.runnerId), (h) => h.length > 0);
+    expect(history[history.length - 1]!.store).toBe(true);
+    const runId = randomUUID();
+    await ctx.db.insert(runs).values({ id: runId, companyId: ctx.companyId, fundingSourceId: ctx.fundingId, startedAt: new Date() });
+    ws.send(JSON.stringify({ type: "event", entry: { seq: 1, at: new Date().toISOString(), event: { type: "run.ended", runId, stopReason: "end_turn", error: null } } }));
+    const [run] = await waitFor(() => ctx.db.select().from(runs).where(eq(runs.id, runId)), (r) => r[0]?.endedAt != null);
+    expect(run!.opencodeStoreCounted).toBeNull();
+    ws.close();
   });
 
   it("updates the harness versions when a later message re-sends them, without a restart (BOS-3995)", async () => {

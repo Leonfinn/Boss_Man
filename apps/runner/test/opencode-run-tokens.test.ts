@@ -57,6 +57,7 @@ describe("OpenCode run tokens come from its store (BOS-4505)", () => {
     s.manager.shutdown();
     // Reasoning is billed as output, so it is part of the output figure.
     expect(ended.usage).toEqual({ inputTokens: 300, outputTokens: 36, cachedReadTokens: 40, cachedWriteTokens: 5 });
+    expect(ended.storeCounted).toBe(true);
   }, 60_000);
 
   it("adds up the turns of a run: only what each added", async () => {
@@ -97,13 +98,25 @@ describe("OpenCode run tokens come from its store (BOS-4505)", () => {
     // Same runner: it remembers where the session stood.
     const again = await run(s, "r2", [{ rows: [{ id: "ses_fake1", input: 50, output: 5 }] }], { resume: true });
     expect(again.usage).toEqual({ inputTokens: 50, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0 });
+    expect(again.storeCounted).toBe(true);
     s.manager.shutdown();
     // A new runner process has no figure: the total at open is the baseline, so neither the history nor the new turn is lost.
     const restarted = setup(s.dataHome);
     const after = await run(restarted, "r3", [{ rows: [{ id: "ses_fake1", input: 7, output: 2 }] }], { resume: true });
     restarted.manager.shutdown();
     expect(after.usage).toEqual({ inputTokens: 7, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0 });
+    expect(after.storeCounted).toBe(true);
   }, 90_000);
+
+  it("marks a reopened run with no starting reading as not store-counted because it fell back to the reply's last-call figure", async () => {
+    // Fresh data folder: there is no store before the first prompt, so the open-time baseline read fails and the first
+    // reading after the turn is only a baseline. That turn uses the reply's last-call figure (80 in, 9 out), not 1000.
+    const s = setup();
+    const ended = await run(s, "r1", [{ rows: [{ id: "ses_fake1", input: 1000, output: 100 }], reply: { inputTokens: 80, outputTokens: 9 } }], { resume: true });
+    s.manager.shutdown();
+    expect(ended.usage).toEqual({ inputTokens: 80, outputTokens: 9, cachedReadTokens: 0, cachedWriteTokens: 0 });
+    expect(ended.storeCounted).toBe(false);
+  }, 60_000);
 
   it("a turn that fails still counts the calls that ran before it", async () => {
     const s = setup();
@@ -118,6 +131,7 @@ describe("OpenCode run tokens come from its store (BOS-4505)", () => {
     const ended = await run(s, "r1", [{ reply: { inputTokens: 80, outputTokens: 9 } }], { noStore: true });
     s.manager.shutdown();
     expect(ended.usage).toEqual({ inputTokens: 80, outputTokens: 9, cachedReadTokens: 0, cachedWriteTokens: 0 });
+    expect(ended.storeCounted).toBe(false);
     expect(s.logs.join("\n")).toMatch(/couldn't read the session's tokens from OpenCode's store/);
   }, 60_000);
 
@@ -144,6 +158,7 @@ describe("OpenCode run tokens come from its store (BOS-4505)", () => {
     const ended = await run(s, "r1", [{ rows: [{ id: "ses_fake1", input: 9000, output: 900 }], reply: { inputTokens: 80, outputTokens: 9 } }], { kind: "codex" });
     s.manager.shutdown();
     expect(ended.usage).toEqual({ inputTokens: 80, outputTokens: 9, cachedReadTokens: 0, cachedWriteTokens: 0 });
+    expect(ended.storeCounted).toBeUndefined();
   }, 60_000);
 
   it("never counts a figure that isn't a plain non-negative whole number", async () => {
