@@ -108,6 +108,8 @@ To change the limits, see [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/d
 
 The token figures for OpenCode agents count every call to the model, including calls by an agent's helper agents and calls made before a run failed.
 
+**Claude Code records.** With **Agent fence** on, Boss Man also deletes the records of an agent's earlier Claude Code runs after 14 days without use. The agent's memory notes stay. To change the number of days, see `BOSSMAN_AGENT_HISTORY_DAYS` in [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md).
+
 ## Google AI subscription (Antigravity)
 
 Agents can run on your Google AI subscription through Google's own Antigravity tool, `agy`. Google's terms allow a subscription to be used only this way: Google's unmodified tool, signed in by you, on your runner. So a Google subscription works only with the agent program **Antigravity (Google)**, and that program works only with a Google subscription.
