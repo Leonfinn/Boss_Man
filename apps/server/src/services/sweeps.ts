@@ -1501,7 +1501,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     const result = { released: 0, parked: 0 };
     if (!opts.releaseUnblocked) return result;
     const rows = await db
-      .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, stateNote: tickets.stateNote, blockedUntil: tickets.blockedUntil })
+      .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, stateNote: tickets.stateNote, blockedUntil: tickets.blockedUntil, state: tickets.systemState, assignee: tickets.assigneeAgentId })
       .from(tickets)
       .innerJoin(companies, eq(companies.id, tickets.companyId))
       // watching: no (DR-080): a watch leaves by its own end sweep, never by a waits-on release.
@@ -1510,7 +1510,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         // A blocker waited on "until merged" finishes at its merge, which stamps its last activity (BOS-989).
         sql`(select max(greatest(b.state_changed_at, case when td.until = 'merged' and b.merge_commit is not null then b.last_activity_at end)) from ticket_dependencies td join tickets b on b.id = td.blocker_ticket_id where td.blocked_ticket_id = ${tickets.id}) > ${tickets.stateChangedAt}`));
     const byCompany = new Map<string, string[]>();
-    for (const { id, title, companyId, stateNote, blockedUntil } of rows) {
+    for (const { id, title, companyId, stateNote, blockedUntil, state, assignee } of rows) {
       if (await isBlocked(id)) continue;
       // The release returns true for a parked ticket it told the assignee about (BOS-742): it counted, but it did not start.
       const parked = parkedOnPurpose({ stateNote, blockedUntil }, now());
@@ -1519,6 +1519,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         result.parked++;
         continue;
       }
+      // An unassigned backlog ticket only gets its own card (or a watch): nothing was started.
+      if (!assignee && state === "backlog") continue;
       result.released++;
       byCompany.set(companyId, [...(byCompany.get(companyId) ?? []), title]);
     }

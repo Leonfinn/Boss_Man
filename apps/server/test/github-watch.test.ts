@@ -45,7 +45,8 @@ function stub() {
     gh.calls.push({ url, auth: new Headers(init?.headers).get("authorization") });
     if (gh.mode === "401") return json(401, { message: "Bad credentials" });
     if (gh.mode === "404") return json(404, { message: "Not Found" });
-    if (gh.mode === "403") return json(403, { message: "Resource not accessible by personal access token" });
+    // The token in these tests can never close an alert.
+    if (gh.mode === "403" || init?.method === "PATCH") return json(403, { message: "Resource not accessible by personal access token" });
     if (gh.mode === "rate") return json(403, { message: "API rate limit exceeded" }, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(gh.resetAt) });
     const u = new URL(url);
     if (u.pathname === `/repos/${REPO}/dependabot/alerts`) {
@@ -121,6 +122,7 @@ async function setup(opts: { token?: string | undefined; support?: boolean } = {
 
 const notes = async (companyId: string) => (await t!.db.select().from(feedbackNotes).where(eq(feedbackNotes.companyId, companyId))).sort((a, b) => a.externalId!.localeCompare(b.externalId!));
 const iso = (ms: number) => new Date(ms).toISOString();
+const readCards = async (companyId: string) => (await t!.db.select().from(decisions).where(eq(decisions.companyId, companyId))).filter((d) => d.question.startsWith("Boss Man can't read"));
 
 describe("card key (BOS-2565)", () => {
   it("is stable for the same project and differs when the project changes", () => {
@@ -658,7 +660,7 @@ describe("security alerts (BOS-1929)", () => {
   it("raises a new card when the alerts become unreadable again after that card was answered (BOS-4788)", async () => {
     const c = await setup();
     c.gh.secrets = [];
-    const cards = () => t!.db.select().from(decisions).where(eq(decisions.companyId, c.company.id));
+    const cards = () => readCards(c.company.id);
     const pass = async (dependabot: "forbidden" | []) => {
       c.gh.dependabot = dependabot;
       c.advance(61 * MIN);
@@ -680,7 +682,7 @@ describe("security alerts (BOS-1929)", () => {
     const c = await setup();
     c.gh.secrets = [];
     c.gh.dependabot = "forbidden";
-    const cards = () => t!.db.select().from(decisions).where(eq(decisions.companyId, c.company.id));
+    const cards = () => readCards(c.company.id);
     const pass = async () => {
       c.advance(61 * MIN);
       await c.svc.runOne(c.project.id, { force: true });
@@ -693,5 +695,22 @@ describe("security alerts (BOS-1929)", () => {
     const open = (await cards()).filter((d) => d.status === "open");
     expect(open).toHaveLength(1);
     expect(open[0]!.question).toContain("Secret scanning alerts (read)");
+  });
+
+  it("does not raise the answered read card again after a refused close (BOS-4788)", async () => {
+    const c = await setup();
+    c.gh.dependabot = "forbidden";
+    c.gh.secrets = [{ number: 1, state: "open", type: "Some token", value: secretValue }];
+    const pass = async () => {
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass();
+    const [first] = await readCards(c.company.id);
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    const [alertTicket] = await allTickets(c.company.id);
+    expect((await c.svc.alertClose(c.company.id, c.ceo!.id, alertTicket!.id, { reason: "revoked", rotation: "Rotated the example token" })).ok).toBe(false);
+    await pass();
+    expect(await readCards(c.company.id)).toHaveLength(1);
   });
 });

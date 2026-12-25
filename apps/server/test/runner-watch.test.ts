@@ -439,7 +439,7 @@ describe("runner watch: stopping a runner withdraws its offline card (BOS-735)",
     s.up.add(s.rows[0]!.id);
     await s.watch.step();
     await outage();
-    const cards = await s.db.select().from(decisions).where(eq(decisions.companyId, s.rows[0]!.companyId));
+    const cards = (await s.db.select().from(decisions).where(eq(decisions.companyId, s.rows[0]!.companyId))).filter((c) => c.question.startsWith("Your company's runner is offline"));
     expect(cards.map((c) => c.status).sort()).toEqual(["answered", "open"]);
   });
 

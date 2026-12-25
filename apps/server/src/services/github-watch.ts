@@ -14,7 +14,7 @@
 // so a restart or a server takeover carries on where the last pass stopped. Only the leader runs it (main.ts starts
 // the loop between onPromote and onDemote), and a pass first claims the row with a conditional update of lastRunAt,
 // so two servers overlapping right after a takeover can't both run it.
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull, like, ne, or } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { ticketRef, untrusted } from "@boss-man/shared";
 import { agents, companies, feedbackNotes, githubAlertTickets, githubWatches, projects, tickets } from "../db/schema.js";
@@ -621,7 +621,8 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
 
   async function writeRefused(tg: AlertTarget, why: string) {
     const problem = tg.kind === "secret" ? "Secret scanning alerts (write)" : "Dependabot alerts (write)";
-    await db.update(githubWatches).set({ alertsError: `${WRITE_ERROR}${problem}` }).where(eq(githubWatches.projectId, tg.projectId));
+    // A recorded read problem stays: overwritten, the next pass would take it for a new one and raise its card again.
+    await db.update(githubWatches).set({ alertsError: `${WRITE_ERROR}${problem}` }).where(and(eq(githubWatches.projectId, tg.projectId), or(isNull(githubWatches.alertsError), like(githubWatches.alertsError, `${WRITE_ERROR}%`))));
     await deps.alert({
       companyId: tg.companyId,
       question: `Boss Man couldn't close a security alert on ${tg.repo}: the GitHub token saved on the Secrets page (${WATCH_TOKEN_ENV}) lacks the repository permission ${problem}. In GitHub, open that fine-grained token's settings and set "Secret scanning alerts" and "Dependabot alerts" to "Read and write", then save. It means Boss Man will be able to change alert state on GitHub (close or dismiss alerts), nothing else. No other step: the next time the security reviewer closes an alert it works, and Boss Man withdraws this card. (GitHub said: ${oneLine(why, 120)})`,

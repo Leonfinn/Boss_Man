@@ -3122,7 +3122,17 @@ export function schedulerService(
           await systemMoveTicket(db, { ticketId, from: ["blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now() });
           return true;
         }
-        await releaseAnsweredKey(db, `unblocked-unassigned:${cur.id}`);
+        // Once per freeing, not once a day: only a blocker that finished after the last card was raised or answered is news.
+        const [last] = await db.select({ at: decisions.createdAt, answeredAt: decisions.answeredAt }).from(decisions).where(eq(decisions.dedupeKey, `unblocked-unassigned:${cur.id}`));
+        if (last) {
+          const blockers = await db
+            .select({ until: ticketDependencies.until, mergedAt: tickets.mergedAt, stateChangedAt: tickets.stateChangedAt })
+            .from(ticketDependencies)
+            .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
+            .where(eq(ticketDependencies.blockedTicketId, ticketId));
+          const told = Math.max(last.at.getTime(), last.answeredAt?.getTime() ?? 0);
+          if (blockers.some((b) => ((b.until === "merged" && b.mergedAt) || b.stateChangedAt).getTime() > told)) await releaseClearedKey(db, `unblocked-unassigned:${cur.id}`);
+        }
         const rows = await db
           .insert(decisions)
           .values({
@@ -3132,6 +3142,7 @@ export function schedulerService(
             options: ["Got it"],
             recommendedOption: "Got it",
             dedupeKey: `unblocked-unassigned:${cur.id}`,
+            createdAt: now(),
             tier: "ceo",
             context: { type: "question" },
           })

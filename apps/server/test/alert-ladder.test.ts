@@ -505,10 +505,11 @@ describe("the alert ladder (BOS-64)", () => {
     const d = await wakeChain();
     await wakeChain();
     await wakeChain();
-    expect(await ctx.db.select().from(decisions).where(eq(decisions.companyId, ctx.companyId))).toHaveLength(1);
+    const loopCards = () => ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.dedupeKey, d.dedupeKey!)));
+    expect(await loopCards()).toHaveLength(1);
     expect(await alertWakes()).toHaveLength(1);
     await ctx.decisions.answer(d.id, "Got it");
-    const openCards = () => ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
+    const openCards = async () => (await loopCards()).filter((c) => c.status === "open");
     await wakeChain();
     expect(await openCards()).toHaveLength(0);
     // The answer's time is the real clock's, so it is moved back rather than the test clock forward.
