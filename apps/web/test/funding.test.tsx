@@ -28,6 +28,18 @@ describe("funding source provider", () => {
     expect(provider.value).toBe("anthropic");
     expect(screen.getByText("What the provider controls")).toBeTruthy();
   });
+
+  it("gives a local Ollama an address a runner can reach and says how to allow it (BOS-4797)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("[]", { status: 200 })));
+    render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: [] } as Company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("What the provider controls"));
+    const text = (screen.getByText("What the provider controls").closest("details") as HTMLDetailsElement).textContent ?? "";
+    expect(text).toContain('"baseURL":"http://192.168.1.50:11434/v1"');
+    expect(text).not.toMatch(/"baseURL":"http:\/\/host\.docker\.internal/);
+    expect(text).toContain("OLLAMA_HOST=0.0.0.0:11434");
+    expect(text).toContain("Settings → Server and runner → This server → Network guard → Extra addresses for a company");
+    expect(text).toContain("192.168.1.50:11434");
+  });
 });
 
 describe("editing and deleting a funding source", () => {
