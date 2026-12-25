@@ -9,8 +9,8 @@ import { PROTOCOL_VERSION, type RunnerCommand, type RunnerEvent } from "@boss-ma
 import { buildApp } from "../src/app.js";
 import { runnerIngestWaiting } from "../src/routes/runner-socket.js";
 import { openPglite } from "../src/db/client.js";
-import { runners, runs, wakes } from "../src/db/schema.js";
-import { START_RETRY_NOTE, chatRetryDelayMs } from "../src/services/chat.js";
+import { ownerChatMessages, runners, runs, wakes } from "../src/db/schema.js";
+import { CHAT_RETRY_GIVE_UP_MS, START_RETRY_NOTE, chatRetryDelayMs } from "../src/services/chat.js";
 import { neverStartedTries } from "../src/services/sweeps.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
@@ -97,6 +97,24 @@ describe("a chat run that never starts (BOS-4404)", () => {
     // The owner is flagged once, on the second failure in a row.
     const feed = (await c.req("GET", "/api/notifications")).json().items as Array<{ level: string; title: string }>;
     expect(feed.filter((n) => n.title === "CEO couldn't start to answer your chat message")).toMatchObject([{ level: "flag" }]);
+    // 20 rounds of tick and sweep are slow work, past the 30 s default on a slow machine; this limit still catches a hang.
+  }, 120_000);
+
+  it("leaves the give-up line for the owner's phone, and not the 'trying again' one (BOS-3866)", async () => {
+    const c = await setup();
+    c.connect();
+    c.advance(11 * MIN);
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Status?" });
+    const lines = () => c.db.select({ text: ownerChatMessages.text, handled: ownerChatMessages.pushHandledAt }).from(ownerChatMessages).where(eq(ownerChatMessages.role, "system"));
+    await c.scheduler.tick();
+    c.advance(4 * MIN);
+    expect((await c.sweep()).neverStartedRuns).toBe(1);
+    expect(await lines()).toEqual([{ text: expect.stringContaining("trying again"), handled: expect.any(Date) }]);
+    await c.scheduler.tick();
+    c.advance(CHAT_RETRY_GIVE_UP_MS);
+    expect((await c.sweep()).neverStartedRuns).toBe(1);
+    expect(await lines()).toEqual([{ text: expect.stringContaining("Boss Man has stopped trying"), handled: null }]);
   });
 
   it("a new owner message ends the back-off at once", async () => {
