@@ -1267,13 +1267,13 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2653: it also reads when that row was saved, the real time the 30-minute grace is measured from.
     wakeStatus: async (wakeId) => ((await db.select({ status: wakes.status, createdAt: wakes.createdAt }).from(wakes).where(eq(wakes.id, wakeId)))[0] ?? null),
     now: opts.now,
-    // BOS-2627, BOS-2633: tellOnce logs a wake that doesn't start (BOS-2160: into the error buffer, which raises an owner card if it keeps failing) and never counts it as delivered.
+    // BOS-2627, BOS-2633: tellOnce logs a wake that doesn't start (BOS-2160: into the error buffer, which raises an alert if it keeps failing) and never counts it as delivered.
     log: (message) => app.log.error(message),
   });
   const sweeps = sweepService(db, {
     // BOS-4470: the trial merge that decides a same-files hold (no-reviewer cards) and the go-live re-test of today's holds.
     trialRunners: runners,
-    // BOS-2160: a background step that throws is logged (the error buffer reads app.log.error) and, if it keeps failing, raises one owner card.
+    // BOS-2160: a background step that throws is logged (the error buffer reads app.log.error) and, if it keeps failing, raises one alert (sweep-step-guard.ts).
     log: (message) => app.log.error(message),
     // BOS-2555: the owner's feed flag when a card answer's result never reached them.
     notify: (n) => notes.notify(n),

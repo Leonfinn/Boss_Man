@@ -13,6 +13,7 @@ import { ASK_A_QUESTION, saysStillWrong, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, ownerChatMessages, runs, tickets, wikiPages } from "../db/schema.js";
 import { liveWikiPage } from "./wiki.js";
+import { closeCardBySystem, type CloseDeps } from "./card-validity.js";
 
 const clock = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 const REPORTS_MAX = 5;
@@ -203,6 +204,29 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
     .onConflictDoNothing()
     .returning({ id: decisions.id });
   return row ? [row.id] : [];
+}
+
+export const REPORT_CARD_DAYS = 7;
+
+/**
+ * BOS-4786: the owner's queue holds what needs them, so a report card nobody answered closes itself after
+ * REPORT_CARD_DAYS. "Ask a question" answers the card; "Ask the CEO for advice" leaves it open with `advice`,
+ * and a card carrying that is theirs to close. Returns how many it closed.
+ */
+export async function closeOldReportCards(db: Db, deps: CloseDeps = {}): Promise<number> {
+  const before = (deps.now ?? (() => new Date()))().getTime() - REPORT_CARD_DAYS * 86_400_000;
+  const open = await db
+    .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, context: decisions.context, createdAt: decisions.createdAt })
+    .from(decisions)
+    .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'report_ready'`));
+  let closed = 0;
+  for (const d of open) {
+    const c = d.context as { raisedAt?: string; advice?: unknown };
+    if (c.advice || (c.raisedAt ? Date.parse(c.raisedAt) : d.createdAt.getTime()) > before) continue;
+    const note = `Nobody answered this report card in ${REPORT_CARD_DAYS} days, so it closed by itself. The report is still in chat, on its ticket and on any wiki page it wrote.`;
+    if (await closeCardBySystem(db, d, note, deps)) closed++;
+  }
+  return closed;
 }
 
 /** The chat prompt's section: what to report, and that the answer goes in this chat naming each reference. Empty when nothing is due. */
