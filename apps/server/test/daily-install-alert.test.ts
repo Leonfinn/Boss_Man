@@ -196,6 +196,21 @@ describe("daily install test stuck-work alert (BOS-4225)", () => {
     expect(q).not.toContain("Last run:");
     expect((await ladderOf(cards[0]!.id)).rung).toBe("ceo");
 
+    // The closer must leave the never-tested card open while the workflow has been seen and no run tested it.
+    await ctx.closer().check();
+    let open = (await ctx.faultCards()).filter((c) => c.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).toBe(cards[0]!.id);
+
+    // A day later it is still the same open card, not withdrawn and re-raised.
+    ctx.advance(24);
+    await ctx.built.ledger.pass();
+    await ctx.closer().check();
+    open = (await ctx.faultCards()).filter((c) => c.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).toBe(cards[0]!.id);
+    expect(await ctx.faultCards()).toHaveLength(1);
+
     // A fresh green run closes it.
     await ctx.store(ctx.run("success", clock.toISOString()));
     await ctx.closer().check();

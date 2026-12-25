@@ -16,7 +16,7 @@ import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { companies, settings } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
-import { DAILY_INSTALL_WORKFLOW, latestDailyInstall, type DailyInstallResult, type DailyInstallWatch } from "./main-ci.js";
+import { DAILY_INSTALL_WORKFLOW, dailyInstallWatch, type DailyInstallResult, type DailyInstallWatch } from "./main-ci.js";
 import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 
 /** How old the newest daily install result may be before the test counts as not running (BOS-4225). */
@@ -26,18 +26,15 @@ export const DAILY_INSTALL_STALE_MS = 36 * 3_600_000;
 const RAISED_KEY = "daily_install_raised";
 
 export type DailyInstallProblemKind = "failed" | "stale";
-type RaisedMark = { at: string; reason: DailyInstallProblemKind | "unknown" };
+type RaisedMark = { at: string; reason: DailyInstallProblemKind };
 
 async function readRaised(db: Db): Promise<Record<string, RaisedMark>> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RAISED_KEY));
-  const raw = (row?.value as Record<string, RaisedMark | string> | undefined) ?? {};
+  const raw = (row?.value as Record<string, unknown> | undefined) ?? {};
   const out: Record<string, RaisedMark> = {};
   for (const [companyId, v] of Object.entries(raw)) {
-    if (typeof v === "string") {
-      // The old shape stored only a time; an unknown reason does not hide a change to stale.
-      out[companyId] = { at: v, reason: "unknown" };
-    } else if (v && typeof v === "object" && typeof v.at === "string" && (v.reason === "failed" || v.reason === "stale")) {
-      out[companyId] = { at: v.at, reason: v.reason };
+    if (v && typeof v === "object" && typeof (v as { at?: unknown }).at === "string" && ((v as { reason?: unknown }).reason === "failed" || (v as { reason?: unknown }).reason === "stale")) {
+      out[companyId] = { at: (v as { at: string }).at, reason: (v as { reason: DailyInstallProblemKind }).reason };
     }
   }
   return out;
@@ -92,7 +89,7 @@ export function dailyInstallFaultWords(problem: DailyInstallProblem): string {
   }
   if (problem.result) {
     const r = problem.result;
-    return `The daily install test for ${r.project} has not tested the website in ${problem.age} hours (over 36): Boss Man has read no run that tested the website since the newest "${DAILY_INSTALL_WORKFLOW}" run started at ${hhmm(r.at)} and ended ${r.result}. Last run: ${r.url}. ${LOOK_AT_STALE} This card closes by itself once a new run finishes green.`;
+    return `The daily install test for ${r.project} has not tested the website in ${problem.age} hours (over 36): Boss Man has read no run that tested the website since the newest "${DAILY_INSTALL_WORKFLOW}" run started at ${hhmm(r.at)} and ${r.result === "pass" ? "passed" : "failed"}. Last run: ${r.url}. ${LOOK_AT_STALE} This card closes by itself once a new run finishes green.`;
   }
   const s = problem.seen!;
   return `The daily install test for ${s.project} has not tested the website in ${problem.age} hours (over 36): Boss Man has read no "${DAILY_INSTALL_WORKFLOW}" run that reached the install step (the workflow was first seen at ${hhmm(s.at)}). ${LOOK_AT_STALE} This card closes by itself once a new run finishes green.`;
@@ -187,12 +184,16 @@ export async function dailyInstallFaults(
   return count;
 }
 
-/** The closer (`dailyInstallFresh`): why the card can go (a fresh green run is stored), or null while the result is still stale. */
+/**
+ * The closer (`dailyInstallFresh`): why the card can go (a fresh green run is stored, or nothing is on record any more),
+ * or null while the raiser (`dailyInstallProblem`) still finds a problem. Both use the same reading so they cannot
+ * disagree: a card raised because the workflow was seen but never tested stays open until a fresh green run is stored.
+ */
 export async function dailyInstallFreshReason(db: Db, companyId: string, now: Date): Promise<string | null> {
-  const r = await latestDailyInstall(db, companyId);
-  if (!r) return "no daily install test result is on record any more";
-  if (r.result !== "pass") return null;
-  const at = Date.parse(r.at);
-  if (!Number.isFinite(at) || now.getTime() - at > DAILY_INSTALL_STALE_MS) return null;
+  const watch = await dailyInstallWatch(db, companyId);
+  if (dailyInstallProblem(watch, now)) return null;
+  const r = watch.result;
+  // With no result, close for "nothing on record" only when the workflow was never seen either (project archived or removed).
+  if (!r) return watch.seen ? null : "no daily install test result is on record any more";
   return `the daily install test passed at ${hhmm(r.at)} (${r.url})`;
 }
