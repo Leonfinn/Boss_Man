@@ -938,6 +938,9 @@ export const runs = pgTable("runs", {
   outputTokens: bigint("output_tokens", { mode: "number" }),
   cachedReadTokens: bigint("cached_read_tokens", { mode: "number" }),
   cachedWriteTokens: bigint("cached_write_tokens", { mode: "number" }),
+  /** Peak anonymous resident memory over the run, in bytes (BOS-4036): the agent program itself and separately the programs it started. */
+  peakAgentMemoryBytes: bigint("peak_agent_memory_bytes", { mode: "number" }),
+  peakChildrenMemoryBytes: bigint("peak_children_memory_bytes", { mode: "number" }),
   /**
    * The cost sanity check made when the run ended (BOS-1866): its recorded cost against its own tokens at list price.
    * "ok", "out_of_band", or "skipped:<reason>" (no list price for the model, no cost recorded, ...); null = not checked.

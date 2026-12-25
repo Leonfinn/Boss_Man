@@ -203,6 +203,7 @@ import { readNativeDetail } from "./services/native-memory.js";
 import { createLeader, type Leader } from "./leader.js";
 import { diskService, type DiskLimits } from "./services/disk.js";
 import { opencodeVacuumAlerts } from "./services/opencode-vacuum.js";
+import { runnerOomAlerts } from "./services/runner-oom.js";
 import { DEFAULT_LOGIN_LIMITS, loginLimiter, lockoutNoticeGate, type LoginLimits } from "./login-limit.js";
 import { clearStoredSetupCode, setupCodesMatch } from "./setup-code.js";
 import { refusedInputMessage } from "./refused-input.js";
@@ -1149,6 +1150,13 @@ export async function buildApp(opts: AppOptions) {
         .onCut(runner, cut, (opts.now ?? (() => new Date()))())
         .then(() => notes.syncDecisions())
         .catch((err) => app.log.error({ err, companyId: runner.companyId }, "OpenCode VACUUM alert failed"));
+    }
+    if (event.type === "runner.oom_kill") {
+      const { type: _type, ...oom } = event;
+      void runnerOomAlerts(db, { alert: (input) => alerts.raise(input) })
+        .onOomKill(runner, oom, (opts.now ?? (() => new Date()))())
+        .then(() => notes.syncDecisions())
+        .catch((err) => app.log.error({ err, companyId: runner.companyId }, "runner OOM kill alert failed"));
     }
     if (event.type === "runner.disk") {
       const { type: _type, ...report } = event;

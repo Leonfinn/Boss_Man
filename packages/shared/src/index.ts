@@ -3,6 +3,7 @@ export * from "./redact.js";
 export * from "./quota.js";
 export * from "./secrets.js";
 export * from "./protocol.js";
+export * from "./memory-bytes.js";
 export * from "./policy.js";
 export * from "./board.js";
 export * from "./acceptance.js";

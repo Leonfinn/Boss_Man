@@ -42,6 +42,7 @@ const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
   { file: "services/deploys.ts", kind: "deploy_tag", why: "a deploy tag that couldn't be moved (DR-033)" },
   { file: "services/no-progress.ts", kind: "no_progress", why: "a company with work waiting and nothing finishing (BOS-593)" },
   { file: "services/opencode-vacuum.ts", kind: "opencode_vacuum_cut", why: "the OpenCode prune's VACUUM killed at its cap" },
+  { file: "services/runner-oom.ts", kind: "runner_oom_kill", why: "the runner's cgroup oom_kill counter rose (BOS-4036)" },
   { file: "services/cost-check.ts", kind: "cost_out_of_band", why: "a run's cost far from its tokens at list price (BOS-1866)" },
   { file: "services/cost-check.ts", kind: "unpriced_model", why: "the first run on a funding source whose model has no list price (BOS-3383)" },
   { file: "services/cost-repair.ts", kind: "cost_repair_held", why: "the one-time cost correction held back by its bounds check (BOS-3206)" },
@@ -140,7 +141,7 @@ describe("the alert kinds table (DR-017 A, BOS-469)", () => {
       expect(["scrum_master", "ceo", "owner"]).toContain(row.topRung);
     }
     // The alert kinds that must stop at the CEO (DR-017 A).
-    for (const kind of ["stalled_run", "self_wake", "chain_loop", "ticketless_limit", "nudge_loop", "could_not_start", "repeated_failure", "review_loop", "review_no_verdict", "review_stall", "silent_run", "unproven_cause", "ticketless_run", "looks_stuck", "watchdog_trip", "runner_boot", "quota_held", "opencode_vacuum_cut", "idle_slots", "ci_branch_sweep"] as const) {
+    for (const kind of ["stalled_run", "self_wake", "chain_loop", "ticketless_limit", "nudge_loop", "could_not_start", "repeated_failure", "review_loop", "review_no_verdict", "review_stall", "silent_run", "unproven_cause", "ticketless_run", "looks_stuck", "watchdog_trip", "runner_boot", "quota_held", "opencode_vacuum_cut", "runner_oom_kill", "idle_slots", "ci_branch_sweep"] as const) {
       expect(kindCeiling(kind, undefined), kind).toBe("ceo");
       expect(kindRow(kind, undefined).topRung, kind).toBe("ceo");
     }

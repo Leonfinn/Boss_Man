@@ -63,12 +63,18 @@ describe("usedUpLimit: which refusals use an account up", () => {
 const STDERR_FORM = (tail: string) => `error: ${agentProcessExitedError(1, tail)}`;
 const WEEK_AHEAD = "You've hit your weekly limit · resets Nov 21, 3pm (UTC)"; // 7 days ahead of START: a believable weekly reset
 
-describe("the dead-process error form (BOS-3741)", () => {
-  it("is the exact words the runner has always sent, found with or without the server's 'error: '", () => {
+describe("the dead-process error form (BOS-3741, BOS-4036)", () => {
+  it("is the exact words the runner has always sent, plus signal and memory-kill forms, found with or without 'error: '", () => {
     expect(agentProcessExitedError(1, "boom\n")).toBe("The agent process exited (code 1). boom");
     expect(agentProcessExitedError(null, "")).toBe("The agent process exited (code null).");
+    expect(agentProcessExitedError(null, "", { signal: "SIGKILL" })).toBe("The agent process exited (killed by SIGKILL).");
+    expect(agentProcessExitedError(null, "boom", { signal: "SIGTERM" })).toBe("The agent process exited (killed by SIGTERM). boom");
+    const oom = agentProcessExitedError(null, "", { signal: "SIGKILL", oomKill: { agentPeakBytes: 18 * 1024 ** 3, childrenPeakBytes: 512 * 1024 ** 2 } });
+    expect(oom).toBe("The agent process was killed for memory (killed by SIGKILL), after using up to 18.0 GB itself and up to 0.5 GB in the programs it started.");
     expect(isAgentProcessExitedError("error: The agent process exited (code 137). x")).toBe(true);
     expect(isAgentProcessExitedError("The agent process exited (code 0). x")).toBe(true);
+    expect(isAgentProcessExitedError("error: The agent process exited (killed by SIGKILL). weekly limit resets tomorrow")).toBe(true);
+    expect(isAgentProcessExitedError(`error: ${oom} weekly limit resets tomorrow`)).toBe(true);
     // A refusal that merely mentions it is the provider's, not the process's.
     expect(isAgentProcessExitedError("Claude Max: weekly limit · the agent process exited (code 1)")).toBe(false);
     expect(isAgentProcessExitedError(`error: ${REFUSAL}`)).toBe(false);
