@@ -20,8 +20,8 @@ vi.mock("node:fs", async (original) => {
 
 const BIN = process.env.OPENCODE_BIN ?? spawnSync("sh", ["-c", "command -v opencode"], { encoding: "utf8" }).stdout.trim();
 const NOTES = "PROJECT-NOTES-7731";
-// A real program on GitHub's machines: generous, and only there to end a hung run.
-const RUN_MS = 120_000;
+// Only there to end a hung run: OpenCode's cold start took over 120 s under scripts/squeeze-test.sh (BOS-4629).
+const RUN_MS = 300_000;
 
 type Event = { type: string; runId?: string; requestId?: string; error?: string | null; stopReason?: string | null; update?: unknown };
 type Note = { kind?: string; text?: string };
