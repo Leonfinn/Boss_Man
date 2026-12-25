@@ -466,6 +466,22 @@ describe("a signed-off head may only sit in review (BOS-1879)", () => {
     expect((await c.row(fresh.id)).systemState).toBe("in_progress");
     expect((await c.row(unsigned.id)).systemState).toBe("in_progress");
   });
+
+  it("BOS-4580: leaves a signed-off ticket alone while a reviewer's request for changes on that head is unanswered", async () => {
+    const c = await setup();
+    const { sweepSignedOffStuck } = await import("../src/services/signoff.js");
+    const old = new Date(Date.now() - 3 * 3_600_000);
+    const stuck = await c.approvedHighRisk();
+    await c.signedOffCard(stuck.id, "b".repeat(40));
+    await c.db.update(tickets).set({ systemState: "in_progress", stateChangedAt: old }).where(eq(tickets.id, stuck.id));
+    const [reqRow] = await c.db.insert(reviewRequests).values({ ticketId: stuck.id, kind: "code", round: 2, status: "changes_requested", head: "b".repeat(40), notes: "Escape the filter." }).returning();
+    const head = async () => "b".repeat(40);
+    expect(await sweepSignedOffStuck(c.db, { headOf: head, now: new Date(), graceMs: 30 * 60_000 })).toBe(0);
+    expect((await c.row(stuck.id)).systemState).toBe("in_progress");
+    await c.db.update(reviewRequests).set({ status: "overruled" }).where(eq(reviewRequests.id, reqRow!.id));
+    expect(await sweepSignedOffStuck(c.db, { headOf: head, now: new Date(), graceMs: 30 * 60_000 })).toBe(1);
+    expect((await c.row(stuck.id)).systemState).toBe("review");
+  });
 });
 
 describe("a review no agent can take has a card too (BOS-2582, DR-021)", () => {

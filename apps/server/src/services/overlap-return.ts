@@ -55,7 +55,7 @@ export const DECLINED_WHY = {
 export type DeclinedWhy = keyof typeof DECLINED_WHY;
 
 /** BOS-4580: why a release did or did not return the ticket, so callers can leave a held Review ticket where it is. */
-export type ReturnHeldOutcome = { returned: boolean; why?: DeclinedWhy; openChanges?: OpenChangeRequest[] };
+export type ReturnHeldOutcome = { returned: boolean; why?: DeclinedWhy; openChanges?: OpenChangeRequest[]; head?: string | null };
 
 /**
  * BOS-4495: the answer to the clean-with-main try. A plain boolean still works (true is clean, false is a clash).
@@ -220,10 +220,11 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
 export async function returnHeldToReviewOutcome(db: Db, ticketId: string, d: OverlapReturnDeps, under?: HoldStamp): Promise<ReturnHeldOutcome> {
   let companyId: string | null = null;
   let openChangesOut: OpenChangeRequest[] | undefined;
+  let headOut: string | null | undefined;
   /** BOS-4495: say why this release is not going back to review by itself. A failed write never changes the answer. */
   const declined = async (why: DeclinedWhy, detail: Record<string, unknown> = {}, summaryExtra = ""): Promise<ReturnHeldOutcome> => {
     if (companyId) await record(db, { companyId, ticketId, kind: OVERLAP_DECLINED_KIND, summary: `Not put back in review by itself: ${DECLINED_WHY[why]}.${summaryExtra ? ` ${summaryExtra}` : ""}`, detail: { why, ...detail }, at: d.now?.() }).catch(() => undefined);
-    return { returned: false, why, ...(openChangesOut ? { openChanges: openChangesOut } : {}) };
+    return { returned: false, why, ...(openChangesOut ? { openChanges: openChangesOut } : {}), ...(headOut !== undefined ? { head: headOut } : {}) };
   };
   /** The hold this release began under is gone: another release returned the ticket (success), or a newer hold stands. */
   const lost = async (detail: Record<string, unknown> = {}): Promise<ReturnHeldOutcome> => {
@@ -271,6 +272,7 @@ export async function returnHeldToReviewOutcome(db: Db, ticketId: string, d: Ove
       return declined("migration_renumbered", { renamed });
     }
     const head = await d.head(ticketId);
+    headOut = head;
     if (!head) return declined("head_unreadable");
     // BOS-4580: a reviewer asked for changes on this same head and the request is still unanswered, so the reviews must not
     // reopen over it. Leave the ticket where it is (held in Review or Blocked); the author has to fix the code or answer it.
@@ -283,7 +285,7 @@ export async function returnHeldToReviewOutcome(db: Db, ticketId: string, d: Ove
         const det = r.detail as { why?: string; head?: string; requestIds?: string[] } | null;
         return det?.why === "open_change_requests" && det.head === head && JSON.stringify([...(det.requestIds ?? [])].sort()) === JSON.stringify(requestIds);
       });
-      if (already) return { returned: false, why: "open_change_requests", openChanges };
+      if (already) return { returned: false, why: "open_change_requests", openChanges, head };
       return declined(
         "open_change_requests",
         { head, requestIds, notes: openChangeRequestsNote(openChanges) },
@@ -306,7 +308,7 @@ export async function returnHeldToReviewOutcome(db: Db, ticketId: string, d: Ove
     await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `${why[0]!.toUpperCase()}${why.slice(1)}. Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man ${heldInReview ? "is opening its reviews" : "put it back in review"} itself. You need to do nothing.` });
     await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_RETURN_KIND, summary: `Back in review by itself: the same-file hold lifted, head ${head.slice(0, 8)} unchanged since its passing quick check.`, at });
     await Promise.resolve(d.settle(ticketId)).catch(() => undefined);
-    return { returned: true };
+    return { returned: true, head };
   } catch (err) {
     return declined("error", { message: String((err as Error)?.message ?? err).slice(0, 200) });
   }

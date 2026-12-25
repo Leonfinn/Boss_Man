@@ -475,6 +475,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
   const isManager = () => managerIn(db, scope);
   const resolveProject = (project?: string) => findProject(db, scope, project);
   const outsideTree = (ticketId: string | undefined) => treeRefusal(db, scope, ticketId);
+  const log = hooks.log ?? ((message: string) => console.error(message));
   // In chat a worker may only start or pause its own ticket (BOS-1300): in_progress and blocked, so "the wait is over" can restart
   // a Blocked ticket. moveRefusal below still limits it to tickets assigned to it, and the WIP limit applies in moveTicket.
   const chatRefusal = async (state?: string) =>
@@ -1033,6 +1034,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       let sameHead: string | null = null;
       if (state === "review" && !sameState && (await hasUnansweredChangeRequests(db, ticketId))) {
         const head = await review.head(ticketId).catch(() => null);
+        if (!head && noCodeChangeReason?.trim()) {
+          return fail("Could not read the branch's current commit, so noCodeChangeReason could not be recorded. Retry the move once the runner can report the head; nothing was changed.");
+        }
         if (head) {
           const open = await openChangeRequestsOnHead(db, ticketId, head);
           if (open.length) {
@@ -1195,7 +1199,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         throw e;
       }
       if (sameHeadRequests.length && sameHead) {
-        await recordChangesAnsweredInWords(db, { companyId: scope.companyId, ticketId, agentId: scope.agentId, head: sameHead, reason: noCodeChangeReason!.trim(), requests: sameHeadRequests, at }).catch(() => undefined);
+        await recordChangesAnsweredInWords(db, { companyId: scope.companyId, ticketId, agentId: scope.agentId, head: sameHead, reason: noCodeChangeReason!.trim(), requests: sameHeadRequests, at }).catch((err) =>
+          log(`BOS-4580: could not record noCodeChangeReason for ticket ${ticketId} on head ${sameHead}: ${err instanceof Error ? err.message : String(err)}`),
+        );
       }
       // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.
       // Only CEO/manager sets grant automatic queue priority (assignee self-set marks do not jump the shared check queue).

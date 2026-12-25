@@ -34,7 +34,7 @@ async function setup() {
   };
   // BOS-4470: only a real clash holds; here every shared file really clashes (the stand-in runner's trial merge).
   const trial = await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
-  return { ...built, db, close, co, dev, other, project, board, trial };
+  return { ...built, db, close, req, co, dev, other, project, board, trial };
 }
 
 beforeEach(async () => {
@@ -218,6 +218,32 @@ describe("tickets an older server held in Blocked move to Review with their hold
     await ctx.db.update(reviewRequests).set({ status: "overruled" }).where(eq(reviewRequests.ticketId, b.id));
     expect(await sweep()).toEqual({ moved: 1, released: 0 });
     expect((await row(b.id)).systemState).toBe("review");
+  });
+
+  it("moves a held Blocked ticket to Review once its branch head has moved past the requested head", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await heldTheOldWay(a.id);
+    await ctx.db.insert(reviewRequests).values({ ticketId: b.id, kind: "code", round: 1, status: "changes_requested", head: HEAD, notes: "Escape the filter." });
+    expect(await settleHeldBeforeReview(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id), undefined, { headOf: async () => "newhead22222222" })).toEqual({ moved: 1, released: 0 });
+    expect((await row(b.id)).systemState).toBe("review");
+  });
+
+  it("BOS-4580: an owner's Board move to review on the same head is held, then released to Ready with the request", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER, systemState: "in_progress" });
+    await ctx.db.insert(reviewRequests).values({ ticketId: b.id, kind: "code", round: 1, status: "changes_requested", head: HEAD, notes: "Escape the filter." });
+    const res = await ctx.req("POST", `/api/tickets/${b.id}/state`, { state: "review" });
+    expect(res.statusCode).toBe(200);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    await merge(a.id, "abc1234");
+    const after = await row(b.id);
+    expect(after.systemState).toBe("ready");
+    expect(after.reviewHeldAt).toBeNull();
+    const woke = await unblocked(b.id);
+    expect(woke).toHaveLength(1);
+    expect(woke[0]!.note ?? "").toContain("Escape the filter.");
   });
 
   it("BOS-4470: slow releases never hold up the step: each pass gets further, no release is started twice, and a finished one counts", async () => {

@@ -365,6 +365,8 @@ export function schedulerService(
     recordFiles?: (ticketId: string) => Promise<unknown>;
     /** BOS-3143: a ticket whose same-file hold lifted goes back to review by itself when its branch is unchanged and merges cleanly (true: done, no wake). */
     returnHeldToReview?: (ticketId: string, under?: HoldStamp) => Promise<boolean | ReturnHeldOutcome>;
+    /** BOS-4580: reads the branch head for an unblocked wake note so it only names a change request still on that head. */
+    branchHead?: (ticketId: string) => Promise<string | null>;
     now?: () => Date;
     /** The owner's quiet hours; agent wakes below high priority wait for them to end (R86). */
     quietHours?: () => Promise<QuietHours | null>;
@@ -402,6 +404,8 @@ export function schedulerService(
   };
   const now = deps.now ?? (() => new Date());
   const workspaceRoot = deps.workspaceRoot ?? "/home/node/workspaces";
+  const noteHead = async (ticketId: string, known?: string | null): Promise<string | null | undefined> =>
+    typeof known === "string" ? known : deps.branchHead ? await deps.branchHead(ticketId).catch(() => null) : undefined;
   const sharesPass = shareHolds(db, limits.quotaHoldAt, (m) => deps.log?.(m));
 
   /**
@@ -3110,7 +3114,7 @@ export function schedulerService(
         const key = `unblocked-parked:${ticketId}:${newest?.at ? newest.at.toISOString() : "none"}`;
         const [told] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.companyId, cur.companyId), eq(activity.kind, "watchdog"), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
         if (told) return false;
-        const note = await unblockedNote(db, cur.id);
+        const note = await unblockedNote(db, cur.id, undefined, await noteHead(cur.id));
         await this.notify(cur.assigneeAgentId, {
           ticketId: cur.id,
           reason: "unblocked",
@@ -3121,9 +3125,11 @@ export function schedulerService(
         return true;
       }
       // BOS-3143: the same-file hold lifted: an unchanged, cleanly merging branch goes back to review with no author run.
+      let releaseHead: string | null | undefined;
       if (deps.returnHeldToReview && cur.assigneeAgentId) {
         const outcome = await deps.returnHeldToReview(ticketId).catch(() => false);
         if (typeof outcome === "boolean" ? outcome : outcome.returned) return true;
+        if (typeof outcome !== "boolean") releaseHead = outcome.head;
       }
       if (!cur.assigneeAgentId) {
         const [anyLink] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, ticketId)).limit(1);
@@ -3159,7 +3165,7 @@ export function schedulerService(
       }
       const t = await systemMoveTicket(db, { ticketId, from: ["backlog", "blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now() });
       if (!t?.assigneeAgentId) return false;
-      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
+      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id, undefined, await noteHead(t.id, releaseHead)) });
       return true;
     },
 
@@ -3174,16 +3180,17 @@ export function schedulerService(
     async releaseHeldReview(cur: typeof tickets.$inferSelect, causedByRunId?: string | null): Promise<boolean> {
       const began = await holdStamp(db, cur.id);
       if (!began || (await heldBeforeReviewBy(db, cur.id)).length) return false;
+      let releaseHead: string | null | undefined;
       if (deps.returnHeldToReview && cur.assigneeAgentId) {
         const outcome = await deps.returnHeldToReview(cur.id, began).catch(() => false);
         if (typeof outcome === "boolean" ? outcome : outcome.returned) return true;
-        // BOS-4580: a reviewer's unanswered request for changes on this head keeps the ticket held in Review, not moved
-        // to Ready (the author would be woken over an open request, and the ticket would leave the hold behind).
-        if (typeof outcome !== "boolean" && outcome.why === "open_change_requests") return false;
+        if (typeof outcome !== "boolean") releaseHead = outcome.head;
       }
+      // BOS-4580: returnHeldToReview declined because an unanswered request for changes is on this head. Fall through
+      // to end the hold and send the ticket to Ready with a wake whose note opens with that request; reviews stay shut.
       const t = await endHoldIfSame(db, cur.id, began, (tx) => systemMoveTicket(tx, { ticketId: cur.id, from: ["review"], to: "ready", reason: "Boss Man: the same-files hold it was held behind lifted", now: now() }));
       if (!t?.assigneeAgentId) return !!t;
-      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
+      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id, undefined, await noteHead(t.id, releaseHead)) });
       return true;
     },
 

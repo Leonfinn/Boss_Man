@@ -16,6 +16,7 @@ import { overlapHold } from "./overlap-hold.js";
 import { TRIAL_STEP_BUDGET_MS, trialWithin, type TrialRunners } from "./trial-clash.js";
 import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
+import { openChangeRequestsOnHead } from "./review-change-requests.js";
 
 type Ticket = typeof tickets.$inferSelect;
 export type SignedOff = { head: string; risk: string | null; at: string };
@@ -513,6 +514,12 @@ export async function findSignedOffStuck(db: Db, deps: { headOf: (ticketId: stri
     // watching: no (DR-080): only unmerged tickets are read here, and a watching ticket has merged.
     .where(and(inArray(tickets.systemState, ["in_progress", "blocked"]), eq(companies.paused, false), sql`${tickets.mergeCommit} is null`, sql`${tickets.stateChangedAt} < ${new Date(deps.now.getTime() - deps.graceMs)}`, sql`not exists (select 1 from runs r where r.ticket_id = ${tickets.id} and r.ended_at is null)`, sql`exists (select 1 from decisions d where d.status = 'answered' and d.context->>'type' = 'risk_review' and d.context->>'ticketId' = ${tickets.id}::text and d.context->'signedOff' is not null)`));
   const out: Ticket[] = [];
-  for (const { t } of rows) if (await signedOffHeadOutsideReview(db, t, deps.headOf)) out.push(t);
+  for (const { t } of rows) {
+    if (!(await signedOffHeadOutsideReview(db, t, deps.headOf))) continue;
+    // BOS-4580: do not send an unchanged head back to review while a reviewer's request for changes on it is unanswered.
+    const head = await deps.headOf(t.id).catch(() => null);
+    if (head && (await openChangeRequestsOnHead(db, t.id, head).catch(() => [])).length) continue;
+    out.push(t);
+  }
   return out;
 }

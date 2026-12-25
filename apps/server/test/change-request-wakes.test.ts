@@ -17,14 +17,16 @@ const HEAD = "a".repeat(40);
 const NEW_HEAD = "b".repeat(40);
 const DIFF = { baseCommit: "a".repeat(40), head: HEAD, commits: [{ sha: HEAD, subject: "Work" }], files: [{ path: "x", added: 1, removed: 0 }], diff: "diff --git a/x b/x", truncated: false };
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
+const MIN = 60_000;
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 let branchHead = HEAD;
-let now = new Date("2026-12-22T14:00:00Z");
+let T0 = Date.now();
+let now = new Date(T0);
 
 afterEach(async () => {
   branchHead = HEAD;
-  now = new Date("2026-12-22T14:00:00Z");
+  now = new Date(T0);
   await Promise.all((ctx?.clients ?? []).map((c) => c.close().catch(() => undefined)));
   await ctx?.app.close();
   await ctx?.close();
@@ -90,9 +92,11 @@ async function setup() {
     expect((await row(t.id)).systemState).toBe("in_progress");
     return t;
   };
-  return { ...built, db, close, mcp, worker, senior: senior!, runnerRow, sent, row, mkTicket, changesRequested, clients };
+  return { ...built, db, close, req, mcp, worker, senior: senior!, runnerRow, sent, row, mkTicket, changesRequested, clients };
 }
 beforeEach(async () => {
+  T0 = Date.now();
+  now = new Date(T0);
   ctx = await setup();
 });
 
@@ -104,12 +108,12 @@ describe("BOS-4580: an older unblocked wake does not overtake a request for chan
     await c.scheduler.onTicketReview(t.id, c.worker.id);
     const open = (await c.db.select().from(reviewRequests).where(and(eq(reviewRequests.ticketId, t.id), eq(reviewRequests.status, "pending"))))[0]!;
     await c.db.delete(wakes);
-    now = new Date("2026-12-22T14:44:13Z");
+    now = new Date(T0);
     await c.scheduler.notify(c.worker.id, { ticketId: t.id, reason: "unblocked", note: "Boss Man put it back in review itself. You need to do nothing." });
-    now = new Date("2026-12-22T14:56:17Z");
+    now = new Date(T0 + 12 * MIN);
     await c.review.submit(t.id, { verdict: "changes_requested", summary: "Escape the filter.", reviewer: "Sam", reviewerAgentId: open.reviewerAgentId! });
     // A later concurrency pause would age both wakes to equal rank: on main the older unblocked wake would start first.
-    now = new Date("2026-12-22T17:28:31Z");
+    now = new Date(T0 + 164 * MIN);
     await c.scheduler.tick();
     const starts = c.sent.filter((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start");
     expect(starts).toHaveLength(1);
@@ -124,19 +128,58 @@ describe("BOS-4580: an older unblocked wake does not overtake a request for chan
 });
 
 describe("BOS-4580: hold releases leave an unanswered request for changes in charge", () => {
-  it("keeps a held Review ticket in Review, records why, and wakes nobody when a change request on its head is open", async () => {
+  it("sends a held Review ticket to Ready, records why, and wakes its author with the open request", async () => {
     const c = ctx!;
     const t = await c.changesRequested();
     await c.db.update(tickets).set({ systemState: "review", reviewHeldAt: now, stateNote: "Held before review: waits for BOS-1 to merge (same files)." }).where(eq(tickets.id, t.id));
     await c.db.delete(wakes);
-    expect(await c.scheduler.releaseIfUnblocked(t.id)).toBe(false);
+    expect(await c.scheduler.releaseIfUnblocked(t.id)).toBe(true);
     const after = await c.row(t.id);
-    expect(after.systemState).toBe("review");
-    expect(after.reviewHeldAt).not.toBeNull();
-    expect(await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).toEqual([]);
+    expect(after.systemState).toBe("ready");
+    expect(after.reviewHeldAt).toBeNull();
+    const woke = await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
+    expect(woke).toHaveLength(1);
+    expect(woke[0]!.reason).toBe("unblocked");
+    expect(woke[0]!.note ?? "").toContain("Before anything else, a reviewer asked for changes on this ticket and the request is still unanswered:");
+    expect(woke[0]!.note ?? "").toContain("Escape the filter.");
     const declined = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, OVERLAP_DECLINED_KIND)));
     expect(declined.map((r) => (r.detail as { why: string }).why)).toEqual(["open_change_requests"]);
     expect(declined[0]!.summary).toContain("Escape the filter.");
+    // A second pass does no runner work and sends no second wake.
+    const sentBefore = c.sent.length;
+    expect(await c.scheduler.releaseIfUnblocked(t.id)).toBe(false);
+    expect(c.sent.length).toBe(sentBefore);
+    expect(await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).toHaveLength(1);
+  });
+
+  it("does not mention an old request for changes once the author has committed a fix on a new head", async () => {
+    const c = ctx!;
+    const t = await c.changesRequested();
+    branchHead = NEW_HEAD;
+    await c.db.update(tickets).set({ systemState: "review", reviewHeldAt: now }).where(eq(tickets.id, t.id));
+    await c.db.delete(wakes);
+    expect(await c.scheduler.releaseIfUnblocked(t.id)).toBe(true);
+    expect((await c.row(t.id)).systemState).toBe("ready");
+    const [wake] = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
+    const note = wake?.note ?? "";
+    expect(note).not.toContain("Before anything else, a reviewer asked for changes");
+    expect(note).not.toContain("Escape the filter.");
+  });
+
+  it("keeps a queued unblocked wake that carries a card answer when changes are requested", async () => {
+    const c = ctx!;
+    const t = await c.changesRequested();
+    await c.db.delete(wakes);
+    await c.scheduler.notify(c.worker.id, { ticketId: t.id, reason: "unblocked", note: 'What you were waiting on:\n- You asked "Which colour?"; the answer was: Blue' });
+    // A second changes request (same round review reopened) triggers the drop path.
+    const [req] = await c.db.select().from(reviewRequests).where(and(eq(reviewRequests.ticketId, t.id), eq(reviewRequests.status, "changes_requested")));
+    await c.db.update(reviewRequests).set({ status: "pending" }).where(eq(reviewRequests.id, req!.id));
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
+    await c.review.submit(t.id, { verdict: "changes_requested", summary: "Escape the filter.", reviewer: "Sam", reviewerAgentId: c.senior.id });
+    const kept = await c.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "unblocked")));
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.status).toBe("queued");
+    expect(kept[0]!.note).toContain("the answer was: Blue");
   });
 
   it("opens the release wake with the unanswered request so the author fixes or answers it, not the old 'do nothing' note", async () => {

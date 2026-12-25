@@ -36,7 +36,7 @@ import { inMergeLine } from "./merge-line-conflicts.js";
 import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
 import { addTicketDependency, linkFinished, openBlockers, openCardIds, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
-import { hasUnansweredChangeRequests } from "./review-change-requests.js";
+import { hasUnansweredChangeRequests, openChangeRequestsOnHead } from "./review-change-requests.js";
 import { clearClashesOf, openClashFile, recordClashes } from "./branch-clashes.js";
 import { realClashes, type TrialAnswer, type TrialRunners } from "./trial-clash.js";
 
@@ -489,7 +489,7 @@ export async function stillHeldBy(db: Db, ticketId: string, prefix: string | nul
  * runs out of time counts as failed, and three failed passes raise an owner card.
  */
 export const RELEASE_WAIT_MS = 10_000;
-export type ReleaseWait = { waitMs?: number; clock?: () => number };
+export type ReleaseWait = { waitMs?: number; clock?: () => number; headOf?: (ticketId: string) => Promise<string | null> };
 
 /** Tickets whose release is under way. shortcut: in memory, lost on restart, which drops the releases too; the next pass starts them again. */
 const releasing = new Set<string>();
@@ -551,8 +551,11 @@ export async function settleHeldBeforeReview(db: Db, release: (ticketId: string)
     // Anything besides the same-files hold (a link to unfinished work, a request to another company, a card) keeps it in Blocked.
     if ((await openBlockers(db, p.id)).length !== by.length || (await openCardIds(db, p.id)).length) continue;
     // BOS-4580: a reviewer's request for changes on the same head is still unanswered, so this is not finished work; moving
-    // it to Review would put it back in review over the request with nothing fixed.
-    if (await hasUnansweredChangeRequests(db, p.id).catch(() => false)) continue;
+    // it to Review would put it back in review over the request with nothing fixed. When the head cannot be read, keep the
+    // conservative rule and leave any open request in Blocked.
+    const head = o.headOf ? await o.headOf(p.id).catch(() => null) : null;
+    const stillOpen = head ? (await openChangeRequestsOnHead(db, p.id, head).catch(() => [])).length > 0 : await hasUnansweredChangeRequests(db, p.id).catch(() => false);
+    if (stillOpen) continue;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId));
     const behind = list(by.map((b) => ticketRef(c?.prefix, b.number) ?? `"${b.title}"`));
     const moved = await moveTicket(db, p.id, "review", { from: ["blocked"], expectedVersion: p.version, internal: true, overLimit: true, reviewRound: "keep", note: `Boss Man: finished work held before review waits in Review, not Blocked (behind ${behind}, same files)`, fields: { reviewHeldAt: at, stateNote: heldStateNote(behind), stateNoteAt: at, stateNoteStaleAt: null }, now: at }).then(

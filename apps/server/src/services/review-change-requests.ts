@@ -88,15 +88,31 @@ export async function recordChangesAnsweredInWords(
   });
 }
 
-/** Drops queued or deferred unblocked wakes for the author on this ticket, so an old release note cannot overtake a review request. */
+/** True when an "unblocked" wake carries an answer or question the author must still receive (BOS-4580). */
+function carriesAuthorAnswer(note: string | null): boolean {
+  if (!note) return false;
+  return /the answer was:/.test(note) || /This is the only time you are asked/.test(note);
+}
+
+/**
+ * Drops queued or deferred unblocked wakes for the author on this ticket that are stale release notes, so an old release
+ * note cannot overtake a review request. Wakes carrying a card answer or the one-time "until done" question stay queued
+ * (BOS-4580).
+ */
 export async function dropQueuedUnblockedWakes(db: Db, agentId: string | null, ticketId: string): Promise<number> {
   if (!agentId) return 0;
   const rows = await db
+    .select({ id: wakes.id, note: wakes.note })
+    .from(wakes)
+    .where(and(eq(wakes.agentId, agentId), eq(wakes.ticketId, ticketId), eq(wakes.reason, "unblocked"), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)));
+  const drop = rows.filter((r) => !carriesAuthorAnswer(r.note)).map((r) => r.id);
+  if (!drop.length) return 0;
+  const updated = await db
     .update(wakes)
     .set({ status: "dropped", statusReason: "a reviewer asked for changes; the review wake says what to do" })
-    .where(and(eq(wakes.agentId, agentId), eq(wakes.ticketId, ticketId), eq(wakes.reason, "unblocked"), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)))
+    .where(inArray(wakes.id, drop))
     .returning({ id: wakes.id });
-  return rows.length;
+  return updated.length;
 }
 
 /** The open requests as lines for a refusal or note. */
