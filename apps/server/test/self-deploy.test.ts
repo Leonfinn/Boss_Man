@@ -272,7 +272,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
     const watch = (number: number, watchingFor: string, watchTrigger: string | null) => c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `watcher ${number}`, number, assigneeAgentId: ceo!.id, systemState: "watching", mergeCommit: A, watchingFor, watchTrigger }).returning();
     const [byTrigger] = await watch(801, "the next server update", "server_update");
-    // A watch set before the trigger existed names the update only in words.
+    // A watch set before the trigger existed names the update only in words (BOS-3707: words never wake a watch).
     const [byWords] = await watch(802, "the next real server update where the owner presses Ask agents to wrap up", null);
     const [runnerOnly] = await watch(803, "the runner swap", "runner_update");
     await watch(804, "a week with no new stuck alerts", null);
@@ -284,7 +284,9 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.selfDeploy.sync();
     await c.selfDeploy.sync();
     const first = await woken();
-    expect(first.map((w) => w.ticketId).sort()).toEqual([byTrigger!.id, byWords!.id].sort());
+    // BOS-3707: the watch that names the update only in words is not woken (it was, by every server and runner update).
+    expect(byWords!.id).not.toBe(byTrigger!.id);
+    expect(first.map((w) => w.ticketId)).toEqual([byTrigger!.id]);
     expect(first[0]!.note).toContain('a server update ended (server update to bbbbbbbb ended "deployed" from 12:01 UTC to 12:03 UTC on 2026-10-20; a wrap-up was pressed for it (asked 12:00 UTC) Recorded wrap-up lines:');
     // BOS-2811: the woken agent is given the recorded lines to quote, and only the wrap-up ones.
     expect(first[0]!.note).toContain("[12:00 UTC: Wrap-up tied to: the server update (approved)] [12:00 UTC: Wrap-up banner said: Wrapping up for the server update you approved at 11:58 UTC.] [12:02 UTC: Wrap-up lifted (update live): Wrap-up over]");

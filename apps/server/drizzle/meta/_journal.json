@@ -1730,6 +1730,13 @@
       "when": 1798137679861,
       "tag": "0265_outstanding_natasha_romanoff",
       "breakpoints": true
+    },
+    {
+      "idx": 266,
+      "version": "7",
+      "when": 1798137679862,
+      "tag": "0266_watch_outside",
+      "breakpoints": true
     }
   ]
 }

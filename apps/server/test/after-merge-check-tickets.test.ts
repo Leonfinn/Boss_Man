@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { checkTicketLine, DURATION_WATCH_NOT_OBSERVED, eventKey, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
+import { checkTicketLine, DURATION_WATCH_NOT_OBSERVED, eventKey, readVerdicts, unreportedAfterMerge, WATCH_DAILY_CHECKS } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, checkTicketLinks, decisions, features, projects, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
@@ -270,6 +270,22 @@ describe("check tickets: split out, then report back", () => {
     expect(numbered.isError, numbered.text).toBe(false);
     expect((await c.row(made.id!)).systemState).toBe("done");
     expect((await c.row(c.parent.id)).stateNote).toMatch(/reported: 2 pass/);
+  });
+
+  it("BOS-3707: an outside watch moves to the check with its reason and its daily re-read", async () => {
+    const c = await setup();
+    await c.db.update(tickets).set({ watchingFor: "the owner's own panel", watchOutside: "a panel only the owner can open", liveAt: new Date() }).where(eq(tickets.id, c.parent.id));
+    const made = await c.create(c.dev.id, { checksCriterion: { ticket: c.parent.id, criterion: 2 } });
+    await c.db.update(tickets).set({ assigneeAgentId: c.other.id, systemState: "watching" }).where(eq(tickets.id, made.id!));
+    const closed = await c.setState(c.dev.id, { ticketId: c.parent.id, state: "done", summary: "1 pass; live since this morning" });
+    expect(closed.isError, closed.text).toBe(false);
+    const check = await c.row(made.id!);
+    expect([check.watchingFor, check.watchOutside]).toEqual(["the owner's own panel", "a panel only the owner can open"]);
+    expect(check.monitorNote).toBe("Daily re-read of your watch: the owner's own panel");
+    expect(check.monitorAt).not.toBeNull();
+    expect(check.monitorMax).toBe(WATCH_DAILY_CHECKS);
+    // The file shares one database, and later tests count what the watch-end sweep closes.
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, made.id!));
   });
 
   it("BOS-2417: a merged parent whose only unreported criterion is tied to an open check closes, and its watch moves to the check", async () => {
