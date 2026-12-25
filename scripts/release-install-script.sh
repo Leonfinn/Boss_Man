@@ -175,9 +175,8 @@ cmd_run_guide_command() {
   echo "Running guide command from $html:"
   echo "  $cmd"
   started=$SECONDS
-  # Run with `bash -e -c` (not pipefail): a user's interactive shell does not set pipefail, and an inner `curl | grep -m1`
-  # without ?per_page=1 can exit 23 when grep closes the pipe early. A failed outer `curl | bash` (404) is caught by the
-  # post-run checks below (downloaded files, "Boss Man is running" output, and /api/health).
+  # Run with `bash -e -c` (not pipefail), as a user's interactive shell would. A failed `curl | bash` (404) is then caught
+  # by the post-run checks below (downloaded files, "Boss Man is running" output, and /api/health).
   rc=0
   (
     export HOME="$GUIDE_HOME"

@@ -44,7 +44,7 @@ Status: **not yet confirmed on a real host** (the file passes Compose's own vali
 2. Download the file of the same release you installed (the same `$V` as in docs/35, section 1):
 
    ```
-   V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3) && curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.cloudflared.images.yml
+   V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3) && [ -n "$V" ] && curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.cloudflared.images.yml
    ```
 
 3. Add these lines to `images.env`. Edit the file by hand: the token is a secret, so never paste it anywhere else. `172.30.0.18` is the install's proxy; use your `BOSSMAN_FRONT_PROXY_IP` instead if you set one:

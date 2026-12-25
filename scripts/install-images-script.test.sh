@@ -64,7 +64,7 @@ while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; -*) shift ;; *) u
 case "$url" in
   https://api.github.com/*) echo "curl: (22) The requested URL returned error: 403" >&2; exit 22 ;;
   https://github.com/*/releases.atom) [ -f "$FAKE_DIR/web/releases.atom" ] || exit 22; cat "$FAKE_DIR/web/releases.atom" ;;
-  https://github.com/*/releases/download/*) f="${url##*/}"; [ -f "$FAKE_DIR/web/$f" ] || exit 22; cp "$FAKE_DIR/web/$f" "$out" ;;
+  https://github.com/*/releases/download/*) f="${url##*/}"; [ -f "$FAKE_DIR/web/$f" ] || exit 22; if [ -n "$out" ]; then cp "$FAKE_DIR/web/$f" "$out"; else cat "$FAKE_DIR/web/$f"; fi ;;
   http://*/api/health)
     prev=0; [ ! -f "$FAKE_DIR/health-calls" ] || prev=$(cat "$FAKE_DIR/health-calls")
     n=$((prev + 1)); echo "$n" >"$FAKE_DIR/health-calls"
@@ -253,10 +253,55 @@ grep -q 'scripts/release-publish.sh public' "$rel" || fail "release.yml does not
 grep -q "pattern 'install-images.sh\*'" "$repo_root/.github/workflows/install-test.yml" || fail "install-test.yml does not download the release's install-images.sh"
 # The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
 for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
-  grep -qF '/install-images.sh" | bash' "$repo_root/$g" || fail "$g does not show the one pasted command"
+  # shellcheck disable=SC2016 # the text searched for holds a literal $V
+  grep -qF '/install-images.sh" | bash -s -- --version "$V"' "$repo_root/$g" || fail "$g does not show the one pasted command"
   # BOS-4137: grep reads the whole answer (no -m1) so it cannot cut curl off ("curl: (23)").
-  grep -qF "\$(curl -fsSL \"https://github.com/Leonfinn/Boss_Man/releases.atom\" | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3)/install-images.sh" "$repo_root/$g" || fail "$g's command does not find the newest release first"
+  grep -qF "V=\$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n \"\$V\" ]; then" "$repo_root/$g" || fail "$g's command does not find the newest release first"
 done
+# BOS-4825: each pasted command, run exactly as written while the API refuses, installs the newest release; when no release can be
+# found it downloads nothing, starts nothing, says so and ends with an error.
+cp "$S" "$T/web/install-images.sh"
+printf '#!/usr/bin/env bash\necho "192.168.7.9 172.17.0.1"\n' >"$T/bin/hostname"; chmod +x "$T/bin/hostname"
+echo "" >"$T/answer"
+paste() { : >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls"; mkdir -p "$T/paste" "$T/home"; (cd "$T/paste" && BOSSMAN_INSTALL_TTY="$T/answer" bash -o pipefail -c "$1") >"$T/out" 2>&1 </dev/null; }
+nothing_downloaded() {
+  said "Nothing was downloaded: the newest Boss Man release could not be found." || fail "a release that could not be found was not said in plain words: $1"
+  logged "releases/download" && fail "something was downloaded with no release found: $1"
+  grep -q '^docker ' "$FAKE_LOG" && fail "Docker ran with no release found: $1"
+  [ -z "$(find "$T/home" "$T/paste" -mindepth 1 | head -n 1)" ] || fail "something was written with no release found: $1"
+}
+commands=0
+for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
+  while IFS= read -r cmd; do
+    commands=$((commands + 1))
+    paste "$cmd" || fail "$g: the pasted command failed: $cmd"
+    said "Boss Man is running" || fail "$g: the pasted command did not finish the install: $cmd"
+    logged "releases/download/v0.2.0-beta.1/images.env" || fail "$g: the pasted command did not install the newest release"
+    logged "api.github.com" && fail "$g: the pasted command asked GitHub's limited API"
+    [ "$(grep -c 'releases\.atom' "$FAKE_LOG")" = 1 ] || fail "$g: the release was looked up again after the command had found it"
+    mv "$T/web/releases.atom" "$T/web/releases.atom.off"
+    if paste "$cmd"; then fail "$g: the pasted command ended well with no release found"; fi
+    nothing_downloaded "$cmd"
+    echo "<html>no releases here</html>" >"$T/web/releases.atom"
+    if paste "$cmd"; then fail "$g: the pasted command ended well with a feed that names no release"; fi
+    nothing_downloaded "$cmd"
+    mv "$T/web/releases.atom.off" "$T/web/releases.atom"
+  done < <(grep '^V=.*/install-images\.sh"' "$repo_root/$g")
+done
+[ "$commands" = 5 ] || fail "expected the 5 pasted commands (2 on the website, 3 in docs/35), ran $commands"
+# The by-hand lines that fetch the two files hold to the same rule.
+for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/get-the-files.md; do
+  # shellcheck disable=SC2016 # the sed pattern holds a literal $(
+  by_hand="$(sed -n '/^V=\$(curl .*cut -d \/ -f 3)$/,/^fi$/p' "$repo_root/$g")"
+  [ -n "$by_hand" ] || fail "$g shows no by-hand download lines this test can read"
+  paste "$by_hand" || fail "$g: the by-hand lines failed"
+  logged "releases/download/v0.2.0-beta.1/images.env" || fail "$g: the by-hand lines did not fetch the newest release"
+  mv "$T/web/releases.atom" "$T/web/releases.atom.off"
+  paste "$by_hand" || fail "$g: the by-hand lines ended the reader's shell with an error"
+  nothing_downloaded "$g by hand"
+  mv "$T/web/releases.atom.off" "$T/web/releases.atom"
+done
+rm -f "$T/bin/hostname" "$T/web/install-images.sh"; rm -rf "$T/paste" "${T:?}/home"
 # BOS-4825: no pasted command asks GitHub's limited API, and each release lookup a guide shows, run as written against the feed above
 # (the API refusing), names the newest release.
 for g in docs/15-penpot.md docs/31-phone-notifications.md docs/33-public-portal-cloudflare.md docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md apps/site/src/guides/_shared/install/get-the-files.md; do
@@ -284,7 +329,7 @@ grep -q 'Not yet confirmed on a real TrueNAS' "$tn" || fail "the TrueNAS guide d
 if grep -q 'install-images.sh" | bash' "$tn"; then fail "the TrueNAS guide shows the unproven one command"; fi
 grep -q '^#### Preview: the one command' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not label the TrueNAS one command as a preview"
 # shellcheck disable=SC2016 # the text searched for holds a literal $PWD
-grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
+grep -qF '/install-images.sh" | bash -s -- --version "$V" --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
 # BOS-4137: a placeholder in a command line pastes as a shell redirect ("syntax error near unexpected token newline"), so no guide or doc
 # shows the install command with one, and no TrueNAS guide block asks the reader to paste `cd <your pool>`.
 for g in docs/35-install-from-images.md docs/00-first-time-install.md apps/site/src/guides/install-on-truenas.md apps/site/src/guides/install-on-linux.md apps/site/src/guides/install-on-proxmox.md apps/site/src/guides/_shared/install/one-command.md; do

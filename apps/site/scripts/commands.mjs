@@ -320,8 +320,13 @@ export async function fetchedUrls(command, { latestTag = async () => "", tagVar 
   const lookup = ownLookup || tagVar?.lookup || "";
   const tag = lookup ? await latestTag(lookup) : "";
   const out = [];
-  for (const line of command.split("\n")) {
-    const target = downloadTarget(line).replace(/[.,;]+$/, "");
+  // Every curl on a line is read: the pasted install command looks the release up with one and downloads with a second.
+  const targets = command.split("\n").flatMap((line) => {
+    const curls = [...line.matchAll(/\bcurl\b/g)];
+    return curls.length ? curls.map((m) => curlTarget(line.slice(m.index))) : [downloadTarget(line)];
+  });
+  for (const raw of targets) {
+    const target = raw.replace(/[.,;]+$/, "");
     if (!target) continue;
     // The tag inside the address may be a `$(...)` lookup or the `$V` set from one on an earlier line of the same block or
     // an earlier block of the page. Anything left with a `$(...)`, a `$VAR` or `<...>` in it is a placeholder the reader

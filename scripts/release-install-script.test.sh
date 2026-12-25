@@ -98,20 +98,25 @@ SITE_OUT="$T/site-real" node "$repo_root/apps/site/scripts/build.mjs" >"$T/site-
 if grep -qF '/install-images.sh" | bash' "$repo_root/apps/site/src/guides/_shared/install/one-command.md"; then
   cmd_real="$("$S" extract-guide-command "$T/site-real/guides/install-on-linux.html")" \
     || fail "extract-guide-command failed on real built install-on-linux.html"
-  [[ "$cmd_real" == *"/install-images.sh\" | bash" ]] || fail "unexpected command from real built page: $cmd_real"
+  [[ "$cmd_real" == *"/install-images.sh\" | bash -s -- --version \"\$V\";"* ]] || fail "unexpected command from real built page: $cmd_real"
   [[ "$cmd_real" != *"&quot;"* ]] || fail "HTML entities left in extracted command: $cmd_real"
 fi
 
 # Always test the real site builder on a known one-command fixture (the releases-feed shape from BOS-4825),
 # so extraction + execution are always verified end-to-end regardless of whether BOS-4140's temporary take-down is merged.
 cp -a "$repo_root/apps/site/src" "$T/site-src"
-cat > "$T/site-src/guides/_shared/install/one-command.md" <<'EOF'
-Paste this command:
-
-```sh Run on the machine
-curl -fsSL "https://github.com/example/boss-man/releases/download/$(curl -fsSL "https://github.com/example/boss-man/releases.atom" | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3)/install-images.sh" | bash
-```
+cat > "$T/cmd" <<'EOF'
+V=$(curl -fsSL https://github.com/example/boss-man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ]; then curl -fsSL "https://github.com/example/boss-man/releases/download/$V/install-images.sh" | bash -s -- --version "$V"; else echo "Nothing was downloaded: the newest Boss Man release could not be found. Wait a few minutes and paste the command again."; false; fi
 EOF
+# The guide also shows the command with --host, which the extractor must not take for the primary one.
+# shellcheck disable=SC2016 # the backticks are Markdown and the $V is the command's own text
+{
+  printf 'Paste this command:\n\n```sh Run on the machine\n'
+  cat "$T/cmd"
+  printf '```\n\nOr this one:\n\n```sh Run on the machine\n'
+  sed 's/--version "\$V"/& --host 127.0.0.1/' "$T/cmd"
+  printf '```\n'
+} > "$T/site-src/guides/_shared/install/one-command.md"
 node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const { build } = await import(pathToFileURL(process.argv[1]).href);
@@ -120,8 +125,7 @@ build({ srcDir: process.argv[2], outDir: process.argv[3] });
   || fail "fixture site build failed"
 FIXTURE_HTML="$T/site-fixture/guides/install-on-linux.html"
 extracted="$("$S" extract-guide-command "$FIXTURE_HTML")" || fail "extract-guide-command failed on built fixture page"
-# shellcheck disable=SC2016 # expected command text holds a literal $(...)
-want_cmd='curl -fsSL "https://github.com/example/boss-man/releases/download/$(curl -fsSL "https://github.com/example/boss-man/releases.atom" | grep -o '\''releases/tag/v[0-9][0-9A-Za-z.-]*'\'' | head -n 1 | cut -d / -f 3)/install-images.sh" | bash'
+want_cmd="$(cat "$T/cmd")"
 [ "$extracted" = "$want_cmd" ] || fail "extracted command mismatch: got [$extracted] want [$want_cmd]"
 
 # Extraction failure cases: missing command, placeholder in command, ambiguous two commands.
@@ -240,6 +244,16 @@ if env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0
   fail "run-guide-command must fail when install-images.sh returns 404 (beta.4)"
 fi
 grep -q '404' "$T/fail404.out" || fail "404 output missing from failed run: $(cat "$T/fail404.out")"
+
+# 5c2. No release can be found (the feed is not answered): the command downloads nothing, says so and fails.
+: > "$T/fake.log"
+if env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="" \
+  GITHUB_REPOSITORY="example/boss-man" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
+  "$S" run-guide-command "$FIXTURE_HTML" >"$T/nofeed.out" 2>&1; then
+  fail "run-guide-command must fail when no release can be found"
+fi
+grep -q 'Nothing was downloaded: the newest Boss Man release could not be found.' "$T/nofeed.out" || fail "a release that could not be found was not said: $(cat "$T/nofeed.out")"
+if grep -q 'releases/download' "$T/fake.log"; then fail "something was downloaded with no release found: $(cat "$T/fake.log")"; fi
 
 # 5d. Failing run when EXPECT_VERSION does not match BOSSMAN_VERSION in images.env (workflow_run API lag / stale release).
 : > "$T/fake.log"

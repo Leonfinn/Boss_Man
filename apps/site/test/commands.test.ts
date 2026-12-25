@@ -217,6 +217,10 @@ describe("resolving the newest release tag", () => {
     expect(await fetchedUrls(BY_FEED, { latestTag })).toEqual([{ url: `${BASE}/v1.2.3/images.env`, tag: "v1.2.3", file: "images.env" }]);
     const inline = `curl -fsSL "${BASE}/$(curl -fsSL "${FEED}" | ${FROM_FEED})/install-images.sh" | bash`;
     expect(await fetchedUrls(inline, { latestTag })).toEqual([{ url: `${BASE}/v1.2.3/install-images.sh`, tag: "v1.2.3", file: "install-images.sh" }]);
+    // The pasted shape: the lookup is one curl and the download a second on the same line.
+    const pasted = `V=$(curl -fsSL ${FEED} | ${FROM_FEED}); if [ -n "$V" ]; then curl -fsSL "${BASE}/$V/install-images.sh" | bash -s -- --version "$V"; else echo "Nothing was downloaded."; false; fi`;
+    expect(await fetchedUrls(pasted, { latestTag })).toEqual([{ url: `${BASE}/v1.2.3/install-images.sh`, tag: "v1.2.3", file: "install-images.sh" }]);
+    expect(await fetchedUrls(pasted, { latestTag: async () => "" })).toMatchObject([{ file: "install-images.sh", unresolved: true }]);
   });
 
   it("fills the tag into a $V built on an earlier line, and into a $(...) inline in the address", async () => {

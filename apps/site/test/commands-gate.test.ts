@@ -53,7 +53,10 @@ const pageWith = (label: string, code: string) =>
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const RELEASE = "https://github.com/o/r/releases.atom";
 const BASE = "https://github.com/o/r/releases/download";
-const INSTALL = `curl -fsSL "${BASE}/$(curl -fsSL "${RELEASE}" | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3)/install-images.sh" | bash`;
+// The website's pasted command, with any extra options for the script after the release it found.
+const installWith = (options = "") =>
+  `V=$(curl -fsSL ${RELEASE} | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ]; then curl -fsSL "${BASE}/$V/install-images.sh" | bash -s -- --version "$V"${options}; else echo "Nothing was downloaded."; false; fi`;
+const INSTALL = installWith();
 
 beforeAll(() => { tmp = mkdtempSync(path.join(tmpdir(), "commands-gate-")); });
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -101,7 +104,7 @@ describe("the publish gate over a built site", () => {
     // The two shapes that broke the site: the newest release has no install-images.sh (the file was a 404), and the command
     // carries a literal <host-ip>. One page carries both, and the gate names both problems. There is no sanctioned <...>:
     // a worked example the guide wants to show goes in prose or as a value the command reads, never in the command.
-    const oneCommand = `${INSTALL} -s -- --host <host-ip>`;
+    const oneCommand = installWith(" --host <host-ip>");
     const { dist, repo } = fixture({ page: pageWith("Run on the machine", esc(oneCommand)) });
     const { fetchImpl } = network({ tags: { [RELEASE]: "v1.2.3" } }); // the release lacks install-images.sh: 404
     const problems = await checkCommands({ dist, repoRoot: repo, fetchImpl });
@@ -179,7 +182,7 @@ describe("the publish gate over the real site, README and install docs", () => {
     const original = readFileSync(page, "utf8");
     try {
       // The 11 Dec command as its own block on the exempt page: not the recorded ssh line, so it must be refused.
-      const smuggled = `${original.replace("</body>", `<div class="g-code"><p class="g-code-label">Run on the machine</p><pre tabindex="0" role="region" aria-label="x"><code>${esc(INSTALL)} -s -- --host &lt;host-ip&gt;</code></pre><button type="button" data-copy aria-label="Copy">Copy</button></div></body>`)}`;
+      const smuggled = `${original.replace("</body>", `<div class="g-code"><p class="g-code-label">Run on the machine</p><pre tabindex="0" role="region" aria-label="x"><code>${esc(installWith(" --host <host-ip>"))}</code></pre><button type="button" data-copy aria-label="Copy">Copy</button></div></body>`)}`;
       writeFileSync(page, smuggled);
       const problems = checkCommandPlaceholders({ dist, repoRoot: root });
       expect(problems, problems.join("\n")).toEqual(expect.arrayContaining([expect.stringMatching(/^\/guides\/install-on-linux.*<host-ip>/)]));
@@ -191,7 +194,7 @@ describe("the publish gate over the real site, README and install docs", () => {
   it("the offline placeholder check bites on real-shaped input (failure case)", async () => {
     // A built page carrying the shape the guides use, with one unsanctioned placeholder: the offline part must fail it, so
     // a command like the one that broke the shell can never reach a publish merely because the network was fine.
-    const { dist, repo } = fixture({ page: pageWith("Run on the machine", esc(`${INSTALL} -s -- --dir /data/<volume-id>`)) });
+    const { dist, repo } = fixture({ page: pageWith("Run on the machine", esc(installWith(" --dir /data/<volume-id>"))) });
     const problems = checkCommandPlaceholders({ dist, repoRoot: repo });
     expect(problems).toHaveLength(1);
     expect(problems[0]).toContain("<volume-id>");

@@ -4,7 +4,7 @@
 # beside docker-compose.images.yml and images.env, so nothing needs a checkout of the source:
 #
 #   curl -fsSL "https://github.com/<owner>/<repo>/releases/download/<newest tag>/install-images.sh" | bash
-#   (the guide's command finds the newest tag itself; to give options, end it with: | bash -s -- --host <address>)
+#   (the guide's command finds the newest tag itself and passes it on: | bash -s -- --version <tag>, with any other options after it)
 #
 # It needs only Docker with the Compose plugin, curl and bash: no openssl, git, sudo or source code. It makes the folder, downloads
 # the release's compose file and images.env (and checks their signatures when cosign is installed), asks for the address the web

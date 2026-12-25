@@ -104,7 +104,7 @@ You need Tailscale HTTPS on your tailnet (Tailscale admin page → DNS → HTTPS
 1. Download the file of the same release you installed (the same `$V` as in docs/35, section 1; the first line prints the newest tag if `V` is not set):
 
    ```
-   V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3) && curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.ntfy.images.yml
+   V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3) && [ -n "$V" ] && curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.ntfy.images.yml
    ```
 
    It needs Docker Compose 2.23 or newer (`docker compose version` shows yours). It is signed like the other two; `docker-compose.ntfy.images.yml.sigstore.json` is next to it on the release page.
