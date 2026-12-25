@@ -4944,20 +4944,16 @@ describe("phone card before a hand card (BOS-2901)", () => {
       expect(closed!.status).toBe("answered");
       expect(closed!.answer).toContain("outside alert channel is now active");
 
-      // BOS-4788: the channel goes away again, so a new card comes.
-      await c.outbox("watch.json", {
-        version: 1,
-        checkedAt: "2026-06-15T03:02:00Z",
-        state: "healthy",
-        consecutiveFails: 0,
-        alertChannel: "none",
-        heartbeatConfigured: false,
-        downSince: null,
-        pausedUntil: null,
-        lastIncident: null,
-      });
-      await c.selfDeploy.sync();
-      expect((await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel")).toHaveLength(1);
+      // BOS-4788: the channel goes away again, the owner answers Done, and it works and then goes away once more.
+      const channel = async (alertChannel: string, minute: string) => {
+        await c.outbox("watch.json", { version: 1, checkedAt: `2026-06-15T03:${minute}:00Z`, state: "healthy", consecutiveFails: 0, alertChannel, heartbeatConfigured: false, downSince: null, pausedUntil: null, lastIncident: null });
+        await c.selfDeploy.sync();
+        return (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel");
+      };
+      const [second] = await channel("none", "02");
+      expect((await c.req("POST", `/api/decisions/${second!.id}/answer`, { answer: "Done, it's applied" })).statusCode).toBe(200);
+      await channel("ntfy_local", "03");
+      expect(await channel("none", "04")).toHaveLength(1);
     });
 
     it("holds the watch-alert-channel card when the card check refuses its steps", async () => {
