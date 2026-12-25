@@ -569,6 +569,8 @@ function rootsKept(text: string): { roots: boolean; scratch: boolean } {
   if (/\bIFS\b/.test(t)) return { roots: false, scratch: false };
   const name = new RegExp(ROOT_NAME);
   const safeValue = new RegExp(`^${ROOT_NAME}=[\\u0001/][\\w./@+\\u0001-]*$`);
+  // Every refusal below needs a `$` or one of the two names: a text with neither isn't split into words (BOS-4780).
+  if (!t.includes("$") && !name.test(t)) return { roots: true, scratch: true };
   for (const seg of t.split(/[;&|\n(){}`]/)) {
     const ws = seg.split(/\s+/).filter(Boolean);
     let i = 0;
@@ -1999,8 +2001,8 @@ function sedReadsPlain(s: string): boolean {
         if (s[i] === "]") i++;
         while (i < n && s[i] !== "]") {
           if (s[i] === "\n") return false;
-          const kind = s[i + 1] ?? "";
-          if (s[i] === "[" && /[:.=]/.test(kind) && !unclosed.has(kind)) {
+          const kind = s[i + 1];
+          if (s[i] === "[" && (kind === ":" || kind === "." || kind === "=") && !unclosed.has(kind)) {
             const close = s.indexOf(kind + "]", i + 2);
             if (close < 0) unclosed.add(kind);
             else i = close + 1;
@@ -2012,26 +2014,27 @@ function sedReadsPlain(s: string): boolean {
     }
     return false;
   };
-  const skip = (chars: RegExp) => {
-    while (i < n && chars.test(s[i]!)) i++;
+  // Characters are looked up in plain strings: a regex test per character costs several times more (BOS-4780).
+  const skip = (chars: string) => {
+    while (i < n && chars.includes(s[i]!)) i++;
   };
   const restOfLine = () => {
     const nl = s.indexOf("\n", i);
     i = nl < 0 ? n : nl;
   };
   const commandEnds = (): boolean => {
-    skip(/[ \t]/);
-    return i >= n || /[;\n}#]/.test(s[i]!) || (s[i] === "\r" && s[i + 1] === "\n");
+    skip(" \t");
+    return i >= n || ";\n}#".includes(s[i]!) || (s[i] === "\r" && s[i + 1] === "\n");
   };
   // A hole seen since the last command: fine as an address, not as the command itself.
   let hole = false;
   while (i < n) {
     const c = s[i++]!;
     if (c === HOLE) hole = true;
-    else if (/[;\n}#]/.test(c)) {
+    else if (";\n}#".includes(c)) {
       if (hole) return false;
       if (c === "#") restOfLine();
-    } else if (/[\s\d{!,~+$IM]/.test(c)) continue; // between commands, or part of an address
+    } else if (" 0123456789{!,~+$IM".includes(c) || /\s/.test(c)) continue; // between commands, or part of an address
     else if (c === "/" || c === "\\") {
       const delim = c === "/" ? c : s[i++];
       if (!delim || !SED_DELIM.test(delim) || !skipPart(delim, true)) return false;
@@ -2041,20 +2044,20 @@ function sedReadsPlain(s: string): boolean {
         const delim = s[i++];
         if (!delim || !SED_DELIM.test(delim) || !skipPart(delim, c === "s") || !skipPart(delim, false)) return false;
         if (c === "s") {
-          skip(/[gpiImM\d \t]/);
+          skip("gpiImM0123456789 \t");
           if (s[i] === "w") restOfLine();
         }
         if (!commandEnds()) return false;
-      } else if (/[aic]/.test(c)) {
+      } else if ("aic".includes(c)) {
         // Text up to the end of the line; a backslash carries it onto the next.
         while (i < n && s[i] !== "\n") i += s[i] === "\\" ? 2 : 1;
-      } else if (/[rRwW]/.test(c)) restOfLine();
+      } else if ("rRwW".includes(c)) restOfLine();
       else {
-        if (/[:btTv]/.test(c)) {
-          skip(/[ \t]/);
-          skip(/[^\s;}]/);
-        } else if (/[lLqQ]/.test(c)) skip(/[ \t\d]/);
-        else if (!/[=dDFgGhHnNpPxz]/.test(c)) return false; // `e`, or not a sed command
+        if (":btTv".includes(c)) {
+          skip(" \t");
+          while (i < n && !/[\s;}]/.test(s[i]!)) i++; // the label
+        } else if ("lLqQ".includes(c)) skip(" \t0123456789");
+        else if (!"=dDFgGhHnNpPxz".includes(c)) return false; // `e`, or not a sed command
         if (!commandEnds()) return false;
       }
     }
@@ -2070,7 +2073,7 @@ const SED_DELIM = /^[\0-\t\x0b-[\]-\x7f]$/;
  * The text patterns from before the reader: they stay beside it so nothing they stopped is let through. They also ask,
  * needlessly, for a lone ` e ` in replacement text.
  */
-const sedExecsText = (script: string): boolean => SED_EXEC_CMD.test(script) || hasSedSubstFlag(script, SED_EXEC_FLAGS);
+const sedExecsText = (script: string): boolean => script.includes("e") && (SED_EXEC_CMD.test(script) || hasSedSubstFlag(script, SED_EXEC_FLAGS));
 
 /** A sed script that runs a shell command, or that can't be read as one that doesn't. */
 export const sedExecs = (script: string): boolean => sedExecsText(script) || !sedReadsPlain(script);
@@ -2080,7 +2083,7 @@ export const sedExecs = (script: string): boolean => sedExecsText(script) || !se
  * when the input is /dev/null). Matched on the text and on purpose wide (BOS-680): a stray `w` only means the
  * do-nothing `sed -i … /dev/null` is judged as an edit, as before.
  */
-export const sedWrites = (script: string): boolean => SED_WRITES_CMD.test(script) || hasSedSubstFlag(script, SED_WRITES_FLAGS);
+export const sedWrites = (script: string): boolean => /[wW]/.test(script) && (SED_WRITES_CMD.test(script) || hasSedSubstFlag(script, SED_WRITES_FLAGS));
 
 /**
  * In-place edits (sed -i, perl -i), decided on purpose (BOS-393). Agents edit files in their own

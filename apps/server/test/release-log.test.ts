@@ -490,6 +490,18 @@ describe("go-live setup cards get the host facts and the full card check (DR-052
   };
   const fixCard = async (c: Awaited<ReturnType<typeof setupApp>>, ticketId: string) => (await c.db.select().from(decisions).where(like(decisions.dedupeKey, `owner-setup-fix:${ticketId}`)))[0];
 
+  it("asks the CEO again when the steps are still wrong a day after the fix card was answered (BOS-4788)", async () => {
+    const c = (ctx = await setupApp());
+    await hostReport(c);
+    const { companyId, projectId } = await withReleaseManager(c);
+    const t = await doneTicket(c, projectId, { title: "Checks at once", mergeCommit: B, ownerSetup: "Restart the notifications add-on", at: new Date("2026-11-03T12:00:00Z") });
+    await live(c, companyId);
+    const first = await fixCard(c, t.id);
+    await c.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date(Date.now() - 25 * 60 * 60_000) }).where(eq(decisions.id, first!.id));
+    await c.releaseLog.releaseManagerWakes("deployed");
+    expect(await fixCard(c, t.id)).toMatchObject({ status: "open" });
+  });
+
   it("a step with {{host.env.file}} shows the reported path on the owner's card, and a compose token the command", async () => {
     const c = (ctx = await setupApp());
     await hostReport(c);

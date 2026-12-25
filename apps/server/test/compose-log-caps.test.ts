@@ -41,6 +41,16 @@ describe("compose log caps", () => {
     });
   }
 
+  it("BOS-4126: every service in docker-compose.images.yml carries the com.bossman.install label so the updater can inspect its log cap", () => {
+    const all = parse(readFileSync(path.join(root, "docker-compose.images.yml"), "utf8")).services as Record<
+      string,
+      { labels?: Record<string, string> }
+    >;
+    for (const name of ["setup", "db", "backup", "proxy", "updater"]) {
+      expect(all[name]?.labels?.["com.bossman.install"], name).toBe("${COMPOSE_PROJECT_NAME:-boss-man}");
+    }
+  });
+
   it("the cap is json-file with a size and a file count the owner can change from .env", () => {
     const main = services("docker-compose.yml");
     for (const n of ["db", "server", "launcher", "claude-pack"]) {

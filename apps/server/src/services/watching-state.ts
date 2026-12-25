@@ -146,11 +146,15 @@ export async function watchingSweep(db: Db, opts: { now?: () => Date; log?: (lin
 
 /** set_ticket_state's refusal of Blocked for merged work, or a check whose build merged (DR-080). */
 export const MERGED_BLOCKED_REFUSAL =
-  "This ticket has merged (or the build it checks has), so it never waits in Blocked: Boss Man keeps it in Watching until its after-merge checks are reported, and closes it at the watch end as not observed (not a fail) if nothing is. Report a check as \"N pass: <what you saw>\" or \"N fail: <why>\" and move it to done; for a check that needs a later event, use state watching with watching_for (one line), watch_until and watch_trigger.";
+  "This ticket has merged (or the build it checks has), so it never waits in Blocked: Boss Man keeps it in Watching until its after-merge checks are reported, and closes it at the watch end as not observed (not a fail) if nothing is. Report a check as \"N pass: <what you saw>\" or \"N fail: <why>\" and move it to done; for a check that needs a later event, use state watching with watching_for (one line), watch_until and either watch_trigger (an event Boss Man records) or watch_outside (what Boss Man cannot see).";
 
 /** set_ticket_state's refusal of Watching for anything else (DR-080). */
 export const WATCHING_REFUSAL =
   "Only Boss Man puts a ticket in Watching: it is for merged work with after-merge checks still to report, or a check ticket whose build has merged. This ticket is neither. If it waits on something, use Blocked with a waits-on link, an open card or a date at most 3 days ahead; for a longer wait, Backlog with a re-check date.";
+
+/** BOS-3707: set_ticket_state's refusal of a watch that names neither the event that wakes it nor an outside reason. */
+export const WATCH_NAMES_NOTHING =
+  "A watch names what wakes it. Give watching_for (one line) with watch_trigger (an event Boss Man records: gate_ci_failed, github_main_failed, host_script_live, server_update or runner_update) or with watch_outside (one line on what Boss Man cannot see, such as a panel only the owner can open). Words in watching_for never wake you, and a time alone is not a reason. If nothing Boss Man can record or cannot see settles it, report the criteria and finish the watch instead.";
 
 const buildMerged = (checksTicketId: unknown) => sql`exists (select 1 from ${tickets} b where b.id = ${checksTicketId} and b.merge_commit is not null and b.outcome is distinct from 'cancelled')`;
 

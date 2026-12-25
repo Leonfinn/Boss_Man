@@ -15,6 +15,7 @@ import type { Db } from "../db/client.js";
 import { ticketRef } from "@boss-man/shared";
 import { activity, checkJobs, companies, decisions, projects, reviewHolds, reviewHoldWaits, settings, tickets } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
+import { faultHasKey, faultHasKindAndKey } from "./fault-match.js";
 import { NOT_A_FAULT } from "./alert-kinds.js";
 import { CI_WAIT_CEILING_MS } from "./ci-wait-budget.js";
 import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
@@ -91,7 +92,7 @@ export async function lastNotAFaultAt(db: Db, companyId: string, projectId: stri
   const [d] = await db
     .select({ answeredAt: decisions.answeredAt, createdAt: decisions.createdAt })
     .from(decisions)
-    .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), eq(decisions.answer, NOT_A_FAULT), sql`${decisions.context}->'fault'->>'key' = ${`no-landing:${projectId}`}`))
+    .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), eq(decisions.answer, NOT_A_FAULT), faultHasKey(decisions.context, `no-landing:${projectId}`)))
     .orderBy(desc(decisions.answeredAt))
     .limit(1);
   return d ? (d.answeredAt ?? d.createdAt) : null;
@@ -552,7 +553,7 @@ export async function lineClearReason(
         .from(reviewHoldWaits)
         .innerJoin(reviewHolds, eq(reviewHolds.id, reviewHoldWaits.holdId))
         .innerJoin(decisions, eq(decisions.id, reviewHoldWaits.blockerDecisionId))
-        .where(and(eq(reviewHolds.status, "open"), eq(decisions.status, "open"), eq(decisions.companyId, c.companyId), sql`${decisions.context}->'fault'->>'kind' = 'shared-check-failure'`, sql`${decisions.context}->'fault'->>'key' = ${c.key}`));
+        .where(and(eq(reviewHolds.status, "open"), eq(decisions.status, "open"), eq(decisions.companyId, c.companyId), faultHasKindAndKey(decisions.context, "shared-check-failure", c.key)));
       if (Number(held?.n ?? 0) > 0) return null;
       const [r] = await db
         .select({ n: sql<number>`count(*)::int` })

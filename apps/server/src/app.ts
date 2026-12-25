@@ -10,7 +10,7 @@ import { z, ZodError } from "zod";
 import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
-import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
+import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessProviders, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, usesGithubCi } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
@@ -65,7 +65,7 @@ import { serverHealthService, type ServerHealth, type ServerHealthDeps } from ".
 import { createPermissionLog } from "./services/permission-log.js";
 import { permissionStore } from "./services/permission-store.js";
 import { selfDeployService } from "./services/self-deploy.js";
-import { releaseWatchService } from "./services/release-watch.js";
+import { buildNtfyRouteReader, releaseWatchService } from "./services/release-watch.js";
 import { deployWaitService } from "./services/deploy-wait.js";
 import { readUpdateChain } from "./services/update-chain.js";
 import { hostFactsService, OWNER_FACTS } from "./services/host-facts.js";
@@ -131,7 +131,7 @@ import { mergeQueueService, runningCheckJobs, endedMergePlaces } from "./service
 import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
-import { mainCiService } from "./services/main-ci.js";
+import { latestDailyInstall, mainCiService } from "./services/main-ci.js";
 import { githubWriteLimiter, projectCapReader, type GithubWriteLimiter } from "./services/github-write-limiter.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
 import { secretScanService } from "./services/secret-scan.js";
@@ -929,6 +929,7 @@ export async function buildApp(opts: AppOptions) {
     permissions: (companyId: string) => permLog.summary(companyId),
     // Synthetic's cached quota, for the CEO's server_status in chat and runs (BOS-239).
     syntheticUsage: (companyId: string) => funding.syntheticUsage(companyId),
+    dailyInstall: (companyId: string) => latestDailyInstall(db, companyId),
     claudeQuota: () => funding.claudeQuotaReports(),
     planShares: () => planShareAccuracy(db, new Date()),
     addons: addonFacts,
@@ -1137,7 +1138,7 @@ export async function buildApp(opts: AppOptions) {
     if (event.type === "run.ended") {
       // A deploy whose run ended without a report is failed, which also ends its secrets.
       // An interrupted run gets a recovery run (R42).
-      void deploysSvc
+      const firstSteps = deploysSvc
         .onRunEnded(event.runId)
         .then(() => (event.interrupted ? recovery.onInterrupted(event.runId) : null))
         .then(async () => {
@@ -1156,7 +1157,15 @@ export async function buildApp(opts: AppOptions) {
         })
         .then(() => limitRequeues.releaseReady())
         // A passing error resumes the run by itself, twice an hour per ticket at most; any other error is a CEO card now (BOS-2357).
-        .then(() => (event.interrupted || !event.error ? null : runErrorRetries.afterRun(event.runId)))
+        .then(() => (event.interrupted || !event.error ? null : runErrorRetries.afterRun(event.runId)));
+      // BOS-4583: any wake steered into this run that never reached the model goes back in the queue once, with its full note.
+      // It runs even when a step above failed, and its own failure stops nothing below; the sweep picks up what is left.
+      const requeued = firstSteps
+        .catch(() => null)
+        .then(() => scheduler.requeueUnreceivedSteeredWakes(event.runId))
+        .catch((err) => app.log.error({ err, companyId: runner.companyId }, "queuing unread steered wakes again failed"));
+      void firstSteps
+        .then(() => requeued)
         // A run that took the owner's message and ended without an answer wakes its agent again (BOS-425).
         .then(() => ownerReplies.afterRunEnded(event.runId))
         .then(() => (event.interrupted ? null : scheduler.afterTicketRun(event.runId)))
@@ -1333,6 +1342,8 @@ export async function buildApp(opts: AppOptions) {
     requeue: (input) => scheduler.wake(input),
     cancelOnRunner: (runnerId, runId) => runners.send(runnerId, { type: "run.cancel", runId }),
     endUnconfirmedCancels: (t) => runsSvc.endUnconfirmedCancels(t),
+    // BOS-4583: wakes steered into a run that ended without its run-ended step settling them.
+    requeueSteered: () => scheduler.requeueLeftSteeredWakes(),
     // The run time limit stops a run through the Stop button's own cancel (BOS-846).
     cancelRun: (runId, reason) => runsSvc.cancel(runId, undefined, reason),
     // BOS-1647: a push that landed but was never recorded is recorded, wherever the ticket sits now.
@@ -1430,6 +1441,9 @@ export async function buildApp(opts: AppOptions) {
       return { busy: company.running, limit: company.limit };
     },
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
+    remindCard: (decisionId, o) => notes.remindCard(decisionId, o),
+    pushReminderSummary: (n) => notes.pushReminderSummary(n),
+    holdUpCard: (decisionId, n) => notes.holdUpCard(decisionId, n),
     hosts: () => hostFacts.hosts(),
     ownerAnswerEmbedder: (companyId) => semantic.ownerAnswerEmbedder(companyId),
     serverHost: () => hostFacts.serverHost(),
@@ -1598,7 +1612,7 @@ export async function buildApp(opts: AppOptions) {
   app.addHook("onClose", async () => githubWrites.close());
   const gitHosts = gitHostService({ fetch: opts.fetch, onCall: (event) => githubCalls.record(event), rateLimit: githubRateLimit, writeLimiter: githubWrites, now: opts.now });
   const gitTokenProbe = gitTokenActionsProbe({ db, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, now: opts.now });
-  const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input) => agentsSvc.hire(companyId, input) });
+  const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input, hireOpts) => agentsSvc.hire(companyId, input, null, hireOpts) });
   const review = reviewService(db, {
     runners,
     work,
@@ -1857,6 +1871,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-4404: "nothing is under way" wakes the ticket's own assignee first; the CEO is woken at most every 30 minutes.
     wakeAssignee: ({ agentId, ticketId, note }) => scheduler.notify(agentId, { reason: PRIORITY_WATCH_REASON, ticketId, priority: 2, note }),
     ceoEveryMs: CEO_EVERY_MS,
+    branchHead: opts.branchHead ?? ((ticketId) => review.head(ticketId)),
     notify: (input) => notes.notify(input),
     now: opts.now,
     log: (m) => app.log.warn(m),
@@ -1976,12 +1991,10 @@ export async function buildApp(opts: AppOptions) {
   // BOS-2663: an install from the published images looks for a newer release at least daily and tells the owner once per version.
   // Without the three BOSSMAN_ values the updater hands each server colour (a source install), the service is off and offers nothing.
   // BOS-4040: also syncs the owner's saved ntfy route to the updater watchman and reports recorded outage incidents to the feed & CEO.
-  const readNtfyRoute = async () => {
-    const ntfy = (await notes.getSettings()).ntfy;
-    if (!ntfy) return null;
-    const token = ntfy.tokenSecretId ? await secretsSvc.reveal(ntfy.tokenSecretId).catch(() => null) : null;
-    return { url: ntfy.url, topic: ntfy.topic, token };
-  };
+  const readNtfyRoute = buildNtfyRouteReader({
+    getSettings: () => notes.getSettings(),
+    revealSecret: (id) => secretsSvc.reveal(id),
+  });
   const releaseWatch = releaseWatchService(db, {
     fetch: opts.fetch,
     now: opts.now,
@@ -2249,9 +2262,12 @@ export async function buildApp(opts: AppOptions) {
         // BOS-3666: a new company starts with a run time limit, so its first runaway run has a stop. The owner can
         // change or clear it on the setup step or in Settings; existing companies keep whatever they had (null = none).
         const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name), maxRunMinutes: DEFAULT_MAX_RUN_MINUTES, ...(body.purpose && purposePicked ? { purpose: body.purpose, purposeToggles: purposePicked.purposeToggles } : {}) }).returning();
+        // BOS-4646: with only one funding source the CEO starts on it, but only if its provider can run the CEO's harness.
+        const sources = await tx.select({ id: fundingSources.id, provider: fundingSources.provider }).from(fundingSources);
+        const singleSourceId = sources.length === 1 && harnessProviders(body.ceo.agentKind).includes(sources[0]!.provider) ? sources[0]!.id : null;
         const [ceo] = await tx
           .insert(agents)
-          .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, instructions: CEO_TEMPLATE.instructions })
+          .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, fundingSourceId: singleSourceId, instructions: CEO_TEMPLATE.instructions })
           .returning();
         // The wiki maintainer starts paused: the owner gives it a model and starts it (R73).
         await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: "claude", paused: true, duty: "wiki" });
@@ -3622,6 +3638,7 @@ export async function buildApp(opts: AppOptions) {
             z.object({ action: z.literal("deliver"), summary: Msg, refs: z.array(z.string().max(500)).max(20).optional() }),
             z.object({ action: z.literal("sign_off"), message: Msg.optional() }),
             z.object({ action: z.literal("request_revision"), message: Msg }),
+            z.object({ action: z.literal("quiet"), quietUntil: z.string().min(1).max(40), message: Msg.optional() }),
           ]),
         )
         .parse(req.body);
@@ -3672,7 +3689,8 @@ export async function buildApp(opts: AppOptions) {
     owner.get("/api/tickets/:id/hold", async (req) => ({ hold: await holdView(db, IdParam.parse(req.params).id) }));
     owner.post("/api/tickets/:id/hold/release", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      const r = await review.releaseHold(id, { name: await ownerName(req) }, { background: true }).catch(reviewErrors(reply));
+      const body = z.object({ reason: z.string().max(2000).optional() }).nullish().parse(req.body ?? undefined);
+      const r = await review.releaseHold(id, { name: await ownerName(req) }, { background: true, reason: body?.reason }).catch(reviewErrors(reply));
       if ((r as { approval?: { outcome?: string } } | undefined)?.approval?.outcome === "landing") reply.code(202);
       return r;
     });

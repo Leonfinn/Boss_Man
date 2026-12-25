@@ -111,14 +111,63 @@ describe("server health", () => {
     expect(h.database.bytes).toBeNull();
   });
 
-  it("warns below 10% or 5 GB free, once a day per company", async () => {
+  it("warns below 10% or 5 GB free, with one open card per company", async () => {
     const low = await setup({ freeGb: 9 }); // 9% of 100 GB
     expect(await low.svc.checkWarnings()).toBe(1);
     expect(await low.svc.checkWarnings()).toBe(0);
     const [d] = await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId));
     expect(d!.question).toMatch(/9\.0 GB free of 100\.0 GB/);
     low.setClock(new Date("2026-11-24T09:00:00Z"));
-    expect(await low.svc.checkWarnings()).toBe(1);
+    expect(await low.svc.checkWarnings()).toBe(0);
+  });
+
+  it("raises again when the disk is fixed and fills up again the same day, and a day after an answer (BOS-4788)", async () => {
+    let freeGb = 9;
+    const at = new Date("2026-11-23T09:00:00Z");
+    const low = await setup({ at });
+    const svc = dataHealthService(low.db, { now: () => clock, statfs: () => disk(freeGb)(), workspacesBytes: async () => null, runnerFolders: async () => [], backupsBytes: async () => null, backupsReport: async () => null });
+    let clock = at;
+    const cards = async () => (await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId))).filter((d) => d.question.startsWith("The server's data disk is running low"));
+    const answer =() => low.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: clock }).where(eq(decisions.status, "open"));
+    expect(await svc.checkWarnings()).toBe(1);
+    await answer();
+    expect(await svc.checkWarnings()).toBe(0);
+    // Hovering just over the 10 GB level is not "fixed".
+    freeGb = 10.5;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 9;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 50;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 9;
+    expect(await svc.checkWarnings()).toBe(1);
+    // Unchanged and answered: quiet for a day, then asked again.
+    await answer();
+    clock = new Date(at.getTime() + DAY - 1);
+    expect(await svc.checkWarnings()).toBe(0);
+    clock = new Date(at.getTime() + DAY);
+    expect(await svc.checkWarnings()).toBe(1);
+    expect(await cards()).toHaveLength(3);
+  });
+
+  it("closes an unpressed disk card once the space is back, so the next shortage is a new card (BOS-4788)", async () => {
+    let freeGb = 9;
+    const low = await setup();
+    const svc = dataHealthService(low.db, { statfs: () => disk(freeGb)(), workspacesBytes: async () => null, runnerFolders: async () => [], backupsBytes: async () => null, backupsReport: async () => null });
+    const cards = async () => (await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId))).filter((d) => d.question.startsWith("The server's data disk is running low"));
+    expect(await svc.checkWarnings()).toBe(1);
+    // Hovering just over the 10 GB level leaves the card open.
+    freeGb = 10.5;
+    await svc.checkWarnings();
+    expect((await cards()).map((d) => d.status)).toEqual(["open"]);
+    freeGb = 50;
+    await svc.checkWarnings();
+    expect((await cards()).map((d) => d.status)).toEqual(["withdrawn"]);
+    freeGb = 1;
+    expect(await svc.checkWarnings()).toBe(1);
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("1.0 GB free");
   });
 
   it("does not warn at 10% or more, and warns on under 5 GB of a small disk", async () => {
@@ -747,5 +796,27 @@ describe("database backup ceiling and disk alert (BOS-4053)", () => {
     const text = await question(off);
     expect(text).toMatch(/Database backups grew 100% in 7 days, from 40\.0 GB to 80\.0 GB/);
     expect(text).not.toMatch(/over the .* limit/);
+  });
+
+  it("does not raise again for a reading that dips just under its limit after an answer (BOS-4788)", async () => {
+    let backupsGb = 36;
+    const s = await setup({ freeGb: 50, backupsReport: async () => makeBackups(backupsGb, 0, 0) });
+    const bytes = (await s.svc.read()).database.bytes!;
+    await s.db.delete(serverSizeReadings);
+    await s.db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 1, diskTotalBytes: 100 * GB });
+    // Sets how much the database and the used disk grew over the last 7 days.
+    const grown = (database: number, diskGb: number) =>
+      s.db.update(serverSizeReadings).set({ dbBytes: Math.floor(bytes / (1 + database)), diskUsedBytes: Math.round((50 - diskGb) * GB) }).where(eq(serverSizeReadings.day, "2026-11-16"));
+    const check = async (database: number, diskGb: number, backups: number) => {
+      backupsGb = backups;
+      await grown(database, diskGb);
+      return s.svc.checkWarnings();
+    };
+    expect(await check(0.6, 6, 36)).toBe(3);
+    await s.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date("2026-11-23T09:00:00Z") });
+    expect(await check(0.47, 4.8, 34)).toBe(0);
+    expect(await check(0.6, 6, 36)).toBe(0);
+    expect(await check(0.2, 1, 10)).toBe(0);
+    expect(await check(0.6, 6, 36)).toBe(3);
   });
 });
