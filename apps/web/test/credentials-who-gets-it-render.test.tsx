@@ -37,15 +37,20 @@ beforeAll(async () => {
   const { cleanup, fireEvent, render, screen } = await import("@testing-library/react");
   const first = render(<Credentials company={company} />);
   const kind = (await screen.findByLabelText("Add")) as HTMLSelectElement;
+  // innerHTML drops a picked option unless it is marked in the markup.
+  const markup = () => {
+    const at = kind.selectedIndex;
+    for (const o of kind.options) o.removeAttribute("selected");
+    kind.options[at]!.setAttribute("selected", "");
+    return first.container.innerHTML;
+  };
   fireEvent.change(kind, { target: { value: String([...kind.options].findIndex((o) => o.textContent === "Other") - 1) } });
-  withNothing = first.container.innerHTML;
+  withNothing = markup();
   fireEvent.click(screen.getByRole("radio", { name: "Only the agents I tick" }));
   fireEvent.click(screen.getByRole("checkbox", { name: /^A very long agent name/ }));
-  withPicked = first.container.innerHTML;
+  withPicked = markup();
   fireEvent.change(kind, { target: { value: String([...kind.options].findIndex((o) => o.textContent === "Git token (GitHub or Gitea)") - 1) } });
-  // innerHTML drops a picked option unless it is marked in the markup.
-  kind.options[kind.selectedIndex]!.setAttribute("selected", "");
-  gitToken = first.container.innerHTML;
+  gitToken = markup();
   cleanup();
   const second = render(<PenpotSettings company={company} />);
   fireEvent.click(await screen.findByRole("button", { name: "Set up Penpot" }));
