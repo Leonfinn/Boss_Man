@@ -547,7 +547,9 @@ export async function buildApp(opts: AppOptions) {
   setOwnerTodoFacts(() => ownerSetupFacts(hostFacts));
   const deviceProfiles = deviceProfilesService(db);
   const ownerPreferences = ownerPreferencesService(db);
-  const selfDeploy = selfDeployService(db, { dir: opts.deployerDir, notify: (n) => notes.notify(n), releaseLog, hosts: () => hostFacts.hosts(), deployerScript: () => hostFacts.deployerScript(), launcherCommit: async () => (launch.enabled ? await hostFacts.launcherImageCommit() : undefined), facts: async () => Object.fromEntries(Object.entries((await hostFacts.sync()).facts).map(([k, f]) => [k, f.value])), log: (m) => app.log.warn(m),
+  // BOS-3850: the merge queue is built further down; the deploy rule reads its line size and held-behind-fix count through this holder.
+  let mergeLineForDeploy: (companyId: string) => Promise<{ count: number; heldByFix: Map<string, number> }> = async () => ({ count: 0, heldByFix: new Map() });
+  const selfDeploy = selfDeployService(db, { dir: opts.deployerDir, notify: (n) => notes.notify(n), releaseLog, hosts: () => hostFacts.hosts(), deployerScript: () => hostFacts.deployerScript(), launcherCommit: async () => (launch.enabled ? await hostFacts.launcherImageCommit() : undefined), facts: async () => Object.fromEntries(Object.entries((await hostFacts.sync()).facts).map(([k, f]) => [k, f.value])), mergeLine: (companyId) => mergeLineForDeploy(companyId), refreshCardNotice: (decisionId) => notes.refreshDecisionCard(decisionId), log: (m) => app.log.warn(m),
     // BOS-1648: the CEO is woken once when Boss Man can't tell whether a runner update is needed.
     wake: (agentId, input) => scheduler.notify(agentId, input),
     // BOS-2609: a failed update opens its own diagnosis ticket.
@@ -1814,6 +1816,12 @@ export async function buildApp(opts: AppOptions) {
     },
     now: opts.now,
   });
+  mergeLineForDeploy = async (companyId) => {
+    const view = await mergeQueue.get(companyId);
+    const line = view.line;
+    const heldByFix = line && line.state === "held_behind_fix" ? new Map(line.fixes.map((f) => [f.ticketId, line.held])) : new Map<string, number>();
+    return { count: view.lineCount, heldByFix };
+  };
   // BOS-1489: the start hold's two counts. Merges: the Merge queue page's own figure. Quick checks: queued jobs that aren't a
   // merge or a full check, through check_jobs_state_queued (state first), counted for the company.
   // BOS-2196: cards that need the owner, the Dashboard's Needs you figure (queueTally().open), only when that limit is on.

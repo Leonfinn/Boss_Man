@@ -834,6 +834,13 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
             </div>
           )}
           {st.more && <p className="muted" style={{ fontSize: 14 }}>{st.more}</p>}
+          {st.deployWaiting && (
+            <div className="upd-deploy-waiting" data-testid="deploy-waiting">
+              <p className="upd-waiting-say" data-testid="deploy-waiting-say">{st.deployWaiting.say}</p>
+              <p className="upd-waiting-why" data-testid="deploy-waiting-why">{st.deployWaiting.why}</p>
+              {st.deployWaiting.asksAgain && <p className="upd-waiting-again" data-testid="deploy-waiting-again">{st.deployWaiting.asksAgain}</p>}
+            </div>
+          )}
           {st.next && <p style={{ fontSize: 14 }} data-testid="update-next">{st.next}</p>}
           {v && <TrialLines trial={v.trial ?? null} wait={v.deployWait ?? null} now={now} queue={v.runnerQueue ?? null} cancelled={v.queueCancelled ?? null} held={v.heldDeploy ?? null} failureHolds={v.failureHolds ?? []} wrapNamesRunner={!!wrap?.wrapTie?.runner} pressBlocked={!!runnersBlocked} runnerUpdate={v.runnerUpdate ?? null} />}
           {st.raw && (

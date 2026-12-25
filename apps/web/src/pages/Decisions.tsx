@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, ASK_A_QUESTION, ATTACH_FIRST, DEPLOY, DEPLOY_AND_RUNNERS, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, LEAVE_FOR_NOW, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, recommendDeploy, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
@@ -123,6 +123,13 @@ const agentOf = (d: Decision) => d.agentName ?? "The agent";
  * The line under an answer button: what pressing it sets off (BOS-1236). Keyed on the option text and the kind
  * of card; an option with no known effect gets none, never a guess. A question's own options are their own effect.
  */
+/** BOS-3850: the second line under a Leave it for now recommendation, from the facts saved on the card. */
+export function asksAgainOf(d: Decision): string | null {
+  if (d.context?.type !== "self_deploy" || !d.context.ruleFacts) return null;
+  const rule = recommendDeploy(d.context.ruleFacts);
+  return rule.action === "leave" ? rule.asksAgain ?? null : null;
+}
+
 export function effectOf(d: Decision, option: string, alwaysWho = "any agent"): string | null {
   const type = d.context?.type;
   const agent = agentOf(d);
@@ -146,6 +153,13 @@ export function effectOf(d: Decision, option: string, alwaysWho = "any agent"): 
     if (option === "Deny") return `The command doesn't run. ${agent} is told and has to find another way or ask again.`;
     const always = d.context?.always?.find((a) => a.label === option);
     if (always?.what) return `Always allow ${alwaysWho} to ${always.what}.`;
+  }
+  if (type === "self_deploy") {
+    if (option === DEPLOY) return "Switches Boss Man to the new version, then starts its 15-minute trial.";
+    if (option === DEPLOY_AND_RUNNERS) return "Switches Boss Man to the new version, starts its 15-minute trial, then updates the runners by themselves.";
+    if (option === APPROVE_HAND_APPLY) return "Gives you the commands to apply it by hand; the 15-minute trial follows.";
+    if (option === APPROVE_HAND_APPLY_AND_RUNNERS) return "Gives you the commands to apply it by hand; after the 15-minute trial the runners update by themselves.";
+    if (option === LEAVE_FOR_NOW) return "Nothing changes now; Boss Man asks again when the rule says it is worth deploying.";
   }
   const help = OPTION_HELP[option];
   if (help && d.evidence) return help.replace(/^[^:]+:\s*/, "").replace(/^./, (c) => c.toUpperCase());
@@ -1818,12 +1832,15 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     // BOS-3849: the reason for the recommended answer, as "Why: …" directly under its button.
                                     const why = rec ? whyUnderRecommended(d, eff.option) : null;
                                     const whyId = `why-${d.id}`;
+                                    // BOS-3850: when Leave it for now is recommended, a second line says when Boss Man asks again.
+                                    const recAgain = rec ? asksAgainOf(d) : null;
+                                    const againId = `again-${d.id}`;
                                     const effect = effects.get(o);
                                     const effectId = `effect-${d.id}-${i}`;
                                     const waitsForNote = noteEmpty && noteFor.includes(o);
                                     // BOS-3906 (WCAG 2.5.3): no aria-label; the spoken name starts with the visible words, then the tag.
                                     const button = (
-                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={[effect ? effectId : waitsForNote ? `note-first-${d.id}` : null, why ? whyId : null].filter(Boolean).join(" ") || undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
+                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={[effect ? effectId : waitsForNote ? `note-first-${d.id}` : null, why ? whyId : null, recAgain ? againId : null].filter(Boolean).join(" ") || undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
                                         {shown}
                                         {rec && !stacked && <> {recTag}</>}
                                       </button>
@@ -1833,11 +1850,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                         {button}
                                         {(effect || rec) && <p className="effect" id={effectId}>{effect}{rec && <> {recTag}</>}</p>}
                                         {why && <p className="rec-why" id={whyId}>{why}</p>}
+                                        {why && recAgain && <p className="rec-again" id={againId}>{recAgain}</p>}
                                       </div>
                                     ) : why ? (
                                       <div className="rec-wrap" key={o}>
                                         {button}
                                         <p className="rec-why" id={whyId}>{why}</p>
+                                        {recAgain && <p className="rec-again" id={againId}>{recAgain}</p>}
                                       </div>
                                     ) : button;
                                   })}

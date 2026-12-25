@@ -268,7 +268,12 @@ p { margin: 0; }
 /* BOS-3849: the "Why: …" line (160 characters at most) directly under the recommended button. Only a card that saved a reason has the wrapper, so every other card is unchanged. */
 .decision .rec-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1 1 100%; min-width: 0; }
 .decision .rec-why { margin: 0; font-size: 14px; line-height: 1.4; color: var(--ink); overflow-wrap: anywhere; max-width: 100%; }
-.decision .actions.stacked .answer .rec-why { grid-column: 1 / -1; }
+.decision .rec-again { margin: 0; font-size: 13px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; max-width: 100%; }
+.decision .actions.stacked .answer .rec-why, .decision .actions.stacked .answer .rec-again { grid-column: 1 / -1; }
+/* BOS-3850: Settings -> Updates waiting line (what is waiting, why, when Boss Man asks again). */
+.upd-deploy-waiting { min-width: 0; max-width: 100%; margin: 4px 0 2px; }
+.upd-deploy-waiting p { margin: 2px 0 0; font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; max-width: 100%; }
+.upd-deploy-waiting .upd-waiting-why, .upd-deploy-waiting .upd-waiting-again { color: var(--muted); }
 .decision .actions.wide .rec-wrap { align-items: stretch; }
 /* A question's own options: full-width rows, left-aligned, long text wrapping inside. */
 .decision .actions.wide { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }

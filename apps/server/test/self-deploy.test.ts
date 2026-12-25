@@ -316,7 +316,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     const [d] = await c.open();
     expect(d!.question).toContain("1 change is ready (including 1 database migration).");
     expect(await c.open()).toHaveLength(1);
-    expect(d).toMatchObject({ tier: "owner", options: ["Deploy", "Not now"], recommendedOption: "Deploy", context: { type: "self_deploy", target: "server", commit: B, fromCommit: A } });
+    expect(d).toMatchObject({ tier: "owner", options: ["Deploy", "Leave it for now"], recommendedOption: "Deploy", context: { type: "self_deploy", target: "server", commit: B, fromCommit: A } });
     expect((d!.context as { update: { total: number; otherCommits: string[] } }).update).toMatchObject({ total: 1, otherCommits: ["Add rate limiting"] });
     expect(await c.notes.syncDecisions()).toBe(1);
     expect((await c.db.select().from(notifications))[0]).toMatchObject({ level: "ask", decisionId: d!.id });
@@ -364,7 +364,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     const [d] = await c.open();
     const ctxd = d!.context as { infra?: boolean; update?: { risks: string[] } };
     expect(ctxd.infra).toBeUndefined();
-    expect(d!.options).toEqual(["Deploy", "Not now"]);
+    expect(d!.options).toEqual(["Deploy", "Leave it for now"]);
     expect(d!.question).toContain("host-deployer.sh and daily-backup.sh");
     expect(d!.question).toContain("as administrator (root) on your server");
     expect(d!.question).toContain("old copy is put back");
@@ -657,7 +657,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(d!.question).not.toContain("merge gate");
     expect(d!.question).not.toContain("separate approval after this");
     expect(d!.question).not.toContain("Boss Man raises that card after the trial");
-    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Leave it for now"]);
   });
 
   it("says nothing about the runners on a server card whose update leaves runner code alone", async () => {
@@ -712,7 +712,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.available({ infraPaths: ["docker-compose.yml"], paths: ["docker-compose.yml"], ...LAYOUT });
     await c.selfDeploy.sync();
     const [d] = await c.open();
-    expect(d).toMatchObject({ options: ["Approve", "Not now"], context: { infra: true } });
+    expect(d).toMatchObject({ options: ["Approve", "Leave it for now"], context: { infra: true } });
     // BOS-3074 / BOS-3980: a plain question first, then what Approve does; the reason it is by hand is said once, on the web card.
     expect(d!.question.split("\n\n")[0]).toBe("Apply this update on the machine that runs Boss Man?");
     expect(d!.question).toContain("Pressing Approve doesn't change anything yet");
@@ -845,7 +845,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       await c.available({ infraPaths: [], paths: ["scripts/make-app-icons.mjs", "apps/web/public/icon.png"] });
       await c.selfDeploy.sync();
       const [d] = await c.open();
-      expect(d!.options).toEqual(["Deploy", "Not now"]);
+      expect(d!.options).toEqual(["Deploy", "Leave it for now"]);
       expect((d!.context as { infra?: boolean }).infra).toBeUndefined();
     });
 
@@ -1014,7 +1014,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.available();
     await c.selfDeploy.sync();
     const [d] = await c.open();
-    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Not now" });
+    await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Leave it for now" });
     await c.selfDeploy.sync();
     expect(await c.open()).toHaveLength(0);
     const r = await c.req("POST", "/api/self-deploy/deploy-latest");
@@ -2087,7 +2087,7 @@ describe("a deploy card carrying the fix for a live problem (BOS-639)", () => {
     expect(urgentOf(d!)).toEqual({ heading: HEADING, fixes: [{ ticketId: s.fix.id, ref: "BOS-410", symptom: "server freezes as memory climbs." }] });
     // Boss Man still never deploys by itself: the owner approves.
     expect(await readdir(path.join(c.dir, "inbox"))).toEqual([]);
-    expect(d!.options).toEqual(["Deploy", "Not now"]);
+    expect(d!.options).toEqual(["Deploy", "Leave it for now"]);
 
     const newer = await s.newer();
     await c.notes.syncDecisions();
@@ -2287,7 +2287,7 @@ describe("after a failed update the next card is held while it is diagnosed (BOS
     // Deploy latest (the owner's own press) still gets a card, but it never recommends Deploy.
     const r = (await c.selfDeploy.deployLatest()) as { decisionId: string };
     const [held] = await c.db.select().from(decisions).where(eq(decisions.id, r.decisionId));
-    expect(held!.recommendedOption).toBe("Not now");
+    expect(held!.recommendedOption).toBe("Leave it for now");
     // BOS-2609: no project to open a diagnosis ticket in here, so the card says nobody is assigned, never "being looked into".
     expect(held!.question).toMatch(/^Held: the last server update \(to bbbbbbbb\) failed at [^.]*\. The CEO was alerted: raised at \d\d:\d\d UTC, nobody has picked it up yet\./);
     expect(held!.question).not.toContain("being looked into");
@@ -2350,10 +2350,10 @@ describe("after a failed update the next card is held while it is diagnosed (BOS
     await c.available();
     await c.selfDeploy.sync();
     expect(await serverCards(c)).toHaveLength(0);
-    // The owner's own press for that very version: Not now recommended, with the reason.
+    // The owner's own press for that very version: Leave it for now recommended, with the reason.
     const r = (await c.selfDeploy.deployLatest()) as { decisionId: string };
     const [same] = await c.db.select().from(decisions).where(eq(decisions.id, r.decisionId));
-    expect(same!.recommendedOption).toBe("Not now");
+    expect(same!.recommendedOption).toBe("Leave it for now");
     expect(same!.question).toContain("it should not be tried again. Dougal: This version has a broken migration");
     // The fix merges: main moves on, and the newer version is offered with Deploy recommended.
     await c.available({ tip: C, commits: [{ sha: C, subject: "Fix the migration" }, { sha: B, subject: "Add rate limiting" }] });
@@ -2372,9 +2372,10 @@ describe("after a failed update the next card is held while it is diagnosed (BOS
     await c.selfDeploy.sync();
     const cards = await serverCards(c);
     expect(cards).toHaveLength(1);
-    expect(cards[0]!.recommendedOption).toBe("Not now");
+    expect(cards[0]!.recommendedOption).toBe("Leave it for now");
     expect(cards[0]!.question).toMatch(/^The last server update \(to bbbbbbbb\) failed at .*\. Nobody has confirmed the cause yet, so trying again may fail the same way: wait until we tell you a retry is safe\./);
-    // BOS-3079: the card's own option stays "Not now" (a button on that card); its words never point the owner at one on Settings.
+    // BOS-3079: the card's own option stays "Leave it for now" (a button on that card); its words never point the owner at one on Settings.
+    expect(cards[0]!.question).not.toContain("Leave it for now is recommended");
     expect(cards[0]!.question).not.toContain("Not now is recommended");
     expect(await currentHold(c.db, "server_deploy")).toMatchObject({ releasedBy: "timeout", outcome: "unknown" });
     // A note joins a wake still waiting (the failure's own wake here), so count the notes, not the rows.
@@ -3186,6 +3187,13 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       launcherReport.commit = "";
       const c = (ctx = await setup({ launcher: withLauncher }));
       const [co] = await c.db.select().from(companies).limit(1);
+      // Record Boss Man's own merges A..B with no runner change, so the runner rule can tell the runner needs no rebuild
+      // for this by-hand update (as in real use, where merges are recorded).
+      const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+      await c.db.insert(tickets).values([
+        { companyId: co!.id, projectId: p!.id, title: "Before", number: 4501, mergeCommit: A, mergedAt: new Date("2026-11-02T10:00:00Z"), touchesRunner: false },
+        { companyId: co!.id, projectId: p!.id, title: "This update", number: 4502, mergeCommit: B, mergedAt: new Date("2026-11-02T11:00:00Z"), touchesRunner: false },
+      ]);
       await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: A });
       await deployer(c, NEW, LAUNCHER_HAND);
       await c.selfDeploy.sync();
@@ -3690,7 +3698,7 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(new Date("2026-10-20T12:00:10Z"));
       const { c, card } = await handCard();
-      expect(card.options).toEqual(["Approve", COMBINED, "Not now"]);
+      expect(card.options).toEqual([COMBINED, "Approve", "Leave it for now"]);
       expect((await c.req("POST", `/api/decisions/${card.id}/answer`, { answer })).statusCode).toBe(200);
       const [todo] = (await c.todos()).filter((d) => (d.context as { target?: string }).target === "server");
       return { c, todo: todo! };
@@ -4430,7 +4438,7 @@ describe("one rule decides the runner update on the Deploy card (BOS-3720)", () 
     await c.available({ deployed: A, tip: B, runnerChanged: false });
     await c.selfDeploy.sync();
     const [d] = await c.open();
-    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Leave it for now"]);
     expect(d!.recommendedOption).toBe("Deploy, then update runners after the trial");
     expect(d!.question).toContain('Choose "Deploy, then update runners after the trial"');
     expect((d!.context as { runnerChanged?: boolean }).runnerChanged).toBe(true);
@@ -4443,7 +4451,7 @@ describe("one rule decides the runner update on the Deploy card (BOS-3720)", () 
     await c.available({ deployed: A, tip: B, runnerChanged: true });
     await c.selfDeploy.sync();
     const [d] = await c.open();
-    expect(d!.options).toEqual(["Deploy", "Not now"]);
+    expect(d!.options).toEqual(["Deploy", "Leave it for now"]);
     expect(d!.recommendedOption).toBe("Deploy");
     expect(d!.question).toContain("Runners don't need updating for this one.");
     expect(d!.question).not.toContain("After this,");
@@ -4458,7 +4466,7 @@ describe("one rule decides the runner update on the Deploy card (BOS-3720)", () 
     await c.available({ deployed: A, tip: B, runnerChanged: false });
     await c.selfDeploy.sync();
     const [d] = await c.open();
-    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Leave it for now"]);
     expect(d!.recommendedOption).toBe("Deploy, then update runners after the trial");
   });
 
@@ -4473,7 +4481,7 @@ describe("one rule decides the runner update on the Deploy card (BOS-3720)", () 
     await c.selfDeploy.sync();
     const [d] = await c.open();
     const o = await c.selfDeploy.overview();
-    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Leave it for now"]);
     expect(o.runnerUpdate).toMatchObject({ state: "needed" });
     expect(o.runnerUpdate!.words).toContain("will run"); // for a pending version, not "runs"
   });
@@ -4485,7 +4493,7 @@ describe("one rule decides the runner update on the Deploy card (BOS-3720)", () 
     await c.selfDeploy.sync();
     const [d] = await c.open();
     const o = await c.selfDeploy.overview();
-    expect(d!.options).toEqual(["Deploy", "Not now"]);
+    expect(d!.options).toEqual(["Deploy", "Leave it for now"]);
     expect(d!.question).toContain("Runners don't need updating for this one.");
     expect(o.runnerUpdate).toMatchObject({ state: "not_needed" });
   });
@@ -4523,7 +4531,7 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     await c.available({ runnerChanged: true });
     await c.selfDeploy.sync();
     const [d] = await c.open();
-    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Leave it for now"]);
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy, then update runners after the trial" })).statusCode).toBe(200);
     expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "server", commit: B });
     await rm(inbox(c));
@@ -5034,5 +5042,122 @@ describe("phone card before a hand card (BOS-2901)", () => {
       await c.selfDeploy.sync();
       expect(c.made.length).toBeGreaterThan(0);
     });
+  });
+});
+
+describe("the deploy rule on server deploy cards and Settings (BOS-3850)", () => {
+  const serviceWithLine = (c: Awaited<ReturnType<typeof setup>>, line: () => number) =>
+    selfDeployService(c.db, { dir: c.dir, notify: async () => ({}), mergeLine: async () => ({ count: line(), heldByFix: new Map<string, number>() }), log: () => {} });
+
+  it("a busy line with nothing urgent raises no card, and Settings says what is waiting; a quiet line raises Deploy with the Why and saved facts", async () => {
+    let line = 4;
+    const c = (ctx = await setup());
+    const svc = serviceWithLine(c, () => line);
+    await c.available();
+    await svc.sync();
+    expect(await c.open()).toHaveLength(0);
+    const busy = await svc.overview();
+    expect(busy.deployRule).toMatchObject({ action: "leave", button: "Leave it for now", changeCount: 1 });
+    expect(busy.deployRule!.why).toContain("Nothing in it is urgent (1 change) and 4 are in the merge line");
+    expect(busy.deployRule!.asksAgain).toMatch(/^Boss Man asks again when 3 or fewer are in the merge line, at once when an urgent fix merges, or by \d\d:\d\d at the latest\.$/);
+
+    line = 3;
+    await c.available();
+    await svc.sync();
+    const [d] = await c.open();
+    expect(d).toMatchObject({
+      options: ["Deploy", "Leave it for now"],
+      recommendedOption: "Deploy",
+      recommendedWhy: "The merge line is quiet (3 in it), so this is the cheapest moment. 1 change goes live.",
+    });
+    expect((d!.context as { ruleFacts?: { mergeLineCount?: number; changeCount?: number } }).ruleFacts).toMatchObject({ mergeLineCount: 3, changeCount: 1 });
+    const quiet = await svc.overview();
+    expect(quiet.deployRule).toMatchObject({ action: "deploy", button: "Deploy", changeCount: 1, asksAgain: null });
+  });
+
+  it("refreshes an open card on each pass: 4 and 5 keep Deploy, 6 flips to Leave; Leave is remembered until the line is quiet again", async () => {
+    let line = 3;
+    const c = (ctx = await setup());
+    const svc = serviceWithLine(c, () => line);
+    await c.available();
+    await svc.sync();
+    expect((await c.open())[0]!.recommendedOption).toBe("Deploy");
+
+    line = 4;
+    await svc.syncPass(await svc.status(), await svc.available());
+    let card = (await c.open())[0]!;
+    expect(card.recommendedOption).toBe("Deploy");
+    expect(card.recommendedWhy).toContain("still quiet enough (4 in it)");
+    expect((card.context as { ruleFacts?: { wasDeploying?: boolean } }).ruleFacts?.wasDeploying).toBe(true);
+
+    line = 5;
+    await svc.syncPass(await svc.status(), await svc.available());
+    card = (await c.open())[0]!;
+    expect(card.recommendedOption).toBe("Deploy");
+    expect(card.recommendedWhy).toContain("still quiet enough (5 in it)");
+
+    line = 6;
+    await svc.syncPass(await svc.status(), await svc.available());
+    card = (await c.open())[0]!;
+    expect(card.recommendedOption).toBe("Leave it for now");
+    expect(card.recommendedWhy).toContain("Nothing in it is urgent (1 change) and 6 are in the merge line");
+    expect((await svc.overview()).deployRule).toMatchObject({ action: "leave", button: "Leave it for now" });
+    expect((await svc.overview()).deployRule!.asksAgain).toMatch(/^Boss Man asks again when 3 or fewer are in the merge line/);
+
+    await svc.press(card.context as Parameters<typeof svc.press>[0], card.id, "Leave it for now");
+    const memory = async () => (await c.db.select().from(settings).where(eq(settings.key, "self_deploy_leave_for_now")))[0]?.value;
+    expect(await memory()).toMatchObject({ mergeLineCount: 6 });
+    await c.db.update(decisions).set({ status: "answered", answer: "Leave it for now", dedupeKey: null, answeredAt: new Date() }).where(eq(decisions.id, card.id));
+
+    // A new merge lands on main while 4 are still waiting: still Leave, so no card and the memory stays.
+    await c.available({ tip: C, commits: [{ sha: B, subject: "Add rate limiting" }, { sha: C, subject: "Add caching" }] });
+    line = 4;
+    await svc.sync();
+    expect(await c.open()).toHaveLength(0);
+    expect(await memory()).toMatchObject({ mergeLineCount: 6 });
+
+    // The line drops to 3: the next (forced) pass asks again, and the memory clears.
+    line = 3;
+    await svc.syncPass(await svc.status(), await svc.available());
+    const [again] = await c.open();
+    expect(again).toBeTruthy();
+    expect((again!.context as { commit?: string }).commit).toBe(C);
+    expect(again!.recommendedOption).toBe("Deploy");
+    expect(await memory()).toBeUndefined();
+  });
+
+  it("raises no card when the range changes no deployable code", async () => {
+    const c = (ctx = await setup());
+    const svc = serviceWithLine(c, () => 0);
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const [t] = await c.db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: p!.id, title: "Docs only", number: 3852, mergeCommit: B, mergedAt: new Date(), deploysNothing: true })
+      .returning();
+    await c.available({ commits: [{ sha: B, subject: `Merge "Docs only" (${t!.id})` }], paths: ["docs/guide.md"] });
+    await svc.sync();
+    expect(await c.open()).toHaveLength(0);
+  });
+
+  it("raises Deploy on a busy line when a live fix is in range, and the Why names it", async () => {
+    const c = (ctx = await setup());
+    const svc = serviceWithLine(c, () => 5);
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const [t] = await c.db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: p!.id, title: "Fix the freeze", number: 3851, mergeCommit: B, mergedAt: new Date(), fixesLive: "server freezes as memory climbs" })
+      .returning();
+    await c.available({ commits: [{ sha: B, subject: `Merge "Fix the freeze" (${t!.id})` }], paths: ["apps/server/src/x.ts"] });
+    await svc.sync();
+    const [d] = await c.open();
+    expect(d).toMatchObject({ options: ["Deploy", "Leave it for now"], recommendedOption: "Deploy" });
+    expect(d!.recommendedWhy).toContain("It holds the fix for 'server freezes as memory climbs' (BOS-3851)");
+    expect(d!.recommendedWhy).toContain("5 in the merge line wait");
+    expect((d!.context as { ruleFacts?: { liveFixes?: { symptom: string }[] } }).ruleFacts?.liveFixes?.[0]?.symptom).toBe("server freezes as memory climbs");
+    expect((await svc.overview()).deployRule).toMatchObject({ action: "deploy", button: "Deploy", asksAgain: null });
   });
 });
