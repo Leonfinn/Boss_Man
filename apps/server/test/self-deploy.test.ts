@@ -2976,6 +2976,25 @@ describe("an approval when main moves on before the host runs it (BOS-753)", () 
       expect((await c.db.select().from(decisions).where(eq(decisions.dedupeKey, "self-deploy:deployer-script"))).length).toBe(0);
     });
 
+    it("raises a new card when the script falls behind again after its card was answered (BOS-4788)", async () => {
+      const c = (ctx = await setup());
+      await report(c, { scriptSha: OLD, repoSha: NEW });
+      await c.selfDeploy.sync();
+      await ago(c, 20 * 60_000);
+      await c.selfDeploy.sync();
+      const [first] = await cards(c);
+      expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: (first!.options as string[])[0]! })).statusCode).toBe(200);
+      await report(c, { scriptSha: NEW, repoSha: NEW });
+      await c.selfDeploy.sync();
+      await report(c, { scriptSha: OLD, repoSha: NEW });
+      await c.selfDeploy.sync();
+      await ago(c, 20 * 60_000);
+      await c.selfDeploy.sync();
+      const again = await cards(c);
+      expect(again).toHaveLength(1);
+      expect(again[0]!.id).not.toBe(first!.id);
+    });
+
     // BOS-2684: the host script going live wakes the tickets that watch for it, once each, and nobody else.
     it("wakes the host_script_live watchers when the script catches up, once, and not for other triggers", async () => {
       const c = (ctx = await setup());
@@ -3437,6 +3456,8 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
       const { c } = await pinnedByHand();
       const [card] = await finish(c);
       expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Done, it's applied" })).statusCode).toBe(200);
+      // Older than the usual day's quiet: once per checkout commit means once (BOS-4788).
+      await c.db.update(decisions).set({ answeredAt: new Date(Date.now() - 30 * 86_400_000) }).where(eq(decisions.id, card!.id));
       await c.available({ deployed: B, tip: B, commits: [], paths: [], ...LAYOUT });
       await c.selfDeploy.sync();
       expect(await finish(c)).toHaveLength(0);
@@ -4924,6 +4945,17 @@ describe("phone card before a hand card (BOS-2901)", () => {
       const [closed] = await c.db.select().from(decisions).where(eq(decisions.id, openCards[0]!.id));
       expect(closed!.status).toBe("answered");
       expect(closed!.answer).toContain("outside alert channel is now active");
+
+      // BOS-4788: the channel goes away again, the owner answers Done, and it works and then goes away once more.
+      const channel = async (alertChannel: string, minute: string) => {
+        await c.outbox("watch.json", { version: 1, checkedAt: `2026-06-15T03:${minute}:00Z`, state: "healthy", consecutiveFails: 0, alertChannel, heartbeatConfigured: false, downSince: null, pausedUntil: null, lastIncident: null });
+        await c.selfDeploy.sync();
+        return (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel");
+      };
+      const [second] = await channel("none", "02");
+      expect((await c.req("POST", `/api/decisions/${second!.id}/answer`, { answer: "Done, it's applied" })).statusCode).toBe(200);
+      await channel("ntfy_local", "03");
+      expect(await channel("none", "04")).toHaveLength(1);
     });
 
     it("holds the watch-alert-channel card when the card check refuses its steps", async () => {

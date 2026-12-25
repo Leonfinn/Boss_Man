@@ -88,6 +88,7 @@ import type { Db } from "../db/client.js";
 import type { SecondOpinionCard, SecondOpinionResult } from "./second-opinion.js";
 import { actVerdict, createActCap } from "./act.js";
 import { record, record as recordActivity } from "./activity.js";
+import { releaseAnsweredKey, releaseClearedKey, type Repeat } from "./card-keys.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { REVIEW_REASON } from "./review-kinds.js";
 import { signoffFacts, type SignoffFacts } from "./signoff-facts.js";
@@ -728,7 +729,7 @@ export function ceoFirstMergeNote(title: string, cardId: string, what: string) {
  */
 export async function raiseOwnerTodo(
   db: Db,
-  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean; launcher?: boolean }; /** BOS-2887: queue the runner update once the host runs this to-do's commit. */ thenRunners?: boolean },
+  t: { companyId: string; question: string; key: string; steps: string[]; check?: string; rollback?: string; ofDecisionId: string; raisedByAgentId?: string | null; target?: "server" | "runner"; commit?: string; fromCommit?: string; deployId?: string; update?: DeployUpdate; doAfter?: OrderLink[]; /** Offer "Quiet the machine first" (a hand-applied server update, BOS-420). */ quietFirst?: boolean; /** An extra answer that closes the card for good (the CI-identity card's "Keep the emails"); "A step failed" never does. */ extraOption?: string; /** BOS-2336: host facts for the step check; absent = the provider app.ts wires (setOwnerTodoFacts). */ facts?: OwnerSetupFacts; /** BOS-2783: a by-hand update's remaining steps card. */ handLeft?: { deployer: boolean; runner: boolean; launcher?: boolean }; /** BOS-2887: queue the runner update once the host runs this to-do's commit. */ thenRunners?: boolean; /** BOS-4788: "once" for a card that must never come back for this key. */ repeat?: Repeat },
 ) {
   // BOS-2336: Boss Man's own cards pass the same step checks as an agent's card and a ticket's setup (R19, R19b, R19c,
   // the host fences). A refused step list never reaches the owner: the CEO gets a card with the findings instead.
@@ -739,6 +740,7 @@ export async function raiseOwnerTodo(
   const options = [...(t.quietFirst ? [QUIET_FIRST] : []), TODO_DONE, ...(t.extraOption ? [t.extraOption] : []), ...(sendsToSite ? [SCREEN_DIFFERENT_OPTION] : []), TODO_FAILED];
   const steps = await vetOwnerTodoSteps(db, { companyId: t.companyId, key: t.key, question: t.question, steps: t.steps, options, facts });
   if (!steps) return null;
+  await releaseAnsweredKey(db, t.key, t.repeat, new Date(), t.extraOption);
   const [row] = await db
     .insert(decisions)
     .values({
@@ -783,6 +785,7 @@ export async function raiseHandApplyTodo(db: Db, d: { id: string; companyId: str
     companyId: d.companyId,
     question: `Next step: run the update${ctx.commit ? ` (${ctx.commit.slice(0, 8)})` : ""} on the machine that runs Boss Man. You approved it, but nothing has run yet. Do the numbered steps below in order, then answer "${TODO_DONE}". If the machine is busy, answer "${QUIET_FIRST}" first: Boss Man waits until it is quiet enough, and shows you when.${thenRunners ? " Once the server runs it, Boss Man updates the runners (and the launcher) by itself after the trial; you don't need to press Build and update runners." : ""}`,
     key: `${HAND_APPLY_KEY}${ctx.commit}`,
+    repeat: "once",
     steps: steps.length ? steps : ["Apply the approved change by hand on the server that runs Boss Man."],
     ...(thenRunners ? { thenRunners: true } : {}),
     check: ctx.check,
@@ -957,6 +960,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
   // BOS-1650: every step was a `[when <fact>]` step whose fact is false, so there is nothing for the owner to do.
   // No card; the ticket says why. (The pass runs again at the next go-live, which settles the facts afresh.)
   if (!check.steps.length && check.dropped.length) {
+    await closeSetupFix(db, t.tickets, "Nothing left in the setup steps for the owner to do.");
     await record(db, { companyId: t.companyId, ticketId: first.ticketId, kind: "decision_raised", summary: `No setup card for "${first.title}": Boss Man checked its record at go-live and ${[...new Set(check.dropped.map((d) => d.fact))].map((f) => `"${f}" is not true`).join(", ")}, so there is nothing for the owner to do.`, at: new Date() });
     return null;
   }
@@ -987,7 +991,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
     .returning({ id: decisions.id, companyId: decisions.companyId });
   if (!row) return null;
   // The steps went out, so a CEO card about them is done with (DR-052).
-  for (const x of t.tickets) await clearOwnerTodo(db, ownerSetupFixKey(x.ticketId), `The fixed setup steps went to the owner.`);
+  await closeSetupFix(db, t.tickets, `The fixed setup steps went to the owner.`);
   await record(db, {
     companyId: row.companyId,
     ticketId: first.ticketId,
@@ -1000,6 +1004,13 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
 
 /** The dedupe key for the CEO's card about a live ticket whose setup steps failed the card check (DR-052). */
 export const ownerSetupFixKey = (ticketId: string) => `owner-setup-fix:${ticketId}`;
+
+async function closeSetupFix(db: Db, covered: { ticketId: string }[], why: string) {
+  for (const x of covered) {
+    await clearOwnerTodo(db, ownerSetupFixKey(x.ticketId), why);
+    await releaseClearedKey(db, ownerSetupFixKey(x.ticketId));
+  }
+}
 export const OWNER_SETUP_FIX_PREFIX = "owner-setup-fix:";
 
 /**
@@ -1013,6 +1024,7 @@ async function raiseOwnerSetupFix(db: Db, t: { companyId: string; tickets: { tic
   const nums = await db.select({ id: tickets.id, number: tickets.number }).from(tickets).where(inArray(tickets.id, t.tickets.map((x) => x.ticketId)));
   const refOf = (x: { ticketId: string; title: string }) => ticketRef(co?.prefix, nums.find((n) => n.id === x.ticketId)?.number) ?? `"${x.title}"`;
   const names = t.tickets.map(refOf).join(", ");
+  await releaseAnsweredKey(db, ownerSetupFixKey(first.ticketId));
   const [row] = await db
     .insert(decisions)
     .values({
@@ -4233,13 +4245,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const close = async (h: typeof db) => {
       const [row] = await h
         .update(decisions)
-        // A stale-blocker row frees its key so the blocker can be flagged again if it stalls again; so does a
-        // loop alert (alert-ladder.ts), whose key only stops a repeat while it is open.
+        // A stale-blocker row frees its key so the blocker can be flagged again if it stalls again. Every other
+        // key is let go by the next raise, after the quiet period (card-keys.ts).
         .set({
           status: "answered",
           answer,
           answeredAt: now(),
-          ...(ctx.type === "stale_blocker" || ctx.type === "check_stuck" || ctx.type === "review_stall" || d.dedupeKey?.startsWith("alert:") ? { dedupeKey: null } : {}),
+          ...(ctx.type === "stale_blocker" || ctx.type === "check_stuck" || ctx.type === "review_stall" ? { dedupeKey: null } : {}),
           ...(extra.handled
             ? { context: mergeContext({ advice: { ...adviceOf(d.context), state: "handled", ...extra.handled }, ...(ownerNote ? { answerNote: ownerNote } : {}) }) }
             : settled

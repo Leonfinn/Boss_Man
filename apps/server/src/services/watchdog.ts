@@ -892,7 +892,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         for (const h of group.wakes) await recordMove({ companyId: c.id, kind: "record_quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, window: group.window, account: source?.name ?? null }, summary: `Record only: would have told the CEO. ${summary}` });
         continue;
       }
-      await deps.alertCeo({
+      // No card (an answered one is still in its quiet period): no "Told the CEO", so a later pass asks again.
+      const card = await deps.alertCeo({
         companyId: c.id,
         kind: "quota_held",
         from: "ceo",
@@ -902,7 +903,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         about: group.wakes.map((h) => h.wake.agentId),
         cause: { ...(source ? { account: { fundingSourceId: source.id, name: source.name, window: group.window, resetsAt: resets ? resets.toISOString() : null } } : {}), agents: group.wakes.map((h) => h.wake.agentId) },
       });
-      for (const h of group.wakes) {
+      for (const h of card ? group.wakes : []) {
         await log({ companyId: c.id, kind: "quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, window: group.window, account: source?.name ?? null, anotherAccountHasRoom: roomOn }, summary: `Told the CEO: ${line(h)}`, undoable: false });
       }
     }
@@ -914,7 +915,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         await recordMove({ companyId: c.id, kind: "record_quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id }, summary: `Record only: would have told the CEO. ${summary}` });
         continue;
       }
-      await deps.alertCeo({
+      const card = await deps.alertCeo({
         companyId: c.id,
         kind: "quota_held",
         from: "ceo",
@@ -925,7 +926,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         dedupeKey: `quota-held:${h.wake.id}`,
         cause: { agents: [h.wake.agentId] },
       });
-      await log({ companyId: c.id, kind: "quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, account: null, anotherAccountHasRoom: roomOn }, summary: `Told the CEO: ${summary}`, undoable: false });
+      if (card) await log({ companyId: c.id, kind: "quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, account: null, anotherAccountHasRoom: roomOn }, summary: `Told the CEO: ${summary}`, undoable: false });
     }
   }
 
@@ -1049,7 +1050,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     }
     const boss = await ceo(c.id);
     if (!boss || boss.paused) return;
-    await deps.alertCeo({
+    const card = await deps.alertCeo({
       companyId: c.id,
       kind: "spare_capacity",
       from: "ceo",
@@ -1058,8 +1059,9 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       about: [],
       dedupeKey: `spare-capacity:${c.id}`,
     });
-    await db.update(companies).set({ watchdogSpareAt: since ?? t, watchdogSpareAlertedAt: t }).where(eq(companies.id, c.id));
-    await log({ companyId: c.id, kind: "spare_capacity_alert", targetAgentId: boss.id, reason: `spare capacity (${busy}/${limit} busy)`, after: { busy, limit, idle: b.idle.length }, summary: `Told ${boss.name} there is spare capacity: ${summary}`, undoable: false });
+    // No card (the last one was answered under an hour ago): not told yet, so a later pass asks again.
+    await db.update(companies).set({ watchdogSpareAt: since ?? t, ...(card ? { watchdogSpareAlertedAt: t } : {}) }).where(eq(companies.id, c.id));
+    if (card) await log({ companyId: c.id, kind: "spare_capacity_alert", targetAgentId: boss.id, reason: `spare capacity (${busy}/${limit} busy)`, after: { busy, limit, idle: b.idle.length }, summary: `Told ${boss.name} there is spare capacity: ${summary}`, undoable: false });
   }
 
   async function sweepCompany(c: typeof companies.$inferSelect) {

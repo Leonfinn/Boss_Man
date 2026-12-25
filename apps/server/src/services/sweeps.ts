@@ -781,7 +781,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     // No `cause`, so the ladder doesn't fold it into its generic "N runs" heading: this card keeps its own
     // list of agents and tickets in the question, added to below under the same dedupe key.
     // No `about` or ticket: it lists several agents, and an agent it is about (the CEO itself) would be skipped as a rung.
-    const raised = await opts.alert({ companyId, kind: "runner_boot", question: question([entry]), from: "ceo", dedupeKey, context: { neverStarted: [entry] } });
+    // repeat 0: each call is a new failed run, so an answered card never holds the next one back.
+    const raised = await opts.alert({ companyId, kind: "runner_boot", question: question([entry]), from: "ceo", dedupeKey, context: { neverStarted: [entry] }, repeat: 0 });
     if (raised) return;
     const [open] = await db.select().from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open")));
     if (!open) return;
@@ -1539,7 +1540,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     const result = { released: 0, parked: 0 };
     if (!opts.releaseUnblocked) return result;
     const rows = await db
-      .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, stateNote: tickets.stateNote, blockedUntil: tickets.blockedUntil })
+      .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, stateNote: tickets.stateNote, blockedUntil: tickets.blockedUntil, state: tickets.systemState, assignee: tickets.assigneeAgentId })
       .from(tickets)
       .innerJoin(companies, eq(companies.id, tickets.companyId))
       // watching: no (DR-080): a watch leaves by its own end sweep, never by a waits-on release.
@@ -1549,7 +1550,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         // BOS-4632: a build's own check that is still open holds nothing (notOwnCheck), but it has not finished either, so it frees nothing.
         sql`(select max(greatest(b.state_changed_at, case when td.until = 'merged' and b.merge_commit is not null then b.last_activity_at end)) from ticket_dependencies td join tickets b on b.id = td.blocker_ticket_id where td.blocked_ticket_id = ${tickets.id} and (b.system_state = 'done' or b.checks_ticket_id is distinct from td.blocked_ticket_id)) >${tickets.stateChangedAt}`));
     const byCompany = new Map<string, string[]>();
-    for (const { id, title, companyId, stateNote, blockedUntil } of rows) {
+    for (const { id, title, companyId, stateNote, blockedUntil, state, assignee } of rows) {
       if (await isBlocked(id)) continue;
       // The release returns true for a parked ticket it told the assignee about (BOS-742): it counted, but it did not start.
       const parked = parkedOnPurpose({ stateNote, blockedUntil }, now());
@@ -1558,6 +1559,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         result.parked++;
         continue;
       }
+      // An unassigned backlog ticket only gets its own card (or a watch): nothing was started.
+      if (!assignee && state === "backlog") continue;
       result.released++;
       byCompany.set(companyId, [...(byCompany.get(companyId) ?? []), title]);
     }

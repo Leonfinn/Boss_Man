@@ -29,6 +29,7 @@ import { checkGate } from "./check-gate.js";
 import { checkQueue } from "./check-queue.js";
 import { scanListReader, type ScanListWarning } from "./scan-list.js";
 import { record } from "./activity.js";
+import { releaseAnsweredKey } from "./card-keys.js";
 import { wakeWatchers, type WatchNotify } from "./watch-triggers.js";
 import { leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
 import { priorityGroup } from "./priority-group.js";
@@ -373,6 +374,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     await lineEvent(db, t, { event: "hold_started", hold: "carried", carried: carried.map((c) => ({ ticketId: c.ticketId, title: c.title })) });
     const policy = await effectivePolicy(db, t);
     if (carried.some((c) => ruleFor(policy, c.risk).ownerSignoff)) {
+      const key = `carried:${t.id}:${carried.map((c) => c.ticketId).sort().join(",")}`;
+      await releaseAnsweredKey(db, key);
       const [d] = await db
         .insert(decisions)
         .values({
@@ -383,7 +386,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
           recommendedOption: "Got it",
           raisedByAgentId: o.reviewerAgentId,
           tier: "owner",
-          dedupeKey: `carried:${t.id}:${carried.map((c) => c.ticketId).sort().join(",")}`,
+          dedupeKey: key,
           context: { type: "carried", ticketId: t.id, carried: carried.map((c) => c.ticketId), risk: theirRisk },
         })
         .onConflictDoNothing()

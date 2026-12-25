@@ -21,13 +21,14 @@ import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisi
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
+import { releaseAnsweredKey, releaseClearedKey, REPEAT_AFTER_MS } from "./card-keys.js";
 import { droppedCardWakeSummary, settledCardView, settledCardWake } from "./settled-card-wakes.js";
 import { AFTER_MERGE_REASON, coveredAfterMergeWake } from "./after-merge-wake.js";
 import { WATCH_TRIGGER_REASON } from "./watch-triggers.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { STARTED_ON_WAKE, systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
-import { blockedHolds, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { blockedHolds, lastBlockerFinishedAt, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
@@ -1498,8 +1499,9 @@ export function schedulerService(
         deps.log?.(`${agent.name}'s run started without its ${given.n} skill(s): the ${agent.agentKind} harness can't load skills.`, w.companyId);
       }
     }
+    if (skillSet.length) await db.delete(settings).where(or(...skillSet.map((s) => sql`starts_with(${settings.key}, ${`addon-missing:${runner.id}:${s.name}:`})`)));
     for (const h of withheld) {
-      // Told once per skill and missing set. shortcut: never re-told after the add-on recovers and breaks again; clear the key on a healthy report (docs/12 step 2).
+      // Told once per skill and missing set, until a run finds the skill's add-ons working again.
       const told = await db.insert(settings).values({ key: `addon-missing:${runner.id}:${h.name}:${h.missing.join(",")}`, value: true }).onConflictDoNothing().returning();
       if (told.length) await deps.alert(w.companyId, `${agent.name}'s skill "${h.name}" is left out of its runs: it needs the ${h.missing.join(" and ")} add-on, which this company's runner doesn't have working. See Settings → Server and runner → Runner → Add-ons.`, {
           // Fixing the runner needs host access: past the Scrum Master's actions, so the CEO first.
@@ -1636,6 +1638,8 @@ export function schedulerService(
           options: ["Got it"],
           recommended: "Got it",
           dedupeKey: `budget-not-measurable:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}`,
+          // One per cap and window.
+          repeat: "once",
           cause: { companyId },
         },
       );
@@ -2209,6 +2213,8 @@ export function schedulerService(
       // second one; one alert says so instead, and the sweep stays the backstop. Never a loop.
       const cutOff = run.outcome === "cancelled" && !progressed;
       if (!progressed && !cutOff) return;
+      // Progress: being cut off again after it is news, however recently the last card was answered.
+      if (progressed) await releaseClearedKey(db, `alert:cancelled-again:${t.id}`);
       if (progressed && t.monitorAttempts) await db.update(tickets).set({ monitorAttempts: 0 }).where(eq(tickets.id, t.id));
       if (t.systemState !== "in_progress" || t.monitorAt) return;
       const [queued] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.agentId, run.agentId), eq(wakes.ticketId, t.id), inArray(wakes.status, ["queued", "deferred"]))).limit(1);
@@ -2790,6 +2796,7 @@ export function schedulerService(
             .where(and(eq(runs.ticketId, w.ticketId), sql`${runs.origin} is distinct from ${WATCH_REASON}`));
           const total = Number(spent?.total ?? 0);
           if (total >= ticketCap) {
+            await releaseAnsweredKey(db, `ticket-cap:${w.ticketId}:${ticketCap}`, REPEAT_AFTER_MS, t);
             await db
               .insert(decisions)
               .values({
@@ -3122,6 +3129,13 @@ export function schedulerService(
           await systemMoveTicket(db, { ticketId, from: ["blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now() });
           return true;
         }
+        // Once per freeing, not once a day: only a blocker that finished after the last card was raised or answered is news.
+        const [last] = await db.select({ at: decisions.createdAt, answeredAt: decisions.answeredAt }).from(decisions).where(eq(decisions.dedupeKey, `unblocked-unassigned:${cur.id}`));
+        if (last) {
+          // new Date(0): a blocker still mid-merge is not news until its merge time is written.
+          const finished = (await lastBlockerFinishedAt(db, [cur.id], new Date(0))).get(cur.id);
+          if (finished && finished.getTime() > Math.max(last.at.getTime(), last.answeredAt?.getTime() ?? 0)) await releaseClearedKey(db, `unblocked-unassigned:${cur.id}`);
+        }
         const rows = await db
           .insert(decisions)
           .values({
@@ -3131,6 +3145,7 @@ export function schedulerService(
             options: ["Got it"],
             recommendedOption: "Got it",
             dedupeKey: `unblocked-unassigned:${cur.id}`,
+            createdAt: now(),
             tier: "ceo",
             context: { type: "question" },
           })

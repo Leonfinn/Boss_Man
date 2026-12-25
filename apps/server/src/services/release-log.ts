@@ -365,12 +365,14 @@ export const releaseLogService = (
    */
   const mergeOrder = (companyId: string) => allMergeOrder(db, companyId);
 
-  /** Whether the CEO has an open card to fix a live ticket's setup steps (DR-052). */
-  async function hasOpenSetupFix(companyId: string) {
+  /** Whether a card to fix a live ticket's setup steps is still unsettled (DR-052): open, or answered and still holding its key (BOS-4788). */
+  async function hasUnsettledSetupFix(companyId: string) {
     const [row] = await db
       .select({ id: decisions.id })
       .from(decisions)
-      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), like(decisions.dedupeKey, `${OWNER_SETUP_FIX_PREFIX}%`)))
+      // An answered card counts only while its ticket still has steps and no owner card, or it would be retried for ever.
+      .innerJoin(tickets, eq(decisions.dedupeKey, sql`${OWNER_SETUP_FIX_PREFIX} || ${tickets.id}::text`))
+      .where(and(eq(decisions.companyId, companyId), ne(decisions.status, "withdrawn"), isNull(tickets.ownerSetupDecisionId), ne(tickets.ownerSetup, "")))
       .limit(1);
     return !!row;
   }
@@ -410,9 +412,9 @@ export const releaseLogService = (
           await deps.afterLive?.(companyId).catch((err: Error) => log(`go-live checks for company ${companyId}: ${err.message}`));
           // BOS-4193: a new live commit can finish a feature whose last ticket closed at merge; re-run its rule now.
           if (isSha(seen.old) && isSha(seen.new) && seen.old !== seen.new) await deps.afterLiveChange?.(companyId, seen.new).catch((err: Error) => log(`feature release recheck for company ${companyId}: ${err.message}`));
-          // DR-052: while the CEO has a card to fix a live ticket's setup steps, retry the owner's card on every pass
-          // (same commit, nothing withdrawn), so fixed steps reach the owner without waiting for the next deploy.
-          if (isSha(seen.new) && seen.old === seen.new && (await hasOpenSetupFix(companyId))) {
+          // DR-052: until a live ticket's refused setup steps reach the owner, retry on every pass (same commit,
+          // nothing withdrawn): fixed steps need no new deploy, and steps still wrong ask the CEO again (BOS-4788).
+          if (isSha(seen.new) && seen.old === seen.new && (await hasUnsettledSetupFix(companyId))) {
             await ownerSetupPass(companyId, seen.new, "deployed").catch((err: Error) => log(`owner setup retry for company ${companyId}: ${err.message}`));
           }
           if (!isSha(seen.old) || !isSha(seen.new) || seen.old === seen.new) continue;

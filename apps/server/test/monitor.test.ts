@@ -271,6 +271,28 @@ describe("carry on after a run", () => {
       expect(a[0]!.question).toContain('"Ship it"');
     });
 
+    it("raises a new card when runs are cut off again after progress, however recently the last card was answered (BOS-4788)", async () => {
+      const t = await working();
+      await ctx.db.delete(wakes);
+      const cutTwice = async () => {
+        await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+        await due(t.id);
+        await ctx.scheduler.slow();
+        await ctx.db.delete(wakes);
+        await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+      };
+      const cards = async () => (await alerts()).filter((d) => d.question.includes("was stopped again before it did anything"));
+      await cutTwice();
+      const [first] = await cards();
+      expect((await ctx.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+      // A run gets somewhere; its note is then dated before the next runs start.
+      await ctx.scheduler.afterTicketRun((await progressed(t.id)).id);
+      await ctx.db.update(tickets).set({ stateNoteAt: new Date(Date.now() - 5 * 60_000), monitorAt: null, monitorNote: null }).where(eq(tickets.id, t.id));
+      await ctx.db.delete(wakes);
+      await cutTwice();
+      expect((await cards()).filter((d) => d.status === "open")).toHaveLength(1);
+    });
+
     it("an agent's own check that already fired does not count as Boss Man's carry-on: the cancel still books one", async () => {
       const t = await working();
       await ctx.db.delete(wakes);
