@@ -139,7 +139,7 @@ export type GateFault = {
   refused: string[];
 };
 
-type FaultFields = { key?: string; projectId?: string; category?: string; push?: string; lastProbeAt?: string; tried?: string[]; refused?: string[]; clearedBy?: string | null; clearedAt?: string };
+type FaultFields = { key?: string; projectId?: string; category?: string; push?: string; lastProbeAt?: string; tried?: string[]; refused?: string[]; clearedBy?: string | null; clearedAt?: string; own?: string };
 
 const IS_GATE_FAULT = sql`(${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner') and ${decisions.context}->'fault'->>'kind' = 'shared-gate-fault'`;
 
@@ -201,18 +201,51 @@ export async function noteGateFaultRefusal(db: Db, cardId: string, ticketId: str
 }
 
 /**
- * True when this ticket was refused under an earlier card that another ticket's push then cleared: the host takes pushes, so
- * the refusal is this ticket's own and follows the per-ticket merge-stuck path.
+ * A ticket refused under an earlier card that another ticket's push then cleared has a refusal of its own (`own`: the
+ * per-ticket merge-stuck path), but only until a second ticket is refused with no push of that kind in between: without that
+ * limit a second outage gave every ticket the first one saw its own merge card. `first` is the ticket taken for its own
+ * before, which now waits under the shared card too. The mark is on the cleared card, claimed by a conditional update.
  */
-export async function refusalIsTicketsOwn(db: Db, companyId: string, projectId: string, ticketId: string, push: PushKind | null, now: Date): Promise<boolean> {
+export async function claimOwnRefusal(
+  db: Db,
+  companyId: string,
+  projectId: string,
+  ticketId: string,
+  push: PushKind | null,
+  now: Date,
+): Promise<{ own: true } | { own: false; first: string | null }> {
   const rows = await db
     .select(FAULT_COLUMNS)
     .from(decisions)
-    .where(and(eq(decisions.companyId, companyId), IS_GATE_FAULT, sql`${decisions.context}->'fault'->>'projectId' = ${projectId}`, sql`${decisions.context}->'fault'->>'clearedBy' is not null`));
-  return rows.some((d) => {
-    const f = faultFields(d.context);
-    return f.clearedBy !== ticketId && (f.refused ?? []).includes(ticketId) && (f.push ?? null) === push && now.getTime() - Date.parse(f.clearedAt ?? "") < OWN_FAULT_MEMORY_MS;
-  });
+    .where(and(eq(decisions.companyId, companyId), IS_GATE_FAULT, sql`${decisions.context}->'fault'->>'projectId' = ${projectId}`, sql`${decisions.context}->'fault'->>'clearedBy' is not null`))
+    .orderBy(desc(decisions.createdAt));
+  const cleared = rows.map((d) => ({ id: d.id, f: faultFields(d.context) })).filter((d) => (d.f.push ?? null) === push);
+  const first = cleared.map((d) => d.f.own).find((id) => id && id !== ticketId);
+  if (first) return { own: false, first };
+  const listed = cleared.some(({ f }) => f.clearedBy !== ticketId && (f.refused ?? []).includes(ticketId) && now.getTime() - Date.parse(f.clearedAt ?? "") < OWN_FAULT_MEMORY_MS);
+  if (!listed) return { own: false, first: null };
+  const [marked] = await db
+    .update(decisions)
+    .set({ context: patchFault({ own: ticketId }) })
+    .where(and(eq(decisions.id, cleared[0]!.id), sql`coalesce(${decisions.context}->'fault'->>'own', ${ticketId}) = ${ticketId}`))
+    .returning({ id: decisions.id });
+  return marked ? { own: true } : claimOwnRefusal(db, companyId, projectId, ticketId, push, now);
+}
+
+/** A push of this kind went through, or a shared card now stands: the next refusal is judged afresh. */
+export async function forgetOwnRefusals(db: Db, companyId: string, projectId: string, push: PushKind | null): Promise<void> {
+  await db
+    .update(decisions)
+    .set({ context: sql`${decisions.context} #- '{fault,own}'` })
+    .where(
+      and(
+        eq(decisions.companyId, companyId),
+        IS_GATE_FAULT,
+        sql`${decisions.context}->'fault'->>'projectId' = ${projectId}`,
+        sql`${decisions.context}->'fault'->>'own' is not null`,
+        sql`coalesce(${decisions.context}->'fault'->>'push', '') in ('', ${push ?? ""})`,
+      ),
+    );
 }
 
 /**
@@ -252,6 +285,7 @@ export async function clearProjectGateFaults(
 /** A push of this kind went through: it ends a fault raised for the same kind of push, and no other. */
 export async function gatePushSucceeded(db: Db, o: { companyId: string; projectId: string; ticketId: string; push: PushKind; now: Date }): Promise<number> {
   const only = (f: GateFault) => f.push === o.push;
+  await forgetOwnRefusals(db, o.companyId, o.projectId, o.push);
   if (!(await standingFaults(db, o.companyId, o.projectId)).some(only)) return 0;
   await record(db, { companyId: o.companyId, ticketId: o.ticketId, kind: GATE_PUSH_OK_KIND, summary: "A push to the git host went through.", detail: { projectId: o.projectId, push: o.push }, at: o.now });
   return clearProjectGateFaults(db, o.companyId, o.projectId, { reason: "A push succeeded, so the git host is accepting pushes again.", now: o.now, by: o.ticketId, only });

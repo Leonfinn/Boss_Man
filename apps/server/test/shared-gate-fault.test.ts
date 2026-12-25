@@ -7,9 +7,9 @@ import { and, eq, sql } from "drizzle-orm";
 import { SENIOR_DEV_TEMPLATE, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, projects, reviewHolds, reviewRequests, tickets } from "../src/db/schema.js";
+import { agents, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, settings, ticketDependencies, tickets } from "../src/db/schema.js";
 import { GATE_FAULT_PROBE_MS, gateFaultKey } from "../src/services/gate-fault-hold.js";
-import { holdView } from "../src/services/review-holds.js";
+import { ensureFaultHold, holdView } from "../src/services/review-holds.js";
 
 const HEAD = "b".repeat(40);
 const MERGE = "c".repeat(40);
@@ -106,6 +106,15 @@ async function setup() {
   const host = {
     refuseError: PUSH_REFUSED_TOKEN as string | null,
     refuseOnly: null as string | null,
+    /** How many of the next pushes go through although `refuseError` is set. */
+    letThrough: 0,
+    /** While true a push gets no answer until `answer()`. */
+    stall: false,
+    stalled: [] as (() => void)[],
+    answer: () => {
+      host.stall = false;
+      for (const reply of host.stalled.splice(0)) reply();
+    },
     pushAttempts: [] as string[],
     mergedOrder: [] as string[],
   };
@@ -133,12 +142,18 @@ async function setup() {
         if (c.type === "workspace.merge" || c.type === "workspace.push") {
           const tid = (c as unknown as { ticketId: string }).ticketId;
           host.pushAttempts.push(tid);
-          if (host.refuseError && (!host.refuseOnly || host.refuseOnly === tid)) {
-            reply({ ok: false, error: host.refuseError });
-          } else {
-            host.mergedOrder.push(tid);
-            reply({ ok: true, data: c.type === "workspace.push" ? { status: "pushed", branch: `bossman/${tid}`, commit: HEAD } : { status: "merged", commit: MERGE } });
-          }
+          const answer = () => {
+            const through = host.letThrough > 0;
+            if (through) host.letThrough--;
+            if (!through && host.refuseError && (!host.refuseOnly || host.refuseOnly === tid)) {
+              reply({ ok: false, error: host.refuseError });
+            } else {
+              host.mergedOrder.push(tid);
+              reply({ ok: true, data: c.type === "workspace.push" ? { status: "pushed", branch: `bossman/${tid}`, commit: HEAD } : { status: "merged", commit: MERGE } });
+            }
+          };
+          if (host.stall) host.stalled.push(answer);
+          else answer();
         }
         return true;
       },
@@ -169,6 +184,16 @@ async function setup() {
       .select()
       .from(decisions)
       .where(and(eq(decisions.companyId, company.id), sql`${decisions.dedupeKey} like 'merge-stuck:%'`));
+
+  const waitingOn = async (cardId: string) =>
+    (
+      await db
+        .select({ ticketId: reviewHolds.ticketId })
+        .from(reviewHoldWaits)
+        .innerJoin(reviewHolds, eq(reviewHolds.id, reviewHoldWaits.holdId))
+        .where(and(eq(reviewHoldWaits.blockerDecisionId, cardId), eq(reviewHolds.status, "open")))
+    ).map((h) => h.ticketId);
+  const queue = async () => (await req("GET", `/api/companies/${company.id}/merge-queue`)).json() as { line: { state: string; title?: string; reason?: string; fix?: string }; waiting: { next: string }[] };
 
   const advance = (ms: number) => {
     clock = new Date(clock.getTime() + ms);
@@ -208,6 +233,8 @@ async function setup() {
     row,
     faultCards,
     mergeStuckCards,
+    waitingOn,
+    queue,
     advance,
     restart,
     req,
@@ -398,13 +425,145 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
       expect(ctx.host.pushAttempts).toEqual([a, a]);
       expect(await ctx.faultCards()).toHaveLength(1);
       expect(await ctx.mergeStuckCards()).toHaveLength(0);
+      // The answered card no longer shows in Decisions, so the Merge queue has to say why it is stopped.
+      const paused = await ctx.queue();
+      expect(paused.line).toMatchObject({ state: "stuck", title: "The merge queue is still paused." });
+      expect(paused.line.reason).toContain('paused the merge queue for "Site"');
+      expect(paused.line.reason).toContain("every 5 minutes");
+      expect(paused.line.fix).toContain("The card was answered");
+      for (const row of paused.waiting) expect(row.next).toContain("the merge queue is paused by a fault this ticket didn't cause");
+      expect(paused.waiting).toHaveLength(2);
 
       ctx.host.refuseError = null;
       await ctx.probe();
       await ctx.merged(a, b);
       expect(await ctx.faultCards()).toHaveLength(1);
+      expect((await ctx.queue()).line.title ?? "").not.toContain("paused");
     });
   }
+
+  it("a second outage soon after a recovery pauses the merge queue under one card again, and leaves no merge-stuck card open", async () => {
+    ctx = await setup();
+    const c4 = ctx;
+    const [a, b, c, d] = [await ctx.ticket("Ticket A"), await ctx.ticket("Ticket B"), await ctx.ticket("Ticket C"), await ctx.ticket("Ticket D")];
+    for (const id of [a, b, c, d]) expect(await ctx.approve(id)).toMatchObject({ outcome: "held" });
+    for (const id of [a, b, c]) {
+      await ctx.probe();
+      await ctx.landed(id);
+    }
+
+    // The host takes one push (D's probe), then refuses again: A, B and C were all refused under the first card.
+    ctx.host.letThrough = 1;
+    await ctx.probe();
+    await ctx.merged(d);
+
+    await vi.waitFor(async () => {
+      const cards = await c4.faultCards();
+      expect(cards.map((x) => x.status).sort()).toEqual(["open", "withdrawn"]);
+      const open = cards.find((x) => x.status === "open")!;
+      expect((await c4.waitingOn(open.id)).sort()).toEqual([a, b, c].sort());
+      expect(await c4.mergeStuckCards()).toEqual([]);
+    }, WAIT);
+
+    ctx.host.refuseError = null;
+    await ctx.probe();
+    await ctx.merged(a, b, c);
+  });
+
+  it("after a push goes through, one ticket's own refusal is its own again: its merge card stays and nothing is paused for it", async () => {
+    ctx = await setup();
+    const c4 = ctx;
+    const a = await ctx.ticket("Ticket A");
+    const b = await ctx.ticket("Ticket B");
+    ctx.host.refuseOnly = a;
+    for (const id of [a, b]) expect(await ctx.approve(id)).toMatchObject({ outcome: "held" });
+    await ctx.probe();
+    await ctx.landed(a);
+    await ctx.probe();
+    await ctx.merged(b);
+    await vi.waitFor(async () => expect((await c4.mergeStuckCards()).map((x) => x.dedupeKey)).toEqual([`merge-stuck:${a}`]), WAIT);
+
+    const d = await ctx.ticket("Ticket D");
+    expect(await ctx.approve(d)).toMatchObject({ outcome: "merged" });
+
+    const e = await ctx.ticket("Ticket E");
+    ctx.host.refuseOnly = e;
+    expect(await ctx.approve(e)).toMatchObject({ outcome: "held" });
+    const open = (await ctx.faultCards()).find((x) => x.status === "open")!;
+    expect(await ctx.waitingOn(open.id)).toEqual([e]);
+    expect((await ctx.mergeStuckCards()).map((x) => x.dedupeKey)).toEqual([`merge-stuck:${a}`]);
+  });
+
+  it("a held ticket that waited on another ticket meanwhile is probed once that ticket is done", async () => {
+    ctx = await setup();
+    const a = await ctx.ticket("Ticket A");
+    expect(await ctx.approve(a)).toMatchObject({ outcome: "held" });
+    const other = await ctx.ticket("Other work");
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, other));
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: a, blockerTicketId: other });
+    await ctx.probe();
+    await vi.waitFor(async () => expect(await holdView(ctx!.db, a)).toMatchObject({ label: expect.stringContaining("APP-2") }), WAIT);
+    expect(ctx.host.pushAttempts).toEqual([a]);
+
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, other));
+    ctx.host.refuseError = null;
+    await ctx.probe();
+    await ctx.merged(a);
+  });
+
+  it("a held ticket still waits for a merge-check fix that is done but not live", async () => {
+    ctx = await setup();
+    const a = await ctx.ticket("Ticket A");
+    expect(await ctx.approve(a)).toMatchObject({ outcome: "held" });
+    const fix = await ctx.ticket("Fix the merge check");
+    await ctx.db.update(tickets).set({ systemState: "in_progress", fixesMergeCheck: true }).where(eq(tickets.id, fix));
+    await ctx.probe();
+    await vi.waitFor(async () => expect(await holdView(ctx!.db, a)).toMatchObject({ label: expect.stringContaining("APP-2") }), WAIT);
+
+    // Merged and done, but the running server is an older commit: the fix is not in force yet.
+    await ctx.db.update(tickets).set({ systemState: "done", mergeCommit: "d".repeat(40) }).where(eq(tickets.id, fix));
+    await ctx.db.insert(settings).values({ key: `live_release:${ctx.company.id}`, value: { new: "e".repeat(40) } });
+    ctx.host.refuseError = null;
+    await ctx.probe();
+    expect((await ctx.built.review.landing(a))?.state).not.toBe("running");
+    expect(ctx.host.pushAttempts).toEqual([a]);
+
+    // The server now runs the fix.
+    await ctx.db.update(settings).set({ value: { new: "d".repeat(40) } }).where(eq(settings.key, `live_release:${ctx.company.id}`));
+    await ctx.probe();
+    await ctx.merged(a);
+  });
+
+  it("starts no second probe while one is still running", async () => {
+    ctx = await setup();
+    const a = await ctx.ticket("Ticket A");
+    const b = await ctx.ticket("Ticket B");
+    for (const id of [a, b]) expect(await ctx.approve(id)).toMatchObject({ outcome: "held" });
+
+    const c4 = ctx;
+    ctx.host.stall = true;
+    await ctx.probe();
+    await vi.waitFor(() => expect(c4.host.pushAttempts).toEqual([a, a]), WAIT);
+    await ctx.probe();
+    expect((await ctx.built.review.landing(b))?.state).not.toBe("running");
+
+    ctx.host.refuseError = null;
+    ctx.host.answer();
+    await ctx.merged(a, b);
+  });
+
+  it("two merges refused at once can both hold the same ticket: one hold, one wait, neither fails", async () => {
+    ctx = await setup();
+    const a = await ctx.ticket("Ticket A");
+    const b = await ctx.ticket("Ticket B");
+    expect(await ctx.approve(a)).toMatchObject({ outcome: "held" });
+    const card = (await ctx.faultCards())[0]!.id;
+
+    const both = await Promise.all([ensureFaultHold(ctx.db, b, card, "Paused."), ensureFaultHold(ctx.db, b, card, "Paused.")]);
+
+    expect(both.map((r) => r.added).sort()).toEqual([false, true]);
+    expect((await ctx.waitingOn(card)).filter((id) => id === b)).toEqual([b]);
+  });
 
   it("a refusal worded no way Boss Man knows stays on its own ticket: the others merge with no owner step", async () => {
     ctx = await setup();

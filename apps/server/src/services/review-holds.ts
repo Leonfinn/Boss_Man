@@ -317,19 +317,16 @@ export async function mergeHolds(db: Db, ticketId: string, opts?: { bypassFaultC
   const signoff = await openSignoffCard(db, ticketId);
   if (signoff) out.push({ kind: "signoff", id: signoff });
   const hold = await openHold(db, ticketId);
+  const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId));
   if (hold) {
     let bypass = false;
-    if (opts?.bypassFaultCardId && !hold.reviewerAgentId && !hold.reviewRequestId && !hold.releaseAt) {
-      const waits = await db.select({ ticket: reviewHoldWaits.blockerTicketId, decision: reviewHoldWaits.blockerDecisionId }).from(reviewHoldWaits).where(eq(reviewHoldWaits.holdId, hold.id));
-      bypass = waits.length > 0 && waits.every((w) => !w.ticket && w.decision === opts.bypassFaultCardId);
-    }
+    if (t && opts?.bypassFaultCardId && !hold.reviewerAgentId && !hold.reviewRequestId && !hold.releaseAt) bypass = await onlyHeldOnFault(db, hold.id, t, opts.bypassFaultCardId);
     if (!bypass) out.push({ kind: "hold", id: hold.id });
   }
   const card = await openHoldingCard(db, ticketId);
   if (card) out.push({ kind: "card", id: card });
   const check = await pendingOwnCheck(db, ticketId);
   if (check) out.push({ kind: "check", id: check.id, commit: check.commit, ...(check.github ? { github: true } : {}) });
-  const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId));
   if (t) {
     const ids = await mergeWaits(db, t);
     if (ids.length) out.push({ kind: "waits", ids });
@@ -339,6 +336,19 @@ export async function mergeHolds(db: Db, ticketId: string, opts?: { bypassFaultC
   const window = await releaseWindowHold(db, ticketId);
   if (window) out.push({ kind: "release_window", label: window.label, closesBy: window.closesBy, because: window.because });
   return out;
+}
+
+/**
+ * BOS-4262: whether this gate-fault card is all that still holds Boss Man's own hold, so its probe may merge the ticket. A
+ * closed card and a finished ticket wait no longer hold, but stay listed because the release skips a hold the card keeps.
+ */
+async function onlyHeldOnFault(db: Db, holdId: string, t: { id: string; projectId: string; fixesMergeCheck: boolean }, cardId: string): Promise<boolean> {
+  const waits = await db.select({ ticket: reviewHoldWaits.blockerTicketId, decision: reviewHoldWaits.blockerDecisionId }).from(reviewHoldWaits).where(eq(reviewHoldWaits.holdId, holdId));
+  const cards = waits.flatMap((w) => (w.decision ? [w.decision] : []));
+  if (!cards.includes(cardId)) return false;
+  const others = cards.filter((id) => id !== cardId);
+  if (others.length && (await db.select({ id: decisions.id }).from(decisions).where(and(inArray(decisions.id, others), or(eq(decisions.status, "open"), STANDING_GATE_FAULT)))).length) return false;
+  return (await systemHoldWaits(db, t, waits.flatMap((w) => (w.ticket ? [w.ticket] : [])))).length === 0;
 }
 
 /**
@@ -395,8 +405,16 @@ export async function clearPauseDates(db: Db, companyId?: string, projectId?: st
  * is left alone. Returns whether the wait was new.
  */
 export async function ensureFaultHold(db: Db, ticketId: string, decisionId: string, reason: string): Promise<{ hold: ReviewHold; added: boolean }> {
-  const open = await openHold(db, ticketId);
-  if (!open) return { hold: await createHold(db, { ticketId, reviewRequestId: null, reviewerAgentId: null, reason, releaseAt: null, waits: [{ decisionId }] }), added: true };
+  let open = await openHold(db, ticketId);
+  if (!open) {
+    try {
+      // One transaction, so a caller that loses to the one-open-hold index then finds the winner's wait too.
+      return { hold: await db.transaction((tx) => createHold(tx as unknown as Db, { ticketId, reviewRequestId: null, reviewerAgentId: null, reason, releaseAt: null, waits: [{ decisionId }] })), added: true };
+    } catch (err) {
+      open = await openHold(db, ticketId);
+      if (!open) throw err;
+    }
+  }
   if (open.reviewerAgentId || open.reviewRequestId) return { hold: open, added: false };
   const [have] = await db.select({ id: reviewHoldWaits.id }).from(reviewHoldWaits).where(and(eq(reviewHoldWaits.holdId, open.id), eq(reviewHoldWaits.blockerDecisionId, decisionId))).limit(1);
   if (have) return { hold: open, added: false };

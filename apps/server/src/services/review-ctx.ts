@@ -10,7 +10,7 @@ import { moveTicket } from "./ticket-moves.js";
 import { addTicketDependency } from "./ticket-links.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { noteCheckFailure, type FailureKey, type FailureSource } from "./check-failure-key.js";
-import { gateFaultKey, noteGateFaultRefusal, refusalIsTicketsOwn, standingProjectGateFault } from "./gate-fault-hold.js";
+import { claimOwnRefusal, forgetOwnRefusals, gateFaultKey, noteGateFaultRefusal, standingProjectGateFault, type PushKind } from "./gate-fault-hold.js";
 import { openLongWatchChecks } from "./after-merge-check-tickets.js";
 import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, type runnersService } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
@@ -24,7 +24,7 @@ import type { AlertInput } from "./alert-ladder.js";
 import type { GithubRateLimitGate } from "./github-rate-limit.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
-import { ceoFirstMergeNote, fixesLiveHeading, raiseMergeStuck } from "./decisions.js";
+import { ceoFirstMergeNote, clearMergeCards, fixesLiveHeading, raiseMergeStuck } from "./decisions.js";
 import { derivedSignoff, openSignoffCard } from "./signoff.js";
 import { checkGate } from "./check-gate.js";
 import { checkQueue } from "./check-queue.js";
@@ -851,6 +851,15 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     return new ReviewHeldError(`The merge queue is paused because of a shared gate fault not caused by this branch. The ticket stays approved in "Passed, held" and merges by itself once pushes succeed again; leave it in review.`);
   }
 
+  /** BOS-4262: a second refusal shows the first one was the host too: that ticket waits under the card and its merge card goes. */
+  async function holdFirstRefused(ticketId: string, cardId: string, push: PushKind | null): Promise<void> {
+    const [first] = await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId));
+    if (first?.state !== "review") return;
+    await noteGateFaultRefusal(db, cardId, ticketId, push);
+    await holdOnGateFaultCard(ticketId, cardId);
+    await clearMergeCards(db, ticketId, { by: "system", note: "Another ticket's merge was refused the same way, so this was not this ticket's fault: it waits under the one shared card and merges by itself.", at: now().toISOString() });
+  }
+
   /**
    * BOS-4262: classifies a merge error; when it is a gate fault no branch caused (such as a refused push to the git
    * host or a runner disk/memory fault), raises/folds one shared-gate-fault card and holds this ticket on it instead
@@ -873,7 +882,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         await noteGateFaultRefusal(db, standing.id, t.id, match.push);
         return holdOnGateFaultCard(t.id, standing.id);
       }
-      if (await refusalIsTicketsOwn(db, t.companyId, t.projectId, t.id, match.push, now())) return null;
+      const judged = await claimOwnRefusal(db, t.companyId, t.projectId, t.id, match.push, now());
+      if (judged.own) return null;
       const words =
         match.category === "push_refused"
           ? `The git host refused a merge push in "${projectName}" (${match.summary}). Because this refusal is not caused by any single branch, Boss Man paused the merge queue for "${projectName}" under this one card and held approved tickets in "Passed, held" with their reviews intact. Boss Man probes every 5 minutes and will close this card and resume merging automatically once a push goes through. Marking it "Got it" does not restart the queue.`
@@ -893,7 +903,10 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       });
       if (!card) return null;
       await noteGateFaultRefusal(db, card.id, t.id, match.push);
-      return holdOnGateFaultCard(t.id, card.id);
+      await forgetOwnRefusals(db, t.companyId, t.projectId, match.push);
+      const held = await holdOnGateFaultCard(t.id, card.id);
+      if (judged.first) await holdFirstRefused(judged.first, card.id, match.push);
+      return held;
     } catch (err) {
       console.warn(`shared gate fault for ${ticketId}: ${err instanceof Error ? err.message : String(err)}`);
       return null;

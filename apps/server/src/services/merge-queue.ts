@@ -1009,7 +1009,9 @@ export function mergeQueueService(
         }
         if (hold) {
           // Boss Man's own hold (BOS-1173): approved work waiting on a fix; it releases itself once the fix is merged and live.
-          if (hold.system) waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${hold.label}`, stuck: false, next: "It merges by itself once what it waits on is merged and live. Nobody needs to review it again.", actor: "agent", decisionId: null });
+          // BOS-4262: a gate fault is not a ticket, so nothing gets merged or goes live to end it.
+          const until = !waitIds.length && holds.some((h) => h.kind === "gate_fault") ? "a try goes through: the merge queue is paused by a fault this ticket didn't cause" : "what it waits on is merged and live";
+          if (hold.system) waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${hold.label}`, stuck: false, next: `It merges by itself once ${until}. Nobody needs to review it again.`, actor: "agent", decisionId: null });
           else waiting.push({ ...base, state: "held", label: `held by ${hold.reviewer ?? "a reviewer"}: ${hold.label}`, stuck: false, next: hold.ready ? "What it waited for is done; the reviewer re-checks and releases it." : "Boss Man wakes the reviewer once what it waits on has closed.", actor: "agent", decisionId: null });
           continue;
         }

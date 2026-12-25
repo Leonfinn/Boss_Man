@@ -458,8 +458,11 @@ export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: 
   if (!ticketId) {
     const probes = await dueGateFaultProbes(db, now?.() ?? new Date());
     for (const p of probes) {
+      // One probe at a time per card: a slow one, whichever ticket it took, is still finding out.
+      let probing = false;
+      for (const id of p.ticketIds) if (landings.get(id)?.state === "running" && !(await landingStale(id))) probing = true;
+      if (probing) continue;
       for (const id of p.ticketIds) {
-        if (landings.get(id)?.state === "running" && !(await landingStale(id))) break;
         const ok = await this.startLanding(id, "Boss Man (probing whether git pushes work again)", null, { gateFaultProbe: p.cardId }).then(() => true, () => false);
         if (ok) {
           await noteGateFaultProbe(db, p.cardId, id);
