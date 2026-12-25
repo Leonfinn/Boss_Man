@@ -16,6 +16,9 @@
 #                                 command, result.json. Keep this folder as the run's evidence.
 #   LIVE_INSTALL_ATTEMPTS         tries per command when GitHub's anonymous API limit (60 an hour per address) answers (default 3)
 #   LIVE_INSTALL_RETRY_SLEEP      seconds between those tries (default 90)
+#   LIVE_INSTALL_QUOTA_WAIT_SECONDS  most this run waits, in all, for that limit to reset before a command that asks GitHub's API
+#                                 (default 2700: the workflow's job limit is 60 minutes and the installs need the rest)
+#   LIVE_INSTALL_RATE_LIMIT_URL   where GitHub says how much of the limit is left (default https://api.github.com/rate_limit)
 #   LIVE_INSTALL_COMMAND_SECONDS  longest one command may run (default 1500)
 #   LIVE_INSTALL_HEALTH_SECONDS   how long /api/health may take to answer after a command ended well (default 120)
 #   LIVE_INSTALL_OUT_MAX_KB      the output folder's size ceiling (default 5120 = 5 MB); a bigger one fails the run, so growth is seen
@@ -33,6 +36,8 @@ retry_sleep="${LIVE_INSTALL_RETRY_SLEEP:-90}"
 cmd_seconds="${LIVE_INSTALL_COMMAND_SECONDS:-1500}"
 out_max_kb="${LIVE_INSTALL_OUT_MAX_KB:-5120}"
 health_seconds="${LIVE_INSTALL_HEALTH_SECONDS:-120}"
+quota_wait_left="${LIVE_INSTALL_QUOTA_WAIT_SECONDS:-2700}"
+quota_url="${LIVE_INSTALL_RATE_LIMIT_URL:-https://api.github.com/rate_limit}"
 
 if [ "${GITHUB_ACTIONS:-}" != true ] && [ "${LIVE_INSTALL_THROWAWAY:-}" != yes ]; then
   echo "live-install-test: refusing to run: it runs the website's commands and wipes Docker on this machine. Run it on a throwaway machine (GitHub Actions sets GITHUB_ACTIONS=true), or set LIVE_INSTALL_THROWAWAY=yes there." >&2
@@ -102,6 +107,27 @@ wipe_docker() {
   docker volume ls -q | xargs -r docker volume rm -f >/dev/null || true
 }
 
+# GitHub-hosted machines share addresses, so the anonymous allowance (60 an hour) can be used up before this run starts, and it only
+# comes back at the time GitHub names. Asking costs none of it. One install asks twice (the command, then install-images.sh); 5
+# leaves a margin. An unreadable answer, or a reset beyond the budget, runs the command anyway and lets it fail as a visitor's would.
+wait_for_github_quota() {
+  local answer remaining reset wait
+  answer="$(curl -fsS --max-time 20 "$quota_url" 2>/dev/null)" || return 0
+  remaining="$(jq -r '.resources.core.remaining' <<<"$answer" 2>/dev/null)"
+  reset="$(jq -r '.resources.core.reset' <<<"$answer" 2>/dev/null)"
+  [[ "$remaining" =~ ^[0-9]+$ && "$reset" =~ ^[0-9]+$ ]] || return 0
+  [ "$remaining" -lt 5 ] || return 0
+  wait=$((reset - $(date +%s) + 5))
+  [ "$wait" -gt 0 ] || wait=5
+  if [ "$wait" -gt "$quota_wait_left" ]; then
+    echo "=== GitHub allows this machine $remaining more anonymous requests and the reset is ${wait} s away, over the ${quota_wait_left} s left to wait; running the command anyway" | tee -a "$log"
+    return 0
+  fi
+  echo "=== GitHub allows this machine $remaining more anonymous requests; waiting ${wait} s for the reset it names" | tee -a "$log"
+  sleep "$wait"
+  quota_wait_left=$((quota_wait_left - wait))
+}
+
 # 3. Run each one on a clean machine: nothing from an earlier command, no cached images.
 n=0
 while [ "$n" -lt "$count" ]; do
@@ -117,6 +143,7 @@ while [ "$n" -lt "$count" ]; do
   while [ "$tries" -lt "$attempts" ]; do
     tries=$((tries + 1))
     wipe_docker >> "$log" 2>&1
+    [[ "$command_text" != *"${quota_url%/rate_limit}"* ]] || wait_for_github_quota
     attempt_from="$(wc -c < "$log")"
     home="$(mktemp -d)"
     echo "=== command $n, attempt $tries: $command_text" | tee -a "$log"
