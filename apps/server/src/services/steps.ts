@@ -7,7 +7,7 @@
 // ```sh host="nas01" as="login". That line is not part of what the owner pastes; the web app reads it and shows
 // "On nas01, as the logged-in account." above the command. A block with neither is refused (R6).
 
-import { HOST_NAME, OWNER_CONTROLS, parseStep, recurringDutyHits, strayFence, type OwnerScreen, type StepPiece, type Where } from "@boss-man/shared";
+import { HOST_NAME, OWNER_CONTROLS, READBACK_MARKER, parseStep, recurringDutyHits, strayFence,type OwnerScreen, type StepPiece, type Where } from "@boss-man/shared";
 import { ADDONS, type Addon, type AddonFacts, type AddonState } from "./addons.js";
 import { type ComposeFacts, type ComposeStep, composeFindings } from "./compose-steps.js";
 import { BRANCH_MARKER, formStepFindings } from "./owner-form-steps.js";
@@ -1113,6 +1113,8 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
   steps.forEach((text, i) => {
     const m = WHEN_MARKER.exec(text);
     if (m) refuse.push({ step: i + 1, rule: "R4", problem: `starts "${m[0].trim()}", a branch only Boss Man's own record can settle, and it hasn't (only a ticket's setup steps are settled that way). Write the step without the branch` });
+    const reread = READBACK_MARKER.exec(text);
+    if (reread) refuse.push({ step: i + 1, rule: "R4", problem: `starts "${reread[0].trim()}", a marker Boss Man takes off a ticket's setup steps only, so here the owner would read it as it stands. Write the step without it` });
   });
   if (hostStep && !proof) {
     refuse.push({ step: hostStep, rule: "R11", problem: `has a host command, so the card needs proof: "rehearsed <script> @ <commit>" once a CI rehearsal passed, or "not rehearsed: <what and why>" with a look-only check as the last step` });

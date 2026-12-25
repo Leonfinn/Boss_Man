@@ -236,6 +236,25 @@ export async function diskUsage(target: string, seenOrOpts?: Set<string> | { see
   return total;
 }
 
+/** A size in plain words for the agent and the log, e.g. "23.0 GiB", "640 MiB". */
+export function formatDiskSize(bytes: number): string {
+  const units: Array<[string, number]> = [["GiB", 1024 ** 3], ["MiB", 1024 ** 2], ["KiB", 1024]];
+  for (const [unit, size] of units) if (bytes >= size) return `${(bytes / size).toFixed(unit === "GiB" ? 1 : 0)} ${unit}`;
+  return `${Math.round(bytes)} B`;
+}
+
+// BOS-4051: every removal of a kept scratch says which folder, how big it was and why, so the runner's log shows it.
+// Measuring awaits and a run may start meanwhile, so the reason is read again and the delete follows with no await between.
+async function removeStaleScratch(ticketId: string, dir: string, staleReason: () => string | null): Promise<boolean> {
+  if (!staleReason()) return false;
+  const size = formatDiskSize(await diskUsage(dir));
+  const why = staleReason();
+  if (!why) return false;
+  rmSync(dir, { recursive: true, force: true });
+  console.log(`[runner] removed kept scratch of ticket ${ticketId} (${size}): ${why}`);
+  return true;
+}
+
 /** BOS-1413: a merge pinned to the reviewed head refuses any other branch commit. No pin (an older server) keeps the old behaviour. */
 function pinMoved(branchSha: string, pin: string | undefined): { status: "branch_moved"; head: string; pinned: string } | null {
   return pin && branchSha !== pin ? { status: "branch_moved", head: branchSha, pinned: pin } : null;
@@ -1147,8 +1166,12 @@ export class Workspaces {
       // The ticket is done with its copy: its kept scratch goes with it (BOS-592), like the copy's own files.
       // The server confirms that by itself (a ticket done, or a week past), so a stray release can't remove it first.
       const scratch = this.scratchDir(spec.ticketId);
-      const age = Date.now() - (statSync(scratch, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-      if (age > RELEASED_SCRATCH_KEEP_MS && !opts.keepScratch) rmSync(scratch, { recursive: true, force: true });
+      if (!opts.keepScratch) {
+        await removeStaleScratch(spec.ticketId, scratch, () => {
+          const age = Date.now() - (statSync(scratch, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
+          return age > RELEASED_SCRATCH_KEEP_MS ? "its work is released and the folder has been quiet" : null;
+        });
+      }
       // Turn checkpoints only matter while the ticket is being worked on.
       for (const c of await this.checkpoints(spec.projectId, spec.ticketId)) await this.git(["update-ref", "-d", c.ref], { cwd: repo });
       return { savedPatch };
@@ -1245,11 +1268,16 @@ export class Workspaces {
     return { base: recorded, staleBase };
   }
 
-  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceDiff> {
+  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}, pin?: { baseCommit: string; head: string }): Promise<WorkspaceDiff> {
     const repo = this.repoDir(spec.projectId);
     const dir = await this.reopen(spec);
     const recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
     const head = await this.git(["rev-parse", "HEAD"], { cwd: dir, repo });
+    // BOS-4656: a later page of one review diff must stay on the base and head page 1 read. A moved branch is refused
+    // here rather than served from another diff, so the reviewer starts again from page 1.
+    if (pin && head !== pin.head) {
+      throw new Error(`The branch moved since the first page of this diff (page 1 read ${pin.head.slice(0, 12)}, it is now ${head.slice(0, 12)}). Call review action diff again with no offset and no path to start again from the first page.`);
+    }
     // Fetches under the repo lock, like every other git call that touches the shared refs.
     const { base: baseCommit, tip, staleBase, unsynced } = await this.withRepoLock(spec.projectId, async () => {
       // BOS-1544: a clone's commits reach the shared repo only by syncBranch, which otherwise runs at turn checkpoints, and
@@ -1275,6 +1303,14 @@ export class Workspaces {
                 : (failed ?? "the ticket's branch moved while it was being copied over; ask again");
           unsynced = `commit ${head.slice(0, 12)} isn't in the runner's shared repo: ${why}`;
         }
+      }
+      // BOS-4656: a pinned page diffs exactly the base page 1 used: no fetch and no merge-base, which could drift
+      // when main moves or a fetch fails. If that base commit is gone, refuse rather than serve another diff.
+      if (pin) {
+        if ((await this.gitCode(["cat-file", "-e", `${pin.baseCommit}^{commit}`], { cwd: dir, repo })).code !== 0) {
+          throw new Error(`The base commit of this diff (${pin.baseCommit.slice(0, 12)}) can no longer be read, so this page cannot come from the same diff. Call review action diff again with no offset and no path to start again from the first page.`);
+        }
+        return { base: pin.baseCommit, unsynced };
       }
       return { ...(await this.reviewBase(repo, dir, head, recorded, baseRef, secrets)), unsynced };
     });
@@ -1983,7 +2019,8 @@ export class Workspaces {
         if (tmp) rmSync(tmp, { recursive: true, force: true });
         // Only a log that is going to be kept is cut and redacted (a pass is not stored); a stop by the server adds its own line after.
         const fullLog = job && !(exitCode === 0 && !timedOut) ? prepareFullLog(logHead + (logCut ? `\n[... ${logCut} characters cut from the middle of the log ...]\n` : "") + logRest).log : undefined;
-        resolve({ ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...fenced, ...(fullLog !== undefined ? { fullLog } : {}), ...(job ? { stages: stageTracker.result().stages, ranFull: stageTracker.result().full } : {}) });
+        const tracked = job ? stageTracker.result() : null;
+        resolve({ ok: !timedOut && exitCode === 0, exitCode: timedOut ? null : exitCode, timedOut, output: tail, ms: Date.now() - started, ...fenced, ...(fullLog !== undefined ? { fullLog } : {}), ...(tracked ? { stages: tracked.stages, ranFull: tracked.full, ...(tracked.squeeze.length ? { squeeze: tracked.squeeze } : {}) } : {}) });
       };
       let timer: NodeJS.Timeout;
       const arm = (ms: number) => {
@@ -2900,18 +2937,21 @@ export class Workspaces {
       // Only a per-ticket folder is ever touched: nothing here can reach another folder of the volume.
       if (!UUID.test(ticketId)) continue;
       const dir = path.join(scratchRoot, ticketId);
-      // BOS-3938: a merged ticket still being watched had its copy released but keeps its scratch (a week without a write ends it, as for any open ticket).
-      const kept = existsSync(this.scratchKeepMarker(ticketId));
-      // A no-checkout scratch (BOS-4472) is never "released": it has no checkout, so only the week without a write ends it.
-      const released =
-        !kept &&
-        !existsSync(this.ticketDir(ticketId)) &&
-        !existsSync(path.join(this.root, "reviews", ticketId)) &&
-        !existsSync(path.join(dir, NO_CHECKOUT_SCRATCH_MARK));
-      const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
-      if ((released && age > RELEASED_SCRATCH_KEEP_MS) || age > SCRATCH_KEEP_MS) {
+      const staleReason = () => {
+        // BOS-3938: a merged ticket still being watched had its copy released but keeps its scratch (a week without a write ends it, as for any open ticket).
+        const kept = existsSync(this.scratchKeepMarker(ticketId));
+        // A no-checkout scratch (BOS-4472) is never "released": it has no checkout, so only the week without a write ends it.
+        const released =
+          !kept &&
+          !existsSync(this.ticketDir(ticketId)) &&
+          !existsSync(path.join(this.root, "reviews", ticketId)) &&
+          !existsSync(path.join(dir, NO_CHECKOUT_SCRATCH_MARK));
+        const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
+        if (released && age > RELEASED_SCRATCH_KEEP_MS) return "its work is released and the folder has been quiet";
+        return age > SCRATCH_KEEP_MS ? "no write for a week" : null;
+      };
+      if (await removeStaleScratch(ticketId, dir, staleReason)) {
         rmSync(this.scratchKeepMarker(ticketId), { force: true });
-        rmSync(dir, { recursive: true, force: true });
         removed.push(ticketId);
         continue;
       }

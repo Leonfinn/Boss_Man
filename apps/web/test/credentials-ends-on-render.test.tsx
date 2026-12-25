@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// BOS-2825: the Credentials table's "Ends in" column now shows the token's real end date (or "No date"), and the add
-// form has an "Ends on" date field for a token kind. Rendered to markup with the real styles.css and read in a headless
+// BOS-2825: the Credentials table's "Ends in" column now shows the token's real end date (or "No end date"), and the add
+// form has an "Ends on" date field for a token kind (opt-in behind "This secret expires" since BOS-4012). Rendered to markup with the real styles.css and read in a headless
 // browser at the owner's two devices and a phone: the date cell stays inside its column on one line, the form's date
 // field sits inside its row, and nothing runs off the table. A real-browser check, not a CSS-text one. Skipped, not
 // failed, where no browser is installed.
@@ -8,23 +8,27 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { endsOnDay } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Credentials } from "../src/pages/settings/Credentials";
 
 const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
+const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+const endsA = day(40);
+const endsB = day(70);
 
-// A long secret name and two dates, so the cell must fit "27 Nov 2027" and "No date" without pushing the row around.
+// A long secret name and two dates, so the cell must fit a real date and "No end date" without pushing the row around.
 const grants = [
-  { id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude setup-token for the whole team", hint: "••••1234", deployTargetId: null, agentIds: [], expiresAt: "2027-11-27" },
+  { id: "g1", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s1", secretName: "App Co Claude setup-token for the whole team", hint: "••••1234", deployTargetId: null, agentIds: [], expiresAt: endsA },
   { id: "g2", envName: "GIT_TOKEN", secretId: "s2", secretName: "App Co git token", hint: "••••5678", deployTargetId: null, agentIds: [], expiresAt: null },
-  { id: "g3", envName: "GITHUB_WATCH_TOKEN", secretId: "s3", secretName: "App Co GitHub watcher", hint: "••••9012", deployTargetId: null, agentIds: [], expiresAt: "2027-02-05" },
+  { id: "g3", envName: "GITHUB_WATCH_TOKEN", secretId: "s3", secretName: "App Co GitHub watcher", hint: "••••9012", deployTargetId: null, agentIds: [], expiresAt: endsB },
 ];
 const secretsList = [
-  { id: "s1", name: "App Co Claude setup-token for the whole team", kind: "claude_oauth_token", hint: "••••1234", expiresAt: "2027-11-27" },
+  { id: "s1", name: "App Co Claude setup-token for the whole team", kind: "claude_oauth_token", hint: "••••1234", expiresAt: endsA },
   { id: "s2", name: "App Co git token", kind: "generic", hint: "••••5678", expiresAt: null },
-  { id: "s3", name: "App Co GitHub watcher", kind: "generic", hint: "••••9012", expiresAt: "2027-02-05" },
+  { id: "s3", name: "App Co GitHub watcher", kind: "generic", hint: "••••9012", expiresAt: endsB },
 ];
 
 let html = "";
@@ -38,12 +42,16 @@ beforeAll(async () => {
   );
   const { container, findByText } = (await import("@testing-library/react")).render(<Credentials company={company} />);
   await findByText("CLAUDE_CODE_OAUTH_TOKEN");
-  // Pick the Claude kind so the "Ends on" date field is drawn, as the owner would.
+  // Pick the Claude kind, then tick "This secret expires" so the "Ends on" date field is drawn, as the owner would
+  // (BOS-4012: the date is opt-in now, not shown until the box is ticked).
   const { fireEvent, waitFor } = await import("@testing-library/react");
   const select = container.querySelector("#cred-kind") as HTMLSelectElement;
   fireEvent.change(select, { target: { value: String([...select.options].findIndex((o) => o.textContent === "Claude setup-token")) } });
+  fireEvent.click(container.querySelector("#cred-expires") as HTMLInputElement);
   await waitFor(() => expect(container.querySelector("#cred-ends")).toBeTruthy());
-  html = container.innerHTML;
+  // React sets .checked, not the attribute, so the serialized markup would show it unticked; mark it for the screenshot.
+  expect((container.querySelector("#cred-expires") as HTMLInputElement).checked).toBe(true);
+  html = container.innerHTML.replace(/(id="cred-expires"[^>]*?)>/, "$1 checked>");
 });
 
 afterAll(async () => {
@@ -124,9 +132,9 @@ const read = () => {
   return {
     headers,
     cells,
-    looksLikeDate: cells.map((c) => /^\d{1,2} [A-Z][a-z]{2} \d{4}$/.test(c.text) || c.text === "No date"),
+    looksLikeDate: cells.map((c) => /^\d{1,2} [A-Z][a-z]{2} \d{4}$/.test(c.text) || c.text === "No end date"),
     dateFieldShown: !!ib && ib.width > 0 && ib.height > 0,
-    dateFieldLabel: txt(dateField?.querySelector("label") ?? null),
+    dateFieldLabel: txt(document.querySelector("label[for='cred-ends']") ?? null),
     dateFieldInsideForm: !!fb && !!ib && ib.left >= fb.left - 0.5 && ib.right <= fb.right + 0.5,
     dateFieldValue: input?.value ?? "",
     hintShown: !!hint && (hint.getBoundingClientRect().height > 0),
@@ -143,8 +151,8 @@ const devices = [
 describe.skipIf(!browser)("Credentials end date renders on the real page (BOS-2825)", () => {
   it("built the table with the end-date column and the form's date field", () => {
     expect(html).toContain("Ends in");
-    expect(html).toContain("27 Nov 2027");
-    expect(html).toContain("No date");
+    expect(html).toContain(endsOnDay(endsA));
+    expect(html).toContain("No end date");
     expect(html).toContain("cred-ends");
   });
 
@@ -156,7 +164,7 @@ describe.skipIf(!browser)("Credentials end date renders on the real page (BOS-28
         const m = (await page.evaluate(read)) as ReturnType<typeof read>;
         expect(m.headers).toContain("Ends in");
         expect(m.cells).toHaveLength(3);
-        // Each cell is a real date or "No date", inside its row, and the table doesn't scroll sideways.
+        // Each cell is a real date or "No end date", inside its row, and the table doesn't scroll sideways.
         expect(m.looksLikeDate).toEqual([true, true, true]);
         for (const c of m.cells) {
           expect(c.inside).toBe(true);
