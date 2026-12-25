@@ -1,6 +1,7 @@
 // BOS-4449: the runner image puts the agent programs where no command can read or change them, and the runner starts them
 // from exactly there. This file reads the Dockerfile only (a check has no Docker daemon); scripts/image-tests.sh `hardened`
 // proves the built image for real on each architecture in CI's images job.
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,5 +72,19 @@ describe("the runner image's hardened agent programs (BOS-4449)", () => {
       .filter((f) => f.endsWith(".ts"))
       .filter((f) => /\bchmodSync\([^)]*(EXECUTE_ONLY|0o111)/.test(readFileSync(path.join(src, f), "utf8")));
     expect(withChmod).toEqual(["claude-pack.ts"]);
+  });
+
+  // The image check prints the largest layers last, under `set -euo pipefail`. With `sort | head -8` it ended at random with 141
+  // and no reason (Dougal, 1 to 2 runs in 100). More layers than a pipe holds (64 KB) make that certain, so this isn't a race.
+  it("the image check's size report prints the 8 largest layers and never ends the script", () => {
+    const script = readFileSync(path.join(here, "..", "..", "..", "scripts", "image-tests.sh"), "utf8");
+    const report = script.split("\n").filter((l) => l.trim().startsWith("docker history "));
+    expect(report).toHaveLength(1);
+    const docker = `docker() { seq 3000 | awk '{ printf "%dMB\\tRUN step %d %0200d\\n", $1, $1, 0 }'; }`;
+    const r = spawnSync("bash", ["-c", `set -euo pipefail\nRUNNER_IMAGE=x\n${docker}\n${report[0]}\necho finished`], { encoding: "utf8" });
+    expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: "" });
+    const lines = r.stdout.trimEnd().split("\n");
+    expect(lines.map((l) => l.trim().split("\t")[0])).toEqual([3000, 2999, 2998, 2997, 2996, 2995, 2994, 2993].map((n) => `${n}MB`).concat("finished"));
+    expect(Math.max(...lines.map((l) => l.length))).toBe(164); // 4 spaces, then the layer cut to 160
   });
 });

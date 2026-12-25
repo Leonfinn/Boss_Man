@@ -211,7 +211,8 @@ test_hardened() {
   say "hardened ok ($(grep -o 'checked [0-9]* files' <<<"$first" || true); pack mount read-only: chmod and write refused with EROFS)"
   # The image's size and its largest layers, for the size before and after (Dougal): one file stored once, no duplicate layer.
   say "image size: $(docker image inspect --format '{{.Size}}' "$RUNNER_IMAGE") bytes; largest layers:"
-  docker history --no-trunc --format '{{.Size}}	{{.CreatedBy}}' "$RUNNER_IMAGE" | sort -h -r | head -8 | cut -c1-160 | sed 's/^/    /'
+  # sed reads to the end: a `head -8` here closes the pipe on sort, which under pipefail ends the script at random (141).
+  docker history --no-trunc --format '{{.Size}}	{{.CreatedBy}}' "$RUNNER_IMAGE" | cut -c1-160 | sort -h -r | sed -n '1,8s/^/    /p'
 }
 
 # The updater image (BOS-1225, design section 10), for real on this architecture:
