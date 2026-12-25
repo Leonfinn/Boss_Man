@@ -105,6 +105,17 @@ describe("swap settings", () => {
     }
   });
 
+  test("BOS-4103: the server's memory limit takes a size or bytes, and a mistyped one keeps the default", () => {
+    const read = (v: string) => swapConfig({ UPDATER_SERVER_MEMORY: v });
+    for (const [v, bytes] of [["3221225472", 3 * 1024 ** 3], ["3g", 3 * 1024 ** 3], ["1.5GB", 1.5 * 1024 ** 3], ["512m", 512 * 1024 ** 2], ["0", 0], ["", 0]] as const) {
+      expect(read(v).swap!.serverMemory, v).toBe(bytes);
+      expect(read(v).watch.warnings, v).toEqual([]);
+    }
+    const bad = read("three gigs");
+    expect(bad.swap!.serverMemory).toBe(3 * 1024 ** 3);
+    expect(bad.watch.warnings).toEqual([expect.stringContaining("BOSSMAN_SERVER_MEMORY_BYTES")]);
+  });
+
   test("watch settings default to BOS-4025 limits and accept valid overrides", () => {
     const def = swapConfig();
     expect(def.watch).toEqual({

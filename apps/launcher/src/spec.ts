@@ -366,17 +366,19 @@ export const COMPOSE_PROJECT_LABEL = "com.docker.compose.project";
 export const COMPOSE_SERVICE_LABEL = "com.docker.compose.service";
 export const COLOUR_LABEL = "com.bossman.colour";
 /**
- * BOS-4103: true for this install's own server and database: in this launcher's compose project and one of RESERVED_SERVICES (a
- * source install, and the database of an image install), or an image install's server colour (the updater makes those, not compose,
- * with this install's label and a colour label). Another stack's server and database (staging) are in another project, so they are
- * still counted as other containers. A launcher that doesn't know its own project (`composeProject` unset) leaves nothing out:
- * the limits are then counted, which can only make runners smaller, never larger.
+ * BOS-4103: true for this install's own server and database. A source install: in this launcher's compose project and one of
+ * RESERVED_SERVICES. An image install: the updater makes the launcher, so it has no compose project; this install's label then
+ * marks both the server colours (which carry a colour label) and the compose-made database (compose service `db`). Another stack's
+ * server and database (staging) have another project and label, so they are still counted as other containers. A launcher that
+ * knows neither leaves nothing out: the limits are then counted, which can only make runners smaller, never larger.
  */
 export function ownServerOrDb(labels: Record<string, string> | null | undefined, cfg: { composeProject?: string; installLabel?: string }): boolean {
   if (!labels) return false;
-  if (cfg.composeProject && labels[COMPOSE_PROJECT_LABEL] === cfg.composeProject && RESERVED_SERVICES.has(labels[COMPOSE_SERVICE_LABEL] ?? "")) return true;
+  const service = labels[COMPOSE_SERVICE_LABEL] ?? "";
+  if (cfg.composeProject && labels[COMPOSE_PROJECT_LABEL] === cfg.composeProject && RESERVED_SERVICES.has(service)) return true;
   const [k, ...rest] = (cfg.installLabel ?? "").split("=");
-  return !!k && rest.length > 0 && labels[k] === rest.join("=") && labels[COLOUR_LABEL] !== undefined;
+  const thisInstall = !!k && rest.length > 0 && labels[k] === rest.join("=");
+  return thisInstall && (labels[COLOUR_LABEL] !== undefined || RESERVED_SERVICES.has(service));
 }
 /** BOS-4032: one company's runner size from the shared budget. `neededBytes` (BOS-4106): what its settings need, when it got less. */
 export type RunnerSize = { memoryBytes: number; slots: number; why: string; neededBytes?: number };

@@ -4,8 +4,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { clearWhenOf } from "../src/services/alert-clearing.js";
 import { kindCeiling } from "../src/services/alert-kinds.js";
-import { RESERVED_MEMORY_ALERT_KEY, reservedMemoryOkReason, reservedMemoryText, runnerBudgetWatch } from "../src/services/check-limit.js";
-import type { LauncherBudget } from "../src/services/launcher.js";
+import { checkLimitReconciler, RESERVED_MEMORY_ALERT_KEY, reservedMemoryOkReason, reservedMemoryText, runnerBudgetWatch } from "../src/services/check-limit.js";
+import type { LauncherBudget, LauncherChecks } from "../src/services/launcher.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
 let close: () => Promise<void>;
@@ -59,7 +59,7 @@ describe("a warning before the server or database reaches its memory limit (BOS-
     const q = String(w.raised[0]!.question);
     expect(q).toContain("boss-man-db-1 is using 1.7 GB of its 2 GB limit (85%)");
     expect(q).not.toContain("boss-man-server-1");
-    expect(q).toContain("closes itself once every one has been under 70%");
+    expect(q).toContain("closes itself once the server and the database both give a reading under 70%");
     await w.watch(budget(0.5, 1.9));
     expect(w.raised).toHaveLength(1);
   });
@@ -93,6 +93,77 @@ describe("a warning before the server or database reaches its memory limit (BOS-
     await w2.watch({ ...budget(undefined, undefined), reserved: undefined });
     expect(w2.raised).toEqual([]);
     expect(await reservedMemoryOkReason(db, T0)).toBeNull();
+  });
+
+  it("stays open while the reading that raised it is missing, and while that container is gone", async () => {
+    const w = watcher();
+    await w.watch(budget(0.5, 1.7));
+    const calmAt = async (ms: number, b: LauncherBudget) => {
+      w.at(ms);
+      await w.watch(b);
+      return reservedMemoryOkReason(db, new Date(T0.getTime() + ms));
+    };
+    expect(await calmAt(60_000, budget(0.5, undefined))).toBeNull(); // the database's reading failed
+    const stopped = budget(0.5, undefined);
+    expect(await calmAt(120_000, { ...stopped, reserved: stopped.reserved!.slice(0, 1) })).toBeNull(); // the database is not running
+    expect(await calmAt(180_000, budget(undefined, 0.9))).toBeNull(); // now the server's reading failed
+    expect(await calmAt(240_000, budget(0.5, 0.9))).not.toBeNull();
+  });
+
+  it("closes after an update swaps the server's colour, and after the owner lifts the limit", async () => {
+    const w = watcher();
+    await w.watch(budget(2.6, 1.0));
+    const swapped = budget(0.5, 1.0);
+    swapped.reserved![0]!.name = "boss-man-server-green-1";
+    w.at(60_000);
+    await w.watch(swapped);
+    expect(await reservedMemoryOkReason(db, new Date(T0.getTime() + 60_000))).not.toBeNull();
+    const lifted = budget(undefined, undefined);
+    for (const r of lifted.reserved!) r.memoryBytes = 0;
+    w.at(120_000);
+    await w.watch(lifted);
+    expect(await reservedMemoryOkReason(db, new Date(T0.getTime() + 120_000))).not.toBeNull();
+  });
+
+  it("words the card for the install it is on: an image install has other settings and no Restart button", () => {
+    const image = reservedMemoryText(budget(2.6, 1.0).reserved!, true);
+    expect(image).toContain("BOSSMAN_SERVER_MEMORY_BYTES (a number of bytes");
+    expect(image).toContain("images.env");
+    expect(image).toContain("docker restart $(docker ps -q --filter label=com.bossman.colour)");
+    expect(image).not.toContain("Restart the server)");
+    const source = reservedMemoryText(budget(2.6, 1.0).reserved!);
+    expect(source).not.toContain("BOSSMAN_SERVER_MEMORY_BYTES");
+    expect(source).toContain("BOSSMAN_SERVER_MEMORY or BOSSMAN_DB_MEMORY");
+  });
+
+  // A source install: the server update sets the limits before "Build and update runners" rebuilds the launcher.
+  async function passes(b: LauncherBudget, plannedBytes: number) {
+    const drains: string[] = [];
+    const budgets: unknown[] = [];
+    const lc: LauncherChecks = { slots: 1, requested: 1, reason: null, memoryBytes: plannedBytes, agents: null, budget: b, runners: [{ slug: "a", slots: 1, memoryBytes: 10 * GB, plannedBytes, plannedSlots: 1 }] };
+    const rec = checkLimitReconciler({ slots: async () => 1, launch: { enabled: true, setChecks: async () => {}, checks: async () => lc }, onBudget: async (x) => void budgets.push(x), holdActive: async () => false, startDrain: async (why) => void drains.push(why) });
+    const did: string[] = [];
+    for (let i = 0; i < 5; i++) did.push(await rec.step());
+    return { drains, budgets, did };
+  }
+  const oldLauncher = (over: boolean, names = ["boss-man-server-1", "boss-man-db-1"]): LauncherBudget => ({ ...budget(undefined, undefined), reserved: undefined, others: names.map((name) => ({ name, memoryBytes: 2 * GB })), over });
+
+  it("does not restart runners smaller, or raise the over-the-machine card, for a launcher that still counts the server and database", async () => {
+    for (const over of [false, true]) {
+      const r = await passes(oldLauncher(over), 6 * GB);
+      expect(r.drains).toEqual([]);
+      expect(r.budgets).toEqual([]);
+      expect(new Set(r.did)).toEqual(new Set(["waiting"]));
+    }
+  });
+
+  it("still grows a runner under an old launcher, and acts as before on a new launcher or other containers", async () => {
+    expect((await passes(oldLauncher(false), 14 * GB)).drains.length).toBeGreaterThan(0);
+    for (const b of [oldLauncher(false, ["penpot-backend-1"]), budget(0.5, 1.0)]) {
+      const r = await passes(b, 6 * GB);
+      expect(r.drains.length).toBeGreaterThan(0);
+      expect(r.budgets).toHaveLength(5);
+    }
   });
 
   it("is registered as an owner-ladder alert that clears with reservedMemoryOk, and the text names no path or host", () => {

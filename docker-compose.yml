@@ -155,7 +155,8 @@ services:
     # Memory limits (docs/00-first-time-install.md, "Memory limits"): the database is among the last things the kernel kills.
     # BOS-4103: 2g by default, twice the most the database has been read using (about 1.0 GB while agents work; host readings of 29 Nov
     # and 5 Dec 2026), so a leak stops at a ceiling instead of taking the machine. The same value as memswap_limit means no swap on top:
-    # a database over its limit is restarted by Docker (it recovers from its log), not left swapping the host's disk. 0 = no cap.
+    # at the limit the kernel kills one of the database's processes (it recovers from its log, dropping connections for a few
+    # seconds), not left swapping the host's disk. 0 = no cap.
     # The launcher leaves it out of the runners' room (the host reserve is kept for it), so this limit shrinks no runner.
     # CPU weight is left at Docker's default 1024 (BOS-412): runners get 512, so the database wins on a busy host. Not set here on purpose: it would change the db config for nothing.
     mem_limit: ${BOSSMAN_DB_MEMORY:-2g}

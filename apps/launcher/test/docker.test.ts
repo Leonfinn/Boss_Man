@@ -253,7 +253,7 @@ describe("docker wait for the Claude pack installer (BOS-972)", () => {
   });
 });
 
-// BOS-4103: what the server and database use, counted the way `docker stats` does: the cgroup's memory less the reclaimable file cache.
+// BOS-4103: what the server and database use: the cgroup's memory less its reclaimable file cache.
 describe("docker memoryUse", () => {
   function statsSocket(body: unknown, status = 200) {
     const dir = mkdtempSync(path.join(tmpdir(), "bm-dock-"));
@@ -276,6 +276,13 @@ describe("docker memoryUse", () => {
     const f = statsSocket({ memory_stats: { usage: 1_500_000_000, limit: 2_147_483_648, stats: { inactive_file: 500_000_000 } } });
     expect(await dockerClient(f.sock).memoryUse("boss-man-db-1")).toEqual({ usedBytes: 1_000_000_000, limitBytes: 2_147_483_648 });
     expect(f.seen).toEqual(["GET /containers/boss-man-db-1/stats?stream=false&one-shot=true"]);
+  });
+
+  it("takes off the active file cache too, on either cgroup version: a big table just read is not memory in use", async () => {
+    const v2 = statsSocket({ memory_stats: { usage: 1900, limit: 2000, stats: { inactive_file: 100, active_file: 900 } } });
+    expect(await dockerClient(v2.sock).memoryUse("a")).toEqual({ usedBytes: 900, limitBytes: 2000 });
+    const v1 = statsSocket({ memory_stats: { usage: 1900, limit: 2000, stats: { total_inactive_file: 100, total_active_file: 900 } } });
+    expect(await dockerClient(v1.sock).memoryUse("a")).toEqual({ usedBytes: 900, limitBytes: 2000 });
   });
 
   it("reads the cgroup v1 name for the cache, and counts none when neither is there", async () => {

@@ -97,6 +97,7 @@ const checkLimit = checkLimitReconciler({
   companies: async () => readCompanyNeeds(db, scheduler.limits),
   // BOS-4032: one card while the runners and other containers are promised more memory than the machine has.
   onBudget: runnerBudgetWatch(db, {
+    imageInstall: env.BOSSMAN_IMAGE_INSTALL === "1",
     homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }),
     raise: async (input) => {
       const r = await alerts.raise(input);

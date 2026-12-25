@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher } from "../src/launcher.js";
 import { ownServerOrDb, planMemory, type HostContainer, type LauncherConfig } from "../src/spec.js";
+import { launcherSpec, type SwapReady } from "../../updater/src/spec.js";
 
 const GIB = 1024 ** 3;
 const TOKEN = `bmr_${"t".repeat(43)}`;
@@ -58,7 +59,7 @@ describe("ownServerOrDb: which containers are this install's own server and data
     expect(ownServerOrDb({ "com.docker.compose.project": "boss-man-staging", "com.docker.compose.service": "db" }, project)).toBe(false);
   });
   it("an image install's server colours (made by the updater) carry this install's label and a colour", () => {
-    const image = { composeProject: "boss-man", installLabel: "com.bossman.install=boss-man" };
+    const image = { installLabel: "com.bossman.install=boss-man" };
     expect(ownServerOrDb({ "com.bossman.install": "boss-man", "com.bossman.colour": "blue" }, image)).toBe(true);
     // Another install's colour, or one with no colour (a runner, a guard), is not.
     expect(ownServerOrDb({ "com.bossman.install": "other", "com.bossman.colour": "blue" }, image)).toBe(false);
@@ -182,6 +183,39 @@ describe("a launcher on a stand-in Docker (BOS-4103)", () => {
     await l.put("big", TOKEN);
     const read = (await l.checks()).budget!.reserved.map((o) => `${o.name} ${o.memoryBytes / GIB} ${o.usedBytes === undefined ? "-" : o.usedBytes / GIB}`).sort();
     expect(read).toEqual(["boss-man-db-1 2 1.7", "boss-man-nolimit-1 0 -", "boss-man-server-1 3 0.5"]);
+  });
+
+  it("on an image install (the updater's launcher has no compose project) leaves out its own database and server, and reads them", async () => {
+    // The labels the updater really puts on the launcher it makes, and the environment it gives it.
+    const made = launcherSpec(
+      { registry: "registry.example.com", installLabel: "com.bossman.install=boss-man", swap: { helpers: { launcherEnv: [], launcherMounts: [] }, socketHostPath: "/var/run/docker.sock", launcherNetwork: "boss-man_launcher" } } as unknown as SwapReady,
+      { version: "1.0.0", launcher: "sha256:a", runner: "sha256:b", netguard: "sha256:c" },
+    );
+    expect(made.Labels).not.toHaveProperty(["com.docker.compose.project"]);
+    const installLabel = made.Env.find((e) => e.startsWith("BOSSMAN_INSTALL_LABEL="))!.slice("BOSSMAN_INSTALL_LABEL=".length);
+    // docker-compose.images.yml: compose makes the database and labels it with the install; the updater makes the server colour.
+    const db = (project: string) => ({ ...srv(project, "db"), "com.bossman.install": project });
+    const colour = { "com.bossman.install": "boss-man", "com.bossman.colour": "blue" };
+
+    const run = async (serverLimit: number, dbLimit: number) => {
+      const h = host();
+      h.add("boss-man-server-blue", serverLimit, colour);
+      h.add("boss-man-db-1", dbLimit, db("boss-man"));
+      h.add("other-db-1", 1 * GIB, db("other"));
+      h.use.set("boss-man-server-blue", 0.5 * GIB);
+      h.use.set("boss-man-db-1", 1.7 * GIB);
+      const l = launcher({ ...liveConfig(undefined), installLabel }, h.docker);
+      for (const slug of slugs) await l.put(slug, TOKEN);
+      const limits = Object.fromEntries([...h.boxes.values()].filter((b) => b.labels["boss-man.company"] && b.labels["boss-man.launcher"]).map((b) => [b.name, b.memory]));
+      return { limits, budget: (await l.checks()).budget! };
+    };
+    const none = await run(0, 0);
+    const limited = await run(SERVER_LIMIT, DB_LIMIT);
+    expect(Object.keys(none.limits).length).toBe(3);
+    expect(limited.limits).toEqual(none.limits);
+    expect(limited.budget.budgetBytes).toBe(none.budget.budgetBytes);
+    expect(limited.budget.others.map((o) => o.name)).toEqual(["other-db-1"]);
+    expect(limited.budget.reserved.map((o) => `${o.name} ${o.usedBytes! / GIB}`).sort()).toEqual(["boss-man-db-1 1.7", "boss-man-server-blue 0.5"]);
   });
 
   it("with its own project unknown, counts the limits (smaller runners, never larger)", async () => {

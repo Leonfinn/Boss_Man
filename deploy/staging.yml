@@ -7,9 +7,9 @@
 # and secrets come from the staging folder's own .env and secrets/.
 #
 # Memory (BOS-4038): staging shares the host with production, so its server and database get a limit and a kill preference of
-# their own. docker-compose.yml leaves both uncapped (mem_limit 0) and protected from the kernel's memory killer (oom_score_adj
-# -500), which is right for production's server but not for a disposable copy beside it: staging would be spared ahead of
-# production's runners and could take any amount of the host's memory (the 8-9 Dec 2026 outage).
+# their own. docker-compose.yml gives production's 3g and 2g and protects both from the kernel's memory killer (oom_score_adj
+# -500), which is right for production but not for a disposable copy beside it: staging would be spared ahead of
+# production's runners, with production's room to grow into (the 8-9 Dec 2026 outage was before any of these limits).
 #   limit:  3g for the server and 1g for the database, unless the staging folder's .env sets BOSSMAN_SERVER_MEMORY or
 #           BOSSMAN_DB_MEMORY (0 = no limit; memswap_limit is set to the same value, so no swap on top). The server's JS heap cap is 1536 MiB (BOSSMAN_SERVER_HEAP_MB) and an empty
 #           staging database is small, so these leave room above the heap; the launcher counts both in the host's total.

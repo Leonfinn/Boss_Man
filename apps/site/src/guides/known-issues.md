@@ -19,18 +19,17 @@ Checked against Boss Man's code on 19 December 2026. Boss Man is in beta and cha
 
 **What to do:** there is no way round this in the app yet. See [Can several people log in?](/faq#can-several-people-log-in) in the FAQ.
 
-## The server and the database have no memory limit unless you set one
+## Older installs may have no memory limit on the server and database
 
-**What you see:** if the machine runs short of memory, everything on it slows down, and Boss Man may restart.
+**What you see:** new installs cap the server at 3 GB and the database at 2 GB, and Boss Man warns you when either gets close. An install set up before these limits may still have none on one or both.
 
-**What Boss Man already does:** each runner has its own memory limit, and runners are the first thing stopped if the machine runs out, never the server or the database. An agent run that uses too much memory is stopped on its own, and its work is picked up again on the next run.
-
-**Who it affects:** anyone running Boss Man on a machine with little spare memory, or next to other programs.
+**Who it affects:** installs set up before the limits were added.
 
 **What to do:**
 
-1. Check your machine against [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
-2. To cap the server and the database as well, set `BOSSMAN_SERVER_MEMORY` and `BOSSMAN_DB_MEMORY` in your `.env`. Measure how much your server uses before you choose a number. The settings are explained in [Memory limits](@repo/blob/main/docs/29-tune-and-troubleshoot.md#memory-limits).
+1. Build-from-source installs: the server gets its limit with the next update. For the database, first choose **Build and update runners** in **Settings → Server and runner → Updates**. Then, at a quiet moment, run `docker compose up -d --no-deps db` once in your Boss Man folder. Boss Man is offline for a few seconds while the database restarts.
+2. Image installs: an update in the app does not replace your compose file. At a quiet moment, download the newer `docker-compose.images.yml` and run the start command again, as described in [Install from images](@repo/blob/main/docs/35-install-from-images.md). The database restarts with its limit, and the server gets its limit at its next update.
+3. To choose other sizes, see [Memory limits](@repo/blob/main/docs/29-tune-and-troubleshoot.md#memory-limits).
 
 ## Build-from-source installs: runner changes wait for a runner update
 
