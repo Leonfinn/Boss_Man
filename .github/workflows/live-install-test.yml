@@ -1,0 +1,167 @@
+name: Daily install test
+
+# BOS-4139: the website's install command was broken from the day it was published until the owner tried it (BOS-4137). This
+# workflow is the check that does not need a person: every day, and straight after each run of the Install test workflow (which
+# follows every release), it reads the LIVE website's install guide, takes the install commands exactly as the page shows them, and
+# runs them unchanged on a clean, throwaway machine (x86 and arm64, real Docker, no Boss Man files, no cached images). A pass means
+# each command ended well and Boss Man answers /api/health. Nothing about the commands is kept in this repository: a page that shows a
+# command that cannot work (a 404 download, a placeholder that breaks the shell) fails here, which is the point.
+#
+# A red run is reported like any failed workflow on main: Boss Man's main CI watcher opens a ticket for the CEO (see
+# apps/server/src/services/main-ci.ts, DAILY_INSTALL_WORKFLOW) and the run's output is kept as an artifact for 14 days
+# (scripts/live-install-test.sh writes result.json and one output log per command).
+#
+# It reads a public web page and a public GitHub release; it needs no secret and changes nothing in the repository or the registries.
+# Its token can only read this repository's contents. Settings (all optional, Settings > Secrets and variables > Actions > Variables):
+#   LIVE_INSTALL_SITE_URL   the site's https origin to test (default: SITE_URL if set there, else the project's own site)
+#   LIVE_INSTALL_PAGES      guide pages to read, space separated, with no leading slash (default guides/install-on-linux)
+# A website publish happens outside GitHub, so an hourly run looks for one: every publish writes a new published.txt stamp
+# (scripts/publish-site.sh). When the stamp or the install commands have not been tested yet, the machines below run; otherwise
+# the hourly run ends after the gate job, in about a minute, and Boss Man's watcher ignores it. No token is needed for this.
+# Disk: each machine is thrown away after the run; what stays is its output folder, under 5 MB per machine (the script fails
+# the run when it is bigger), kept 14 days, and one tiny cache entry per publish (GitHub drops those unused for a week).
+on:
+  schedule:
+    - cron: "23 5 * * *" # the daily test
+    - cron: "41 * * * *" # has anything been published since the last test?
+  workflow_run:
+    workflows: ["Install test"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pages:
+        description: "Guide pages to read, space separated (default: the repository variable, else guides/install-on-linux)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  LIVE_INSTALL_SITE_URL: ${{ vars.LIVE_INSTALL_SITE_URL || vars.SITE_URL || 'https://bossman.website' }}
+  LIVE_INSTALL_PAGES: ${{ inputs.pages || vars.LIVE_INSTALL_PAGES || 'guides/install-on-linux' }}
+
+jobs:
+  # Decides whether the two machines below have anything to test. The daily run and a run started by hand always do. The hourly
+  # run does only when the website shows something not tested yet. The Release workflow runs four times a week and three of
+  # those make no release (BOS-4006); the Install test run that follows then ends green with its install jobs skipped, which
+  # changed nothing. When the Install test run's job list cannot be read the test runs (a skipped test is the worse mistake).
+  gate:
+    name: gate (is there anything new to test?)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # reads the Install test run's job list; needed on a private fork too
+    outputs:
+      test: ${{ steps.gate.outputs.test }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Read what the website shows now
+        id: site
+        run: |
+          if key="$(scripts/live-install-published-key.sh)"; then
+            printf '%s\n' "$key" > "$RUNNER_TEMP/published-key"
+            echo "key=$key" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not read the live website, so the hourly check does nothing; the daily run reports it."
+          fi
+      - name: Has this been tested already?
+        id: seen
+        if: ${{ steps.site.outputs.key != '' }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/published-key
+          key: live-install-published-${{ steps.site.outputs.key }}
+          lookup-only: true
+      - name: Decide whether to run the install test
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          INSTALL_RUN_ID: ${{ github.event.workflow_run.id }}
+          INSTALL_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          KEY: ${{ steps.site.outputs.key }}
+          SEEN: ${{ steps.seen.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          test=true
+          if [ "$EVENT_NAME" = schedule ] && [ "$SCHEDULE" = "41 * * * *" ]; then
+            if [ -z "$KEY" ] || [ "$SEEN" = true ]; then
+              test=false
+              echo "Nothing new on the website since the last test."
+            else
+              echo "The website was published since the last test; testing it."
+            fi
+          elif [ "$EVENT_NAME" = workflow_run ] && [ "$INSTALL_CONCLUSION" = cancelled ]; then
+            # A cancelled Install test run says nothing about the website; every other end (green, red) is worth a look.
+            test=false
+          elif [ "$EVENT_NAME" = workflow_run ]; then
+            state=""
+            for attempt in 1 2 3; do
+              if state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INSTALL_RUN_ID/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.name | startswith("install (")) | .conclusion] | if length == 0 then "unknown" elif all(. == "skipped") then "skipped" else "ran" end')"; then break; fi
+              state=""
+              sleep "${GATE_RETRY_SLEEP:-5}"
+            done
+            case "$state" in
+              skipped)
+                test=false
+                echo "::notice::The Install test run $INSTALL_RUN_ID installed nothing (its install jobs were skipped: no new release), so the website is unchanged. The daily run still tests it." ;;
+              ran) echo "The Install test run installed a release; testing the live website." ;;
+              *) echo "::warning::Could not read the Install test run's install jobs; testing the live website anyway." ;;
+            esac
+          fi
+          echo "test=$test" >> "$GITHUB_OUTPUT"
+      # Saved before the test on purpose: a publish that fails is not run again every hour (the daily run does that).
+      - name: Remember what is being tested
+        if: ${{ steps.gate.outputs.test == 'true' && steps.site.outputs.key != '' && steps.seen.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/published-key
+          key: live-install-published-${{ steps.site.outputs.key }}
+
+  live-install:
+    needs: gate
+    # The same job name on both machines on purpose: the main CI watcher opens one ticket per failing job and step, so a failure on both
+    # machines is one ticket for the CEO, not two. The empty expression stops GitHub adding the matrix values to the name. The
+    # watcher reads a run with no "live install" job as having tested nothing (main-ci.ts). The machine is in the artifact's name.
+    name: live install${{ '' }}
+    if: ${{ needs.gate.outputs.test == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # BOS-4350, as in ci.yml, publish.yml, release.yml and install-test.yml: Docker Hub pulls (pgvector, caddy) go through
+      # mirror.gcr.io, with Docker Hub itself as the fallback, so a Docker Hub refusal on GitHub's shared addresses is not a ticket.
+      # The pasted commands and their pinned digests are not touched. It runs before the page's commands start any container.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4350)
+        run: scripts/use-docker-mirror.sh
+      - name: Run the install commands from the live website, unchanged
+        env:
+          LIVE_INSTALL_OUT: ${{ runner.temp }}/live-install-out
+        run: scripts/live-install-test.sh
+      - name: Keep the output (runs even when the test failed)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: live-install-${{ matrix.arch }}
+          path: ${{ runner.temp }}/live-install-out
+          retention-days: 14
+          if-no-files-found: warn

@@ -35,6 +35,7 @@ import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem
 import { reviewTicketWriteRefusal } from "./services/skill-proposals.js";
 import { wipQueuedNote } from "./services/agent-wip.js";
 import { moveTicket } from "./services/ticket-moves.js";
+import { planSaveCheck } from "./services/plan-refs.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
 import { conflictNote } from "./services/merge-line-conflicts.js";
 import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptions.js";
@@ -567,6 +568,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (!manager && !featureOnly && !setupOnly && (otherChange || waitsOn === undefined || !scope.agentId)) return fail("Only your company's CEO or a manager can reorganise tickets. Your own ticket's assignee can change its waitsOn, or its ownerSetup alone. A product manager can attach a ticket to a feature or detach it (featureId alone).");
       if (setupOnly && !scope.agentId) return fail("Only an agent's run can change a ticket's setup steps here.");
       const planGiven = ceoPlan !== undefined || ceoPlanDeadline !== undefined;
+      let planWarning = "";
       if (planGiven) {
         const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
         if (me?.role !== "ceo") return fail("Only the CEO sets a plan with a deadline on a ticket.");
@@ -575,6 +577,10 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           const at = new Date(ceoPlanDeadline).getTime();
           if (at <= Date.now()) return fail("ceoPlanDeadline must be in the future.");
           if (at > Date.now() + 30 * 86_400_000) return fail("ceoPlanDeadline must be within 30 days.");
+          // BOS-3953: a plan naming a card that is no longer open is refused; a done ticket is a warning in the reply.
+          const planCheck = await planSaveCheck(db, scope.companyId, ceoPlan);
+          if (planCheck.refusal) return fail(planCheck.refusal);
+          planWarning = planCheck.warning;
         } else if (ceoPlanDeadline) return fail("ceoPlanDeadline goes with ceoPlan. To clear a plan, pass ceoPlan null.");
       }
       if (size !== undefined && size !== null && !isTaskSize(size)) return fail(`${size} is not a size: ${SIZE_SCALE}, or null to clear it.`);
@@ -685,7 +691,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const markNote = fixesMergeCheck === true ? await githubOnlyMarkWarning(db, ticketId).catch(() => "") : "";
         // The new title or body says "after BOS-n" with no link to it (BOS-1375): advice only, read after the links above are written.
         const orderWarn = title !== undefined || body !== undefined ? unlinkedOrderWarning([title, body], new Set((await db.select({ number: tickets.number }).from(ticketDependencies).innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId)).where(eq(ticketDependencies.blockedTicketId, ticketId))).flatMap((r) => (r.number === null ? [] : [r.number])))) : "";
-        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${retiedCheckNote(retiedLinks)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}`);
+        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${retiedCheckNote(retiedLinks)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}${planWarning}`);
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);
         throw err;

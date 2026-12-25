@@ -196,6 +196,91 @@ describe("CEO withdraws merge-retry cards covered by a shared-fault or CI-pause 
     expect(startedAfterClose).toEqual([ticket.id]);
   });
 
+  it("BOS-4538: withdraws a merge card when replacedBy names a grouped undelivered-wakes card holding shared-check-failure as the second member, and refuses one without it", async () => {
+    const c = (ctx = await setup());
+    const { ticket, review } = await approvedReviewTicket(c, "Grouped shared fault ticket");
+    const merge = await insertMergeCard(c, ticket.id, { rung: "owner" });
+
+    const [groupedWithoutShared] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "question",
+        status: "open",
+        raisedByAgentId: null,
+        question: "2 undelivered wakes for Engineer (its wake did not start within 10 minutes).",
+        options: ["Got it", "Not a fault"],
+        recommendedOption: "Got it",
+        tier: "ceo",
+        context: {
+          type: "question",
+          decisionsKind: "alert:fault",
+          fault: { kind: "blocker-done-not-moved", key: `undelivered-wakes:${c.worker.id}` },
+          undeliveredWakes: {
+            agentId: c.worker.id,
+            agentName: "Engineer",
+            grouped: true,
+            members: [
+              { cardId: randomUUID(), key: "blocker-done-not-moved:t1", kind: "blocker-done-not-moved", ticketId: null, label: "Ticket 1", why: "its wake did not start within 10 minutes", question: "Ticket 1 stuck", clearWhen: [] },
+              { cardId: randomUUID(), key: "no-landing:t2", kind: "no-landing", ticketId: null, label: "Ticket 2", why: "its wake did not start within 10 minutes", question: "Ticket 2 stuck", clearWhen: [] },
+            ],
+          },
+        },
+      })
+      .returning();
+
+    const refused = await ceoWithdraw(c, {
+      id: merge.id,
+      note: "Trying to withdraw against a grouped card with no shared-check-failure member.",
+      replacedBy: `card:${groupedWithoutShared!.id}`,
+    });
+    expect(isError(refused), textOf(refused)).toBe(true);
+    expect((await cardRow(c, merge.id)).status).toBe("open");
+
+    const [groupedWithSharedSecond] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "question",
+        status: "open",
+        raisedByAgentId: null,
+        question: "2 undelivered wakes for Engineer (its wake did not start within 10 minutes).",
+        options: ["Got it", "Not a fault"],
+        recommendedOption: "Got it",
+        tier: "ceo",
+        context: {
+          type: "question",
+          decisionsKind: "alert:fault",
+          fault: { kind: "blocker-done-not-moved", key: `undelivered-wakes:${c.worker.id}` },
+          undeliveredWakes: {
+            agentId: c.worker.id,
+            agentName: "Engineer",
+            grouped: true,
+            members: [
+              { cardId: randomUUID(), key: "blocker-done-not-moved:t1", kind: "blocker-done-not-moved", ticketId: null, label: "Ticket 1", why: "its wake did not start within 10 minutes", question: "Ticket 1 stuck", clearWhen: [] },
+              { cardId: randomUUID(), key: "check-step:test:enospc", kind: "shared-check-failure", ticketId: null, label: "Shared CI failure", why: "its wake did not start within 10 minutes", question: "Shared check failure", clearWhen: [] },
+            ],
+          },
+        },
+      })
+      .returning();
+
+    const accepted = await ceoWithdraw(c, {
+      id: merge.id,
+      note: "Covered by the open grouped fault card carrying shared-check-failure.",
+      replacedBy: `card:${groupedWithSharedSecond!.id}`,
+    });
+    expect(isError(accepted), textOf(accepted)).toBe(false);
+    expect((await cardRow(c, merge.id)).status).toBe("withdrawn");
+    expect((await ticketRow(c, ticket.id)).systemState).toBe("review");
+    const [rr] = await c.db.select().from(reviewRequests).where(eq(reviewRequests.id, review.id));
+    expect(rr!.status).toBe("approved");
+    const hold = await openHold(c.db, ticket.id);
+    expect(hold).not.toBeNull();
+    const waits = await c.db.select().from(reviewHoldWaits).where(eq(reviewHoldWaits.holdId, hold!.id));
+    expect(waits.map((w) => w.blockerDecisionId)).toContain(groupedWithSharedSecond!.id);
+  });
+
   it("withdraws a merge card (CEO rung or owner rung) when replacedBy names an open GitHub CI-pause card", async () => {
     const c = (ctx = await setup());
     const { ticket: t1, review: r1 } = await approvedReviewTicket(c, "Paused ticket on owner rung");

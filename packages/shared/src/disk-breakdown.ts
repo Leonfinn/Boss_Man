@@ -157,6 +157,10 @@ export type DiskBreakdownInput = {
   reservedBytes: number;
   /** The daily database backups' total size, from the backup service's last status row (null: none recorded). */
   backupsBytes: number | null;
+  /** BOS-4053: all database backups on the host (update, rebuild and daily), from the host report (null: not reported). */
+  allBackupsBytes?: number | null;
+  /** BOS-4053: the byte ceiling for all database backups combined. */
+  backupsCeilingBytes?: number | null;
   databaseBytes: number | null;
   /** Each non-Docker part's size 7 days ago, by part key (null: no week-old reading). */
   weekAgoParts: Record<string, number> | null;
@@ -198,7 +202,16 @@ export function diskBreakdown(input: DiskBreakdownInput): DiskBreakdown {
           : detail,
     });
   }
-  if (input.backupsBytes !== null) {
+  if (input.allBackupsBytes !== undefined && input.allBackupsBytes !== null) {
+    parts.push({
+      key: "backups",
+      label: "Database backups",
+      value: input.allBackupsBytes,
+      weekAgo: input.weekAgoParts?.allBackups ?? null,
+      ...(input.backupsCeilingBytes !== undefined ? { ceiling: input.backupsCeilingBytes } : {}),
+      note: "all database backups on the host (update, rebuild and daily dumps)",
+    });
+  } else if (input.backupsBytes !== null) {
     parts.push({ key: "backups", label: "Daily database backups", value: input.backupsBytes, weekAgo: input.weekAgoParts?.backups ?? null, note: "the newest daily copies of the database that the backup service keeps" });
   }
   if (input.reservedBytes > 0) {

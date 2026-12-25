@@ -267,6 +267,11 @@ export const runners = pgTable("runners", {
     /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
     opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
   }>(),
+  /**
+   * BOS-4051: each ticket's kept scratch size (BOSSMAN_SCRATCH) from the runner's last report that had them (null until then), so
+   * the next run on a ticket over the ceiling is told how big its folder is. The whole list goes with the disk report.
+   */
+  diskScratch: jsonb("disk_scratch").$type<{ ticketId: string; bytes: number }[]>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
@@ -929,6 +934,12 @@ export const runs = pgTable("runs", {
   costCheck: text("cost_check"),
   purpose: text("purpose"),
   /**
+   * BOS-4547: whether this run was given the company's tool servers, decided once by the scheduler when it made the run
+   * (runCapabilities().skillsAndToolServers). The server hands a run the logins of the company's tool servers only when
+   * this is true; null (a run from before this column), false or no run row all mean "hand none over" (secrets.resolveCompanyEnv).
+   */
+  toolServersGiven: boolean("tool_servers_given"),
+  /**
    * BOS-2088: the run started while an update held other work, because its ticket is urgent or fixes a live problem
    * (wake-classes.ts duringUpdate). No update waits for it (runner-busy.ts updateWaitCountsRun): the swap cuts it off and
    * the interrupted-run recovery resumes it afterwards.
@@ -1440,6 +1451,29 @@ export const reviewRequests = pgTable(
 );
 
 /**
+ * BOS-4656: the base, head and diff-text hash a reviewer run's first `review diff` page read, so every later page
+ * (offset or path) is guaranteed to come from that exact diff. The runner includes uncommitted files, so the text can
+ * change while base and head do not; diffHash catches that too. If the diff changed, the branch moved, the base can no
+ * longer be read, or another run replaced the pin, the page is refused and the reviewer starts again from page 1,
+ * which replaces this row. staleBase keeps BOS-2986's warning on later pages.
+ */
+export const reviewDiffPins = pgTable(
+  "review_diff_pins",
+  {
+    id: id(),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    reviewerAgentId: uuid("reviewer_agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    runId: uuid("run_id").notNull(),
+    baseCommit: text("base_commit").notNull(),
+    head: text("head").notNull(),
+    diffHash: text("diff_hash").notNull(),
+    staleBase: text("stale_base"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("review_diff_pins_slot").on(t.ticketId, t.reviewerAgentId)],
+);
+
+/**
  * A reviewer's "passed, but hold the merge" (BOS-808). The review itself stays approved; nothing merges while a hold
  * is open. Kept apart from ticket_dependencies so a held ticket is never shown as "Blocked by" nor released by the
  * blocker sweep. One open hold per ticket.
@@ -1706,6 +1740,30 @@ export const failureSignatures = pgTable(
     index("failure_signatures_lookup").on(t.ticketId, t.signature, t.createdAt),
     index("failure_signatures_company_recent").on(t.companyId, t.createdAt),
   ],
+);
+
+/**
+ * BOS-3671: check failures whose cause an agent found, so the next ticket that fails the same way is told the cause and fix on
+ * its bounce ("Seen before"). The signature is the failed step and what failed there (known-failure-signature.ts). At most 500 per
+ * company; a row not matched in 90 days is dropped.
+ */
+export const knownFailures = pgTable(
+  "known_failures",
+  {
+    id: id(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    signature: text("signature").notNull(),
+    cause: text("cause").notNull(),
+    fix: text("fix").notNull(),
+    /** The ticket whose failure was diagnosed. */
+    foundTicketId: uuid("found_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
+    recordedByAgentId: uuid("recorded_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
+    /** When a failed check last matched it (or when it was recorded): the 90-day drop and the 500-row cap go by this. */
+    lastMatchedAt: timestamp("last_matched_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: createdAt(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("known_failures_signature").on(t.companyId, t.signature), index("known_failures_last_matched").on(t.companyId, t.lastMatchedAt)],
 );
 
 /** Agent-to-agent nudges (R86), kept for the pair rate limit and ping-pong detection. */
