@@ -793,6 +793,11 @@ export const engagements = pgTable(
     counterTerms: jsonb("counter_terms"),
     /** What the provider handed over: a summary plus git refs, artifact links or instructions. */
     delivery: jsonb("delivery"),
+    /**
+     * BOS-4301: an agreed later date. While it is in the future the idle-engagement sweep stays quiet on
+     * this engagement (e.g. a check running until a set day), set through the engagement tool by either side.
+     */
+    quietUntil: timestamp("quiet_until", { withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [check("engagements_distinct_companies", sql`${t.requesterCompanyId} <> ${t.providerCompanyId}`)],
