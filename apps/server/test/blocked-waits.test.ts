@@ -14,6 +14,8 @@ import { activity, decisions, runners, runs, settings, ticketDependencies, ticke
 import { issueRunToken } from "../src/mcp.js";
 import { agentWipCount } from "../src/services/agent-wip.js";
 import { wakeWatchers } from "../src/services/watch-triggers.js";
+import { MERGED_BLOCKED_REFUSAL } from "../src/services/watching-state.js";
+import { RECEIPT_REFUSAL } from "../src/services/host-fact-gate.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -56,9 +58,12 @@ async function setup(limits: { agent?: number } = {}) {
   const block = async (c: Client, ticketId: string, extra: Record<string, unknown> = {}) =>
     textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "blocked", summary: "Waiting.", ...extra } }));
   // DR-080 (BOS-3108): a merged ticket's watch is recorded with state watching, never blocked.
+  // BOS-3707: a watch names a trigger or an outside reason; a call with neither (and no watching_for to refuse on) gets an outside reason here, so the tests of other rules keep their own shape.
   const watch = async (c: Client, ticketId: string, extra: Record<string, unknown> = {}) =>
+    textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "watching", summary: "Watching.", ...(extra.watch_trigger || extra.watch_outside || (extra.watch_until && !extra.watching_for) ? {} : { ...(extra.watching_for ? {} : { watching_for: "a panel only the owner can open" }), watch_outside: "a panel only the owner can open" }), ...extra } }));
+  const watchRaw = async (c: Client, ticketId: string, extra: Record<string, unknown> = {}) =>
     textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "watching", summary: "Watching.", ...extra } }));
-  return { ...built, db, req, company, ceo, worker, project, sent, emit, ticket, put, row, mcp, block, watch, runnerId: reg.runnerId as string };
+  return { ...built, db, req, company, ceo, worker, project, sent, emit, ticket, put, row, mcp, block, watch, watchRaw, runnerId: reg.runnerId as string };
 }
 
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
@@ -220,8 +225,67 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     expect(kinds).not.toContain("date_park_alert");
   });
 
+  // BOS-3707: a watch names the event that wakes it or one outside reason; with neither the move is refused, and the words never wake it.
+  it("refuses a watch that names neither a trigger nor an outside reason, and a move into Watching with neither", async () => {
+    const c = await setup();
+    const agent = await c.mcp(c.worker.id);
+    const merged = { systemState: "in_progress" as const, mergeCommit: "d".repeat(40), mergedAt: new Date(), acceptanceCriteria: [{ text: "A week of real use shows no new alerts", after: "merge" as const }] };
+    const t = await c.ticket();
+    await c.put(t.id, merged);
+    // The words of a watch, even "the next real update", name nothing Boss Man records.
+    expect(await c.watchRaw(agent, t.id, { watching_for: "the next real update" })).toMatch(/A watch names what wakes it/);
+    // A move into Watching with no watching_for at all is refused the same way.
+    expect(await c.watchRaw(agent, t.id)).toMatch(/A watch names what wakes it/);
+    expect((await c.row(t.id)).systemState).toBe("in_progress");
+    // Both, or an outside reason with no line, are refused too.
+    expect(await c.watchRaw(agent, t.id, { watching_for: "x", watch_trigger: "server_update", watch_outside: "a panel only the owner can open" })).toMatch(/not both/);
+    expect(await c.watchRaw(agent, t.id, { watch_outside: "a panel only the owner can open" })).toMatch(/goes with watching_for/);
+    expect(await c.watchRaw(agent, t.id, { watching_for: "x", watch_outside: "two\nlines" })).toMatch(/one line/);
+    // An outside reason is stored and moves the ticket.
+    expect(await c.watchRaw(agent, t.id, { watching_for: "the owner's own panel", watch_outside: "a panel only the owner can open" })).toContain("is now watching");
+    const r = await c.row(t.id);
+    expect([r.systemState, r.watchOutside, r.watchTrigger]).toEqual(["watching", "a panel only the owner can open", null]);
+    // Already in Watching, a note-only call keeps the watch it has.
+    expect(await c.watchRaw(agent, t.id)).toContain("is now watching");
+    expect((await c.row(t.id)).watchOutside).toBe("a panel only the owner can open");
+    // A new watching_for with neither is refused again.
+    expect(await c.watchRaw(agent, t.id, { watching_for: "something else" })).toMatch(/A watch names what wakes it/);
+  });
+
+  // BOS-3707: the refusals that send an agent to Watching say what a watch needs.
+  it("the merged-work Blocked refusal and the receipt refusal both offer watch_outside", () => {
+    expect(MERGED_BLOCKED_REFUSAL).toContain("watch_outside");
+    expect(RECEIPT_REFUSAL).toContain("watch_outside");
+  });
+
+  it("naming the event of a watch already on keeps its end date and stops the daily re-read", async () => {
+    const c = await setup();
+    const agent = await c.mcp(c.worker.id);
+    const day = 86_400_000;
+    const liveAt = new Date(Date.now() - 10 * day);
+    const t = await c.ticket();
+    await c.put(t.id, { systemState: "in_progress", mergeCommit: "d".repeat(40), mergedAt: liveAt, liveAt, acceptanceCriteria: [{ text: "A week of real use shows no new alerts", after: "merge" as const }] });
+    await c.watchRaw(agent, t.id, { watching_for: "the owner's own panel", watch_outside: "a panel only the owner can open" });
+    expect((await c.row(t.id)).monitorNote).toMatch(/Daily re-read of your watch/);
+    expect((await c.row(t.id)).monitorAt).not.toBeNull();
+
+    // No watch_until: the watch keeps the end date it had (14 days after go-live), not the event default (a day from now here).
+    const reply = await c.watchRaw(agent, t.id, { watching_for: "the next real server update", watch_trigger: "server_update" });
+    expect(reply).toContain("keeps its end date");
+    const r = await c.row(t.id);
+    expect(r.watchUntil?.getTime()).toBe(liveAt.getTime() + 14 * day);
+    expect([r.watchTrigger, r.watchOutside]).toEqual(["server_update", null]);
+    expect([r.monitorAt, r.monitorNote]).toEqual([null, null]);
+
+    // A date the agent gave earlier stays too, when the watch is re-set without one.
+    const chosen = new Date(Date.now() + 20 * day);
+    await c.watchRaw(agent, t.id, { watching_for: "the owner's own panel", watch_outside: "a panel only the owner can open", watch_until: chosen.toISOString() });
+    await c.watchRaw(agent, t.id, { watching_for: "the owner's own panel, again", watch_outside: "a panel only the owner can open" });
+    expect((await c.row(t.id)).watchUntil?.getTime()).toBe(chosen.getTime());
+  });
+
   // BOS-2288: a watch names the event that wakes it, or gets a daily re-read; the event wakes only the matching watchers.
-  it("a watch with no trigger books a daily re-read and says so; a named trigger is stored and wakes its watchers", async () => {
+  it("a watch with an outside reason books a daily re-read and says so; a named trigger is stored and wakes its watchers", async () => {
     const c = await setup();
     const agent = await c.mcp(c.worker.id);
     const merged = { systemState: "in_progress" as const, mergeCommit: "d".repeat(40), mergedAt: new Date(), acceptanceCriteria: [{ text: "A week of real use shows no new alerts", after: "merge" as const }] };
@@ -229,6 +293,7 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     await c.put(none.id, merged);
     const reply = await c.watch(agent, none.id, { watching_for: "a week of real use" });
     expect(reply).toMatch(/booked a re-read of this watch once a day/);
+    expect(reply).toMatch(/Outside reason: a panel only the owner can open/);
     const r = await c.row(none.id);
     expect(r.watchTrigger).toBeNull();
     expect(r.monitorNote).toMatch(/Daily re-read of your watch: a week of real use/);

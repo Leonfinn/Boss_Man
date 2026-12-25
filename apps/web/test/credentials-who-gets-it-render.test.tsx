@@ -140,7 +140,8 @@ const devices = [
 describe.skipIf(!browser)("the Add form asks which agents get a key, on the real page (BOS-4444)", () => {
   it("built the question with nothing chosen, then with the long name ticked", () => {
     expect(withNothing).toContain("Which agents get this key");
-    expect(withNothing).not.toContain('type="checkbox"');
+    // Agent names appear only as tick-boxes, so none here means no agent list yet.
+    expect(withNothing).not.toContain("A very long agent name");
     expect(withPicked).toContain("A very long agent name");
   });
 

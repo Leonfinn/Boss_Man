@@ -268,6 +268,8 @@ export function projectRoutes(
     // Names the fields only, never their values: a repo address or command could carry something private (BOS-1987).
     const changed = Object.keys(b);
     if (changed.length) await record(db, { companyId: p.companyId, kind: "settings", summary: `Owner changed project ${p.name}: ${changed.join(", ")}` });
+    // BOS-4632: with no repo its unmerged builds get no merge commit, so their checks stop waiting on one.
+    if (fields.repoUrl === null) await work.alignProjectCheckLinks(p.id);
     // BOS-4243: leaving "every merge" releases what waited on GitHub and tells the owner what no longer happens.
     if (fields.githubCi !== undefined && before && p.gitHost === "github") await githubCiChanged(db, deps.githubCi, p, before.githubCi, fields.githubCi);
     return p;

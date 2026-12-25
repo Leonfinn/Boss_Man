@@ -12,6 +12,9 @@ import type { NotifyInput } from "./notifications.js";
 
 const KEY = "release-watch";
 const UPDATER_WATCH_INCIDENT_SEEN_KEY = "updater_watch_incident_seen";
+const UPDATER_LOG_CAP_NOTICE_SEEN_KEY = "updater_log_cap_notice_seen";
+export const COMPOSE_LOG_CAP_COMMAND = "docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy";
+const VALID_COMPOSE_LOG_CAP_SERVICES = new Set(["db", "backup", "proxy", "setup"]);
 const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DAY_MS = 24 * 3_600_000;
@@ -86,10 +89,21 @@ export type UpdaterWatchStatus = {
   state: "healthy" | "degraded" | "down" | "paused";
   consecutiveFails: number;
   alertChannel: "ntfy_local" | "ntfy_url" | "webhook" | "none";
+  /** BOS-4180: true only after a real 2xx delivery on the active route. */
+  alertDeliveryProved?: boolean;
   heartbeatConfigured: boolean;
   downSince: string | null;
   pausedUntil: string | null;
   lastIncident: UpdaterWatchIncident | null;
+  /** BOS-4180: secret-free warnings for invalid optional watch env settings. */
+  configWarnings?: string[];
+};
+
+/** BOS-4126: read-only compose container log-cap snapshot from updater GET /status. */
+export type ComposeLogCaps = {
+  uncapped: string[];
+  ceilingMb: number;
+  checkedAt: string;
 };
 
 /** What the updater says it is doing (its GET /status, trimmed to what the owner reads). */
@@ -100,9 +114,31 @@ export type UpdaterProgress = {
   report: { level: "info" | "problem"; text: string; acknowledged: boolean } | null;
   /** BOS-4040: updater watchman status; null or absent on older updaters. */
   watch?: UpdaterWatchStatus | null;
+  /** BOS-4126: compose-owned container log-cap check; null or absent on older updaters. */
+  composeLogCaps?: ComposeLogCaps | null;
 };
 
 export type WatchNtfyRoute = { url: string; topic: string; token: string | null };
+
+/**
+ * BOS-4212: Reads the saved ntfy route for updater sync without ever silently downgrading a saved
+ * tokenSecretId to token: null when the secret store fails to reveal it.
+ */
+export function buildNtfyRouteReader(deps: {
+  getSettings: () => Promise<{ ntfy: { url: string; topic: string; tokenSecretId: string | null } | null }>;
+  revealSecret: (id: string) => Promise<string | null>;
+}): () => Promise<WatchNtfyRoute | null> {
+  return async () => {
+    const ntfy = (await deps.getSettings()).ntfy;
+    if (!ntfy) return null;
+    if (!ntfy.tokenSecretId) return { url: ntfy.url, topic: ntfy.topic, token: null };
+    const token = await deps.revealSecret(ntfy.tokenSecretId);
+    if (typeof token !== "string" || token.trim().length === 0) {
+      throw new Error("ntfy token secret could not be revealed");
+    }
+    return { url: ntfy.url, topic: ntfy.topic, token };
+  };
+}
 
 /** BOS-2713: whether this server can ask the updater to install, and what the updater is doing. */
 export type InstallView = { linked: boolean; updater: UpdaterProgress | null };
@@ -230,6 +266,12 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
         };
       }
     }
+    const configWarnings = Array.isArray(w.configWarnings)
+      ? w.configWarnings
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .slice(0, 20)
+          .map((x) => x.trim().slice(0, 300))
+      : [];
     return {
       version: 1,
       enabled: w.enabled !== false,
@@ -237,23 +279,37 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
       state: st,
       consecutiveFails: w.consecutiveFails,
       alertChannel: chan,
+      ...(typeof w.alertDeliveryProved === "boolean" ? { alertDeliveryProved: w.alertDeliveryProved } : {}),
       heartbeatConfigured: w.heartbeatConfigured,
       downSince: typeof w.downSince === "string" ? w.downSince : null,
       pausedUntil: typeof w.pausedUntil === "string" ? w.pausedUntil : null,
       lastIncident,
+      ...(configWarnings.length > 0 ? { configWarnings } : {}),
     };
+  }
+
+  function parseComposeLogCaps(raw: unknown): ComposeLogCaps | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const r = raw as Record<string, unknown>;
+    if (!Array.isArray(r.uncapped)) return null;
+    const uncapped = r.uncapped.filter((s): s is string => typeof s === "string" && VALID_COMPOSE_LOG_CAP_SERVICES.has(s));
+    const ceilingMb = typeof r.ceilingMb === "number" && Number.isInteger(r.ceilingMb) && r.ceilingMb > 0 ? r.ceilingMb : 30;
+    const checkedAt = typeof r.checkedAt === "string" ? r.checkedAt : "";
+    return { uncapped, ceilingMb, checkedAt };
   }
 
   function progressOf(j: Record<string, unknown>): UpdaterProgress {
     const rep = j.report as { level?: unknown; text?: unknown; acknowledged?: unknown } | null | undefined;
     const err = j.error as { code?: unknown; message?: unknown } | null | undefined;
     const watch = parseWatchStatus(j.watch);
+    const composeLogCaps = parseComposeLogCaps(j.composeLogCaps);
     return {
       stage: typeof j.stage === "string" ? j.stage : "idle",
       version: typeof j.version === "string" ? j.version : null,
       error: err && typeof err.message === "string" ? { code: String(err.code ?? ""), message: err.message } : null,
       report: rep && typeof rep.text === "string" ? { level: rep.level === "problem" ? "problem" : "info", text: rep.text, acknowledged: rep.acknowledged === true } : null,
       ...(watch ? { watch } : {}),
+      ...(composeLogCaps ? { composeLogCaps } : {}),
     };
   }
 
@@ -279,8 +335,17 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
    */
   async function syncAlertRoute(route?: WatchNtfyRoute | null): Promise<boolean> {
     if (!linked) return false;
-    const target = route !== undefined ? route : deps.readNtfyRoute ? await deps.readNtfyRoute().catch(() => null) : undefined;
-    if (target === undefined) return false;
+    let target: WatchNtfyRoute | null | undefined = route;
+    if (target === undefined) {
+      if (!deps.readNtfyRoute) return false;
+      try {
+        target = await deps.readNtfyRoute();
+      } catch (err) {
+        // BOS-4212: Never substitute null on a transient settings/secret read failure, which would wipe the saved route.
+        deps.log?.(`watch alert route sync: could not read saved ntfy route (${(err as Error)?.message ?? String(err)}); keeping existing updater route`);
+        return false;
+      }
+    }
     try {
       const r = await callUpdater("PUT", "/watch/alert-route", { ntfy: target });
       if (r.status === 200) return true;
@@ -290,6 +355,41 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * BOS-4126: when the updater reports compose-owned containers with no log limit (an older install), send the owner one alert naming
+   * them and the exact command, and forget it once they all have a limit. Told again only when a container joins the list: a shorter
+   * list, or one that shrinks and comes back while the command is still owed, is the same news.
+   */
+  async function syncLogCapNotice(given?: ComposeLogCaps | null): Promise<boolean> {
+    if (!linked) return false;
+    const caps = given !== undefined ? given : ((await updaterProgress())?.composeLogCaps ?? null);
+    if (!caps) return false;
+    const [seenRow] = await db.select().from(settings).where(eq(settings.key, UPDATER_LOG_CAP_NOTICE_SEEN_KEY));
+    if (caps.uncapped.length === 0) {
+      if (seenRow) {
+        await db.delete(settings).where(eq(settings.key, UPDATER_LOG_CAP_NOTICE_SEEN_KEY));
+      }
+      return false;
+    }
+    const told = ((seenRow?.value as { services?: string } | undefined)?.services ?? "").split(",").filter(Boolean);
+    if (caps.uncapped.every((svc) => told.includes(svc))) return false;
+    const signature = [...new Set([...told, ...caps.uncapped])].sort().join(",");
+    const serviceList = caps.uncapped.join(", ");
+    await deps.notify({
+      companyId: null,
+      agentId: null,
+      level: "flag",
+      title: "Container log limit missing on older install",
+      body: `These containers have no log limit (${serviceList}), so Docker keeps their logs until the disk fills. To give each one a ${caps.ceilingMb} MB limit, download the newer docker-compose.images.yml from https://github.com/${repo}/releases into your install folder and run once: ${COMPOSE_LOG_CAP_COMMAND}. It restarts the database, so Boss Man is offline while that happens, usually under a minute: pick a quiet moment. Your database volume and backups are untouched. The notice in Settings → Server and runner → Updates clears by itself about 5 minutes later.`,
+      link: "#/settings/updates",
+    });
+    await db
+      .insert(settings)
+      .values({ key: UPDATER_LOG_CAP_NOTICE_SEEN_KEY, value: { services: signature, at: now().toISOString() } })
+      .onConflictDoUpdate({ target: settings.key, set: { value: { services: signature, at: now().toISOString() } } });
+    return true;
   }
 
   /**
@@ -508,7 +608,9 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
           run: async () => {
             if (deps.isLeader && !deps.isLeader()) return;
             await syncAlertRoute();
-            await syncWatchIncident();
+            const up = await updaterProgress();
+            await syncWatchIncident(up?.watch ?? null);
+            await syncLogCapNotice(up?.composeLogCaps ?? null);
           },
           onError: (err, name, wait) => deps.log?.(`${name} failed: ${(err as Error)?.message ?? String(err)} (next try in ${Math.round(wait / 1000)} s)`),
         })
@@ -527,5 +629,5 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     };
   }
 
-  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons, watchStatus, syncAlertRoute, syncWatchIncident };
+  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons, watchStatus, syncAlertRoute, syncWatchIncident, syncLogCapNotice };
 }

@@ -8,7 +8,7 @@ import { setHold, useHold } from "../../hold";
 import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
 import { Breakdown } from "../../components/Breakdown";
-import { CHECK_PEAK_GB, type Breakdown as BreakdownData } from "@boss-man/shared";
+import { CHECK_PEAK_GB, SCRATCH_TICKET_CEILING_BYTES, type Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
 import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
@@ -19,6 +19,7 @@ import { GuideLink } from "../../guide-links";
 import { CheckWorkers, type CheckWorkerView } from "./CheckWorkers";
 import { ReleaseNotice, type ReleaseWatchView } from "./ReleaseNotice";
 import { DEFAULT_POLICY, policyLine, policyValid, SlotSplitFields, type SlotPolicy } from "./SlotSplit";
+import { screenName, speedMs, slowestScreens, type OwnerRouteSpeed } from "./screen-speed";
 import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyTag, HistoryReason, historyWaitingOn, historyWhat, holdWordsLocal, inAbout, runnerProgress, trialRunnerLine, updateStatus, type RunnerProgress, type DeployWaitView, type HistoryRow, type MaintenanceView, type Report, type SelfDeployView, type UpdateStatus, type WrapUpRun, type WrapUpStatus } from "./updates";
 
 /**
@@ -89,6 +90,8 @@ type ServerHealthView = {
   breakdown?: DiskBreakdownView | null;
   /** BOS-3455: the database's biggest tables today. */
   biggestTables?: { name: string; bytes: number; weekAgoBytes?: number | null }[];
+  /** BOS-4051: tickets whose kept scratch is over the per-ticket ceiling, biggest first. Absent from an older server. */
+  scratch?: { ticketId: string; title: string; bytes: number }[];
   limits: { statementTimeouts: number; poolFull: number };
   /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
   githubWrites?: GithubWriteHealthView;
@@ -96,6 +99,8 @@ type ServerHealthView = {
   /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on and until when). Absent from an older server. */
   githubRateLimits?: { repo: string; until: string; tokenName?: string; status?: number }[];
   warnings: string[];
+  /** BOS-3623: each screen's typical and slowest load time over the last day, route patterns only. Null when unmeasured; absent from an older server. */
+  screenSpeed?: { windowMs: number; since: string; routes: OwnerRouteSpeed[]; droppedPatterns?: number } | null;
 };
 export type GithubWriteHealthView = {
   windowHours: 24;
@@ -115,6 +120,94 @@ export type GithubWriteHealthView = {
 };
 type DiskBreakdownView = BreakdownData;
 const healthGb = (b: number | null) => (b === null ? "not available" : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(1)} GB`);
+
+/** BOS-3729: one UTC day of updates against the price of them, from the settings route (update-impact.ts). */
+export type UpdateImpactDay = { day: string; serverUpdates: number; runnerUpdates: number; heldMinutes: number; restartedMerges: number };
+
+/** Minutes as the owner reads them: "0", "32m" or "2h 05m". */
+export function heldTimeWords(minutes: number): string {
+  if (!(minutes > 0)) return "0";
+  if (minutes < 60) return `${minutes}m`;
+  return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A UTC day in the short form the table uses ("24 Nov"), so it stays on one line on a phone. */
+export function shortDay(day: string): string {
+  const [, m, d] = day.split("-");
+  const month = MONTHS[Number(m) - 1];
+  return month && d ? `${Number(d)} ${month}` : day;
+}
+
+const impactHead = { padding: "4px 8px 4px 0", fontWeight: 600, verticalAlign: "bottom" as const };
+const impactCell = { padding: "4px 8px 4px 0", whiteSpace: "nowrap" as const };
+
+/**
+ * BOS-3729: the table itself, split from the fetching so a render test can drive it with fixed days. It shows the
+ * price of frequent updates beside the updates themselves, and nothing here changes what Boss Man does.
+ */
+export function UpdateImpactTable({ days }: { days: UpdateImpactDay[] }) {
+  const totalUpdates = days.reduce((n, d) => n + d.serverUpdates + d.runnerUpdates, 0);
+  const totalHeld = days.reduce((n, d) => n + d.heldMinutes, 0);
+  return (
+    <>
+      <p className="muted" style={{ fontSize: 14 }}>
+        The price of keeping Boss Man up to date, per day for the last 14 days: how many times the server was updated or restarted and the runners were updated, how long new runs and checks were kept from starting while an update waited, and how many merges a new server had to start again. Over 14 days that is {totalUpdates} update{totalUpdates === 1 ? "" : "s"} and {heldTimeWords(totalHeld)} of held starts. Nothing here changes what Boss Man does; it only makes the cost of frequent updates visible so it can be judged.
+      </p>
+      <div style={{ overflowX: "auto" }} data-testid="update-impact">
+        <table style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
+          <thead>
+            <tr className="muted" style={{ textAlign: "left" }}>
+              <th style={impactHead}>Day</th>
+              <th style={impactHead}>Server updates</th>
+              <th style={impactHead}>Runner updates</th>
+              <th style={impactHead}>Held starts</th>
+              <th style={impactHead}>Merges restarted</th>
+            </tr>
+          </thead>
+          <tbody>
+            {days.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="muted">Nothing recorded yet; the days fill in as updates happen.</td>
+              </tr>
+            ) : (
+              days.map((d) => (
+                <tr key={d.day}>
+                  <td style={impactCell} title={d.day}>{shortDay(d.day)}</td>
+                  <td style={impactCell}>{d.serverUpdates}</td>
+                  <td style={impactCell}>{d.runnerUpdates}</td>
+                  <td style={impactCell}>{heldTimeWords(d.heldMinutes)}</td>
+                  <td style={{ padding: "4px 0", whiteSpace: "nowrap" }}>{d.restartedMerges}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+/**
+ * BOS-3729: the last 14 UTC days of server and runner updates beside how long new run starts were held for an
+ * update and how many merges a switch restarted. It only measures the price of frequent updates so it can be
+ * judged; nothing here changes what Boss Man does. Read-only, and it fills in by itself as records accumulate.
+ */
+export function UpdateImpact({ companyId }: { companyId?: string }) {
+  const query = companyId ? `?companyId=${encodeURIComponent(companyId)}` : "";
+  const view = usePoll((signal) => api<{ days: UpdateImpactDay[] }>(`/api/maintenance/update-impact${query}`, { signal }), 60_000, `update-impact:${companyId ?? "default"}`);
+  const days = view.data?.days ?? [];
+  return (
+    <Section id="update-impact-h" title="Updates and held starts">
+      {view.error ? (
+        <LoadError what="the update figures" message={view.error.message} onRetry={view.reload} />
+      ) : (
+        <UpdateImpactTable days={days} />
+      )}
+    </Section>
+  );
+}
 const healthChange = (diff: number) => `${diff < 0 ? "−" : "+"}${healthGb(Math.abs(diff))}`;
 const formatUtcUntil = (iso: string) => {
   const ms = Date.parse(iso);
@@ -299,6 +392,70 @@ export function BiggestTables({ tables }: { tables: { name: string; bytes: numbe
   );
 }
 
+/**
+ * BOS-3623: the 10 slowest of your screens over the last day, typical and slowest load time each. The figures are every
+ * owner screen load the server timed (not only the slow ones), from when the server last started. Read-only. The table
+ * fits its box on every width (the Screen column wraps; the short number columns keep their place), so on a phone
+ * nothing is cut off and the page never scrolls sideways.
+ */
+export function ScreenSpeed({ speed }: { speed: ServerHealthView["screenSpeed"] }) {
+  if (!speed) return null;
+  const rows = slowestScreens(speed.routes);
+  const since = speed.since ? when(speed.since) : null;
+  return (
+    <li data-testid="health-screen-speed">
+      How long your screens take to load, over the last day{since ? ` (since ${since})` : ""}.
+      {rows.length === 0 ? (
+        <p className="muted" style={{ margin: "4px 0" }}>No screen has been opened since the server last started.</p>
+      ) : (
+        <div style={{ maxWidth: "100%", marginTop: 4 }}>
+          {/* stack-table: on a phone each row stacks as label/value lines instead of scrolling sideways (styles.css, BOS-3137). */}
+          <table className="table stack-table" style={{ width: "100%" }} data-testid="health-screen-speed-table">
+            <thead>
+              <tr>
+                <th>Screen</th>
+                <th>Times loaded</th>
+                <th>Typical</th>
+                <th>Slowest</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.route}>
+                  <td data-label="Screen" style={{ overflowWrap: "anywhere" }}>{screenName(r.route)}</td>
+                  <td data-label="Times loaded">{r.count}</td>
+                  <td data-label="Typical">{speedMs(r.medianMs)}</td>
+                  <td data-label="Slowest">{speedMs(r.maxMs)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-screen-speed-note">
+            Times loaded includes the page's own automatic refreshes.
+          </p>
+        </div>
+      )}
+      {speed.droppedPatterns ? (
+        <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-screen-speed-dropped">
+          {speed.droppedPatterns} more screen{speed.droppedPatterns === 1 ? "" : "s"} could not be timed: the server is already keeping times for as many screens as it allows.
+        </p>
+      ) : null}
+    </li>
+  );
+}
+
+/** BOS-4051: kept scratch folders over the per-ticket ceiling, named in the Server health runner-folder list.
+ * Nothing is deleted for them: a live ticket's scratch holds its proofs, and its agent is told on its next run to clear it. */
+export function BiggestScratch({ scratch }: { scratch: { ticketId: string; title: string; bytes: number }[] | undefined }) {
+  if (!scratch?.length) return null;
+  return (
+    <li className="muted" style={{ listStyle: "none", margin: "4px 0", fontSize: 13 }} data-testid="health-scratch">
+      Working files on the runner over the {healthGb(SCRATCH_TICKET_CEILING_BYTES)} size limit: {scratch.map((s) => `${s.title} (${healthGb(s.bytes)})`).join(", ")}. The agent concerned is asked on its next run to clear what it no longer
+      needs. Nothing is deleted for being too big, but a folder left untouched for a week is still removed.
+    </li>
+  );
+}
+
 /** BOS-4241: last 24 hours' GitHub writes per kind and token, plus any writes waiting for the hourly budget. */
 export function GithubWritesLine({ writes }: { writes: GithubWriteHealthView | undefined }) {
   if (!writes) return null;
@@ -364,7 +521,7 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it. Each Boss Man folder in the list shows the ceiling its clean-up is set to keep it under; the CEO is told, not you, when a folder stays over its ceiling for 24 hours or, with no ceiling, grows 7 days in a row.
+        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it. Each Boss Man folder in the list shows the ceiling its clean-up is set to keep it under; the CEO is told, not you, when a folder stays over its ceiling for 24 hours or, with no ceiling, grows 7 days in a row. Below, the 10 slowest of your screens over the last day, with how long each typically takes and the slowest single load.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>
@@ -375,6 +532,7 @@ export function ServerHealth() {
             <GithubRateLimitLine limits={v.githubRateLimits} />
             <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
             <DiskBreakdown breakdown={v.breakdown} />
+            <BiggestScratch scratch={v.scratch} />
             <DockerLine docker={v.docker} />
             <li data-testid="health-db">
               Database: {healthGb(v.database.bytes)}. 1 day ago {healthGb(v.database.dayAgoBytes)}, 7 days ago {healthGb(v.database.weekAgoBytes)}
@@ -390,6 +548,7 @@ export function ServerHealth() {
                 <div key={i} className="mono" style={{ fontSize: 13 }}>{q.seconds} s: {q.query}</div>
               ))}
             </li>
+            <ScreenSpeed speed={v.screenSpeed} />
           </ul>
         </>
       )}
@@ -533,11 +692,14 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
     // BOS-2821 (F27): on an image install the updater delivers releases, so there is no deployer, no scripts/update-runner.sh
     // and nothing to press here. The release notice above already says what is new; one plain line says whether to act.
     if (rw?.active === true) {
+      const up = rw.install?.updater;
+      // BOS-4180: never "nothing to do" right under a notice that asks for something.
+      const asks = (up?.composeLogCaps?.uncapped.length ?? 0) > 0 || (up?.watch?.configWarnings?.length ?? 0) > 0;
       return (
         <Section id="deploy-h" title="Updates">
           <ReleaseNotice />
           <p className="muted" style={{ fontSize: 14 }} data-testid="updates-image-line">
-            You run {rw.current}. New releases appear here; nothing to do now.
+            You run {rw.current}. New releases appear here; {asks ? "see the notice above for what to do now." : "nothing to do now."}
           </p>
           <p style={{ fontSize: 14 }}>
             <GuideLink slug="how-updates-work">What happens in an update?</GuideLink>

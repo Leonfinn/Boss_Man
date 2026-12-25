@@ -124,13 +124,24 @@ export async function afterMergeWatchOn(db: Db, ticketId: string): Promise<strin
   return hits.length ? (watchPhrase(criterionText(criteria[hits[0]!]!)) ?? "a watch") : null;
 }
 
+/**
+ * BOS-4632: leaves out a link from a build to its own check (the blocker's checksTicketId is the waiting ticket). For a
+ * query on ticketDependencies that joins `tickets` as the blocker; rows with no blocker ticket are kept. A build that
+ * gets no merge commit (noCode, no repo: checkWaitsOnBuildMerge) links to its checks until done, but a check can only
+ * report on the finished build. So the link is a record (the Board, the ticket page, and the release when the check
+ * closes), never a reason to hold the build or to leave its developer asleep. The build's done is held by the criterion
+ * the check reports on (set_ticket_state), not by this link.
+ */
+export const notOwnCheck = sql`${tickets.checksTicketId} is distinct from ${ticketDependencies.blockedTicketId}`;
+
 /** `number` is the blocker ticket's number (tickets only), so a note can name it by reference (BOS-3663); `ticketId` is its id (BOS-4177). */
 export type OpenBlocker = { kind: "ticket" | "engagement" | "decision"; title: string | null; number?: number | null; ticketId?: string | null };
 
 /**
  * What still holds a ticket (BOS-1458): the one answer for starting it, blocking it, waking an urgent one
  * and creating it. A blocker ticket is free by `ticketBlockerFinished` (merged counts when the link waits
- * until merged); an engagement is open until signed off; a decision is open until answered.
+ * until merged); an engagement is open until signed off; a decision is open until answered. The ticket's own checks
+ * never count (`notOwnCheck`).
  */
 export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocker[]> {
   const deps = await db
@@ -139,7 +150,7 @@ export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocke
     .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
     .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
-    .where(eq(ticketDependencies.blockedTicketId, ticketId));
+    .where(and(eq(ticketDependencies.blockedTicketId, ticketId), notOwnCheck));
   const open: OpenBlocker[] = [];
   for (const d of deps) {
     if (d.ticketState && !ticketBlockerFinished(d)) open.push({ kind: "ticket", title: d.ticketTitle, number: d.ticketNumber, ticketId: d.blockerId });

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { defaultEndsOn, endsOnDay, isKeptFromAgents } from "@boss-man/shared";
+import { defaultTokenLifeDays, endsOnDay, isKeptFromAgents } from "@boss-man/shared";
 import { api, type Agent, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
@@ -12,7 +12,7 @@ import { Section, useAction } from "./shared";
 const CREDENTIALS = [
   { kind: "claude_oauth_token", label: "Claude setup-token", env: "CLAUDE_CODE_OAUTH_TOKEN", help: "Run `claude setup-token` on your own computer and paste the token it prints." },
   { kind: "generic", label: "Git token (GitHub or Gitea)", env: "GIT_TOKEN", help: "GitHub: a fine-grained token for the company's repos, with Contents, Pull requests and Workflows read and write, plus Actions read and write (so Boss Man can read CI runs, and run again a job that failed by chance). Gitea: a token with the write:repository scope." },
-  { kind: "generic", label: "Merge gate token (second account)", env: "GIT_CI_TOKEN", help: "Optional. GitHub's Terms (https://docs.github.com/en/site-policy/github-terms/github-terms-of-service, section B.3) allow one machine account in addition to your own free account: you create it yourself, accept the Terms for it, give it an email address you read, and keep it for automated tasks only. The Terms say you are responsible for that account, so write in its profile that it is a machine account for this project and who runs it, and keep to this one. A classic token (scopes repo and workflow) from a second GitHub account that is a collaborator on the company's repo; a fine-grained token can't reach a repo you are only a collaborator on (if an organisation owns the repo, a fine-grained token with the organisation as resource owner works). A classic token can't be limited to one repo, so keep the limit in the account: a dedicated one that is a collaborator only on this repo, owns no repos and belongs to no organisations. Give the token 90 days and keep Ends on at the same date, so a card reminds you a week before it ends (the gate's pushes fail if it lapses); for a token with no expiry, clear Ends on. Boss Man pushes its merge-check branches (bossman-ci/...) with it, so GitHub's failed-run emails go to that account, not yours, and re-runs a job that failed by chance with it, so your own token doesn't need Actions write (the repo scope covers it)." },
+  { kind: "generic", label: "Merge gate token (second account)", env: "GIT_CI_TOKEN", help: "Optional. GitHub's Terms (https://docs.github.com/en/site-policy/github-terms/github-terms-of-service, section B.3) allow one machine account in addition to your own free account: you create it yourself, accept the Terms for it, give it an email address you read, and keep it for automated tasks only. The Terms say you are responsible for that account, so write in its profile that it is a machine account for this project and who runs it, and keep to this one. A classic token (scopes repo and workflow) from a second GitHub account that is a collaborator on the company's repo; a fine-grained token can't reach a repo you are only a collaborator on (if an organisation owns the repo, a fine-grained token with the organisation as resource owner works). A classic token can't be limited to one repo, so keep the limit in the account: a dedicated one that is a collaborator only on this repo, owns no repos and belongs to no organisations. Give the token 90 days and tick This secret expires, set Ends on to the same date, so a card reminds you a week before it ends (the gate's pushes fail if it lapses); for a token with no expiry, leave This secret expires unticked. Boss Man pushes its merge-check branches (bossman-ci/...) with it, so GitHub's failed-run emails go to that account, not yours, and re-runs a job that failed by chance with it, so your own token doesn't need Actions write (the repo scope covers it)." },
   { kind: "anthropic_api_key", label: "Anthropic API key", env: "ANTHROPIC_API_KEY", help: "From the Anthropic Console. Runs on it are billed to your API credit." },
   { kind: "openai_api_key", label: "OpenAI API key", env: "OPENAI_API_KEY", help: "For Codex agents." },
   { kind: "generic", label: "OpenRouter API key", env: "OPENROUTER_API_KEY", help: "For OpenCode agents. Models are named openrouter/<model>." },
@@ -60,12 +60,14 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
   const [value, setValue] = useState("");
   const [env, setEnv] = useState("");
   const [existing, setExisting] = useState("");
-  // The day a new token stops working (BOS-2825). Filled in when the owner picks a token kind; they can change it or clear it.
+  // An end date is opt-in (BOS-4012): unticked by default, so a new token saves with no end date unless the owner asks
+  // for one. The date starts blank (never a pre-filled today), because an untouched date box reads as already filled in.
+  const [expires, setExpires] = useState(false);
   const [endsOn, setEndsOn] = useState("");
   // BOS-4444: who gets the key is chosen before it is saved; nothing is chosen to start with.
   const [who, setWho] = useState<WhoGetsIt>(NOBODY_CHOSEN);
   const act = useAction();
-  const sv = useSaveState({ choice, name, value, env, existing, endsOn, who });
+  const sv = useSaveState({ choice, name, value, env, existing, endsOn, expires, who });
   const c = CREDENTIALS[choice];
   const kept = isKeptFromAgents(env);
   // A pasted key file (e.g. a Google service-account JSON) only fits "Other".
@@ -115,12 +117,20 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
 
   const add = (e: FormEvent) => {
     e.preventDefault();
+    // A ticked "expires" with no date is refused before saving: the server would store it with no end date, which is
+    // not what the owner asked for once they ticked the box.
+    if (!existing && expires && !endsOn) {
+      void act.run(async () => {
+        throw new Error("Choose the date this secret expires, or untick 'This secret expires' for one that never expires.");
+      });
+      return;
+    }
     void act.run(async () => {
       if (!kept && !whoIsChosen(who)) throw new Error("Choose which agents get this key: every agent, or the ones you tick.");
       let secretId = existing;
       let warnings: string[] = [];
       if (!secretId) {
-        const created = await api<{ secret: { id: string }; warnings: string[] }>("/api/secrets", { method: "POST", body: { name: name.trim() || defaultName, kind: c!.kind, value, ...(endsOn ? { endsOn } : {}) } });
+        const created = await api<{ secret: { id: string }; warnings: string[] }>("/api/secrets", { method: "POST", body: { name: name.trim() || defaultName, kind: c!.kind, value, ...(expires && endsOn ? { endsOn } : {}) } });
         secretId = created.secret.id;
         warnings = created.warnings;
       }
@@ -132,9 +142,10 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
       setExisting("");
       setChoice(-1);
       setEnv("");
+      setExpires(false);
       setEndsOn("");
       setWho(NOBODY_CHOSEN);
-      sv.markSaved({ choice: -1, name: "", value: "", env: "", existing: "", endsOn: "", who: NOBODY_CHOSEN });
+      sv.markSaved({ choice: -1, name: "", value: "", env: "", existing: "", endsOn: "", expires: false, who: NOBODY_CHOSEN });
       grants.reload();
       secrets.reload();
       onChanged?.();
@@ -167,7 +178,7 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
                 <tr key={g.id}>
                   <td className="mono">{g.envName}</td>
                   <td>{g.secretName}</td>
-                  <td className="mono muted">{g.expiresAt ? endsOnDay(g.expiresAt) : "No date"}</td>
+                  <td className="mono muted">{g.expiresAt ? endsOnDay(g.expiresAt) : "No end date"}</td>
                   <td>{g.deployTargetId ? (targets.data?.find((t) => t.id === g.deployTargetId)?.name ?? "One deploy target") : "Every run"}</td>
                   <td>
                     <GrantAgents key={g.agentIds.join()} grant={g} agents={company.agents} busy={act.busy} onSave={(ids) => setAgents(g, ids)} />
@@ -208,8 +219,9 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
               const i = Number(e.target.value);
               setChoice(i);
               setEnv(CREDENTIALS[i]!.env);
-              // A token kind fills in how long one usually lasts (90 days, or a year for Claude); it can be changed or cleared.
-              setEndsOn(defaultEndsOn(CREDENTIALS[i]!.kind) ?? "");
+              // Changing what is being added starts expiry fresh: unticked, with no date (BOS-4012).
+              setExpires(false);
+              setEndsOn("");
             }}
           >
             <option value="" disabled>
@@ -252,7 +264,15 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
           <label htmlFor="cred-env">Variable name</label>
           <input id="cred-env" className="mono" autoComplete="off" required pattern="[A-Z_][A-Z0-9_]*" value={env} onChange={(e) => setEnv(e.target.value.toUpperCase())} />
         </div>
-        {!existing && c && defaultEndsOn(c.kind) !== null && (
+        {!existing && c && defaultTokenLifeDays(c.kind) !== null && (
+          <div className="field" style={{ alignSelf: "start" }}>
+            <label htmlFor="cred-expires" style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 400 }}>
+              <input type="checkbox" id="cred-expires" aria-describedby="cred-ends-hint" checked={expires} onChange={(e) => setExpires(e.target.checked)} />
+              This secret expires
+            </label>
+          </div>
+        )}
+        {!existing && c && expires && defaultTokenLifeDays(c.kind) !== null && (
           <div className="field">
             <label htmlFor="cred-ends">Ends on</label>
             <input id="cred-ends" type="date" aria-describedby="cred-ends-hint" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
@@ -289,9 +309,9 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
           {c.help.split("`").map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}
         </p>
       )}
-      {!existing && c && defaultEndsOn(c.kind) !== null && (
+      {!existing && c && defaultTokenLifeDays(c.kind) !== null && (
         <p id="cred-ends-hint" className="muted" style={{ fontSize: 13 }}>
-          <strong>Ends on</strong> is the day this token stops working. Boss Man fills in how long one usually lasts ({c.kind === "claude_oauth_token" ? "a year" : "90 days"}); change it if your token lasts a different time, or clear it if it never expires. A week before, you get one card saying how to replace it, and it closes by itself once you paste a new one. A token saved with no date gets no reminder.
+          <strong>This secret expires</strong> is optional. Leave it unticked for a token that never expires, and none is saved as ending. Tick it to choose the day the token stops working; a week before, you get one card saying how to replace it, and it closes by itself once you paste a new one.
         </p>
       )}
       {act.view}
