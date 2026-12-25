@@ -121,6 +121,22 @@ export function runnerOff(r: RunnerRow, lc: Pick<LauncherChecks, "slots" | "memo
 }
 
 /**
+ * BOS-4360: the reconciler's reason for a setting-change recreate, one clause per runner off its plan: "boss-man-co: check slots
+ * 3 → 2; memory 18.75 GB → 19.5 GB". On 17 Dec 04:49 UTC a recreate cut off a passed merge and nothing said which value had moved.
+ */
+export function offWhy(lc: Pick<LauncherChecks, "slots" | "memoryBytes" | "budget" | "runners">): string {
+  const parts = lc.runners
+    .filter((r) => runnerOff(r, lc))
+    .map((r) => {
+      const slots = r.plannedSlots ?? lc.slots;
+      const bytes = r.plannedBytes ?? lc.memoryBytes;
+      const what = [r.slots !== slots ? `check slots ${r.slots} → ${slots}` : "", memoryOff(r, lc) ? `memory ${gb(r.memoryBytes)} → ${gb(bytes)}` : ""].filter(Boolean);
+      return `${r.slug}: ${what.join("; ")}`;
+    });
+  return `the runner launcher's plan differs from what ${parts.length === 1 ? "this runner was" : "these runners were"} made with (${parts.join(", ")}).`;
+}
+
+/**
  * BOS-4032: one line on how the machine's memory is shared: "Runners: 27 of 33 GB; 6 GB kept for the server and database." and,
  * when the limits add up to more than the machine has, says so. Null from a launcher that doesn't share the host out.
  */
@@ -314,7 +330,8 @@ type Deps = {
   launch: { enabled: boolean; setChecks: (n: number, agents?: number, companies?: CompanyNeeds) => Promise<void>; checks: () => Promise<LauncherChecks | null> };
   /** Whether a drain or hold is already going (a second start would only join it). */
   holdActive: () => Promise<boolean>;
-  startDrain: () => Promise<unknown>;
+  /** BOS-4360: `why` names each runner off its plan and what differs (offWhy), for the update's record. */
+  startDrain: (why: string) => Promise<unknown>;
   now?: () => number;
   /** Least time between two drains this service starts, so a recreate that cannot reach the plan does not hold the runners over and over. */
   cooldownMs?: number;
@@ -384,7 +401,7 @@ export function checkLimitReconciler(deps: Deps) {
       if (await deps.holdActive()) return "waiting";
       if (now() - lastStart < cooldown) return "waiting";
       lastStart = now();
-      await deps.startDrain();
+      await deps.startDrain(`Boss Man's once-a-minute runner sizing check found that ${offWhy(lc)}`);
       return "draining";
     },
   };

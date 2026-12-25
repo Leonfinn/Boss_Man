@@ -505,7 +505,7 @@ bg_env_run() { printf '%s' "$1" >"$BGD/proxy/active.caddy"
 [[ $(bg_env_run $'# nothing here\n') == "BG=yes;COLOUR=" ]] || fail "an include with no colour must hand over an empty colour"
 # The values reach the reporter through the one block it reads.
 grep -qF 'BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR' "$here/host-deployer.sh" || fail "report_env_block does not carry the blue/green facts"
-grep -qF 'BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_PENPOT_CONFIGURED)' "$here/host-report.sh" || fail "the reporter does not accept the blue/green and Penpot hand-over facts"
+grep -qF 'BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_PENPOT_CONFIGURED | BOSSMAN_REPORT_BACKUPS)' "$here/host-report.sh" || fail "the reporter does not accept the blue/green, Penpot and backup hand-over facts"
 
 # 10. BOS-4485: Penpot taken down on purpose (containers removed, volumes and settings kept) is reported as `taken_down`
 # (not a warning), never not_set_up; only a host where Penpot was never set up reports not_set_up. Containers that exist
@@ -562,9 +562,8 @@ hasnt "$PD/crashed.json" '"penpot": "taken_down"'
 # The deployer's own docker read records the volume read the reporter asks for, and handed over it gives the same state.
 RR="$PD/rootreads"; rm -rf "$RR"; mkdir -p "$RR"
 (
-  export PATH="$PD/bin:$PATH" STATE="$PD/state" FAKE_PENPOT_VOLUMES=1 FAKE_PENPOT_CRASHED=0
   eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
-  report_docker_facts "$RR"
+  PATH="$PD/bin:$PATH" STATE="$PD/state" FAKE_PENPOT_VOLUMES=1 FAKE_PENPOT_CRASHED=0 report_docker_facts "$RR"
 )
 (cd "$PD/src" && env -u PENPOT_SECRET_KEY -u PENPOT_DB_PASSWORD -u PENPOT_BIND -u PENPOT_PUBLIC_URI \
   BOSSMAN_DEPLOYER="$PD/deployer" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_DOCKER_DIR="$RR" bash scripts/host-report.sh) >"$PD/handed-docker.json" || fail "the reporter failed on root's handed-over reads"
@@ -586,5 +585,45 @@ penpot_env_block_fn="$(sed -n '/^report_env_block() {/,/^}/p' "$here/host-deploy
 [[ $penpot_env_block_fn == *BOSSMAN_REPORT_PENPOT_CONFIGURED* ]] || fail "report_env_block does not carry BOSSMAN_REPORT_PENPOT_CONFIGURED"
 grep -qF 'BOSSMAN_REPORT_PENPOT_CONFIGURED' "$here/host-report.sh" || fail "the reporter does not accept BOSSMAN_REPORT_PENPOT_CONFIGURED"
 rm -rf "$PD"
+
+# 11. BOS-4053: backup folder sizes in host.json (both by hand and handed over by root via BOSSMAN_REPORT_BACKUPS).
+BKR="$T/bkreport"; mkdir -p "$BKR/daily"
+printf '1234567890' >"$BKR/bossman-2026-12-09-0100.sql.gz" # 10 bytes
+printf '12345' >"$BKR/bossman-2026-12-09-0200.sql.gz"      # 5 bytes (bossman total 15, 2 files)
+printf '1234567' >"$BKR/rebuild-2026-11-30-0100.sql.gz"    # 7 bytes (rebuild total 7, 1 file)
+printf '12345678901234567890' >"$BKR/daily/daily-2026-12-09-0300.sql.gz" # 20 bytes (daily total 20, 1 file)
+printf 'ignored-file-data' >"$BKR/restore-test-1.sql.gz"
+cp "$here/prune-backups.sh" "$I/src/scripts/"
+# By hand: reads the configured BOSSMAN_BACKUP_DIR directly.
+bko="$(cd "$I/src" && BOSSMAN_BACKUP_DIR="$BKR" BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh 2>"$T/bk.err")" || { cat "$T/bk.err"; fail "host-report failed reading backups"; }
+printf '%s\n' "$bko" >"$T/bk.json"
+has "$T/bk.json" '"backups": {"totalBytes": 42, "limitBytes": 37580963840, "bossman": {"bytes": 15, "files": 2}, "rebuild": {"bytes": 7, "files": 1}, "daily": {"bytes": 20, "files": 1}}'
+# The daily folder is found when BOSSMAN_BACKUP_DIR is set only in .env (as Compose reads it), and the limit set there is
+# the one reported; 0 says the limit is off.
+printf 'BOSSMAN_BACKUP_DIR=%s\nBOSSMAN_BACKUP_MAX_GB=60\n' "$BKR" >"$I/src/.env"
+(cd "$I/src" && env -u BOSSMAN_BACKUP_DIR BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$T/bk.json" 2>"$T/bk.err") || { cat "$T/bk.err"; fail "host-report failed with the backup folder in .env"; }
+has "$T/bk.json" '"limitBytes": 64424509440,'
+has "$T/bk.json" '"daily": {"bytes": 20, "files": 1}}'
+printf 'BOSSMAN_BACKUP_DIR=%s\nBOSSMAN_BACKUP_MAX_GB=0\n' "$BKR" >"$I/src/.env"
+(cd "$I/src" && env -u BOSSMAN_BACKUP_DIR BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$T/bk.json" 2>"$T/bk.err") || { cat "$T/bk.err"; fail "host-report failed with the limit off"; }
+has "$T/bk.json" '"limitBytes": 0,'
+rm -f "$I/src/.env"
+# Handed over by root (e.g. private backup folder): report_backup_facts gives the exact seven integers, from the deployer's
+# own copy of the clean-up; with no copy it says "none", and the reporter then leaves the sizes out instead of running the
+# checkout's script on a tick.
+bk_fn="$(for f in close_inherited_fds run_pruner report_backup_facts; do sed -n "/^$f() {/,/^}/p" "$here/host-deployer.sh"; done)"
+for f in close_inherited_fds run_pruner report_backup_facts; do [[ $bk_fn == *"$f() {"* ]] || fail "$f is not in host-deployer.sh"; done
+hand_bk() { BOSSMAN_BACKUP_DIR="$BKR" D="$T/bkdep" REPO="$I/src" bash -c "$bk_fn; report_backup_facts; printf '%s' \"\$BOSSMAN_REPORT_BACKUPS\""; }
+mkdir -p "$T/bkdep"
+[[ $(hand_bk) == none ]] || fail "report_backup_facts with no copy of the clean-up gave '$(hand_bk)', want 'none'"
+cp "$here/prune-backups.sh" "$T/bkdep/"; chmod 750 "$T/bkdep/prune-backups.sh"
+[[ $(hand_bk) == "15:2:7:1:20:1:37580963840" ]] || fail "report_backup_facts gave '$(hand_bk)', want '15:2:7:1:20:1:37580963840'"
+bk_blk="$(printf '%s=%s\0' BOSSMAN_BACKUP_DIR "$BKR" BOSSMAN_REPORT_BACKUPS none | base64 -w0)"
+(cd "$I/src" && env -i PATH="$PATH" TMPDIR="$T" BOSSMAN_DEPLOYER="$I/deployer" REPO="$I/src" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_ENV="$bk_blk" bash scripts/host-report.sh >"$T/bk.json" 2>"$T/bk.err") || { cat "$T/bk.err"; fail "host-report failed with no backup sizes handed over"; }
+hasnt "$T/bk.json" '"backups"'
+bk_blk="$(printf '%s=%s\0' BOSSMAN_REPORT_BACKUPS "100:2:50:1:200:3:1000" | base64 -w0)"
+bkh="$(cd "$I/src" && env -i PATH="$PATH" TMPDIR="$T" BOSSMAN_DEPLOYER="$I/deployer" REPO="$I/src" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_ENV="$bk_blk" bash scripts/host-report.sh 2>"$T/bkh.err")" || { cat "$T/bkh.err"; fail "host-report failed with handed BOSSMAN_REPORT_BACKUPS"; }
+printf '%s\n' "$bkh" >"$T/bkh.json"
+has "$T/bkh.json" '"backups": {"totalBytes": 350, "limitBytes": 1000, "bossman": {"bytes": 100, "files": 2}, "rebuild": {"bytes": 50, "files": 1}, "daily": {"bytes": 200, "files": 3}}'
 
 echo "host-report.test.sh: ok"

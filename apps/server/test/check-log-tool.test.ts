@@ -5,9 +5,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { tickets } from "../src/db/schema.js";
+import { eq } from "drizzle-orm";
+import { activity, knownFailures, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { checkQueue } from "../src/services/check-queue.js";
+import { CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
+import { logSignature } from "../src/services/known-failure-signature.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -81,5 +84,55 @@ describe("tickets check_log", () => {
     // Another company can't read it, even with the ids.
     const other = await open(b, { jobId: job.id });
     expect(other).toMatchObject({ isError: true });
+  });
+});
+
+// BOS-3671: tickets record_failure keeps a failed check's cause and fix under its signature, read from the ticket's own failure.
+describe("tickets record_failure", () => {
+  const call = async (company: { companyId: string; devId: string }, args: Record<string, unknown>) => {
+    const token = await issueRunToken(ctx.db, { companyId: company.companyId, agentId: company.devId, runId: randomUUID() });
+    const c = new Client({ name: "test", version: "0" });
+    await c.connect(new StreamableHTTPClientTransport(new URL(`http://${ctx.base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    try {
+      return await c.callTool({ name: "tickets", arguments: { action: "record_failure", ...args } });
+    } finally {
+      await c.close();
+    }
+  };
+
+  it("records by job from the job's log, by the ticket's newest failure key without one, and refuses a ticket with no failure", async () => {
+    const a = await ctx.mk("Co A");
+    const [t] = await ctx.db.insert(tickets).values({ companyId: a.companyId, projectId: a.projectId, title: "T", number: 1, systemState: "in_progress" }).returning();
+    const q = checkQueue(ctx.db);
+    const { job } = await q.enqueue({ companyId: a.companyId, projectId: a.projectId, ticketId: t!.id, kind: "pre_review", scope: "quick", commit: "c1", tree: "t1" });
+    await q.claimNext(null);
+    const tail = "FAIL  typecheck (exit 2)\nsrc/limit.ts(12,7): error TS2304: Cannot find name 'LIMIT'.";
+    await q.complete(job.id, { runnerId: null, commit: "c1", exitCode: 2, logTail: tail, fullLog: tail });
+
+    const byJob = textOf(await call(a, { ticketId: t!.id, jobId: job.id, cause: "The shared package was not built", fix: "Build shared first" }));
+    expect(byJob).toContain("Recorded the known failure with signature: check-step:typecheck:");
+    expect(byJob).toContain("Seen before: The shared package was not built. Fix: Build shared first. Found on");
+    const rows = await ctx.db.select().from(knownFailures).where(eq(knownFailures.companyId, a.companyId));
+    expect(rows).toEqual([expect.objectContaining({ signature: logSignature(tail), foundTicketId: t!.id, recordedByAgentId: a.devId })]);
+
+    // A failure whose log only says that a step failed is refused, with the reason, and nothing is recorded.
+    const { job: vague } = await q.enqueue({ companyId: a.companyId, projectId: a.projectId, ticketId: t!.id, kind: "merge", scope: "full", commit: "c2", tree: "t2" });
+    await q.claimNext(null);
+    await q.complete(vague.id, { runnerId: null, commit: "c2", exitCode: 1, logTail: "FAIL  shellcheck (exit 1)\ncheck-quick: FAILED" });
+    const refused = await call(a, { ticketId: t!.id, jobId: vague.id, cause: "c", fix: "f" });
+    expect(refused).toMatchObject({ isError: true });
+    expect(textOf(refused)).toContain("says that a step failed but not what failed");
+    expect(await ctx.db.select().from(knownFailures).where(eq(knownFailures.companyId, a.companyId))).toHaveLength(1);
+
+    // Without a jobId: the ticket's newest failure (here a GitHub CI one at the gate); the same signature again updates it.
+    const ciSig = "ci:ci / check / test > a.test.ts > waits";
+    await ctx.db.insert(activity).values({ companyId: a.companyId, ticketId: t!.id, kind: CHECK_FAILURE_KIND, summary: "A check failed", detail: { key: ciSig, signature: ciSig, source: "github_ci", files: [] } });
+    expect(textOf(await call(a, { ticketId: t!.id, cause: "c", fix: "f" }))).toContain("Recorded the known failure with signature: ci:ci / check / test > a.test.ts > waits");
+    expect(textOf(await call(a, { ticketId: t!.id, cause: "c2", fix: "f2" }))).toContain("Updated the known failure");
+    expect((await ctx.db.select().from(knownFailures).where(eq(knownFailures.companyId, a.companyId))).map((r) => r.cause).sort()).toEqual(["The shared package was not built", "c2"]);
+
+    const [clean] = await ctx.db.insert(tickets).values({ companyId: a.companyId, projectId: a.projectId, title: "Clean", number: 2, systemState: "in_progress" }).returning();
+    expect(await call(a, { ticketId: clean!.id, cause: "c", fix: "f" })).toMatchObject({ isError: true });
+    expect(await call(a, { ticketId: t!.id, cause: "c" })).toMatchObject({ isError: true });
   });
 });

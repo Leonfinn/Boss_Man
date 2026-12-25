@@ -15,6 +15,7 @@ import type { Db } from "../db/client.js";
 import { decisions, settings } from "../db/schema.js";
 import { AnswerError, CANCEL_UPDATE, KEEP_WAITING_MORE, UPDATE_NOW_ANYWAY, markDecisionNotificationRead } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import type { Available, DeployStatus, Headroom } from "./self-deploy.js";
 import { DEPLOY_WAIT_KEY, quietRuns as envQuietRuns, softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES } from "./update-waits.js";
@@ -139,12 +140,13 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
 
   async function withdrawCards() {
     const open = await db
-      .select({ id: decisions.id })
+      .select({ id: decisions.id, companyId: decisions.companyId })
       .from(decisions)
       .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'deploy_wait'`));
     for (const d of open) {
-      await db.update(decisions).set({ status: "withdrawn", answeredAt: now(), dedupeKey: null }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+      const [closed] = await db.update(decisions).set({ status: "withdrawn", answeredAt: now(), dedupeKey: null }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open"))).returning({ id: decisions.id });
       await markDecisionNotificationRead(db, d.id);
+      if (closed) await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "closed by Boss Man", detail: "the deploy wait ended" });
     }
   }
 
