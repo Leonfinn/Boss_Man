@@ -307,6 +307,11 @@ describe("the hook in front of the Codex adapter", () => {
     expect(() => start(adapter('trust_level: "trusted"', '[{ name: "standin" }]', client), root)).toThrow(/Codex didn't start: Boss Man couldn't remove/);
   });
 
+  it("says Codex couldn't read its settings when they still don't load after the delete", () => {
+    const client = `{ configRead: async () => { throw new Error("not TOML"); }, configBatchWrite: async () => {} }`;
+    expect(() => start(adapter('trust_level: "trusted"', '[{ name: "standin" }]', client), root)).toThrow(/Codex didn't start: Codex couldn't read its settings/);
+  });
+
   it("marks the folder untrusted and hands over the notes from the repository root down", () => {
     const at = place();
     const sub = path.join(at.cwd, "sub");

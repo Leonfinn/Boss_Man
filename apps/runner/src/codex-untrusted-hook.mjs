@@ -84,19 +84,27 @@ globalThis.__bossmanOwnServers = async (client, cwd, names) => {
     return names.filter((name) => own.some((layer) => Object.hasOwn(layer.config?.mcp_servers ?? {}, name)));
   };
   // Codex can't read settings holding an entry with no command or address (approval keys alone), so then delete all.
-  const found = await defined().catch(() => names);
+  let readable = true;
+  const found = await defined().catch(() => {
+    readable = false;
+    return names;
+  });
   if (!found.length) return;
   try {
     await client.configBatchWrite({
       edits: found.map((name) => ({ keyPath: `mcp_servers.${JSON.stringify(name)}`, value: null, mergeStrategy: "replace" })),
       reloadUserConfig: true,
     });
-    if (!(await defined()).length) return;
+    const left = await defined();
+    readable = true;
+    if (!left.length) return;
   } catch {
     // Said below. Codex's own error can quote the file, so it is not passed on.
   }
   process.stderr.write(
-    "Codex didn't start: Boss Man couldn't remove, from a Codex settings file outside the project, an entry that changes a tool server Boss Man attaches. Fix or remove that file, or give this work to an agent on another program.\n",
+    readable
+      ? "Codex didn't start: Boss Man couldn't remove, from a Codex settings file outside the project, an entry that changes a tool server Boss Man attaches. Fix or remove that file, or give this work to an agent on another program.\n"
+      : "Codex didn't start: Codex couldn't read its settings. Fix or remove the broken settings file (the agent's own, the one on the runner's machine, or .codex/config.toml in the project), or give this work to an agent on another program.\n",
   );
   process.exit(1);
 };

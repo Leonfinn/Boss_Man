@@ -153,21 +153,18 @@ describe("what the runner gives OpenCode", () => {
     }
   });
 
+  // A reader that rescans from each character takes minutes at this size, and only another process can stop a regex.
   it.each([
-    ["an unclosed string of escaped quotes", `"${'\\"'.repeat(50_000)}`],
-    ["comments that never close", "/* ".repeat(30_000)],
-    ["commas before a long gap", `[${",".repeat(50_000)}${" ".repeat(50_000)}`],
-  ])("reads %s about as fast as an ordinary file of that size", (_what, hostile) => {
+    ["an unclosed string of escaped quotes", `"${'\\"'.repeat(500_000)}`, true],
+    ["comments that never close", "/* ".repeat(340_000), false],
+    ["commas before a long gap", `[${",".repeat(500_000)}${" ".repeat(500_000)}`, true],
+  ])("finishes reading %s", { timeout: RUN_MS }, (_what, hostile, unread) => {
     const at = place();
-    const took = (text: string) => {
-      writeFileSync(path.join(at.cwd, "opencode.json"), text);
-      const from = performance.now();
-      opencodeAddOnRefusal(at.cwd);
-      return performance.now() - from;
-    };
-    const baseline = took(`{"a":"${"x".repeat(hostile.length)}"}`);
-    // Catches a reader that rescans from each character, which takes seconds at this size.
-    expect(took(hostile)).toBeLessThan(baseline * 50 + 200);
+    put(path.join(at.cwd, "opencode.json"), hostile);
+    const reader = JSON.stringify(new URL("../src/project-config.ts", import.meta.url).href);
+    const script = `import { opencodeAddOnRefusal } from ${reader};\nprocess.stdout.write(JSON.stringify(opencodeAddOnRefusal(process.argv[1])));`;
+    const out = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, at.cwd], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+    expect(JSON.parse(out)).toEqual(unread ? expect.stringContaining("couldn't read opencode.json") : null);
   });
 
   it.each([
