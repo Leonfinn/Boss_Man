@@ -16,7 +16,7 @@ import { buildApp } from "../src/app.js";
 import { createLeader } from "../src/leader.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, checkJobs, projects, reviewRequests, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, projects, reviewRequests, settings, ticketMessages, tickets } from "../src/db/schema.js";
 import { checkQueue } from "../src/services/check-queue.js";
 import { resetTrains, trainFor } from "../src/services/merge-train.js";
 import { DEC16_LINE } from "./fixtures/merge-line-15-16-dec.js";
@@ -899,6 +899,69 @@ describe("merge train: a failed test main's new commits don't touch is sent back
     expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, b)))[0]!.state).toBe("done");
     expect(await c.events(a, "rerun")).toEqual([]);
   }, 90_000);
+});
+
+// BOS-4792 (25 Dec, BOS-3722): a merge that did not compile was checked twice, 80 minutes in all.
+describe("merge train: a check that failed to compile gets no second try on the same code (BOS-4792)", () => {
+  const COMPILE_ERROR = "src/scheduler.ts(10,5): error TS2304: Cannot find name 'reviewing'.";
+  const compileLogs = {
+    "the quick check": ["FAIL  typecheck @boss-man/server (exit 2)", `      ${COMPILE_ERROR}`, "SKIP  tests related to @boss-man/server changes: a typecheck failed, so this merge check ends without it", "check-quick: FAILED"].join("\n"),
+    "the full check": [COMPILE_ERROR, "check-all: step typecheck:server took 40s (exit 2, at 00:12:00 UTC)", "SKIP  build, tests, ShellCheck, shell tests: a typecheck failed"].join("\n"),
+  };
+  const mergeJobs = (c: Awaited<ReturnType<typeof setup>>, id: string) => c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, id), eq(checkJobs.kind, "merge")));
+
+  for (const [name, log] of Object.entries(compileLogs)) {
+    it(`${name}: a failed typecheck sends the ticket back with the compile error, and nothing is queued a second time`, async () => {
+      const c = await setup();
+      const a = await c.ticket("A");
+      await c.approve(a);
+      expect(await c.waitFor(async () => (await mergeJobs(c, a)).length === 1)).toBe(true);
+      const stop = c.runJobs(() => true, { log: () => log });
+      expect(await c.outcome(a)).toBe("verify_failed");
+      stop();
+      expect(await mergeJobs(c, a)).toHaveLength(1);
+      expect(await c.events(a, "rerun")).toEqual([]);
+      expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, a)))[0]!.state).toBe("in_progress");
+      const notes = (await c.db.select({ text: ticketMessages.text }).from(ticketMessages).where(eq(ticketMessages.ticketId, a))).map((m) => m.text).join("\n");
+      expect(notes).toContain("Merge check bounced");
+      expect(notes).toContain(COMPILE_ERROR);
+    }, 30_000);
+  }
+
+  const secondTries = {
+    "a missing compiler": "FAIL  typecheck @boss-man/server (exit 127)\n      sh: 1: tsc: not found",
+    "a failed install": "FAIL  install packages (fresh tree, no node_modules) (exit 1)\n      ERR_PNPM_FETCH_503",
+    "a failed test that prints a compiler error": `PASS  typecheck @boss-man/server\nFAIL  tests related to @boss-man/server changes (exit 1)\n      ${COMPILE_ERROR}`,
+  };
+  for (const [name, log] of Object.entries(secondTries)) {
+    it(`${name} still gets the one automatic second try`, async () => {
+      const c = await setup();
+      const a = await c.ticket("A");
+      await c.approve(a);
+      expect(await c.waitFor(async () => (await mergeJobs(c, a)).length === 1)).toBe(true);
+      const stop = c.runJobs((_has, _who, run) => run === 1, { log: () => log });
+      expect(await c.outcome(a)).toBe("merged");
+      stop();
+      expect(c.runs.get("A")).toBe(2);
+      expect(await c.events(a, "rerun")).toEqual([expect.objectContaining({ passed: true })]);
+    }, 30_000);
+  }
+
+  it("a compile failure is checked again when main has moved since, as a new merge and not as a flaky re-run", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await mergeJobs(c, a)).length === 1)).toBe(true);
+    // Running, so the queued-wait refresh leaves it: main moves while this very tree is being checked.
+    await c.db.update(checkJobs).set({ state: "running", startedAt: new Date(), lastOutputAt: new Date() }).where(eq(checkJobs.ticketId, a));
+    c.git.outside("H");
+    const stop = c.runJobs((_has, _who, run) => run === 1, { log: () => compileLogs["the quick check"] });
+    expect(await c.outcome(a)).toBe("merged");
+    stop();
+    expect((await mergeJobs(c, a)).map((j) => j.tree).sort()).toEqual(["tree:A", "tree:A,H"]);
+    expect(await c.events(a, "restacked")).toEqual([expect.objectContaining({ why: "main_moved" })]);
+    expect(await c.events(a, "rerun")).toEqual([]);
+  }, 30_000);
 });
 
 // BOS-4336 (16 Dec 17:31 to 18:08): a retry_merge 11 to 16 s after a cancel_merge joined while the stopped landing still ran;

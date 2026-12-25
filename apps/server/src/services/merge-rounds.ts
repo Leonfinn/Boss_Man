@@ -23,7 +23,7 @@ import { mainCiFailures } from "./main-ci.js";
 import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds } from "./review-holds.js";
-import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
+import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, failedToCompile, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
@@ -1276,6 +1276,16 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
                 continue;
               }
               if (mainFiles !== null && tests.length && !mainTouchesTests(mainFiles, tests)) return settle(r);
+              // BOS-4792: the same code fails to compile the same way, so there is no second try unless main now makes a
+              // different merge (only the head is built on main); that one is prepared and checked afresh.
+              if (failedToCompile(whole ?? r.result.output)) {
+                const fresh = train.isHead(ticketId) && (await retargetOn()) ? await prepare().catch(() => null) : null;
+                const stop = await goneOrCi();
+                if (stop) return stop;
+                if (fresh?.status !== "prepared" || fresh.tree === ref.prep.tree) return settle(r);
+                if (!(await restack("main_moved"))) return { status: "main_moved" };
+                continue;
+              }
             }
             // BOS-4356: the in-memory train.rerun flag is lost on a server restart. Read the failed merge jobs already recorded
             // for this tree and command (non-infra): this failure makes two, so that tree already had its one automatic re-run
