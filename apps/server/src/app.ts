@@ -1471,6 +1471,8 @@ export async function buildApp(opts: AppOptions) {
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
     slotsBusy: (companyId, infinite) => scheduler.liveSlotsBusy(companyId, infinite),
     wake: (agentId, input) => scheduler.notify(agentId, input),
+    // BOS-4225: the daily install test's stored newest result (latestDailyInstall), for the daily-install-stale fault.
+    dailyInstall: (companyId) => latestDailyInstall(db, companyId),
     log: (m) => app.log.warn(m),
     now: opts.now,
   });

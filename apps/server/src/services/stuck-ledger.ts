@@ -40,6 +40,8 @@ import { DETECTOR_ACT_BY_MIN, type DetectedFault, type DetectorKind } from "./st
 import { READBACK_KINDS, READBACK_RULES, readbackStart, startForFeatures, startReadbackKinds, trendUp, trendUpReason, type ReadbackKind } from "./stuck-ledger-readback.js";
 import { FUNDING_KINDS, FUNDING_RULES, fundingFigureMismatch, type FundingKind } from "./stuck-ledger-funding.js";
 import { FOLDER_KINDS, FOLDER_RULES, folderCeilingFaults, type FolderKind } from "./stuck-ledger-folders.js";
+import { DAILY_INSTALL_KINDS, DAILY_INSTALL_RULES, dailyInstallFaults, type DailyInstallKind } from "./stuck-ledger-daily-install.js";
+import type { DailyInstallResult } from "./main-ci.js";
 import { EVENT_WAIT_KINDS, EVENT_WAIT_RULES, startEventWaitKinds, type EventWaitKind } from "./stuck-ledger-event-waits.js";
 import { SUPPLY_KINDS, SUPPLY_RULES, startSupplyKinds, type SupplyKind } from "./stuck-ledger-supply.js";
 
@@ -49,8 +51,8 @@ export type DetectorFaultKind = "cost_out_of_band" | "unpriced_model" | "spend_r
 export const READBACK_MAX_MS = 3 * 86_400_000;
 
 // BOS-3248 adds the hand-over kinds (stuck-ledger-handover.ts); BOS-3249 the readback ones (stuck-ledger-readback.ts); BOS-3247 the merge line's (stuck-line-rules.ts); BOS-3430 the supply one (stuck-ledger-supply.ts); BOS-3450 the event-wait one (stuck-ledger-event-waits.ts).
-export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | "regular-job-not-started" | HandoverKind | RunKind | ReadbackKind | FundingKind | FolderKind | LineKind | SupplyKind | EventWaitKind;
-export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS, ...FUNDING_KINDS, ...FOLDER_KINDS, ...LINE_KINDS, ...SUPPLY_KINDS, ...EVENT_WAIT_KINDS];
+export type ExpectKind = "blocker-done-not-moved" | "update-wait-overdue" | "regular-job-not-started" | HandoverKind | RunKind | ReadbackKind | FundingKind | FolderKind | DailyInstallKind | LineKind | SupplyKind | EventWaitKind;
+export const EXPECT_KINDS: ExpectKind[] = ["blocker-done-not-moved", "update-wait-overdue", "regular-job-not-started", ...HANDOVER_KINDS, ...RUN_KINDS, ...READBACK_KINDS, ...FUNDING_KINDS, ...FOLDER_KINDS, ...DAILY_INSTALL_KINDS, ...LINE_KINDS, ...SUPPLY_KINDS, ...EVENT_WAIT_KINDS];
 
 /** BOS-3271: minutes after a regular job reopens by its schedule by which a run must have started on it (the act-by time). */
 export const REGULAR_JOB_START_MIN = 60;
@@ -356,6 +358,8 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
   ...FUNDING_RULES,
   // BOS-3548: a Boss Man folder over its ceiling for 24 hours, or growing 7 days in a row with none.
   ...FOLDER_RULES,
+  // BOS-4225: the daily install test has not finished a fresh green run for 36 hours, or its newest run is red.
+  ...DAILY_INSTALL_RULES,
   ...SUPPLY_RULES,
   // BOS-3450: a "wake me when X" wait's deadline.
   ...EVENT_WAIT_RULES,
@@ -562,6 +566,8 @@ export type LedgerDeps = {
   slotsBusy?: RuleCtx["slotsBusy"];
   /** BOS-3248: Boss Man's own wake (the scheduler's notify), for the kinds that start the work themselves. Absent: the step is refused. */
   wake?: RuleCtx["wake"];
+  /** BOS-4225: the newest daily install result the main-CI watcher stored (main-ci.ts latestDailyInstall). Absent: the daily-install kind does nothing. */
+  dailyInstall?: (companyId: string) => Promise<DailyInstallResult | null>;
   /** BOS-3248: a line for the server log (a failed owner-facing step). */
   log?: (msg: string) => void;
 } & LineDeps;
@@ -1332,9 +1338,13 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       const fundingFaults = await fundingFigureMismatch(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), openFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`funding-figure check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
       // BOS-3548: a Boss Man folder that stayed over its ceiling for 24 hours, or grew 7 days in a row with none (stored readings only).
       const folderFaults = await folderCeilingFaults(db, t, { home: deps.homeCompany, raise: (f) => raiseFault(f), openFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`folder-ceiling check failed: ${e instanceof Error ? e.message : String(e)}`), 0));
+      // BOS-4225: the daily install test's stored newest result (latestDailyInstall): over 36 hours old or failed.
+      const dailyInstallRaised = deps.dailyInstall
+        ? await dailyInstallFaults(db, t, { dailyInstall: deps.dailyInstall, raise: (f) => raiseFault(f), openFault, capped, tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add) }).catch((e) => (deps.log?.(`daily-install check failed: ${e instanceof Error ? e.message : String(e)}`), 0))
+        : 0;
       const climbed = await receipts(t);
       await notFaults();
-      return { started, checked: due.checked, raised: due.raised + waitFaults + trendFaults + fundingFaults + folderFaults + lineRaised, climbed };
+      return { started, checked: due.checked, raised: due.raised + waitFaults + trendFaults + fundingFaults + folderFaults + dailyInstallRaised + lineRaised, climbed };
     },
   };
 }

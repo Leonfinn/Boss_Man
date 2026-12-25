@@ -30,6 +30,7 @@ import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stu
 import { lineClearReason } from "./stuck-line-rules.js";
 import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
 import { folderFlag } from "./folder-ceilings.js";
+import { dailyInstallFreshReason } from "./stuck-ledger-daily-install.js";
 import { groupedUndeliveredQuestion, type UndeliveredGroup, type UndeliveredMember } from "./fault-match.js";
 import type { ActiveWait } from "./update-waits.js";
 
@@ -148,6 +149,8 @@ export type ClearWhen =
   | { kind: "fundingFiguresAgree"; sourceId: string }
   /** BOS-3548: a Boss Man folder is back under its ceiling, or has stopped growing, or is no longer measured (folder-over-ceiling's fault). */
   | { kind: "folderUnderCeiling"; key: string }
+  /** BOS-4225: the daily install test's stored newest run is fresh and green again (daily-install-stale's fault). */
+  | { kind: "dailyInstallFresh"; companyId: string }
   /**
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
@@ -307,6 +310,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "folderUnderCeiling":
         if (typeof c.key === "string") out.push({ kind: "folderUnderCeiling", key: c.key });
+        break;
+      case "dailyInstallFresh":
+        if (typeof c.companyId === "string") out.push({ kind: "dailyInstallFresh", companyId: c.companyId });
         break;
       case "undeliveredGroupCleared":
         out.push({ kind: "undeliveredGroupCleared" });
@@ -585,6 +591,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       }
       case "folderUnderCeiling":
         return (await folderFlag(db, c.key, now())) ? null : "the folder is back under its ceiling, or has stopped growing";
+      case "dailyInstallFresh":
+        return dailyInstallFreshReason(db, c.companyId, now());
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone
         // ticks it on (a publish by hand or by the CEO/PM), or the feature goes from record. The keep-off
