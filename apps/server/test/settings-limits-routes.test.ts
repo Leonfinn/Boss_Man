@@ -91,6 +91,44 @@ describe("saving Limits and checks that changes a runner says why it is recreate
   });
 });
 
+// BOS-4103: a launcher not yet rebuilt takes the server's and database's new limits off the runners' room, so its plan is too small.
+describe("saving Limits and checks with a launcher that still counts the server and database (BOS-4103)", () => {
+  async function withOldLauncher() {
+    const dir = await mkdtemp(path.join(tmpdir(), "bm-limits-"));
+    await mkdir(path.join(dir, "inbox"));
+    await mkdir(path.join(dir, "outbox"));
+    await writeFile(path.join(dir, "key"), `${"k".repeat(43)}\n`);
+    let slots = 2;
+    const GB = 1024 ** 3;
+    const others = [{ name: "boss-man-server-1", memoryBytes: 3 * GB }, { name: "boss-man-db-1", memoryBytes: 2 * GB }];
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const { pathname } = new URL(String(input));
+      const json = (status: number, b: unknown) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
+      if (pathname === "/checks" && init?.method === "PUT") slots = (JSON.parse(String(init.body)) as { slots: number }).slots;
+      // Made with 2 slots and 15 GB; the old launcher plans 12 GB for it.
+      if (pathname === "/checks")
+        return json(200, { requested: slots, slots, memoryBytes: 12 * GB, budget: { hostBytes: 20 * GB, others, over: false }, runners: [{ slug: "app-co", slots: 2, memoryBytes: 15 * GB, plannedBytes: 12 * GB, plannedSlots: Math.min(slots, 2) }] });
+      if (pathname === "/runners") return json(200, [{ slug: "app-co", state: "running", status: "Up", image: "boss-man-runner:current", current: true }]);
+      return json(404, { error: "unknown" });
+    }) as typeof globalThis.fetch;
+    const { db, close } = await openPglite();
+    const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch, deployerDir: dir, launcher: { url: "http://launcher:3105", keyFile: path.join(dir, "key") } });
+    return { ...built, db, close: async () => (await close(), await rm(dir, { recursive: true, force: true })) };
+  }
+
+  it("restarts no runner only to make it smaller, and still applies fewer checks at once", async () => {
+    const c = (ctx = await withOldLauncher());
+    const cookie = await signedInOwner(c.db);
+    const save = (slots: number) => c.app.inject({ method: "PUT", url: "/api/settings/check-queue", headers: { cookie }, payload: { slots } });
+    // A changed setting reaches the launcher, but only memory would move.
+    expect((await save(3)).json()).toMatchObject({ applying: false, runner: { pending: 0 } });
+    expect(await c.db.select().from(updateHolds)).toEqual([]);
+
+    expect((await save(1)).json()).toMatchObject({ applying: true, runner: { pending: 1 } });
+    expect(await c.db.select().from(updateHolds)).toHaveLength(1);
+  });
+});
+
 describe("saving a check mode that no longer exists (BOS-3648)", () => {
   it("answers in the owner's words, with no ticket number or stored code", async () => {
     const c = (ctx = await setup());

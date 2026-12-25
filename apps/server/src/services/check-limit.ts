@@ -289,9 +289,10 @@ export function reservedMemoryText(reads: Reading[], imageInstall = false): stri
     ? "restart it by running `docker restart $(docker ps -q --filter label=com.bossman.colour)` on the machine that runs Boss Man (not yet confirmed on a real image install)"
     : "restart it (Settings → Server and runner → Updates → Restart the server)";
   const room = imageInstall
-    ? "To give a container more room, raise BOSSMAN_SERVER_MEMORY_BYTES (a number of bytes: 3221225472 is 3 GB) or BOSSMAN_DB_MEMORY in images.env, then run the start command again from the install folder (`docker compose --env-file images.env -f docker-compose.images.yml up -d`). " +
-      "A changed database limit restarts the database at once; the server gets its new limit at its next update."
-    : "To give a container more room, raise BOSSMAN_SERVER_MEMORY or BOSSMAN_DB_MEMORY in the .env the stack starts with, then re-create that container: the server with Restart the server, the database with `docker compose up -d --no-deps db`, which stops it for a few seconds.";
+    ? "To give the database more room, raise BOSSMAN_DB_MEMORY in images.env, then run `docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy` in the install folder, which restarts the database at once. " +
+      "The server's limit is read by the updater, and there is no tested way to re-create that after an update in the app."
+    : "To give a container more room, raise BOSSMAN_SERVER_MEMORY or BOSSMAN_DB_MEMORY in the .env the stack starts with, then re-create that container: the server with Restart the server, " +
+      "the database with `docker compose up -d --no-deps db` in your Boss Man folder, with the same `-f` files you start Boss Man with, if any. The database stops for a few seconds.";
   return (
     `Before it reaches its memory limit: ${list}. At the limit the system kills what is using the memory. The server then restarts, so pages stop for a minute or two and running work is picked up again afterwards; ` +
     `the database usually recovers by itself, dropping its connections for a few seconds. ` +
@@ -308,6 +309,16 @@ export function reservedMemoryText(reads: Reading[], imageInstall = false): stri
  */
 export function countsOwnServerOrDb(b: LauncherBudget | null | undefined): boolean {
   return !!b && b.reserved === undefined && b.others.some((o) => !o.runner && o.memoryBytes > 0 && /(^|[-_])(server|server-blue|server-green|db)([-_]\d+)?$/.test(o.name));
+}
+
+/**
+ * BOS-4103: whether to start a recreate for this runner: it is off its plan (runnerOff), except that while countsOwnServerOrDb the
+ * plan is too small, so only growth, or fewer check slots that the saved "Checks at once" asks for, counts.
+ */
+export function runnerDue(r: RunnerRow, lc: Pick<LauncherChecks, "slots" | "memoryBytes" | "budget" | "requested">): boolean {
+  if (!runnerOff(r, lc)) return false;
+  if (!countsOwnServerOrDb(lc.budget)) return true;
+  return (r.plannedBytes ?? lc.memoryBytes) > r.memoryBytes || (r.plannedSlots ?? lc.slots) > r.slots || (lc.requested !== null && r.slots > lc.requested);
 }
 
 /** For the closer: the last reading (from the launcher, in the last 10 minutes) has every limited container under RESERVED_CALM_SHARE. */
@@ -472,16 +483,15 @@ export function checkLimitReconciler(deps: Deps) {
         return "waiting";
       }
       // BOS-4103: a launcher not yet rebuilt takes the new server and database limits off the runners' room. Its budget would raise a
-      // false over-the-machine card and its smaller plan would restart runners, so neither is acted on; a runner that would grow still is.
-      const oldCounting = countsOwnServerOrDb(lc.budget);
-      if (!oldCounting) await deps.onBudget?.(lc.budget);
+      // false over-the-machine card and its smaller plan would restart runners, so neither is acted on (runnerDue).
+      if (!countsOwnServerOrDb(lc.budget)) await deps.onBudget?.(lc.budget);
       // Each runner against its own planned size when the launcher gives one (BOS-4032), else against the one plan.
       const off = lc.runners.filter((r) => runnerOff(r, lc!));
       if (!off.length) {
         offPasses = 0;
         return did;
       }
-      if (oldCounting && !off.some((r) => (r.plannedBytes ?? lc!.memoryBytes) > r.memoryBytes || (r.plannedSlots ?? lc!.slots) > r.slots)) {
+      if (!off.some((r) => runnerDue(r, lc!))) {
         offPasses = 0;
         return "waiting";
       }

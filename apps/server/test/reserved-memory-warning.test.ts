@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { clearWhenOf } from "../src/services/alert-clearing.js";
 import { kindCeiling } from "../src/services/alert-kinds.js";
-import { checkLimitReconciler, RESERVED_MEMORY_ALERT_KEY, reservedMemoryOkReason, reservedMemoryText, runnerBudgetWatch } from "../src/services/check-limit.js";
+import { checkLimitReconciler, RESERVED_MEMORY_ALERT_KEY, reservedMemoryOkReason, reservedMemoryText, runnerBudgetWatch, runnerDue } from "../src/services/check-limit.js";
 import type { LauncherBudget, LauncherChecks } from "../src/services/launcher.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
@@ -17,7 +17,7 @@ afterEach(async () => {
 });
 
 const GB = 1024 ** 3;
-const T0 = new Date("2026-12-11T12:00:00Z");
+const T0 = new Date();
 /** A budget that fits (nothing over), with the server's and database's use as given. */
 const budget = (server: number | undefined, database: number | undefined): LauncherBudget => ({
   hostBytes: 40 * GB,
@@ -127,8 +127,9 @@ describe("a warning before the server or database reaches its memory limit (BOS-
 
   it("words the card for the install it is on: an image install has other settings and no Restart button", () => {
     const image = reservedMemoryText(budget(2.6, 1.0).reserved!, true);
-    expect(image).toContain("BOSSMAN_SERVER_MEMORY_BYTES (a number of bytes");
-    expect(image).toContain("images.env");
+    // A bare `up -d` clashes with the updater after an in-app update (BOS-4820), so only the database's services are named.
+    expect(image).toContain("-f docker-compose.images.yml up -d db backup proxy`");
+    expect(image).toContain("BOSSMAN_DB_MEMORY in images.env");
     expect(image).toContain("docker restart $(docker ps -q --filter label=com.bossman.colour)");
     expect(image).not.toContain("Restart the server)");
     const source = reservedMemoryText(budget(2.6, 1.0).reserved!);
@@ -164,6 +165,16 @@ describe("a warning before the server or database reaches its memory limit (BOS-
       expect(r.drains.length).toBeGreaterThan(0);
       expect(r.budgets).toHaveLength(5);
     }
+  });
+
+  it("holds a squeeze of check slots too, but not fewer slots than the saved Checks at once allows", () => {
+    const b = oldLauncher(false);
+    const runner = { slug: "a", slots: 2, memoryBytes: 15 * GB, plannedBytes: 11 * GB, plannedSlots: 1 };
+    const lc = (requested: number | null) => ({ slots: 1, requested, memoryBytes: 11 * GB, budget: b });
+    expect(runnerDue(runner, lc(2))).toBe(false); // memory shrank the plan's slots, the owner did not
+    expect(runnerDue(runner, lc(null))).toBe(false);
+    expect(runnerDue(runner, lc(1))).toBe(true);
+    expect(runnerDue(runner, { ...lc(2), budget: budget(0.5, 1.0) })).toBe(true); // a rebuilt launcher's plan is followed
   });
 
   it("is registered as an owner-ladder alert that clears with reservedMemoryOk, and the text names no path or host", () => {

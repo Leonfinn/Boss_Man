@@ -27,8 +27,8 @@ Checked against Boss Man's code on 19 December 2026. Boss Man is in beta and cha
 
 **What to do:**
 
-1. Build-from-source installs: the server gets its limit with the next update. For the database, first choose **Build and update runners** in **Settings → Server and runner → Updates**. Then, at a quiet moment, run `docker compose up -d --no-deps db` once in your Boss Man folder. Boss Man is offline for a few seconds while the database restarts.
-2. Image installs: an update in the app does not replace your compose file. At a quiet moment, download the newer `docker-compose.images.yml` and run the start command again, as described in [Install from images](@repo/blob/main/docs/35-install-from-images.md). The database restarts with its limit, and the server gets its limit at its next update.
+1. Build-from-source installs: the server gets its limit with the next update. For the database, first choose **Build and update runners** in **Settings → Server and runner → Updates**. Then, at a quiet moment, apply the change as "Applying a change" describes in [Memory limits](@repo/blob/main/docs/29-tune-and-troubleshoot.md#memory-limits). Boss Man is offline for a few seconds while the database restarts.
+2. Image installs: an update in the app does not replace your compose file. At a quiet moment, follow step 1 of [Container log limit: when an existing install gets it](@repo/blob/main/docs/35-install-from-images.md#container-log-limit-when-an-existing-install-gets-it): download the newer `docker-compose.images.yml` and run the one command there. The database restarts with its limit, and the server gets its limit at its next update.
 3. To choose other sizes, see [Memory limits](@repo/blob/main/docs/29-tune-and-troubleshoot.md#memory-limits).
 
 ## Build-from-source installs: runner changes wait for a runner update
