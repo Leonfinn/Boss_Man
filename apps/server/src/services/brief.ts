@@ -189,7 +189,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       // BOS-1636: "blocked" counts real blocks only; merged work waiting for its live check is shown apart.
       // DR-080: "watching" is its own stored state (merged work on its after-merge checks), shown like the others.
       `Tickets: ${["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"].map((s) => `${s} ${s === "blocked" ? blockedNow.blocked : n(s)}`).join(", ")}${blockedNow.liveCheck ? `, merged and waiting for a live check ${blockedNow.liveCheck} (not stuck)` : ""}.`,
-      ...(banner ? [`Merge line, the banner the owner sees (say nothing about merges that this contradicts): ${banner}`] : []),
+      ...(banner ? [`Merge queue, the banner the owner sees (say nothing about merges that this contradicts): ${banner}`] : []),
       ...(companyRefused ? [`At company limit: ${companyRefused} Ready ticket${companyRefused === 1 ? "" : "s"} refused. Agents may sit idle until one in-progress ticket finishes or the owner raises the limit in Settings.`] : []),
       ...(queueHeld.length ? [`New starts held: ${queueHeld.length} Ready ticket${queueHeld.length === 1 ? "" : "s"} wait${queueHeld.length === 1 ? "s" : ""} while the merge line or check queue is long${queueWhy ? ` (${queueWhy.replace(/^Held: /, "")})` : ""}. Finish and merge work in flight; they start by themselves when it is shorter.`] : []),
       ...section("Owner's setup (from the record: say nothing about it that this contradicts)", [...ownerSetupLines(await ownerSetupFacts(db, companyId)), ...(await workerSetupLines(db, companyId).catch(() => []))]),

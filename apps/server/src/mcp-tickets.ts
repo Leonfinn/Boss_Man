@@ -34,7 +34,7 @@ import { termsOnBranch } from "./services/branch-owner-terms.js";
 import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem } from "./services/list-guard-move.js";
 import { reviewTicketWriteRefusal } from "./services/skill-proposals.js";
 import { wipQueuedNote } from "./services/agent-wip.js";
-import { startMergeCheckFix } from "./services/merge-check-fix.js";
+import { forgetMergeFix, startMergeCheckFix } from "./services/merge-check-fix.js";
 import { moveTicket } from "./services/ticket-moves.js";
 import { planSaveCheck } from "./services/plan-refs.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
@@ -657,6 +657,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         if (fixesMergeCheck !== undefined) {
           const marked = await db.update(tickets).set({ fixesMergeCheck }).where(and(eq(tickets.id, ticketId), onlyMark && expected_version !== undefined ? eq(tickets.version, expected_version) : undefined)).returning({ id: tickets.id });
           if (!marked.length) return fail(await staleVersionMessage(db, scope.companyId, ticketId, expected_version!));
+          if (!fixesMergeCheck) await forgetMergeFix(db, ticketId);
         }
         // The ordering links go in once the ticket's own fields were written, so a stale version refuses the whole call.
         const waitsLines: string[] = [];

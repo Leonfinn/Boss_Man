@@ -163,10 +163,10 @@ async function heldBehindFixOf(
     } else if ((f.state === "ready" || f.state === "backlog") && f.assignee) {
       // BOS-4386: marking a ticket as the fix moves it to Ready and wakes its assignee, so the banner names who has it and does not
       // say nobody is working on it; the line goes on being stalled only until that agent's run starts (then the in_progress branch speaks).
-      const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, f.assignee));
+      const [a] = await db.select({ name: agents.name, paused: agents.paused }).from(agents).where(eq(agents.id, f.assignee));
       const name = a?.name ?? "its assignee";
-      stateText = `assigned to ${name}, not started yet`;
-      stalled = { reason: `${name} has it but has not started a run on it yet` };
+      stateText = `assigned to ${name}, ${a?.paused ? "who is paused" : "not started yet"}`;
+      stalled = { reason: a?.paused ? `${name} has it but is paused, so nobody will start it` : `${name} has it but has not started a run on it yet` };
     } else {
       stateText = f.state === "blocked" ? "blocked" : f.state === "ready" || f.state === "backlog" ? "not started" : f.state;
       stalled = { reason: `it is ${stateText}, so nobody is working on it` };

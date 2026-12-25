@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, reviewRequests, runs, tickets, wakes } from "../src/db/schema.js";
+import { agents, companies, reviewRequests, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { agentWipHold, jumpsLimits } from "../src/services/agent-wip.js";
 import { MERGE_FIX_MARKED_REASON, startIdleMergeFixes, startMergeCheckFix } from "../src/services/merge-check-fix.js";
@@ -109,7 +109,7 @@ describe("marking a ticket as the merge-check fix starts it (BOS-4386)", () => {
         [ctx.dev.id, "assigned", 3],
         [ctx.co.ceo.id, MERGE_FIX_MARKED_REASON, 3],
       ]);
-      expect(sent[1]!.note).toMatch(/Kit was woken to start it at once/);
+      expect(sent[1]!.note).toMatch(/Kit was woken to start it\./);
     });
 
     it("with nobody assigned: nothing moves, the CEO is told to assign it", async () => {
@@ -157,14 +157,115 @@ describe("marking a ticket as the merge-check fix starts it (BOS-4386)", () => {
       const running = await ctx.ticket({ fixesMergeCheck: true });
       await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: running.id, startedAt: NOW });
       const lately = await ctx.ticket({ number: 4382, fixesMergeCheck: true });
-      await ctx.db.insert(wakes).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: lately.id, reason: "assigned", status: "queued", priority: 3, createdAt: new Date(NOW.getTime() - 60_000) });
+      await ctx.db.insert(wakes).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: lately.id, reason: "assigned", status: "launched", priority: 3, createdAt: new Date(NOW.getTime() - 60_000) });
       await ctx.ticket({ number: 4383, fixesMergeCheck: true, assigneeAgentId: null });
       await ctx.ticket({ number: 4384 });
       await ctx.ticket({ number: 4385, fixesMergeCheck: true, systemState: "in_progress" });
       expect(await startIdleMergeFixes(ctx.db, wake, NOW)).toBe(0);
-      expect(sent).toEqual([]);
+      expect(sent.filter((s) => s.agentId === ctx.dev.id)).toEqual([]);
       // A start sent over 15 minutes ago is sent again.
       expect(await startIdleMergeFixes(ctx.db, wake, new Date(NOW.getTime() + 20 * 60_000))).toBe(1);
+    });
+  });
+
+  // Round 1 of the reviews: the sweep woke the CEO every 15 minutes for as long as a fix could not start (96 times a day).
+  describe("wakes over a simulated 24 hours of sweep passes", () => {
+    const START = Date.now();
+    /** A pass every 5 minutes (finer than the 15-minute spacing). `taken`: the status the assignee's wake is left in. */
+    async function day(taken: "queued" | "launched", from = 0) {
+      const sent: Array<{ agentId: string; reason: string }> = [];
+      for (let minute = from; minute < from + 24 * 60; minute += 5) {
+        const at = new Date(START + minute * 60_000);
+        await startIdleMergeFixes(ctx.db, async (agentId, w) => {
+          sent.push({ agentId, reason: w.reason });
+          await ctx.db.insert(wakes).values({ companyId: ctx.co.company.id, agentId, ticketId: w.ticketId, reason: w.reason, status: agentId === ctx.dev.id ? taken : "launched", createdAt: at });
+        }, at);
+      }
+      return { ceo: sent.filter((s) => s.agentId === ctx.co.ceo.id).length, kit: sent.filter((s) => s.agentId === ctx.dev.id).length };
+    }
+
+    it("a paused assignee: the CEO hears once and the assignee is not woken", async () => {
+      await ctx.ticket({ fixesMergeCheck: true });
+      await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, ctx.dev.id));
+      expect(await day("queued")).toEqual({ ceo: 1, kit: 0 });
+    });
+
+    it("a busy assignee whose wake stays queued: one wake each", async () => {
+      await ctx.ticket({ fixesMergeCheck: true });
+      expect(await day("queued")).toEqual({ ceo: 1, kit: 1 });
+    });
+
+    it("an assignee whose wakes are taken but never start a run is woken three times a day, the CEO once", async () => {
+      await ctx.ticket({ fixesMergeCheck: true });
+      expect(await day("launched")).toEqual({ ceo: 1, kit: 3 });
+    });
+
+    it("a fix that waits on another ticket: not moved, the assignee not woken, the CEO told once; started when the link clears", async () => {
+      const blocker = await ctx.ticket({ number: 4300, title: "Runner image", systemState: "in_progress" });
+      const fix = await ctx.ticket({ fixesMergeCheck: true });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: fix.id, blockerTicketId: blocker.id });
+      expect(await day("queued")).toEqual({ ceo: 1, kit: 0 });
+      expect((await row(fix.id)).systemState).toBe("backlog");
+      await ctx.db.delete(ticketDependencies);
+      expect(await day("queued", 24 * 60)).toEqual({ ceo: 1, kit: 1 });
+      expect((await row(fix.id)).systemState).toBe("ready");
+    });
+
+    it("nobody assigned: the CEO hears once", async () => {
+      await ctx.ticket({ fixesMergeCheck: true, assigneeAgentId: null });
+      expect(await day("queued")).toEqual({ ceo: 1, kit: 0 });
+    });
+
+    it("the CEO who made the mark is not told again by the sweep; clearing the mark makes the next one news", async () => {
+      const t = await ctx.ticket();
+      await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, ctx.dev.id));
+      const ceo = await agentFor(ctx.co.ceo.id);
+      const mark = (fixesMergeCheck: boolean) => ceo.callTool({ name: "update_ticket", arguments: { ticketId: t.id, fixesMergeCheck, reason: "Main is red: this is the fix." } });
+      await mark(true);
+      expect(await day("queued")).toEqual({ ceo: 0, kit: 0 });
+      await mark(false);
+      await ctx.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, t.id));
+      expect(await day("queued", 24 * 60)).toEqual({ ceo: 1, kit: 0 });
+    });
+  });
+
+  describe("the reply says what really happened", () => {
+    const sent: string[] = [];
+    const wake = async (agentId: string) => {
+      sent.push(agentId);
+    };
+    beforeEach(() => {
+      sent.length = 0;
+    });
+    const mark = (ticketId: string, byAgentId: string | null = null) => startMergeCheckFix(ctx.db, wake, { ticketId, byAgentId, runId: null });
+
+    it("a link added in the same update_ticket call holds the start", async () => {
+      const blocker = await ctx.ticket({ number: 4300, title: "Runner image", systemState: "in_progress" });
+      const t = await ctx.ticket();
+      const ceo = await agentFor(ctx.co.ceo.id);
+      const out = textOf(await ceo.callTool({ name: "update_ticket", arguments: { ticketId: t.id, fixesMergeCheck: true, waitsOn: { add: [blocker.id] }, reason: "Main is red: this is the fix." } }));
+      expect(out).toMatch(/it waits on BOS-4300, so Kit was not woken/);
+      expect((await row(t.id)).systemState).toBe("backlog");
+      expect((await wakesFor(ctx.dev.id)).filter((w) => w.ticketId === t.id)).toHaveLength(0);
+    });
+
+    it("the assignee who made the mark is told to start it, not that they were woken", async () => {
+      const t = await ctx.ticket({ fixesMergeCheck: true });
+      expect(await mark(t.id, ctx.dev.id)).toBe("It is marked as the fix, moved from Backlog to Ready, and you are its assignee, so no wake was sent: start it now.");
+      expect(sent).toEqual([ctx.co.ceo.id]);
+    });
+
+    it("an assignee running another ticket starts it when that run ends", async () => {
+      const other = await ctx.ticket({ number: 4300, title: "Something else", systemState: "in_progress" });
+      await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: other.id, startedAt: new Date() });
+      const t = await ctx.ticket({ fixesMergeCheck: true });
+      expect(await mark(t.id)).toBe("It is marked as the fix, moved from Backlog to Ready, Kit was woken and starts it when their run on BOS-4300 ends and the CEO was told.");
+    });
+
+    it("a Blocked fix: nobody is woken and the CEO is told", async () => {
+      const t = await ctx.ticket({ fixesMergeCheck: true, systemState: "blocked" });
+      expect(await mark(t.id)).toMatch(/it is Blocked, so Kit was not woken/);
+      expect(sent).toEqual([ctx.co.ceo.id]);
     });
   });
 
@@ -196,17 +297,30 @@ describe("the CEO's brief carries the banner the owner sees (BOS-4386)", () => {
     expect(banner).toMatch(/Kit has it but has not started a run on it yet/);
     expect(banner).not.toMatch(/nobody is working on it/);
     const brief = ((await ctx.req("GET", `/api/companies/${ctx.co.company.id}/brief`)).json() as { markdown: string }).markdown;
-    expect(brief).toContain(`Merge line, the banner the owner sees (say nothing about merges that this contradicts): ${banner}`);
+    expect(brief).toContain(`Merge queue, the banner the owner sees (say nothing about merges that this contradicts): ${banner}`);
     // server_status (summary and whole) carries the same sentence.
     const status = await ctx.serverStatus.status(ctx.co.company.id);
     expect(status.mergeLineBanner).toBe(banner);
     expect(serverStatusSummary(status).mergeLineBanner).toBe(banner);
     // Once Kit's run starts, both say who has it and since when.
-    await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: fix.id, startedAt: new Date("2026-12-17T14:40:00Z") });
+    const startedAt = new Date(Date.now() - 5 * 60_000);
+    await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: fix.id, startedAt });
     await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, fix.id));
     const after = ((await ctx.req("GET", `/api/companies/${ctx.co.company.id}/brief`)).json() as { markdown: string }).markdown;
-    expect(after).toMatch(/Merges are held: .*BOS-4381 \(being fixed by Kit \(started 14:40 UTC\)\)/);
+    expect(after).toMatch(/Merges are held: .*BOS-4381 \(being fixed by Kit \(started /);
+    expect(after).toContain(`(started ${startedAt.toISOString().slice(11, 16)} UTC)`);
     expect(after).not.toMatch(/nobody is working on it/);
+  });
+
+  it("a paused assignee: the banner says so", async () => {
+    await ctx.ticket({ systemState: "ready", fixesMergeCheck: true });
+    for (const n of [1, 2]) {
+      const t = await ctx.ticket({ number: 5000 + n, title: `Held ${n}`, systemState: "review" });
+      await ctx.db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", round: 1, status: "approved" });
+    }
+    await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, ctx.dev.id));
+    const status = await ctx.serverStatus.status(ctx.co.company.id);
+    expect(status.mergeLineBanner).toContain("Kit has it but is paused, so nobody will start it");
   });
 
   it("a healthy line adds no merge-line line to the brief", async () => {
