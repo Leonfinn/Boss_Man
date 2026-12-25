@@ -1243,11 +1243,15 @@ describe("scheduler", () => {
       // The blocker merged, the card was raised and answered a day ago, and the blocker was only marked done since.
       await ctx.db.update(tickets).set({ stateChangedAt: hoursAgo(28) }).where(eq(tickets.id, waiting.id));
       await ctx.db.update(ticketDependencies).set({ until: "merged" }).where(eq(ticketDependencies.blockedTicketId, waiting.id));
-      await ctx.db.update(tickets).set({ mergedAt: hoursAgo(27), stateChangedAt: hoursAgo(1) }).where(eq(tickets.id, x.id));
+      await ctx.db.update(tickets).set({ mergeCommit: "a".repeat(40), mergedAt: hoursAgo(27), stateChangedAt: hoursAgo(1) }).where(eq(tickets.id, x.id));
       await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", createdAt: hoursAgo(26), answeredAt: hoursAgo(25) }).where(eq(decisions.id, card!.id));
       for (let pass = 0; pass < 2; pass++) expect(((await ctx.req("POST", "/api/sweep")).json() as { releasedUnblocked: { released: number } }).releasedUnblocked.released).toBe(0);
       expect((await cards('"Orphan" was waiting')).map((d) => d.status)).toEqual(["answered"]);
       expect(await cards("have been started")).toHaveLength(0);
+      // Mid-merge (commit written, merge time not yet): not news until the time is there.
+      await ctx.db.update(tickets).set({ mergedAt: null, systemState: "review" }).where(eq(tickets.id, x.id));
+      await ctx.req("POST", "/api/sweep");
+      expect((await cards('"Orphan" was waiting')).map((d) => d.status)).toEqual(["answered"]);
     });
 
     it("does not report an unassigned ticket as started when the sweep raises its card (BOS-4788)", async () => {

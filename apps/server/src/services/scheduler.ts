@@ -28,7 +28,7 @@ import { WATCH_TRIGGER_REASON } from "./watch-triggers.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
-import { blockedHolds, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { blockedHolds, lastBlockerFinishedAt, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
@@ -3125,13 +3125,9 @@ export function schedulerService(
         // Once per freeing, not once a day: only a blocker that finished after the last card was raised or answered is news.
         const [last] = await db.select({ at: decisions.createdAt, answeredAt: decisions.answeredAt }).from(decisions).where(eq(decisions.dedupeKey, `unblocked-unassigned:${cur.id}`));
         if (last) {
-          const blockers = await db
-            .select({ until: ticketDependencies.until, mergedAt: tickets.mergedAt, stateChangedAt: tickets.stateChangedAt })
-            .from(ticketDependencies)
-            .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
-            .where(eq(ticketDependencies.blockedTicketId, ticketId));
-          const told = Math.max(last.at.getTime(), last.answeredAt?.getTime() ?? 0);
-          if (blockers.some((b) => ((b.until === "merged" && b.mergedAt) || b.stateChangedAt).getTime() > told)) await releaseClearedKey(db, `unblocked-unassigned:${cur.id}`);
+          // new Date(0): a blocker still mid-merge is not news until its merge time is written.
+          const finished = (await lastBlockerFinishedAt(db, [cur.id], new Date(0))).get(cur.id);
+          if (finished && finished.getTime() > Math.max(last.at.getTime(), last.answeredAt?.getTime() ?? 0)) await releaseClearedKey(db, `unblocked-unassigned:${cur.id}`);
         }
         const rows = await db
           .insert(decisions)
