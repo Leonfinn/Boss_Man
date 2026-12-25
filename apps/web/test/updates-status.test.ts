@@ -98,8 +98,8 @@ describe("updateStatus: one row per state, first match wins", () => {
     expect(waitingFor({ runs: 0, companies: 0, chatOpen: true })).toBe("about to swap the runners (nothing is left to wait for)");
     expect(waitingFor({ runs: 0, companies: 0, chatOpen: false })).toBe("swapping the runners now");
     // BOS-1951: a merge being pushed is named; a wait on nothing known is never a bare "swapping"/"updating".
-    expect(waitingFor({ runs: 0, companies: 0, merges: 1, mergesList: [{ ticket: "BOS-7" }] })).toBe("waiting for 1 merge being pushed to main (BOS-7)");
-    expect(waitingFor({ runs: 1, companies: 1, merges: 2 })).toBe("waiting for 1 run in 1 company to finish, and for 2 merges being pushed to main");
+    expect(waitingFor({ runs: 0, companies: 0, merges: 1, mergesList: [{ ticket: "BOS-7" }] })).toBe("waiting for 1 merge going into main (BOS-7)");
+    expect(waitingFor({ runs: 1, companies: 1, merges: 2 })).toBe("waiting for 1 run in 1 company to finish, and for 2 merges going into main");
     expect(waitingFor({ runs: 0, companies: 0, unknownWait: true })).toMatch(/cannot name/);
   });
 
@@ -110,13 +110,13 @@ describe("updateStatus: one row per state, first match wins", () => {
     const text = waitingFor(m);
     expect(text).toContain("2 checks to finish before swapping the runners: BOS-2456 quick check");
     expect(text).toContain("BOS-2468 quick check");
-    expect(text).toContain("1 merge being pushed to main (BOS-2408)");
+    expect(text).toContain("1 merge going into main (BOS-2408)");
     const extras = updateWaitExtras({ workerChecksList: [{ ticket: "BOS-2470", kind: "pre_review", scope: "quick" }, { ticket: "BOS-2471", kind: "pre_review", scope: "quick" }], goAheadAt: "2026-11-24T11:05:00.000Z" });
     expect(extras).toMatch(/^2 quick checks on a check worker keep running and are not waited for \(BOS-2470, BOS-2471\)\. Goes ahead by .+ at the latest\.$/);
     expect(updateWaitExtras({ workerChecksList: [{ ticket: null, kind: "merge", scope: "full" }] })).toBe("1 merge check on a check worker keeps running and is not waited for.");
-    // An older server sends neither field: nothing extra. No counted push: never "being pushed".
+    // An older server sends neither field: nothing extra. No counted merge: never "going into main".
     expect(updateWaitExtras({})).toBe("");
-    expect(waitingFor({ runs: 0, companies: 0, checks: 2, checksList: [quick("BOS-2456"), quick("BOS-2468")], merges: 0, mergesList: [] })).not.toContain("being pushed");
+    expect(waitingFor({ runs: 0, companies: 0, checks: 2, checksList: [quick("BOS-2456"), quick("BOS-2468")], merges: 0, mergesList: [] })).not.toContain("going into main");
   });
 
   it("2. Waiting for agents, wrap-up asked, before the deadline: no main button", () => {
