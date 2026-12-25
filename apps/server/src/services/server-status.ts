@@ -54,7 +54,7 @@ export type ServerStatusDeps = {
   errors: ErrorBuffer;
   /** Event-loop stalls, GC pauses and memory (stall-monitor.ts, BOS-432). Server-wide; route patterns only, no ids. */
   stalls?: () => StallSummary;
-  /** Owner GETs over 5 s and ones stopped by their time limit (owner-route-timing.ts, BOS-3416). Route patterns only, no ids. */
+  /** Owner GETs over 5 s and ones stopped by their time limit (owner-route-timing.ts, BOS-3416), and each route's typical and slowest load over the last day (BOS-3623, `lastDay`). Route patterns only, no ids. */
   slowOwnerRoutes?: () => SlowOwnerRoutesSummary;
   /** Whether runners keep a core back for the server, database and proxy, and which threads (launcher GET /cpu, BOS-586). Absent or null: no launcher. */
   cpuReserve?: () => Promise<unknown>;
@@ -64,6 +64,8 @@ export type ServerStatusDeps = {
   permissions?: (companyId: string) => unknown;
   /** Synthetic's cached quota reading, its age, history and this company's agents paid from it (BOS-239). */
   syntheticUsage?: (companyId: string) => Promise<unknown>;
+  /** The daily install test's last result: when, pass or fail, link to the run (main-ci.ts latestDailyInstall, BOS-4139). Absent or null: not run yet. */
+  dailyInstall?: (companyId: string) => Promise<unknown>;
   /** Each Claude subscription's newest stored quota reports, window by window, read-only (funding.claudeQuotaReports, BOS-2676). */
   claudeQuota?: () => Promise<unknown>;
   /** How far the Funding card's split of a plan's week between companies is from the plan's own meter; names no company (plan-share.ts, BOS-4674). */
@@ -260,11 +262,48 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
     mergeTrainOn: s.mergeTrainOn,
     mergeTrain,
     landingTurns: turns.length ? landingTurns : { note: "no project is holding a landing turn (empty while the merge train runs)", read: 'server_status section="mergeTrain"' },
+    // BOS-4139: small enough to carry whole (time, pass or fail, run link, failing steps), so the CEO sees it without a section.
+    dailyInstall: s.dailyInstall ?? { note: "no daily install test run has been read yet that tested the website (it runs every day and after each release; Boss Man reads it with main's CI)" },
     faults: { open: faultCount, note: faultCount ? 'read each open fault with server_status section="faults"' : "no open faults" },
     sections: {
       note: "Each other section, how big it is, and how to read it. Pass section=<name> (and offset=<chars> if it is cut) to read it whole. With no section you get this summary, never the whole block.",
       sizes: sections,
     },
+  };
+}
+
+const GIB = 1024 ** 3;
+const gib = (bytes: number) => Math.round((bytes / GIB) * 10) / 10;
+
+/**
+ * BOS-4498: the last workspace disk report the company's runner sent, read from what the server already stored
+ * (runners.diskUsedBytes, diskCheckedAt, diskFolders: the very columns Settings → Runner "Workspaces" and the Server health card read).
+ * `workspacesGb` is the Settings "Workspaces" figure: ticket copies + shared repositories + saved patches + kept scratch + package store,
+ * as the runner's hourly clean-up counts them. `folders` are the whole folders the runner measures every few hours (a different, larger measure; absent
+ * from an older runner). Per-ticket copy sizes are not stored by the server, so they are not here. `reported: false` when no report has arrived.
+ */
+export function workspaceDiskView(
+  runner: { diskUsedBytes: number | null; diskCheckedAt: Date | null; diskFolders: { totalBytes: number | null; folders: { key: string; bytes: number; inDockerVolume: boolean; insideKey?: string }[] } | null } | undefined,
+  at: Date,
+) {
+  if (!runner || runner.diskUsedBytes == null || !runner.diskCheckedAt) {
+    return { reported: false as const, note: runner ? "The runner has not sent a workspace disk report yet; one arrives after its hourly clean-up." : "This company has no runner." };
+  }
+  const f = runner.diskFolders;
+  return {
+    reported: true as const,
+    workspacesBytes: runner.diskUsedBytes,
+    workspacesGb: gib(runner.diskUsedBytes),
+    readAt: runner.diskCheckedAt.toISOString(),
+    ageSeconds: Math.max(0, Math.round((at.getTime() - runner.diskCheckedAt.getTime()) / 1000)),
+    note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. Per-ticket copy sizes are not stored by the server.",
+    folders: f
+      ? {
+          note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not stored.",
+          volumeTotalBytes: f.totalBytes,
+          list: f.folders.map((x) => ({ key: x.key, bytes: x.bytes, gb: gib(x.bytes), inDockerVolume: x.inDockerVolume, ...(x.insideKey ? { insideKey: x.insideKey } : {}) })),
+        }
+      : null,
   };
 }
 
@@ -275,7 +314,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
     /** The whole read-only server status, filtered to one company wherever it could name another's work. */
     async status(companyId: string) {
       const at = now();
-      const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt }).from(runners).where(eq(runners.companyId, companyId));
+      const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt, diskUsedBytes: runners.diskUsedBytes, diskCheckedAt: runners.diskCheckedAt, diskFolders: runners.diskFolders }).from(runners).where(eq(runners.companyId, companyId));
       // swapping: an update hold is on and the runner is away (mid-swap). It clears the moment the runner connects (BOS-382).
       // settling: the runner only just came back and is starting its queued runs; "never started" alerts wait while this is true.
       const connected = runner ? deps.isConnected(runner.id) : false;
@@ -435,6 +474,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
                 .catch(() => null),
             }
           : null,
+        // BOS-4498: the runner's last stored workspace disk report, the same stored figure Settings → Runner "Workspaces" reads. Nothing is measured here.
+        workspaceDisk: workspaceDiskView(runner, at),
         wakes: {
           waiting: waiting.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, ticketId: w.ticketId, urgent: !!w.ticketUrgent, held: w.statusReason, waitingSeconds: ageSeconds(w.createdAt, at) })),
           failed: failedWakes.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, why: w.statusReason, at: w.createdAt.toISOString(), ageSeconds: ageSeconds(w.createdAt, at) })),
@@ -453,6 +494,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // it are scoped to this company (see funding.syntheticUsage). A failed reading is unknown,
         // never an error, and never blocks this view.
         syntheticUsage: deps.syntheticUsage ? await deps.syntheticUsage(companyId).catch(() => []) : [],
+        // BOS-4139: the website's install command, run daily on a clean machine: last result with its time and a link to the run's output. null: no run read yet (or unreadable).
+        dailyInstall: deps.dailyInstall ? await deps.dailyInstall(companyId).catch(() => null) : null,
         // The newest stored reports per Claude account (BOS-2676): which windows each real report carried, to tell "Anthropic stopped reporting a limit" from "one report carries only some".
         claudeQuota: deps.claudeQuota ? await deps.claudeQuota().catch(() => []) : [],
         planShares: deps.planShares ? await deps.planShares().catch(() => []) : [],

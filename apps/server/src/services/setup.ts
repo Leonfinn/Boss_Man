@@ -1,6 +1,6 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
-import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
@@ -32,7 +32,7 @@ const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
-export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput) => Promise<{ id: string; name: string }> }) {
+export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }> }) {
   return {
     async progress(): Promise<SetupProgress> {
       const read = async (): Promise<SetupProgress> => {
@@ -105,11 +105,15 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
       const envs = (await db.select({ env: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, [...RUN_CREDENTIALS, "GIT_TOKEN"])))).map((g) => g.env);
       const [ceo] = await db.select({ fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
-      const [ticketCount] = await db.select({ n: sql<number>`count(*)::int` }).from(tickets).where(eq(tickets.companyId, companyId));
+      // BOS-4646: the regular jobs Boss Man starts are not a first ticket the owner wrote.
+      const jobTicketIds = (await db.select({ value: settings.value }).from(settings).where(sql`${settings.key} like ${`starter-job:${companyId}:%`}`))
+        .map((r) => (r.value as { ticketId?: string | null } | null)?.ticketId)
+        .filter((id): id is string => !!id);
+      const [ticketCount] = await db.select({ n: sql<number>`count(*)::int` }).from(tickets).where(jobTicketIds.length ? and(eq(tickets.companyId, companyId), notInArray(tickets.id, jobTicketIds)) : eq(tickets.companyId, companyId));
       const { firstMerge, work } = await this.progress();
       const [anyProject] = await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId)).limit(1);
       const base = [
-        { id: "company", label: "Say what the company is for", done: !!c.mission?.trim() },
+        { id: "company", label: "Say what the company is for", done: !!(c.mission?.trim() || c.purpose) },
         { id: "runner", label: "Start the runner", done: !!runner && deps.isConnected(runner.id) },
         { id: "credential", label: "Add a Claude setup-token or API key", done: envs.some((e) => RUN_CREDENTIALS.includes(e)) },
         { id: "funding", label: "Choose what pays for the CEO", done: !!ceo?.fundingSourceId },
@@ -164,8 +168,8 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
     },
 
     /** The one-press starter team (BOS-3258): see hireStarterTeam below. */
-    async hireStarterTeam(companyId: string, ids: string[]) {
-      return hireStarterTeam(db, companyId, ids, deps.hire);
+    async hireStarterTeam(companyId: string, ids: string[], opts: { starterJobs?: boolean } = {}) {
+      return hireStarterTeam(db, companyId, ids, deps.hire, opts);
     },
   };
 }
@@ -186,7 +190,7 @@ type HireResult = { hired: string[]; skipped: string[]; secondReader: string | n
  * on. The owner approving the card is the approval, so nothing waits: no role is paused. Each role already on the team
  * is left alone, so a second press never makes a second copy.
  */
-async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (companyId: string, input: StarterHireInput) => Promise<StarterHire>): Promise<HireResult> {
+async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<StarterHire>, hireOpts: { starterJobs?: boolean } = {}): Promise<HireResult> {
   const [c] = await db.select({ purpose: companies.purpose, policy: companies.reviewPolicy }).from(companies).where(eq(companies.id, companyId));
   if (!c) return { error: "not_found" };
   if (!c.purpose) return { error: "no_purpose" };
@@ -222,7 +226,7 @@ async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (
       continue;
     }
     const tpl = role.template ? AGENT_TEMPLATES.find((t) => t.id === role.template) : undefined;
-    const made = await hire(companyId, { name: role.name, template: tpl?.id, title: tpl?.title ?? role.name, instructions: tpl?.instructions ?? role.instructions ?? null, role: tpl?.role ?? "worker", agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId, duty: tpl?.duty ?? role.duty ?? null });
+    const made = await hire(companyId, { name: role.name, template: tpl?.id, title: tpl?.title ?? role.name, instructions: tpl?.instructions ?? role.instructions ?? null, role: tpl?.role ?? "worker", agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId, duty: tpl?.duty ?? role.duty ?? null }, hireOpts);
     hired.push(made.name);
     if (role.secondReader) secondReaderId = made.id;
   }

@@ -65,8 +65,9 @@ const UNTIERED_INSERTS: Record<string, number> = {
   // A permission ask and an undelivered-answer notice: the owner is who they ask. (The agent's own question
   // now names its tier: owner-only kinds stay with the owner, the rest go to the CEO first, BOS-1318.)
   "services/decisions.ts": 2,
-  // Disk, runner update, self-deploy, budget and cost-cap cards are the owner's own to answer.
-  "services/disk.ts": 2,
+  // Disk, runner update, self-deploy, budget and cost-cap cards are the owner's own to answer. The third is
+  // BOS-4051's "kept scratch is over 30 GiB" card, a disk alert like the other two.
+  "services/disk.ts": 3,
   // An engagement's "approve the work?" card: the owner's to answer (it was hidden by the old scan's loose spread test).
   "services/engagements.ts": 1,
   "services/maintenance.ts": 1,

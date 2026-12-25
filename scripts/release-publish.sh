@@ -6,7 +6,7 @@
 #   release-publish.sh public      create the public release v$VERSION (the real run only; refuses in a rehearsal)
 #   release-publish.sh rehearse    create a throwaway DRAFT release with the same files, delete it, and prove that no tag or
 #                                  release of ours is left (the rehearsal only; refuses in a real run)
-#   release-publish.sh sweep       delete draft releases of past rehearsals that were killed before they cleaned up
+#   release-publish.sh sweep       delete draft releases of rehearsals that ended (killed) before they cleaned up
 #
 # Run it in the folder that holds the release files. Settings from the environment, as release.yml sets them:
 #   VERSION, RELEASE_SHA, RELEASE_PREV_SHA   what is being released
@@ -106,11 +106,32 @@ delete_draft() {
   if [ "$rc" != 0 ] && release_exists "$1"; then return "$rc"; fi
 }
 
+# Rehearsals can overlap (BOS-4571), so another run's draft is left over only once GitHub says that run has ended. A name
+# with no run number, a deleted run and an earlier attempt of this run are all over. When GitHub cannot say, the draft
+# stays for a later run to take.
+run_over() {
+  local run="${1#"$PREFIX"}" err status rc=0
+  run="${run%%-*}"
+  [[ "$run" =~ ^[0-9]+$ ]] && [ "$run" != "${GITHUB_RUN_ID:-}" ] || return 0
+  err="$(mktemp)"
+  status="$("$RETRY" --label "read run $run" -- gh api "repos/${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}/actions/runs/$run" --jq .status 2> "$err")" || rc=$?
+  if [ "$rc" != 0 ]; then
+    status=unknown
+    if grep -qi 'HTTP 404' "$err"; then status=completed; fi
+  fi
+  rm -f "$err"
+  [ "$status" = completed ]
+}
+
 cmd_sweep() {
   local list t
   # A killed rehearsal leaves its draft. Only drafts named rehearsal-* are touched, never a real release.
   list="$("$RETRY" --label "gh release list" -- gh release list --limit 100 --json tagName,isDraft --jq ".[] | select(.isDraft and (.tagName | startswith(\"$PREFIX\"))) | .tagName")" || die "could not list the releases"
   for t in $list; do
+    if ! run_over "$t"; then
+      echo "release-publish: leaving the draft $t: its run has not ended, or GitHub did not say"
+      continue
+    fi
     echo "release-publish: deleting the draft $t that an earlier rehearsal left behind"
     delete_draft "$t"
   done

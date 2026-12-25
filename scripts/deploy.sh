@@ -13,7 +13,7 @@
 #
 # Settings (environment variables):
 #   BOSSMAN_BACKUP_DIR      where backups go            (the install folder: the one holding this checkout)
-#   BOSSMAN_BACKUP_KEEP     how many backups to keep    (14)
+#   BOSSMAN_BACKUP_KEEP     how many backups to keep    (.env's value, else 14; used by prune-backups.sh)
 #   BOSSMAN_DEPLOY_STATUS   status file                 ($BOSSMAN_BACKUP_DIR/deploy-status.json)
 #   BOSSMAN_HEALTH_TIMEOUT  seconds to wait for health  (120)
 #
@@ -22,7 +22,6 @@
 set -euo pipefail
 
 BACKUP_DIR="${BOSSMAN_BACKUP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
-KEEP="${BOSSMAN_BACKUP_KEEP:-14}"
 STATUS_FILE="${BOSSMAN_DEPLOY_STATUS:-$BACKUP_DIR/deploy-status.json}"
 PREV_FILE="${STATUS_FILE%.json}.previous-commit"
 HEALTH_TIMEOUT="${BOSSMAN_HEALTH_TIMEOUT:-120}"
@@ -134,10 +133,12 @@ backup_db() {
   if ! { [[ -s $BACKUP.partial ]] && gzip -t "$BACKUP.partial"; }; then rm -f "$BACKUP.partial"; die "The backup is empty or damaged. Nothing was changed."; fi
   mv "$BACKUP.partial" "$BACKUP"
   say "Backup saved: $BACKUP ($(du -h "$BACKUP" | cut -f1))"
-  # Only files named bossman-*.sql.gz in the backup folder are ever deleted.
-  local old
-  old="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'bossman-*.sql.gz' -printf '%T@ %p\n' | sort -rn | tail -n +$((KEEP + 1)) | cut -d' ' -f2-)"
-  [[ -z $old ]] || { say "Removing backups older than the newest $KEEP:"; while IFS= read -r f; do say "  $f"; rm -f -- "$f"; done <<<"$old"; }
+  # BOS-4053: unified retention and byte-ceiling prune across bossman-*, rebuild-* and daily/*.
+  local pruner
+  pruner="$(dirname "${BASH_SOURCE[0]}")/prune-backups.sh"
+  if [[ -f $pruner && ! -L $pruner ]]; then
+    BOSSMAN_BACKUP_DIR="$BACKUP_DIR" bash "$pruner" || true
+  fi
 }
 
 # The server image carries the container healthcheck from apps/server/Dockerfile (GET /api/health).

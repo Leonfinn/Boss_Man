@@ -84,6 +84,9 @@ async function setup() {
   /** When set, the runner holds its answer to the merge push until released (a push in flight). */
   let holdPush = false;
   const heldPush: Array<() => void> = [];
+  /** The same for the ticket's diff, which a landing reads first: held, the landing runs but nothing is being pushed yet. */
+  let holdDiff = false;
+  const heldDiff: Array<() => void> = [];
   /** The next merge's commit and changed files (BOS-2653: a ticket merged twice). */
   const next = { commit: sha("c"), files: DIFF.files };
   const starts: Array<Extract<RunnerCommand, { type: "run.start" }>> = [];
@@ -92,7 +95,11 @@ async function setup() {
     (c) => {
       const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
       if (c.type === "run.start") starts.push(c);
-      if (c.type === "workspace.diff") ok({ ...DIFF, files: next.files });
+      if (c.type === "workspace.diff") {
+        const answer = () => ok({ ...DIFF, files: next.files });
+        if (holdDiff) heldDiff.push(answer);
+        else answer();
+      }
       if (c.type === "workspace.carried") ok({ carried: [] });
       if (c.type === "workspace.migrations") ok({ needed: false, reason: "free" });
       if (c.type === "workspace.merge") {
@@ -118,7 +125,7 @@ async function setup() {
     return row(t.id);
   };
   const wakesOf = (agentId: string, reason: string) => db.select().from(wakes).where(and(eq(wakes.agentId, agentId), eq(wakes.reason, reason)));
-  return { ...built, db, close, dir, req, company, ceo, worker, project, row, ticket, main, mainLogAsks, recreated, next, runnerId: reg.runnerId, wakesOf, setHoldPush: (v: boolean) => (holdPush = v), heldPush, starts, advance: (ms: number) => (offset += ms) };
+  return { ...built, db, close, dir, req, company, ceo, worker, project, row, ticket, main, mainLogAsks, recreated, next, runnerId: reg.runnerId, wakesOf, setHoldPush: (v: boolean) => (holdPush = v), heldPush, setHoldDiff: (v: boolean) => (holdDiff = v), heldDiff, starts, advance: (ms: number) => (offset += ms) };
 }
 
 describe("reading a gate merge message (BOS-1645)", () => {
@@ -211,7 +218,7 @@ describe("only a push under way holds the runner swap (BOS-1954, BOS-2479)", () 
     await until(() => c.heldPush.length > 0, "the merge push");
     await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "merge", scope: "full", commit: sha("b"), tree: "t1", state: "queued" });
     expect((await c.review.landingMergesByCompany()).get(c.company.id)).toBe(1);
-    // The Merges tab shows that push in Running now, so the banner's "being pushed" always has a row to match.
+    // The Merges tab shows that push in Running now, so a push the banner names always has a row to match.
     expect(c.review.runningMerges().find((m) => m.ticketId === t.id)?.pushingSince).toEqual(expect.any(String));
     await c.req("POST", "/api/maintenance/start", {});
     await c.maintenance.step();
@@ -221,6 +228,43 @@ describe("only a push under way holds the runner swap (BOS-1954, BOS-2479)", () 
     await c.maintenance.step();
     expect(c.recreated).toEqual(["app-co"]);
   });
+});
+
+// BOS-4360 (17 Dec 04:49 UTC): a setting-change recreate came 3 s after a merge's full check passed, before its push had begun, so
+// nothing counted it. Nothing is stubbed between the check_jobs row and the drain here: the real landing, query, banner and drain.
+describe("a merge whose check has just passed holds a setting-change recreate (BOS-4360)", () => {
+  type Status = { phase: string; merges: number; mergesList: Array<{ ticket: string | null }>; unknownWait: boolean };
+  for (const force of [false, true]) {
+    it(`${force ? "a forced recreate" : "the recreate"} waits for it, the banner names it, and it goes ahead 5 minutes after the pass`, async () => {
+      const c = (ctx = await setup());
+      const t = await c.ticket("Fix the thing");
+      c.setHoldDiff(true);
+      await c.review.startLanding(t.id, "Sam", null, { skipChecks: true });
+      await until(() => c.heldDiff.length > 0, "the landing to start");
+      // Going, not pushing and not passed: not waited for (BOS-2479).
+      expect((await c.review.landingMergesByCompany()).size).toBe(0);
+      const [job] = await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "merge", scope: "full", commit: sha("b"), tree: "t1", state: "passed", endedAt: new Date() }).returning();
+      expect((await c.review.landingMergesByCompany()).get(c.company.id)).toBe(1);
+      expect((await c.review.landingWaitFacts()).ids).toEqual([t.id]);
+
+      await c.maintenance.start({ kind: "settings", why: "a test asked for it." });
+      if (force) await c.db.update(settings).set({ value: { ...((await c.db.select().from(settings).where(eq(settings.key, "maintenance")))[0]!.value as object), force: true } }).where(eq(settings.key, "maintenance"));
+      await c.maintenance.step();
+      expect(c.recreated).toEqual([]);
+      const st = (await c.req("GET", "/api/maintenance")).json() as Status;
+      expect(st).toMatchObject({ phase: "waiting", merges: 1, unknownWait: false });
+      expect(st.mergesList).toHaveLength(1);
+      expect(st.mergesList[0]!.ticket).toMatch(/-\d+$/);
+
+      // A pass that led to no push for 5 minutes (it waits behind another merge) stops holding it.
+      await c.db.update(checkJobs).set({ endedAt: new Date(Date.now() - 6 * 60_000) }).where(eq(checkJobs.id, job!.id));
+      await c.maintenance.step();
+      expect(c.recreated).toEqual(["app-co"]);
+      c.setHoldDiff(false);
+      for (const answer of c.heldDiff.splice(0)) answer();
+      await until(() => !c.review.runningMerges().length, "the landing to end");
+    });
+  }
 });
 
 // BOS-1951: on 19 Nov the banner said only "runner updating" and the owner's CEO chat was paused for the whole wait, because
