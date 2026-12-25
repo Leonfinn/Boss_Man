@@ -46,6 +46,13 @@ export function checkNeverFinished(v: { timedOut: boolean; exitCode: number | nu
   return null;
 }
 
+const TYPECHECK_STEP_FAILED = /^(?:FAIL {1,2}typecheck |check-all: step typecheck:\S+ took \d+s \(exit [1-9])/m;
+const COMPILE_ERROR = /\berror TS\d+:/;
+/** BOS-4792: a typecheck step failed with the compiler's own errors. A missing compiler or a failed install prints no "error TSnnnn". */
+export function failedToCompile(output: string): boolean {
+  return TYPECHECK_STEP_FAILED.test(output) && COMPILE_ERROR.test(output);
+}
+
 /**
  * True when the check gave up only because it waited too long for the shared heavy-phase lock:
  * scripts/check-all.sh exits 75 with this wording before any step runs, so nothing the agent wrote failed.
@@ -92,6 +99,11 @@ export const INFRA_CAUSE_TEXT: Record<InfraCause, (ms: number) => string> = {
 
 /** How long the server waits for the runner to merge or push an approved branch. */
 export const MERGE_WAIT_MS = 10 * 60_000;
+/**
+ * BOS-4360: how long a train head whose push was cut off by a lost runner waits, in its seat, for the runner to come back
+ * before giving up the seat as before (land() then retries). Twice the swap's own reconnect window (WAIT_RULES runner-reconnect). Tests shorten it with BOSSMAN_RUNNER_BACK_MS.
+ */
+export const RUNNER_BACK_MS = Number(process.env.BOSSMAN_RUNNER_BACK_MS) > 0 ? Number(process.env.BOSSMAN_RUNNER_BACK_MS) : 10 * 60_000;
 /** Set for the project check when the deeper check runs straight after it on the same tree (BOS-665); scripts/check-quick.sh reads it. */
 export const FULL_CHECK_NEXT = "BOSSMAN_FULL_CHECK_NEXT";
 /** How often a landing re-reads its check job row (BOS-316). Tests shorten it with BOSSMAN_CHECK_JOB_POLL_MS. */
