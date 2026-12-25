@@ -1779,6 +1779,13 @@
       "when": 1798196305631,
       "tag": "0272_clear_card_rechecks",
       "breakpoints": true
+    },
+    {
+      "idx": 273,
+      "version": "7",
+      "when": 1798196305632,
+      "tag": "0273_fold_wait_for_ci_into_project",
+      "breakpoints": true
     }
   ]
 }

@@ -13,7 +13,7 @@ import { MAX_GITHUB_WRITES_PER_HOUR } from "../services/github-write-limiter.js"
 import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WATCH_TOKEN_ENV, type githubWatchService } from "../services/github-watch.js";
 import type { launcherService } from "../services/launcher.js";
 import { record } from "../services/activity.js";
-import { githubCiChanged, type GithubCiChangeDeps } from "../services/github-ci-setting.js";
+import { githubCiChanged, unchosenGithubCi, type GithubCiChangeDeps } from "../services/github-ci-setting.js";
 import { parkedByDateSql } from "../services/go-live-note.js";
 import { BRIEF_TITLES, autoBriefNote, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
 import { summarizeCostChecks, listFlaggedRuns, pricedCoverage } from "../services/cost-check.js";
@@ -242,18 +242,18 @@ export function projectRoutes(
     }
     // The owner set this git address themselves, so its private address is meant (a LAN git server); the guard keeps it (BOS-708).
     if (fields.repoUrl !== undefined) Object.assign(fields, { allowPrivate: !!fields.repoUrl });
-    const [before] = fields.githubCi !== undefined || fields.deepVerifyCommand !== undefined || fields.gitHost !== undefined ? await db.select({ githubCi: projects.githubCi, deepVerifyCommand: projects.deepVerifyCommand, gitHost: projects.gitHost }).from(projects).where(eq(projects.id, id)) : [];
+    const [before] = fields.githubCi !== undefined || fields.deepVerifyCommand !== undefined || fields.gitHost !== undefined ? await db.select({ companyId: projects.companyId, githubCi: projects.githubCi, deepVerifyCommand: projects.deepVerifyCommand, gitHost: projects.gitHost }).from(projects).where(eq(projects.id, id)) : [];
     // BOS-4243: "before a release only" is "the full check runs at the merge gate instead of GitHub". With no full check command
     // there is nothing to run, so the project would merge on its quick check alone with GitHub gone: refused, in plain words, in
     // both directions (choosing it with no command, and clearing the command while it is chosen).
     // BOS-4389: the setting only has an effect, and Settings only shows it, on a GitHub project. On any other host a stored
     // "before a release only" is inert, so it must not refuse clearing the command there (the owner cannot see the setting to
-    // change it). A move back to GitHub with that stored value and no command, when the request does not choose a setting, resets it to "every
-    // merge" (the behaviour before the setting) rather than refusing the move or landing on GitHub in a state it refuses.
+    // change it). A move back to GitHub with that stored value and no command, when the request does not choose a setting, resets it to
+    // what a project nobody chose for gets (unchosenGithubCi) rather than refusing the move or landing on GitHub in a state it refuses.
     if (before) {
       const nextHost = fields.gitHost !== undefined ? fields.gitHost : before.gitHost;
       const nextDeep = fields.deepVerifyCommand !== undefined ? fields.deepVerifyCommand : before.deepVerifyCommand;
-      if (fields.githubCi === undefined && before.gitHost !== "github" && fullCheckAtGateOn(nextHost, before.githubCi) && !nextDeep) fields.githubCi = "every_merge";
+      if (fields.githubCi === undefined && before.gitHost !== "github" && fullCheckAtGateOn(nextHost, before.githubCi) && !nextDeep) fields.githubCi = await unchosenGithubCi(db, before.companyId);
       const nextMode = githubCiMode(fields.githubCi ?? before.githubCi);
       if (fullCheckAtGateOn(nextHost, nextMode) && !nextDeep) return reply.code(409).send({ error: "no_full_check", message: `"${GITHUB_CI_LABELS.before_release.label}" runs the project's full check at every merge, and this project has none. Fill in "For high-risk work, also" (the full check command) first, or choose "${GITHUB_CI_LABELS.off.label}" or "${GITHUB_CI_LABELS.every_merge.label}".` });
     }

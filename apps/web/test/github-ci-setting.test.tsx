@@ -19,6 +19,7 @@ const project = (over: Partial<Project> = {}): Project => ({
   landing: "merge",
   gitHost: "github",
   gitApiBase: "https://api.github.com",
+  githubCi: "every_merge",
   verifyCommand: null,
   deepVerifyCommand: null,
   starred: false,
@@ -30,7 +31,7 @@ const project = (over: Partial<Project> = {}): Project => ({
 const presets = { detected: [], standard: [], none: { id: "none", label: "Nothing", command: null, plain: "", needs: [] }, tools: null, error: null };
 
 describe("GitHub CI setting on a project (BOS-4243)", () => {
-  it("offers the three choices, shows the chosen one's help, and sends the choice with the save", async () => {
+  it("offers the four choices (the only place GitHub CI is decided, BOS-4370), shows the chosen one's help, and sends the choice with the save", async () => {
     const patched: unknown[] = [];
     stubFetchByUrl({
       "/api/projects/p1/check-presets": presets,
@@ -41,10 +42,13 @@ describe("GitHub CI setting on a project (BOS-4243)", () => {
     });
     render(<ProjectRow p={project()} />);
     const select = (await screen.findByLabelText("GitHub CI")) as HTMLSelectElement;
-    // Existing projects start on "Every merge": nothing changes until the owner chooses.
     expect(select.value).toBe("every_merge");
     expect([...select.options].map((o) => o.text)).toEqual(GITHUB_CI_MODES.map((m) => GITHUB_CI_LABELS[m].label));
     expect(screen.getByText(GITHUB_CI_LABELS.every_merge.help)).toBeTruthy();
+    // The help no longer points at a company-wide switch: there is none.
+    expect(GITHUB_CI_LABELS.every_merge.help).not.toContain("Wait for GitHub CI");
+    fireEvent.change(select, { target: { value: "review_only" } });
+    expect(screen.getByText(GITHUB_CI_LABELS.review_only.help)).toBeTruthy();
 
     fireEvent.change(select, { target: { value: "before_release" } });
     expect(screen.getByText(GITHUB_CI_LABELS.before_release.help)).toBeTruthy();
@@ -54,14 +58,14 @@ describe("GitHub CI setting on a project (BOS-4243)", () => {
     expect(patched[0]).toMatchObject({ githubCi: "before_release" });
   });
 
-  it("a stored value is shown, and an unknown one counts as every merge", () => {
+  it("a stored value is shown, and an unknown one counts as off (the default)", () => {
     stubFetchByUrl({ "/api/projects/p1/check-presets": presets });
     render(<ProjectRow p={project({ githubCi: "off" })} />);
     expect((screen.getByLabelText("GitHub CI") as HTMLSelectElement).value).toBe("off");
     cleanup();
     stubFetchByUrl({ "/api/projects/p1/check-presets": presets });
     render(<ProjectRow p={project({ githubCi: "somethingNew" as never })} />);
-    expect((screen.getByLabelText("GitHub CI") as HTMLSelectElement).value).toBe("every_merge");
+    expect((screen.getByLabelText("GitHub CI") as HTMLSelectElement).value).toBe("off");
   });
 
   // Round 2 (infra and adversarial reviews): the choice sits with the check commands, not the repo address, because "Before a

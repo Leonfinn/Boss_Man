@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import type { MergeResult, RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
-import { GITHUB_CI_LABELS, GITHUB_CI_MODES, fullCheckAtGate, fullCheckAtGateOn, githubCiMode, githubCiNotUsedLine, usesGithubCi } from "@boss-man/shared";
+import { GITHUB_CI_LABELS, GITHUB_CI_MODES, fullCheckAtGate, fullCheckAtGateOn, githubCiMode, gatesMerges, githubCiNotUsedLine, runsBeforeReview } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, checkResults, companies, decisions, notifications, projects, runners, settings, tickets, wakes } from "../src/db/schema.js";
@@ -29,12 +29,13 @@ vi.hoisted(() => {
 });
 
 describe("the GitHub CI modes (shared words)", () => {
-  it("every_merge is the default and the only mode that sends work to GitHub", () => {
-    expect(GITHUB_CI_MODES).toEqual(["every_merge", "before_release", "off"]);
-    expect(githubCiMode(undefined)).toBe("every_merge");
-    expect(githubCiMode(null)).toBe("every_merge");
-    expect(githubCiMode("something from a newer build")).toBe("every_merge");
-    expect(GITHUB_CI_MODES.filter((m) => usesGithubCi(m))).toEqual(["every_merge"]);
+  it("off is the default; only every_merge gates merges and only it and review_only run before review (BOS-4370)", () => {
+    expect(GITHUB_CI_MODES).toEqual(["every_merge", "review_only", "before_release", "off"]);
+    expect(githubCiMode(undefined)).toBe("off");
+    expect(githubCiMode(null)).toBe("off");
+    expect(githubCiMode("something from a newer build")).toBe("off");
+    expect(GITHUB_CI_MODES.filter((m) => gatesMerges(m))).toEqual(["every_merge"]);
+    expect(GITHUB_CI_MODES.filter((m) => runsBeforeReview(m))).toEqual(["every_merge", "review_only"]);
     expect(GITHUB_CI_MODES.filter((m) => fullCheckAtGate(m))).toEqual(["before_release"]);
   });
 
@@ -57,7 +58,7 @@ describe("the release flow never reads the setting (BOS-4243 criterion 4)", () =
   const files = ["scripts/release-pick.sh", ".github/workflows/publish.yml", ".github/workflows/release.yml", ".github/workflows/ci.yml", "apps/server/src/services/release-watch.ts", "apps/server/src/services/release-window.ts"];
   it.each(files)("%s does not name the GitHub CI setting", (file) => {
     const text = readFileSync(join(root, file), "utf8");
-    expect(text).not.toMatch(/github_ci|githubCi|GITHUB_CI_MODES|usesGithubCi|before_release/);
+    expect(text).not.toMatch(/github_ci|githubCi|GITHUB_CI_MODES|gatesMerges|runsBeforeReview|before_release/);
   });
 
   it("the pick script still refuses a commit with no green CI run", () => {
@@ -80,7 +81,7 @@ const MERGE = "e".repeat(40);
 const TREE = "f".repeat(40);
 const FINAL = "c".repeat(40);
 
-async function setup(githubCi: "every_merge" | "before_release" | "off", opts: { risk?: "low" | "high" } = {}) {
+async function setup(githubCi: "every_merge" | "review_only" | "before_release" | "off", opts: { risk?: "low" | "high" } = {}) {
   // The refused account: any request to GitHub gets 403 and is counted. A project that does not use GitHub makes none.
   const githubCalls: string[] = [];
   const fetch = (async (input: string | URL | Request) => {
@@ -94,14 +95,12 @@ async function setup(githubCi: "every_merge" | "before_release" | "off", opts: {
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
-  const patched = await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example-org/site.git", verifyCommand: "pnpm test", deepVerifyCommand: "pnpm test:full", ...(githubCi === "every_merge" ? {} : { githubCi }) });
+  const patched = await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example-org/site.git", verifyCommand: "pnpm test", deepVerifyCommand: "pnpm test:full", githubCi });
   expect(patched.statusCode).toBe(200);
   const { secret } = (await req("POST", "/api/secrets", { name: "GitHub", kind: "generic", value: "made-up-token-value" })).json();
   await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
   const { secret: ciSecret } = (await req("POST", "/api/secrets", { name: "GitHub CI", kind: "generic", value: "made-up-ci-token-value" })).json();
   await req("POST", `/api/secrets/${ciSecret.id}/grants`, { companyId: company.id, envName: "GIT_CI_TOKEN" });
-  // The company switch is on: the project's own setting is what keeps GitHub out of it.
-  expect((await req("PUT", "/api/settings/wait-for-ci", { on: true })).json()).toEqual({ on: true });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
   const queue = playQueue(built.checks, reg.runnerId, () => ({ ok: true, exitCode: 0, timedOut: false, output: "ok" }));
@@ -162,6 +161,16 @@ describe("the merge gate with the project's GitHub CI setting (BOS-4243)", () =>
     expect(await c.db.select().from(decisions).where(eq(decisions.status, "open"))).toEqual([]);
   });
 
+  it("only before review (BOS-4370): the merge pushes no copy and asks GitHub nothing, and the ticket says it was not used", async () => {
+    const c = (ctx = await setup("review_only"));
+    const res = (await approveAndWait(c.req, c.ticket.id)).json();
+    expect(res).toMatchObject({ outcome: "merged" });
+    expect(c.merges()).toEqual(["prepare", "finish"]);
+    expect(c.githubCalls).toEqual([]);
+    expect(res.message).toContain('GitHub CI was not used for this merge: this project is set to "Only before review of CI and image changes".');
+    expect(c.checkCommands().join(" ")).not.toContain("pnpm test:full");
+  });
+
   // BOS-4389: the setting is hidden once the project's repo is on another host, so a stored "before a release only" must stop forcing the full check.
   it("a project moved to Gitea keeps its stored 'before a release only' but is not forced into the full check, and the ticket carries no GitHub line", async () => {
     const c = (ctx = await setup("before_release"));
@@ -190,6 +199,19 @@ describe("the merge gate with the project's GitHub CI setting (BOS-4243)", () =>
     const line = await c.review.branchChecksLine(c.ticket.id, c.company.id);
     expect(line).toBe('GitHub CI is not used for this project (set to "Before a release only"): Boss Man pushes no merge copy, so there is no CI run on this ticket.');
     expect(c.githubCalls).toEqual([]);
+  });
+
+  it.each([
+    { home: true, promised: true },
+    { home: false, promised: false },
+  ])("'only before review' promises a GitHub run only in the first company on the server (home: $home) (BOS-4370)", async ({ home, promised }) => {
+    const c = (ctx = await setup("every_merge"));
+    if (!home) await c.db.insert(companies).values({ name: "Older Co", createdAt: new Date(Date.now() - 86_400_000) });
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { githubCi: "review_only" });
+    const note = (await c.db.select().from(notifications)).find((n) => n.title.includes('is now "Only before review of CI and image changes"'))!;
+    expect(note.body!.includes("still gets a GitHub run before review")).toBe(promised);
+    const line = await c.review.branchChecksLine(c.ticket.id, c.company.id);
+    expect(line?.startsWith("GitHub CI is not used for this project") ?? false).toBe(!promised);
   });
 
   it("changing the setting through the API saves it, rejects an unknown value, closes the project's GitHub CI cards and tells the owner once", async () => {
@@ -298,8 +320,8 @@ describe("GitHub CI before review with the project's setting (BOS-4243)", () => 
     expect(recorded.map((r) => [r.repo, r.tokenName, r.status])).toEqual([["example-org/example-repo", "GIT_TOKEN", 429], ["example-org/example-repo", "GIT_TOKEN", 429]]);
   });
 
-  it("every merge: the same image change does start GitHub's run (the unedited ci-preflight tests cover the rest)", async () => {
-    const s = await preflight("every_merge");
+  it.each(["every_merge", "review_only"])("%s: the same image change does start GitHub's run (the unedited ci-preflight tests cover the rest)", async (mode) => {
+    const s = await preflight(mode);
     const { checkRequestService } = await import("../src/services/check-request.js");
     const requests = checkRequestService(s.db, { diff: async () => diff("headcommit1"), preflight: s.svc });
     await requests.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
@@ -363,8 +385,12 @@ describe("the project's setting needs a full check command for \"before a releas
   });
 
   // BOS-4389 review: the setting is hidden on a Gitea project, so it must not refuse an edit there, and a move back to GitHub must not strand it.
-  it("a Gitea project with a stored 'before a release only' can clear its full check command; moving back to GitHub then resets the setting to every merge", async () => {
+  it.each([
+    { switchOn: false, reset: "review_only" },
+    { switchOn: true, reset: "every_merge" },
+  ])("a Gitea project with a stored 'before a release only' can clear its full check command; moving back to GitHub then resets the setting to $reset (old switch on: $switchOn)", async ({ switchOn, reset }) => {
     const c = (ctx = await setup("before_release"));
+    if (switchOn) await c.db.insert(settings).values({ key: "wait_for_ci", value: true });
     const url = `/api/projects/${c.project.id}`;
     const row = async () => (await c.db.select().from(projects).where(eq(projects.id, c.project.id)))[0]!;
     // On GitHub the refusal still stands.
@@ -377,7 +403,7 @@ describe("the project's setting needs a full check command for \"before a releas
     expect((await row()).deepVerifyCommand).toBeNull();
     // Back to GitHub with no full check command: the setting resets rather than leaving a state the next save refuses.
     expect((await c.req("PATCH", url, { repoUrl: "https://github.com/example-org/site.git", gitHost: "github", gitApiBase: "https://api.github.com" })).statusCode).toBe(200);
-    expect((await row()).githubCi).toBe("every_merge");
+    expect((await row()).githubCi).toBe(reset);
     // Back on GitHub with a command it is kept, and a move to Gitea and back leaves it alone.
     expect((await c.req("PATCH", url, { githubCi: "before_release", deepVerifyCommand: "pnpm test:full" })).statusCode).toBe(200);
     expect((await c.req("PATCH", url, { gitHost: "gitea" })).statusCode).toBe(200);

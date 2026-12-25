@@ -10,6 +10,7 @@ import type { Db } from "../db/client.js";
 import { endpointProblem } from "./deploys.js";
 import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
 import { EXPORT_FORMAT } from "./company-export.js";
+import { unchosenGithubCi } from "./github-ci-setting.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
 import { MAX_BODY, slugify } from "./wiki.js";
 import { cleanPath, LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, pointerUrl, skillName, SkillError, skillPointer, type SkillFile, type SkillPointer, type skillsService } from "./skills.js";
@@ -747,11 +748,12 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       if (holders.length) await tx.insert(agentSkills).values(holders.map((id) => ({ agentId: id, skillId: row!.id })));
     }
 
+    const githubCi = await unchosenGithubCi(tx as unknown as Db, companyId);
     for (const [pi, p] of pkg.projects.entries()) {
       const { slug, columns, reviewPolicy, ...fields } = p;
       const [row] = await tx
         .insert(projects)
-        .values({ companyId, ...fields, allowPrivate: gitTrust[pi] === true, reviewPolicy: reviewPolicy === undefined || reviewPolicy === null ? null : floored(remapPolicy(reviewPolicy, agentRef, marks), { name: fields.name, floor: companyPolicy }) })
+        .values({ companyId, githubCi, ...fields,allowPrivate: gitTrust[pi] === true, reviewPolicy: reviewPolicy === undefined || reviewPolicy === null ? null : floored(remapPolicy(reviewPolicy, agentRef, marks), { name: fields.name, floor: companyPolicy }) })
         .returning();
       projectId.set(slug, row!.id);
       columnsOf.set(row!.id, await tx.insert(workflowColumns).values(columns.map((col, i) => ({ projectId: row!.id, name: col.name, systemState: col.systemState, wipLimit: col.wipLimit ?? null, position: i }))).returning({ id: workflowColumns.id, systemState: workflowColumns.systemState }));
