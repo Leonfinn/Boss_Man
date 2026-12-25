@@ -37,7 +37,7 @@ After a successful deploy, the publish step runs `node apps/site/scripts/indexno
 - `INDEXNOW_ON_FAILURE`: a shell command to run after the notice fails twice (gets a summary in `INDEXNOW_FAILURE`). The publish step sets it to `scripts/request-ceo-ticket.sh` by default (BOS-2070); set it in the command to replace that, or to empty to only print the failure. The hook prints a single `RAISE-CEO-TICKET:` line naming the failure and exits non-zero; because a publish runs in an agent's run, the publishing agent reads that line and reports it with `create_ticket` in its next steps. It never calls Boss Man's `/mcp` endpoint by hand, so it needs no token and no address.
 - `WRANGLER` (default `npx --yes wrangler@4`), `CF_PAGES_BRANCH` (default `main`), `DIST_TMP` (a fresh temp dir by default).
 
-Publish from a full clone, not a shallow one: with no git history the sitemap has no dates, every page counts as changed, and all of them are sent each time (IndexNow tolerates it, but it isn't "only changed pages"). Rollback: re-run the script from the older commit.
+Publish from a full clone, not a shallow one: with no git history the sitemap has no dates, every page counts as changed, and all of them are sent each time (IndexNow tolerates it, but it isn't "only changed pages"). Rollback: re-run the script from the older commit. Each publish also serves `published.txt` (commit and time), which the daily install test reads to notice a new publish (`docs/37-daily-install-test.md`).
 
 The build ends with the pre-publish check (`scripts/check.mjs`): a page without its head tags, or without the Umami script when it is configured, exits 1 and `publish-site.sh` stops before deploying.
 

@@ -265,6 +265,12 @@ describe("skills library (R71)", () => {
     await c.db.update(runners).set({ addons: [{ id: "agent-browser", version: "0.39.0", ok: true }] });
     expect((await run("Check the footer")).skills?.map((s) => s.name)).toEqual(["dogfood", "house-style"]);
     expect(c.starts().filter((x) => x.agentId === c.worker.id)).toHaveLength(3);
+    // BOS-4788: it breaks again after that answer, so the notice comes again.
+    await c.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date() }).where(eq(decisions.id, (await asks())[0]!.id));
+    await end();
+    await c.db.update(runners).set({ addons: [] });
+    await run("Check the header");
+    expect(await asks()).toHaveLength(2);
   });
 
   it("asks a runner how its add-ons are, keeps the answer, and re-arms the notice when it changes (docs/12)", async () => {
@@ -398,7 +404,7 @@ describe("skills library (R71)", () => {
     await c.scheduler.tick();
     const runId = c.starts()[0]!.runId;
     const asWorker = await c.mcp(runId, c.worker.id);
-    expect(textOf(await asWorker.callTool({ name: "skills", arguments: { action: "give", skill: "triage", agent: "Engineer" } }))).toBe("Only your company's CEO can give or take skills.");
+    expect(textOf(await asWorker.callTool({ name: "skills", arguments: { action: "give", skill: "triage", agent: "Engineer" } }))).toBe("Only your company's CEO can give, take or remove skills.");
     await asWorker.close();
     const asCeo = await c.mcp(runId, c.ceo.id);
     expect(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "give", skill: "triage", agent: "engineer" } }))).toBe("Engineer has the triage skill from their next run.");

@@ -3,24 +3,27 @@ import { databaseUrl } from "./database-url.js";
 import { openPglite, openPostgres } from "./db/client.js";
 import { buildApp } from "./app.js";
 import { createLeader } from "./leader.js";
+import { movedAwayReason } from "./services/moved-away.js";
 import { createBackground } from "./background.js";
 import { buildPortalApp } from "./portal.js";
 import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
 import { closeOpenOnStart, pruneConnections } from "./services/runner-connections.js";
 import { pruneBranchClashes } from "./services/branch-clashes.js";
-import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsDays } from "./services/housekeeping.js";
+import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneQuotaSamples, pruneRunnerEvents, quotaSamplesDays, runnerEventsCeilingBytes, runnerEventsDays, runnerEventsMinDays } from "./services/housekeeping.js";
 import { providerLiveValidator } from "./services/secrets.js";
 import { checkLimitReconciler, isTransientStagingRun, readCompanyNeeds, readRunnerAgents, runnerBudgetWatch } from "./services/check-limit.js";
 import { serverCompany } from "./services/server-company.js";
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
+import { cleanupOwnerDecisionsQueueOnce } from "./services/queue-cleanup.js";
 import { backfillReadoutExtras, runCostRepairOnce } from "./services/cost-repair.js";
 import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { repairRunSourcesOnce } from "./services/run-source-repair.js";
 import { repairOverwrittenPlansOnce } from "./services/plan-repair.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 import { installRejectionGuard } from "./process-guards.js";
+import { resolveInitialSetupCode } from "./setup-code.js";
 
 // BOS-4031: first, so a missed rejection anywhere below (start-up included) is logged instead of ending the server.
 const rejectionGuard = installRejectionGuard();
@@ -47,14 +50,18 @@ const leader = createLeader({
   role: env.BOSSMAN_ROLE === "standby" ? "standby" : "auto",
   // Heartbeats in a row with no reply before stepping down (BOS-432). 1 = the old step-down-at-once behaviour.
   maxMisses: Number(env.BOSSMAN_LEADER_MISSES) >= 1 ? Number(env.BOSSMAN_LEADER_MISSES) : 2,
+  // BOS-4041: a copy the move guide marked "moved away" never contests the lock.
+  refuse: movedAwayReason,
   log: (m) => console.warn(m),
 });
 
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const setupCode = await resolveInitialSetupCode({ db, master, env });
 
 const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
+  setupCode,
   liveValidator: providerLiveValidator,
   // Per request: Secure over https through the trusted proxy, plain http on the LAN still logs in. With a trusted proxy set this wins over BOSSMAN_INSECURE_COOKIES, so leaving that flag in place is harmless.
   secureCookies: trustedProxies.length ? "auto" : env.BOSSMAN_INSECURE_COOKIES === "1" ? false : true,
@@ -67,6 +74,8 @@ const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, rele
   deployerDir: env.BOSSMAN_DEPLOYER_DIR,
   portalUrl: env.BOSSMAN_PORTAL_URL,
   drainMinutes: env.BOSSMAN_DRAIN_MINUTES ? Number(env.BOSSMAN_DRAIN_MINUTES) : undefined,
+  // BOS-3938: a merged ticket's working copy is freed after a quiet spell; BOSSMAN_RELEASE_MERGED_WORKSPACES=0 keeps it for the usual 7 days after done.
+  diskLimits: env.BOSSMAN_RELEASE_MERGED_WORKSPACES === "0" ? { releaseMerged: false } : undefined,
   // The runner launcher (R55): starts each company's runner, so no tokens are copied by hand.
   launcher: env.BOSSMAN_LAUNCHER === "1" ? { url: env.BOSSMAN_LAUNCHER_URL ?? "http://launcher:3105", keyFile: env.BOSSMAN_LAUNCHER_KEY_FILE ?? "/run/launcher/key" } : undefined,
   sweepLimits: {
@@ -97,7 +106,8 @@ const checkLimit = checkLimitReconciler({
   }),
   launch: launcher,
   holdActive: async () => !!(await getHold(db)),
-  startDrain: () => maintenance.start({ kind: "settings" }),
+  // BOS-4360: the reason (which runner is off its plan, and what) goes into the update's record.
+  startDrain: (why) => maintenance.start({ kind: "settings", why }),
   // BOS-4484: defer runner drains/alerts during an active on-demand staging deploy (capped at 35 min failsafe).
   stagingRunning: async () => isTransientStagingRun(await selfDeploy.stagingStatus().catch(() => null)),
 });
@@ -183,14 +193,14 @@ const bg = createBackground(
     { name: "check queue", everyMs: Number(env.BOSSMAN_CHECK_QUEUE_MS ?? 15_000), run: async () => { await checks.sweep(); } },
     // Synthetic's quota, cached and read at most every 5 minutes; warns the owner once per period at 80% and 100% (BOS-239).
     { name: "synthetic quota", everyMs: Number(env.BOSSMAN_SYNTHETIC_QUOTA_MS ?? 5 * 60_000), run: () => refreshSyntheticQuota() },
-    // Housekeeping (BOS-416): deletes runner events older than BOSSMAN_RUNNER_EVENTS_DAYS (default 60), in small batches. // leader-only
+    // Housekeeping (BOS-416): deletes runner events older than BOSSMAN_RUNNER_EVENTS_DAYS (default 30), in small batches; BOS-4755 also enforces BOSSMAN_RUNNER_EVENTS_MAX_BYTES (default 8 GB) oldest-first and alerts the CEO. // leader-only
     // First pass 15 min after start (clear of the start-up memory burst), then daily: this server restarts several times a day.
     { name: "permission decisions prune", everyMs: 24 * 3_600_000, firstAfterMs: 20 * 60_000, run: () => prunePermissionDecisions(db, { days: permissionLogDays(env.BOSSMAN_PERMISSION_LOG_DAYS), stop: () => leader.role() !== "leader" }) },
     // Timed allow rules that ended more than 7 days ago (BOS-2188). // leader-only
     { name: "expired permission rules prune", everyMs: 24 * 3_600_000, firstAfterMs: 25 * 60_000, run: () => pruneExpiredPolicyRules(db, { stop: () => leader.role() !== "leader" }) },
     // Runner connection history older than 30 days (BOS-2459). // leader-only
     { name: "runner connections prune", everyMs: 24 * 3_600_000, firstAfterMs: 30 * 60_000, run: () => pruneConnections(db) },
-    { name: "runner events prune", everyMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneRunnerEvents(db, { days: runnerEventsDays(env.BOSSMAN_RUNNER_EVENTS_DAYS), stop: () => leader.role() !== "leader" }) },
+    { name: "runner events prune", everyMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneRunnerEvents(db, { days: runnerEventsDays(env.BOSSMAN_RUNNER_EVENTS_DAYS), ceilingBytes: runnerEventsCeilingBytes(env.BOSSMAN_RUNNER_EVENTS_MAX_BYTES), minDays: runnerEventsMinDays(env.BOSSMAN_RUNNER_EVENTS_MIN_DAYS), alert: (input) => alerts.raise(input), homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }), log: (msg) => app.log.info(msg), stop: () => leader.role() !== "leader" }).then(() => undefined) },
     // Failure signatures are only read over the two-hour loop-guard window (loop-guards.ts, BOS-611); the rest go daily, in small batches. // leader-only
     { name: "failure signatures prune", everyMs: Number(env.BOSSMAN_FAILURE_SIGNATURES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneFailureSignatures(db, { days: failureSignaturesDays(env.BOSSMAN_FAILURE_SIGNATURES_DAYS), stop: () => leader.role() !== "leader" }) },
     // Quota samples older than BOSSMAN_QUOTA_SAMPLES_DAYS (default 30) go daily in small batches, keeping the newest per (source, window) (BOS-4164). // leader-only
@@ -228,6 +238,9 @@ leader.onPromote(async () => {
   await closeOpenOnStart(db, processStartedAt).catch((err) => app.log.warn({ err }, "closing runner connection rows left open failed")); // BOS-2459
   // BOS-3111: the move of today's watches onto event subscriptions. Idempotent; only watches the old trigger path already wakes are mapped, so it changes no wake.
   await backfillEventSubscriptions(db).catch((err) => app.log.warn({ err }, "event subscription backfill failed"));
+  // BOS-4286: one-off clean-up of open stale-blocker alerts and done-ticket report cards on the owner's Decisions queue.
+  // Runs before startBackground() so legacy owner-visible stale-blocker rows are cleared before the first sweep; guarded by a setting.
+  await cleanupOwnerDecisionsQueueOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "owner decisions queue clean-up failed"));
   bg.startBackground();
   void launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
   // BOS-3206: the one-time correction of the past cost rows a reopened session inflated. Guarded by a setting, so it

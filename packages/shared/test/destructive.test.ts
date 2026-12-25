@@ -1964,6 +1964,183 @@ describe("inline code hidden execution, secret reads and outside writes go to th
   });
 });
 
+describe("sed scripts that run a program, however they are spelled (BOS-4601)", () => {
+  // GNU sed 4.9 hands every script down to "Handed over in other ways" to a shell.
+  it.each([
+    // The two forms reported.
+    "sed 'e/bin/id' f",
+    "sed 's/.*/id/e#' f",
+    // The e command: sed runs whatever follows it, with nothing needed in between.
+    "sed 'e id' f",
+    "sed 'e\tid' f",
+    "sed 'eid' f",
+    "sed 'e#id' f",
+    "sed 'e;id' f",
+    "sed 'e}id' f",
+    "sed 'e\"id\"' f",
+    "sed 'e&id' f",
+    "sed 'e(id)' f",
+    "sed 'e-id' f",
+    "sed 'e:id' f",
+    "sed 'e\\id' f",
+    "sed 'e=id' f",
+    "sed 'e{id' f",
+    "sed 'e.id' f",
+    "sed 'e~/id' f",
+    "sed 'e$HOME/id' f",
+    "sed 'e\rid' f",
+    "sed 'e\vid' f",
+    "sed 'e\fid' f",
+    "sed e f",
+    // …after each kind of address or command.
+    "sed '1eid' f",
+    "sed '1,+3eid' f",
+    "sed '0~2eid' f",
+    "sed '$!eid' f",
+    "sed '/x/eid' f",
+    "sed '/x/Ie id' f",
+    "sed '/x/M e id' f",
+    "sed '\\%x%e id' f",
+    "sed '\\cxceid' f",
+    "sed '/[/]x/eid' f",
+    "sed 'p;eid' f",
+    "sed '{eid\n}' f",
+    "sed ':a;eid' f",
+    "sed 'y/a/b/;eid' f",
+    "sed '#n\neid' f",
+    "sed 'i\\\nhello\neid' f",
+    // The e flag: what may follow it, and the flags and spaces around it.
+    "sed 's/.*/id/e' f",
+    "sed 's/.*/id/e #x' f",
+    "sed 's/.*/id/e;p' f",
+    "sed 's/.*/id/e\n' f",
+    "sed 's/.*/id/e\r\n' f",
+    "sed 's/.*/id/e\tp' f",
+    "sed '{s/.*/id/e}' f",
+    "sed 's/.*/id/eg' f",
+    "sed 's/.*/id/ep' f",
+    "sed 's/.*/id/ei' f",
+    "sed 's/.*/id/eI' f",
+    "sed 's/.*/id/em' f",
+    "sed 's/.*/id/eM' f",
+    "sed 's/.*/id/e1' f",
+    "sed 's/.*/id/ee' f",
+    "sed 's/.*/id/ew /tmp/o' f",
+    "sed 's/.*/id/ e' f",
+    "sed 's/.*/id/g e' f",
+    // …with any delimiter, address or pattern in front.
+    "sed '1s/.*/id/e#' f",
+    "sed 'sq.*qidqe' f",
+    "sed 's .* id e' f",
+    "sed 's1.*1id1e' f",
+    "sed 's;.*;id;e#' f",
+    "sed 's\\.*\\id\\e#' f",
+    "sed 's/[/]*/id/e#' f",
+    "sed 's/x/a\\\nb/;s/.*/id/ e' f",
+    // Handed over in other ways.
+    "sed -n -e p -e eid f",
+    "sed -neeid f",
+    "sed --expression=eid f",
+    "sed -e 'a\\' -f x.sed -e eid f",
+    "sudo sed eid f",
+    "bash -c 'sed eid f'",
+    "sed $'\\x65id' f",
+    "sed $'1\\145id' f",
+    "sed $'s/x/\\0y/;#'id/e f",
+    "sed \"${N}eid\" f",
+    // The script, or the flags of s, are only known when it runs.
+    "X='e id'; sed \"$X\" f",
+    "sed -e \"$(cat x.sed)\" f",
+    "sed \"p;$X\" f",
+    "sed \"s/a/b/$FLAGS\" f",
+    // Not a script sed knows.
+    "sed 'k' f",
+    "sed 's/a/b' f",
+  ])("sends %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  it.each([
+    "sed 's/e/a/' f",
+    "sed s/e/a/ f",
+    "sed 's#one#two#g' f",
+    "sed 's/one/e/' e.txt",
+    "sed 's/e/e/g;s/ee/e/2' e",
+    "sed -E 's/(e+)#/\\1e/gI' f",
+    "sed 's|/usr/bin/e|/bin/e|' f",
+    "sed 's/[/]e/x/; /[^/]e/d' f",
+    "sed 's/[[:space:]]*$//' f",
+    "sed '/^e/d;/e$/!p' f",
+    "sed -n '/end/,/else/p' f",
+    "sed -n '\\|/e/|p' f",
+    "sed -n '1~2p;$=' f",
+    "sed ':a;N;$!ba;s/\\n/ /g' f",
+    "sed -e :end -e '$!{N;bend' -e '}' f",
+    "sed 'y/abe/ABE/' f",
+    "sed '2i\\\nelse e' f",
+    "sed '$a eid' f",
+    "sed -e 'a\\' -e 'eid' f",
+    "sed '1c end' f",
+    "sed 's/a/b/ # edit e' f",
+    "sed '# e id\ns/a/b/' f",
+    "sed '5q' f",
+    "sed -n 'l 60' f",
+    "sed 's/a/x\\\ney/' f",
+    "sed $'s/\\t/ e/g' f",
+    "sed $'s/it\\'s/e/' f",
+    "sed -n \"${A},${B}p\" f",
+    "sed -n \"$A,\\$p\" f",
+    "sed -n \"$((N+1)),\\$p\" f",
+    "sed -n \"/$NAME/p\" f",
+    "sed \"s/$e/${x}e/g\" f",
+    "sed \"s|e$|$(pwd)|\" f",
+    "sed -n '/x/{n;p;q}' f",
+    "sed -n -e 1p -f x.sed f",
+    "git log | sed 's/^e/  e/'",
+    "sed --version",
+  ])("leaves the ordinary edit %j alone, with no card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it("asks whatever ASCII character follows the e command, since sed takes all of them", () => {
+    for (let code = 1; code < 128; code++) {
+      const ch = String.fromCharCode(code);
+      if (ch !== "'") expect(evaluatePermission(exec(`sed 'e${ch}id' f`), []).outcome, JSON.stringify(ch)).toBe("owner");
+    }
+    expect(evaluatePermission(exec(`sed "e'id'" f`), []).outcome).toBe("owner");
+  });
+
+  it("reads a 100,000-character script in time that grows in line with its length", () => {
+    // CPU time, not wall-clock, with the floor and cap of the BOS-4567 test below: linear work here takes a few
+    // milliseconds, and a search repeated for each character takes tens of seconds.
+    const shapes: Array<[string, string, string, boolean]> = [
+      ["edits", "", "s/a/b/;", true],
+      ["one long pattern", "s/", "[[:e", false],
+      ["bracket classes", "/", "[[:alpha:]/]", false],
+      ["open brackets", "/", "[[.", false],
+      ["comments", "", "#e\n", true],
+      ["labels", "", ":a;ba;", true],
+      ["appended text", "a ", "\\\n", true],
+    ];
+    const cpu = (script: string, plain: boolean): number => {
+      const start = process.cpuUsage();
+      for (let i = 0; i < 3; i++) expect(evaluatePermission(exec(`sed '${script}'`), []).outcome).toBe(plain ? "allow" : "owner");
+      const used = process.cpuUsage(start);
+      return used.user + used.system;
+    };
+    for (const [name, head, unit, plain] of shapes) {
+      const build = (len: number) => head + unit.repeat(Math.ceil(len / unit.length));
+      cpu(build(50_000), plain); // warm up
+      const half = cpu(build(50_000), plain);
+      const full = cpu(build(100_000), plain);
+      expect(full, `${name}: 50k=${half}us 100k=${full}us`).toBeLessThan(1_000_000);
+      expect(full, `${name}: 50k=${half}us 100k=${full}us`).toBeLessThanOrEqual(Math.max(half * 3, 250_000));
+    }
+  });
+});
+
 describe("inline computed names, Python vars()/__dict__ and non-literal write targets go to the owner (BOS-4525)", () => {
   it.each([
     // Kind A: computed name reached through a local alias or any other object.
@@ -2138,7 +2315,8 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["glob [ repeated", "echo " + "[".repeat(100_000), "allow", 0],
     ["env prefix repeated", "a=1 ".repeat(25_000) + "echo hi", "allow", 0],
     ["node { env repeated", `node -e '{${" env".repeat(25_000)}'`, "allow", 0],
-    ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "allow", 0],
+    // Not a script sed accepts (`s/s/s/` followed by an unknown flag), so it can't be read as plain editing (BOS-4601).
+    ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "owner", 1],
     ["sed newlines repeated", `sed '${"\n".repeat(100_000)}'`, "allow", 0],
     ["sed CR repeated", `sed '${"\r".repeat(100_000)}'`, "allow", 0],
     ["cleanupScope find repeated", `rm -rf /tmp/a; echo ${"find ".repeat(20_000)}`, "allow", 1],
@@ -2189,6 +2367,25 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
       expect(cpu100, `${token}: 50k=${cpu50}us 100k=${cpu100}us`).toBeLessThanOrEqual(Math.max(cpu50 * 3, 250_000));
     }
   });
+
+  it("reads 200,000 leading assignments about as fast as 200,000 plain words (BOS-4768)", () => {
+    // Dropping the assignments one shift() at a time moved the rest of the list for each of them: many times the
+    // baseline's CPU here. Both commands have the same length and word count, so the baseline carries the machine's speed.
+    const cpuMicros = (cmd: string): number => {
+      const start = process.cpuUsage();
+      expect(recommendedVerdict(exec(cmd))).toBe("allow");
+      const used = process.cpuUsage(start);
+      return used.user + used.system;
+    };
+    const plain = "echo hi" + " a-1".repeat(200_000);
+    const assigned = "a=1 ".repeat(200_000) + "echo hi";
+    // The lowest of two runs each, taken in turn, so one garbage collection doesn't decide it.
+    const first = [cpuMicros(plain), cpuMicros(assigned)] as const;
+    const second = [cpuMicros(plain), cpuMicros(assigned)] as const;
+    const baseline = Math.min(first[0], second[0]);
+    const used = Math.min(first[1], second[1]);
+    expect(used, `assigned=${used}us plain=${baseline}us`).toBeLessThan(baseline * 5);
+  }, 60_000); // Far above a linear run even on GitHub: the ratio is the check, so a slow machine must reach it.
 
   it("still catches nested Path() and open() outside writes, sed e/w flags, and DESTRUCTIVE forms", () => {
     expect(evaluatePermission(exec(`python3 -c 'Path("Path("/etc/passwd").write_text("x")'`), []).outcome).toBe("owner");
@@ -2393,7 +2590,7 @@ describe("commands that print environment values are refused at once (BOS-4569)"
   });
 
   it("doesn't take a container's service name for the program", () => {
-    expect(evaluatePermission(exec("docker compose exec app env"), []).rule).not.toBe(ENV_PRINT_RULE);
+    expect(evaluatePermission(exec("docker compose exec env ls"), []).outcome).toBe("allow");
   });
 
   it("covers a command sent without the shell kind, or as the title alone", () => {
@@ -2403,7 +2600,7 @@ describe("commands that print environment values are refused at once (BOS-4569)"
   });
 
   it("names the safe forms in the hint, and those are not refused", () => {
-    for (const safe of ["env | cut -d= -f1", "printenv PATH", "env X=1 program"]) {
+    for (const safe of ["env -0 | cut -z -d= -f1 | tr '\\0' '\\n'", "printenv PATH", "env X=1 program"]) {
       expect(ENV_PRINT_HINT).toContain(`\`${safe}\``);
       expect(evaluatePermission(exec(safe), []).outcome, safe).toBe("allow");
     }

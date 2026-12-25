@@ -9,6 +9,7 @@ import { makeApp, signIn, type TestApp } from "./helpers.js";
 // Made-up key shapes, joined at run time so this file holds no key-shaped line for the secret scans (BOS-1932).
 const TOKEN = ["sk-ant-oat01", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("-");
 const PEM_BEGIN = ["-----BEGIN", "OPENSSH PRIVATE KEY-----"].join(" ");
+const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
 
 let t: TestApp;
 let cookie: string;
@@ -108,21 +109,54 @@ describe("secrets store", () => {
   });
 
   it("drops the old end date when a token's value is replaced without a new one, and takes a new date when given (BOS-2825)", async () => {
-    const saved = await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude setup-token date", kind: "claude_oauth_token", value: TOKEN, endsOn: "2027-11-27" } });
+    const first = day(40);
+    const second = day(60);
+    const saved = await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude setup-token date", kind: "claude_oauth_token", value: TOKEN, endsOn: first } });
     expect(saved.statusCode).toBe(201);
     const secretId = saved.json().secret.id;
-    expect(saved.json().secret.expiresAt).toBe("2027-11-27");
+    expect(saved.json().secret.expiresAt).toBe(first);
     // A new value with no date drops the old one: that date belonged to the token it replaced, and keeping it would
     // raise a fresh "ends soon" card right after the owner replaced it.
     const dropped = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}1111` } });
     expect(dropped.json().secret.expiresAt).toBeNull();
     expect(dropped.json().secret.version).toBe(2);
     // A new date given with the new value is stored.
-    const changed = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}2222`, endsOn: "2028-01-15" } });
-    expect(changed.json().secret.expiresAt).toBe("2028-01-15");
+    const changed = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}2222`, endsOn: second } });
+    expect(changed.json().secret.expiresAt).toBe(second);
     // An empty date clears it, so the token stops reminding (e.g. one that never expires).
     const cleared = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}3333`, endsOn: null } });
     expect(cleared.json().secret.expiresAt).toBeNull();
+  });
+
+  it("changes a stored secret's end date on its own, and a cleared date stores null (BOS-4012)", async () => {
+    const first = day(30);
+    const second = day(60);
+    const third = day(90);
+    const saved = await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude setup-token edit", kind: "claude_oauth_token", value: TOKEN, endsOn: first } });
+    expect(saved.statusCode).toBe(201);
+    const secretId = saved.json().secret.id;
+    expect(saved.json().secret.expiresAt).toBe(first);
+    // A PATCH sets a new date without touching the value; the version stays (the value didn't change).
+    const changed = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: { endsOn: second } });
+    expect(changed.statusCode).toBe(200);
+    expect(changed.json().secret.expiresAt).toBe(second);
+    expect(changed.json().secret.version).toBe(1);
+    // A PATCH with the date cleared stores null: this is what unticking "This secret expires" sends.
+    const cleared = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: { endsOn: null } });
+    expect(cleared.json().secret.expiresAt).toBeNull();
+    // A PATCH without endsOn is refused, so a malformed request can't silently clear a saved date.
+    const reshaped = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: { endsOn: third } });
+    expect(reshaped.json().secret.expiresAt).toBe(third);
+    const empty = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: {} });
+    expect(empty.statusCode).toBe(400);
+    const still = await t.app.inject({ method: "GET", url: "/api/secrets", headers: { cookie } });
+    expect(still.json().find((s: { id: string }) => s.id === secretId).expiresAt).toBe(third);
+    // The value itself is untouched: a PATCH only changes the end date.
+    const [row] = await t.db.select().from(secrets).where(eq(secrets.id, secretId));
+    expect(decryptSecret(t.master, row!)).toBe(TOKEN);
+    expect(row!.version).toBe(1);
+    // A missing secret says so.
+    expect((await t.app.inject({ method: "PATCH", url: `/api/secrets/${randomUUID()}`, headers: { cookie }, payload: { endsOn: null } })).statusCode).toBe(404);
   });
 
   it("keeps companies' secrets apart and refuses two grants on one variable", async () => {

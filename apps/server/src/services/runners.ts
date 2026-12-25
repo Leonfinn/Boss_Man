@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, isInfiniteModel, OPENCODE_STORE_USAGE_FEATURE, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -10,7 +10,7 @@ import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, typ
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
-import { opencodeMajor, recordOpencodeMajor } from "./opencode-version.js";
+import { opencodeMajor, recordOpencodeMajor, recordOpencodeStore } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
 import { agents, costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
@@ -103,7 +103,14 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   const restartedAt = new Map<string, number>();
 
   /** Marks a run ended and logs it. Runs inside the caller's transaction so a failed apply rolls the stored event back. */
-  async function markEnded(tx: Tx, runId: string, at: Date, outcome: string | null, usage?: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number }) {
+  async function markEnded(
+    tx: Tx,
+    runId: string,
+    at: Date,
+    outcome: string | null,
+    usage?: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number },
+    memory?: { agentPeakBytes: number; childrenPeakBytes: number },
+  ) {
     // A run Boss Man stopped on purpose (the run time limit, BOS-846) says why. A real finish keeps the outcome
     // the runner reported (BOS-866): a run that finished in the gap before the runner confirmed the stop was not
     // cut off, so only a runner that really stopped it (outcome "cancelled", or none) takes the stored reason over.
@@ -112,16 +119,17 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       if (r?.stopReason) outcome = `stopped: ${r.stopReason}`;
     }
     const tokens = usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {};
+    const mem = memory ? { peakAgentMemoryBytes: memory.agentPeakBytes, peakChildrenMemoryBytes: memory.childrenPeakBytes } : {};
     // BOS-4404: a run is ended once. The never-started sweep ends a run "lost: never started" and then asks the runner
     // to drop it; the runner's "cancelled" answer arrived later and rewrote the outcome, and fired the end hooks (chat's
-    // "asked again" wake among them) a second time. A later end now only adds the tokens it carries.
+    // "asked again" wake among them) a second time. A later end now only adds the tokens and memory it carries.
     const [ended] = await tx
       .update(runs)
-      .set({ endedAt: at, outcome, ...tokens })
+      .set({ endedAt: at, outcome, ...tokens, ...mem })
       .where(and(eq(runs.id, runId), isNull(runs.endedAt)))
       .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome, startedAt: runs.startedAt });
     if (!ended) {
-      if (usage) await tx.update(runs).set(tokens).where(eq(runs.id, runId));
+      if (usage || memory) await tx.update(runs).set({ ...tokens, ...mem }).where(eq(runs.id, runId));
       return undefined;
     }
     // BOS-3701: a refusal for a usage limit marks the account used up until the reset the provider gave (else the next
@@ -358,6 +366,12 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     if (event.type !== "run.update") return event;
     const u = event.update as Record<string, unknown>;
     if (!u) return event;
+    // BOS-4755: the reasoning text is never read back from runner_events (the live Thinking trace uses this event
+    // before storage, and the Run page shows only the reasoning marker); store an empty marker so an older runner
+    // image sending one event per thought chunk cannot keep growing the table.
+    if (u.kind === "reasoning") {
+      return { ...event, update: { kind: "reasoning", ...(typeof u.at === "string" ? { at: u.at } : {}) } } as RunnerEvent;
+    }
     const redacted: Record<string, unknown> = { ...u };
     let changed = false;
     for (const k of ["inputSummary", "resultSummary", "text", "title"] as const) {
@@ -393,9 +407,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
           .onConflictDoUpdate({ target: runs.id, set: { acpSessionId: event.acpSessionId, model: event.model, lastEventAt: at } });
         return [];
       case "run.ended":
-        const ended = await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
+        const ended = await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage, event.memory);
         if (!ended) {
-          // Already ended here (BOS-4404): its tokens are kept and costed, but its outcome stands and its end hooks
+          // Already ended here (BOS-4404): its tokens and memory are kept and costed, but its outcome stands and its end hooks
           // (chat's "asked again", the scheduler's next launch) have already run once.
           await reconcileEndedRunCost(tx, event.runId, runner.companyId, at);
           return endedAlready();
@@ -468,7 +482,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
                 question: `"${eng.title}" has used its $${(eng.budgetCapMicros / 1e6).toFixed(2)} cost cap. Further work on it is charged to the providing company.`,
                 options: ["Got it"],
                 recommendedOption: "Got it",
-                dedupeKey: `engagement-cap:${eng.id}`,
+                // Once per cap: the cap never moves by itself, so a new one is the only way to reach it again.
+                dedupeKey: `engagement-cap:${eng.id}:${eng.budgetCapMicros}`,
                 context: { type: "question" },
               })
               .onConflictDoNothing();
@@ -682,7 +697,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       timer.unref();
     },
 
-    async touch(runner: Runner, imageVersion: string | null, harnessVersions?: Record<string, string>, imageCommit?: string, toolchain?: { fingerprint: string; tools: Record<string, string> }) {
+    async touch(runner: Runner, imageVersion: string | null, harnessVersions?: Record<string, string>, imageCommit?: string, toolchain?: { fingerprint: string; tools: Record<string, string> }, features?: string[]) {
       // An older runner sends none: keep what we last knew rather than blanking it. A new image with no
       // commit (built outside a checkout) clears the old one, so a stale commit never vouches for it (BOS-764).
       const [before] = await db.select({ commit: runners.imageCommit }).from(runners).where(eq(runners.id, runner.id));
@@ -690,6 +705,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       await db.update(runners).set({ lastSeenAt: new Date(), imageVersion, imageCommit: next, toolchain: toolchain ?? null, ...(harnessVersions ? { harnessVersions } : {}) }).where(eq(runners.id, runner.id));
       // BOS-3540: keep when this runner's OpenCode major changed, so a run is judged by the version that served it.
       if (harnessVersions) await recordOpencodeMajor(db, runner.id, opencodeMajor(harnessVersions.opencode)).catch(() => {});
+      // BOS-4508: keep since when this runner counts OpenCode runs from OpenCode's own store, so the Funding note
+      // does not call store-counted 1.x runs last-call-only (they miss only the one title call per session).
+      await recordOpencodeStore(db, runner.id, !!features?.includes(OPENCODE_STORE_USAGE_FEATURE)).catch(() => {});
       // BOS-1161: a hello that brings a different image commit is a finished rebuild; the caller flags the cards it makes moot.
       return { imageChanged: !!next && next !== (before?.commit ?? null) };
     },

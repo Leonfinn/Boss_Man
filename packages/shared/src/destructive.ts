@@ -14,9 +14,11 @@
 // shortcut: a script file the command runs (`bash x.sh`, `python x.py`) isn't read: Boss Man judges
 // the command text, not the runner's files. Code inside an interpreter one-liner is matched against
 // a word list, which a deliberate attacker can beat; closing both needs a sandbox on the runner.
-// The same goes for SQL and sed scripts: their words are matched, not run.
+// The same goes for SQL: its words are matched, not run. A sed script on the command line is read by sed's grammar
+// (sedReadsPlain); one in a file (sed -f) isn't read.
 
-import { envPrints, isEnvironFile, mayShowEnvironment, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
+import { containerProgram } from "./env-print-more.js";
+import { envPrints, findsEnviron, isEnvironFile, isSystemProgram, mayShowEnvironment, movesAway, showsEnvironment, type Redirect as EnvRedirect } from "./env-print.js";
 
 export type Risk = {
   kind: "destroys" | "pushes";
@@ -126,6 +128,13 @@ type Word = {
   many: boolean;
   /** Has quotes or escapes in it. */
   quoted: boolean;
+  /** The `$NAME` and `${NAME…}` it expands, as written (read by env-print.ts, BOS-4614). */
+  reads?: string;
+  /**
+   * Where the shell puts in a value ($x, $( ), backticks, $'…'), as [start, end) counted back from the END of `text`, so
+   * they still hold when an option's joined value is cut off its front (-es/a/b/). Read by sedText (BOS-4601).
+   */
+  holes?: Array<[number, number]>;
 };
 
 /**
@@ -135,8 +144,10 @@ type Word = {
  * redirs, next, keyword, pattern: read by env-print.ts (BOS-4569). Its redirects, the command it pipes into, whether a shell
  *   keyword came first (`{ cut …`), and whether it is no command but the pattern of a `case` (`env)`).
  * guess: one of the positions tried because which word is the program can't be told (docker exec, bwrap).
+ * readBy: the command that reads what this one prints, through <( ) (`curl -K <(printf …)`, BOS-4614).
+ * fed: an xargs judged with the file a find gives it. It isn't followed further, so a chain of them stays cheap (BOS-4614).
  */
-type Cmd = { words: Word[]; stdin: Word[]; piped: boolean; nested: boolean; named?: boolean; procIn?: boolean; elsewhere?: boolean; redirs?: Array<EnvRedirect & { target: Word }>; next?: Cmd; keyword?: boolean; pattern?: boolean; guess?: "container" | "sandbox" };
+type Cmd = { words: Word[]; stdin: Word[]; piped: boolean; nested: boolean; named?: boolean; procIn?: boolean; elsewhere?: boolean; redirs?: Array<EnvRedirect & { target: Word }>; next?: Cmd; keyword?: boolean; pattern?: boolean; guess?: "container" | "sandbox"; fed?: boolean; readBy?: Cmd };
 
 const MAX_DEPTH = 6;
 const KEYWORDS = new Set("if then else elif fi do done while until for case esac select ! { } coproc function".split(" "));
@@ -145,6 +156,8 @@ const WIPES = new Set("shred truncate wipefs dd mke2fs mkswap blkdiscard sfdisk"
 const DELETES = new Set(["rm", "rmdir", "unlink"]);
 // Paths a program reads its input stream through: `bash /dev/stdin <<< …`, `source /dev/fd/0` (BOS-393).
 const STREAM_PATH = /^(-|\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/(self|\d+)\/fd\/\d+)$/;
+/** What follows the `$` of an expansion with no brackets: a name, one digit or a special parameter. */
+const SHELL_NAME = /[A-Za-z_]\w*|[\d@*#?$!-]/y;
 /** <( ) or >( ): a file whose contents a command makes when it runs. */
 const PROC_SUB = /^[<>]\(/;
 // A cd anywhere in the command moves where a relative path points.
@@ -217,11 +230,27 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
     let quoted = false;
     let brace = false;
     let glob = false;
+    let reads = "";
+    // The `$NAME` or `${NAME…}` that starts at i; `end` is the last character of the second kind.
+    const noteRead = (i: number, end: number) => {
+      const name = /\w*/y;
+      name.lastIndex = i + 1;
+      reads += end > i ? s.slice(i, end + 1) : `$${name.exec(s)![0]} `;
+    };
     let redirect: null | "file" | "here" = null;
     let redirectAs: { fd: number | null; op: string } = { fd: null, op: ">" };
     // Open "(" and `case`, innermost last: a ")" straight inside a `case` ends a pattern, not a subshell.
     const open: Array<"(" | "case"> = [];
     const heredocs: Array<{ delim: string; strip: boolean; expand: boolean; cmd: Cmd }> = [];
+
+    // Expansions in the current word, from its start; endWord turns them into Word.holes.
+    let holes: Array<[number, number]> = [];
+    // `$` at s[at], about to be added to the word: a hole when a name or a special parameter follows, else a plain `$`.
+    const nameHole = (at: number) => {
+      SHELL_NAME.lastIndex = at + 1;
+      const name = SHELL_NAME.exec(s)?.[0];
+      if (name) holes.push([word.length, word.length + 1 + name.length]);
+    };
 
     // An unquoted expansion; $'…' is quoted, so it isn't split.
     const expansion = (splits = true) => {
@@ -238,7 +267,12 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
         const open = word.indexOf("[");
         if (/[*?]/.test(word) || (open >= 0 && word.indexOf("]", open + 1) >= 0)) dynamic = many = true;
       }
-      const w: Word = { text: word, dynamic, lead, split, many, quoted };
+      const w: Word = { text: word, dynamic, lead, split, many, quoted, ...(reads && { reads }) };
+      if (holes.length) {
+        const len = word.length;
+        w.holes = holes.map(([from, to]) => [len - from, len - to]);
+        holes = [];
+      }
       if (redirect === "here") cmd.stdin.push(w);
       else if (redirect === "file") {
         // A redirect's target isn't one of the command's words; `< <(…)` feeds the command what <( ) makes (BOS-393).
@@ -251,7 +285,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
         else if (word === "esac" && open.at(-1) === "case") open.pop();
       } else cmd.words.push(w);
       redirect = null;
-      word = "";
+      word = reads = "";
       started = dynamic = lead = split = quoted = brace = glob = false;
     };
     // The last command that ended in a "|".
@@ -291,7 +325,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
         // Unless its WORD is quoted, the shell expands $( ) and backticks inside the body.
         const expands = h.expand && /[$`]/.test(body);
         if (expands) expandIn(body, depth);
-        h.cmd.stdin.push({ text: body, dynamic: expands, lead: false, split: false, many: false, quoted: false });
+        h.cmd.stdin.push({ text: body, dynamic: expands, lead: false, split: false, many: false, quoted: false, ...(expands && { reads: body.replace(/\\[^]/g, "") }) });
       }
       return i - 1;
     };
@@ -332,11 +366,14 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
               j = s.length;
               break;
             }
+            if (d === "$" && s[j + 1] !== "(") noteRead(j, end);
             if (end > j) {
               const inner = s.slice(j + (d === "`" ? 1 : 2), end);
               if (d === "`" || s[j + 1] === "(") run(d === "`" ? inner.replace(/\\([`$\\])/g, "$1") : inner, depth + 1);
               else expandIn(inner, depth);
             }
+            if (end > j) holes.push([word.length, word.length + end + 1 - j]);
+            else nameHole(j);
             word += s.slice(j, end + 1);
             j = end;
           } else word += d;
@@ -351,6 +388,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
           let j = i + 2;
           for (; j < s.length && s[j] !== "'"; j++) if (s[j] === "\\") j++;
           if (j >= s.length) unparsed = true;
+          holes.push([word.length, word.length + j + 1 - i]);
           word += s.slice(i, j + 1);
           expansion(false);
           quoted = true;
@@ -363,11 +401,17 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
           }
           const inner = s.slice(i + 2, end);
           if (n === "(") run(s[i + 2] === "(" ? inner.slice(1, -1) : inner, depth + 1);
-          else expandIn(inner, depth);
+          else {
+            noteRead(i, end);
+            expandIn(inner, depth);
+          }
+          holes.push([word.length, word.length + end + 1 - i]);
           word += s.slice(i, end + 1);
           expansion();
           i = end;
         } else {
+          noteRead(i, i);
+          nameHole(i);
           word += c;
           expansion();
         }
@@ -378,6 +422,7 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
           break;
         }
         run(s.slice(i + 1, end).replace(/\\([`$\\])/g, "$1"), depth + 1);
+        holes.push([word.length, word.length + end + 1 - i]);
         word += s.slice(i, end + 1);
         expansion();
         i = end;
@@ -387,7 +432,9 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
           unparsed = true;
           break;
         }
+        const before = cmds.length;
         run(s.slice(i + 2, end), depth + 1);
+        if (c === "<") for (let k = before; k < cmds.length; k++) cmds[k]!.readBy ??= cmd;
         word += s.slice(i, end + 1);
         expansion();
         i = end;
@@ -541,6 +588,8 @@ function rootsKept(text: string): { roots: boolean; scratch: boolean } {
   if (/\bIFS\b/.test(t)) return { roots: false, scratch: false };
   const name = new RegExp(ROOT_NAME);
   const safeValue = new RegExp(`^${ROOT_NAME}=[\\u0001/][\\w./@+\\u0001-]*$`);
+  // Every refusal below needs a `$` or one of the two names: a text with neither isn't split into words (BOS-4780).
+  if (!t.includes("$") && !name.test(t)) return { roots: true, scratch: true };
   for (const seg of t.split(/[;&|\n(){}`]/)) {
     const ws = seg.split(/\s+/).filter(Boolean);
     let i = 0;
@@ -599,6 +648,7 @@ const WRAPPERS: Record<string, string[]> = {
   nice: ["-n", "--adjustment"],
   nohup: [],
   chronic: [],
+  unbuffer: [],
   time: ["-f", "-o", "--format", "--output"],
   stdbuf: ["-i", "-o", "-e"],
   ionice: ["-c", "-n", "-t"],
@@ -1914,18 +1964,146 @@ const SED_EXEC_FLAGS = /[gpiImMw\d]*e[gpiImM\d]*(?:\s|;|}|$)/y;
 const SED_WRITES_CMD = /(^|[;{}!\d$/,])[^\S\r\n\u2028\u2029]*[wW](?=\s|\/|$)/m;
 const SED_WRITES_FLAGS = /[gpiImMe\d]*[wW]/y;
 
+/** Stands in a sed script for a value the shell puts there when it runs. Never a character of a real script. */
+const HOLE = String.fromCharCode(0xffff);
+const ANSI_C: Record<string, string> = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };
+
+/** The text of bash's $'…': `sed $'s/\t/ /g'` is an everyday edit, and $'\x65 id' is sed's `e id`. Bash cuts it at a NUL. */
+function ansiC(body: string): string {
+  const text = body.replace(/\\(?:x([\da-fA-F]{1,2})|u([\da-fA-F]{1,4})|U([\da-fA-F]{1,8})|([0-7]{1,3})|c([\s\S])|([\s\S]))/g, (all, x, u, U, oct, ctrl, ch) => {
+    if (ctrl) return String.fromCharCode(ctrl.charCodeAt(0) & 31);
+    if (ch) return ANSI_C[ch] ?? (/[\\'"?]/.test(ch) ? ch : all);
+    const code = oct ? parseInt(oct, 8) & 255 : parseInt(x ?? u ?? U, 16);
+    return code <= 0x10ffff ? String.fromCodePoint(code) : HOLE;
+  });
+  const nul = text.indexOf("\0");
+  return nul < 0 ? text : text.slice(0, nul);
+}
+
+/** A sed script as sed gets it, with HOLE where the shell puts in a value only known when it runs. */
+function sedText(w: Word): string {
+  const t = w.text;
+  let out = "";
+  let at = 0;
+  for (const [from, to] of w.holes ?? []) {
+    const start = t.length - from;
+    const end = t.length - to;
+    if (start < at) continue; // cut off with the option it was joined to
+    out += t.slice(at, start) + (t.startsWith("$'", start) ? ansiC(t.slice(start + 2, end - 1)) : HOLE);
+    at = end;
+  }
+  return out + t.slice(at);
+}
+
 /**
- * A sed script that runs a shell command: GNU sed's `e` command (`1e rm -rf x`) or the `e` flag of `s`
- * (s/x/rm -rf y/e). Matched on the text, so a lone ` e ` in replacement text asks needlessly.
+ * True when a sed script reads, from start to end, as commands that can't run a program (BOS-4601). It follows GNU sed's
+ * grammar instead of looking for shapes of `e`, because sed takes nearly anything around one: `eid`, `e/bin/id`, `/x/Ie id`,
+ * `1s/a/id/e`, `s/a/id/ e`, `s/a/id/e#`, `sqaqidqe`. Anything it can't read is false, so a script sed itself would refuse
+ * also asks. One pass: each character is read once.
+ *
+ * A HOLE is taken as part of an address, a pattern, a text or a file name ("${A},${B}p", "s/$x/y/"). Where only the
+ * hole could name the command or the flags of `s` ("$SCRIPT", "s/a/b/$FLAGS"), the script can't be read.
  */
-export const sedExecs = (script: string): boolean => SED_EXEC_CMD.test(script) || hasSedSubstFlag(script, SED_EXEC_FLAGS);
+function sedReadsPlain(s: string): boolean {
+  const n = s.length;
+  let i = 0;
+  // A bracket class such as [: with no :] after it; looked for once, so repeats stay linear.
+  const unclosed = new Set<string>();
+  // Moves past the next `delim`. In a pattern, a delimiter inside [ ] doesn't end it.
+  const skipPart = (delim: string, pattern: boolean): boolean => {
+    while (i < n) {
+      const c = s[i++]!;
+      if (c === delim) return true;
+      if (c === "\n") return false;
+      if (c === "\\") i++;
+      else if (c === "[" && pattern) {
+        if (s[i] === "^") i++;
+        if (s[i] === "]") i++;
+        while (i < n && s[i] !== "]") {
+          if (s[i] === "\n") return false;
+          const kind = s[i + 1];
+          if (s[i] === "[" && (kind === ":" || kind === "." || kind === "=") && !unclosed.has(kind)) {
+            const close = s.indexOf(kind + "]", i + 2);
+            if (close < 0) unclosed.add(kind);
+            else i = close + 1;
+          }
+          i++;
+        }
+        i++;
+      }
+    }
+    return false;
+  };
+  // Characters are looked up in plain strings: a regex test per character costs several times more (BOS-4780).
+  const skip = (chars: string) => {
+    while (i < n && chars.includes(s[i]!)) i++;
+  };
+  const restOfLine = () => {
+    const nl = s.indexOf("\n", i);
+    i = nl < 0 ? n : nl;
+  };
+  const commandEnds = (): boolean => {
+    skip(" \t");
+    return i >= n || ";\n}#".includes(s[i]!) || (s[i] === "\r" && s[i + 1] === "\n");
+  };
+  // A hole seen since the last command: fine as an address, not as the command itself.
+  let hole = false;
+  while (i < n) {
+    const c = s[i++]!;
+    if (c === HOLE) hole = true;
+    else if (";\n}#".includes(c)) {
+      if (hole) return false;
+      if (c === "#") restOfLine();
+    } else if (" 0123456789{!,~+$IM".includes(c) || /\s/.test(c)) continue; // between commands, or part of an address
+    else if (c === "/" || c === "\\") {
+      const delim = c === "/" ? c : s[i++];
+      if (!delim || !SED_DELIM.test(delim) || !skipPart(delim, true)) return false;
+    } else {
+      hole = false;
+      if (c === "s" || c === "y") {
+        const delim = s[i++];
+        if (!delim || !SED_DELIM.test(delim) || !skipPart(delim, c === "s") || !skipPart(delim, false)) return false;
+        if (c === "s") {
+          skip("gpiImM0123456789 \t");
+          if (s[i] === "w") restOfLine();
+        }
+        if (!commandEnds()) return false;
+      } else if ("aic".includes(c)) {
+        // Text up to the end of the line; a backslash carries it onto the next.
+        while (i < n && s[i] !== "\n") i += s[i] === "\\" ? 2 : 1;
+      } else if ("rRwW".includes(c)) restOfLine();
+      else {
+        if (":btTv".includes(c)) {
+          skip(" \t");
+          while (i < n && !/[\s;}]/.test(s[i]!)) i++; // the label
+        } else if ("lLqQ".includes(c)) skip(" \t0123456789");
+        else if (!"=dDFgGhHnNpPxz".includes(c)) return false; // `e`, or not a sed command
+        if (!commandEnds()) return false;
+      }
+    }
+  }
+  return !hole;
+}
+/** Holds the place of a `sed -f FILE` script, which the judge doesn't read. */
+const UNSEEN_SED_FILE: Word = { text: "", dynamic: false, lead: false, split: false, many: false, quoted: false };
+// sed takes any one-byte character but a newline; a backslash is left to the owner.
+const SED_DELIM = /^[\0-\t\x0b-[\]-\x7f]$/;
+
+/**
+ * The text patterns from before the reader: they stay beside it so nothing they stopped is let through. They also ask,
+ * needlessly, for a lone ` e ` in replacement text.
+ */
+const sedExecsText = (script: string): boolean => script.includes("e") && (SED_EXEC_CMD.test(script) || hasSedSubstFlag(script, SED_EXEC_FLAGS));
+
+/** A sed script that runs a shell command, or that can't be read as one that doesn't. */
+export const sedExecs = (script: string): boolean => sedExecsText(script) || !sedReadsPlain(script);
 
 /**
  * A sed script that can write a file: the `w` / `W` command or the `w` flag of `s` (`s/a/b/w FILE` creates FILE even
  * when the input is /dev/null). Matched on the text and on purpose wide (BOS-680): a stray `w` only means the
  * do-nothing `sed -i … /dev/null` is judged as an edit, as before.
  */
-export const sedWrites = (script: string): boolean => SED_WRITES_CMD.test(script) || hasSedSubstFlag(script, SED_WRITES_FLAGS);
+export const sedWrites = (script: string): boolean => /[wW]/.test(script) && (SED_WRITES_CMD.test(script) || hasSedSubstFlag(script, SED_WRITES_FLAGS));
 
 /**
  * In-place edits (sed -i, perl -i), decided on purpose (BOS-393). Agents edit files in their own
@@ -2078,10 +2256,42 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
     const whole = typeof command === "string" ? command : command.join(" ");
     const top = typeof command === "string" ? parse(command) : { cmds: [{ words: plainWords(command), stdin: [], piped: false, nested: false }], unparsed: false, loose: [] };
     unread = top.unparsed;
-    const inProc = /\bcd\s+(?:--\s+)?\/+proc\b/.test(whole.replace(/['"\\]/g, ""));
+    // BOS-4614. Variables the command itself sets. `own`: every value is written out in the command, so showing it gives nothing
+    // away. `paths`: a short value that can lead to /proc/<process>/environ, so `f=/proc/self; cat $f/environ` can be followed.
+    const own = new Map<string, boolean>();
+    const paths = new Map<string, string>();
+    const follow = (text: string) => (paths.size ? text.replace(/\$(?:\{(\w+)\}|(\w+))/g, (all, a, b) => paths.get(a ?? b) ?? all) : text);
+    const followed = (w: Word): Word => (paths.size && w.dynamic ? { ...w, text: follow(w.text) } : w);
+    const collectVars = (cmds: Cmd[]) => {
+      const set = (name: string, value: string, written: boolean) => {
+        own.set(name, written && own.get(name) !== false);
+        const path = follow(value);
+        if (path.length <= 64 && /proc|environ/.test(path) && !/[$`]/.test(path)) paths.set(name, path);
+      };
+      for (const c of cmds) {
+        const ws = c.words;
+        // `for f in a b`
+        if (c.keyword && ws[1]?.text === "in") {
+          for (const v of ws.slice(2)) set(ws[0]!.text, v.text, !/[$`]/.test(v.text));
+          continue;
+        }
+        const start = /^(export|declare|typeset|readonly|local)$/.test(ws[0]?.text ?? "") ? 1 : 0;
+        const assigns = ws.slice(start).filter((w) => /^[A-Za-z_]\w*\+?=/.test(w.text));
+        // `GIT_TOKEN=x program` sets it for that program only.
+        if (!start && assigns.length !== ws.length) continue;
+        for (const w of assigns) {
+          const eq = w.text.indexOf("=");
+          const value = w.text.slice(eq + 1);
+          set(w.text.slice(0, eq).replace("+", ""), value, !w.dynamic || /^\$\(\([^()]*\)\)$/.test(value));
+        }
+      }
+    };
+    collectVars(top.cmds);
+    const inProc = /(?:\b(?:cd|pushd)\s+(?:-\S*\s+){0,4}|\s(?:-C|-D|--chdir)[\s=]*)\/[./]*proc\b/.test(follow(whole.replace(/['"\\]/g, "")));
+    const moved = movesAway(whole);
     // `$(< /proc/self/environ)` and `done < /proc/self/environ` have no program to judge.
     const looseReads = (cmds: Cmd[]) => {
-      if (cmds.some((c) => c.redirs!.some((r) => r.op === "<" && isEnvironFile(r.target, inProc)))) printsEnv = true;
+      if (cmds.some((c) => c.redirs!.some((r) => r.op === "<" && isEnvironFile(followed(r.target), inProc)))) printsEnv = true;
     };
     looseReads(top.loose);
     // BOS-1454 / BOS-4027: false when the command could change $BOSSMAN_SCRATCH, $TMPDIR or $IFS, or can't be read.
@@ -2125,6 +2335,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
       const p = parse(script);
       if (p.unparsed) add("destroys", "Boss Man couldn't read a script it runs", plainWords([script]), false);
       if (p.unparsed) unread = true;
+      collectVars(p.cmds);
       looseReads(p.loose);
       collectEnv(p.cmds);
       checkRootAssigns(p.cmds);
@@ -2163,13 +2374,40 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
         if (first.dynamic && !trustedScratchProgram) return destroys("runs a program whose name is only known when it runs");
         const prog = first.text.split("/").pop()!;
         const args = w.slice(1);
+        // The shell runs it here itself: no wrapper (sudo, env -C, xargs), container or other machine in between.
+        const bare = !wrapped && !bulk && !cmd.elsewhere && !cmd.guess;
+        const system = isSystemProgram(first.text, bare && !cmd.nested && !moved);
         // BOS-4569. In a container every position is tried, and a word such as a service named `env` would be taken for the program.
         if (!cmd.pattern && cmd.guess !== "container") {
           // xargs runs another program but reads its own input (-a FILE, < FILE).
-          const own = prog === "xargs" ? args.slice(0, args.length - afterOptions(args, WRAPPERS["xargs"]).length) : args;
+          const its = prog === "xargs" ? args.slice(0, args.length - afterOptions(args, WRAPPERS["xargs"]).length) : args;
           const runsAnother = prog !== "xargs" && (Object.hasOwn(WRAPPERS, prog) || WRAPPERS_WITH_VALUE.has(prog) || RUNS_ITS_WORDS.has(prog));
-          if (showsEnvironment(prog, own, cmd, { inProc, runsAnother, builtins: !cmd.guess })) printsEnv = true;
+          const at = {
+            inProc,
+            runsAnother,
+            // The shell's own commands (set, export) have no path.
+            builtins: !cmd.guess && !first.text.includes("/"),
+            bare: bare && !first.text.includes("/"),
+            system,
+            // The code in the command, or in a here-document when there is none.
+            code: () => {
+              const given = inlineCodeOperands(prog, args);
+              return (given.length || prog.endsWith("awk") ? given : cmd.stdin).map((x) => x.text).join("\n");
+            },
+            own: (name: string) => own.get(name) === true,
+          };
+          const seen = paths.size ? { ...cmd, redirs: cmd.redirs?.map((r) => ({ ...r, target: followed(r.target) })) } : cmd;
+          if (showsEnvironment(prog, paths.size ? its.map(followed) : its, seen, at)) printsEnv = true;
         }
+        // BOS-4614. The program a container runs, found by the tool's own options. Asked only whether it prints the environment:
+        // `inside`, below, judges the rest of it.
+        const showsInside = (kind: Parameters<typeof containerProgram>[0], words: Word[]) => {
+          const program = containerProgram(kind, words);
+          if (!program.length || cmd.guess === "container" || printsEnv || depth >= MAX_DEPTH) return;
+          const before = risks.length;
+          judge({ ...cmd, words: program, nested: true, elsewhere: true, guess: undefined }, depth + 1, bulk);
+          risks.length = before;
+        };
 
         // What a shell or `source` reads when its script comes from the input stream: a here-doc or here-string
         // is read like any script; a pipe or < <( ) gives code made when it runs, so it goes to the owner (BOS-393).
@@ -2218,7 +2456,9 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           if (verb?.text === "rm") destroys(`removes containers (${name} rm)`);
           if (verb?.text === "down" && cw.slice(1).some((o) => shortHas(o.text, "v") || longOf(o.text, ["volumes", "rmi"]) || mayBeOption(o))) destroys(`deletes the project's volumes or images (${name} down)`);
           const runAt = words.findIndex((x) => x.text === "exec" || x.text === "run");
-          if (runAt >= 0) inside(words.slice(runAt + 1));
+          if (runAt < 0) return;
+          showsInside(words[runAt]!.text === "run" ? "run" : "exec", words.slice(runAt + 1));
+          inside(words.slice(runAt + 1));
         };
 
         if (prog === "entr" && args.some((a) => /^-[a-zA-Z]*s/.test(a.text))) {
@@ -2274,7 +2514,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           // -Sprintenv, -vSprintenv: the text joined to the option.
           const joined = own.findIndex((a) => /^-[iv0]*S./.test(a.text));
           if (joined >= 0) return readScript(["env", own[joined]!.text.replace(/^-[iv0]*S/, ""), ...args.slice(joined + 1).map((x) => x.text)].join(" "), depth + 1, cmd.elsewhere);
-          if (!cmd.pattern && cmd.guess !== "container" && w.every((x) => /^[A-Za-z_]\w*\+?=/.test(x.text)) && envPrints(own, cmd)) printsEnv = true;
+          if (!cmd.pattern && cmd.guess !== "container" && system && w.every((x) => /^[A-Za-z_]\w*\+?=/.test(x.text)) && envPrints(own, cmd)) printsEnv = true;
           wrapped = true;
           continue;
         }
@@ -2413,6 +2653,15 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
         if (DELETES.has(prog)) return bulk ? destroys("deletes every file fed to it (xargs, find -exec)") : undefined;
         if (WIPES.has(prog) || /^mkfs(\.|$)/.test(prog)) return destroys(`wipes or overwrites data (${prog})`);
         if (prog === "find") {
+          // `find /proc/self -name environ -exec cat {} +`, and the same through xargs: `{}` is the file (BOS-4614).
+          const environ = args[0] && findsEnviron(args.map(followed), inProc) ? { ...args[0], text: "/proc/self/environ" } : undefined;
+          const fed = !cmd.fed && cmd.next?.words[0]?.text === "xargs" ? cmd.next : undefined;
+          if (environ && fed) {
+            const swap = fed.words.some((x) => x.text === "{}");
+            const before = risks.length;
+            judge({ ...fed, fed: true, words: swap ? fed.words.map((x) => (x.text === "{}" ? environ : x)) : [...fed.words, environ] }, depth, true);
+            risks.length = before; // the xargs command itself is judged on its own turn
+          }
           for (let i = 0; i < args.length; i++) {
             const t = args[i]!.text;
             if (t === "-delete") return destroys("deletes what it finds (find -delete)");
@@ -2425,9 +2674,12 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             const scratchPath = scratch && !cmd.elsewhere && !a.many && scratchRootOrPath(a.text);
             if (mayBeOption(a) && !value && !scratchPath) return destroys("find with an option only known when it runs");
             if (/^-(exec|execdir|ok|okdir)$/.test(t)) {
-              const end = args.findIndex((a, j) => j > i && (a.text === ";" || a.text === "+"));
-              judge({ ...cmd, words: args.slice(i + 1, end < 0 ? args.length : end) }, depth, true);
-              i = end < 0 ? args.length : end;
+              // From here on, not from the first word: a find can hold thousands of these.
+              let end = i + 1;
+              while (end < args.length && args[end]!.text !== ";" && args[end]!.text !== "+") end++;
+              const run = args.slice(i + 1, end);
+              judge({ ...cmd, words: environ ? run.map((x) => (x.text === "{}" ? environ : x)) : run }, depth, true);
+              i = end;
             }
           }
           return;
@@ -2620,7 +2872,9 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           if (a === "compose") return compose(rest.slice(1), `${prog} compose`);
           // docker exec/run and docker container exec/run: see `inside` above.
           const runAt = a === "exec" || a === "run" ? 0 : a === "container" ? rest.findIndex((x, i) => i > 0 && (x.text === "exec" || x.text === "run")) : -1;
-          if (runAt >= 0) inside(rest.slice(runAt + 1));
+          if (runAt < 0) return;
+          showsInside(rest[runAt]!.text === "run" ? "run" : "exec", rest.slice(runAt + 1));
+          inside(rest.slice(runAt + 1));
           return;
         }
         if (prog === "docker-compose" || prog === "podman-compose") return compose(args, prog);
@@ -2636,9 +2890,12 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           if (verb === "replace" && args.some((a) => longOf(a.text, ["force"]))) return destroys("deletes and recreates a resource (kubectl replace --force)");
           // kubectl exec runs a command in a pod: see `inside` above. So do the other verbs that take a command after
           // `--` (debug, run, create job): the words from the first `--` on are judged the same way (BOS-4034).
-          if (at >= 0) inside(args.slice(at + 1));
-          else {
+          if (at >= 0) {
+            showsInside("kube", args.slice(at + 1));
+            inside(args.slice(at + 1));
+          } else {
             const dash = args.findIndex((a) => a.text === "--");
+            if (dash >= 0) showsInside("attach", args.slice(dash));
             if (dash >= 0) inside(args.slice(dash));
           }
           return;
@@ -2648,13 +2905,17 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
         if (Object.hasOwn(EXEC_TOOLS, prog)) {
           if (afterOptions(args, EXEC_TOOLS[prog])[0]?.dynamic) return destroys(`runs a ${prog} command only known when it runs`);
           const at = args.findIndex((a) => a.text === "exec");
-          if (at >= 0) inside(args.slice(at + 1));
+          if (at >= 0) {
+            showsInside("lxc", args.slice(at + 1));
+            inside(args.slice(at + 1));
+          }
           return;
         }
         if (prog === "lxc-attach" || prog === "lxc-execute") {
           // `--` is optional when the command has no options of its own (`lxc-attach -n c $X`), so without it the
           // whole argument list is judged the same way (-n's value is passed over like any option's value).
           const dash = args.findIndex((a) => a.text === "--");
+          showsInside("attach", dash >= 0 ? args.slice(dash) : args);
           inside(dash >= 0 ? args.slice(dash) : args);
           return;
         }
@@ -2897,6 +3158,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
               } else if (longOf(t, ["file"])) {
                 scriptGiven = true;
                 fileScript = true;
+                scripts.push(UNSEEN_SED_FILE);
                 const v = value();
                 if (v && (PROC_SUB.test(v.text) || STREAM_PATH.test(v.text))) return destroys("runs a sed script made when it runs");
               } else if (longOf(t, ["line-length"]) && eq < 0) i++;
@@ -2910,7 +3172,11 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
                 if (c === "e" || c === "f" || c === "l") {
                   const v = j + 1 < t.length ? { ...a, text: t.slice(j + 1) } : args[++i];
                   if (c !== "l") scriptGiven = true;
-                  if (c === "f") fileScript = true;
+                  // The file's own lines come between the -e ones, so text left open by `-e 'a\'` ends there.
+                  if (c === "f") {
+                    fileScript = true;
+                    scripts.push(UNSEEN_SED_FILE);
+                  }
                   if (c === "e" && v) scripts.push(v);
                   if (c === "f" && v && (PROC_SUB.test(v.text) || STREAM_PATH.test(v.text))) return destroys("runs a sed script made when it runs");
                   break;
@@ -2919,7 +3185,9 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             }
           }
           if (!scriptGiven && operands.length) scripts.push(operands.shift()!);
-          if (scripts.some((s) => sedExecs(s.text))) return destroys("runs a shell command from a sed script (sed e)");
+          // sed reads several -e as lines of one script (`-e 'a\' -e 'some text'`), so they are read together too.
+          if (scripts.some((s) => sedExecsText(s.text))) return destroys("runs a shell command from a sed script (sed e)");
+          if (!sedReadsPlain(scripts.map(sedText).join("\n"))) return destroys("runs a sed script that may run a shell command (sed e)");
           // `sed -i '<script>' /dev/null` (or no file) changes nothing unless the script writes (w/W) or runs (e, checked
           // above) or comes from a file (-f), so the rest of the command is judged on its own (BOS-680).
           const nothingToEdit = !wrapped && !bulk && !fileScript && !scripts.some((s) => sedWrites(s.text)) && operands.every((o) => o.text === "/dev/null" && !o.dynamic);

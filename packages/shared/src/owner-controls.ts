@@ -286,9 +286,11 @@ export const OWNER_CONTROLS = {
   Account: ["Change password", "Sign out other devices"],
   // Spend, the hold and the Claude accounts' order, and adding or editing a funding source.
   // A Google subscription's card signs in to Google's agy on the runner (BOS-3379).
-  Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV", "Sign in to Google", "Get a new link", "Send code", "Sign out of Google", "Check now", "Starting", "Sending"],
+  Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV", "Sign in to Google", "Get a new link", "Send code", "Sign out of Google", "Check now", "Starting", "Sending",
+    // DR-099 (BOS-4677): the shares between companies on a subscription's card.
+    "Set shares", "Change shares", "Save shares", "Remove all shares"],
   // Every stored credential: adding one (the Claude token included), granting and rotating it.
-  Secrets: ["Revoke", "Rotate", "Delete", "Check with Claude", "Check", "Remove"],
+  Secrets: ["Revoke", "Rotate", "Delete", "Check with Claude", "Check", "Remove", "Save end date"],
   // The "What this shows" card's button when there is too little data (BOS-1937).
   Workflow: ["Show the last …", "Download CSV", "Retry"],
   // The Spend page (BOS-2194). Its period and split choices are built from lists, so only the CSV button is listed.
@@ -304,7 +306,7 @@ export type OwnerScreen = keyof typeof OWNER_CONTROLS;
  */
 export const OWNER_FIELDS = {
   "Any screen": ["New company name"],
-  "Log in": ["Username", "Password", "Type the password again"],
+  "Log in": ["Username", "Password", "Type the password again", "Setup code"],
   // The Engagements list's status filter (BOS-2260).
   Engagements: ["Show", "Search engagements"],
   // The Runs page's search box (BOS-2317).
@@ -317,12 +319,14 @@ export const OWNER_FIELDS = {
   Settings: ["Find a setting"],
   Setup: [
     "Company name", "What it's for", "Project name", "The CEO", "Title", "Description", "Give it to",
+    // The company step's own run time limit (BOS-3666).
+    "Longest an agent may work in one go (minutes)",
     // The connect step's value box (BOS-2815); each key's box takes the provider's name, so it is not one fixed label.
     "The setup token",
     // The git-token step's box (BOS-2823), then the funding panel Setup shares with Settings and Projects. Since
     // BOS-2815 the shared Credentials panel is no longer shown on Setup (the connect step sets up the account).
     "Git token", "Name",
-    "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
+    "Editing …", "New funding source", "Kind", "Provider", "Ollama account key", "OpenRouter account key", "Synthetic account key", "Monthly grant (USD)", "Cycle starts on",
     "Reviews for this project", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
     "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also", "GitHub writes per hour (CI token)",
   ],
@@ -353,7 +357,7 @@ export const OWNER_FIELDS = {
     "Done when (one acceptance criterion per line)", "Objective or milestone", "Ask the CEO to plan it", "Part of feature",
     "Assign to", "Risk", "Project", "Assigned to", "Feature", "Cap per month (USD)", "At the limit",
     // BOS-3864: the first screen's funding step reuses the setup guide's funding panel.
-    "The CEO", "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
+    "The CEO", "Editing …", "New funding source", "Kind", "Provider", "Ollama account key", "OpenRouter account key", "Synthetic account key", "Monthly grant (USD)", "Cycle starts on",
   ],
   Ticket: [
     "Filter", "Undone only", "To", "Feature", "Milestone", "Make it wait on", "Acceptance criteria, one per line",
@@ -390,7 +394,7 @@ export const OWNER_FIELDS = {
     "Page address",
   ],
   Features: [
-    "Weight of demand", "The CEO triages new feedback (each batch costs a run)", "New criterion", "Weight", "New area",
+    "Weight of demand", "With no active Support agent, the CEO triages new feedback (each batch costs a run). A Support agent is always woken for it", "New criterion", "Weight", "New area",
     "New feature", "Area", "Search features", "Sort by", "Show released and declined", "Stalled only", "Unfinished setup", "New task", "Project", "Risk", "Description", "Status",
     "Effort", "Subfeature of", "Objective or milestone", "Roadmap column", "Rank",
     "Priority 1: every open task of it goes first, and you get one page when all of it has merged",
@@ -498,14 +502,16 @@ export const OWNER_FIELDS = {
     "Hold routine work at (80–100)", "I have extra usage", "I have top-up credit",
     "Order (1 is used first; leave empty to keep this account out of the list)", "Login for this account",
     // Adding or editing a funding source (BOS-1019: it lives here, not on a separate tab).
-    "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
+    "Editing …", "New funding source", "Kind", "Provider", "Ollama account key", "OpenRouter account key", "Synthetic account key", "Monthly grant (USD)", "Cycle starts on",
     // A project's monthly cap (its Budget tab, BOS-1564).
     "Cap per month (USD)", "At the limit",
     // The code Google shows after its sign-in page (BOS-3379).
     "Code from Google",
+    // The shares between companies on a subscription's card (BOS-4677): the two choices for an unused share.
+    "Lend it to the others as the week goes by (recommended)", "Keep it until the reset",
   ],
   // "Add" is the kind of credential to add (Claude token, GitHub token, Other…). "Ends on" is the token's own end date (BOS-2825).
-  Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "Rotate: new value"],
+  Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "This secret expires", "The new value expires", "Rotate: new value"],
   Workflow: ["Show each agent"],
 } as const satisfies Partial<Record<OwnerScreen, readonly string[]>>;
 
@@ -531,7 +537,7 @@ export const OWNER_TABS = {
  * the web app and fails when an entry here is no longer on its page or a literal Section title is missing here.
  */
 export const OWNER_SECTIONS = {
-  Funding: ["Funding sources", "Caps per project", "What the provider controls"],
+  Funding: ["Funding sources", "Caps per project", "What the provider controls", "Shares between companies"],
   Secrets: ["All stored secrets"],
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],
@@ -541,7 +547,7 @@ export const OWNER_SECTIONS = {
   ],
   Watchdog: ["Watchdog"],
   Permissions: ["Permission rules", "Advice on permission cards", "Second opinion", "Second opinion from a model (optional)", "Agent fence", "Setting up a host", "Try a command"],
-  Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Stop all work", "Server health", "What the host said"],
+  Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Updates and held starts", "Stop all work", "Server health", "What the host said"],
   "Limits and checks": ["Agents at once", "Tickets in progress", "Checks", "Check workers"],
   Runner: ["Runner", "Add-ons", "Workspace disk"],
   Email: ["Outgoing email", "Main's CI"],
@@ -551,4 +557,12 @@ export const OWNER_SECTIONS = {
   "Import and export": ["Import a company"],
   Account: ["Change password", "Keyboard shortcuts", "Sign out other devices"],
   Budget: ["Cap", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],
+  // BOS-3680: the Projects page (a menu entry, not a tab), its Edit settings row form, a project's Kanban columns
+  // and its Config tab. A path under any of them may name only these, a button or a field (and, under Projects, a
+  // project). A project's Kanban columns can be renamed by the owner, so the Kanban tab accepts any lane name and
+  // this list keeps the headings the Board ships with ("In review" is how the default review column is shown).
+  Projects: ["New project", "Projects", "Archived"],
+  "Projects → Edit settings": ["Cost correction", "GitHub feedback watcher", "Archive this project", "Archived"],
+  Kanban: ["Backlog", "Ready", "In progress", "Blocked", "Watching", "In review", "Review", "Being checked", "Approved, merging", "Approved", "Passed, held", "Parked until", "Done", "Your review"],
+  Config: ["Project brief", "Archive this project", "Archived"],
 } as const satisfies Record<string, readonly string[]>;

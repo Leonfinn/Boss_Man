@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { desc, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { quotaSamples } from "../src/db/schema.js";
+import { deployTargets, quotaSamples, secretGrants } from "../src/db/schema.js";
 import { SYNTHETIC_HOLD_SAMPLE_MS } from "../src/services/funding.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -62,6 +62,35 @@ describe("Synthetic quota", () => {
     await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "SYNTHETIC_API_KEY" });
     const s = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json();
     expect((await c.req("GET", `/api/funding-sources/${s.id}/status`)).json().providerQuota).toMatchObject({ used: 1230, limit: 10_000, measure: "weekly" });
+  });
+
+  it("doesn't guess between two companies' Synthetic keys, and reads an attached key", async () => {
+    const c = (ctx = await setup());
+    const { company } = (await c.req("POST", "/api/companies", { name: "App Co" })).json();
+    const { company: other } = (await c.req("POST", "/api/companies", { name: "Other Co" })).json();
+    const { secret: a } = (await c.req("POST", "/api/secrets", { name: "Synthetic A", kind: "generic", value: "sk-syn-good" })).json();
+    const { secret: b } = (await c.req("POST", "/api/secrets", { name: "Synthetic B", kind: "generic", value: "sk-syn-bad" })).json();
+    await c.req("POST", `/api/secrets/${a.id}/grants`, { companyId: company.id, envName: "SYNTHETIC_API_KEY" });
+    await c.req("POST", `/api/secrets/${b.id}/grants`, { companyId: other.id, envName: "SYNTHETIC_API_KEY" });
+    const s = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    expect((await c.req("GET", `/api/funding-sources/${s.id}/status`)).json().providerQuota).toMatchObject({ used: null, limit: null });
+    expect(c.calls.filter((x) => x.url === "https://api.synthetic.new/v2/quotas")).toHaveLength(0);
+
+    // Attaching a key to the source makes it clear which account to read.
+    const attached = (await c.req("POST", "/api/funding-sources", { name: "Synthetic attached", kind: "subscription", provider: "synthetic", secretId: a.id })).json() as { id: string };
+    expect((await c.req("GET", `/api/funding-sources/${attached.id}/status`)).json().providerQuota).toMatchObject({ used: 1230, limit: 10_000 });
+    expect(c.calls.filter((x) => x.url === "https://api.synthetic.new/v2/quotas").map((x) => x.authorization)).toEqual(["Bearer sk-syn-good"]);
+  });
+
+  it("ignores a deploy-target grant when reading Synthetic's quota", async () => {
+    const c = (ctx = await setup());
+    const { company } = (await c.req("POST", "/api/companies", { name: "Deploy Co" })).json();
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Synthetic deploy", kind: "generic", value: "sk-syn-good" })).json();
+    const [target] = await c.db.insert(deployTargets).values({ companyId: company.id, name: "prod", kind: "ssh", endpoint: "deploy@example.com" }).returning();
+    await c.db.insert(secretGrants).values({ secretId: secret.id, companyId: company.id, envName: "SYNTHETIC_API_KEY", deployTargetId: target!.id });
+    const s = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    expect((await c.req("GET", `/api/funding-sources/${s.id}/status`)).json().providerQuota).toMatchObject({ used: null, limit: null });
+    expect(c.calls.filter((x) => x.url === "https://api.synthetic.new/v2/quotas")).toHaveLength(0);
   });
 
   it("shows an unknown quota on a failed call instead of failing the request", async () => {

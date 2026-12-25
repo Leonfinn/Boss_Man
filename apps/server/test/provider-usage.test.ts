@@ -22,13 +22,15 @@ function setup() {
   const clock = { at: new Date("2026-12-02T10:00:00.000Z") };
   const now = () => new Date(clock.at);
   const calls: string[] = [];
+  const auths: Array<{ url: string; authorization: string | null }> = [];
   const answers: Record<string, { status: number; body: unknown }> = {
     [KEY_URL]: { status: 200, body: { data: { label: "sk-or-...abcd", usage: 2.75, limit: 50, limit_remaining: 47.25, is_free_tier: false } } },
     [CREDITS_URL]: { status: 200, body: { data: { total_credits: 60, total_usage: 2.75 } } },
   };
-  const fetch = (async (input: string | URL | Request) => {
+  const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     calls.push(url);
+    auths.push({ url, authorization: new Headers(init?.headers).get("authorization") });
     const a = answers[url];
     if (!a) return new Response("{}", { status: 404 });
     return new Response(typeof a.body === "string" ? a.body : JSON.stringify(a.body), { status: a.status });
@@ -41,7 +43,7 @@ function setup() {
     const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
     const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
     const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json();
-    return { ...built, db, close, req, company, calls, answers, clock };
+    return { ...built, db, close, req, company, calls, auths, answers, clock };
   };
   return { build };
 }
@@ -95,6 +97,23 @@ describe("the provider's own usage figure (BOS-3337)", () => {
     const view = (await status(c, source.id)).providerUsage;
     expect(view).toBeNull();
     expect(c.calls.filter((u) => u === KEY_URL || u === CREDITS_URL)).toHaveLength(0);
+  });
+
+  it("doesn't guess between two companies' OpenRouter keys, and reads an attached key", async () => {
+    const c = (ctx = await setup().build());
+    const { company: other } = (await c.req("POST", "/api/companies", { name: "Other Co" })).json();
+    const { secret: a } = (await c.req("POST", "/api/secrets", { name: "OpenRouter A", kind: "generic", value: "sk-or-a" })).json();
+    const { secret: b } = (await c.req("POST", "/api/secrets", { name: "OpenRouter B", kind: "generic", value: "sk-or-b" })).json();
+    await c.req("POST", `/api/secrets/${a.id}/grants`, { companyId: c.company.id, envName: "OPENROUTER_API_KEY" });
+    await c.req("POST", `/api/secrets/${b.id}/grants`, { companyId: other.id, envName: "OPENROUTER_API_KEY" });
+    const source = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    expect((await status(c, source.id)).providerUsage).toBeNull();
+    expect(c.calls.filter((u) => u === KEY_URL || u === CREDITS_URL)).toHaveLength(0);
+
+    // Attaching the key makes it clear which account to read.
+    const attached = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter attached", kind: "api_payg", provider: "openrouter", secretId: a.id })).json() as { id: string };
+    expect((await status(c, attached.id)).providerUsage).toMatchObject({ usedMicros: 2_750_000 });
+    expect(c.auths.find((x) => x.url === KEY_URL)?.authorization).toBe("Bearer sk-or-a");
   });
 
   it("shows nothing for a provider with no read-only endpoint (OpenAI needs an admin key)", async () => {

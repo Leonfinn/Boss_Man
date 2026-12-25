@@ -1,7 +1,7 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule } from "@boss-man/shared";
+import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep } from "@boss-man/shared";
 
 export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress };
 
@@ -200,7 +200,7 @@ export type ClosedNoticeCard = {
   companyId: string;
   question: string;
   /** A hand-apply card keeps its steps as `handSteps`; a hand-apply to-do as `steps` (BOS-739). */
-  context: { steps?: string[]; handSteps?: string[]; check?: string; rollback?: string };
+  context: { type?: string; steps?: string[]; handSteps?: string[]; check?: string; rollback?: string };
   notice: ClosedNotice;
 };
 
@@ -432,6 +432,14 @@ export type FundingSource = {
  * with the breakdown shown under it, so the figure checks out against the plan's usage % and list price.
  */
 export type TokenBreakdown = { total: number; input: number; output: number; cacheRead: number; cacheWrite: number };
+/** The shares between companies on one subscription (DR-099, BOS-4675): the saved percentages and the lending switch. */
+export type FundingSharesView = {
+  lending: boolean;
+  total: number;
+  shares: Array<{ companyId: string; name: string; percent: number }>;
+  /** Every other company: they use what the shares leave, between them. */
+  noShare: Array<{ companyId: string; name: string }>;
+};
 export type FundingStatus = {
   source: FundingSource;
   credit: { grantMicros: number; spentMicros: number; remainingMicros: number; fractionUsed: number; cycleStart: string; cycleEnd: string } | null;
@@ -470,10 +478,39 @@ export type FundingStatus = {
    * plain words starting "No outside figure to check against"); `last` is the newest day's result with both figures.
    */
   readback?: { against: string | null; none: string | null; last: { day: string; verdict: string; words: string } | null };
+  /**
+   * A provider that reports this cycle's balance (Ollama Cloud, BOS-4260): its own figure for the plan's spending
+   * period and for Boss Man's 7-day window, read from the provider with the key the funding source holds. Null for
+   * other providers, no readable key, or no reading yet, so the card falls back to Boss Man's own estimate.
+   */
+  providerAccount?: {
+    /** What is left of the plan's included credits this period; null when unknown. */
+    remainingMicros: number | null;
+    /** The period's whole included allowance; null when unknown. */
+    allowanceMicros: number | null;
+    /** Spent of the included allowance this period (allowance − remaining); null when unknown. */
+    spentMicros: number | null;
+    periodStart: string | null;
+    periodEnd: string | null;
+    /** Remaining unexpired purchased (top-up) credits; null when not sent. */
+    purchasedMicros: number | null;
+    /** The account's own spend in the same 7 days as the card's chart; null when unknown. */
+    windowSpentMicros: number | null;
+    /** Requests the account recorded in that window; null when not sent. */
+    windowRequests: number | null;
+    /** Seconds since the figure was read from the provider. */
+    ageSeconds: number;
+  } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
-  /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 (1.x counts only the last model call; a run whose version is not known reads low too); null when every OpenCode run in the window was served by 2.x (every call counted) or no run is OpenCode. Each run is judged by the version in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
+  /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 and not counted from OpenCode's own store (1.x counts only the last model call; a run whose version is not known reads low too); null when every such run was counted from the store, served by 2.x (every call counted), or no run is OpenCode. Each run is judged by the histories in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
   incompleteSince?: string | null;
+  /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */
+  incompleteUntil?: string | null;
+  /** BOS-4508: the earliest OpenCode 1.x run in the window counted from OpenCode's own store (BOS-4505); it holds every model call except the one small title call per session, so it normally reads low by that (a failed store read falls back to the last model call). Null when none. */
+  titleCallLowSince?: string | null;
+  /** BOS-4508: the latest store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
+  titleCallLowUntil?: string | null;
   /** The zone the days are cut in: the server's own. */
   timeZone?: string;
   /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */
@@ -485,7 +522,25 @@ export type FundingStatus = {
    * parts plus `outside` are `total`. "estimated": an old reading moved forward by the runs since. "reset": the week has
    * reset since the reading. `learning`: too few readings yet to tell outside use from Boss Man's own.
    */
-  weeklyShares?: Array<{ window: string; state: "read" | "estimated" | "reset"; readAt: string; resetsAt: string | null; total: number; parts: Array<{ companyId: string | null; name: string; share: number }>; outside: number; learning: boolean }>;
+  weeklyShares?: Array<{
+    window: string;
+    state: "read" | "estimated" | "reset";
+    readAt: string;
+    resetsAt: string | null;
+    total: number;
+    parts: Array<{ companyId: string | null; name: string; share: number }>;
+    outside: number;
+    learning: boolean;
+    /** Hourly stretches of the week so far, for shareLending (BOS-4677). */
+    steps?: ShareStep[];
+    weekLeft?: number;
+    /** When the current week ends (after a reset, the next reset). */
+    weekEndsAt?: string;
+    /** Where each company stands as the hold reads it: used, kept, why and held (BOS-4676/BOS-4677). */
+    standing?: Record<string, CompanyStanding>;
+  }>;
+  /** The saved shares between companies and the lending switch (DR-099, BOS-4677); only on subscriptions. */
+  shares?: FundingSharesView | null;
   /** The last 7 days by agent and by project: plan tokens (all four kinds), pay-as-you-go spend and share of the source's total. */
   whoUsedIt?: {
     days: number;
@@ -561,6 +616,9 @@ export type RunRow = {
   outputTokens?: number | null;
   cachedReadTokens?: number | null;
   cachedWriteTokens?: number | null;
+  /** Peak anonymous resident memory over the run, in bytes (BOS-4036): agent program itself and programs it started. */
+  peakAgentMemoryBytes?: number | null;
+  peakChildrenMemoryBytes?: number | null;
   /** "subscription" or "api_credit": subscriptions show tokens, API credit shows money. */
   fundingKind?: string | null;
   /** The cost check's result (BOS-1866/3381): "skipped:no_list_price" means this run's money is not counted. */
@@ -619,6 +677,10 @@ export type Notice = {
   link: string;
   pushedAt: string | null;
   pushError: string | null;
+  /** BOS-3724: how many times Boss Man reminded the owner of this open card, on the card's own row (no separate flag). */
+  remindedCount?: number;
+  /** BOS-3724: when the card's row was last reminded; the feed orders by the later of this and createdAt. */
+  remindedAt?: string | null;
   readAt: string | null;
   createdAt: string;
 };

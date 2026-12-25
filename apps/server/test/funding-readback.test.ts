@@ -162,7 +162,8 @@ describe("the daily readback, Ollama (BOS-3545)", () => {
     // Another pass the same day calls nobody and adds nothing.
     await ctx.built.ledger.pass();
     expect(await ctx.cards()).toHaveLength(1);
-    expect(ctx.ollamaCalls()).toHaveLength(1);
+    // The Funding card's own balance call (BOS-4260), made by the status read above, is not the readback's.
+    expect(ctx.ollamaCalls().filter((c) => c.url === OLLAMA_URL)).toHaveLength(1);
   });
 
   it("a match within the tolerance raises none, and records the agreement", async () => {
