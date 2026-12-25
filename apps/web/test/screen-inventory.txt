@@ -67,6 +67,7 @@ reads:
   - /api/projects/:id/brief
   - /api/projects/:id/spend
   - /api/risk-tiers
+  - /api/secrets
 
 ## #/chat
 sections: 

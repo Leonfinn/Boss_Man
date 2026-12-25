@@ -2668,7 +2668,8 @@ export async function buildApp(opts: AppOptions) {
       provider: z.enum(FUNDING_PROVIDERS),
       monthlyGrantUsd: z.number().nonnegative().optional(),
       cycleAnchor: z.coerce.date().optional(),
-      secretId: Uuid.optional(),
+      /** The key attached to this source (an Ollama source reads its balance with it); null clears it. */
+      secretId: Uuid.nullable().optional(),
       /** Place in the owner's ordered list of Claude accounts (1 = first); null takes it out (BOS-383). */
       fallbackRank: z.number().int().min(1).max(10).nullable().optional(),
       /** Hold routine work at this share of a subscription window (BOS-227). */
@@ -2746,7 +2747,16 @@ export async function buildApp(opts: AppOptions) {
       if (clash) return reply.code(409).send({ error: "already_exists", message: `There's already a funding source called ${b.name}.` });
       const problem = fundingComboError(b.kind ?? cur.kind, b.provider ?? cur.provider);
       if (problem) return reply.code(400).send({ error: "invalid_request", message: problem });
-      const badRank = await rankProblem(b.kind ?? cur.kind, b.provider ?? cur.provider, b.fallbackRank === undefined ? cur.fallbackRank : b.fallbackRank, b.secretId ?? cur.secretId);
+      // BOS-4260: a key attached for one provider belongs to that provider, so a provider change without a new key
+      // clears it instead of sending the old provider's key to the new one.
+      const providerChanged = b.provider !== undefined && b.provider !== cur.provider;
+      const secretId = b.secretId !== undefined ? b.secretId : providerChanged ? null : undefined;
+      const badRank = await rankProblem(
+        b.kind ?? cur.kind,
+        b.provider ?? cur.provider,
+        b.fallbackRank === undefined ? cur.fallbackRank : b.fallbackRank,
+        secretId === undefined ? cur.secretId : secretId,
+      );
       if (badRank) return reply.code(400).send({ error: "invalid_request", message: badRank });
       // BOS-3379: one Google source, and it never runs past its allowance (no Google AI credits), whatever the edit.
       const google = (b.provider ?? cur.provider) === "google";
@@ -2757,7 +2767,7 @@ export async function buildApp(opts: AppOptions) {
         provider: b.provider,
         monthlyGrantMicros: b.monthlyGrantUsd != null ? usdToMicros(b.monthlyGrantUsd) : undefined,
         cycleAnchor: b.cycleAnchor,
-        secretId: b.secretId,
+        secretId,
         fallbackRank: b.fallbackRank,
         quotaHoldAt: b.quotaHoldAt,
         quotaOverage: google ? ("pause" as const) : b.quotaOverage,

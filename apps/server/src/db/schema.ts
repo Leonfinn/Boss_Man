@@ -1206,6 +1206,22 @@ export const providerQuotaReadings = pgTable(
 );
 
 /**
+ * The whole reading of a provider that reports this cycle's balance (BOS-4260, Ollama Cloud), stored with the
+ * row so every figure the card shows survives a cached read and a restart. Null figures stay null rather than
+ * becoming 0, and a real 0 stays 0.
+ */
+export type ProviderAccountReadingDetail = {
+  remainingMicros: number | null;
+  allowanceMicros: number | null;
+  spentMicros: number | null;
+  periodStart: string | null;
+  periodEnd: string | null;
+  purchasedMicros: number | null;
+  windowSpentMicros: number | null;
+  windowRequests: number | null;
+};
+
+/**
  * One read of a provider's own usage endpoint with the key from Secrets (BOS-3337), per funding source:
  * the newest row is the figure shown beside Boss Man's own count on the Funding card. The key is never
  * stored; only the provider's numbers are. Pruned after 30 days like Synthetic's readings.
@@ -1215,11 +1231,13 @@ export const providerUsageReadings = pgTable(
   {
     id: id(),
     fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
-    /** What the figure measures: "key" (one API key, all time) or "account" (whole account, all time). */
+    /** What the figure measures: "key" (one API key, all time) or "account" (whole account, all time or this cycle). */
     scope: text("scope").notNull(),
     usedMicros: bigint("used_micros", { mode: "number" }).notNull(),
     /** The key's spending limit, only when the provider reported one. */
     limitMicros: bigint("limit_micros", { mode: "number" }),
+    /** BOS-4260: the full account reading (period, purchased credit, 7-day usage) on an "account" balance row; null on older rows. */
+    detail: jsonb("detail").$type<ProviderAccountReadingDetail>(),
     /** When the reading was taken from the provider (not when it was read from this table). */
     takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
   },
