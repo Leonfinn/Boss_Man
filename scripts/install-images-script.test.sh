@@ -11,7 +11,20 @@ fail() { echo "FAIL: $*"; [ ! -f "$T/out" ] || cat "$T/out"; echo "--- fake log:
 mkdir -p "$T/bin" "$T/web"
 echo "services: {}" >"$T/web/docker-compose.images.yml"
 printf 'BOSSMAN_REGISTRY=registry.invalid/me\nBOSSMAN_SERVER_DIGEST=sha256:aaaa\n' >"$T/web/images.env"
-printf '[{"tag_name": "v0.2.0-beta.1"},\n{"tag_name": "v0.1.0"}]\n' >"$T/web/releases.json"
+# GitHub's releases feed as it really is: newest first, each entry's link before its notes, and notes that may link an older tag.
+cat >"$T/web/releases.atom" <<'FEED'
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <link type="application/atom+xml" rel="self" href="https://github.com/example/boss-man/releases.atom"/>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/example/boss-man/releases/tag/v0.2.0-beta.1"/>
+    <content type="html">Since &lt;a href=&quot;https://github.com/example/boss-man/releases/tag/v0.1.0&quot;&gt;v0.1.0&lt;/a&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/example/boss-man/releases/tag/v0.1.0"/>
+  </entry>
+</feed>
+FEED
 for f in docker-compose.images.yml images.env; do echo "sig of $f" >"$T/web/$f.sigstore.json"; done
 
 # The fake docker: every call is logged; `run --rm setup` makes a key file once and prints what the real setup prints.
@@ -32,8 +45,10 @@ case "$*" in
     if [ -n "${FAKE_PULL_FAIL:-}" ]; then echo "Error response from daemon: pull access denied for registry.invalid/me/boss-man-server, repository does not exist or may require 'docker login'" >&2; exit 1; fi
     case "$*" in *"run --rm setup"*) [ -z "${FAKE_SETUP_FAIL:-}" ] || { echo "Error response from daemon: pull access denied"; exit 1; } ;; esac
     case "$*" in *" up -d"*) exit 0 ;; esac
-    if [ -e "$FAKE_DIR/key-made" ]; then echo "Kept master.key (already there; not changed)"; echo "Kept db_password (already there; not changed)"
-    else touch "$FAKE_DIR/key-made"; echo "Created master.key"; echo "Created db_password"; fi
+    if [ -e "$FAKE_DIR/key-made" ]; then echo "Kept master.key (already there; not changed)"; echo "Kept db_password (already there; not changed)"; echo "Kept setup.code (already there; not changed)"
+    else touch "$FAKE_DIR/key-made"; echo "Created master.key"; echo "Created db_password"; echo "Created setup.code"; fi
+    echo "One-time setup code: ABCD-EFGH-JKLM-NPQR"
+    echo "Enter this code when you create the owner account. If you already have an owner account, ignore it: it no longer works."
     echo "Setup is done. Two small keys were made, and you need a copy of both:"
     echo "  (umask 077; docker run --rm -v boss-man_config:/from/config:ro tar czf - -C /from . > boss-man-keys.tgz)" ;;
   "compose version") [ -z "${NO_COMPOSE:-}" ] || exit 1 ;;
@@ -41,16 +56,17 @@ case "$*" in
 esac
 exit 0
 FAKE
-# The fake curl: a download writes the file from $T/web (a missing one fails like curl -f); an API call prints releases.json;
-# the health probe fails CURL_FAILS times first, so the wait loop must retry.
+# The fake curl: a download writes the file from $T/web (a missing one fails like curl -f); the releases feed prints releases.atom;
+# GitHub's API refuses, as it does once an address has used its 60 an hour; the health probe fails CURL_FAILS times first.
 cat >"$T/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
 echo "curl $*" >>"$FAKE_LOG"
 out="" url=""
 while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac; done
 case "$url" in
-  https://api.github.com/*) cat "$FAKE_DIR/web/releases.json" ;;
-  https://github.com/*/releases/download/*) f="${url##*/}"; [ -f "$FAKE_DIR/web/$f" ] || exit 22; cp "$FAKE_DIR/web/$f" "$out" ;;
+  https://api.github.com/*) echo "curl: (22) The requested URL returned error: 403" >&2; exit 22 ;;
+  https://github.com/*/releases.atom) [ -f "$FAKE_DIR/web/releases.atom" ] || exit 22; cat "$FAKE_DIR/web/releases.atom" ;;
+  https://github.com/*/releases/download/*) f="${url##*/}"; [ -f "$FAKE_DIR/web/$f" ] || exit 22; if [ -n "$out" ]; then cp "$FAKE_DIR/web/$f" "$out"; else cat "$FAKE_DIR/web/$f"; fi ;;
   http://*/api/health)
     prev=0; [ ! -f "$FAKE_DIR/health-calls" ] || prev=$(cat "$FAKE_DIR/health-calls")
     n=$((prev + 1)); echo "$n" >"$FAKE_DIR/health-calls"
@@ -78,9 +94,10 @@ run() { : >"$FAKE_LOG"; rm -f "$T/health-calls"; "$S" --dir "$D" "$@" >"$T/out" 
 logged() { grep -qF -- "$1" "$FAKE_LOG"; }
 said() { grep -qF -- "$1" "$T/out"; }
 
-# 1. A first run, address by flag, no cosign: nothing asked, newest release found (the first tag_name, a pre-release), files in place.
+# 1. A first run, address by flag, no cosign: nothing asked, newest release found (the feed's first, a pre-release), files in place.
 CURL_FAILS=1 run --host 192.168.1.50 --port 3200 || fail "a first run failed"
-logged "https://api.github.com/repos/example/boss-man/releases" || fail "the release list was not read"
+logged "https://github.com/example/boss-man/releases.atom" || fail "the releases feed was not read"
+logged "api.github.com" && fail "the newest release was asked of GitHub's limited API (BOS-4825)"
 logged "releases/download/v0.2.0-beta.1/docker-compose.images.yml" || fail "the newest release's compose file was not downloaded"
 logged "releases/download/v0.2.0-beta.1/images.env" || fail "the newest release's images.env was not downloaded"
 cmp -s "$T/web/docker-compose.images.yml" "$D/docker-compose.images.yml" || fail "compose file differs from the release's"
@@ -91,6 +108,8 @@ logged "docker compose --env-file images.env -f docker-compose.images.yml up -d"
 logged "curl -fsS http://192.168.1.50:3200/api/health" || fail "health not probed on the host and port"
 [ "$(grep -c 'api/health' "$FAKE_LOG")" -ge 2 ] || fail "the wait loop did not retry"
 said "http://192.168.1.50:3200" || fail "the final message lacks the address"
+said "One-time setup code: ABCD-EFGH-JKLM-NPQR" || fail "the final message lacks the one-time setup code"
+said "WARNING:" && fail "a private RFC 1918 address triggered the public-host warning"
 said "did not check the signatures: cosign is not installed" || fail "a missing cosign was not said"
 said "boss-man-keys.tgz" || fail "the key copy command was not shown after the keys were made"
 logged "cosign" && fail "cosign called when it is not installed"
@@ -107,7 +126,7 @@ said "images.env" || fail "the second run did not name images.env"
 said "master.key" || fail "the second run did not name the kept keys"
 said "ignoring --host and --port" || fail "the second run did not say it ignored the flags"
 logged "releases/download" && fail "the second run downloaded something"
-logged "api.github.com" && fail "the second run asked GitHub for a release"
+logged "releases.atom" && fail "the second run asked GitHub for a release"
 logged "up -d" || fail "the second run did not start the stack"
 logged "curl -fsS http://192.168.1.50:3200/api/health" || fail "the second run probed the wrong address"
 said "Setup is done" && fail "the second run showed the key-copy text again as if keys were new"
@@ -125,7 +144,7 @@ for f in docker-compose.images.yml images.env; do
 done
 logged "--certificate-identity https://github.com/example/boss-man/.github/workflows/release.yml@refs/heads/main" || fail "cosign was not given the release workflow's identity"
 logged "releases/download/v0.1.0/images.env" || fail "--version did not pick that release"
-logged "api.github.com" && fail "--version still asked GitHub for the newest"
+logged "releases.atom" && fail "--version still asked GitHub for the newest"
 grep -qxF "BOSSMAN_BIND=0.0.0.0" "$D/images.env" || fail "0.0.0.0 not written"
 logged "curl -fsS http://127.0.0.1:3100/api/health" || fail "0.0.0.0 not probed on loopback, port 3100"
 said "checked the signatures" || fail "the signature check was not reported"
@@ -190,9 +209,10 @@ if run --yes; then fail "passed with a release that has no images.env"; fi
 said "could not download" || fail "no message for a missing release file"
 [ -z "$(find "$D" -mindepth 1 -maxdepth 1 | head -n 1)" ] || fail "files left after a failed download: $(ls -A "$D")"
 mv "$T/web/images.env.off" "$T/web/images.env"
-mv "$T/web/releases.json" "$T/web/releases.json.off"
-if run --yes; then fail "passed when GitHub gave no release list"; fi
-mv "$T/web/releases.json.off" "$T/web/releases.json"
+mv "$T/web/releases.atom" "$T/web/releases.atom.off"
+if run --yes; then fail "passed when GitHub gave no release feed"; fi
+said "Wait a few minutes and run this again, or pick one with --version." || fail "an unanswered release feed was not said in plain words"
+mv "$T/web/releases.atom.off" "$T/web/releases.atom"
 
 # 6b. The keys step fails: the message says what to check and which guide section helps, by its title and not by a file name.
 rm -rf "$D"
@@ -237,9 +257,89 @@ grep -q 'scripts/release-publish.sh public' "$rel" || fail "release.yml does not
 grep -q "pattern 'install-images.sh\*'" "$repo_root/.github/workflows/install-test.yml" || fail "install-test.yml does not download the release's install-images.sh"
 # The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
 for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
-  grep -qF '/install-images.sh" | bash' "$repo_root/$g" || fail "$g does not show the one pasted command"
-  # BOS-4137: "?per_page=1" so the list is one release long, and grep reads all of it (no -m1) so it cannot cut curl off ("curl: (23)").
-  grep -qF "curl -fsS \"https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1\" | grep '\"tag_name\"' | cut -d '\"' -f 4 | head -n 1)" "$repo_root/$g" || fail "$g's command does not find the newest release first"
+  # shellcheck disable=SC2016 # the text searched for holds a literal $V
+  grep -qF '/install-images.sh" | bash -s -- --version "$V"' "$repo_root/$g" || fail "$g does not show the one pasted command"
+  # BOS-4137: grep reads the whole answer (no -m1) so it cannot cut curl off ("curl: (23)").
+  grep -qF "V=\$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n \"\$V\" ]; then" "$repo_root/$g" || fail "$g's command does not find the newest release first"
+done
+# BOS-4825: each pasted command, run exactly as written while the API refuses, installs the newest release; when no release can be
+# found it downloads nothing, starts nothing, says so and ends with an error.
+cp "$S" "$T/web/install-images.sh"
+printf '#!/usr/bin/env bash\necho "192.168.7.9 172.17.0.1"\n' >"$T/bin/hostname"; chmod +x "$T/bin/hostname"
+echo "" >"$T/answer"
+paste() { : >"$FAKE_LOG"; rm -rf "$T/paste" "${T:?}/home" "$T/key-made" "$T/health-calls"; mkdir -p "$T/paste" "$T/home"; (cd "$T/paste" && BOSSMAN_INSTALL_TTY="${PASTE_TTY:-$T/answer}" bash -o pipefail -c "$1") >"$T/out" 2>&1 </dev/null; }
+nothing_downloaded() {
+  said "Nothing was downloaded: the newest Boss Man release could not be found." || fail "a release that could not be found was not said in plain words: $1"
+  logged "releases/download" && fail "something was downloaded with no release found: $1"
+  grep -q '^docker ' "$FAKE_LOG" && fail "Docker ran with no release found: $1"
+  [ -z "$(find "$T/home" "$T/paste" -mindepth 1 | head -n 1)" ] || fail "something was written with no release found: $1"
+}
+commands=0
+for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
+  while IFS= read -r cmd; do
+    commands=$((commands + 1))
+    paste "$cmd" || fail "$g: the pasted command failed: $cmd"
+    said "Boss Man is running" || fail "$g: the pasted command did not finish the install: $cmd"
+    logged "releases/download/v0.2.0-beta.1/images.env" || fail "$g: the pasted command did not install the newest release"
+    logged "api.github.com" && fail "$g: the pasted command asked GitHub's limited API"
+    [ "$(grep -c 'releases\.atom' "$FAKE_LOG")" = 1 ] || fail "$g: the release was looked up again after the command had found it"
+    mv "$T/web/releases.atom" "$T/web/releases.atom.off"
+    if paste "$cmd"; then fail "$g: the pasted command ended well with no release found"; fi
+    nothing_downloaded "$cmd"
+    echo "<html>no releases here</html>" >"$T/web/releases.atom"
+    if paste "$cmd"; then fail "$g: the pasted command ended well with a feed that names no release"; fi
+    nothing_downloaded "$cmd"
+    mv "$T/web/releases.atom.off" "$T/web/releases.atom"
+  done < <(grep '^V=.*/install-images\.sh"' "$repo_root/$g")
+done
+[ "$commands" = 5 ] || fail "expected the 5 pasted commands (2 on the website, 3 in docs/35), ran $commands"
+# BOS-4825: with no terminal, what the refusal says to type, typed into the pasted command where it says, is accepted.
+follow() { # follow <command> <placeholder> <value>: sets $followed
+  local option anchor
+  option="$(sed -n "s/.*type '\([^']*\)' right after '.*/\1/p" "$T/out")"
+  anchor="$(sed -n "s/.*' right after '\([^']*\)'.*/\1/p" "$T/out")"
+  if [ -z "$option" ] || [ -z "$anchor" ]; then fail "the refusal does not say what to type and where"; fi
+  [[ $1 == *"$anchor"* ]] || fail "the pasted command has no '$anchor' to type after"
+  option=${option//"$2"/$3}
+  followed=${1/"$anchor"/$anchor $option}
+}
+one="$(grep -m1 '^V=.*/install-images\.sh"' "$repo_root/apps/site/src/guides/_shared/install/one-command.md")"
+if PASTE_TTY="$T/no-such-terminal" paste "$one"; then fail "the pasted command went on with no address and no terminal"; fi
+follow "$one" "<address>" 192.168.7.9
+PASTE_TTY="$T/no-such-terminal" paste "$followed" || fail "the address advice, followed, was not accepted: $followed"
+said "http://192.168.7.9:3100" || fail "the address typed as advised was not used"
+mkdir -p "$T/pools/tank"
+tpaste() { BOSSMAN_INSTALL_HOST=truenas BOSSMAN_INSTALL_POOLS="$T/pools" PASTE_TTY="$T/no-such-terminal" paste "$1"; }
+if tpaste "$one"; then fail "TrueNAS: the pasted command went on with no folder and no terminal"; fi
+follow "$one" "/mnt/<your pool>" "$T/pools/tank"
+if tpaste "$followed"; then fail "TrueNAS: the pasted command went on with no address and no terminal"; fi
+follow "$followed" "<address>" 192.168.7.9
+tpaste "$followed" || fail "TrueNAS: the folder and address advice, followed, was not accepted: $followed"
+[ -s "$T/pools/tank/boss-man/images.env" ] || fail "TrueNAS: the folder typed as advised was not used"
+# The by-hand lines that fetch the two files hold to the same rule.
+for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/get-the-files.md; do
+  # shellcheck disable=SC2016 # the sed pattern holds a literal $(
+  by_hand="$(sed -n '/^V=\$(curl .*cut -d \/ -f 3)$/,/^fi$/p' "$repo_root/$g")"
+  [ -n "$by_hand" ] || fail "$g shows no by-hand download lines this test can read"
+  paste "$by_hand" || fail "$g: the by-hand lines failed"
+  logged "releases/download/v0.2.0-beta.1/images.env" || fail "$g: the by-hand lines did not fetch the newest release"
+  mv "$T/web/releases.atom" "$T/web/releases.atom.off"
+  paste "$by_hand" || fail "$g: the by-hand lines ended the reader's shell with an error"
+  nothing_downloaded "$g by hand"
+  mv "$T/web/releases.atom.off" "$T/web/releases.atom"
+done
+rm -f "$T/bin/hostname" "$T/web/install-images.sh"; rm -rf "$T/paste" "${T:?}/home"
+# BOS-4825: no pasted command asks GitHub's limited API, and each release lookup a guide shows, run as written against the feed above
+# (the API refusing), names the newest release.
+for g in docs/15-penpot.md docs/31-phone-notifications.md docs/33-public-portal-cloudflare.md docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md apps/site/src/guides/_shared/install/get-the-files.md; do
+  if grep -q 'api\.github\.com' "$repo_root/$g"; then fail "$g asks GitHub's limited API, which answers one address only 60 times an hour"; fi
+  found=0
+  while IFS= read -r lookup; do
+    found=$((found + 1))
+    got="$(bash -o pipefail -c "echo \"$lookup\"" 2>&1)" || fail "$g: the release lookup failed: $got"
+    [ "$got" = v0.2.0-beta.1 ] || fail "$g: the release lookup gave '$got', not the newest release"
+  done < <(grep -o "\$(curl -fsSL [^ ]*releases\.atom[^ ]* | grep -o '[^']*' | head -n 1 | cut -d / -f 3)" "$repo_root/$g")
+  [ "$found" -ge 1 ] || fail "$g shows no release lookup this test can read"
 done
 for p in install-on-linux install-on-proxmox; do
   grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/$p.md" || fail "$p.md does not lead with the one command"
@@ -256,7 +356,7 @@ grep -q 'Not yet confirmed on a real TrueNAS' "$tn" || fail "the TrueNAS guide d
 if grep -q 'install-images.sh" | bash' "$tn"; then fail "the TrueNAS guide shows the unproven one command"; fi
 grep -q '^#### Preview: the one command' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not label the TrueNAS one command as a preview"
 # shellcheck disable=SC2016 # the text searched for holds a literal $PWD
-grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
+grep -qF '/install-images.sh" | bash -s -- --version "$V" --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
 # BOS-4137: a placeholder in a command line pastes as a shell redirect ("syntax error near unexpected token newline"), so no guide or doc
 # shows the install command with one, and no TrueNAS guide block asks the reader to paste `cd <your pool>`.
 for g in docs/35-install-from-images.md docs/00-first-time-install.md apps/site/src/guides/install-on-truenas.md apps/site/src/guides/install-on-linux.md apps/site/src/guides/install-on-proxmox.md apps/site/src/guides/_shared/install/one-command.md; do
@@ -425,4 +525,47 @@ said "Apps → Configuration → Choose Pool" || fail "TrueNAS: no hint for Dock
 "$S" --help | grep -q 'TrueNAS' || fail "--help does not mention TrueNAS"
 # --help works with nothing installed and prints the options.
 "$S" --help | grep -q -- '--host' || fail "--help does not list --host"
+
+# 13. Public --host warning (BOS-4208): warn on public IPv4 or 0.0.0.0 with public hostname -I; silent on private, loopback, link-local, Tailscale.
+rm -rf "$D" "$T/key-made"
+run --host 203.0.113.10 || fail "a run with a public IPv4 failed"
+said "WARNING: 203.0.113.10 resolves to a public internet address (203.0.113.10)." || fail "no public-address warning for 203.0.113.10"
+said "plain HTTP on the internet" || fail "public-address warning does not explain plain HTTP risk"
+said "One-time setup code: ABCD-EFGH-JKLM-NPQR" || fail "public-host run did not print the setup code"
+for priv in 127.0.0.1 10.0.0.5 172.16.0.5 192.168.10.20 169.254.1.2 100.64.1.2 100.100.100.100; do
+  rm -rf "$D" "$T/key-made"
+  run --host "$priv" || fail "a run with private/Tailscale address $priv failed"
+  said "WARNING:" && fail "private/Tailscale address $priv triggered the public-host warning"
+done
+# 0.0.0.0 inspects hostname -I: warn when a public address is present, stay silent when only private addresses are present.
+cat >"$T/bin/hostname" <<'FAKE'
+#!/usr/bin/env bash
+echo "${FAKE_HOST_IPS:-192.168.1.20 172.17.0.1}"
+FAKE
+chmod +x "$T/bin/hostname"
+rm -rf "$D" "$T/key-made"
+FAKE_HOST_IPS="198.51.100.5 172.17.0.1" run --host 0.0.0.0 || fail "0.0.0.0 with public IP failed"
+said "WARNING: 0.0.0.0 resolves to a public internet address (198.51.100.5)." || fail "0.0.0.0 with public IP did not warn"
+rm -rf "$D" "$T/key-made"
+FAKE_HOST_IPS="192.168.1.20 172.17.0.1" run --host 0.0.0.0 || fail "0.0.0.0 with private IPs failed"
+said "WARNING:" && fail "0.0.0.0 with only private IPs triggered the public-host warning"
+rm -f "$T/bin/hostname"
+# A host name is looked up: a public answer warns, a private one does not.
+cat >"$T/bin/getent" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *public.example.com) echo "203.0.113.20 STREAM public.example.com" ;;
+  *home.example.com) echo "192.168.1.30 STREAM home.example.com" ;;
+  *) exit 2 ;;
+esac
+FAKE
+chmod +x "$T/bin/getent"
+rm -rf "$D" "$T/key-made"
+run --host public.example.com || fail "a host name with a public address failed"
+said "WARNING: public.example.com resolves to a public internet address (203.0.113.20)." || fail "a host name with a public address did not warn"
+rm -rf "$D" "$T/key-made"
+run --host home.example.com || fail "a host name with a private address failed"
+said "WARNING:" && fail "a host name with a private address triggered the public-host warning"
+rm -f "$T/bin/getent"
+
 echo "install-images-script.test.sh: ok"

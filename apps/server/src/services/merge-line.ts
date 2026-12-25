@@ -91,6 +91,8 @@ export type MergeLineEvent =
   /** BOS-4217: `why`/`whyText` say why a "train" wait for a place is happening (see SeatWaitWhy). */
   | { event: "hold_started"; hold: HoldReason; note?: string; why?: SeatWaitWhy; whyText?: string; carried?: Array<{ ticketId: string; title: string }>; decisionId?: string | null }
   | { event: "hold_ended"; hold: HoldReason; since: string; heldMs: number }
+  /** BOS-4157: CEO (or owner) let one held ticket past a release-window hold by hand, with who did it and why. */
+  | { event: "hold_overridden"; hold: HoldReason; by: string; note: string }
   | { event: "merged"; commit: string | null }
   /** BOS-1461: a merge attempt that did not land, with why (`reason`) and the check job it was about, when there is one. */
   | { event: "attempt_failed"; reason: FailReason; jobId?: string; note?: string }
@@ -210,6 +212,7 @@ const SUMMARY: { [K in MergeLineEvent["event"]]: (e: Extract<MergeLineEvent, { e
       ? `Merge line: waiting behind another ticket's landing turn${e.note ? `: ${e.note}` : ""}`
       : `Merge line: held (${e.hold})${e.why ? ` [${e.why}${e.whyText ? `: ${e.whyText}` : ""}]` : ""}${e.note ? `: ${e.note}` : ""}`,
   hold_ended: (e) => `Merge line: hold (${e.hold}) ended after ${Math.round(e.heldMs / 60_000)} min`,
+  hold_overridden: (e) => `Merge line: hold (${e.hold}) overridden by ${e.by}: ${e.note}`,
   merged: (e) => `Merge line: merged${e.commit ? ` as ${e.commit.slice(0, 12)}` : ""}`,
   attempt_failed: (e) => `Merge line: merge attempt failed (${e.reason})${e.note ? `: ${e.note}` : ""}`,
   train_clash: (e) => {

@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Antigravity, type AgyReading } from "../src/antigravity.js";
 import type { AgyPin } from "../src/agy-pin.js";
+import type { AgyVerdict } from "../src/agy-server-check.js";
 import { antigravityServers } from "../src/session-manager.js";
 import { agyInMode } from "./agy-modes.js";
 
@@ -248,7 +249,7 @@ describe("the usage reading", () => {
 
 // BOS-4616: no agy with the owner's sign-in starts until this program file was seen to keep other programs out of its local server.
 describe("the check of agy's local server before every start", () => {
-  const checks = () => logs.filter((l) => l.includes("local server check"));
+  const checks = () => logs.filter((l) => /^agy \S+ check: /.test(l));
   const lines = (a: Antigravity) => report(a).split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
   const signedIn = (a: Antigravity) => {
     mkdirSync(a.store(), { recursive: true });
@@ -309,6 +310,59 @@ describe("the check of agy's local server before every start", () => {
     expect(await a.blocked("x")).toBeNull();
     expect(checks()).toHaveLength(2);
   });
+
+  // BOS-4549: the canary's answer about commands and file tools (agy-canary.ts) counts as much as the local server's.
+  describe("with the made-up runs that follow it", () => {
+    /** An Antigravity whose made-up runs answer `verdicts` in turn, and the programs they were asked about. */
+    const withRuns = (mode: Parameters<typeof agyInMode>[1], ...verdicts: AgyVerdict[]) => {
+      const asked: string[] = [];
+      const binOverride = agyInMode(dir, mode);
+      return { asked, binOverride, a: make({ binOverride, commandCheck: async (bin) => (asked.push(bin), verdicts.shift() ?? { state: "unknown", reason: "asked too often" }) }) };
+    };
+
+    it("starts agy after both passed, and remembers it for that program file", async () => {
+      const { a, asked, binOverride } = withRuns("enforces", { state: "enforced" });
+      expect(await a.blocked("x")).toBeNull();
+      expect(await a.blocked("x")).toBeNull();
+      expect(asked).toEqual([binOverride]);
+    });
+
+    it("stops everything on a leak, for good, and starts no agy with the owner's sign-in", async () => {
+      const { a, asked } = withRuns("enforces", { state: "open" });
+      signedIn(a);
+      expect(await a.blocked("This Google run didn't start")).toMatch(/^This Google run didn't start because .* no longer keeps other programs on this machine away/);
+      expect(await a.read()).toMatchObject({ signedIn: "unknown", stopped: { sure: true } });
+      expect(lines(a)).toEqual([]);
+      expect(asked).toHaveLength(1);
+    });
+
+    it("asks a second time when it couldn't tell, then stops this start only", async () => {
+      const unsure: AgyVerdict = { state: "unknown", reason: "its test run took too long" };
+      const { a, asked } = withRuns("enforces", unsure, unsure, unsure, { state: "enforced" });
+      expect(await a.blocked("This Google run didn't start")).toMatch(/^This Google run didn't start because Boss Man couldn't confirm that .*its test run took too long.*It is checked again within 10 minutes/);
+      expect(asked).toHaveLength(2);
+      expect(await a.blocked("x")).toBeNull();
+      expect(asked).toHaveLength(4);
+    });
+
+    it("isn't asked about an agy whose local server is open already", async () => {
+      const { a, asked } = withRuns("ignores", { state: "enforced" });
+      expect(await a.blocked("x")).toMatch(/no longer keeps/);
+      expect(asked).toEqual([]);
+    });
+
+    it("a check that breaks stops the start", async () => {
+      const a = make({ binOverride: agyInMode(dir, "enforces"), commandCheck: () => Promise.reject(new Error("no room")) });
+      expect(await a.blocked("x")).toMatch(/couldn't confirm/);
+    });
+
+    it("the runner itself asks for them", () => {
+      // main.ts starts the daemon, so no test runs it. Without this setting no Google run would be checked, and nothing would say so.
+      const main = readFileSync(path.join(import.meta.dirname, "..", "src", "main.ts"), "utf8");
+      const wiring = main.slice(main.indexOf("new Antigravity({"), main.indexOf("antigravity.clearRunDirs()"));
+      expect(wiring).toContain("commandCheck: (bin) => agyCommandCheck(bin, { fence: sandbox.level,");
+    });
+  });
 });
 
 // BOS-4616: a runner update that pins another agy must not leave Google agents waiting for someone to press Sign in.
@@ -348,7 +402,7 @@ describe("a runner update that pins another agy", () => {
     expect(readings.at(-1)).toMatchObject({ signedIn: true, version: "9.9.9" });
     expect(readings.at(-1)!.stopped).toBeUndefined();
     expect(downloads).toHaveLength(1);
-    expect(logs.join("\n")).toMatch(/agy 9\.9\.9 local server check: enforced/);
+    expect(logs.join("\n")).toMatch(/agy 9\.9\.9 check: enforced/);
     expect(readFileSync(path.join(dir, "antigravity", "bin", "9.9.8", "agy"), "utf8")).toBe("the old agy"); // a switch back needs it
   });
 
@@ -417,12 +471,16 @@ describe("a Google run's agy folder", () => {
     expect(JSON.parse(readFileSync(cfg, "utf8"))).toEqual({ mcpServers: { bossman: { serverUrl: "http://server.example:3100/mcp", headers: { Authorization: "Bearer run-token" }, disabled: false } } });
     const own = path.join(runDir, "gemini", "antigravity-cli");
     expect(lstatSync(own).isDirectory()).toBe(true);
-    expect(readdirSync(own)).toEqual(["signed-in"]);
+    expect(readdirSync(own).sort()).toEqual(["brain", "signed-in"]);
+    expect(readdirSync(path.join(own, "brain"))).toEqual([]); // agy's notes for this run, the one part its commands may use (BOS-4549)
     expect(readFileSync(path.join(own, "signed-in"), "utf8")).toBe("sign-in");
     expect(statSync(path.join(own, "signed-in")).mode & 0o777).toBe(0o600);
-    // The run's token never lands in the shared sign-in folder.
+    // A runner that starts again leaves no run's folder, no commands folder and no made-up run behind; agy and its sign-in stay.
+    const leftovers = [runDir, a.commandsDir(path.basename(runDir)), path.join(dir, "antigravity", "check", "canary-x")];
+    for (const d of leftovers) mkdirSync(d, { recursive: true });
     a.clearRunDirs();
-    expect(existsSync(runDir)).toBe(false);
+    expect(leftovers.filter((d) => existsSync(d))).toEqual([]);
+    expect(existsSync(path.join(a.store(), "signed-in"))).toBe(true);
   });
 
   it("refuses to set up a run before agy is installed", () => {

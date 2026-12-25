@@ -35,11 +35,11 @@ describe("buildCsv", () => {
 });
 
 describe("runsToCsv", () => {
-  it("writes ISO times, a numeric cost and the failure reason, with a ticket title containing a comma quoted", () => {
-    const csv = runsToCsv([run({ ticketId: "t1", ticket: "Fix a, b", outcome: "error: boom" })], companies);
+  it("writes ISO times, a numeric cost, peak memory and the failure reason, with a ticket title containing a comma quoted", () => {
+    const csv = runsToCsv([run({ ticketId: "t1", ticket: "Fix a, b", outcome: "error: boom", peakAgentMemoryBytes: 512 * 1024 ** 2, peakChildrenMemoryBytes: 256 * 1024 ** 2 })], companies);
     const [head, line] = csv.split("\r\n");
-    expect(head).toBe("ended,company,agent,what_for,woken_by,model,paid_from,result,cost_usd,input_tokens,output_tokens");
-    expect(line).toBe('2026-11-08T12:00:00.000Z,App Co,Engineer,"Fix a, b",,default,none,Failed: boom,1.2345,,');
+    expect(head).toBe("ended,company,agent,what_for,woken_by,model,paid_from,result,cost_usd,input_tokens,output_tokens,peak_agent_memory_mb,peak_children_memory_mb");
+    expect(line).toBe('2026-11-08T12:00:00.000Z,App Co,Engineer,"Fix a, b",,default,none,Failed: boom,1.2345,,,512.0,256.0');
   });
 });
 
