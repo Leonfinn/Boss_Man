@@ -374,7 +374,7 @@ describe("the merge/ticket events keep the table up to date", () => {
   it("BOS-3632: a status set by hand holds across the sweep until a delivery ticket is added or changes state after it", async () => {
     await serverRuns(NEW);
     const f = await ctx.feature({ status: "planned" });
-    const doneAt = new Date("2026-10-01T00:00:00Z");
+    const doneAt = new Date(Date.now() - 60 * 60_000);
     const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, doneAt);
     await ctx.db.update(tickets).set({ createdAt: doneAt, stateChangedAt: doneAt }).where(eq(tickets.id, t.id));
     // The sweep releases a feature that was merely left behind, with its one note.
@@ -399,7 +399,7 @@ describe("the merge/ticket events keep the table up to date", () => {
 
   it("BOS-3632: a feature set to Planned by hand stays Planned while its delivery ticket is blocked, until the ticket changes state", async () => {
     const f = await ctx.feature({ status: "in_progress" });
-    const old = new Date("2026-10-01T00:00:00Z");
+    const old = new Date(Date.now() - 60 * 60_000);
     const t = await ctx.ticket({ featureId: f.id, systemState: "blocked" });
     await ctx.db.update(tickets).set({ createdAt: old, stateChangedAt: old }).where(eq(tickets.id, t.id));
     await ctx.req("PATCH", `/api/features/${f.id}`, { status: "planned" });
@@ -407,6 +407,48 @@ describe("the merge/ticket events keep the table up to date", () => {
     expect((await ctx.feat(f.id)).status).toBe("planned");
     // Once the ticket changes state after the hand change, the rule works again.
     await ctx.req("PATCH", `/api/tickets/${t.id}`, { state: "review" });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+  });
+
+  it("BOS-3632: a ticket going live lifts a hand-set hold, so a finished feature is still released", async () => {
+    await serverRuns(OLD);
+    const f = await ctx.feature({ status: "planned" });
+    const oldAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: "server", noCode: false }, oldAt);
+    await ctx.db.update(tickets).set({ createdAt: oldAt, stateChangedAt: oldAt }).where(eq(tickets.id, t.id));
+    // Someone sets the feature In progress by hand after the ticket's last change; the hold keeps it In progress.
+    expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json().status).toBe("in_progress");
+    expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+    // The merge goes live: the go-live is after the hand change, so the hold lifts and the rule releases the feature.
+    await new Promise((r) => setTimeout(r, 5));
+    await serverRuns(NEW);
+    await server.built.review.releaseGoLiveWaiters(ctx.co.company.id);
+    expect((await ctx.row(t.id)).liveAt).not.toBeNull();
+    expect((await ctx.feat(f.id)).status).toBe("released");
+  });
+
+  it("BOS-3632: linking an existing ticket lifts a hand-set hold", async () => {
+    const f = await ctx.feature({ status: "in_progress" });
+    const oldAt = new Date(Date.now() - 2 * 60 * 60_000);
+    const t = await ctx.ticket({ systemState: "review" }, oldAt);
+    await ctx.db.update(tickets).set({ createdAt: oldAt, stateChangedAt: oldAt }).where(eq(tickets.id, t.id));
+    expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "planned" })).json().status).toBe("planned");
+    expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+    // Linking an existing ticket changes neither its createdAt nor stateChangedAt: the link itself lifts the hold.
+    await ctx.req("PATCH", `/api/tickets/${t.id}`, { featureId: f.id });
+    expect((await ctx.feat(f.id)).statusSetAt).toBeNull();
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+  });
+
+  it("BOS-3632: Create task on an idea feature moves it to Planned without a hand-set hold", async () => {
+    const f = await ctx.feature({ status: "idea" });
+    const res = await ctx.req("POST", `/api/features/${f.id}/tickets`, { projectId: ctx.project.id });
+    expect(res.statusCode).toBe(201);
+    const t = res.json();
+    expect((await ctx.feat(f.id)).status).toBe("planned");
+    expect((await ctx.feat(f.id)).statusSetAt).toBeNull();
+    // The rule still moves it when its ticket starts, so nothing holds it.
+    await ctx.req("PATCH", `/api/tickets/${t.id}`, { state: "in_progress" });
     expect((await ctx.feat(f.id)).status).toBe("in_progress");
   });
 

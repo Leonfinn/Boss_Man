@@ -397,7 +397,7 @@ export function feedbackService(
       if (f!.status === "released") await scheduleGoalCheck(db, f!, now());
       return f!;
     },
-    async updateFeature(id: string, patch: FeaturePatch, companyId?: string) {
+    async updateFeature(id: string, patch: FeaturePatch, companyId?: string, opts?: { byHand?: boolean }) {
       const f = await feature(id, companyId);
       await checkLinks(f.companyId, patch, id);
       const publicSummary = patch.publicSummary !== undefined ? patch.publicSummary?.trim() || null : f.publicSummary;
@@ -408,8 +408,9 @@ export function feedbackService(
       const portalVisible = patch.keepOffPortal ? false : patch.portalVisible;
       // The reason travels with the mark: set it when the mark goes on, clear it when the mark comes off.
       const keepOffReason = patch.keepOffPortal === true ? (patch.keepOffReason?.trim().slice(0, 500) || f.keepOffReason) : patch.keepOffPortal === false ? null : undefined;
-      // BOS-3632: a status set by hand holds until a delivery ticket is added or changes state after it.
-      const statusByHand = patch.status !== undefined && patch.status !== f.status;
+      // BOS-3632: a status set by hand holds until a delivery ticket is added, changes state or goes live after it.
+      // An automatic move (e.g. "Create task" taking an idea to Planned) is not a hand change and does not hold.
+      const statusByHand = opts?.byHand !== false && patch.status !== undefined && patch.status !== f.status;
       const [u] = await db
         .update(features)
         .set({
@@ -802,9 +803,18 @@ export function feedbackService(
         open = true;
         if (t.systemState === "in_progress" || t.systemState === "review" || t.systemState === "blocked") started = true;
       }
-      // BOS-3632: a status set by hand holds until a delivery ticket is added or changes state after it. The sweep
-      // runs every pass, so without this it would undo a manual reopen or a move to Planned within a minute.
-      const heldByHand = !!f.statusSetAt && !delivery.some((t) => t.createdAt > f.statusSetAt! || t.stateChangedAt > f.statusSetAt!);
+      // BOS-3632: a status set by hand holds until a delivery ticket is added, linked, changes state or goes live
+      // after it. The sweep runs every pass, so without this it would undo a manual reopen or a move to Planned
+      // within a minute; go-live and linking lift the hold so a finished, live feature is still released.
+      const heldByHand =
+        !!f.statusSetAt &&
+        !delivery.some(
+          (t) =>
+            t.createdAt > f.statusSetAt! ||
+            t.stateChangedAt > f.statusSetAt! ||
+            (t.liveAt != null && t.liveAt > f.statusSetAt!) ||
+            (t.liveMarkedAt != null && t.liveMarkedAt > f.statusSetAt!),
+        );
       const next: FeatureStatus | null = heldByHand
         ? null
         : released

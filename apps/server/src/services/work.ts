@@ -793,6 +793,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // BOS-2682: joining a released (baselined) feature is only for an exception, and the reason is kept on the ticket.
       if (featureExceptionReason && featureId) await record(db, { companyId: p.companyId, ticketId: t!.id, agentId: input.createdByAgentId ?? null, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, featureId)))[0]?.title ?? featureId}" as an exception: ${featureExceptionReason}`, at: now() });
       if (parent) await this.waitOnSubtask(parent, t!.id, input.createdByAgentId ?? null);
+      // BOS-3632: a delivery ticket added to the feature lifts a hand-set status hold.
+      if (featureId && !parent) await db.update(features).set({ statusSetAt: null }).where(and(eq(features.id, featureId), isNotNull(features.statusSetAt)));
       if (featureId) await hooks.onFeature?.(featureId);
       if (t!.assigneeAgentId && t!.systemState !== "done") await hooks.onAssigned?.(t!);
       return t!;
@@ -1042,6 +1044,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // One instant for the whole write (BOS-1343): the note's time and the activity time come from one read,
       // so a fresh note never reads as stale because the clock ticked between the two.
       const at = now();
+      // BOS-3632: linking an existing delivery ticket to a feature lifts a hand-set status hold.
+      const nextParentId = newParent !== undefined ? newParent : t.parentTicketId;
+      const linkedFeature = fields.featureId !== undefined && fields.featureId !== t.featureId ? fields.featureId : null;
+      if (linkedFeature && !nextParentId) await db.update(features).set({ statusSetAt: null }).where(and(eq(features.id, linkedFeature), isNotNull(features.statusSetAt)));
       const { ticket: updated } = await moveTicket(db, ticketId, target, {
         by: patch.byAgentId,
         expectedVersion: expected,

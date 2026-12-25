@@ -2254,8 +2254,8 @@ export const features = pgTable(
     releasedAt: timestamp("released_at", { withTimezone: true }),
     /**
      * BOS-3632: when someone set this feature's status by hand (updateFeature). Automatic syncing waits until a
-     * delivery ticket is added or changes state after this, so a manual reopen or move to Planned is not undone by
-     * the minute sweep.
+     * delivery ticket is added, linked, goes live or changes state after this, so a manual reopen or move to Planned
+     * is not undone by the minute sweep while a finished, live feature still gets released.
      */
     statusSetAt: timestamp("status_set_at", { withTimezone: true }),
     /**

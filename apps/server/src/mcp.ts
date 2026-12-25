@@ -18,7 +18,7 @@ import { mirrorLaterReply, noteResultReported } from "./services/owner-result.js
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { boardWatchEnd, goLiveWaitWords, type GoLiveWait, FEATURE_STATUSES, HORIZONS, IMPORTANCE, planFirstByDefault, portalVerdict, RISK_TIERS, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, stateNoteLine, untrusted, UNTRUSTED_NOTE, isTaskSize, SIZE_SCALE, type TaskSize } from "@boss-man/shared";
+import { boardWatchEnd, goLiveWaitWords, type GoLiveWait, FEATURE_STATUSES, HORIZONS, IMPORTANCE, featureHorizon, planFirstByDefault, portalVerdict, RISK_TIERS, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, stateNoteLine, untrusted, UNTRUSTED_NOTE, isTaskSize, SIZE_SCALE, type TaskSize } from "@boss-man/shared";
 import { hashToken } from "./auth.js";
 import type { Db } from "./db/client.js";
 import { agents, companies, costEvents, decisions as decisionsTable, engagements as engagementsTable, features, keyResults, milestones, objectives, projects, runs as runsTable, runTokens, ticketDependencies, ticketImages, tickets, wakes, workflowColumns } from "./db/schema.js";
@@ -1234,7 +1234,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         if (input.action === "features") {
           const all = await feedback.scored(scope.companyId);
           const { page, range } = pageFeatures(all.features, input.q, input.offset, input.status);
-          const list = page.map((f) => ({ id: f.id, title: f.title, status: f.status, parentId: f.parentId, objectiveId: f.objectiveId, milestoneId: f.milestoneId, rank: f.rank, horizon: f.horizon, demand: f.demand, people: f.customerCount, effort: f.effort, scores: Object.fromEntries(all.drivers.map((d) => [d.name, f.driverScores[d.id] ?? null])), value: f.value, priority: f.priority, portalVisible: f.portalVisible, keepOffPortal: f.keepOffPortal, hasPublicSummary: !!f.publicSummary?.trim(), tickets: input.tickets === "count" ? { total: f.tickets.total, done: f.tickets.done } : f.tickets }));
+          const list = page.map((f) => ({ id: f.id, title: f.title, status: f.status, parentId: f.parentId, objectiveId: f.objectiveId, milestoneId: f.milestoneId, rank: f.rank, horizon: f.horizon, column: featureHorizon(f), demand: f.demand, people: f.customerCount, effort: f.effort, scores: Object.fromEntries(all.drivers.map((d) => [d.name, f.driverScores[d.id] ?? null])), value: f.value, priority: f.priority, portalVisible: f.portalVisible, keepOffPortal: f.keepOffPortal, hasPublicSummary: !!f.publicSummary?.trim(), tickets: input.tickets === "count" ? { total: f.tickets.total, done: f.tickets.done } : f.tickets }));
           return text(JSON.stringify({ ...range, criteria: all.drivers.map((d) => ({ name: d.name, weight: d.weight })), features: list }));
         }
         if (input.action === "update_feature") {
@@ -1995,7 +1995,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
     async ({ q, offset }) => {
       const all = await feedback.scored(scope.companyId);
       const { page, range } = pageFeatures(all.features, q, offset);
-      return text(JSON.stringify({ ...range, features: page.map((f) => ({ id: f.id, title: f.title, status: f.status, rank: f.rank, horizon: f.horizon, demand: f.demand, priority: f.priority, link: `#/features/${scope.companyId}/${f.id}` })) }));
+      return text(JSON.stringify({ ...range, features: page.map((f) => ({ id: f.id, title: f.title, status: f.status, rank: f.rank, horizon: f.horizon, column: featureHorizon(f), demand: f.demand, priority: f.priority, link: `#/features/${scope.companyId}/${f.id}` })) }));
     },
   );
 
