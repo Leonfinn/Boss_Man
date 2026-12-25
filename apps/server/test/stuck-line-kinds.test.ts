@@ -30,6 +30,8 @@ type Db = Awaited<ReturnType<typeof openPglite>>["db"];
 let ctx: Awaited<ReturnType<typeof setup>>;
 let clock: Date;
 const MIN = 60_000;
+/** A grouped undelivered-wakes alert keeps its lead fault kind on top, but is not one of the line's own fault cards. */
+const isGroupedWakeAlert = (c: { context: unknown }) => !!(c.context as { undeliveredWakes?: { grouped?: boolean } }).undeliveredWakes?.grouped;
 
 async function build(db: Db) {
   return buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock });
@@ -1743,7 +1745,7 @@ describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () 
   /** Fault cards of the line kinds only, so an unrelated fault kind (ready supply low, or a new one) never breaks these tests. */
   const lineFaultCards = async () => {
     const kinds = new Set<string>(LINE_KINDS);
-    return (await ctx.faultCards()).filter((c) => kinds.has(((c.context as { fault?: { kind?: string } }).fault?.kind ?? "")));
+    return (await ctx.faultCards()).filter((c) => !isGroupedWakeAlert(c) && kinds.has(((c.context as { fault?: { kind?: string } }).fault?.kind ?? "")));
   };
   /** Keep both builders busy so the unrelated ready-supply-low fault does not appear in these line-only tests. */
   const keepBuildersBusy = async () => {
@@ -2048,7 +2050,7 @@ describe("replay: 24 hours of live merge-line rows through the ledger (BOS-4020)
     // 45-minute fallback (68 minutes allowed after the margin): any slot-stalled card it raises is for a check that ran
     // past that, and still uses that recorded source rather than a fixed number.
     expect(fired).toEqual([]);
-    for (const c of await ctx.faultCards("merge-slot-stalled")) expect(c.question).toContain("usually takes about 45 minutes");
+    for (const c of (await ctx.faultCards("merge-slot-stalled")).filter((c) => !isGroupedWakeAlert(c))) expect(c.question).toContain("usually takes about 45 minutes");
   }, 600_000);
 });
 
