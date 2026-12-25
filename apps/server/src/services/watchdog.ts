@@ -17,7 +17,6 @@ const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
-import { releaseAnsweredKey } from "./card-keys.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
 import { projectNames } from "./go-live-wait.js";
 import { openWorkflowReds } from "./ci-red-cards.js";
@@ -1016,8 +1015,6 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // Busy again clears the stretch. Clear whenever either time is set: rule 3 can alert on its first
       // check (before `since` is written), and a latch left on would silence the CEO for good.
       if (since || c.watchdogSpareAlertedAt) await db.update(companies).set({ watchdogSpareAt: null, watchdogSpareAlertedAt: null }).where(eq(companies.id, c.id));
-      // An hour after the answer at the soonest: a company can be busy and quiet again within minutes.
-      await releaseAnsweredKey(db, `spare-capacity:${c.id}`, 60 * 60_000, t);
       return;
     }
     const b = await body();
@@ -1062,7 +1059,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       about: [],
       dedupeKey: `spare-capacity:${c.id}`,
     });
-    await db.update(companies).set({ watchdogSpareAt: since ?? t, watchdogSpareAlertedAt: t }).where(eq(companies.id, c.id));
+    // No card (the last one was answered under an hour ago): not told yet, so a later pass asks again.
+    await db.update(companies).set({ watchdogSpareAt: since ?? t, ...(card ? { watchdogSpareAlertedAt: t } : {}) }).where(eq(companies.id, c.id));
     if (card) await log({ companyId: c.id, kind: "spare_capacity_alert", targetAgentId: boss.id, reason: `spare capacity (${busy}/${limit} busy)`, after: { busy, limit, idle: b.idle.length }, summary: `Told ${boss.name} there is spare capacity: ${summary}`, undoable: false });
   }
 

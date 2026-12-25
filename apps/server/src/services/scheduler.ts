@@ -21,7 +21,7 @@ import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisi
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
-import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
+import { releaseAnsweredKey, releaseClearedKey, REPEAT_AFTER_MS } from "./card-keys.js";
 import { droppedCardWakeSummary, settledCardView, settledCardWake } from "./settled-card-wakes.js";
 import { AFTER_MERGE_REASON, coveredAfterMergeWake } from "./after-merge-wake.js";
 import { WATCH_TRIGGER_REASON } from "./watch-triggers.js";
@@ -2208,6 +2208,8 @@ export function schedulerService(
       // second one; one alert says so instead, and the sweep stays the backstop. Never a loop.
       const cutOff = run.outcome === "cancelled" && !progressed;
       if (!progressed && !cutOff) return;
+      // Progress: being cut off again after it is news, however recently the last card was answered.
+      if (progressed) await releaseClearedKey(db, `alert:cancelled-again:${t.id}`);
       if (progressed && t.monitorAttempts) await db.update(tickets).set({ monitorAttempts: 0 }).where(eq(tickets.id, t.id));
       if (t.systemState !== "in_progress" || t.monitorAt) return;
       const [queued] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.agentId, run.agentId), eq(wakes.ticketId, t.id), inArray(wakes.status, ["queued", "deferred"]))).limit(1);

@@ -171,7 +171,9 @@ describe("idle-capacity rules 3 and 4 (BOS-659)", () => {
     };
     await busyThenQuiet(5);
     expect(await open()).toHaveLength(0);
-    await busyThenQuiet(60);
+    // Still quiet once the hour is over: the refused raise must not have counted as telling the CEO.
+    ctx.advance(60);
+    await ctx.watchdog.run();
     expect(await open()).toHaveLength(1);
   });
 

@@ -330,6 +330,8 @@ export const ALERT_KINDS = {
   // next ticket is a judgement call. Stops at the CEO; one card per company folds the stretches together.
   spare_capacity: {
     topRung: "ceo",
+    // The watchdog raises once per quiet stretch; a company can be busy and quiet again within minutes.
+    repeat: 60 * 60_000,
     groupBy: (c) => (c.companyId ? `spare-capacity:${c.companyId}` : null),
     title: (_c, n) => `Spare capacity: ${n} checks found the company under-used while work waits`,
   },

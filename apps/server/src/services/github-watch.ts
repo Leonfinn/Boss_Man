@@ -561,6 +561,8 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     // A token that can't read the alerts: one owner card naming the permission, once per episode; the CEO is woken at the same time.
     const problem = missing.length ? missing.join(" and ") : null;
     if (problem && row.alertsError !== problem) {
+      // A different missing permission is news, however recently the last card was answered.
+      if (row.alertsError) await releaseClearedKey(db, alertCardKey(row.projectId));
       await db.update(githubWatches).set({ alertsError: problem }).where(eq(githubWatches.projectId, row.projectId));
       row.alertsError = problem;
       await deps.alert({

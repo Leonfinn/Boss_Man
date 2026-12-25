@@ -675,4 +675,23 @@ describe("security alerts (BOS-1929)", () => {
     expect(open).toHaveLength(1);
     expect(open[0]!.id).not.toBe(first!.id);
   });
+
+  it("raises a new card when a second permission is lost after the card for the first was answered (BOS-4788)", async () => {
+    const c = await setup();
+    c.gh.secrets = [];
+    c.gh.dependabot = "forbidden";
+    const cards = () => t!.db.select().from(decisions).where(eq(decisions.companyId, c.company.id));
+    const pass = async () => {
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass();
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    c.gh.secrets = "forbidden";
+    await pass();
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("Secret scanning alerts (read)");
+  });
 });

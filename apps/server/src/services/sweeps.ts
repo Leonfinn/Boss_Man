@@ -742,7 +742,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     // No `cause`, so the ladder doesn't fold it into its generic "N runs" heading: this card keeps its own
     // list of agents and tickets in the question, added to below under the same dedupe key.
     // No `about` or ticket: it lists several agents, and an agent it is about (the CEO itself) would be skipped as a rung.
-    const raised = await opts.alert({ companyId, kind: "runner_boot", question: question([entry]), from: "ceo", dedupeKey, context: { neverStarted: [entry] } });
+    // repeat 0: each call is a new failed run, so an answered card never holds the next one back.
+    const raised = await opts.alert({ companyId, kind: "runner_boot", question: question([entry]), from: "ceo", dedupeKey, context: { neverStarted: [entry] }, repeat: 0 });
     if (raised) return;
     const [open] = await db.select().from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open")));
     if (!open) return;
