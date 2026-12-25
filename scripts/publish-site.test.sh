@@ -84,6 +84,7 @@ FAKE
 chmod +x "$t/bin/node" "$t/bin/wrangler" "$t/bin/curl"
 unset GITHUB_REPOSITORY INSTALL_RESULT_FILE
 export PATH="$t/bin:$PATH" FAKE_LOG="$t/calls.log"
+unset GITHUB_TOKEN
 
 # Run the publish script. Where the sandbox can't run a new file by path, the fake `node` reads the stub hook's text
 # instead of running the path (HOOK_STUB); the publish script itself always runs by its own path.
@@ -175,5 +176,9 @@ CURL_FAIL=1 GITHUB_REPOSITORY=owner/repo CF_PAGES_PROJECT='' DIST_TMP="$t/run9" 
 grep -qx "install_result=" "$FAKE_LOG" || fail "the build should get no result file: $(grep install_result "$FAKE_LOG")"
 grep -qx "released_versions=" "$FAKE_LOG" || fail "the build should get no release list when it cannot be read: $(grep released_versions "$FAKE_LOG")"
 grep -q "no install test result found" "$t/out" || fail "the missing result should be said"
+
+# 10. What is deployed carries a publish stamp, which the install test's hourly check reads from the live site (BOS-4139).
+CF_PAGES_PROJECT=site WRANGLER=wrangler DIST_TMP="$t/run10" SITE_URL="https://example.test" run || fail "publish should succeed"
+grep -qE '^[^ ]+ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$' "$t/run10/dist/published.txt" || fail "the deployed site should carry a publish stamp"
 
 echo "publish-site.test.sh: all passed"

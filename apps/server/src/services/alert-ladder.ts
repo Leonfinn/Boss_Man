@@ -19,6 +19,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runs, watchdogActions } from "../db/schema.js";
 import { record } from "./activity.js";
 import type { ClearWhen } from "./alert-clearing.js";
+import { releaseAnsweredKey, type Repeat } from "./card-keys.js";
 import { adviceOf, CANCEL_RUN, checkAsk } from "./decisions.js";
 import { projectNames } from "./go-live-wait.js";
 import { openWorkflowReds } from "./ci-red-cards.js";
@@ -102,6 +103,8 @@ export type AlertInput = {
   recommended?: string;
   context?: Record<string, unknown>;
   dedupeKey?: string;
+  /** BOS-4788: how soon after its answer the same key may raise again (default a day, or the kind's own). "once": never. */
+  repeat?: Repeat;
   /**
    * When the card's cause is gone, in a form the server can check (DR-016, BOS-470). The closer
    * (alert-clearing.ts) closes the card on any tier, the owner's included, with the reason. A raise
@@ -558,6 +561,7 @@ export function alertLadder(
           return { id: open.id, rung: ((open.context as { ladder: Ladder }).ladder.rung) };
         }
       }
+      if (groupKey) await releaseAnsweredKey(db, groupKey, input.repeat ?? row.repeat, now());
       const [d] = await db
         .insert(decisions)
         .values({
