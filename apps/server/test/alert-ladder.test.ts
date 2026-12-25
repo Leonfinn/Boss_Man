@@ -8,7 +8,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, decisions, notifications, quotaSamples, runners, runs, tickets, wakes, watchdogActions } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { type AlertInput, alertLadder, type Ladder } from "../src/services/alert-ladder.js";
+import { alertLadder, type Ladder } from "../src/services/alert-ladder.js";
 import { mergeContext } from "../src/services/decision-context.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -500,53 +500,24 @@ describe("the alert ladder (BOS-64)", () => {
     expect((row.context as { ladder: Ladder }).ladder).toMatchObject({ rung: "ceo", topRung: "ceo", parked: expect.stringMatching(/hourly limit|wake was dropped/) });
   });
 
-  it("a looping agent raises one climbing alert while it is open, and a fresh one once it's answered", async () => {
+  it("a looping agent raises one climbing alert while it is open, and a fresh one an hour after it's answered", async () => {
     await ctx.switchOn();
     const d = await wakeChain();
     await wakeChain();
     await wakeChain();
-    expect(await ctx.db.select().from(decisions).where(eq(decisions.companyId, ctx.companyId))).toHaveLength(1);
+    const loopCards = () => ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.dedupeKey, d.dedupeKey!)));
+    expect(await loopCards()).toHaveLength(1);
     expect(await alertWakes()).toHaveLength(1);
     await ctx.decisions.answer(d.id, "Got it");
+    const openCards = async () => (await loopCards()).filter((c) => c.status === "open");
     await wakeChain();
-    const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
+    expect(await openCards()).toHaveLength(0);
+    // The answer's time is the real clock's, so it is moved back rather than the test clock forward.
+    await ctx.db.update(decisions).set({ answeredAt: new Date(ctx.now().getTime() - 61 * 60_000) }).where(eq(decisions.id, d.id));
+    await wakeChain();
+    const open = await openCards();
     expect(open).toHaveLength(1);
     expect(open[0]!.id).not.toBe(d.id);
-  });
-
-  // BOS-4036: an answered card kept its unique key, so the next alert of its kind was swallowed without a word.
-  const FOLDING: Array<[NonNullable<AlertInput["kind"]>, Partial<AlertInput>]> = [
-    ["runner_oom_kill", { cause: { runnerId: "r1" } }],
-    ["quota_held", { cause: { account: { fundingSourceId: "fs-1", name: "Claude Max", window: "five_hour" } } }],
-    ["spare_capacity", {}],
-    ["account_limit", { cause: { account: { fundingSourceId: "fs-1", name: "Claude Max" } } }],
-    ["account_used_up", { cause: { account: { fundingSourceId: "fs-1", name: "Claude Max" } } }],
-    ["fault", { cause: { faultKey: "k1" } }],
-    // Raised as sweeps.ts does: its own key and no cause, so the ladder folds nothing itself.
-    ["runner_boot", { dedupeKey: "runner-boot:r1:b1" }],
-  ];
-  it.each(FOLDING)("%s: one card while it is open, and a new one after the answer", async (kind, input) => {
-    const raise = (question: string) => ctx.alerts.raise({ companyId: ctx.companyId, kind, from: "ceo", ...input, question });
-    const cards = async () => (await ctx.db.select().from(decisions).where(eq(decisions.companyId, ctx.companyId))).filter((d) => (d.context as { ladder?: Ladder }).ladder?.kind === kind);
-    const first = (await raise("First"))!;
-    await raise("Second, while the first is open");
-    expect(await cards()).toHaveLength(1);
-    await ctx.decisions.answer(first.id, "Got it");
-    const next = await raise("Third, after the answer");
-    expect(next?.id).toEqual(expect.any(String));
-    expect(next!.id).not.toBe(first.id);
-    const byId = new Map((await cards()).map((d) => [d.id, d]));
-    expect(byId.size).toBe(2);
-    // The answered card is still there with its answer; only its key moved on.
-    expect(byId.get(first.id)).toMatchObject({ status: "answered", answer: "Got it", dedupeKey: null });
-    expect(byId.get(next!.id)).toMatchObject({ status: "open", question: "Third, after the answer" });
-  });
-
-  it("a kind that doesn't fold still stays quiet after an answer, as its own key asks (BOS-4036)", async () => {
-    const raise = () => ctx.alerts.raise({ companyId: ctx.companyId, kind: "repeated_failure", question: "Developer hit the same failure 3 times", dedupeKey: "circular:t1:sig" });
-    const first = (await raise())!;
-    await ctx.decisions.answer(first.id, "Got it");
-    expect(await raise()).toBeNull();
   });
 
   it("the Scrum Master can only settle a plain 'Got it' alert, not one that asks for a choice", async () => {

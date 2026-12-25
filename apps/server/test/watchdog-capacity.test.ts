@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq, isNull } from "drizzle-orm";
+import { shareHeldReason } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, decisions, reviewRequests, runs, settings, ticketDependencies, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
+import { agents, companies, decisions, fundingSources, reviewRequests, runs, settings, ticketDependencies, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
 import { WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
 
 // Rules 3 and 4 of the idle-capacity rules (BOS-659): the company is under-used while work waits, so the CEO is
@@ -151,6 +152,31 @@ describe("idle-capacity rules 3 and 4 (BOS-659)", () => {
     expect((await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "spare_capacity_alert")))).toHaveLength(2);
   });
 
+  it("raises a new spare-capacity card after a busy stretch even when the last one was answered (BOS-4788)", async () => {
+    await ctx.switchOn();
+    await ctx.busy(8);
+    await ctx.ticket({ title: "Shipped work", systemState: "review" });
+    await ctx.watchdog.run();
+    await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: ctx.now() }).where(eq(decisions.id, (await ctx.cards())[0]!.id));
+    const open = async () => (await ctx.db.select().from(decisions)).filter((d) => d.status === "open" && d.question.includes("run slots are busy"));
+    const busyThenQuiet = async (minutes: number) => {
+      await ctx.free();
+      await ctx.busy(9);
+      ctx.advance(minutes);
+      await ctx.watchdog.run();
+      await ctx.free();
+      await ctx.busy(8);
+      ctx.advance(5);
+      await ctx.watchdog.run();
+    };
+    await busyThenQuiet(5);
+    expect(await open()).toHaveLength(0);
+    // Still quiet once the hour is over: the refused raise must not have counted as telling the CEO.
+    ctx.advance(60);
+    await ctx.watchdog.run();
+    expect(await open()).toHaveLength(1);
+  });
+
   it("stays quiet when the company is busy enough, or nothing is waiting", async () => {    await ctx.switchOn();
     // 9 busy (rule 3/4 clear) with ready work waiting: nothing to say.
     await ctx.busy(9);
@@ -158,6 +184,44 @@ describe("idle-capacity rules 3 and 4 (BOS-659)", () => {
     ctx.advance(30);
     await ctx.watchdog.run();
     expect(await ctx.cards()).toHaveLength(0);
+  });
+
+  describe("agents whose work waits for the company's share of a subscription (BOS-4676)", () => {
+    /** Developer's ready ticket is held on the plan; a Tester with a ready ticket of its own is on `tester`. */
+    const heldDeveloper = async (tester: "own login" | "same plan" | "same plan, other model") => {
+      await ctx.switchOn();
+      const [plan] = await ctx.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+      const on = (model: string) => ({ fundingSourceId: plan!.id, model });
+      const { id: testerId } = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Tester" })).json() as { id: string };
+      for (const id of [ctx.dev.id, ctx.sm.id]) await ctx.db.update(agents).set(on("claude-opus-5-5")).where(eq(agents.id, id));
+      if (tester !== "own login") await ctx.db.update(agents).set(on(tester === "same plan" ? "claude-opus-5-5" : "claude-sonnet-5-5")).where(eq(agents.id, testerId));
+      const held = await ctx.ticket({ title: "Held by the share" });
+      await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: held.id, reason: "assigned", status: "deferred", statusReason: shareHeldReason({ company: "App Co", plan: "Claude Max", why: "over_share", lending: true }) });
+      await ctx.ticket({ title: "Free to start", assigneeAgentId: testerId });
+      await ctx.watchdog.run();
+      ctx.advance(21);
+      await ctx.watchdog.run();
+      return (await ctx.cards()).map((c) => c.question);
+    };
+
+    it.each(["own login", "same plan, other model"] as const)("the CEO is still told about an idle agent on its %s, and not about the held one", async (tester) => {
+      const [question, ...more] = await heldDeveloper(tester);
+      expect(more).toEqual([]);
+      expect(question).toContain("Idle agents (no run going)");
+      expect(question).toContain("Tester");
+      expect(question).toContain("Free to start");
+      expect(question).not.toContain("Developer");
+      expect(question).not.toContain("Held by the share");
+    });
+
+    it("quiet when a new ticket would only wait too, and the stretch starts afresh after the hold", async () => {
+      expect(await heldDeveloper("same plan")).toEqual([]);
+      const spareAt = async () => (await ctx.db.select({ at: companies.watchdogSpareAt }).from(companies).where(eq(companies.id, ctx.companyId)))[0]!.at;
+      expect(await spareAt()).toBeNull();
+      await ctx.db.update(wakes).set({ status: "queued", statusReason: null }).where(eq(wakes.agentId, ctx.dev.id));
+      await ctx.watchdog.run();
+      expect(await spareAt()).toEqual(ctx.now());
+    });
   });
 
   it("says nothing was sent in record-only mode, and writes the rehearsal down instead", async () => {

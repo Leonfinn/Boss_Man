@@ -197,6 +197,8 @@ describe("run peak memory and runner OOM kills (BOS-4036)", () => {
     const [read] = await c.ceoWakes();
     await c.db.update(wakes).set({ status: "launched", launchedAt: c.ago(0) }).where(eq(wakes.id, read!.id));
     expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    // The answer's time is the real clock's; the next kill comes on the pinned one, at that same moment, with no quiet time between.
+    await c.db.update(decisions).set({ answeredAt: c.ago(0) }).where(eq(decisions.id, first!.id));
 
     await c.kill(1, [{ runId: await run(), agent: 12 * GIB }]);
     await vi.waitFor(async () => expect(await c.kills()).toHaveLength(2));

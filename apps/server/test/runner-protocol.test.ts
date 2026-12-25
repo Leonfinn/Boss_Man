@@ -13,6 +13,7 @@ import { runnerIngestWaiting } from "../src/routes/runner-socket.js";
 import { PROTOCOL_VERSION } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
 import { agents, costEvents, runnerEvents, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { opencodeStoreTransitions } from "../src/services/opencode-version.js";
 
 const HEARTBEAT = 100;
 
@@ -71,6 +72,15 @@ describe("runner protocol (R31)", () => {
     await waitFor(async () => conn.isLive, Boolean);
     const status = await waitFor(() => ctx.built.serverStatus.status(ctx.companyId), (s) => !!s.runner?.harnessVersions);
     expect(status.runner?.harnessVersions).toEqual(harnessVersions);
+    conn.stop();
+  });
+
+  it("records that this runner counts OpenCode runs from OpenCode's own store from its hello (BOS-4508)", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    const history = await waitFor(() => opencodeStoreTransitions(ctx.db, ctx.reg.runnerId), (h) => h.length > 0);
+    expect(history[history.length - 1]!.store).toBe(true);
     conn.stop();
   });
 

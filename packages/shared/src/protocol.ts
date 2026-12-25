@@ -153,6 +153,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("runner.disk"),
     usedBytes: z.number().nonnegative(),
+    /** BOS-3938: the shared pnpm stores' real size, counted once and included in usedBytes. Each ticket's `bytes` is only what freeing it returns (its hard-linked packages are not in it); absent from an older runner, whose figures count a shared file once per ticket. */
+    storeBytes: z.number().nonnegative().optional(),
+    /** BOS-3938: true when the shared pnpm store is on another disk than the ticket copies, so pnpm copies packages instead of hard-linking and each copy really costs about 1 GB. */
+    storeOnOtherDisk: z.boolean().optional(),
     tickets: z.array(z.object({ ticketId: Uuid, projectId: Uuid, bytes: z.number().nonnegative() })),
     repos: z.array(z.object({ projectId: z.string(), bytes: z.number().nonnegative() })),
     /** Each ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592); absent from an older runner. */
@@ -166,18 +170,34 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     /** BOS-3603: `insideKey` names the folder in this list that holds this one on the runner's disk (OpenCode's history under the runner's
      * working data, when the agents' home is set there), so its bytes are already in that folder's figure. Absent: not inside another one,
      * or an older runner that does not say. */
-    folders: z.array(z.object({ key: z.enum(FOLDER_KEYS), bytes: z.number().nonnegative(), inDockerVolume: z.boolean(), insideKey: z.enum(FOLDER_KEYS).optional() })).max(8).optional(),
+    folders: z
+      .array(
+        z.object({
+          key: z.enum(FOLDER_KEYS),
+          bytes: z.number().nonnegative(),
+          inDockerVolume: z.boolean(),
+          insideKey: z.enum(FOLDER_KEYS).optional(),
+          /** BOS-3475: the folder's biggest parts by name (at most 8, the rest added up as one), so the card says what the space is made of. */
+          inside: z.array(z.object({ name: z.string().max(120), bytes: z.number().nonnegative() })).max(8).optional(),
+        }),
+      )
+      .max(8)
+      .optional(),
     /** True when the runner is holding new runs and checks for lack of space. */
     holding: z.boolean().optional(),
     /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */
     releaseFailures: z.array(z.object({ ticketId: z.string(), reason: z.string() })).optional(),
-    /** BOS-4049: per-database OpenCode session DB size, session count, oldest session age and consecutive prune failures; absent from an older runner. */
+    /** BOS-4049, BOS-3475: per-database OpenCode session DB size, empty pages, incremental-vacuum state, session count, oldest session age and consecutive prune failures; absent from an older runner. */
     opencodeDatabases: z
       .array(
         z.object({
           /** Fenced agent folder name (typically the agent UUID), or null for the runner's own OpenCode DB. */
           agentId: z.string().max(120).nullable(),
           bytes: z.number().nonnegative(),
+          /** BOS-3475: empty pages inside the file (freelist_count * page_size); absent from an older runner. */
+          freeBytes: z.number().nonnegative().optional(),
+          /** BOS-3475: true when auto_vacuum is incremental (mode 2); absent from an older runner. */
+          incremental: z.boolean().optional(),
           sessions: z.number().int().nonnegative(),
           oldestSessionAgeMs: z.number().int().nonnegative().nullable(),
           consecutiveFailures: z.number().int().nonnegative().optional(),
@@ -273,7 +293,7 @@ export const CheckAckCommand = z.object({ type: z.literal("check.ack"), jobId: U
 /** A running check job printed something: the log tail so far (BOS-316). */
 export const CheckProgressMessage = z.object({ type: z.literal("check.progress"), jobId: Uuid, tail: z.string().max(20_000) });
 /** A check job ended (BOS-316). commit is the commit that was checked; the server ignores an answer for any other. */
-export const CheckDoneMessage = z.object({ type: z.literal("check.done"), jobId: Uuid, commit: z.string().max(64), exitCode: z.number().int().nullable(), timedOut: z.boolean(), tail: z.string().max(20_000), fullLog: z.string().max(2_000_000).optional(), /** BOS-1923: each step's seconds and whether the full check ran, read from the output on the machine (a passing check sends no log). */ stages: z.array(z.object({ name: z.string().max(60), seconds: z.number().int().min(0), /** BOS-4296: the test files a test step ran, and true for a related-test step that was skipped as too broad. */ files: z.number().int().min(0).max(100_000).optional(), skipped: z.boolean().optional() })).max(60).optional(), ranFull: z.boolean().optional() });
+export const CheckDoneMessage = z.object({ type: z.literal("check.done"), jobId: Uuid, commit: z.string().max(64), exitCode: z.number().int().nullable(), timedOut: z.boolean(), tail: z.string().max(20_000), fullLog: z.string().max(2_000_000).optional(), /** BOS-1923: each step's seconds and whether the full check ran, read from the output on the machine (a passing check sends no log). */ stages: z.array(z.object({ name: z.string().max(60), seconds: z.number().int().min(0), /** BOS-4296: the test files a test step ran, and true for a related-test step that was skipped as too broad. */ files: z.number().int().min(0).max(100_000).optional(), skipped: z.boolean().optional() })).max(60).optional(), ranFull: z.boolean().optional(), /** BOS-4026: each squeezed test file and its outcome (pass, failed, no_answer, error), read from SQUEEZE lines. */ squeeze: z.array(z.object({ file: z.string().max(200), result: z.enum(["pass", "failed", "no_answer", "error"]) })).max(20).optional() });
 
 export const RunnerCommand = z.discriminatedUnion("type", [
   z.object({
@@ -330,7 +350,8 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     fence: z.boolean().optional(),
   }),
   /** The ticket is finished with its worktree: save any uncommitted work and free it (R38). */
-  z.object({ type: z.literal("workspace.release"), projectId: Uuid, ticketId: Uuid }),
+  // keepScratch (BOS-3938): a merged ticket's copy is freed but its scratch stays for its watch; absent from an older server. An older runner ignores it and drops scratch quiet for 6 hours during the release itself, so the server sends it (and frees merged copies at all) only to a runner whose disk report carries storeBytes.
+  z.object({ type: z.literal("workspace.release"), projectId: Uuid, ticketId: Uuid, keepScratch: z.boolean().optional() }),
   /**
    * Asks for the ticket's changes against its base (R39). Answered with a reply, not an event. With
    * `baseRef` (the project's default branch) the runner measures them from the merge-base of its
@@ -338,7 +359,9 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * started shows only its own changes (BOS-694). Without it, or when origin can't be reached, the
    * recorded base stands.
    */
-  z.object({ type: z.literal("workspace.diff"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, range: z.enum(["base", "last_turn"]).optional(), baseRef: z.string().min(1).max(200).optional() }),
+  // BOS-4656: a later page of a long review diff sends the base and head page 1 used. The runner then diffs exactly
+  // that pair, without fetching or recomputing the merge-base, and refuses if the branch moved or the base is gone.
+  z.object({ type: z.literal("workspace.diff"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, range: z.enum(["base", "last_turn"]).optional(), baseRef: z.string().min(1).max(200).optional(), pinnedBase: CommitId.optional(), pinnedHead: CommitId.optional() }),
   /** BOS-3150: the ticket's branch head only (the `head` workspace.diff reports), with no fetch, lock or diff; answered with { head }. Sent only to runners with the "branch-head" feature. */
   z.object({ type: z.literal("workspace.head"), requestId: z.string(), projectId: Uuid, ticketId: Uuid }),
   /** Reads one file of a ticket's work: its worktree if it has one here, else its branch (R77). */
@@ -608,8 +631,10 @@ export type RunSetupStep = Extract<RunnerMessage, { type: "run.setup" }>["step"]
 /** BOS-4404: how often a run still setting up repeats its step. */
 export const RUN_SETUP_REPEAT_MS = 30_000;
 
-/** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. */
-export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity", "trial-merge"] as const;
+/** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. "opencode-store-usage" (BOS-4508): counts an OpenCode run's tokens from OpenCode's own session store, so the server records since when this runner's OpenCode 1.x runs read low only by the title call. */
+export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity", "trial-merge", "opencode-store-usage"] as const;
+/** BOS-4508: the runner counts OpenCode runs from OpenCode's own session store (BOS-4505), so the server tells runs after this from older last-call-only runs. */
+export const OPENCODE_STORE_USAGE_FEATURE = "opencode-store-usage";
 /** BOS-3379: the server sends Google sign-ins, readings and Google runs only to a runner whose hello lists this. */
 export const ANTIGRAVITY_FEATURE = "antigravity";
 
@@ -703,13 +728,20 @@ export type WorkspaceDiff = {
 
 /** The outcome of a ticket's check (R47). */
 /** fenced: set only when the check was asked to run fenced, saying whether it was. */
-export type VerifyResult = { ok: boolean; exitCode: number | null; timedOut: boolean; output: string; ms: number; fenced?: boolean; /** BOS-1228: the whole log of a server-queued job, cut and redacted by the runner (see prepareFullLog). */ fullLog?: string; /** BOS-1923: per-step seconds and whether the full check ran, for a queued job. */ stages?: Array<{ name: string; seconds: number; files?: number; skipped?: boolean }>; ranFull?: boolean; /** BOS-1228: set by the server when the failed job's whole log is kept (read with the check_log tool). */ keptLog?: { jobId: string; chars: number; ticketId: string } };
+export type VerifyResult = { ok: boolean; exitCode: number | null; timedOut: boolean; output: string; ms: number; fenced?: boolean; /** BOS-1228: the whole log of a server-queued job, cut and redacted by the runner (see prepareFullLog). */ fullLog?: string; /** BOS-1923: per-step seconds and whether the full check ran, for a queued job. */ stages?: Array<{ name: string; seconds: number; files?: number; skipped?: boolean }>; ranFull?: boolean; /** BOS-4026: per-file squeeze outcomes, for a queued job. */ squeeze?: Array<{ file: string; result: "pass" | "failed" | "no_answer" | "error" }>; /** BOS-1228: set by the server when the failed job's whole log is kept (read with the check_log tool). */ keptLog?: { jobId: string; chars: number; ticketId: string } };
 /**
  * A ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): one folder per ticket on the workspaces disk, so a proof
  * or a check log outlives the runner and the temp sweep. Kept a week, or a few hours once the ticket's work is gone.
  */
 export const SCRATCH_KEEP_MS = 7 * 24 * 60 * 60_000;
 export const RELEASED_SCRATCH_KEEP_MS = 6 * 60 * 60_000;
+/**
+ * BOS-4051: the size ceilings for kept scratch. One ticket's folder over SCRATCH_TICKET_CEILING_BYTES is shown to that
+ * ticket's agent on its next run; all of a runner's scratch together over SCRATCH_TOTAL_CEILING_BYTES raises the disk
+ * alert card naming the biggest tickets. Nothing is deleted for these: a live ticket's proofs live there.
+ */
+export const SCRATCH_TICKET_CEILING_BYTES = 5 * 1024 ** 3;
+export const SCRATCH_TOTAL_CEILING_BYTES = 30 * 1024 ** 3;
 /**
  * How long the runner lets a ticket's check run (R47), counted from when it actually starts. A check that is waiting
  * in scripts/check-all.sh's queue is given up to VERIFY_QUEUE_MAX_MS to reach the front first; the server waits for
