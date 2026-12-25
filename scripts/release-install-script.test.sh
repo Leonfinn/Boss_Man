@@ -102,14 +102,14 @@ if grep -qF '/install-images.sh" | bash' "$repo_root/apps/site/src/guides/_share
   [[ "$cmd_real" != *"&quot;"* ]] || fail "HTML entities left in extracted command: $cmd_real"
 fi
 
-# Always test the real site builder on a known one-command fixture (including the ?per_page=1 shape from BOS-4137),
+# Always test the real site builder on a known one-command fixture (the releases-feed shape from BOS-4825),
 # so extraction + execution are always verified end-to-end regardless of whether BOS-4140's temporary take-down is merged.
 cp -a "$repo_root/apps/site/src" "$T/site-src"
 cat > "$T/site-src/guides/_shared/install/one-command.md" <<'EOF'
 Paste this command:
 
 ```sh Run on the machine
-curl -fsSL "https://github.com/example/boss-man/releases/download/$(curl -fsS "https://api.github.com/repos/example/boss-man/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash
+curl -fsSL "https://github.com/example/boss-man/releases/download/$(curl -fsSL "https://github.com/example/boss-man/releases.atom" | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3)/install-images.sh" | bash
 ```
 EOF
 node --input-type=module -e '
@@ -121,7 +121,7 @@ build({ srcDir: process.argv[2], outDir: process.argv[3] });
 FIXTURE_HTML="$T/site-fixture/guides/install-on-linux.html"
 extracted="$("$S" extract-guide-command "$FIXTURE_HTML")" || fail "extract-guide-command failed on built fixture page"
 # shellcheck disable=SC2016 # expected command text holds a literal $(...)
-want_cmd='curl -fsSL "https://github.com/example/boss-man/releases/download/$(curl -fsS "https://api.github.com/repos/example/boss-man/releases?per_page=1" | grep -m1 '\''"tag_name"'\'' | cut -d '\''"'\'' -f 4)/install-images.sh" | bash'
+want_cmd='curl -fsSL "https://github.com/example/boss-man/releases/download/$(curl -fsSL "https://github.com/example/boss-man/releases.atom" | grep -o '\''releases/tag/v[0-9][0-9A-Za-z.-]*'\'' | head -n 1 | cut -d / -f 3)/install-images.sh" | bash'
 [ "$extracted" = "$want_cmd" ] || fail "extracted command mismatch: got [$extracted] want [$want_cmd]"
 
 # Extraction failure cases: missing command, placeholder in command, ambiguous two commands.
@@ -186,8 +186,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 case "$url" in
-  https://api.github.com/repos/*/releases*)
-    printf '[{"tag_name": "%s"}]\n' "${FAKE_TAG:?}" ;;
+  https://github.com/*/releases.atom)
+    printf '<entry><link rel="alternate" type="text/html" href="%s/tag/%s"/></entry>\n' "${url%.atom}" "${FAKE_TAG:?}" ;;
   https://github.com/*/releases/download/*/*)
     rest="${url#*/releases/download/}"
     tag="${rest%%/*}"
@@ -215,7 +215,7 @@ env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.
   EXPECT_VERSION="0.1.0-beta.5" INSTALL_SECONDS_FILE="$T/secs" \
   "$S" run-guide-command "$FIXTURE_HTML" >"$T/run.out" 2>&1 \
   || fail "run-guide-command failed on valid beta.5 release: $(cat "$T/run.out")"
-grep -q 'https://api.github.com/repos/example/boss-man/releases?per_page=1' "$T/fake.log" || fail "guide command did not query releases API"
+grep -q 'https://github.com/example/boss-man/releases.atom' "$T/fake.log" || fail "guide command did not read the releases feed"
 grep -q 'https://github.com/example/boss-man/releases/download/v0.1.0-beta.5/install-images.sh' "$T/fake.log" || fail "guide command did not download install-images.sh"
 grep -q 'cosign verify-blob' "$T/fake.log" || fail "install-images.sh did not verify release files with cosign"
 grep -Eq 'docker compose -p (bmguide[0-9]+) .*down -v --remove-orphans \(COMPOSE_PROJECT_NAME=\1\)' "$T/fake.log" \
@@ -228,7 +228,7 @@ env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.
   GITHUB_REPOSITORY="fork-owner/custom-boss" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
   "$S" run-guide-command "$FIXTURE_HTML" >"$T/fork.out" 2>&1 \
   || fail "run-guide-command failed on fork repo: $(cat "$T/fork.out")"
-grep -q 'https://api.github.com/repos/fork-owner/custom-boss/releases?per_page=1' "$T/fake.log" || fail "fork repo did not query fork releases API"
+grep -q 'https://github.com/fork-owner/custom-boss/releases.atom' "$T/fake.log" || fail "fork repo did not read the fork's releases feed"
 grep -q 'https://github.com/fork-owner/custom-boss/releases/download/v0.1.0-beta.5/install-images.sh' "$T/fake.log" || fail "fork repo did not download from fork release"
 grep -q 'https://github.com/fork-owner/custom-boss/.github/workflows/release.yml@refs/heads/main' "$T/fake.log" || fail "fork repo did not pass BOSSMAN_INSTALL_REPO for cosign identity"
 

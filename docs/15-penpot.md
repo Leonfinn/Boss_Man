@@ -69,7 +69,7 @@ Status: **not yet confirmed on a real host** (the file passes Compose's own vali
 1. Download the file of the same release you installed (the same `$V` as in docs/35, section 1):
 
    ```
-   V=$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4) && curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/penpot.yml
+   V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3) && curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/penpot.yml
    ```
 
 2. Make the secret key. It prints one line:

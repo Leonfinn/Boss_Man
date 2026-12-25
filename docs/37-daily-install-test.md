@@ -37,7 +37,7 @@ The run goes red and the output is kept. Boss Man's main CI watcher (`apps/serve
 
 The output of each machine is the run's artifact `live-install-amd64` or `live-install-arm64`: `result.json` (time, pass or fail, why, each command's seconds), `commands.json`, one `output-N.log` per command with the full output, and copies of the pages read.
 
-The anonymous GitHub release lookup in the page's command is limited to 60 an hour per address, and GitHub's machines share addresses. When a command's output shows that limit, the test tries again (3 tries, 90 seconds apart); any other failure is reported at once.
+The page's command finds the newest release from GitHub's releases feed (BOS-4825). The `install-images.sh` of `v0.1.0-beta.7` and earlier still asks GitHub's API once, which answers 60 times an hour per address, and GitHub's machines share addresses. When a command's output shows a limit, the test tries again (3 tries, 90 seconds apart); any other failure is reported at once.
 
 ## Settings (optional)
 

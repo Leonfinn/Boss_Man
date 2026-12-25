@@ -202,7 +202,7 @@ cmd_run_guide_command() {
     local got_ver
     got_ver="$(grep -s '^BOSSMAN_VERSION=' "$dir/images.env" | tail -n 1 | cut -d= -f2- || true)"
     if [ "$got_ver" != "$want_ver" ]; then
-      echo "::error title=Built guide install command installed wrong version::Expected BOSSMAN_VERSION=$want_ver in $dir/images.env, got '${got_ver:-<missing>}' (the releases API may not have returned v$want_ver first)." >&2
+      echo "::error title=Built guide install command installed wrong version::Expected BOSSMAN_VERSION=$want_ver in $dir/images.env, got '${got_ver:-<missing>}' (the releases feed may not list v$want_ver first)." >&2
       return 1
     fi
   fi

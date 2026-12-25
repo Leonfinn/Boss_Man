@@ -168,14 +168,14 @@ export function placeholderIn(command) {
   return placeholdersIn(command)[0] ?? "";
 }
 
-// The GitHub API address a "latest release tag" lookup reads, if any: the first /releases endpoint a command names, which
-// ends there (a query such as `?per_page=1` follows, or a quote, a space, a pipe). It is not the `/releases/download/...`
-// file: that addresses github.com, not api.github.com, and a longer path such as `/releases/123` is not the list either.
-const RELEASE_API = /https?:\/\/api\.github\.com\/repos\/[^/\s"'`|]+\/[^/\s"'`|]+\/releases(?![0-9A-Za-z/_-])/;
+// The address a "latest release tag" lookup reads, if any: GitHub's releases feed (`github.com/<o>/<r>/releases.atom`) or
+// the API's release list, which ends at `/releases` (a query such as `?per_page=1` follows, or a quote, a space, a pipe).
+// A `/releases/download/...` file or a longer path such as `/releases/123` is neither.
+const RELEASE_LOOKUP = /https?:\/\/(?:api\.github\.com\/repos\/[^/\s"'`|]+\/[^/\s"'`|]+\/releases(?![0-9A-Za-z/_-])|github\.com\/[^/\s"'`|]+\/[^/\s"'`|]+\/releases\.atom(?![0-9A-Za-z/_-]))/;
 
-/** The GitHub API address a "latest release tag" lookup in `command` reads, or "". */
+/** The address a "latest release tag" lookup in `command` reads, or "". */
 export function releaseLookupIn(command) {
-  return RELEASE_API.exec(command)?.[0] ?? "";
+  return RELEASE_LOOKUP.exec(command)?.[0] ?? "";
 }
 
 // The options whose value is the next word: `-o FILE`, `--output FILE`, `-H header`, `--max-time 20`. Anything else is the
@@ -373,13 +373,17 @@ const NETWORK_TIMEOUT_MS = 20_000; // matching publish-site.sh's --max-time 20
 const timeout = () => AbortSignal.timeout(NETWORK_TIMEOUT_MS);
 
 /**
- * Default latest-release lookup: the first (newest) release the GitHub API answers, skipping drafts, as the guide's curl finds
- * it. The public list, authenticated with `GITHUB_TOKEN` when it is set (the GitHub Actions republish job shares a runner IP
- * whose unauthenticated 60-req/hr limit is easily hit, refusing a publish with HTTP 403); no token means the public path.
- * The token is sent in a header and never logged. Returns "" when it does not answer.
+ * Default latest-release lookup: the first (newest) release of the feed or the API list, as the guide's curl finds it. The
+ * API is authenticated with `GITHUB_TOKEN` when it is set (the GitHub Actions republish job shares a runner IP whose
+ * unauthenticated 60-req/hr limit is easily hit, refusing a publish with HTTP 403). The token is sent in a header, only to
+ * the API, and never logged. Returns "" when it does not answer.
  */
 export async function githubLatestTag(apiUrl, { fetchImpl = fetch } = {}) {
   try {
+    if (apiUrl.endsWith(".atom")) {
+      const feed = await fetchImpl(apiUrl, { signal: timeout() });
+      return feed.ok ? (/releases\/tag\/(v[0-9][0-9A-Za-z.-]*)/.exec(await feed.text())?.[1] ?? "") : "";
+    }
     const headers = { accept: "application/vnd.github+json" };
     const token = process.env.GITHUB_TOKEN;
     if (token) headers.authorization = `Bearer ${token}`;

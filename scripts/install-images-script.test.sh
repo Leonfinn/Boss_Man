@@ -11,7 +11,20 @@ fail() { echo "FAIL: $*"; [ ! -f "$T/out" ] || cat "$T/out"; echo "--- fake log:
 mkdir -p "$T/bin" "$T/web"
 echo "services: {}" >"$T/web/docker-compose.images.yml"
 printf 'BOSSMAN_REGISTRY=registry.invalid/me\nBOSSMAN_SERVER_DIGEST=sha256:aaaa\n' >"$T/web/images.env"
-printf '[{"tag_name": "v0.2.0-beta.1"},\n{"tag_name": "v0.1.0"}]\n' >"$T/web/releases.json"
+# GitHub's releases feed as it really is: newest first, each entry's link before its notes, and notes that may link an older tag.
+cat >"$T/web/releases.atom" <<'FEED'
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <link type="application/atom+xml" rel="self" href="https://github.com/example/boss-man/releases.atom"/>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/example/boss-man/releases/tag/v0.2.0-beta.1"/>
+    <content type="html">Since &lt;a href=&quot;https://github.com/example/boss-man/releases/tag/v0.1.0&quot;&gt;v0.1.0&lt;/a&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/example/boss-man/releases/tag/v0.1.0"/>
+  </entry>
+</feed>
+FEED
 for f in docker-compose.images.yml images.env; do echo "sig of $f" >"$T/web/$f.sigstore.json"; done
 
 # The fake docker: every call is logged; `run --rm setup` makes a key file once and prints what the real setup prints.
@@ -41,15 +54,16 @@ case "$*" in
 esac
 exit 0
 FAKE
-# The fake curl: a download writes the file from $T/web (a missing one fails like curl -f); an API call prints releases.json;
-# the health probe fails CURL_FAILS times first, so the wait loop must retry.
+# The fake curl: a download writes the file from $T/web (a missing one fails like curl -f); the releases feed prints releases.atom;
+# GitHub's API refuses, as it does once an address has used its 60 an hour; the health probe fails CURL_FAILS times first.
 cat >"$T/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
 echo "curl $*" >>"$FAKE_LOG"
 out="" url=""
 while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac; done
 case "$url" in
-  https://api.github.com/*) cat "$FAKE_DIR/web/releases.json" ;;
+  https://api.github.com/*) echo "curl: (22) The requested URL returned error: 403" >&2; exit 22 ;;
+  https://github.com/*/releases.atom) [ -f "$FAKE_DIR/web/releases.atom" ] || exit 22; cat "$FAKE_DIR/web/releases.atom" ;;
   https://github.com/*/releases/download/*) f="${url##*/}"; [ -f "$FAKE_DIR/web/$f" ] || exit 22; cp "$FAKE_DIR/web/$f" "$out" ;;
   http://*/api/health)
     prev=0; [ ! -f "$FAKE_DIR/health-calls" ] || prev=$(cat "$FAKE_DIR/health-calls")
@@ -78,9 +92,10 @@ run() { : >"$FAKE_LOG"; rm -f "$T/health-calls"; "$S" --dir "$D" "$@" >"$T/out" 
 logged() { grep -qF -- "$1" "$FAKE_LOG"; }
 said() { grep -qF -- "$1" "$T/out"; }
 
-# 1. A first run, address by flag, no cosign: nothing asked, newest release found (the first tag_name, a pre-release), files in place.
+# 1. A first run, address by flag, no cosign: nothing asked, newest release found (the feed's first, a pre-release), files in place.
 CURL_FAILS=1 run --host 192.168.1.50 --port 3200 || fail "a first run failed"
-logged "https://api.github.com/repos/example/boss-man/releases" || fail "the release list was not read"
+logged "https://github.com/example/boss-man/releases.atom" || fail "the releases feed was not read"
+logged "api.github.com" && fail "the newest release was asked of GitHub's limited API (BOS-4825)"
 logged "releases/download/v0.2.0-beta.1/docker-compose.images.yml" || fail "the newest release's compose file was not downloaded"
 logged "releases/download/v0.2.0-beta.1/images.env" || fail "the newest release's images.env was not downloaded"
 cmp -s "$T/web/docker-compose.images.yml" "$D/docker-compose.images.yml" || fail "compose file differs from the release's"
@@ -107,7 +122,7 @@ said "images.env" || fail "the second run did not name images.env"
 said "master.key" || fail "the second run did not name the kept keys"
 said "ignoring --host and --port" || fail "the second run did not say it ignored the flags"
 logged "releases/download" && fail "the second run downloaded something"
-logged "api.github.com" && fail "the second run asked GitHub for a release"
+logged "releases.atom" && fail "the second run asked GitHub for a release"
 logged "up -d" || fail "the second run did not start the stack"
 logged "curl -fsS http://192.168.1.50:3200/api/health" || fail "the second run probed the wrong address"
 said "Setup is done" && fail "the second run showed the key-copy text again as if keys were new"
@@ -125,7 +140,7 @@ for f in docker-compose.images.yml images.env; do
 done
 logged "--certificate-identity https://github.com/example/boss-man/.github/workflows/release.yml@refs/heads/main" || fail "cosign was not given the release workflow's identity"
 logged "releases/download/v0.1.0/images.env" || fail "--version did not pick that release"
-logged "api.github.com" && fail "--version still asked GitHub for the newest"
+logged "releases.atom" && fail "--version still asked GitHub for the newest"
 grep -qxF "BOSSMAN_BIND=0.0.0.0" "$D/images.env" || fail "0.0.0.0 not written"
 logged "curl -fsS http://127.0.0.1:3100/api/health" || fail "0.0.0.0 not probed on loopback, port 3100"
 said "checked the signatures" || fail "the signature check was not reported"
@@ -190,9 +205,10 @@ if run --yes; then fail "passed with a release that has no images.env"; fi
 said "could not download" || fail "no message for a missing release file"
 [ -z "$(find "$D" -mindepth 1 -maxdepth 1 | head -n 1)" ] || fail "files left after a failed download: $(ls -A "$D")"
 mv "$T/web/images.env.off" "$T/web/images.env"
-mv "$T/web/releases.json" "$T/web/releases.json.off"
-if run --yes; then fail "passed when GitHub gave no release list"; fi
-mv "$T/web/releases.json.off" "$T/web/releases.json"
+mv "$T/web/releases.atom" "$T/web/releases.atom.off"
+if run --yes; then fail "passed when GitHub gave no release feed"; fi
+said "Wait a few minutes and run this again, or pick one with --version." || fail "an unanswered release feed was not said in plain words"
+mv "$T/web/releases.atom.off" "$T/web/releases.atom"
 
 # 6b. The keys step fails: the message says what to check and which guide section helps, by its title and not by a file name.
 rm -rf "$D"
@@ -238,8 +254,20 @@ grep -q "pattern 'install-images.sh\*'" "$repo_root/.github/workflows/install-te
 # The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
 for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
   grep -qF '/install-images.sh" | bash' "$repo_root/$g" || fail "$g does not show the one pasted command"
-  # BOS-4137: "?per_page=1" so the list is one release long, and grep reads all of it (no -m1) so it cannot cut curl off ("curl: (23)").
-  grep -qF "curl -fsS \"https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1\" | grep '\"tag_name\"' | cut -d '\"' -f 4 | head -n 1)" "$repo_root/$g" || fail "$g's command does not find the newest release first"
+  # BOS-4137: grep reads the whole answer (no -m1) so it cannot cut curl off ("curl: (23)").
+  grep -qF "\$(curl -fsSL \"https://github.com/Leonfinn/Boss_Man/releases.atom\" | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3)/install-images.sh" "$repo_root/$g" || fail "$g's command does not find the newest release first"
+done
+# BOS-4825: no pasted command asks GitHub's limited API, and each release lookup a guide shows, run as written against the feed above
+# (the API refusing), names the newest release.
+for g in docs/15-penpot.md docs/31-phone-notifications.md docs/33-public-portal-cloudflare.md docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md apps/site/src/guides/_shared/install/get-the-files.md; do
+  if grep -q 'api\.github\.com' "$repo_root/$g"; then fail "$g asks GitHub's limited API, which answers one address only 60 times an hour"; fi
+  found=0
+  while IFS= read -r lookup; do
+    found=$((found + 1))
+    got="$(bash -o pipefail -c "echo \"$lookup\"" 2>&1)" || fail "$g: the release lookup failed: $got"
+    [ "$got" = v0.2.0-beta.1 ] || fail "$g: the release lookup gave '$got', not the newest release"
+  done < <(grep -o "\$(curl -fsSL [^ ]*releases\.atom[^ ]* | grep -o '[^']*' | head -n 1 | cut -d / -f 3)" "$repo_root/$g")
+  [ "$found" -ge 1 ] || fail "$g shows no release lookup this test can read"
 done
 for p in install-on-linux install-on-proxmox; do
   grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/$p.md" || fail "$p.md does not lead with the one command"

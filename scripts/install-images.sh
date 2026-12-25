@@ -229,11 +229,12 @@ fetch_release_files() {
     tag="v$version"
   else
     say "looking for the newest release of $repo"
-    local json
-    json="$(curl -fsS "https://api.github.com/repos/$repo/releases")" \
-      || die "GitHub did not answer the question for the newest release, often because it limits how often one address can ask. Wait a few minutes and run this again, or pick one with --version."
-    # The same read as the guide's by-hand line: the API lists releases newest first, pre-releases included.
-    tag="$(grep -m1 '"tag_name"' <<<"$json" | cut -d '"' -f 4 || true)"
+    local feed
+    # The releases feed, not api.github.com: the API answers one address only 60 times an hour, shared by everyone behind it (BOS-4825).
+    feed="$(curl -fsSL "https://github.com/$repo/releases.atom")" \
+      || die "GitHub did not answer the question for the newest release. Wait a few minutes and run this again, or pick one with --version."
+    # The same read as the guide's by-hand line: the feed lists releases newest first, pre-releases included.
+    tag="$(grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' <<<"$feed" | head -n 1 | cut -d / -f 3 || true)"
     [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "could not read a release tag from GitHub's answer (got '${tag:0:40}'). Run this again with --version <x.y.z>."
   fi
   base="https://github.com/$repo/releases/download/$tag"
