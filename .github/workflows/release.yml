@@ -179,6 +179,7 @@ jobs:
       contents: write # the GitHub release that carries release.json
       packages: write
       id-token: write
+      actions: read # BOS-4846: main's CI runs and their jobs (release-candidate.sh ci)
     env:
       # BOS-4148: 1 = a rehearsal (the writes below are off), 0 = a real release. Anything but the two real ways of starting
       # one (a weekly line, or Run workflow without the tick) is a rehearsal. The same expression is in run-name and concurrency.
@@ -339,6 +340,11 @@ jobs:
           # main's, which left 0.1.0-beta.2 half-made on c94ebeb3 (runs #3 and #4).
           if ! scripts/publish-images.sh workflows-match "$SHA" 2> "$RUNNER_TEMP/err"; then
             echo "::error title=Commit can't be released by this workflow::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600)"; exit 1
+          fi
+          # BOS-4846: GitHub calls a CI run that skipped its test jobs a success, so each job's newest real run on this commit
+          # or before it on main must have passed: the rule the weekly run uses. Also when GitHub can't be read: refuse.
+          if ! scripts/release-candidate.sh ci "$SHA" 2> "$RUNNER_TEMP/err"; then
+            echo "::error title=Release blocked by main's test results::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600)"; exit 1
           fi
           echo "Releasing commit $SHA"
           {

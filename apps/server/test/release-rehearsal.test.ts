@@ -329,6 +329,66 @@ describe("a rehearsal's steps, run", () => {
   });
 });
 
+// BOS-4846: GitHub calls a CI run that skipped its test jobs a success, so a press on such a commit has to look at the job's
+// last real run. The step's own text and the real scripts run here; only GitHub (scripts/fake-github-ci.sh) and docker are fake.
+describe("a pressed Release on a commit whose CI run skipped its tests", () => {
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const skipped = '{"jobs":{"changes":"success","check":"skipped"}}';
+
+  function press(earlier: string) {
+    const dir = sandbox({
+      "bin/curl": ["cat > /dev/null", 'url="${@: -1}"', 'exec "$HOME/scripts/fake-github-ci.sh" "${url#*/repos/acme/boss-man}"'],
+      "bin/docker": ['echo "$*" >> "$HOME/docker-calls"', 'echo "ERROR: not found" >&2', "exit 1"],
+    });
+    symlinkSync(join(root, "scripts"), join(dir, "scripts"));
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" }).trim();
+    git("init", "-q", "-b", "main");
+    git("commit", "-q", "--allow-empty", "-m", "tests ran here");
+    const before = git("rev-parse", "HEAD");
+    git("commit", "-q", "--allow-empty", "-m", "a change that skips the tests");
+    const sha = git("rev-parse", "HEAD");
+    git("update-ref", "refs/remotes/origin/main", sha);
+    mkdirSync(join(dir, "ci"));
+    writeFileSync(join(dir, "ci", before), `${earlier}\n`);
+    writeFileSync(join(dir, "ci", sha), `${skipped}\n`);
+    const r = runStep(dir, "Pick the commit to release", {
+      VERSION: "0.1.0-beta.9",
+      COMMIT_INPUT: sha,
+      GITHUB_SHA: sha,
+      GITHUB_REPOSITORY: "acme/boss-man",
+      GH_TOKEN: "made-up",
+      IMAGE_PREFIXES: "ghcr.io/me",
+      RETRY_PAUSE: "0",
+      FAKE: dir,
+    });
+    return { ...r, before, sha, tags: git("tag"), dockerCalls: readFileSync(join(dir, "docker-calls"), "utf8") };
+  }
+
+  it("is refused, naming the job that failed, before anything is tagged", { timeout: 60_000 }, () => {
+    const r = press('{"conclusion":"failure","jobs":{"changes":"success","check":"failure"}}');
+    expect(r.status, r.out).toBe(1);
+    expect(r.out).toContain("::error title=Release blocked by main's test results::");
+    expect(r.out).toContain(`check ended in failure on ${r.before.slice(0, 12)}`);
+    expect(r.githubOutput).toBe("");
+    expect(r.tags).toBe("");
+    expect(r.dockerCalls).not.toContain("create");
+    // The step that writes tags is in the job that runs only after this one succeeded.
+    expect(wf.jobs.resolve!.steps!.some((s) => s.name?.startsWith("Pick the commit to release"))).toBe(true);
+    expect(wf.jobs.release!.steps!.some((s) => s.name?.startsWith("Add the version and beta tags"))).toBe(true);
+    expect(wf.jobs.release!.if).toContain("needs.resolve.result == 'success'");
+  });
+
+  it("goes on when the skipped job passed the last time it ran", { timeout: 60_000 }, () => {
+    const r = press('{"jobs":{"changes":"success","check":"success"}}');
+    expect(r.status, r.out).toBe(0);
+    expect(r.githubOutput).toContain(`sha=${r.sha}\n`);
+  });
+
+  it("may read main's CI runs", () => {
+    expect((parse(text) as { jobs: Record<string, { permissions: Record<string, string> }> }).jobs.resolve!.permissions.actions).toBe("read");
+  });
+});
+
 describe("the add-ons runner image in a rehearsal", () => {
   type Publish = {
     on: { workflow_call: { inputs: Record<string, { type: string; default: unknown }> } };

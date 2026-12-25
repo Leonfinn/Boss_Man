@@ -6,7 +6,10 @@
 #
 # The three rules, read with plain git plus reads of GitHub and the registry (no Docker, no cosign, no gh: curl with the
 # token Boss Man already has, or gh when it is installed, so a private repository works too):
-#   1. a green push CI run for the commit (the repository's CI workflow, ci.yml by default);
+#   1. a green push CI run for the commit (the repository's CI workflow, ci.yml by default), in which every job's newest real
+#      run, on that commit or before it on main, passed (BOS-4846: a push skips the jobs it does not touch, and GitHub calls
+#      such a run a success). Push, nightly and by-hand runs on main count, pull requests never. An earlier push run that is
+#      still going, or that ended before its tests ran, means no;
 #   2. every published image for linux/amd64 AND linux/arm64 (PUBLISH_IMAGES, the same list publish.yml builds);
 #   3. the commit's .github/workflows/ files equal main's (GitHub refuses a Release from a commit whose workflow files
 #      differ, HTTP 403).
@@ -18,6 +21,9 @@
 #   release-candidate.sh docs-record <sha>     may the "Docs checked up to" line name that commit? Exit 0 with one line
 #                                              when it passes all three; exit 1 with the plain reason when it fails any. This
 #                                              is what the docs-record gate (scripts/docs-record-gate.sh) runs on a branch.
+#   release-candidate.sh ci <sha>              rule 1 alone: the weekly pick (release-pick.sh) and the pressed Release run it.
+#                                              Exit 0 passed; 1 refused, naming each job, commit and run on stderr; 75 GitHub
+#                                              or main's history could not be read.
 #
 # Settings are read from the environment, never a repo file (so it works for any repo and any host):
 #   GITHUB_REPOSITORY       owner/repo (also what GitHub's own context gives)
@@ -25,6 +31,8 @@
 #   RELEASE_IMAGES_PREFIX   where the images are published: default ghcr.io/<owner>. Override for another registry.
 #   PUBLISH_IMAGES          the image names Release ships, default the same three as publish-images.sh
 #   RELEASE_CI_WORKFLOW     the CI workflow's file, default ci.yml
+#   RELEASE_CI_LOOKBACK     how many earlier CI runs on main to look through for a job the commit skipped, default 300
+#   RELEASE_CANDIDATE_CACHE a folder to keep GitHub's answers in between calls of one run (default: a new one, then removed)
 #   GITHUB_API_URL          the API base, default https://api.github.com; a GitHub Enterprise host sets its own
 #   GH_TOKEN / GITHUB_TOKEN a token to read a private repo (falls back to a logged-in `gh` when there is one)
 #
@@ -65,12 +73,13 @@ api() {
   token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
   if [ -n "$token" ]; then
     if ! body="$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$token" | curl -fsS --retry 3 --retry-delay 2 --retry-connrefused --max-time 30 -K - "$url" 2>&1)"; then
-      echo "could not read $path from GitHub (${body##*: })" >&2
+      # The tool's last line whole ("... returned error: 503"), so retry-external.sh can tell an outage from a refusal.
+      echo "could not read $path from GitHub (${body##*$'\n'})" >&2
       return 1
     fi
   elif command -v gh >/dev/null 2>&1; then
-    if ! body="$(GH_REPO="$(repo)" gh api "${path#/}" 2>&1)"; then
-      echo "could not read $path from GitHub (${body##*: })" >&2
+    if ! body="$(gh api "repos/$(repo)$path" 2>&1)"; then
+      echo "could not read $path from GitHub (${body##*$'\n'})" >&2
       return 1
     fi
   else
@@ -81,21 +90,141 @@ api() {
   printf '%s' "$(printf '%s' "$body" | jq -c . 2>/dev/null || printf '%s' "$body")"
 }
 
-# Rule 1: a green push CI run for the commit. Prints nothing when it passes, the reason when it fails.
-ci_reason() {
-  local sha="$1" wf="${RELEASE_CI_WORKFLOW:-ci.yml}" n body
-  if ! body="$(api "/actions/workflows/$wf/runs?head_sha=$sha&event=push&per_page=50")"; then
-    echo "could not read the CI runs"
-    return 1
-  fi
+# A list of CI runs, kept in $CACHE/<name>: line 1 is "#<runs GitHub sent>", then one tab-separated line per run that counts:
+# id, commit, event, status, conclusion, created, link. Only push, scheduled and by-hand runs on main count: a pull request
+# from a fork whose branch is called main is listed as branch main too. "-" stands for an empty field.
+runs_file() { # <name> <query>
+  local f="$CACHE/$1" body
+  [ ! -s "$f" ] || return 0
+  body="$(api "/actions/workflows/${RELEASE_CI_WORKFLOW:-ci.yml}/runs?$2")" || return 1
   # An error body ({"message":"Not Found"} for a repository the token cannot see, a rate-limit note) has no workflow_runs
   # list: that is "could not read", never a guess of "no green run" (a wrong, plausible reason; BOS-4158).
-  if ! n="$(printf '%s' "$body" | jq -er 'if type == "object" and (has("workflow_runs")) then [.workflow_runs[]? | select(.conclusion == "success")] | length else error("no workflow_runs") end' 2>/dev/null)"; then
-    echo "could not read the CI runs"
+  if ! printf '%s' "$body" | jq -r '
+    if (.workflow_runs | type) != "array" then error("no workflow_runs") else . end
+    | "#\(.workflow_runs | length)", (.workflow_runs[]
+      | select(.head_branch == "main" and (.event | IN("push", "schedule", "workflow_dispatch")))
+      | [.id, .head_sha, .event, .status, .conclusion // "-", .created_at // "-", .html_url // "-"] | @tsv)' >"$f.part"; then
+    rm -f "$f.part"
+    echo "could not read the CI runs from GitHub (its answer holds no list of runs)" >&2
     return 1
   fi
-  if [ "${n:-0}" -gt 0 ]; then return 0; fi
-  echo "no green CI run that ended in success"
+  mv "$f.part" "$f"
+}
+
+# The jobs of one finished run, kept in $CACHE/jobs-<id>: "<group><tab><job><tab><conclusion>" per job, skipped ones too.
+# A group is the name before " (": the parts of a matrix job, a job split into numbered parts, and the image join are one.
+jobs_file() { # <run id>
+  local f="$CACHE/jobs-$1" body
+  [ ! -e "$f" ] || return 0
+  body="$(api "/actions/runs/$1/jobs?per_page=100")" || return 1
+  if ! printf '%s' "$body" | jq -r '
+    if (.jobs | type) != "array" or .total_count != (.jobs | length) then error("not the whole list") else . end
+    | .jobs[] | [(.name | split(" (")[0]), .name, .conclusion // "no result"] | @tsv' >"$f.part"; then
+    rm -f "$f.part"
+    echo "could not read the jobs of CI run $1 from GitHub (its answer is not the whole list of jobs)" >&2
+    return 1
+  fi
+  mv "$f.part" "$f"
+}
+
+join_with() { # <separator> <word>...
+  local sep="$1" out="$2" w; shift 2
+  for w in "$@"; do out="$out$sep$w"; done
+  printf '%s' "$out"
+}
+
+# One run's answer for the job groups in OPEN (those with no real run found yet). A group that really ran leaves OPEN, and
+# a part that did not pass adds a reason to BAD. Returns 1 only when GitHub can't be read.
+judge_run() { # <id> <sha> <event> <status> <conclusion> <created> <link>
+  local id="$1" at="${2:0:12}" event="$3" status="$4" conclusion="$5" url="$7" g left=() ran bad succeeded
+  if [ "$status" != completed ]; then
+    # A push run still going may yet fail a job it owes, and a commit that skips everything finishes long before it. A
+    # nightly or by-hand run is extra, so an unfinished one is left out.
+    [ "$event" = push ] || return 0
+    BAD+=("the CI run of $at is still going, so there is no result yet for $(join_with ', ' "${OPEN[@]}") ($url)")
+    OPEN=()
+    return 0
+  fi
+  jobs_file "$id" || return 1
+  for g in "${OPEN[@]}"; do
+    ran="$(awk -F'\t' -v g="$g" '$1 == g && $3 != "skipped" { n++ } END { print n + 0 }' "$CACHE/jobs-$id")"
+    if [ "$ran" = 0 ]; then left+=("$g"); continue; fi
+    bad="$(awk -F'\t' -v g="$g" -v at="$at" -v url="$url" '
+      $1 == g && $3 != "skipped" && $3 != "success" { printf "%s%s ended in %s on %s (%s)", sep, $2, $3, at, url; sep = "; " }' "$CACHE/jobs-$id")"
+    [ -z "$bad" ] || BAD+=("$bad")
+  done
+  OPEN=("${left[@]}")
+  # A push run that stopped before its tests started lists them as skipped, or not at all. They were owed, not left out.
+  if [ "${#OPEN[@]}" -gt 0 ] && [ "$event" = push ]; then
+    succeeded="$(awk -F'\t' '$3 == "success" { ok++ } $3 != "success" && $3 != "skipped" { bad++ } END { print (ok ? "some" : "none") (bad ? "" : " and nothing failed") }' "$CACHE/jobs-$id")"
+    case "$conclusion/$succeeded" in
+      success/some*) ;;
+      */none* | *"and nothing failed")
+        BAD+=("the CI run of $at ended in $conclusion before $(join_with ', ' "${OPEN[@]}") ran ($url)")
+        OPEN=() ;;
+    esac
+  fi
+}
+
+# The runs on main's commits before <sha>, nearest commit first and a commit's newest run first, into $CACHE/before-<sha>.
+# GitHub's list is read 100 runs at a time until the look-back is full or the list ends (it gives at most 1,000).
+history_file() { # <full sha>
+  local sha="$1" f="$CACHE/before-$1" page pages=()
+  if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+    echo "could not read main's history: this copy of the repository is shallow" >&2
+    return 1
+  fi
+  git rev-list --first-parent "$sha" >"$CACHE/commits-$sha" || return 1
+  for page in 1 2 3 4 5 6 7 8 9 10; do
+    runs_file "main-$page" "branch=main&per_page=100&page=$page" || return 1
+    pages+=("$CACHE/main-$page")
+    # New runs push older ones onto the next page while the pages are read, so a run can be listed twice.
+    awk -F'\t' 'FNR == NR { pos[$1] = FNR - 1; next } !/^#/ && pos[$2] > 0 && !seen[$1]++ { print pos[$2] "\t" $0 }' \
+      "$CACHE/commits-$sha" "${pages[@]}" | sort -t $'\t' -k1,1n -k7,7r >"$f.all"
+    if [ "$(wc -l <"$f.all")" -ge "$LOOKBACK" ] || [ "$(head -n 1 "$CACHE/main-$page")" != "#100" ]; then break; fi
+  done
+  awk -v n="$LOOKBACK" 'NR <= n' "$f.all" >"$f"
+}
+
+# Rule 1 (BOS-4846): a push CI run of the commit ended in success, and the newest real run of each of its jobs, on the commit
+# itself or before it on main, passed. CI on main skips the jobs a push does not touch, and GitHub calls a run with skipped
+# jobs a success: b79a6b5f (25 Dec 2026) "succeeded" with every test skipped, right after a68a6a42 had failed them.
+# The jobs are those GitHub lists for the commit's own run, so a new, split or renamed job needs no change here.
+# Prints nothing and returns 0 when it passes; the reason and 1 when it does not; "could not read ..." and 75 when GitHub or
+# main's history can't be read.
+ci_reason() {
+  local sha own green pos id at event status conclusion created url
+  local OPEN=() BAD=()
+  sha="$(git rev-parse --verify -q "$1^{commit}")" || sha="$1"
+  own="$CACHE/own-$sha"
+  if ! runs_file "own-$sha" "head_sha=$sha&branch=main&per_page=100"; then echo "could not read the CI runs"; return 75; fi
+  green="$(awk -F'\t' '$3 == "push" && $4 == "completed" && $5 == "success" && !id { id = $1 } END { print id }' "$own")"
+  if [ -z "$green" ]; then echo "no green CI run that ended in success"; return 1; fi
+  if ! jobs_file "$green"; then echo "could not read the CI runs"; return 75; fi
+  mapfile -t OPEN < <(cut -f 1 "$CACHE/jobs-$green" | sort -u)
+  if [ "${#OPEN[@]}" = 0 ]; then
+    echo "could not read the jobs of CI run $green from GitHub (it lists none)" >&2
+    echo "could not read the CI runs"
+    return 75
+  fi
+  # The commit's own runs first: its nightly may have run what its push skipped.
+  while IFS=$'\t' read -r id at event status conclusion created url; do
+    [ "${#OPEN[@]}" -gt 0 ] || break
+    judge_run "$id" "$at" "$event" "$status" "$conclusion" "$created" "$url" || { echo "could not read the CI runs"; return 75; }
+  done < <(grep -v '^#' "$own" | sort -t $'\t' -k6,6r)
+  if [ "${#OPEN[@]}" -gt 0 ]; then
+    if ! history_file "$sha"; then echo "could not read the CI runs"; return 75; fi
+    while IFS=$'\t' read -r pos id at event status conclusion created url; do
+      [ "${#OPEN[@]}" -gt 0 ] || break
+      judge_run "$id" "$at" "$event" "$status" "$conclusion" "$created" "$url" || { echo "could not read the CI runs"; return 75; }
+    done <"$CACHE/before-$sha"
+    for id in "${OPEN[@]}"; do
+      BAD+=("no real run of $id found in the $(wc -l <"$CACHE/before-$sha") CI runs on main before it")
+    done
+  fi
+  [ "${#BAD[@]}" -gt 0 ] || return 0
+  echo "not every CI job has a real pass on it or before it: $(join_with '; ' "${BAD[@]}")"
+  return 1
 }
 
 # Rule 2: every image there for both architectures, as a digest per image. Prints nothing when it passes.
@@ -256,9 +385,33 @@ cmd_docs_record() {
   return 1
 }
 
+# Rule 1 on its own, for release-pick.sh and the pressed Release. The reason goes to stderr.
+cmd_ci() {
+  local sha why rc=0
+  sha="$(git rev-parse --verify -q "${1:?commit}^{commit}")" || die "$1 is not a commit in this repository"
+  why="$(ci_reason "$sha")" || rc=$?
+  case "$rc" in
+    0) echo "${sha:0:12}: every CI job's newest real run passed"; return 0 ;;
+    75) echo "${sha:0:12}: $why, so whether its tests passed is unknown" >&2 ;;
+    *) echo "${sha:0:12}: $why. Re-run the named job on GitHub, or release a later main commit once it has passed there." >&2 ;;
+  esac
+  return "$rc"
+}
+
+# How many CI runs on main before the commit are looked at for a job it skipped (about 6 days of merges).
+LOOKBACK="${RELEASE_CI_LOOKBACK:-300}"
+[[ "$LOOKBACK" =~ ^[1-9][0-9]*$ ]] || die "RELEASE_CI_LOOKBACK must be a whole number of 1 or more"
+# What GitHub answered, kept for this run so that judging many commits asks once. release-pick.sh shares one between calls.
+CACHE="${RELEASE_CANDIDATE_CACHE:-}"
+if [ -z "$CACHE" ]; then
+  CACHE="$(mktemp -d "${TMPDIR:-/tmp}/rc-cache.XXXXXX")"
+  trap 'rm -rf "$CACHE"' EXIT
+fi
+
 case "${1:-}" in
+  ci) shift; cmd_ci "$@" ;;
   newest) shift; cmd_newest "$@" ;;
   explain) shift; cmd_explain "$@" ;;
   docs-record) shift; cmd_docs_record "$@" ;;
-  *) sed -n '2,33p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,/^set -euo/{/^#/p}' "$0" >&2; exit 2 ;;
 esac
