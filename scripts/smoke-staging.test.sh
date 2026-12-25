@@ -22,7 +22,7 @@ const s = http.createServer((req, res) => {
     if (req.url === "/api/health") return send(200, { ok: true, commit });
     if (req.url === "/") return send(200, "<html><body>board</body></html>", "text/html");
     if (req.url === "/api/setup" && req.method === "GET") return send(200, { needsSetup: fresh && !owner });
-    if (req.url === "/api/setup") { if (!fresh || owner) return send(409, { error: "already_set_up" }); if (JSON.parse(data).password.length < 12) return send(400, { error: "invalid" }); owner = JSON.parse(data).password; return send(201, { username: "smoke" }); }
+    if (req.url === "/api/setup") { if (!fresh || owner) return send(409, { error: "already_set_up" }); if (JSON.parse(data).setupCode !== "ABCD-EFGH-JKLM-NPQR") return send(403, { error: "invalid_setup_code" }); if (JSON.parse(data).password.length < 12) return send(400, { error: "invalid" }); owner = JSON.parse(data).password; return send(201, { username: "smoke" }); }
     if (req.url === "/api/login" && fresh) return JSON.parse(data).password === owner ? send(200, { username: "smoke" }) : send(401, { error: "wrong" });
     if (req.url === "/api/login") return ["right", "pa\\ss\"w"].includes(JSON.parse(data).password) ? send(200, { username: "smoke" }) : send(401, { error: "wrong" });
     // nocompany: staging after a reset (no company until the smoke check makes one); broken: creating one fails.
@@ -50,10 +50,17 @@ start_server() { # commit the server reports, then optionally "fresh" (no owner 
 stop_server() { kill "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; SRV_PID=""; }
 cat >"$t/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
-cat "$FAKE_PS"
+case "$*" in
+  # Staging's own log only, asked from the staging folder; an older code comes first, as after a reset. FAKE_CODE is the newest one.
+  "compose -p boss-man-staging -f docker-compose.yml -f deploy/staging.yml logs --no-color server")
+    [[ $PWD == "$FAKE_STG" && -n ${FAKE_CODE:-} ]] || { echo "server-1  | listening"; exit 0; }
+    printf 'server-1  |   One-time setup code: 2222-2222-2222-2222\nserver-1  |   One-time setup code: %s\nserver-1  | listening\n' "$FAKE_CODE" ;;
+  compose*) echo "unexpected: $*" >&2; exit 1 ;;
+  *) cat "$FAKE_PS" ;;
+esac
 FAKE
 chmod +x "$t/bin/docker"
-export PATH="$t/bin:$PATH" FAKE_PS="$t/ps" SMOKE_WAIT=3 SMOKE_TIMEOUT=5
+export FAKE_CODE=ABCD-EFGH-JKLM-NPQR FAKE_STG="$t/stg" PATH="$t/bin:$PATH" FAKE_PS="$t/ps" SMOKE_WAIT=3 SMOKE_TIMEOUT=5
 printf 'c1\nc2\n' >"$t/ps"
 res() { awk -F'\t' -v n="$1" '$1 == n { print $2 }' <<<"$out"; }
 
@@ -86,12 +93,18 @@ if out="$(SMOKE_PRODUCTION_BEFORE="c1,c9" "$here/smoke-staging.sh" "$t/stg" "$sh
 stop_server
 
 # An empty staging (no owner yet): the smoke account is created from the file, then signs in; a second run still signs in,
-# and a file with a different password then fails with the "already has an owner" hint (BOS-2072).
+# and a file with a different password then fails with the "already has an owner" hint (BOS-2072). The server wants the one-time
+# setup code, which the check reads from staging's log by itself (BOS-4208). With no code there, or a wrong one, it says so.
 start_server "$sha" fresh
 printf 'smoke_username=smoke\nsmoke_password=newpass-long-enough\n' >"$t/creds-new"
+if out="$(FAKE_CODE="" SMOKE_CREDENTIALS="$t/creds-new" "$here/smoke-staging.sh" "$t/stg" "$sha")"; then fail "no setup code in the log should fail"; fi
+[[ $(res signin) == fail && $out == *"was not found in staging's server log"* ]] || fail "a missing setup code should be named: $out"
+if out="$(FAKE_CODE=3333-3333-3333-3333 SMOKE_CREDENTIALS="$t/creds-new" "$here/smoke-staging.sh" "$t/stg" "$sha")"; then fail "a wrong setup code should fail"; fi
+[[ $(res signin) == fail && $out == *"refused the one-time setup code"* && $out != *3333-3333* ]] || fail "a refused setup code should be named, not printed: $out"
 out="$(SMOKE_CREDENTIALS="$t/creds-new" "$here/smoke-staging.sh" "$t/stg" "$sha")" || fail "fresh staging run failed: $out"
 [[ $(res signin) == pass && $(res ticket) == pass ]] || fail "fresh staging should create the smoke account: $out"
 [[ $out == *"first owner"* ]] || fail "fresh run should say it created the account: $out"
+[[ $out != *"$FAKE_CODE"* ]] || fail "the setup code was printed"
 out="$(SMOKE_CREDENTIALS="$t/creds-new" "$here/smoke-staging.sh" "$t/stg" "$sha")" || fail "second run failed: $out"
 [[ $(res signin) == pass && $out != *"first owner"* ]] || fail "second run should just sign in: $out"
 if out="$(SMOKE_CREDENTIALS="$t/creds-bad" "$here/smoke-staging.sh" "$t/stg" "$sha")"; then fail "other password should fail"; fi
