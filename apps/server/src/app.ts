@@ -65,7 +65,7 @@ import { serverHealthService, type ServerHealth, type ServerHealthDeps } from ".
 import { createPermissionLog } from "./services/permission-log.js";
 import { permissionStore } from "./services/permission-store.js";
 import { selfDeployService } from "./services/self-deploy.js";
-import { releaseWatchService } from "./services/release-watch.js";
+import { buildNtfyRouteReader, releaseWatchService } from "./services/release-watch.js";
 import { deployWaitService } from "./services/deploy-wait.js";
 import { readUpdateChain } from "./services/update-chain.js";
 import { hostFactsService, OWNER_FACTS } from "./services/host-facts.js";
@@ -1976,12 +1976,10 @@ export async function buildApp(opts: AppOptions) {
   // BOS-2663: an install from the published images looks for a newer release at least daily and tells the owner once per version.
   // Without the three BOSSMAN_ values the updater hands each server colour (a source install), the service is off and offers nothing.
   // BOS-4040: also syncs the owner's saved ntfy route to the updater watchman and reports recorded outage incidents to the feed & CEO.
-  const readNtfyRoute = async () => {
-    const ntfy = (await notes.getSettings()).ntfy;
-    if (!ntfy) return null;
-    const token = ntfy.tokenSecretId ? await secretsSvc.reveal(ntfy.tokenSecretId).catch(() => null) : null;
-    return { url: ntfy.url, topic: ntfy.topic, token };
-  };
+  const readNtfyRoute = buildNtfyRouteReader({
+    getSettings: () => notes.getSettings(),
+    revealSecret: (id) => secretsSvc.reveal(id),
+  });
   const releaseWatch = releaseWatchService(db, {
     fetch: opts.fetch,
     now: opts.now,
