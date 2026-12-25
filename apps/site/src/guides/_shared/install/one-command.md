@@ -26,7 +26,7 @@ That second command uses the first address `hostname -I` prints. If your machine
 
 The command is safe to run again. If the `boss-man` folder already has Boss Man in it, it keeps the two files, the keys and all your data, says what it kept, and only starts anything that has stopped. It never installs a newer release over a running one: do that with the **Install** button in Settings. Every time it ends well it prints a command that copies the two keys into one file (on a repeat run it says "if you have not copied them yet"). Run it once and move that file off this machine: without the master key, Boss Man cannot read your stored secrets again.
 
-If it says the newest release could not be found, or stops with `curl: (22)` straight away, GitHub did not name the newest release or did not hand over the script (GitHub may be having trouble, or be turning away too many requests from your address). Nothing has been installed. Wait a few minutes and paste it again.
+If it says the newest release could not be found, or stops with a `curl:` error straight away, your machine could not reach GitHub, or GitHub did not name the newest release or did not hand over the script (GitHub may be having trouble, or be turning away too many requests from your address). Nothing has been installed. Wait a few minutes and paste it again.
 
 If you have [cosign](https://docs.sigstore.dev/cosign/installation/) installed, the command also checks the signature of the two files. Without it, it says so and carries on.
 
