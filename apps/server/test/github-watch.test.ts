@@ -45,7 +45,8 @@ function stub() {
     gh.calls.push({ url, auth: new Headers(init?.headers).get("authorization") });
     if (gh.mode === "401") return json(401, { message: "Bad credentials" });
     if (gh.mode === "404") return json(404, { message: "Not Found" });
-    if (gh.mode === "403") return json(403, { message: "Resource not accessible by personal access token" });
+    // The token in these tests can never close an alert.
+    if (gh.mode === "403" || init?.method === "PATCH") return json(403, { message: "Resource not accessible by personal access token" });
     if (gh.mode === "rate") return json(403, { message: "API rate limit exceeded" }, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(gh.resetAt) });
     const u = new URL(url);
     if (u.pathname === `/repos/${REPO}/dependabot/alerts`) {
@@ -121,6 +122,7 @@ async function setup(opts: { token?: string | undefined; support?: boolean } = {
 
 const notes = async (companyId: string) => (await t!.db.select().from(feedbackNotes).where(eq(feedbackNotes.companyId, companyId))).sort((a, b) => a.externalId!.localeCompare(b.externalId!));
 const iso = (ms: number) => new Date(ms).toISOString();
+const readCards = async (companyId: string) => (await t!.db.select().from(decisions).where(eq(decisions.companyId, companyId))).filter((d) => d.question.startsWith("Boss Man can't read"));
 
 describe("card key (BOS-2565)", () => {
   it("is stable for the same project and differs when the project changes", () => {
@@ -307,6 +309,26 @@ describe("errors", () => {
     expect(await c.svc.get(c.project.id)).toMatchObject({ status: "ok", failures: 0, lastError: null });
     const [card] = await t!.db.select().from(decisions).where(eq(decisions.id, open[0]!.id));
     expect(card!.status).not.toBe("open");
+  });
+
+  it("raises a new card when the token stops working again after its card was answered (BOS-4788)", async () => {
+    const c = await setup();
+    const cards = () => t!.db.select().from(decisions).where(eq(decisions.companyId, c.company.id));
+    const pass = async (mode: "ok" | "401") => {
+      c.gh.mode = mode;
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass("401");
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    await pass("401");
+    expect(await cards()).toHaveLength(1);
+    await pass("ok");
+    await pass("401");
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).not.toBe(first!.id);
   });
 
   it("says plainly when the repo isn't found, the token lacks a permission, or no token is granted", async () => {
@@ -633,5 +655,62 @@ describe("security alerts (BOS-1929)", () => {
     await c.svc.runOne(c.project.id);
     expect((await c.svc.get(c.project.id))!.alertsError).toBeNull();
     expect((await t!.db.select().from(decisions).where(eq(decisions.companyId, c.company.id)))[0]!.status).not.toBe("open");
+  });
+
+  it("raises a new card when the alerts become unreadable again after that card was answered (BOS-4788)", async () => {
+    const c = await setup();
+    c.gh.secrets = [];
+    const cards = () => readCards(c.company.id);
+    const pass = async (dependabot: "forbidden" | []) => {
+      c.gh.dependabot = dependabot;
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass("forbidden");
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    await pass("forbidden");
+    expect(await cards()).toHaveLength(1);
+    await pass([]);
+    await pass("forbidden");
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).not.toBe(first!.id);
+  });
+
+  it("raises a new card when a second permission is lost after the card for the first was answered (BOS-4788)", async () => {
+    const c = await setup();
+    c.gh.secrets = [];
+    c.gh.dependabot = "forbidden";
+    const cards = () => readCards(c.company.id);
+    const pass = async () => {
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass();
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    c.gh.secrets = "forbidden";
+    await pass();
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("Secret scanning alerts (read)");
+  });
+
+  it("does not raise the answered read card again after a refused close (BOS-4788)", async () => {
+    const c = await setup();
+    c.gh.dependabot = "forbidden";
+    c.gh.secrets = [{ number: 1, state: "open", type: "Some token", value: secretValue }];
+    const pass = async () => {
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass();
+    const [first] = await readCards(c.company.id);
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    const [alertTicket] = await allTickets(c.company.id);
+    expect((await c.svc.alertClose(c.company.id, c.ceo!.id, alertTicket!.id, { reason: "revoked", rotation: "Rotated the example token" })).ok).toBe(false);
+    await pass();
+    expect(await readCards(c.company.id)).toHaveLength(1);
   });
 });

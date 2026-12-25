@@ -588,6 +588,9 @@ export type RunRow = {
   outputTokens?: number | null;
   cachedReadTokens?: number | null;
   cachedWriteTokens?: number | null;
+  /** Peak anonymous resident memory over the run, in bytes (BOS-4036): agent program itself and programs it started. */
+  peakAgentMemoryBytes?: number | null;
+  peakChildrenMemoryBytes?: number | null;
   /** "subscription" or "api_credit": subscriptions show tokens, API credit shows money. */
   fundingKind?: string | null;
   /** The cost check's result (BOS-1866/3381): "skipped:no_list_price" means this run's money is not counted. */
@@ -646,6 +649,10 @@ export type Notice = {
   link: string;
   pushedAt: string | null;
   pushError: string | null;
+  /** BOS-3724: how many times Boss Man reminded the owner of this open card, on the card's own row (no separate flag). */
+  remindedCount?: number;
+  /** BOS-3724: when the card's row was last reminded; the feed orders by the later of this and createdAt. */
+  remindedAt?: string | null;
   readAt: string | null;
   createdAt: string;
 };

@@ -1,7 +1,7 @@
 // BOS-3111 (DR-080 C): one subscription row per ticket and event. The event key is the shared eventKey() of the watch's
 // words, or the name of a WATCH_TRIGGERS event. wakeWatchers (watch-triggers.ts) reads the rows when an event fires.
-import { and, eq, inArray, isNotNull, ne, or } from "drizzle-orm";
-import { eventKey, triggerForEventKey, type WatchTrigger } from "@boss-man/shared";
+import { and, eq, inArray, isNotNull, ne, notInArray, or } from "drizzle-orm";
+import { eventKey, triggerForEventKey, WATCH_TRIGGERS, type WatchTrigger } from "@boss-man/shared";
 import { eventSubscriptions, tickets } from "../db/schema.js";
 import type { Db } from "../db/client.js";
 
@@ -11,9 +11,9 @@ export function subscriptionKey(watchingFor: string | null, watchTrigger: string
   return watchingFor ? eventKey(watchingFor) : null;
 }
 
-/** Subscribes the ticket to the event its watch names. Returns the key, or null when the watch names none (nothing is written). */
+/** Subscribes the ticket to the trigger its watch names (BOS-3707: never from its words). Returns the key, or null when it names none (nothing is written). */
 export async function subscribeTicket(db: Db, ticketId: string, watchingFor: string | null, watchTrigger: string | null): Promise<string | null> {
-  const key = subscriptionKey(watchingFor, watchTrigger);
+  const key = subscriptionKey(null, watchTrigger);
   if (!key) return null;
   await db.insert(eventSubscriptions).values({ eventKey: key, ticketId, watchingFor }).onConflictDoNothing();
   return key;
@@ -29,10 +29,14 @@ export async function pruneEndedSubscriptions(db: Db): Promise<void> {
   await db.delete(eventSubscriptions).where(inArray(eventSubscriptions.ticketId, ended));
 }
 
-/** Ticket ids subscribed to any event key that `trigger` fires. */
+/**
+ * Ticket ids subscribed to `trigger`. BOS-3707: only a subscription made with a named watch_trigger counts (its key is the
+ * trigger's own name). A row a watch's words once gave ("next update", "runner rebuild") no longer wakes anyone: the
+ * words matched events the watch was not for, and woke one ticket 25 to 34 times a week.
+ */
 export async function subscribersOf(db: Db, trigger: WatchTrigger): Promise<string[]> {
   const rows = await db.select({ key: eventSubscriptions.eventKey, ticketId: eventSubscriptions.ticketId }).from(eventSubscriptions);
-  return [...new Set(rows.filter((r) => triggerForEventKey(r.key) === trigger).map((r) => r.ticketId))];
+  return [...new Set(rows.filter((r) => r.key === trigger).map((r) => r.ticketId))];
 }
 
 /** Records that the event reached this ticket's subscriptions. */
@@ -46,8 +50,9 @@ export type DryRunRow = { ticketId: string; title: string; watchingFor: string |
 export type DryRunUnmapped = { ticketId: string; title: string; watchingFor: string | null; key: string | null; why: string };
 
 /**
- * Read-only: for every open watching ticket, the event it would subscribe to, and which watches match no event Boss
- * Man fires (listed, never guessed). Nothing is written.
+ * Read-only: for every open watching ticket, the event it is subscribed to, and which watches name no trigger (listed,
+ * never guessed). BOS-3707: only a named watch_trigger maps; words alone, even "the next real update", are listed as
+ * unmapped with the reason. Nothing is written.
  */
 export async function dryRunEventWatches(db: Db, companyId?: string): Promise<{ mapped: DryRunRow[]; unmapped: DryRunUnmapped[] }> {
   const rows = await db
@@ -58,16 +63,23 @@ export async function dryRunEventWatches(db: Db, companyId?: string): Promise<{ 
   const mapped: DryRunRow[] = [];
   const unmapped: DryRunUnmapped[] = [];
   for (const r of rows) {
-    const key = subscriptionKey(r.watchingFor, r.watchTrigger);
+    const key = subscriptionKey(null, r.watchTrigger);
     const trigger = key ? triggerForEventKey(key) : null;
     if (key && trigger) mapped.push({ ticketId: r.id, title: r.title, watchingFor: r.watchingFor, key, trigger, subscribed: have.has(`${key}|${r.id}`) });
-    else unmapped.push({ ticketId: r.id, title: r.title, watchingFor: r.watchingFor, key, why: key ? `"${key}" has no firing point yet` : "the words name no event (a duration or a plain re-read)" });
+    else {
+      const wordsKey = subscriptionKey(r.watchingFor, null);
+      unmapped.push({ ticketId: r.id, title: r.title, watchingFor: r.watchingFor, key: wordsKey, why: wordsKey ? `its words name "${wordsKey}", but only a named watch_trigger wakes a watch (BOS-3707)` : "it names no watch_trigger" });
+    }
   }
   return { mapped, unmapped };
 }
 
-/** The real move, run only after the dry run's list is approved: subscribes every mapped watch. Returns how many rows were new. */
+/**
+ * Subscribes every watch that names a trigger, and drops the rows its words once gave (BOS-3707: they no longer wake
+ * anyone). Idempotent. Returns how many rows were new.
+ */
 export async function backfillEventSubscriptions(db: Db): Promise<number> {
+  await db.delete(eventSubscriptions).where(notInArray(eventSubscriptions.eventKey, [...WATCH_TRIGGERS]));
   const { mapped } = await dryRunEventWatches(db);
   let added = 0;
   for (const m of mapped) {

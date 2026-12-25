@@ -20,6 +20,9 @@ const remergePendingSql = (b: string) =>
  *
  * BOS-3568: without the re-merge half, the "nothing holds it any more" sweep saw no blocker while openBlockers saw one,
  * so it neither freed the ticket nor let the Board show what it waited on ("no blocker recorded" for hours).
+ *
+ * BOS-4632: a build's own check (the blocker's checks_ticket_id is the waiting ticket) never holds it: see `notOwnCheck`
+ * in ticket-links.ts.
  */
 export const ticketBlockerOpenSql = (d: string, b: string) =>
-  sql`(${sql.raw(b)}.system_state <> 'done' and (not (${sql.raw(d)}.until = 'merged' and ${sql.raw(b)}.merge_commit is not null) or (${sql.raw(d)}.until = 'merged' and ${remergePendingSql(b)})))`;
+  sql`(${sql.raw(b)}.system_state <> 'done' and ${sql.raw(b)}.checks_ticket_id is distinct from ${sql.raw(d)}.blocked_ticket_id and (not (${sql.raw(d)}.until = 'merged' and ${sql.raw(b)}.merge_commit is not null) or (${sql.raw(d)}.until = 'merged' and ${remergePendingSql(b)})))`;

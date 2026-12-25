@@ -111,17 +111,22 @@ export function starterJobsService(db: Db, deps: StarterJobsDeps) {
       await db.delete(settings).where(eq(settings.key, claimKey(companyId, key)));
     },
 
-    /** The weekly cock-ups review goes to the senior developer once one is hired, if the CEO still holds it. */
-    async handOverCockUps(companyId: string, team?: Team) {
+    /**
+     * The weekly cock-ups review goes to the senior developer once one is hired, if the CEO still holds it. Returns the
+     * moved ticket and its previous holder, so a team Undo can give it back (BOS-4645).
+     */
+    async handOverCockUps(companyId: string, team?: Team): Promise<{ ticketId: string; from: string } | null> {
       const members = team ?? (await db.select({ id: agents.id, role: agents.role, template: agents.template }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt))));
       const senior = members.find((a) => a.template === "senior-dev")?.id;
       const ceo = members.find((a) => a.role === "ceo")?.id;
-      if (!senior || !ceo) return;
+      if (!senior || !ceo) return null;
       const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, claimKey(companyId, "cock-ups-review")));
       const ticketId = (row?.value as { ticketId?: string | null } | undefined)?.ticketId;
-      if (!ticketId) return;
+      if (!ticketId) return null;
       const moved = await db.update(tickets).set({ assigneeAgentId: senior }).where(and(eq(tickets.id, ticketId), eq(tickets.assigneeAgentId, ceo))).returning({ id: tickets.id });
-      if (moved.length) await record(db, { companyId, ticketId, agentId: null, kind: "regular job handed over", summary: "The weekly cock-ups review now belongs to the senior developer, who has been hired" });
+      if (!moved.length) return null;
+      await record(db, { companyId, ticketId, agentId: null, kind: "regular job handed over", summary: "The weekly cock-ups review now belongs to the senior developer, who has been hired" });
+      return { ticketId, from: ceo };
     },
   };
 }

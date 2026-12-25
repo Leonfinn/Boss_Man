@@ -175,9 +175,8 @@ cmd_run_guide_command() {
   echo "Running guide command from $html:"
   echo "  $cmd"
   started=$SECONDS
-  # Run with `bash -e -c` (not pipefail): a user's interactive shell does not set pipefail, and an inner `curl | grep -m1`
-  # without ?per_page=1 can exit 23 when grep closes the pipe early. A failed outer `curl | bash` (404) is caught by the
-  # post-run checks below (downloaded files, "Boss Man is running" output, and /api/health).
+  # Run with `bash -e -c` (not pipefail), as a user's interactive shell would. A failed `curl | bash` (404) is then caught
+  # by the post-run checks below (downloaded files, "Boss Man is running" output, and /api/health).
   rc=0
   (
     export HOME="$GUIDE_HOME"
@@ -202,7 +201,7 @@ cmd_run_guide_command() {
     local got_ver
     got_ver="$(grep -s '^BOSSMAN_VERSION=' "$dir/images.env" | tail -n 1 | cut -d= -f2- || true)"
     if [ "$got_ver" != "$want_ver" ]; then
-      echo "::error title=Built guide install command installed wrong version::Expected BOSSMAN_VERSION=$want_ver in $dir/images.env, got '${got_ver:-<missing>}' (the releases API may not have returned v$want_ver first)." >&2
+      echo "::error title=Built guide install command installed wrong version::Expected BOSSMAN_VERSION=$want_ver in $dir/images.env, got '${got_ver:-<missing>}' (the releases feed may not list v$want_ver first)." >&2
       return 1
     fi
   fi

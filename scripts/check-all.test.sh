@@ -712,4 +712,24 @@ step_fail_rc=0
 [ "$step_fail_rc" -eq 1 ] || fail "step fail: rc $step_fail_rc, want 1"
 grep -q "^check-all: step test:server took [0-9]*s (exit 1," "$wt/step-fail.out" || fail "step fail: missing timed line: $(cat "$wt/step-fail.out")"
 ! grep -q "^PASS " "$wt/step-fail.out" || fail "step fail: unexpected PASS line: $(cat "$wt/step-fail.out")"
+# BOS-4792: every package is typechecked even after one fails, then nothing after the typechecks runs.
+awk '/^typecheck_failed=0$/{p=1} p{print} p&&/^fi$/{exit}' "$here/check-all.sh" >"$wt/typecheck-block.sh"
+[ -s "$wt/typecheck-block.sh" ] || fail "typecheck: block not found in check-all.sh"
+mkdir -p "$wt/tc/a" "$wt/tc/b"
+echo '{"scripts":{"typecheck":"tsc"}}' | tee "$wt/tc/a/package.json" >"$wt/tc/b/package.json"
+typecheck_case() { # typecheck_case <step that fails, or none>: runs the block with a stub step; its status is in tc_rc
+  tc_rc=0
+  # step() is called by the sourced block, which ShellCheck cannot see (SC2317).
+  # shellcheck disable=SC1091,SC2034,SC2317
+  (set -euo pipefail; pkg_dirs=("$wt/tc/a" "$wt/tc/b"); bad=$1; step() { echo "ran $1"; [ "$1" != "$bad" ]; }; . "$wt/typecheck-block.sh"; echo "went on") >"$wt/tc.out" 2>&1 || tc_rc=$?
+}
+typecheck_case typecheck:a
+[ "$tc_rc" -eq 1 ] || fail "typecheck fails: rc $tc_rc, want 1: $(cat "$wt/tc.out")"
+grep -qx "ran typecheck:b" "$wt/tc.out" || fail "typecheck fails: the next package was not typechecked: $(cat "$wt/tc.out")"
+grep -q "^SKIP  build, tests, .*: a typecheck failed" "$wt/tc.out" || fail "typecheck fails: no SKIP line with the reason: $(cat "$wt/tc.out")"
+! grep -q "went on" "$wt/tc.out" || fail "typecheck fails: the check carried on: $(cat "$wt/tc.out")"
+typecheck_case none
+[ "$tc_rc" -eq 0 ] || fail "typechecks pass: rc $tc_rc: $(cat "$wt/tc.out")"
+grep -q "went on" "$wt/tc.out" || fail "typechecks pass: the check stopped: $(cat "$wt/tc.out")"
+! grep -q "^SKIP" "$wt/tc.out" || fail "typechecks pass: a step was skipped: $(cat "$wt/tc.out")"
 echo "check-all.test.sh: ok"

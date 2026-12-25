@@ -195,6 +195,25 @@ describe("spend caps (R53)", () => {
     expect(await c.scheduler.tick()).toMatchObject({ launched: 1 });
   });
 
+  it("asks about the ticket cap again a day after the card was answered, if the ticket is still at it (BOS-4788)", async () => {
+    let clock = new Date("2026-10-20T10:00:00Z");
+    const c = (ctx = await setup({}, () => clock));
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { ticketCostCapUsd: 1 });
+    const fs = (await c.req("POST", "/api/funding-sources", { name: "API", kind: "api_payg", provider: "anthropic" })).json();
+    const runId = randomUUID();
+    await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId: c.ticket.id, endedAt: clock });
+    await c.db.insert(costEvents).values({ fundingSourceId: fs.id, companyId: c.company.id, runId, costMicros: 2e6 });
+    await c.scheduler.wake({ agentId: c.worker.id, ticketId: c.ticket.id, reason: "assigned" });
+    await c.scheduler.tick();
+    const cards = () => c.db.select().from(decisions).where(eq(decisions.kind, "budget"));
+    await c.db.update(decisions).set({ status: "answered", answer: "Stop work on it", answeredAt: clock }).where(eq(decisions.id, (await cards())[0]!.id));
+
+    clock = new Date(clock.getTime() + 25 * 60 * 60_000);
+    await c.scheduler.wake({ agentId: c.worker.id, ticketId: c.ticket.id, reason: "assigned" });
+    await c.scheduler.tick();
+    expect((await cards()).map((d) => d.status).sort()).toEqual(["answered", "open"]);
+  });
+
   it("a project's monthly cap holds its new runs, asks once, leaves other projects alone and resets next month", async () => {
     let clock = new Date("2026-10-20T10:00:00Z");
     const c = (ctx = await setup({}, () => clock));

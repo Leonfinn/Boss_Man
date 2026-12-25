@@ -2866,6 +2866,28 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
   });
 
+  // A container's program, or what find hands to xargs, is first read only to see whether it prints the environment
+  // (BOS-4614). That trial must not count as having read it: the -c script and the "too deeply" limit were lost (BOS-4568).
+  it.each([
+    "find /proc/self -name environ | xargs npx -c 'rm -rf /srv/data'",
+  ])("asks the owner for a delete in a -c script that xargs runs: %s", (cmd) => {
+    expect(commandRisks(cmd).some((r) => r.why.includes("rm"))).toBe(true);
+    expect(evaluatePermission(exec(cmd), []).outcome).not.toBe("allow");
+  });
+
+  it.each([
+    "docker exec c npx -c 'rm -rf /srv/data'",
+    "docker run img npm exec -c 'rm -rf /srv/data'",
+    "docker compose exec web npx -c 'rm -rf /srv/data'",
+    "kubectl exec p -- npx -c 'rm -rf /srv/data'",
+    "lxc exec c -- npx -c 'rm -rf /srv/data'",
+    "lxc-attach -n c -- npx -c 'rm -rf /srv/data'",
+  ])("asks the owner for a delete in a -c script inside a container: %s", (cmd) => {
+    expect(commandRisks(cmd).length).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe("owner");
+  });
+
+
   // Freddy's round 5 command: about 2,000 readings of the last word before each reading was judged once and the limit
   // counted characters (536 s at 100,000 characters). The judge asks at both sizes.
   it.each([2_000, 100_000])("reads a %i-character word behind 11 package runners again no more than the limit allows (BOS-4568)", (chars) => {
@@ -3157,7 +3179,7 @@ describe("commands that print environment values are refused at once (BOS-4569)"
   });
 
   it("doesn't take a container's service name for the program", () => {
-    expect(evaluatePermission(exec("docker compose exec app env"), []).rule).not.toBe(ENV_PRINT_RULE);
+    expect(evaluatePermission(exec("docker compose exec env ls"), []).outcome).toBe("allow");
   });
 
   it("covers a command sent without the shell kind, or as the title alone", () => {
@@ -3167,7 +3189,7 @@ describe("commands that print environment values are refused at once (BOS-4569)"
   });
 
   it("names the safe forms in the hint, and those are not refused", () => {
-    for (const safe of ["env | cut -d= -f1", "printenv PATH", "env X=1 program"]) {
+    for (const safe of ["env -0 | cut -z -d= -f1 | tr '\\0' '\\n'", "printenv PATH", "env X=1 program"]) {
       expect(ENV_PRINT_HINT).toContain(`\`${safe}\``);
       expect(evaluatePermission(exec(safe), []).outcome, safe).toBe("allow");
     }
