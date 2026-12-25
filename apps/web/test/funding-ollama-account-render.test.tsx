@@ -226,6 +226,7 @@ afterAll(async () => {
 
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `funding-ollama-account-${name}.png`) : null);
+const keyShotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `funding-ollama-key-${name}.png`) : null);
 
 const page = (s: FundingStatus) =>
   `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div data-card>${renderToStaticMarkup(<SourceCard s={s} />)}</div></main></body></html>`;
@@ -376,6 +377,8 @@ for (const { name: engine, browser: b } of engines) {
               expect(g.help).toContain(provider === "ollama" ? "OLLAMA_API_KEY" : provider === "openrouter" ? "OPENROUTER_API_KEY" : "SYNTHETIC_API_KEY");
               expect(g.help).toContain("Settings → Secrets");
             }
+            const path = await keyShotPath(`${engine}-${d.name}-${provider}`);
+            if (path) await p.screenshot({ path, fullPage: true });
           } finally {
             await p.close();
           }
