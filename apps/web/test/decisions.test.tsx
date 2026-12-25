@@ -5,6 +5,7 @@ import type { Company, Decision } from "../src/api";
 import { Decisions, kindKeyOf } from "../src/pages/Decisions";
 import { when } from "../src/pages/Runs";
 import { clearAllDrafts } from "../src/drafts";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   clearAllDrafts();
@@ -774,13 +775,12 @@ describe("model change cards (BOS-128)", () => {
       { id: "f1", name: "Own Claude", kind: "subscription", provider: "anthropic" },
       { id: "f3", name: "Own Claude 2", kind: "subscription", provider: "anthropic" },
     ];
-    const fetch = vi.fn(async (url: string) => {
-      if (String(url) === "/api/companies/c1/funding-sources") return new Response(JSON.stringify(own), { status: 200, headers: { "content-type": "application/json" } });
-      if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([...own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }]), { status: 200, headers: { "content-type": "application/json" } });
-      if (String(url).endsWith("/models")) return new Response(JSON.stringify({ runner: {}, api: [] }), { status: 200, headers: { "content-type": "application/json" } });
-      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    stubFetchByUrl({
+      "/api/companies/c1/funding-sources": own,
+      "/api/funding-sources": [...own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }],
+      "/api/companies/c1/models": { runner: {}, api: [] },
+      "/api/decisions/tally": { open: 1, waiting: 0 },
     });
-    vi.stubGlobal("fetch", fetch);
     const card = modelChange({
       context: {
         type: "model_change",

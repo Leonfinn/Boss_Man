@@ -666,6 +666,9 @@ function Edit({ a, sources, currentSource, lists, refresh, onSaved, template, po
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
   const beforeFit = a.fundingSourceId ? (fits.find((s) => s.id === a.fundingSourceId) ?? null) : null;
   const needsPayg = movesToPayAsYouGo(beforeFit, picked);
+  // The shown account can differ from the stored one (e.g. "Choose one" opened an unpaid agent's Paid from), so
+  // saving it is a real change even when the form fields match what loaded.
+  const fundingDirty = (picked?.id ?? null) !== (a.fundingSourceId ?? null);
   // No source can pay for a named model: only when the company has sources to judge by (BOS-3335). A blank model
   // is the harness's default (BOS-3586): with no account that can run the harness the agent still saves on the
   // company's own login, so only a named model is blocked here.
@@ -761,7 +764,7 @@ function Edit({ a, sources, currentSource, lists, refresh, onSaved, template, po
               </button>
             )}
           </div>
-          <SaveButton {...sv} busy={busy} disabled={noSource} style={{ alignSelf: "flex-start" }} />
+          <SaveButton {...sv} dirty={sv.dirty || fundingDirty} busy={busy} disabled={noSource} style={{ alignSelf: "flex-start" }} />
         </form>
       )}
       {!retired && <Picture a={a} run={run} />}

@@ -385,19 +385,13 @@ describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
 describe("setup wizard refresh", () => {
   it("BOS-3586 review: the Setup CEO picker lists only accounts this company can use", async () => {
     const own = { id: "own", name: "Our Claude", kind: "subscription", provider: "anthropic" };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        const body =
-          url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
-          : url === "/api/companies/c1/funding-sources" ? [own]
-          : url === "/api/funding-sources" ? [own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }]
-          : url.endsWith("/setup-checklist") ? []
-          : url.endsWith("/projects") ? [project]
-          : {};
-        return new Response(JSON.stringify(body), { status: 200 });
-      }),
-    );
+    stubFetchByUrl({
+      "/api/setup-progress": { dismissed: false, step: 6, companyId: "c1" },
+      "/api/companies/c1/funding-sources": [own],
+      "/api/funding-sources": [own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }],
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [project],
+    });
     const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;

@@ -135,6 +135,20 @@ describe("paid from follows the model (BOS-3335)", () => {
     expect(warning.closest(".agent-body")?.querySelector('a[href="#/setup"]')).toBeNull();
   });
 
+  it("Choose one on an unpaid row lets the owner save the shown account (BOS-3586)", async () => {
+    // The row's "Choose one" opens the agent's own Paid from; the shown plan must be saveable without editing another field.
+    stub([agent({ model: null, agentKind: "claude", fundingSourceId: null, funding: null })], [source("plan", "Claude Max", "anthropic")]);
+    const fetchMock = vi.mocked(fetch);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Choose one" }));
+    const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    await waitFor(() => expect(save.disabled).toBe(false));
+    fireEvent.click(save);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PATCH")!;
+    expect(JSON.parse(String((patch[1] as RequestInit).body))).toMatchObject({ fundingSourceId: "plan" });
+  });
+
   it("a row with no account when the company has no account at all links to the setup step to connect one (BOS-3586)", async () => {
     // Criterion 3: with no funding source connected, there is nowhere to choose from, so the warning opens the setup
     // step that connects an account instead.
