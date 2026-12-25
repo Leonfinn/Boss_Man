@@ -263,7 +263,7 @@ export const CheckAckCommand = z.object({ type: z.literal("check.ack"), jobId: U
 /** A running check job printed something: the log tail so far (BOS-316). */
 export const CheckProgressMessage = z.object({ type: z.literal("check.progress"), jobId: Uuid, tail: z.string().max(20_000) });
 /** A check job ended (BOS-316). commit is the commit that was checked; the server ignores an answer for any other. */
-export const CheckDoneMessage = z.object({ type: z.literal("check.done"), jobId: Uuid, commit: z.string().max(64), exitCode: z.number().int().nullable(), timedOut: z.boolean(), tail: z.string().max(20_000), fullLog: z.string().max(2_000_000).optional(), /** BOS-1923: each step's seconds and whether the full check ran, read from the output on the machine (a passing check sends no log). */ stages: z.array(z.object({ name: z.string().max(60), seconds: z.number().int().min(0), /** BOS-4296: the test files a test step ran, and true for a related-test step that was skipped as too broad. */ files: z.number().int().min(0).max(100_000).optional(), skipped: z.boolean().optional() })).max(60).optional(), ranFull: z.boolean().optional() });
+export const CheckDoneMessage = z.object({ type: z.literal("check.done"), jobId: Uuid, commit: z.string().max(64), exitCode: z.number().int().nullable(), timedOut: z.boolean(), tail: z.string().max(20_000), fullLog: z.string().max(2_000_000).optional(), /** BOS-1923: each step's seconds and whether the full check ran, read from the output on the machine (a passing check sends no log). */ stages: z.array(z.object({ name: z.string().max(60), seconds: z.number().int().min(0), /** BOS-4296: the test files a test step ran, and true for a related-test step that was skipped as too broad. */ files: z.number().int().min(0).max(100_000).optional(), skipped: z.boolean().optional() })).max(60).optional(), ranFull: z.boolean().optional(), /** BOS-4026: each squeezed test file and its outcome (pass, failed, no_answer, error), read from SQUEEZE lines. */ squeeze: z.array(z.object({ file: z.string().max(200), result: z.enum(["pass", "failed", "no_answer", "error"]) })).max(20).optional() });
 
 export const RunnerCommand = z.discriminatedUnion("type", [
   z.object({
@@ -329,7 +329,9 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * started shows only its own changes (BOS-694). Without it, or when origin can't be reached, the
    * recorded base stands.
    */
-  z.object({ type: z.literal("workspace.diff"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, range: z.enum(["base", "last_turn"]).optional(), baseRef: z.string().min(1).max(200).optional() }),
+  // BOS-4656: a later page of a long review diff sends the base and head page 1 used. The runner then diffs exactly
+  // that pair, without fetching or recomputing the merge-base, and refuses if the branch moved or the base is gone.
+  z.object({ type: z.literal("workspace.diff"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, range: z.enum(["base", "last_turn"]).optional(), baseRef: z.string().min(1).max(200).optional(), pinnedBase: CommitId.optional(), pinnedHead: CommitId.optional() }),
   /** BOS-3150: the ticket's branch head only (the `head` workspace.diff reports), with no fetch, lock or diff; answered with { head }. Sent only to runners with the "branch-head" feature. */
   z.object({ type: z.literal("workspace.head"), requestId: z.string(), projectId: Uuid, ticketId: Uuid }),
   /** Reads one file of a ticket's work: its worktree if it has one here, else its branch (R77). */
@@ -696,13 +698,20 @@ export type WorkspaceDiff = {
 
 /** The outcome of a ticket's check (R47). */
 /** fenced: set only when the check was asked to run fenced, saying whether it was. */
-export type VerifyResult = { ok: boolean; exitCode: number | null; timedOut: boolean; output: string; ms: number; fenced?: boolean; /** BOS-1228: the whole log of a server-queued job, cut and redacted by the runner (see prepareFullLog). */ fullLog?: string; /** BOS-1923: per-step seconds and whether the full check ran, for a queued job. */ stages?: Array<{ name: string; seconds: number; files?: number; skipped?: boolean }>; ranFull?: boolean; /** BOS-1228: set by the server when the failed job's whole log is kept (read with the check_log tool). */ keptLog?: { jobId: string; chars: number; ticketId: string } };
+export type VerifyResult = { ok: boolean; exitCode: number | null; timedOut: boolean; output: string; ms: number; fenced?: boolean; /** BOS-1228: the whole log of a server-queued job, cut and redacted by the runner (see prepareFullLog). */ fullLog?: string; /** BOS-1923: per-step seconds and whether the full check ran, for a queued job. */ stages?: Array<{ name: string; seconds: number; files?: number; skipped?: boolean }>; ranFull?: boolean; /** BOS-4026: per-file squeeze outcomes, for a queued job. */ squeeze?: Array<{ file: string; result: "pass" | "failed" | "no_answer" | "error" }>; /** BOS-1228: set by the server when the failed job's whole log is kept (read with the check_log tool). */ keptLog?: { jobId: string; chars: number; ticketId: string } };
 /**
  * A ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): one folder per ticket on the workspaces disk, so a proof
  * or a check log outlives the runner and the temp sweep. Kept a week, or a few hours once the ticket's work is gone.
  */
 export const SCRATCH_KEEP_MS = 7 * 24 * 60 * 60_000;
 export const RELEASED_SCRATCH_KEEP_MS = 6 * 60 * 60_000;
+/**
+ * BOS-4051: the size ceilings for kept scratch. One ticket's folder over SCRATCH_TICKET_CEILING_BYTES is shown to that
+ * ticket's agent on its next run; all of a runner's scratch together over SCRATCH_TOTAL_CEILING_BYTES raises the disk
+ * alert card naming the biggest tickets. Nothing is deleted for these: a live ticket's proofs live there.
+ */
+export const SCRATCH_TICKET_CEILING_BYTES = 5 * 1024 ** 3;
+export const SCRATCH_TOTAL_CEILING_BYTES = 30 * 1024 ** 3;
 /**
  * How long the runner lets a ticket's check run (R47), counted from when it actually starts. A check that is waiting
  * in scripts/check-all.sh's queue is given up to VERIFY_QUEUE_MAX_MS to reach the front first; the server waits for

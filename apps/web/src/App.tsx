@@ -73,20 +73,33 @@ export function SkipToMain({ target }: { target: RefObject<HTMLElement | null> }
 const notifySupported = () => typeof window !== "undefined" && "Notification" in window;
 
 /**
+ * BOS-3724: which feed rows are new, or whose reminder count rose since the last poll, so a reminded card's
+ * existing row alerts the browser again. Exported for a unit test.
+ */
+export function freshFeedNotices(seen: Map<string, string>, items: NoticeFeed["items"]): NoticeFeed["items"] {
+  const fresh: NoticeFeed["items"] = [];
+  for (const n of items) {
+    const key = `${n.remindedCount ?? 0}:${n.remindedAt ?? ""}`;
+    if (seen.get(n.id) !== key) fresh.push(n);
+    seen.set(n.id, key);
+  }
+  return fresh;
+}
+
+/**
  * Shows flags, pages and asks from the notifications feed as browser notifications while no
  * Boss Man tab is visible (R44). The first load only records what's already there, so opening
  * the app never sets off a burst.
  */
 function useFeedNotifications(feed: NoticeFeed | null) {
-  const seen = useRef<Set<string> | null>(null);
+  const seen = useRef<Map<string, string> | null>(null);
   useEffect(() => {
     if (!feed) return;
     if (seen.current === null) {
-      seen.current = new Set(feed.items.map((n) => n.id));
+      seen.current = new Map(feed.items.map((n) => [n.id, `${n.remindedCount ?? 0}:${n.remindedAt ?? ""}`]));
       return;
     }
-    const fresh = feed.items.filter((n) => !seen.current!.has(n.id));
-    for (const n of fresh) seen.current.add(n.id);
+    const fresh = freshFeedNotices(seen.current, feed.items);
     const loud = fresh.filter((n) => n.level !== "note" && !n.readAt);
     if (!loud.length || document.visibilityState === "visible" || !notifySupported() || Notification.permission !== "granted") return;
     const top = loud[0]!;

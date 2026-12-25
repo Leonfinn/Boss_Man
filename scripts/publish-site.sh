@@ -100,6 +100,10 @@ SITE_URL="$site_url" SITE_OUT="$dist" node apps/site/scripts/build.mjs
 echo "publish-site: checking every copyable command and download link works as pasted"
 node apps/site/scripts/commands.mjs "$dist" || die "a copyable command or download link on the site does not work as pasted (above); refusing to publish"
 
+# 1c. A stamp that changes with every publish. The daily install test's hourly check (BOS-4139) reads it from the live site
+# and tests the install commands again after a publish.
+printf '%s %s\n' "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$dist/published.txt"
+
 # 2. Save the live sitemap first, so the notice can tell which pages changed (not sent if nothing is live yet).
 node apps/site/scripts/indexnow.mjs --fetch-previous "$previous" || true
 

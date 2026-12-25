@@ -2,11 +2,13 @@
 // clean-up pass. Worktrees of tickets that have been done for a while, or that no longer
 // exist, are released (uncommitted work is kept as a patch and the branch stays), and the
 // owner hears once a day while a company is over its disk cap.
-import { and, eq, inArray, isNull } from "drizzle-orm";
-import { OPENCODE_DB_MAX_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
+import { and, eq, inArray, isNull, like } from "drizzle-orm";
+import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
-import { dataHealthService, type DockerDf } from "./data-health.js";
+import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
+import { closeClearedCard } from "./card-validity.js";
+import { dataHealthService, scratchNames, type BackupsReport, type DockerDf } from "./data-health.js";
 
 /**
  * BOS-3938: `releaseMerged` frees a merged ticket's working copy once nothing has touched the ticket for `mergedGraceMs`
@@ -30,10 +32,10 @@ function pruneFailureStep(lastFailure: string | undefined): OpencodePruneFailure
   return "unknown";
 }
 
-export function diskService(db: Db, deps: { send: (runnerId: string, command: RunnerCommand) => boolean; limits?: Partial<DiskLimits>; now?: () => Date; dockerDf?: () => Promise<DockerDf | null> }) {
+export function diskService(db: Db, deps: { send: (runnerId: string, command: RunnerCommand) => boolean; limits?: Partial<DiskLimits>; now?: () => Date; dockerDf?: () => Promise<DockerDf | null>; backupsReport?: () => Promise<BackupsReport | null> }) {
   const limits = { ...DEFAULT_DISK_LIMITS, ...deps.limits };
   const now = deps.now ?? (() => new Date());
-  const health = dataHealthService(db, { now, dockerDf: deps.dockerDf });
+  const health = dataHealthService(db, { now, dockerDf: deps.dockerDf, backupsReport: deps.backupsReport });
 
   return {
     limits,
@@ -45,7 +47,10 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       const agentDatabases = (report.opencodeDatabases ?? []).filter((d) => d.agentId !== null);
       const opencodeSummary = agentDatabases.length ? summariseOpencodeDatabases(agentDatabases) : undefined;
       const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders, ...(opencodeSummary ? { opencodeDatabases: opencodeSummary } : {}) } : undefined;
-      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders }).where(eq(runners.id, runner.id));
+      // BOS-4051: each ticket's kept scratch size, so a run on a ticket over the ceiling is told how big its folder is. A report
+      // from an older runner has none and keeps the last ones.
+      const diskScratch = report.scratch ? report.scratch.map((s) => ({ ticketId: s.ticketId, bytes: s.bytes })) : undefined;
+      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders, ...(diskScratch ? { diskScratch } : {}) }).where(eq(runners.id, runner.id));
 
       // Release worktrees whose ticket is long done, or gone.
       const ids = report.tickets.map((t) => t.ticketId);
@@ -105,11 +110,57 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
           .returning({ id: decisions.id });
         alerted = rows.length > 0;
       }
+      // BOS-4051: all of this runner's kept scratch together over the ceiling raises the disk alert card naming the two biggest
+      // folders, once a day and never beside one still open. Nothing is deleted for it: a live ticket's proofs live in its scratch,
+      // and the agent is told its own folder is over the per-ticket ceiling (the report last sent is kept on the runner for that).
+      let scratchAlerted = false;
+      const scratchTotal = diskScratch ? diskScratch.reduce((a, s) => a + s.bytes, 0) : 0;
+      const scratchCardOpen = async () =>
+        (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.status, "open"), like(decisions.dedupeKey, `scratch:${runner.companyId}:%`))).limit(1)).length > 0;
+      if (company && diskScratch && scratchTotal > SCRATCH_TOTAL_CEILING_BYTES && !(await scratchCardOpen())) {
+        const biggest = [...diskScratch].filter((s) => s.bytes > 0).sort((a, b) => b.bytes - a.bytes).slice(0, 2);
+        const named = await scratchNames(db, biggest.map((b) => b.ticketId));
+        const names = biggest.map((b) => {
+          const who = named.get(b.ticketId);
+          return `${who?.isTicket ? `"${who.name}"` : (who?.name ?? b.ticketId)} (${gb(b.bytes)})`;
+        });
+        const rows = await db
+          .insert(decisions)
+          .values({
+            companyId: runner.companyId,
+            kind: "question",
+            question:
+              `Kept working files (proofs and check logs) on the runner take ${gb(scratchTotal)}, and should stay under ${gb(SCRATCH_TOTAL_CEILING_BYTES)}.` +
+              (names.length ? ` The biggest belong to ${names.join(" and ")}.` : "") +
+              ` When one folder is over ${gb(SCRATCH_TICKET_CEILING_BYTES)}, the agent working in it is asked on its next run to delete what it no longer needs.` +
+              ` A closed ticket's kept files are removed by themselves a few hours after its work is released, and any kept files are removed after a week without a change.` +
+              ` To free space sooner, finish or cancel tickets; the files of tickets done more than ${limits.retentionDays} days ago are removed automatically.`,
+            options: ["Got it"],
+            recommendedOption: "Got it",
+            // Once a day at most.
+            dedupeKey: `scratch:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
+            context: { type: "question" },
+          })
+          .onConflictDoNothing()
+          .returning({ id: decisions.id });
+        scratchAlerted = rows.length > 0;
+      }
       // BOS-2182: the host's disk, not the cap. Warn below 10% free or 5 GB (the runner's own levels, via env), once a day.
       let lowSpaceAlerted = false;
       if (company && report.freeBytes !== undefined && report.totalBytes !== undefined && report.totalBytes > 0) {
         const warnAt = Math.max(report.totalBytes * limits.warnPercent, limits.warnBytes);
+        // BOS-4788: one key per runner, not per day, so space that is freed and runs out again the same day is news.
+        const low = `diskfree:${runner.companyId}:${runner.id}`;
+        // Runs being held is worse news than low space, so an open "low" card must not swallow it.
+        const held = `${low}:held`;
+        const key = report.holding ? held : low;
+        // A margin above the level, so free space hovering on it doesn't raise a card each time it crosses.
+        if (report.freeBytes >= warnAt * 1.1) {
+          await closeClearedCard(db, low, "the runner's disk has space again", { now });
+          await closeClearedCard(db, held, "the runner's disk has space again", { now });
+        }
         if (report.freeBytes < warnAt) {
+          await releaseAnsweredKey(db, key, REPEAT_AFTER_MS, at);
           const users: { label: string; bytes: number }[] = [
             ...report.tickets.map((t) => ({ label: `ticket workspace ${t.ticketId.slice(0, 8)}`, bytes: t.bytes })),
             ...report.repos.map((r) => ({ label: `shared repo ${r.projectId.slice(0, 8)}`, bytes: r.bytes })),
@@ -130,7 +181,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 ` Free space on the host's disk (old Docker images, logs or other files) and it recovers with nothing to press.`,
               options: ["Got it"],
               recommendedOption: "Got it",
-              dedupeKey: `diskfree:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
+              dedupeKey: key,
               context: { type: "question" },
             })
             .onConflictDoNothing()
@@ -226,7 +277,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       }
       // BOS-2380: the server's own disk and database size ride on this hourly pass; one notice a day, and a failure here never fails the report.
       await health.checkWarnings().catch((err) => console.error("[data-health] check failed:", err instanceof Error ? err.message : err));
-      return { released, alerted, capBytes: cap, lowSpaceAlerted, opencodeOverCapAlerted, opencodePruneFailAlerted };
+      return { released, alerted, capBytes: cap, lowSpaceAlerted, scratchAlerted, opencodeOverCapAlerted, opencodePruneFailAlerted };
     },
   };
 }
