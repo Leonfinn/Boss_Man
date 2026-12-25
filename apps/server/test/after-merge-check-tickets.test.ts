@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { checkTicketLine, DURATION_WATCH_NOT_OBSERVED, eventKey, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
+import { checkTicketLine, DURATION_WATCH_NOT_OBSERVED, eventKey, readVerdicts, unreportedAfterMerge, WATCH_DAILY_CHECKS } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, checkTicketLinks, decisions, features, projects, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
@@ -270,6 +270,24 @@ describe("check tickets: split out, then report back", () => {
     expect(numbered.isError, numbered.text).toBe(false);
     expect((await c.row(made.id!)).systemState).toBe("done");
     expect((await c.row(c.parent.id)).stateNote).toMatch(/reported: 2 pass/);
+  });
+
+  it("BOS-3707: an outside watch moves to the check with its reason and its daily re-read", async () => {
+    const c = await setup();
+    await c.db.update(tickets).set({ watchingFor: "the owner's own panel", watchOutside: "a panel only the owner can open", liveAt: new Date() }).where(eq(tickets.id, c.parent.id));
+    const made = await c.create(c.dev.id, { checksCriterion: { ticket: c.parent.id, criterion: 2 } });
+    await c.db.update(tickets).set({ assigneeAgentId: c.other.id, systemState: "watching" }).where(eq(tickets.id, made.id!));
+    const closed = await c.setState(c.dev.id, { ticketId: c.parent.id, state: "done", summary: "1 pass; live since this morning" });
+    expect(closed.isError, closed.text).toBe(false);
+    const check = await c.row(made.id!);
+    expect([check.watchingFor, check.watchOutside]).toEqual(["the owner's own panel", "a panel only the owner can open"]);
+    expect(check.monitorNote).toBe("Daily re-read of your watch: the owner's own panel");
+    // BOS-4173: the booked re-read carries the reason too, so its wake is not listed as one with no outside line.
+    expect(check.monitorOutside).toBe("a panel only the owner can open");
+    expect(check.monitorAt).not.toBeNull();
+    expect(check.monitorMax).toBe(WATCH_DAILY_CHECKS);
+    // The file shares one database, and later tests count what the watch-end sweep closes.
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, made.id!));
   });
 
   it("BOS-2417: a merged parent whose only unreported criterion is tied to an open check closes, and its watch moves to the check", async () => {
@@ -1323,6 +1341,8 @@ describe("BOS-4565: a check ticket made before its build merges does not hold th
     expect(sub.text).toContain("now waits on it until done");
     expect((await linksOf(noCodeBuild.id)).map(([id]) => id)).toContain(sub.id);
     expect(await linksOf(sub.id!)).toEqual([]);
+    // BOS-4632: and the build is not put in Blocked on its own check, which reports only once the build is finished.
+    expect((await c.row(noCodeBuild.id)).systemState).toBe("in_progress");
 
     // Reparenting an existing check under a noCode build keeps the sub-task wait too.
     const [loose] = await c.db
@@ -1343,5 +1363,147 @@ describe("BOS-4565: a check ticket made before its build merges does not hold th
     expect(madeNoRepo.text).toContain("now waits on it until done");
     expect(await linksOf(noRepoBuild.id)).toEqual([[madeNoRepo.id, "done"]]);
     expect(await linksOf(madeNoRepo.id!)).toEqual([]);
+  });
+
+  // BOS-4632: the direction above is set when the check is made; a build that later turns noCode, or moves to a project
+  // with no repo, has its open checks' links turned round, so the two never wait on each other for good.
+  it("a build marked noCode, or moved to a project with no repo, after its check was made waits on the check instead", async () => {
+    const c = await setupWithRepo();
+    const linksOf = async (blocked: string) => (await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, blocked))).filter((d) => d.blockerTicketId).map((d) => [d.blockerTicketId, d.until]);
+    const insertBuild = async (title: string) =>
+      (await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title, systemState: "backlog", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE] }).returning())[0]!;
+    const [other] = await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Unrelated prerequisite", systemState: "in_progress", assigneeAgentId: c.other.id }).returning();
+
+    // update_ticket noCode: the check's wait on the build's merge goes, the build waits on the check until done, and the
+    // check's wait on another ticket is left alone.
+    const viaTool = await insertBuild("Build later marked no code");
+    const check = await c.create(c.dev.id, { title: "Check, tool", checksCriterion: { ticket: viaTool.id, criterion: 2 }, waitsOn: other!.id });
+    expect(check.isError, check.text).toBe(false);
+    expect(await linksOf(check.id!)).toEqual([[viaTool.id, "merged"], [other!.id, "merged"]]);
+    await c.work.addDependency(viaTool.id, { ticketId: other!.id, until: "merged" }, c.dev.id);
+    const marked = await c.call(c.co.ceo.id, "update_ticket", { ticketId: viaTool.id, noCode: true, reason: "turned out to be docs only" });
+    expect(marked.isError, marked.text).toBe(false);
+    expect(await linksOf(check.id!)).toEqual([[other!.id, "merged"]]);
+    expect(await linksOf(viaTool.id)).toEqual([[other!.id, "merged"], [check.id, "done"]]);
+    // Its own check holds no merge; its wait on the other ticket still does.
+    expect(await mergeWaits(c.db, await c.row(viaTool.id))).toEqual([other!.id]);
+    // The check waits only on the other ticket now, not on the build; once that is done it can start.
+    expect((await openBlockers(c.db, check.id!)).map((b) => b.ticketId)).toEqual([other!.id]);
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, other!.id));
+    expect(await openBlockers(c.db, check.id!)).toEqual([]);
+    // The build still can't close before its check reports.
+    const early = await c.setState(c.dev.id, { ticketId: viaTool.id, state: "done", summary: "1 pass" });
+    expect(early.isError, early.text).toBe(true);
+    expect(early.text).toContain(LIVE.text);
+    expect((await c.row(viaTool.id)).systemState).not.toBe("done");
+    // The check reports, and then the build closes.
+    await c.db.update(tickets).set({ stateNote: "1 pass: the banner waited for the check" }).where(eq(tickets.id, check.id!));
+    await c.work.updateTicket(check.id!, { state: "done", outcome: "completed", overLimit: true });
+    expect((await c.row(viaTool.id)).stateNote).toMatch(/reported: 2 pass/);
+    expect(await openBlockers(c.db, viaTool.id)).toEqual([]);
+    const buildClosed = await c.setState(c.dev.id, { ticketId: viaTool.id, state: "done", summary: "1 pass; 2 pass (its check reported)" });
+    expect(buildClosed.isError, buildClosed.text).toBe(false);
+    expect((await c.row(viaTool.id)).systemState).toBe("done");
+
+    // The owner's page (PATCH noCode) goes the same way. A closed check is left out.
+    const viaPage = await insertBuild("Build marked no code on the page");
+    const open = await c.create(c.dev.id, { title: "Check, page", checksCriterion: { ticket: viaPage.id, criterion: 2 } });
+    const closed = await c.create(c.dev.id, { title: "Check, page, closed", checksCriterion: { ticket: viaPage.id, criterion: 2 } });
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, closed.id!));
+    const patched = await server.built.app.inject({ method: "PATCH", url: `/api/tickets/${viaPage.id}`, headers: { cookie: server.cookie }, payload: { noCode: true } });
+    expect(patched.statusCode, patched.body).toBe(200);
+    expect(await linksOf(open.id!)).toEqual([]);
+    expect(await linksOf(viaPage.id)).toEqual([[open.id, "done"]]);
+    expect(await linksOf(closed.id!)).toEqual([[viaPage.id, "merged"]]);
+
+    // A move to a project with no repo, taking a sub-task check and a sub-task build (with its own check) along.
+    const bare = await server.built.app.inject({ method: "POST", url: `/api/companies/${c.co.company.id}/projects`, headers: { cookie: server.cookie }, payload: { name: "Plans, no repo" } });
+    const noRepoProject = bare.json() as { id: string };
+    const moving = await insertBuild("Build moved to a project with no repo");
+    const subCheck = await c.create(c.dev.id, { title: "Sub-task check", parent: moving.id, checksCriterion: { ticket: moving.id, criterion: 2 } });
+    expect(await linksOf(subCheck.id!)).toEqual([[moving.id, "merged"]]);
+    const kidBuild = (await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, parentTicketId: moving.id, title: "Sub-task build", systemState: "backlog", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE] }).returning())[0]!;
+    const kidCheck = await c.create(c.dev.id, { title: "Check of the sub-task build", checksCriterion: { ticket: kidBuild.id, criterion: 2 } });
+    expect(await linksOf(kidCheck.id!)).toEqual([[kidBuild.id, "merged"]]);
+    const movedOut = await c.call(c.co.ceo.id, "update_ticket", { ticketId: moving.id, project: "Plans, no repo", reason: "planning only" });
+    expect(movedOut.isError, movedOut.text).toBe(false);
+    expect((await c.row(moving.id)).projectId).toBe(noRepoProject.id);
+    expect(await linksOf(subCheck.id!)).toEqual([]);
+    expect(await linksOf(moving.id)).toEqual([[subCheck.id, "done"]]);
+    expect(await linksOf(kidCheck.id!)).toEqual([]);
+    expect(await linksOf(kidBuild.id)).toEqual([[kidCheck.id, "done"]]);
+
+    // A move between two repo projects changes nothing.
+    const stays = await insertBuild("Build moved between repo projects");
+    const staysCheck = await c.create(c.dev.id, { title: "Check that stays", checksCriterion: { ticket: stays.id, criterion: 2 } });
+    const repo2 = (await server.built.app.inject({ method: "POST", url: `/api/companies/${c.co.company.id}/projects`, headers: { cookie: server.cookie }, payload: { name: "Second app" } })).json() as { id: string };
+    await c.db.update(projects).set({ repoUrl: "https://example.com/acme/second-app.git" }).where(eq(projects.id, repo2.id));
+    expect((await c.call(c.co.ceo.id, "update_ticket", { ticketId: stays.id, project: "Second app", reason: "other repo" })).isError).toBe(false);
+    expect(await linksOf(staysCheck.id!)).toEqual([[stays.id, "merged"]]);
+    expect(await linksOf(stays.id)).toEqual([]);
+  });
+
+  // Rod round 1: the build -> check link must not stop an unstarted build's own developer starting it (the check can
+  // only report on the finished build), nor keep it in Blocked once everything else it waits on has finished.
+  it("an unstarted build turned noCode can still be started by its own developer, and leaves Blocked when its other waits finish", async () => {
+    const c = await setupWithRepo();
+    const linksOf = async (blocked: string) => (await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, blocked))).filter((d) => d.blockerTicketId).map((d) => [d.blockerTicketId, d.until]);
+    const insertBuild = async (title: string, systemState: "ready" | "blocked") =>
+      (await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title, systemState, assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE] }).returning())[0]!;
+
+    // set_ticket_state in_progress by the build's own developer.
+    const ready = await insertBuild("Ready build later marked no code", "ready");
+    const check = await c.create(c.dev.id, { title: "Check, unstarted", checksCriterion: { ticket: ready.id, criterion: 2 } });
+    expect((await c.call(c.co.ceo.id, "update_ticket", { ticketId: ready.id, noCode: true, reason: "docs only" })).isError).toBe(false);
+    expect(await linksOf(ready.id)).toEqual([[check.id, "done"]]);
+    const started = await c.setState(c.dev.id, { ticketId: ready.id, state: "in_progress" });
+    expect(started.isError, started.text).toBe(false);
+    expect((await c.row(ready.id)).systemState).toBe("in_progress");
+    // Rod round 2: nor can it be parked in Blocked on that check alone, where neither would ever move.
+    const parked = await c.setState(c.dev.id, { ticketId: ready.id, state: "blocked", summary: "Waiting for the live check" });
+    expect(parked.isError, parked.text).toBe(true);
+    expect(parked.text).toContain("its own after-merge check doesn't count");
+    expect((await c.row(ready.id)).systemState).toBe("in_progress");
+
+    // The same start through work.updateTicket (the page and every service move) by the developer.
+    const ready2 = await insertBuild("Second ready build later marked no code", "ready");
+    await c.create(c.dev.id, { title: "Check, unstarted, second", checksCriterion: { ticket: ready2.id, criterion: 2 } });
+    await c.work.updateTicket(ready2.id, { noCode: true, byAgentId: c.co.ceo.id });
+    await c.work.updateTicket(ready2.id, { state: "in_progress", byAgentId: c.dev.id });
+    expect((await c.row(ready2.id)).systemState).toBe("in_progress");
+
+    // Any other open wait still stops the start, and is the only one named.
+    const ready3 = await insertBuild("Third ready build later marked no code", "ready");
+    await c.create(c.dev.id, { title: "Check, unstarted, third", checksCriterion: { ticket: ready3.id, criterion: 2 } });
+    const [other] = await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Unrelated prerequisite", systemState: "in_progress", assigneeAgentId: c.other.id }).returning();
+    await c.work.addDependency(ready3.id, { ticketId: other!.id, until: "done", untilReason: "needs it finished" }, c.dev.id);
+    await c.work.updateTicket(ready3.id, { noCode: true, byAgentId: c.co.ceo.id });
+    const refused = await c.setState(c.dev.id, { ticketId: ready3.id, state: "in_progress" });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('"Unrelated prerequisite"');
+    expect(refused.text).not.toContain("Check, unstarted, third");
+
+    // In Blocked on that other ticket and its own check: once the other ticket is done it goes to Ready.
+    await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, ready3.id));
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, other!.id));
+    expect(await c.scheduler.releaseIfUnblocked(ready3.id)).toBe(true);
+    expect((await c.row(ready3.id)).systemState).toBe("ready");
+  });
+
+  // Rod round 1: removing a project's repo (the owner's project settings) loses the merge commit the same way.
+  it("removing a project's repo turns its unmerged builds' check links round", async () => {
+    const c = await setupWithRepo();
+    const linksOf = async (blocked: string) => (await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, blocked))).filter((d) => d.blockerTicketId).map((d) => [d.blockerTicketId, d.until]);
+    const [build] = await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Build whose project loses its repo", systemState: "in_progress", assigneeAgentId: c.dev.id, acceptanceCriteria: [BEFORE, LIVE] }).returning();
+    const check = await c.create(c.dev.id, { title: "Check, repo removed", checksCriterion: { ticket: build!.id, criterion: 2 } });
+    expect(await linksOf(check.id!)).toEqual([[build!.id, "merged"]]);
+    // Another change to the project leaves it alone.
+    const renamed = await server.built.app.inject({ method: "PATCH", url: `/api/projects/${c.project.id}`, headers: { cookie: server.cookie }, payload: { starred: true } });
+    expect(renamed.statusCode, renamed.body).toBe(200);
+    expect(await linksOf(check.id!)).toEqual([[build!.id, "merged"]]);
+    const cleared = await server.built.app.inject({ method: "PATCH", url: `/api/projects/${c.project.id}`, headers: { cookie: server.cookie }, payload: { repoUrl: null } });
+    expect(cleared.statusCode, cleared.body).toBe(200);
+    expect(await linksOf(check.id!)).toEqual([]);
+    expect(await linksOf(build!.id)).toEqual([[check.id, "done"]]);
   });
 });

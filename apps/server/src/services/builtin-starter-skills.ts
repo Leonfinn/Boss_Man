@@ -211,7 +211,7 @@ Merged is not live. The change reaches users after an update, and an update can 
 
 ## Steps
 1. After the merge, say once on the ticket what is left: "merged; only the check on the live version remains".
-2. Park the ticket once, with a date. Merged work never waits in Blocked (the server refuses it): move it to Watching with set_ticket_state (watching_for: one line on what you are waiting to read; watch_until: the date you can defend; watch_trigger when an update is the event), and book schedule_check for the time the update is expected. Pick a date you can defend, not the soonest one.
+2. Park the ticket once, with a date. Merged work never waits in Blocked (the server refuses it): move it to Watching with set_ticket_state (watching_for: one line on what you are waiting to read; watch_until: the date you can defend; and either watch_trigger, the event Boss Man records (an update, a CI failure), or watch_outside, one line on what Boss Man cannot see: the move is refused with neither, and words in watching_for never wake you). Pick a date you can defend, not the soonest one.
 3. Stay quiet. Do not poll, do not post "still waiting", and do not start the check on the old version.
 4. When you are woken, confirm the change is live (the version or time the update reports), then take the reading.
 5. Report the reading on the ticket and close it. If it fails, say what you saw and open the fix as a new ticket.

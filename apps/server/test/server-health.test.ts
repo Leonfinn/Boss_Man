@@ -21,6 +21,8 @@ function fake(o: { limit?: MemoryLimit | null; updateCard?: { id: string; questi
   let freezes = 0;
   const raised: AlertInput[] = [];
   const open = new Set<string>();
+  /** True while an answered card's quiet time still holds its key. */
+  let held = false;
   const svc = serverHealthService({
     now: () => t,
     rssMb: () => rss,
@@ -30,6 +32,7 @@ function fake(o: { limit?: MemoryLimit | null; updateCard?: { id: string; questi
     openUpdateCard: async () => o.updateCard ?? null,
     isOpen: async (key) => open.has(key),
     raise: async (input) => {
+      if (held) return null;
       raised.push(input);
       open.add(input.dedupeKey!);
       return { id: `card-${raised.length}` };
@@ -39,6 +42,7 @@ function fake(o: { limit?: MemoryLimit | null; updateCard?: { id: string; questi
     svc,
     raised,
     open,
+    hold: (v: boolean) => (held = v),
     set: (v: { rss?: number; freezes?: number }) => ((rss = v.rss ?? rss), (freezes = v.freezes ?? freezes)),
     /** Checks once a minute for `minutes` minutes. */
     async run(minutes: number, each?: (i: number) => void) {
@@ -102,6 +106,17 @@ describe("freeze rule: more than 10 freezes in 10 minutes reaches the owner (BOS
     g.set({ freezes: 12 });
     await g.run(1);
     expect(g.raised).toHaveLength(2);
+  });
+
+  it("raises the card once a refused raise is allowed, within the same episode (BOS-4788)", async () => {
+    const f = fake();
+    f.hold(true);
+    f.set({ freezes: 15 });
+    await f.run(3);
+    expect(f.raised).toHaveLength(0);
+    f.hold(false);
+    await f.run(3);
+    expect(f.raised).toHaveLength(1);
   });
 
   it("never calls a rule calm when nothing is being measured", async () => {

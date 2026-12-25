@@ -31,7 +31,7 @@ export class RecommendedError extends Error {
 export type RecommendedDeps = {
   setup: Pick<ReturnType<typeof setupService>, "starterTeam" | "hireStarterTeam">;
   agents: Pick<ReturnType<typeof agentsService>, "update" | "retire">;
-  starterJobs: Pick<ReturnType<typeof starterJobsService>, "ensure" | "made" | "undo">;
+  starterJobs: Pick<ReturnType<typeof starterJobsService>, "ensure" | "made" | "undo" | "handOverCockUps">;
 };
 
 type Undo = Record<string, unknown>;
@@ -82,7 +82,9 @@ export function recommendedSetupService(db: Db, deps: RecommendedDeps) {
       {
         const team = await deps.setup.starterTeam(companyId);
         if (team && (!team.hired || applied.team)) {
-          push({ key: "team", kind: "team", title: "Hire the starter team", what: "Hires the roles below on the model your CEO already runs on, starts the Wiki Maintainer, and names the second reviewer for medium-risk work. No extra model or provider is switched on.", lines: team.roles.map((r) => `${r.name}: ${r.why}`), status: "todo", canApply: true });
+          const [ceo] = await db.select({ fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+          const blockedBy = ceo?.fundingSourceId ? undefined : "Set what pays for the CEO first, so the starter team can run on the same account.";
+          push({ key: "team", kind: "team", title: "Hire the starter team", what: "Hires the roles below on the model your CEO already runs on, starts the Wiki Maintainer, and names the second reviewer for medium-risk work. No extra model or provider is switched on.", lines: team.roles.map((r) => `${r.name}: ${r.why}`), status: "todo", canApply: !blockedBy, ...(blockedBy ? { blockedBy } : {}) });
         }
       }
 
@@ -168,12 +170,15 @@ export function recommendedSetupService(db: Db, deps: RecommendedDeps) {
       const [c] = await db.select({ policy: companies.reviewPolicy }).from(companies).where(eq(companies.id, companyId));
       const before = await db.select({ id: agents.id, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
       const roles = (await deps.setup.starterTeam(companyId))?.roles ?? [];
-      const r = await deps.setup.hireStarterTeam(companyId, roles.map((x) => x.id));
+      const r = await deps.setup.hireStarterTeam(companyId, roles.map((x) => x.id), { starterJobs: false });
       if ("error" in r) throw new RecommendedError(r.error === "no_model" ? 409 : 400, r.error === "no_model" ? "Set what pays for the CEO first, so the starter team can run on the same account." : r.error === "no_purpose" ? "Pick the company's purpose first." : "The starter team could not be hired.");
+      // BOS-4645: onHired is suppressed above so Apply makes no new jobs, but the weekly cock-ups review still moves to
+      // the newly hired senior developer. Its previous holder is recorded so Undo can give it back.
+      const cockUps = await deps.starterJobs.handOverCockUps(companyId).catch(() => null);
       const after = await db.select({ id: agents.id, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
       const known = new Set(before.map((a) => a.id));
       const wasPaused = new Set(before.filter((a) => a.paused).map((a) => a.id));
-      await save({ hired: after.filter((a) => !known.has(a.id)).map((a) => a.id), started: after.filter((a) => wasPaused.has(a.id) && !a.paused).map((a) => a.id), policy: c?.policy ?? null });
+      await save({ hired: after.filter((a) => !known.has(a.id)).map((a) => a.id), started: after.filter((a) => wasPaused.has(a.id) && !a.paused).map((a) => a.id), policy: c?.policy ?? null, ...(cockUps ? { cockUps } : {}) });
     } else if (kind === "lines") {
       const [a] = await db.select({ template: agents.template, instructions: agents.instructions }).from(agents).where(and(eq(agents.id, id), eq(agents.companyId, companyId)));
       const tpl = templateById(a?.template);
@@ -231,6 +236,13 @@ export function recommendedSetupService(db: Db, deps: RecommendedDeps) {
       const was = u.policy as { medium: { reviewer: string | null } } | null;
       const gone = new Set((u.hired as string[] | undefined) ?? []);
       if (c?.policy && gone.has((c.policy as { medium: { reviewer?: string | null } }).medium.reviewer ?? "")) await db.update(companies).set({ reviewPolicy: { ...c.policy, medium: { ...c.policy.medium, reviewer: was?.medium.reviewer ?? null } } as never }).where(eq(companies.id, companyId));
+      // BOS-4645: retire() unassigned the weekly cock-ups review the Apply handed over; give it back to the CEO when
+      // it is still unassigned or held by one of the retired hires.
+      const handBack = u.cockUps as { ticketId?: string; from?: string } | undefined;
+      if (handBack?.ticketId && handBack.from) {
+        const [t] = await db.select({ assignee: tickets.assigneeAgentId }).from(tickets).where(and(eq(tickets.id, handBack.ticketId), eq(tickets.companyId, companyId)));
+        if (t && (t.assignee === null || gone.has(t.assignee))) await db.update(tickets).set({ assigneeAgentId: handBack.from }).where(eq(tickets.id, handBack.ticketId));
+      }
     } else if (kind === "lines") {
       const [a] = await db.select({ instructions: agents.instructions }).from(agents).where(and(eq(agents.id, id), eq(agents.companyId, companyId)));
       if (a) await deps.agents.update(id, { instructions: withoutTemplateLines(a.instructions, (u.lines as string[]) ?? []) });
