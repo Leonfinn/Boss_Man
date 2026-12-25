@@ -65,9 +65,26 @@ describe("ticket page wait line (BOS-3077)", () => {
   });
 
   it("a ticket being checked says so and that reviewers are woken when it passes", async () => {
-    show({ systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z" });
+    show({ systemState: "review", checkHoldAt: new Date(Date.now() - 60_000).toISOString() });
     const line = await screen.findByTestId("ticket-wait-line");
     expect(line.textContent).toMatch(/Being checked.*Reviewers are woken when it passes/);
+  });
+
+  it("a held ticket whose quick check passed says it is held for GitHub CI and what it waits on (BOS-4231)", async () => {
+    show({ systemState: "review", checkHoldAt: new Date(Date.now() - 60_000).toISOString(), checkDeferred: { why: "push", fixes: [] } });
+    const line = await screen.findByTestId("ticket-wait-line");
+    expect(line.textContent).toMatch(/Quick check passed, held for GitHub CI.*GitHub refused Boss Man's push or could not be reached/);
+    expect(line.textContent).toMatch(/tries it again by itself/);
+    expect(line.textContent).not.toContain("queued or running");
+    expect(line.textContent).toMatch(/Nothing for you to do/);
+  });
+
+  it("waitLine names the merge-check fix a held ticket waits on, and says it starts by itself", () => {
+    const w = waitLine({ systemState: "review", checkHoldAt: "x", checkDeferred: { why: "fix", fixes: ["BOS-4230"] } }, false)!;
+    expect(w.text).toContain("Quick check passed, held for GitHub CI");
+    expect(w.text).toContain("waits on BOS-4230");
+    expect(w.text).toContain("starts by itself");
+    expect(w.text).not.toContain("queued or running");
   });
 
   it("an ordinary in-progress ticket has no wait line", async () => {

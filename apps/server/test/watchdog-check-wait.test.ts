@@ -122,4 +122,14 @@ describe("watchdog snapshot: waits in the check queue (BOS-1760)", () => {
     const snap = await ctx.watchdog.snapshot(ctx.companyId);
     expect(new Map(snap.tickets.map((t) => [t.id, t.checks])).get(released.id)).toEqual([{ from: ctx.ago(100), to: ctx.ago(60) }]);
   });
+
+  it("BOS-4231: a deferral newer than the start ends the wait, so a held ticket is not treated as running", async () => {
+    const row = (ticketId: string, kind: string, at: Date) => ctx.db.insert(checkResults).values({ companyId: ctx.companyId, ticketId, sha: "aaa", kind, passed: kind !== "ci_preflight_started", at });
+    const deferred = await ctx.ticket("GitHub CI deferred");
+    await ctx.asked(deferred.id);
+    await row(deferred.id, "ci_preflight_started", ctx.ago(100));
+    await row(deferred.id, "ci_preflight_deferred", ctx.ago(60));
+    const snap = await ctx.watchdog.snapshot(ctx.companyId);
+    expect(new Map(snap.tickets.map((t) => [t.id, t.checks])).get(deferred.id)).toEqual([{ from: ctx.ago(100), to: ctx.ago(60) }]);
+  });
 });

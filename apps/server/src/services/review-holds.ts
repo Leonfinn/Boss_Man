@@ -7,7 +7,7 @@ import { deploysNothing, ticketRef, touchesRunnerCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, checkResults, companies, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
+import { PREFLIGHT_DEFERRED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { CI_TIMING } from "./ci-publish.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mainCiFailures } from "./main-ci.js";
@@ -215,18 +215,38 @@ export async function mergeWaits(db: Db, t: { id: string; projectId: string; fix
           .where(and(inArray(tickets.id, linked.map((l) => l.id!)), eq(tickets.checksTicketId, t.id)))
       ).map((r) => r.id)
     : [];
-  const gate = t.fixesMergeCheck
-    ? []
-    : await db
-        .select({ id: tickets.id })
-        .from(tickets)
-        .where(and(eq(tickets.projectId, t.projectId), eq(tickets.fixesMergeCheck, true), ne(tickets.id, t.id), ne(tickets.systemState, "done")));
-  const holding: string[] = [];
-  for (const g of gate) if (await waitsOnFix(db, t, g.id)) holding.push(g.id);
+  const holding = await holdingFixes(db, t);
   const waits = [...linked.filter((l) => !ownChecks.includes(l.id!)).map((l) => ({ id: l.id!, until: l.until === "done" ? ("done" as const) : ("merged" as const) })), ...holding.map((id) => ({ id, until: "merged" as const }))].filter((w) => w.id !== t.id);
   const out: string[] = [];
   for (const w of waits) if (!out.includes(w.id) && !(await ticketInForce(db, w.id, w.until))) out.push(w.id);
   return out;
+}
+
+/** The other open tickets of the project marked as fixing the merge check that `t` waits on (R40 scope applied). A fix never waits on another. */
+async function holdingFixes(db: Db, t: { id: string; projectId: string; fixesMergeCheck: boolean }): Promise<string[]> {
+  if (t.fixesMergeCheck) return [];
+  const gate = await db
+    .select({ id: tickets.id })
+    .from(tickets)
+    .where(and(eq(tickets.projectId, t.projectId), eq(tickets.fixesMergeCheck, true), ne(tickets.id, t.id), ne(tickets.systemState, "done")));
+  const holding: string[] = [];
+  for (const g of gate) if (await waitsOnFix(db, t, g.id)) holding.push(g.id);
+  return holding;
+}
+
+/**
+ * BOS-4231: the open merge-check fixes (fixesMergeCheck, not yet merged and live) the ticket waits on, as "BOS-n" references.
+ * GitHub's CI before review pushes through the same account as the merge gate, so while the gate is known broken it is held
+ * on these too (ci-preflight). Only these fixes: the ticket's own waits-on links order its merge, not its CI. Empty: nothing holds it.
+ */
+export async function openMergeFixRefs(db: Db, ticketId: string): Promise<string[]> {
+  const [t] = await db.select({ id: tickets.id, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!t) return [];
+  const open: string[] = [];
+  for (const id of await holdingFixes(db, t)) if (!(await ticketInForce(db, id))) open.push(id);
+  if (!open.length) return [];
+  const rows = await db.select({ id: tickets.id, number: tickets.number, prefix: companies.ticketPrefix, title: tickets.title }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(inArray(tickets.id, open));
+  return rows.map((r) => ticketRef(r.prefix, r.number) ?? r.title).sort();
 }
 
 /** The wording a hold on the ticket's own quick check shows (BOS-2303). */
@@ -266,8 +286,9 @@ export const PREFLIGHT_HOLD_MAX_MS = CI_TIMING.ceilingMs + 30 * 60_000;
 export async function pendingPreflight(db: Db, ticketId: string, now: Date = new Date()): Promise<{ id: string; commit: string; at: Date } | null> {
   const [started] = await db.select({ id: checkResults.id, sha: checkResults.sha, at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_STARTED_KIND))).orderBy(desc(checkResults.at)).limit(1);
   if (!started?.sha || now.getTime() - started.at.getTime() > PREFLIGHT_HOLD_MAX_MS) return null;
-  const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), inArray(checkResults.kind, [PREFLIGHT_KIND, PREFLIGHT_NA_KIND]), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
+  const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), inArray(checkResults.kind, [PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_DEFERRED_KIND]), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
   // BOS-4243: a result row ends the wait, and so does the "not applicable" row a change of the project's GitHub CI setting writes.
+  // BOS-4231: a deferral newer than the start ended it too (no run is going while it is held; a retry writes a newer start).
   if (ended && ended.at >= started.at) return null;
   return { id: started.id, commit: started.sha, at: started.at };
 }
