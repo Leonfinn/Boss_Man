@@ -3,7 +3,7 @@
 import path from "node:path";
 import { and, asc, count, eq, inArray, like } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { runners, ticketImages, tickets } from "../db/schema.js";
+import { runners, ticketImageOpens, ticketImages, tickets } from "../db/schema.js";
 import { pictureType } from "./company-import.js";
 import type { runnersService } from "./runners.js";
 
@@ -104,6 +104,14 @@ export function ticketImagesService(db: Db, deps: { runners: Pick<ReturnType<typ
     async forCompany(id: string, companyId: string) {
       const [row] = await db.select({ bytes: ticketImages.bytes, type: ticketImages.type, name: ticketImages.name, caption: ticketImages.caption }).from(ticketImages).where(and(eq(ticketImages.id, id), eq(ticketImages.companyId, companyId)));
       return row ?? null;
+    },
+
+    /** Records that an agent opened an attachment via open_attachment (BOS-4147). */
+    async recordOpen(imageId: string, companyId: string, agentId: string) {
+      await db
+        .insert(ticketImageOpens)
+        .values({ imageId, companyId, agentId })
+        .onConflictDoUpdate({ target: [ticketImageOpens.imageId, ticketImageOpens.agentId], set: { openedAt: new Date() } });
     },
 
     list(ticketId: string) {

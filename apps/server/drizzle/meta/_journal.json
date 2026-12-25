@@ -1772,6 +1772,13 @@
       "when": 1798196305630,
       "tag": "0271_decision_recommended_why",
       "breakpoints": true
+    },
+    {
+      "idx": 272,
+      "version": "7",
+      "when": 1798208790615,
+      "tag": "0272_ticket_image_opens",
+      "breakpoints": true
     }
   ]
 }
