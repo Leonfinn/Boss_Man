@@ -43,6 +43,8 @@ services:
     profiles: ["setup"]
     restart: "no"
     command: ["node", "dist/setup.js"]
+    labels:
+      com.bossman.install: ${COMPOSE_PROJECT_NAME:-boss-man}
     # Only so the "Setup is done" message can name the real volumes and the image that copies them (BOS-2846).
     environment:
       BOSSMAN_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-boss-man}
@@ -100,6 +102,8 @@ services:
     logging: *logging
     image: ${BOSSMAN_DB_IMAGE:-pgvector/pgvector:0.8.7-pg17-bookworm}
     restart: unless-stopped
+    labels:
+      com.bossman.install: ${COMPOSE_PROJECT_NAME:-boss-man}
     depends_on:
       db:
         condition: service_healthy
@@ -284,6 +288,9 @@ services:
         NODE_OPTIONS=--max-old-space-size=${BOSSMAN_SERVER_HEAP_MB:-1536}
         BOSSMAN_STALL_PROFILE=${BOSSMAN_STALL_PROFILE:-}
         BOSSMAN_RELEASE_MERGED_WORKSPACES=${BOSSMAN_RELEASE_MERGED_WORKSPACES:-}
+        BOSSMAN_RUNNER_EVENTS_DAYS=${BOSSMAN_RUNNER_EVENTS_DAYS:-}
+        BOSSMAN_RUNNER_EVENTS_MAX_BYTES=${BOSSMAN_RUNNER_EVENTS_MAX_BYTES:-}
+        BOSSMAN_RUNNER_EVENTS_MIN_DAYS=${BOSSMAN_RUNNER_EVENTS_MIN_DAYS:-}
       UPDATER_SPEC_MOUNTS: |
         ${COMPOSE_PROJECT_NAME:-boss-man}_config:/run/config:ro
         ${COMPOSE_PROJECT_NAME:-boss-man}_db-secret:/run/db:ro

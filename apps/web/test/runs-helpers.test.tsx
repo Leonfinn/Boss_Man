@@ -17,6 +17,7 @@ const REASONS: Array<[reason: string, words: string]> = [
   ["decision", "Answering a decision"],
   ["decision answered", "Your answer to its question"],
   ["feedback", "New feedback to triage"],
+  ["feedback note", "New feedback to triage"],
   ["chased", "Chased: something is waiting on it"],
   ["unblocked", "Its task was unblocked"],
   ["resume", "Picking up after a restart"],

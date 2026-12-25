@@ -18,6 +18,8 @@ import { holdInReady } from "./ready-hold-send-back.js";
 import { sendBackDetail } from "./boss-man-moves.js";
 import { tellOnce } from "./tell-once.js";
 import type { PreflightHoldState } from "./ci-preflight.js";
+import { logSignature } from "./known-failure-signature.js";
+import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
 
 /**
  * BOS-3150: at most this many branch heads are read per standing-sweep pass. Each is a runner request; on 30 Nov 13 tickets
@@ -98,6 +100,9 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
     if (moved.assigneeAgentId && !held) {
       const kept = job?.state === "failed" ? await queue.logChars(job.id).catch(() => null) : null;
       const tail = (job?.logTail ? `\n\nEnd of the log:\n${job.logTail.slice(-1500)}` : "") + (kept && job ? `\n\n${fullLogPointer(job.id, ticketId, kept)}` : "");
+      // BOS-3671: a failure whose cause was found before says so in one line; with no record the note is as before.
+      const known = job?.state === "failed" ? await matchKnownFailure(db, moved.companyId, logSignature(job.logTail ?? ""), now()) : null;
+      const seen = known ? `\n\n${seenBeforeLine(known)}` : "";
       // BOS-2632: a failed wake is logged, not retried here: the ticket is already In progress with the failing step in its
       // state note, so the missed-work sweep wakes its agent if nothing else does.
       const agentId = moved.assigneeAgentId;
@@ -108,7 +113,7 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
             ticketId,
             reason: "check_result",
             priority: 2,
-            note: `You handed this ticket in, and Boss Man ran its quick check. ${why}\n\nIt is back in In progress and no reviewer was woken. Fix it, commit, and move it to review again.${tail}`,
+            note: `You handed this ticket in, and Boss Man ran its quick check. ${why}\n\nIt is back in In progress and no reviewer was woken. Fix it, commit, and move it to review again.${seen}${tail}`,
           }),
         deps.log,
       );
