@@ -167,6 +167,7 @@ async function storeRunnerEventsGrowth(db: Db, at: Date, rows: RunnerEventGrowth
 }
 
 function topGrowthText(rows: RunnerEventGrowthRow[], limit = 5): string {
+  // not state: local aggregate, rebuilt for each call
   const agg = new Map<string, { type: string; kind: string; rows: number; bytes: number }>();
   for (const r of rows) {
     const key = `${r.type}/${r.kind}`;
@@ -181,6 +182,7 @@ function topGrowthText(rows: RunnerEventGrowthRow[], limit = 5): string {
 
 function logGrowth(rows: RunnerEventGrowthRow[], log: ((msg: string) => void) | undefined) {
   if (!log || !rows.length) return;
+  // not state: local grouping, rebuilt for each call
   const byDay = new Map<string, RunnerEventGrowthRow[]>();
   for (const r of rows) {
     const list = byDay.get(r.day) ?? [];
