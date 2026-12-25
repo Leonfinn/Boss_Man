@@ -121,6 +121,7 @@ const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/companies/:id/chapters": "Your agent's chapters",
   "/api/companies/:id/start-block": "What is holding new work",
   "/api/companies/:id/wakes/waiting": "Work waiting to start",
+  "/api/companies/:id/wake-models": "A cheaper model for look-only wakes",
   "/api/companies/:id/agent-approvals": "Approvals",
   "/api/companies/:id/wiki-semantic": "Wiki search",
   "/api/companies/:id/wiki-link-health": "Wiki links",
