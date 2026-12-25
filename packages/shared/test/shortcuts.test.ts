@@ -17,8 +17,9 @@ import {
 } from "../src/shortcuts.js";
 
 describe("the shared list of pinnable pages (BOS-2669)", () => {
-  it("has 26 pages, each with an id, a name, a standard path in words, an icon and an address", () => {
-    expect(PINNABLE_PAGES).toHaveLength(26);
+  it("has 27 pages, each with an id, a name, a standard path in words, an icon and an address", () => {
+    // 27 since BOS-3869 (Delete a company).
+    expect(PINNABLE_PAGES).toHaveLength(27);
     for (const page of PINNABLE_PAGES) {
       expect(page.id).toMatch(/^[a-z0-9-]+$/);
       expect(page.name.trim().length).toBeGreaterThan(0);
@@ -82,7 +83,7 @@ describe("the shared list of pinnable pages (BOS-2669)", () => {
     // The top-level routes the app draws (App.tsx), plus the Settings page ids it knows (settings-redirect.ts). A row
     // whose address is neither is a shortcut to nowhere, and fails here.
     const TOP_ROUTES = new Set(["dashboard", "decisions", "notifications", "chat", "projects", "board", "merge-queue", "wiki", "roadmap", "features", "feedback", "plan", "agents", "skills", "engagements", "runs", "scrum-master", "workflow", "settings"]);
-    const SETTINGS_PAGES = new Set(["funding", "secrets", "tools", "reviews", "team", "watchdog", "permissions", "updates", "limits", "runner", "email", "server", "devices", "transfer", "account", "notifications"]);
+    const SETTINGS_PAGES = new Set(["funding", "secrets", "tools", "reviews", "team", "watchdog", "permissions", "updates", "limits", "runner", "email", "server", "devices", "transfer", "delete", "account", "notifications"]);
     for (const page of PINNABLE_PAGES) {
       if (page.settingsPage) {
         expect(page.page).toBe("settings");

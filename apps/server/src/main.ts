@@ -56,7 +56,7 @@ const leader = createLeader({
 
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   liveValidator: providerLiveValidator,
@@ -212,6 +212,9 @@ const bg = createBackground(
     { name: "branch clashes prune", everyMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_BRANCH_CLASHES_PRUNE_FIRST_MS ?? 40 * 60_000), run: () => pruneBranchClashes(db, { alert: (input) => alerts.raise(input), homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }) }).then(() => undefined) },
     // GitHub call counts older than 90 days are removed daily, and the table's 20 MB ceiling is checked (BOS-4245). // leader-only
     { name: "github call counts prune", everyMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_GITHUB_CALLS_PRUNE_FIRST_MS ?? 35 * 60_000), run: () => githubCalls.prune({ stop: () => leader.role() !== "leader" }) },
+    // BOS-3869: a company delete that stopped halfway (launcher down, read-only file fixed) is tried again on a timer, and
+    // the owner is told once if it stays stuck. Re-checks resume/rename/refusal on every pass. // leader-only
+    { name: "company delete retry", everyMs: Number(env.BOSSMAN_COMPANY_DELETE_RETRY_MS ?? 5 * 60_000), run: () => companyDelete.resumeAll() },
   ],
   (err, name) => app.log.error({ err }, `${name} failed`),
 );
@@ -239,7 +242,13 @@ leader.onPromote(async () => {
   // Runs before startBackground() so legacy owner-visible stale-blocker rows are cleared before the first sweep; guarded by a setting.
   await cleanupOwnerDecisionsQueueOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "owner decisions queue clean-up failed"));
   bg.startBackground();
-  void launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
+  // BOS-3869: finish stopped company deletes and send every runner its allow list side by side, so a long purge doesn't
+  // hold up other companies' allow lists; syncAll skips any company with a delete marker, so a late allow-list push can
+  // never make a deleted company's folder again.
+  void Promise.all([
+    companyDelete.resumeAll(), // a company delete that stopped halfway (server restart, launcher down) is finished
+    launcher.syncAll(), // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
+  ]).catch((err) => app.log.warn({ err }, "resuming company deletes or syncing launchers failed"));
   // BOS-3206: the one-time correction of the past cost rows a reopened session inflated. Guarded by a setting, so it
   // runs once however often the server starts; a failure leaves the guard unset and is retried on the next start.
   // Runs after startBackground() so it never delays or holds up the background loops.

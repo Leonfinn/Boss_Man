@@ -11,8 +11,15 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = JSON.parse(readFileSync(path.join(here, "../../launcher/test/fixtures/launcher-api-previous.json"), "utf8")) as { routes: { method: string; path: string }[] };
 const source = readFileSync(path.join(here, "../src/services/launcher.ts"), "utf8");
 
-/** Calls the server makes that the previous launcher does not serve, each with the reason it is safe. Empty today. */
-const OPTIONAL_NEW_CALLS: string[] = [];
+/** Calls the server makes that the previous launcher does not serve, each with the reason it is safe. */
+const OPTIONAL_NEW_CALLS: string[] = [
+  // BOS-3869: purgeSlug (services/launcher.ts) answers an older launcher's 404 by falling back to DELETE /runners/<slug> and keeps
+  // the slug, so the folder is purged at the next start once the launcher is updated.
+  "POST /runners/:slug/purge",
+  // BOS-3869: the status poll for a purge that outlasted the request timeout; only called after a timeout, and a 404 falls back
+  // to DELETE /runners/<slug> like the POST does.
+  "GET /runners/:slug/purge",
+];
 
 /** Every `call("METHOD", "/path")` in the server's launcher service, with template holes written as :slug. */
 function serverCalls(): string[] {
