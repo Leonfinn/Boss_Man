@@ -48,11 +48,30 @@ type Span = { id: string; startedAt: Date; endedAt: Date | null };
  * The kind of change the run made, or null when its records show nothing. A work change outranks a note, and a note is
  * returned only when that is all there is.
  */
-export async function runChange(db: Db, runId: string): Promise<RunChange | null> {
-  const [run] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, startedAt: runs.startedAt }).from(runs).where(eq(runs.id, runId));
+export async function runChange(db: Db, runId: string, branchHead?: (ticketId: string) => Promise<string | null>): Promise<RunChange | "unknown" | null> {
+  const [run] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, startedAt: runs.startedAt, endedAt: runs.endedAt, steppedDown: runs.steppedDown }).from(runs).where(eq(runs.id, runId));
   if (!run) return null;
   const since = run.startedAt;
   const agentId = run.agentId;
+  // BOS-3726: a stepped-down run that committed code must send the next run on its ticket back to the agent's own model.
+  // The missed-work sweep only records a branch head after several missed nudges, so read the branch head now, when the
+  // run ends, and record any new commit on the ticket (the same head/progress fields the sweep keeps). If the head can't
+  // be read, the reading is left unknown so the next run safely uses the agent's own model.
+  let commitSeen = false;
+  let headUnknown = false;
+  if (run.steppedDown && run.ticketId && branchHead) {
+    const [ticket] = await db.select({ progressHead: tickets.progressHead, baseCommit: tickets.baseCommit }).from(tickets).where(eq(tickets.id, run.ticketId));
+    if (ticket) {
+      const head = await branchHead(run.ticketId).catch(() => null);
+      if (!head) headUnknown = true;
+      else if (head !== ticket.progressHead) {
+        const changed = !!ticket.progressHead || head !== ticket.baseCommit;
+        const at = run.endedAt ?? new Date();
+        await db.update(tickets).set({ progressHead: head, ...(changed ? { progressAt: at } : {}) }).where(eq(tickets.id, run.ticketId));
+        commitSeen = changed;
+      }
+    }
+  }
 
   // Records keyed by the run: they belong to it alone, so two overlapping runs cannot share them.
   const [reply] = await db.select({ id: ticketMessages.id }).from(ticketMessages).where(and(eq(ticketMessages.runId, runId), eq(ticketMessages.author, "agent"))).limit(1);
@@ -105,12 +124,14 @@ export async function runChange(db: Db, runId: string): Promise<RunChange | null
     const reviews = await db.select({ id: reviewRequests.id, at: reviewRequests.decidedAt }).from(reviewRequests).where(and(eq(reviewRequests.reviewerAgentId, agentId), sql`${reviewRequests.decidedAt} is not null`, gte(reviewRequests.decidedAt, since))).orderBy(reviewRequests.decidedAt).limit(50);
     if (reviews.some((c) => c.at !== null && owns(c.at))) return "review";
   }
+  if (commitSeen) return "commit";
   // A commit the sweep saw on the ticket's branch head while the run was going. The sweep stores only the head and its
   // time (no run id), so this is the one record that cannot name its run; a run is given it only when it holds the window.
   if (agentId && run.ticketId) {
     const [ticket] = await db.select({ at: tickets.progressAt }).from(tickets).where(and(eq(tickets.id, run.ticketId), isNotNull(tickets.progressHead), isNotNull(tickets.progressAt), gte(tickets.progressAt, since))).limit(1);
     if (ticket?.at && owns(ticket.at)) return "commit";
   }
+  if (headUnknown) return "unknown";
   return note ? "note" : null;
 }
 
@@ -118,10 +139,12 @@ export async function runChange(db: Db, runId: string): Promise<RunChange | null
  * Sets `runs.changed_anything` and `runs.change_kind` for a run that has just ended, once: a later end event for the same
  * run (a runner's resend) keeps the first reading.
  */
-export async function recordRunChange(db: Db, runId: string): Promise<void> {
+export async function recordRunChange(db: Db, runId: string, branchHead?: (ticketId: string) => Promise<string | null>): Promise<void> {
   const [row] = await db.select({ changedAnything: runs.changedAnything }).from(runs).where(eq(runs.id, runId));
   if (!row || row.changedAnything !== null) return;
-  const kind = await runChange(db, runId);
+  const kind = await runChange(db, runId, branchHead);
+  // A stepped-down run whose branch head couldn't be read stays unread (null), which sends the next run to the agent's own model.
+  if (kind === "unknown") return;
   const changed = isWorkChange(kind);
   // Only while still unread, so two end paths racing keep the first reading.
   await db.update(runs).set({ changedAnything: changed, changeKind: kind }).where(and(eq(runs.id, runId), isNull(runs.changedAnything)));
@@ -132,9 +155,9 @@ export async function recordRunChange(db: Db, runId: string): Promise<void> {
  * end-of-run transaction has committed, on the plain handle: a failure here (a lock wait, a statement timeout) leaves
  * the run with no reading, which the summary already counts as "unread", and loses nothing else. Never throws.
  */
-export async function recordRunChangeAfterEnd(db: Db, runId: string): Promise<void> {
+export async function recordRunChangeAfterEnd(db: Db, runId: string, branchHead?: (ticketId: string) => Promise<string | null>): Promise<void> {
   try {
-    await recordRunChange(db, runId);
+    await recordRunChange(db, runId, branchHead);
   } catch (err) {
     console.warn(`run ${runId}: could not read whether it changed anything: ${err instanceof Error ? err.message : String(err)}`);
   }

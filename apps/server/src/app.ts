@@ -1637,6 +1637,7 @@ export async function buildApp(opts: AppOptions) {
     now: opts.now,
     log: (m) => app.log.warn(m),
   });
+  runners.setBranchHead(opts.branchHead ?? ((ticketId) => review.head(ticketId)));
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
   // The main-CI watcher (BOS-1072): a ticket for each distinct failing step of GitHub CI on main.
   const mainCi = mainCiService(db, {
@@ -3429,16 +3430,17 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const to = new Date();
       const from = new Date(to.getTime() - 7 * 86_400_000);
-      const [kinds, options, agentRows] = await Promise.all([
-        wakeModelOverview(db, id, from, to),
+      const [options, agentRows] = await Promise.all([
         agentsSvc.modelOptions(id),
         db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt))),
       ]);
+      // The harnesses the company's live agents run on: a stepped-down model is only ever used by an agent whose harness fits it.
+      const harnessesInUse = [...new Set(agentRows.map((a) => a.harness))];
+      const kinds = await wakeModelOverview(db, id, from, to, harnessesInUse);
       return {
         from: from.toISOString(),
         to: to.toISOString(),
-        // The harnesses the company's live agents run on: a stepped-down model is only ever used by an agent whose harness fits it.
-        harnessesInUse: [...new Set(agentRows.map((a) => a.harness))],
+        harnessesInUse,
         kinds,
         // The model choices, named as model_options names them, so the panel and the CEO pick real values.
         harnesses: options.harnesses,
@@ -3457,11 +3459,12 @@ export async function buildApp(opts: AppOptions) {
         .parse(req.body);
       const to = new Date();
       const from = new Date(to.getTime() - 7 * 86_400_000);
+      const agentRows = await db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt)));
+      const harnesses = [...new Set(agentRows.map((a) => a.harness))];
       try {
         if (body.choice) {
           const options = await agentsSvc.modelOptions(id);
-          const agentRows = await db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt)));
-          const checked = await checkWakeModel(db, [...new Set(agentRows.map((a) => a.harness))], body.choice, { runner: options.models.runner, api: options.models.byFundingSource });
+          const checked = await checkWakeModel(db, harnesses, body.choice, { runner: options.models.runner, api: options.models.byFundingSource });
           await writeWakeModelKind(db, id, body.kind, checked);
         } else {
           await writeWakeModelKind(db, id, body.kind, null);
@@ -3470,7 +3473,7 @@ export async function buildApp(opts: AppOptions) {
         if (err instanceof WakeModelError) return reply.code(422).send({ error: "wake_model", message: err.message });
         throw err;
       }
-      return { kinds: await wakeModelOverview(db, id, from, to) };
+      return { kinds: await wakeModelOverview(db, id, from, to, harnesses) };
     });
     owner.get("/api/companies/:id/agents", async (req) => agentsSvc.list(IdParam.parse(req.params).id));
     owner.post("/api/companies/:id/agents", async (req, reply) => {

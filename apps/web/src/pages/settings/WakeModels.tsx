@@ -19,6 +19,7 @@ type KindRow = {
   lookOnlyShare: number | null;
   costMicros: number;
   looksLikeLookOnly: boolean;
+  choiceProblem?: string | null;
 };
 type ModelChoice = { value: string };
 type FundingRow = { id: string; name: string; kind: string; provider: string; providerLabel: string };
@@ -29,35 +30,94 @@ export type WakeModelsView = {
   models: { runner: Record<string, ModelChoice[]>; byFundingSource: { fundingSourceId: string; models: ModelChoice[] }[] };
 };
 
-/** Plain words for the busiest wake reasons (the rest fall back to their own name). */
+/** Plain words for every wake reason; a reason not listed falls back to its stored name. */
 const KIND_LABEL: Record<string, string> = {
-  "review requested": "A review was asked for",
-  message: "A message from the owner",
   decision: "A decision card",
   alert: "An alert",
-  nudge: "A nudge from another agent",
-  assigned: "A ticket was assigned",
-  "check due": "A scheduled re-check",
-  "ticket watch": "A ticket watch",
-  "watch trigger": "A watch's event happened",
-  "event arrived": "An asked-for event happened",
+  "review requested": "A review was asked for",
+  owner_chat: "The owner's chat",
+  "woken by owner": "Run now from the owner",
+  message: "A message from the owner",
+  "rule request": "A request for a permission rule",
+  "decision answered": "A decision was answered",
+  "decision taken back": "A decision was taken back",
+  "deploy approved": "A deploy was approved",
+  "deploy rejected": "A deploy was rejected",
+  "staging deploy finished": "A staging deploy finished",
   "ceo reply": "A reply to the CEO",
-  check_result: "A check result",
-  feedback: "Feedback arrived",
-  "wiki upkeep": "Wiki upkeep",
-  chased: "A chased ticket",
-  unblocked: "A ticket was unblocked",
-  retro: "A workflow retro",
+  "ceo batch": "A batch of notes for the CEO",
+  "update alert": "An update is late",
+  "failed update": "An update failed",
+  "priority watch": "An urgent ticket has no next step",
+  "merge line stalled": "Merging stalled",
+  "run repeating": "A run is repeating itself",
+  "milestone at risk": "A milestone is at risk",
+  "idle check slot": "An idle check slot",
+  "line holder sent back": "A ticket holding the merge queue failed",
+  "line holder stuck": "A ticket holding the merge queue is stuck",
+  "fix first picked": "A fix for main was picked first",
+  "live check result": "An after-merge check finished",
+  "merge start brake off": "The merge start brake is off",
+  "nothing startable": "Nothing can start",
+  "ticket moved off plan": "A ticket moved off its plan",
+  "parked by date again and again": "A ticket parked by date repeatedly",
+  "after-merge check reported": "An after-merge check was reported",
+  "owner hand-back": "A note from the owner was handed back",
+  "a result for the owner": "A result for the owner",
+  "watch trigger": "A watch's event happened",
+  "event check ending": "An event check is ending",
+  "check ticket assigned": "A check ticket was assigned",
+  "watched check failed": "A watched check failed",
+  "watch needs a reading": "A watch needs a reading",
+  fault: "A stuck-work fault card",
+  "update fault": "An update fault card",
+  "host warning": "A warning on this host",
+  "unbacked promise": "A reply promised later work",
+  "ticket watch": "A ticket watch",
+  "tree stopped": "A ticket tree stopped",
+  "check due": "A scheduled re-check",
+  "event arrived": "An asked-for event happened",
+  "missed work": "Missed work",
+  "urgent idle": "An urgent ticket is idle",
+  "idle slot": "An idle run slot",
   "idle agents": "Idle agents",
-  "idle slot": "An idle check slot",
+  "idle engagements": "Idle engagements",
+  "backlog re-check": "A backlog re-check",
+  "regular job due": "A regular job's time",
   "spare capacity": "Spare capacity",
+  "status check": "A requested status check",
   resume: "A resumed run",
   watchdog: "The watchdog",
-  "missed work": "Missed work",
-  "regular job due": "A regular job's time",
-  "backlog re-check": "A backlog re-check",
-  owner_chat: "The owner's chat",
+  "watchdog re-wake": "The watchdog re-woke a ticket",
+  "watchdog escalation": "The watchdog escalated",
+  retro: "A workflow retro",
+  "ci passed": "A GitHub check passed",
+  check_result: "A check result",
+  "checking an old card": "Checking an old card",
+  "live release": "A release went live",
+  "review hold ready": "A review hold is ready",
+  "merge held by a stale card": "A merge held by a stale card",
   "github feedback": "New GitHub feedback",
+  "github security": "A security report on GitHub",
+  "github security alert": "A GitHub security alert",
+  "github secret alert": "A GitHub secret alert",
+  "github alerts unreadable": "GitHub alerts couldn't be read",
+  "runner update: can't tell": "A runner update status is unknown",
+  "live commit not placed": "A live commit couldn't be placed",
+  "deploy left the server unchanged": "An update left the server unchanged",
+  "secret scan": "A secrets scan",
+  "nudge dropped": "A nudge was dropped",
+  nudge: "A nudge from another agent",
+  chased: "A chased ticket",
+  "after merge": "An after-merge check",
+  feedback: "Feedback arrived",
+  "skill decided": "A skill decision",
+  "wiki upkeep": "Wiki upkeep",
+  unblocked: "A ticket was unblocked",
+  assigned: "A ticket was assigned",
+  engagement: "An engagement update",
+  "note request": "A note request",
+  "setup steps corrected": "Setup steps were corrected",
 };
 const kindLabel = (reason: string) => KIND_LABEL[reason] ?? reason;
 
@@ -87,6 +147,8 @@ export function payableModels(view: Pick<WakeModelsView, "harnessesInUse" | "fun
 /** One kind's row: what it runs on now, its look-only share and cost over 7 days, and a picker to change it. */
 function KindRowView({ company, row, pairs, onSaved }: { company: Company; row: KindRow; pairs: Array<{ choice: Choice; label: string }>; onSaved: () => void }) {
   const current = row.choice ? `${row.choice.fundingSourceId}|${row.choice.model}` : "";
+  const savedMissing = !!current && !pairs.some((p) => `${p.choice.fundingSourceId}|${p.choice.model}` === current);
+  const problem = row.choice ? (row.choiceProblem ?? (savedMissing ? "not offered by a funding source here" : null)) : null;
   const [pick, setPick] = useState(current);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -110,21 +172,27 @@ function KindRowView({ company, row, pairs, onSaved }: { company: Company; row: 
   const share = row.lookOnlyShare === null ? "no runs in 7 days" : `${Math.round(row.lookOnlyShare * 100)}% only looked`;
   return (
     <tr>
-      <td style={{ padding: "6px" }}>
+      <td data-label="Wake kind" className="wake-kind-cell">
         <div style={{ fontWeight: 500 }}>{kindLabel(row.reason)}</div>
         <div className="muted" style={{ fontSize: 13 }}>{row.looksLikeLookOnly ? `${share} — a good one to step down.` : share}</div>
       </td>
-      <td className="mono" style={{ textAlign: "right", padding: "6px" }}>{row.runs}</td>
-      <td className="mono" style={{ textAlign: "right", padding: "6px" }}>{usd(row.costMicros)}</td>
-      <td style={{ padding: "6px" }}>
+      <td data-label="Runs (7 days)" className="mono wake-num">{row.runs}</td>
+      <td data-label="Cost (7 days)" className="mono wake-num">{usd(row.costMicros)}</td>
+      <td data-label="Model" className="wake-model-cell">
         <select aria-label={`Model for ${kindLabel(row.reason)}`} value={pick} onChange={(e) => void save(e.target.value)} disabled={busy || pairs.length === 0} style={{ width: "100%", maxWidth: "100%", minWidth: 0 }}>
           <option value="">{pairs.length ? "The agent's own model (default)" : "No cheaper model can be paid for"}</option>
+          {savedMissing && row.choice && (
+            <option value={current} disabled>
+              {row.choice.model} — saved, not in use{problem ? `: ${problem}` : ""}
+            </option>
+          )}
           {pairs.map((p) => (
             <option key={`${p.choice.fundingSourceId}|${p.choice.model}`} value={`${p.choice.fundingSourceId}|${p.choice.model}`}>
               {p.label}
             </option>
           ))}
         </select>
+        {problem && <p className="muted" style={{ fontSize: 13, margin: "4px 0 0" }}>Saved, not in use: {problem}.</p>}
         {msg && <p role={msg.ok ? "status" : "alert"} className={msg.ok ? "muted" : "error"} style={{ fontSize: 13, margin: "4px 0 0" }}>{msg.text}</p>}
       </td>
     </tr>
@@ -138,7 +206,7 @@ export function WakeModels({ company }: { company: Company }) {
   return (
     <Section id="wake-models-h" title="A cheaper model for look-only wakes">
       <p className="muted" style={{ fontSize: 14 }}>
-        {ownerTerm("look-only-wake")?.meaning} Off by default: every wake runs on the agent's own model. Here you can pick a cheaper model for a kind of wake that mostly only looks and routes (reads state, replies, nudges, moves a ticket). If that cheaper run turns out to do real work on a ticket, the next run on that ticket goes back to the agent's own model. The share and cost are the last 7 days' runs. Only models a funding source you have can pay for are offered.
+        {ownerTerm("look-only-wake")?.meaning} Off by default: every wake runs on the agent's own model. Here you can pick a cheaper model for a kind of wake that mostly only looks and routes (reads state, replies, or answers in chat). Only a reply or chat answer counts as look-only in the share; a run that nudges, moves a ticket, raises a card, requests a check, writes the wiki or commits counts as real work. If a cheaper run does real work like that on a ticket, the next run on that ticket goes back to the agent's own model. The share and cost are the last 7 days' runs. Only models a funding source you have can pay for are offered.
       </p>
       {view ? (
         <WakeModelsTable company={company} view={view} onSaved={cur.reload} />
@@ -156,12 +224,12 @@ export function WakeModelsTable({ company, view, onSaved = () => undefined }: { 
   const pairs = useMemo(() => payableModels(view), [view]);
   return (
     <div data-testid="wake-models-scroll" style={{ width: "100%", overflowX: "auto" }}>
-      <table data-testid="wake-models-table" style={{ width: "100%", minWidth: 360, borderCollapse: "collapse", fontSize: 14, tableLayout: "fixed" }}>
+      <table data-testid="wake-models-table" className="table stack-table wake-models-table" style={{ width: "100%" }}>
       <thead>
         <tr className="muted" style={{ textAlign: "left" }}>
           <th style={{ fontWeight: 500, padding: "4px 6px" }}>Wake kind</th>
-          <th style={{ fontWeight: 500, padding: "4px 6px", textAlign: "right", width: 80 }}>Runs (7 days)</th>
-          <th style={{ fontWeight: 500, padding: "4px 6px", textAlign: "right", width: 90 }}>Cost (7 days)</th>
+          <th className="wake-num" style={{ fontWeight: 500, padding: "4px 6px" }}>Runs (7 days)</th>
+          <th className="wake-num" style={{ fontWeight: 500, padding: "4px 6px" }}>Cost (7 days)</th>
           <th style={{ fontWeight: 500, padding: "4px 6px" }}>Model</th>
         </tr>
       </thead>

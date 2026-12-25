@@ -72,17 +72,32 @@ const read = () => {
   const selects = [...table.querySelectorAll("select")];
   const cardBox = card.getBoundingClientRect();
   const scrollBox = scroll.getBoundingClientRect();
+  const selectBoxes = selects.map((s) => s.getBoundingClientRect());
   return {
     selectCount: selects.length,
     firstValue: (selects[0] as HTMLSelectElement | undefined)?.value ?? null,
     firstText: (selects[0] as HTMLSelectElement | undefined)?.selectedOptions[0]?.textContent ?? null,
     // The scroll wrapper stays inside the card: on a narrow phone the wide table scrolls inside it, never pushing the page.
     wrapperInsideCard: scrollBox.left >= cardBox.left - 1 && scrollBox.right <= cardBox.right + 1,
+    // The picker itself stays inside the card and is wide enough to read the chosen model and its paying account on a phone.
+    minSelectWidth: Math.min(...selectBoxes.map((b) => b.width)),
+    selectsInsideCard: selectBoxes.every((b) => b.left >= cardBox.left - 1 && b.right <= cardBox.right + 1),
     pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
   };
 };
 
 describe("the wake model picker offers only payable models (BOS-3726)", () => {
+  it("shows a saved choice that no longer applies as saved, not in use, and why", () => {
+    const base = view(true);
+    const bad: WakeModelsView = {
+      ...base,
+      kinds: [{ ...base.kinds[0]!, choice: { model: "haiku", provider: "anthropic", fundingSourceId: "s9" }, choiceProblem: "its funding source was removed" }, ...base.kinds.slice(1)],
+    };
+    const html = renderToStaticMarkup(createElement(WakeModelsTable, { company, view: bad }));
+    expect(html).toContain("Saved, not in use: its funding source was removed.");
+    expect(html).toContain("saved, not in use: its funding source was removed");
+  });
+
   it("does not offer a model on a funding source that can't pay for it", () => {
     const openai = { id: "s2", name: "OpenAI", kind: "api_payg", provider: "openai", providerLabel: "OpenAI" };
     const got = payableModels({
@@ -115,6 +130,8 @@ describe.skipIf(!browser)("the look-only wake model table renders at the owner's
           // Every wake kind gets its own model picker, and none runs off the side on either screen.
           expect(got.selectCount).toBe(5);
           expect(got.wrapperInsideCard).toBe(true);
+          expect(got.selectsInsideCard).toBe(true);
+          expect(got.minSelectWidth).toBeGreaterThanOrEqual(200);
           expect(got.pageOverflow).toBeLessThanOrEqual(0);
           if (stepped) {
             // The stepped-down kind shows the cheaper model; the rest keep the default (no model chosen).

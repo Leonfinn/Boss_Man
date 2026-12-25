@@ -99,6 +99,19 @@ export function chaptersService(db: Db, deps: { now?: () => Date } = {}) {
 
   return {
     /**
+     * Whether this agent's next run would resume an open chapter's session: its prompt cache and long context belong
+     * to that session's model, so a cheaper wake model may not be used for it (BOS-3726). Pure read, changes nothing.
+     */
+    async willResume(agent: Agent): Promise<boolean> {
+      if (agent.agentKind !== "claude") return false;
+      const c = await openChapter(agent.id);
+      if (!c || !c.acpSessionId || c.closingRunId) return false;
+      // A chapter that is due with a handoff already written closes now and starts a new session instead of resuming.
+      const due = chapterDue(c, now());
+      return !due || !c.handoff;
+    },
+
+    /**
      * How a CEO's run fits its chapter: continue it, close it with a handoff, or start the next.
      * `wake` is the run's own prompt: why it was woken and what's new.
      */

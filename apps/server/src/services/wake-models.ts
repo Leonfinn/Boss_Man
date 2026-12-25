@@ -1,19 +1,24 @@
 // BOS-3726: a model per wake kind, so a wake that only looks and routes (reads state, replies, nudges, moves a
 // ticket) can run on a cheaper model than the agent's own. The default is empty: every kind runs on the agent's own
-// model, so nothing changes until the owner (or the CEO, with the owner's approval) sets a kind.
+// model, so nothing changes until the owner sets a kind in Settings (the only routes are the owner's).
 //
 // The scheduler asks wakeModelFor() when it queues a run. It returns nothing (the agent's own model) unless:
 //   - the company set a model for this wake's reason,
-//   - the agent's harness can run it (a Claude Code agent can't run a DeepSeek model, and so on), and
-//   - the last run on this ticket by this agent, if it was stepped down and then did real work (a commit, a ticket
-//     move, a review), so a look-only run that turned out to need work never keeps the cheaper model for the next run.
+//   - the agent's harness can run it (a Claude Code agent can't run a DeepSeek model, and so on),
+//   - a funding source still exists that pays for the model, and
+//   - the last run on this ticket by this agent, if it was stepped down, did not do real work, did not end in an error,
+//     and has a reading (changedAnything null is treated as unknown, so the agent's own model is used).
+//
+// The scheduler then checks the step's own funding source against every account hold before the run starts; if that
+// account is held it falls back to the agent's own model and account (scheduler.ts chooseFunding()).
 //
 // The setting is stored in the shared settings table under wake_model:<companyId>, the same way agent_approvals is
 // kept (agents.ts). BOS-3538 (a per-kind on/off/step-down for work outside tickets) reads the same per-kind row.
-import { and, desc, eq, isNotNull } from "drizzle-orm";
-import { fitsFundingSources, harnessProviderProblem, modelFitProblem, modelProvider, type FundingFit } from "@boss-man/shared";
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
+import { fitsFundingSources, harnessProviderProblem, modelFitProblem, modelProvider, sourceServesModel, type FundingFit } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { fundingSources, runs, settings } from "../db/schema.js";
+import { accountsFor, usedUpView } from "./account-used-up.js";
 import { CHECK_MIN_RUNS, CHECK_SHARE, wakeSummary } from "./run-wakes.js";
 import { WAKE_CLASS } from "./wake-classes.js";
 
@@ -85,15 +90,15 @@ export class WakeModelError extends Error {}
 /** Saves one wake kind's model (or clears it, when choice is null) for a company. Returns the new setting. */
 export async function writeWakeModelKind(db: Db, companyId: string, kind: string, choice: WakeModelChoice | null): Promise<WakeModelSetting> {
   if (!WAKE_CLASS[kind]) throw new WakeModelError(`There's no wake kind called ${kind}.`);
-  const current = await readWakeModelSetting(db, companyId);
-  const next: WakeModelSetting = { ...current };
-  if (choice) next[kind] = choice;
-  else delete next[kind];
+  // Merge the one kind into the stored map in the database, not read-modify-write in memory: two saves of different
+  // kinds at once must not lose one another.
+  const current = sql`(case when jsonb_typeof(${settings.value}) = 'object' then ${settings.value} else '{}'::jsonb end)`;
+  const value = choice ? sql`${current} || ${JSON.stringify({ [kind]: choice })}::jsonb` : sql`${current} - ${kind}`;
   await db
     .insert(settings)
-    .values({ key: keyOf(companyId), value: next })
-    .onConflictDoUpdate({ target: settings.key, set: { value: next } });
-  return next;
+    .values({ key: keyOf(companyId), value: choice ? { [kind]: choice } : {} })
+    .onConflictDoUpdate({ target: settings.key, set: { value } });
+  return readWakeModelSetting(db, companyId);
 }
 
 /**
@@ -104,38 +109,39 @@ export async function wakeModelFor(
   db: Db,
   wake: { reason: string; ticketId: string | null },
   agent: { id: string; companyId: string; agentKind: string },
-): Promise<{ model: string; fundingSourceId: string } | null> {
+): Promise<WakeModelChoice | null> {
   const chosen = (await readWakeModelSetting(db, agent.companyId))[wake.reason];
   if (!chosen) return null;
   // The agent's harness must be able to run the model (a Claude Code agent can't run an Ollama model, and so on).
   if (harnessProviderProblem(agent.agentKind, chosen.provider) || modelFitProblem(agent.agentKind, chosen.provider, chosen.model)) return null;
   // A model that belongs to another provider than the one chosen would need a source the runner doesn't get: only apply
   // a step-down whose source still exists and pays for the model's provider.
-  if (!(await sourceCanPay(db, chosen))) return null;
-  // The last run on this ticket by this agent: if that run was stepped down and then did real work, the next run uses
-  // the agent's own model, so a look-only run that turned out to need work never keeps the cheaper model.
+  if (!(await sourcePaysForModel(db, agent.agentKind, chosen))) return null;
+  // The last run on this ticket by this agent: if that run was stepped down and then did real work, ended in an error,
+  // or its reading is not in (unknown), the next run uses the agent's own model, so a look-only run that turned out to
+  // need work (or a model that stopped working) never keeps the cheaper model.
   if (wake.ticketId) {
     const [last] = await db
-      .select({ steppedDown: runs.steppedDown, changedAnything: runs.changedAnything })
+      .select({ steppedDown: runs.steppedDown, changedAnything: runs.changedAnything, outcome: runs.outcome })
       .from(runs)
       .where(and(eq(runs.agentId, agent.id), eq(runs.ticketId, wake.ticketId), isNotNull(runs.endedAt)))
       .orderBy(desc(runs.endedAt))
       .limit(1);
-    if (last?.steppedDown && last.changedAnything === true) return null;
+    if (last?.steppedDown && (last.changedAnything !== false || /^error:/i.test(last.outcome ?? ""))) return null;
   }
-  return { model: chosen.model, fundingSourceId: chosen.fundingSourceId };
+  return { model: chosen.model, provider: chosen.provider, fundingSourceId: chosen.fundingSourceId };
 }
 
-/** Whether the chosen funding source still exists, its provider matches the model's, and it is not used up. */
-async function sourceCanPay(db: Db, choice: WakeModelChoice): Promise<boolean> {
+/** Whether the chosen funding source still exists, its provider matches the model's, and the harness can run it there. */
+async function sourcePaysForModel(db: Db, agentKind: string, choice: WakeModelChoice): Promise<boolean> {
   const owner = modelProvider(choice.model);
   if (owner && owner !== choice.provider) return false;
   const [source] = await db
-    .select({ provider: fundingSources.provider, usedUpUntil: fundingSources.usedUpUntil })
+    .select({ provider: fundingSources.provider })
     .from(fundingSources)
     .where(eq(fundingSources.id, choice.fundingSourceId));
   if (!source || source.provider !== choice.provider) return false;
-  return !source.usedUpUntil || source.usedUpUntil.getTime() <= Date.now();
+  return sourceServesModel(agentKind, source, choice.model);
 }
 
 /** One wake kind's row in the setting: what the owner sees, and what the look-only record (BOS-3705/BOS-3441) says. */
@@ -153,14 +159,30 @@ export type WakeKindRow = {
   costMicros: number;
   /** The design's rule: enough readings, and nearly all only looked, so stepping it down is likely safe. */
   looksLikeLookOnly: boolean;
+  /** Why a saved choice is not in use right now (source removed, wrong harness, used up), or null when it applies. */
+  choiceProblem: string | null;
 };
+
+/** Why a saved choice would not be applied by the scheduler now, in plain words, or null when it still applies. */
+async function choiceProblemFor(db: Db, choice: WakeModelChoice, harnesses: string[], now: Date): Promise<string | null> {
+  const owner = modelProvider(choice.model);
+  if (owner && owner !== choice.provider) return "its provider does not serve this model";
+  const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, choice.fundingSourceId));
+  if (!source) return "its funding source was removed";
+  if (source.provider !== choice.provider) return "its funding source no longer matches this model's provider";
+  const kinds = harnesses.length ? harnesses : ["claude", "codex", "opencode"];
+  if (!kinds.some((h) => harnessProviderProblem(h, choice.provider) === null && modelFitProblem(h, choice.provider, choice.model) === null)) return "no agent's harness in this company can run it";
+  const accounts = await accountsFor(db, source);
+  if (accounts.length && accounts.every((a) => usedUpView(a, now).state === "held")) return `its funding source (${source.name}) is used up`;
+  return null;
+}
 
 /**
  * The setting as the panel and the CEO read it: every wake kind with its look-only share and cost over the last 7 days,
  * from wakeSummary (BOS-3705's record), and the model the company set for it. Kinds with no runs in the window are still
- * listed (a company can set one before it has history), at the end, so the owner sees the whole map.
+ * listed (a company can set one before it has history), after the busiest kinds, so the owner sees the whole map.
  */
-export async function wakeModelOverview(db: Db, companyId: string, from: Date, to: Date): Promise<WakeKindRow[]> {
+export async function wakeModelOverview(db: Db, companyId: string, from: Date, to: Date, harnesses: string[] = []): Promise<WakeKindRow[]> {
   const [setting, summary] = await Promise.all([readWakeModelSetting(db, companyId), wakeSummary(db, companyId, from, to)]);
   const agg = new Map<string, { runs: number; lookOnly: number; read: number; costMicros: number }>(); // not state: a local of this function, rebuilt on every call
   for (const line of summary) {
@@ -173,18 +195,23 @@ export async function wakeModelOverview(db: Db, companyId: string, from: Date, t
     a.costMicros += line.costMicros;
     agg.set(line.reason, a);
   }
-  const rows = WAKE_REASONS.map((reason): WakeKindRow => {
-    const a = agg.get(reason);
-    const share = a && a.read > 0 ? Math.round((a.lookOnly / a.read) * 1000) / 1000 : null;
-    return {
-      reason,
-      choice: setting[reason] ?? null,
-      runs: a?.runs ?? 0,
-      lookOnly: a?.lookOnly ?? 0,
-      lookOnlyShare: share,
-      costMicros: a?.costMicros ?? 0,
-      looksLikeLookOnly: !!a && a.read >= CHECK_MIN_RUNS && share !== null && share >= CHECK_SHARE,
-    };
-  });
+  const rows = await Promise.all(
+    WAKE_REASONS.map(async (reason): Promise<WakeKindRow> => {
+      const a = agg.get(reason);
+      const share = a && a.read > 0 ? Math.round((a.lookOnly / a.read) * 1000) / 1000 : null;
+      const choice = setting[reason] ?? null;
+      return {
+        reason,
+        choice,
+        runs: a?.runs ?? 0,
+        lookOnly: a?.lookOnly ?? 0,
+        lookOnlyShare: share,
+        costMicros: a?.costMicros ?? 0,
+        looksLikeLookOnly: !!a && a.read >= CHECK_MIN_RUNS && share !== null && share >= CHECK_SHARE,
+        choiceProblem: choice ? await choiceProblemFor(db, choice, harnesses, to) : null,
+      };
+    }),
+  );
   // Busiest and most expensive first (the kinds worth stepping down), then the rest by name.
-  return rows.sort((a, b) => b.costMicros - a.costMicros || b.runs - a.runs || a.reason.localeCompare(b.reason));}
+  return rows.sort((a, b) => b.runs - a.runs || b.costMicros - a.costMicros || a.reason.localeCompare(b.reason));
+}
