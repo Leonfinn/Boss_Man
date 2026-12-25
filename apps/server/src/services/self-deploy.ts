@@ -1487,10 +1487,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const rec = built.rule;
       const needed = built.facts.runnerNeed !== "not_needed";
       const options = ctx.infra ? (needed ? [APPROVE_HAND_APPLY_AND_RUNNERS, APPROVE_HAND_APPLY, LEAVE_FOR_NOW] : [APPROVE_HAND_APPLY, LEAVE_FOR_NOW]) : needed ? [DEPLOY_AND_RUNNERS, DEPLOY, LEAVE_FOR_NOW] : [DEPLOY, LEAVE_FOR_NOW];
-      const answerChanged = d.recommendedOption !== rec.button || (d.recommendedWhy ?? null) !== rec.why;
+      const answerChanged = d.recommendedOption !== rec.button;
+      const whyChanged = (d.recommendedWhy ?? null) !== rec.why;
       const factsChanged = JSON.stringify(ctx.ruleFacts ?? null) !== JSON.stringify(built.facts);
       const optionsChanged = JSON.stringify(d.options) !== JSON.stringify(options);
-      if (!answerChanged && !factsChanged && !optionsChanged) continue;
+      if (!answerChanged && !whyChanged && !factsChanged && !optionsChanged) continue;
       await db
         .update(decisions)
         .set({ options, recommendedOption: rec.button, recommendedWhy: rec.why, context: { ...ctx, ruleFacts: built.facts } })

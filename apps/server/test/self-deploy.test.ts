@@ -5060,6 +5060,12 @@ describe("the deploy rule on server deploy cards and Settings (BOS-3850)", () =>
     expect(busy.deployRule).toMatchObject({ action: "leave", button: "Leave it for now", changeCount: 1 });
     expect(busy.deployRule!.why).toContain("Nothing in it is urgent (1 change) and 4 are in the merge line");
     expect(busy.deployRule!.asksAgain).toMatch(/^Boss Man asks again when 3 or fewer are in the merge line, at once when an urgent fix merges, or by \d\d:\d\d at the latest\.$/);
+    // The owner's own Deploy latest still raises the card at any time, with the rule's Leave it for now answer and Why line.
+    expect(await svc.deployLatest()).toHaveProperty("decisionId");
+    const [forced] = await c.open();
+    expect(forced).toMatchObject({ recommendedOption: "Leave it for now", recommendedWhy: expect.stringContaining("Nothing in it is urgent (1 change) and 4 are in the merge line") });
+    expect((forced!.context as { ruleFacts?: { mergeLineCount?: number } }).ruleFacts?.mergeLineCount).toBe(4);
+    await c.db.delete(decisions);
 
     line = 3;
     await c.available();
@@ -5124,6 +5130,51 @@ describe("the deploy rule on server deploy cards and Settings (BOS-3850)", () =>
     expect((again!.context as { commit?: string }).commit).toBe(C);
     expect(again!.recommendedOption).toBe("Deploy");
     expect(await memory()).toBeUndefined();
+  });
+
+  it("the same open card changes from Leave it for now at 9 in the line to Deploy at 2, and notifies only when the answer changes", async () => {
+    let line = 3;
+    const refreshed: string[] = [];
+    const c = (ctx = await setup());
+    const svc = selfDeployService(c.db, {
+      dir: c.dir,
+      notify: async () => ({}),
+      mergeLine: async () => ({ count: line, heldByFix: new Map<string, number>() }),
+      refreshCardNotice: async (id) => {
+        refreshed.push(id);
+        return true;
+      },
+      log: () => {},
+    });
+    await c.available();
+    await svc.sync();
+    expect(await c.open()).toHaveLength(1);
+    const [card] = await c.open();
+    expect(card!.recommendedOption).toBe("Deploy");
+
+    line = 6;
+    await svc.syncPass(await svc.status(), await svc.available());
+    expect((await c.open())[0]!.recommendedOption).toBe("Leave it for now");
+    expect(refreshed).toEqual([card!.id]);
+
+    line = 9;
+    await svc.syncPass(await svc.status(), await svc.available());
+    expect((await c.open())[0]!.recommendedOption).toBe("Leave it for now");
+    expect(refreshed).toEqual([card!.id]);
+
+    line = 2;
+    await svc.syncPass(await svc.status(), await svc.available());
+    const open = await c.open();
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).toBe(card!.id);
+    expect(open[0]!.recommendedOption).toBe("Deploy");
+    expect(open[0]!.recommendedWhy).toContain("quiet (2 in it)");
+    expect(refreshed).toEqual([card!.id, card!.id]);
+
+    // Nothing changed on the next pass: no new card and no new notification.
+    await svc.syncPass(await svc.status(), await svc.available());
+    expect(await c.open()).toHaveLength(1);
+    expect(refreshed).toEqual([card!.id, card!.id]);
   });
 
   it("raises no card when the range changes no deployable code", async () => {
