@@ -54,7 +54,7 @@ export type ServerStatusDeps = {
   errors: ErrorBuffer;
   /** Event-loop stalls, GC pauses and memory (stall-monitor.ts, BOS-432). Server-wide; route patterns only, no ids. */
   stalls?: () => StallSummary;
-  /** Owner GETs over 5 s and ones stopped by their time limit (owner-route-timing.ts, BOS-3416). Route patterns only, no ids. */
+  /** Owner GETs over 5 s and ones stopped by their time limit (owner-route-timing.ts, BOS-3416), and each route's typical and slowest load over the last day (BOS-3623, `lastDay`). Route patterns only, no ids. */
   slowOwnerRoutes?: () => SlowOwnerRoutesSummary;
   /** Whether runners keep a core back for the server, database and proxy, and which threads (launcher GET /cpu, BOS-586). Absent or null: no launcher. */
   cpuReserve?: () => Promise<unknown>;

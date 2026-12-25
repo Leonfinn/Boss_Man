@@ -10,7 +10,6 @@ import { openPglite } from "../src/db/client.js";
 import { decisions, runners, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { alertClearing } from "../src/services/alert-clearing.js";
-import { runnerRebuilt, STALE_REASON, STATE_CHANGE_GRACE_MS, ticketStateChanged } from "../src/services/stale-requests.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -134,48 +133,18 @@ describe("clearsWhen on raise_decision (BOS-1161)", () => {
   });
 });
 
-describe("more events flag a card and wake its author (BOS-1161)", () => {
-  it("a runner rebuild flags open cards that talk about the runners, wakes the author once, and closes nothing", async () => {
-    const c = (ctx = await setup());
-    const about = await ask(c, { question: "Shall I wait for you to press Build and update runners?" });
-    const other = await ask(c, { question: "Which colour for the header?" });
-    const wake = async () => runnerRebuilt(c.db, { companyId: c.company.id, wake: (input) => c.scheduler.notify(input.agentId, input as { ticketId: string; reason: string; note: string }) });
-    const r = await wake();
-    expect(r.flaggedDecisions).toEqual([about.id]);
-    const card = await cardOf(c, about.id!);
-    expect(card.status).toBe("open");
-    expect(card.staleReason).toMatch(/runners were rebuilt/);
-    expect((await cardOf(c, other.id!)).staleAt).toBeNull();
-    expect((await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, STALE_REASON))))).toHaveLength(1);
-    // A second rebuild leaves the already-flagged card and wakes nobody again.
-    expect((await wake()).flaggedDecisions).toEqual([]);
-  });
-
-  it("flags a card whose own ticket changed state after the grace period, and not one that moved while raising it", async () => {
-    const c = (ctx = await setup());
-    const t = await c.ticket("The plan");
-    const { id } = await ask(c, { question: "Is this the right approach?", blocksTicketId: t.id });
-    const wake = () => ticketStateChanged(c.db, { wake: (input) => c.scheduler.notify(input.agentId, input as { ticketId: string; reason: string; note: string }) });
-    // Raising the card blocks the ticket: that move is inside the grace period and is not an event.
-    expect((await wake()).flaggedDecisions).toEqual([]);
-    const card = await cardOf(c, id!);
-    await c.db.update(tickets).set({ stateChangedAt: new Date(card.createdAt.getTime() + STATE_CHANGE_GRACE_MS + 60_000) }).where(eq(tickets.id, t.id));
-    expect((await wake()).flaggedDecisions).toEqual([id]);
-    const flagged = await cardOf(c, id!);
-    expect(flagged.status).toBe("open");
-    expect(flagged.staleReason).toMatch(/ticket it is about changed state/);
-    expect((await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, STALE_REASON))))).toHaveLength(1);
-    expect((await wake()).flaggedDecisions).toEqual([]);
-  });
-
-  it("a ticket merging flags the open cards about it and wakes the author", async () => {
+describe("events no longer flag a card or wake its author (BOS-1161, BOS-3682)", () => {
+  it("a ticket changing state or merging leaves the open card about it as it was, and books no re-read wake", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("The fix");
     const { id } = await ask(c, { question: "Shall I go on without the owner's say?", blocksTicketId: t.id });
-    await c.scheduler.onTicketMerged(t.id);
     const card = await cardOf(c, id!);
-    expect(card.staleReason).toMatch(/merged/);
-    expect(card.status).toBe("open");
+    // Before BOS-3682 a state change after the 2-minute grace, or a merge, put the card into a re-check and woke its author.
+    await c.db.update(tickets).set({ stateChangedAt: new Date(card.createdAt.getTime() + 3 * 60_000) }).where(eq(tickets.id, t.id));
+    await c.scheduler.onTicketMerged(t.id);
+    const after = await cardOf(c, id!);
+    expect(after).toMatchObject({ status: "open", staleAt: null, staleReason: null, recheckStage: null });
+    expect(await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, "checking an old card")))).toHaveLength(0);
   });
 });
 

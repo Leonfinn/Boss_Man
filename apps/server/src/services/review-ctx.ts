@@ -3,7 +3,7 @@
 // moved to its own file takes it as `ctx`. The two values reassigned after building (the wake hook and the running
 // missed-merge sweep) live on `state`, because a destructured `let` can't be reassigned from another file.
 import { and, eq, gte, inArray, isNotNull, ne, sql } from "drizzle-orm";
-import { carryFailedOver, DEFAULT_GIT_TEMPLATES, deploysNothing, goLiveWaitWords, MERGE_MISSED_AFTER_MS, parseRepoUrl, readCriteria, riskOf, ruleFor, ticketRef, touchesRunnerCode, unreportedAfterMerge, type CarriedTicket, type GitHostKind } from "@boss-man/shared";
+import { carryFailedOver, DEFAULT_GIT_TEMPLATES, deploysNothing, goLiveWaitWords, MERGE_MISSED_AFTER_MS, parseRepoUrl, plainSetupStep, readCriteria,riskOf, ruleFor, ticketRef, touchesRunnerCode, unreportedAfterMerge, type CarriedTicket, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, deployTargets, projects, runners, runs, settings, tickets, wakes } from "../db/schema.js";
 import { moveTicket } from "./ticket-moves.js";
@@ -536,7 +536,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     if (!(await priorityGroup(db, t.id)).every((m) => m.finished)) return;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
     const ref = ticketRef(c?.prefix ?? null, t.number);
-    const next = t.ownerSetup?.trim().split("\n")[0]?.slice(0, 200);
+    const next = plainSetupStep(t.ownerSetup?.trim().split("\n")[0] ?? "").slice(0, 200);
     await deps.notes?.notify({
       companyId: t.companyId,
       agentId: null,
@@ -748,7 +748,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * to throw, or null when the failure is this branch's own (or the fault could not be raised): the caller sends it back as
    * before. A failure to judge never stops the send-back.
    */
-  async function holdForSharedFailure(ticketId: string, f: FailureKey & { source: FailureSource; jobId?: string }): Promise<ReviewHeldError | null> {
+  async function holdForSharedFailure(ticketId: string, f: FailureKey & { source: FailureSource; jobId?: string; signature?: string | null }): Promise<ReviewHeldError | null> {
     try {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return null;

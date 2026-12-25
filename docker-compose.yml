@@ -74,8 +74,12 @@ x-runner: &runner
     BOSSMAN_OPENCODE_SESSION_DAYS: ${BOSSMAN_OPENCODE_SESSION_DAYS:-}
     # Per-database size cap in GB for each OpenCode session database (BOS-4049): empty = 10, 0 = turn size cap off.
     BOSSMAN_OPENCODE_MAX_DB_GB: ${BOSSMAN_OPENCODE_MAX_DB_GB:-}
+    # Days the runner keeps Claude's transcripts in the agents' homes (BOS-3475): empty = 14, 0 = never.
+    BOSSMAN_AGENT_HISTORY_DAYS: ${BOSSMAN_AGENT_HISTORY_DAYS:-}
     # Each queued check on its own CPUs (BOS-3871): empty or off = as before; on = lanes (docs/34-check-workers.md).
     BOSSMAN_CHECK_CPU_LANES: ${BOSSMAN_CHECK_CPU_LANES:-}
+    # How pnpm puts package files into each ticket's copy (BOS-3938): empty = hardlink; auto = pnpm chooses (docs/29-tune-and-troubleshoot.md).
+    npm_config_package_import_method: ${BOSSMAN_PACKAGE_IMPORT_METHOD:-}
     # The most one agent's programs may use before the runner stops that run (BOS-4032), e.g. 6g: empty = half the runner (5g to 12g), 0 = measure only.
     BOSSMAN_AGENT_MEMORY: ${BOSSMAN_AGENT_MEMORY:-}
     # Free-disk levels (BOS-2182): empty = defaults (warn under 10% or 5 GB free, hold new runs under 1024 MB).
@@ -235,6 +239,8 @@ services:
       NODE_OPTIONS: --max-old-space-size=${BOSSMAN_SERVER_HEAP_MB:-1536}
       # The stall profiler (BOS-602): 0 turns it off. Empty = on (the server checks only for "0").
       BOSSMAN_STALL_PROFILE: ${BOSSMAN_STALL_PROFILE:-}
+      # Freeing a merged ticket's working copy (BOS-3938): 0 keeps it until 7 days after done. Empty = on.
+      BOSSMAN_RELEASE_MERGED_WORKSPACES: ${BOSSMAN_RELEASE_MERGED_WORKSPACES:-}
       BOSSMAN_DB_POOL_MAX: ${BOSSMAN_DB_POOL_MAX:-}
       BOSSMAN_DB_CONNECT_TIMEOUT_MS: ${BOSSMAN_DB_CONNECT_TIMEOUT_MS:-}
       BOSSMAN_DB_IDLE_TIMEOUT_MS: ${BOSSMAN_DB_IDLE_TIMEOUT_MS:-}
@@ -289,11 +295,14 @@ services:
       BOSSMAN_CHECK_SLOTS: ${BOSSMAN_CHECK_SLOTS:-}
       BOSSMAN_OPENCODE_SESSION_DAYS: ${BOSSMAN_OPENCODE_SESSION_DAYS:-}
       BOSSMAN_OPENCODE_MAX_DB_GB: ${BOSSMAN_OPENCODE_MAX_DB_GB:-}
+      BOSSMAN_AGENT_HISTORY_DAYS: ${BOSSMAN_AGENT_HISTORY_DAYS:-}
       BOSSMAN_CHECK_CPU_LANES: ${BOSSMAN_CHECK_CPU_LANES:-}
       # The shared pnpm store (BOS-568). Launcher runners have one writable volume, so this must be a folder under
       # /home/node/workspaces, never its root (the fence would grant the whole volume and the gate store would land on
       # the root disk); any other value is refused at start-up (BOS-633).
       PNPM_STORE_DIR: ${PNPM_STORE_DIR:-}
+      # How pnpm puts package files into each ticket's copy (BOS-3938): empty = hardlink; auto = pnpm chooses. A value pnpm doesn't know is refused at start-up.
+      BOSSMAN_PACKAGE_IMPORT_METHOD: ${BOSSMAN_PACKAGE_IMPORT_METHOD:-}
       BOSSMAN_NETGUARD: ${BOSSMAN_NETGUARD:-auto}
       BOSSMAN_NETGUARD_ALLOW: ${BOSSMAN_NETGUARD_ALLOW:-}
       BOSSMAN_LAUNCHER_KEY_FILE: /run/launcher/key
