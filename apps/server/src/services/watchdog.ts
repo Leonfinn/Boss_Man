@@ -5,7 +5,8 @@
 // called. Hitting the cap pauses the watchdog until that hour ends, then it resumes by itself, and tells the owner.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import { USED_UP_LIKE } from "./account-used-up.js";
-import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
+import { shareHeldAgentIds } from "./share-holds.js";
+import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, SHARE_HELD_LIKE, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
@@ -15,7 +16,9 @@ import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-
 const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
+import { projectNames } from "./go-live-wait.js";
 import { openWorkflowReds } from "./ci-red-cards.js";
 import type { AddonFacts } from "./addons.js";
 import type { CardLint, HostFacts } from "./steps.js";
@@ -28,7 +31,7 @@ import { heldTicketIds, pendingQuickCheck } from "./review-holds.js";
 import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
 import { endedWaitsByTicket } from "./park-waits.js";
-import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { notOwnCheck, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
 import { buildSummary } from "./watchdog-summary.js";
 import { dayFacts, dayLines } from "./weekly-summary.js";
@@ -92,6 +95,12 @@ export type WatchdogDeps = {
    */
   capacity?: (companyId: string) => Promise<{ busy: number; limit: number }>;
   notifyOwner: (n: { companyId: string; level: "note" | "flag" | "page"; title: string; body?: string; link: string; /** Feed and browser only, never the phone (BOS-1097). */ noPush?: boolean; /** For the owner's Slack, Discord and webhook destinations (BOS-2199). */ kind?: "daily_summary" }) => Promise<unknown>;
+  /** BOS-3724: a reminder about an open card updates the card's own Notifications row; false when it has none to update (the reminder is then a flag). */
+  remindCard?: (decisionId: string, opts?: { push?: boolean }) => Promise<boolean>;
+  /** BOS-3724: one phone notice for more due reminders than MAX_OWNER_REMINDERS, with no extra feed row. */
+  pushReminderSummary?: (n: { title: string; body: string; link: string; decisionId?: string }) => Promise<boolean>;
+  /** BOS-3724: the "holding up N tickets" page goes on the card's own Notifications row (one raised only if there is none). */
+  holdUpCard?: (decisionId: string, n: { companyId: string; title: string; body: string; link: string }) => Promise<boolean>;
   now?: () => Date;
   /** The host facts Boss Man recorded (BOS-427), for R6 when it raises an owner card. Absent: only the host/account check runs. */
   hosts?: () => Promise<HostFacts[]>;
@@ -360,8 +369,11 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
 
   // ---------- The sweep ----------
 
-  /** A wake held by the quota hold has a status reason that starts "subscription " (scheduler.ts). */
-  const notQuotaHeld = sql`(${wakes.status} <> 'deferred' or ${wakes.statusReason} is null or ${wakes.statusReason} not like 'subscription %')`;
+  /**
+   * A wake held by the quota hold has a status reason that starts "subscription " (scheduler.ts). One held by its company's
+   * share (DR-099) is a plan all the same: the owner chose the share, and the wake starts by itself.
+   */
+  const notQuotaHeld = sql`(${wakes.status} <> 'deferred' or ${wakes.statusReason} is null or ${wakes.statusReason} not like 'subscription %' or ${wakes.statusReason} like ${SHARE_HELD_LIKE})`;
 
   /** The board as the rules see it: open tickets, their runs since they last moved, and what holds them. */
   async function snapshot(companyId: string): Promise<Snapshot & { titles: Map<string, { ref: string; title: string; state: string; assigneeAgentId: string | null }> }> {
@@ -444,7 +456,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
       .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
       .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
-      .where(inArray(ticketDependencies.blockedTicketId, ids));
+      .where(and(inArray(ticketDependencies.blockedTicketId, ids), notOwnCheck));
     const holds: SnapHold[] = depRows.map(({ dep, holderState, holderMergeCommit, engagementStatus, decisionStatus, decisionCreatedAt }) =>
       dep.blockerTicketId
         ? { blockedTicketId: dep.blockedTicketId, kind: "ticket", holderTicketId: dep.blockerTicketId, resolved: ticketBlockerFinished({ ticketState: holderState, mergeCommit: holderMergeCommit, until: dep.until }) }
@@ -814,7 +826,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       .innerJoin(agents, eq(agents.id, wakes.agentId))
       .leftJoin(tickets, eq(tickets.id, wakes.ticketId))
       // A used-up account's held wakes (BOS-3701) already have the account's one card for the period: not a second one here.
-      .where(and(eq(wakes.companyId, c.id), eq(wakes.status, "deferred"), like(wakes.statusReason, "subscription %"), notLike(wakes.statusReason, USED_UP_LIKE), eq(agents.paused, false)));
+      // One its company's share holds (DR-099) waits on purpose and starts by itself: no card.
+      .where(and(eq(wakes.companyId, c.id), eq(wakes.status, "deferred"), like(wakes.statusReason, "subscription %"), notLike(wakes.statusReason, USED_UP_LIKE), notLike(wakes.statusReason, SHARE_HELD_LIKE), eq(agents.paused, false)));
     const sources = new Map<string, typeof fundingSources.$inferSelect>();
     for (const id of new Set(held.map((h) => h.sourceId).filter((x): x is string => !!x))) {
       const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, id));
@@ -885,7 +898,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         for (const h of group.wakes) await recordMove({ companyId: c.id, kind: "record_quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, window: group.window, account: source?.name ?? null }, summary: `Record only: would have told the CEO. ${summary}` });
         continue;
       }
-      await deps.alertCeo({
+      // No card (an answered one is still in its quiet period): no "Told the CEO", so a later pass asks again.
+      const card = await deps.alertCeo({
         companyId: c.id,
         kind: "quota_held",
         from: "ceo",
@@ -895,7 +909,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         about: group.wakes.map((h) => h.wake.agentId),
         cause: { ...(source ? { account: { fundingSourceId: source.id, name: source.name, window: group.window, resetsAt: resets ? resets.toISOString() : null } } : {}), agents: group.wakes.map((h) => h.wake.agentId) },
       });
-      for (const h of group.wakes) {
+      for (const h of card ? group.wakes : []) {
         await log({ companyId: c.id, kind: "quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, window: group.window, account: source?.name ?? null, anotherAccountHasRoom: roomOn }, summary: `Told the CEO: ${line(h)}`, undoable: false });
       }
     }
@@ -907,7 +921,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         await recordMove({ companyId: c.id, kind: "record_quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id }, summary: `Record only: would have told the CEO. ${summary}` });
         continue;
       }
-      await deps.alertCeo({
+      const card = await deps.alertCeo({
         companyId: c.id,
         kind: "quota_held",
         from: "ceo",
@@ -918,7 +932,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         dedupeKey: `quota-held:${h.wake.id}`,
         cause: { agents: [h.wake.agentId] },
       });
-      await log({ companyId: c.id, kind: "quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, account: null, anotherAccountHasRoom: roomOn }, summary: `Told the CEO: ${summary}`, undoable: false });
+      if (card) await log({ companyId: c.id, kind: "quota_held_alert", ticketId: h.wake.ticketId, targetAgentId: h.wake.agentId, reason: `held ${ago(t.getTime() - h.wake.createdAt.getTime())} by the usage limit`, after: { wakeId: h.wake.id, account: null, anotherAccountHasRoom: roomOn }, summary: `Told the CEO: ${summary}`, undoable: false });
     }
   }
 
@@ -941,38 +955,60 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const rule4 = busy < rule4Threshold;
     const room = rule3 || rule4;
     const body = async () => {
-      const team = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, c.id), isNull(agents.retiredAt)));
+      const team = await db
+        .select({ id: agents.id, name: agents.name, role: agents.role, paused: agents.paused, duty: agents.duty, model: agents.model, sourceId: agents.fundingSourceId, rank: fundingSources.fallbackRank })
+        .from(agents)
+        .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
+        .where(and(eq(agents.companyId, c.id), isNull(agents.retiredAt)));
       const names = new Map(team.map((a) => [a.id, a.name]));
+      // Work that waits for the company's share of a subscription (DR-099) starts by itself, so it is no spare capacity. Left out
+      // with its agents are those a new ticket would hold just the same: on the held agent's model and account (the ranked
+      // ones count as one, for the scheduler tries them all). Everybody else still counts.
+      const held = await shareHeldAgentIds(db, c.id);
+      const plan = (a: (typeof team)[number]) => (a.sourceId ? `${a.rank != null ? "ranked" : a.sourceId} ${a.model}` : null);
+      const heldPlans = new Set(team.filter((a) => held.has(a.id)).map(plan));
+      const waits = new Set(team.filter((a) => held.has(a.id) || (plan(a) && heldPlans.has(plan(a)))).map((a) => a.id));
+      const counts = (x: { assigneeAgentId: string | null; urgent: boolean }) => x.urgent || !x.assigneeAgentId || !waits.has(x.assigneeAgentId);
       // Idle means not busy by the one rule (agent-wip.ts `agentBusy`): no live run that isn't a chat and no waiting wake.
       const live = await busyAgentIds(db);
       const [{ prefix } = { prefix: null }] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, c.id));
-      const open = await db
-        .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState })
-        .from(tickets)
-        .where(and(eq(tickets.companyId, c.id), inArray(tickets.systemState, ["ready", "backlog"])))
-        .orderBy(desc(tickets.urgent), tickets.createdAt);
-      const merging = await db
-        .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId })
-        .from(tickets)
-        .where(and(eq(tickets.companyId, c.id), eq(tickets.systemState, "review")));
+      const open = (
+        await db
+          .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
+          .from(tickets)
+          .where(and(eq(tickets.companyId, c.id), inArray(tickets.systemState, ["ready", "backlog"])))
+          .orderBy(desc(tickets.urgent), tickets.createdAt)
+      ).filter(counts);
+      const merging = (
+        await db
+          .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
+          .from(tickets)
+          .where(and(eq(tickets.companyId, c.id), eq(tickets.systemState, "review")))
+      ).filter(counts);
       // Work parked on a check the agent booked itself (schedule_check) or on a wait with a known end
       // (blocked_until), not in the open or done lanes: these agents could take other work (BOS-667/BOS-659).
-      const parked = await db
-        .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId })
-        .from(tickets)
-        .where(
-          and(
-            eq(tickets.companyId, c.id),
-            // watching: no (DR-080): the watchdog skips a watching ticket entirely.
-            inArray(tickets.systemState, ["in_progress", "blocked", "review"]),
-            isNotNull(tickets.assigneeAgentId),
-            or(isNotNull(tickets.monitorAt), isNotNull(tickets.blockedUntil)),
-          ),
-        );
-      const idle: string[] = [];
-      for (const a of team) if (a.id && !live.has(a.id)) idle.push(names.get(a.id) ?? "an agent");
+      const parked = (
+        await db
+          .select({ id: tickets.id, number: tickets.number, title: tickets.title, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent })
+          .from(tickets)
+          .where(
+            and(
+              eq(tickets.companyId, c.id),
+              // watching: no (DR-080): the watchdog skips a watching ticket entirely.
+              inArray(tickets.systemState, ["in_progress", "blocked", "review"]),
+              isNotNull(tickets.assigneeAgentId),
+              or(isNotNull(tickets.monitorAt), isNotNull(tickets.blockedUntil)),
+            ),
+          )
+      ).filter(counts);
+      const idle = team.filter((a) => !live.has(a.id) && !waits.has(a.id));
       return {
-        idle,
+        /**
+         * Nobody the CEO could hand a ticket to would start it now, so there is nothing to tell them. A paused agent and one
+         * with a standing job (every company has a Wiki Maintainer, paused at first) are not such a somebody.
+         */
+        allWait: held.size > 0 && !idle.some((a) => a.role !== "ceo" && !a.paused && !a.duty) && !open.some((x) => x.urgent),
+        idle: idle.map((a) => a.name),
         open: open.map((x) => `${ticketRef(prefix, x.number) ?? "a ticket"} "${title(x.title)}" (${x.state})`),
         merging: merging.map((x) => `${ticketRef(prefix, x.number) ?? "a ticket"} (${x.assigneeAgentId ? names.get(x.assigneeAgentId) ?? "an agent" : "nobody"})`),
         parked: parked.map((x) => `${ticketRef(prefix, x.number) ?? "a ticket"} (${names.get(x.assigneeAgentId!) ?? "an agent"})`),
@@ -988,6 +1024,11 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       return;
     }
     const b = await body();
+    if (b.allWait) {
+      // The stretch is measured afresh once the hold ends.
+      if (since) await db.update(companies).set({ watchdogSpareAt: null }).where(eq(companies.id, c.id));
+      return;
+    }
     // Rule 3: nothing left in the open lanes and the only work is waiting to merge or parked on a booked
     // check, so the agents holding it could take a new ticket: that choice is the CEO's (BOS-667).
     const onlyMergesOrParked = b.open.length === 0 && (b.merging.length > 0 || b.parked.length > 0);
@@ -1015,7 +1056,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     }
     const boss = await ceo(c.id);
     if (!boss || boss.paused) return;
-    await deps.alertCeo({
+    const card = await deps.alertCeo({
       companyId: c.id,
       kind: "spare_capacity",
       from: "ceo",
@@ -1024,8 +1065,9 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       about: [],
       dedupeKey: `spare-capacity:${c.id}`,
     });
-    await db.update(companies).set({ watchdogSpareAt: since ?? t, watchdogSpareAlertedAt: t }).where(eq(companies.id, c.id));
-    await log({ companyId: c.id, kind: "spare_capacity_alert", targetAgentId: boss.id, reason: `spare capacity (${busy}/${limit} busy)`, after: { busy, limit, idle: b.idle.length }, summary: `Told ${boss.name} there is spare capacity: ${summary}`, undoable: false });
+    // No card (the last one was answered under an hour ago): not told yet, so a later pass asks again.
+    await db.update(companies).set({ watchdogSpareAt: since ?? t, ...(card ? { watchdogSpareAlertedAt: t } : {}) }).where(eq(companies.id, c.id));
+    if (card) await log({ companyId: c.id, kind: "spare_capacity_alert", targetAgentId: boss.id, reason: `spare capacity (${busy}/${limit} busy)`, after: { busy, limit, idle: b.idle.length }, summary: `Told ${boss.name} there is spare capacity: ${summary}`, undoable: false });
   }
 
   async function sweepCompany(c: typeof companies.$inferSelect) {
@@ -1074,16 +1116,46 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // passing message on the ticket leaves it waiting (BOS-175).
       if (!told && !(await recentOwnerAnswer(db, { companyId: c.id, ticketIds: [f.ticketId], since: f.openedAt, decisionTypes: ["question", "deploy"], decisionId: (f.detail as Trip["detail"]).decisionId ?? null }))) reminders.push({ f, info: snap.titles.get(f.ticketId), idle: (f.detail as Trip["detail"]).idleMs ?? 0 });
     }
+    // BOS-3724: a reminder about a card that is still open updates that card's one row in Notifications ("Reminded 2 times")
+    // and adds no flag. Only a reminder with no open card row left (the card settled, or the row was never made) is a flag.
+    // The flood limit counts distinct due cards (not rows/flags); above it, every row still updates but only one phone notice goes out.
+    const decisionIdOf = (r: (typeof reminders)[number]) => (r.f.detail as Trip["detail"]).decisionId ?? null;
+    const cardDecisions = [...new Set(reminders.map(decisionIdOf).filter((id): id is string => !!id))];
+    const unitKeys = new Set(reminders.map((r) => (decisionIdOf(r) ? `d:${decisionIdOf(r)}` : `f:${r.f.id}`)));
+    const flood = !s.recordOnly && unitKeys.size > MAX_OWNER_REMINDERS;
+    const reminded = new Set<string>();
+    if (!s.recordOnly && deps.remindCard) {
+      const byCard = new Map<string, boolean>();
+      for (const decisionId of cardDecisions) {
+        let ok = false;
+        try {
+          // One card holding several tickets is one reminder: count it once, then mark every flag of that card reminded.
+          ok = await deps.remindCard(decisionId, { push: !flood });
+        } catch (err) {
+          deps.log?.(`watchdog reminder failed for card ${decisionId}: ${(err as Error).message}`);
+        }
+        byCard.set(decisionId, ok);
+      }
+      for (const r of reminders) {
+        const decisionId = decisionIdOf(r);
+        if (decisionId && byCard.get(decisionId)) reminded.add(r.f.id);
+      }
+    }
+    const flagged = reminders.filter((r) => !reminded.has(r.f.id));
     // Record only (BOS-166): the owner is told nothing, and each reminder it would have sent is written down instead.
-    if (reminders.length > MAX_OWNER_REMINDERS && !s.recordOnly) {
+    if (flood) {
       const oldest = Math.max(...reminders.map((r) => r.idle));
-      await deps.notifyOwner({
-        companyId: c.id,
-        level: "flag",
-        title: `${reminders.length} tickets are waiting for your decision`,
-        body: `The longest has waited ${ago(oldest)}. They can't move until you answer: ${reminders.slice(0, 5).map((r) => r.info?.ref ?? "a ticket").join(", ")}${reminders.length > 5 ? " and more" : ""}. They're in Your Review.`,
-        link: `#/tickets/${reminders[0]!.f.ticketId}`,
-      });
+      const title = `${reminders.length} tickets are waiting for your decision`;
+      const body = `The longest has waited ${ago(oldest)}. They can't move until you answer: ${reminders.slice(0, 5).map((r) => r.info?.ref ?? "a ticket").join(", ")}${reminders.length > 5 ? " and more" : ""}. They're in Your Review.`;
+      const link = `#/tickets/${reminders[0]!.f.ticketId}`;
+      // Flags with no card row keep their one feed note; when every unit is a card row, the phone gets one push and the feed adds nothing.
+      if (flagged.length > 0) await deps.notifyOwner({ companyId: c.id, level: "flag", title, body, link });
+      else if (deps.pushReminderSummary) {
+        // Record the summary push's outcome on the longest-waiting reminded card, so its health and weekly failure are visible.
+        const longest = reminders.reduce((a, b) => (b.idle > a.idle ? b : a));
+        const decisionId = decisionIdOf(longest) ?? cardDecisions[0];
+        await deps.pushReminderSummary({ title, body, link, ...(decisionId ? { decisionId } : {}) });
+      }
     }
     for (const { f, info, idle } of reminders) {
       const reason = `waiting ${ago(idle)} on the owner's decision`;
@@ -1091,7 +1163,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         await recordMove({ companyId: c.id, kind: "record_owner_reminder", ticketId: f.ticketId, flagId: f.id, reason, after: { wouldBeOneOf: reminders.length }, summary: `Record only: would have reminded the owner that ${info?.ref ?? "a ticket"} has waited ${ago(idle)} for their decision. Nothing was sent.` });
         continue;
       }
-      if (reminders.length <= MAX_OWNER_REMINDERS) await deps.notifyOwner({ companyId: c.id, level: "flag", title: `${info?.ref ?? "A ticket"} has waited ${ago(idle)} for your decision`, body: `"${info?.title ?? ""}" can't move until you answer. It's in Your Review.`, link: `#/tickets/${f.ticketId}` });
+      if (!reminded.has(f.id) && !flood) await deps.notifyOwner({ companyId: c.id, level: "flag", title: `${info?.ref ?? "A ticket"} has waited ${ago(idle)} for your decision`, body: `"${info?.title ?? ""}" can't move until you answer. It's in Your Review.`, link: `#/tickets/${f.ticketId}` });
       await log({ companyId: c.id, kind: "owner_reminder", ticketId: f.ticketId, flagId: f.id, reason, summary: `Boss Man reminded the owner: this has waited ${ago(idle)} for their decision` });
     }
 
@@ -1265,9 +1337,22 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         await recordMove({ companyId, kind: "record_urgent_page", reason: `one decision holds ${d.blocks.length} tickets`, after: { decisionId: d.id, tickets: d.blocks }, summary: `Record only: would have paged the owner that one decision holds ${d.blocks.length} tickets (${d.blocks.join(", ")}). Nothing was sent.` });
         continue;
       }
-      await deps.notifyOwner({ companyId, level: "page", title: `Your decision is holding up ${d.blocks.length} tickets`, body: `"${q}" blocks ${d.blocks.join(", ")}. It is in Your Review.`, link: "#/decisions",
-        // BOS-1097: holding up tickets is not urgency. This page names no card, so the phone could never clear it once the card was answered: feed and browser only.
-        noPush: true });
+      const title = `Your decision is holding up ${d.blocks.length} tickets`;
+      const body = `"${q}" blocks ${d.blocks.join(", ")}. It is in Your Review.`;
+      if (deps.holdUpCard) {
+        // BOS-3724: one event, one item: the card's own Notifications row carries this, and answering the card clears it.
+        let held = false;
+        try {
+          held = await deps.holdUpCard(d.id, { companyId, title, body, link: "#/decisions" });
+        } catch (err) {
+          deps.log?.(`watchdog holding-up row failed for card ${d.id}: ${(err as Error).message}`);
+        }
+        if (!held) continue;
+      } else {
+        await deps.notifyOwner({ companyId, level: "page", title, body, link: "#/decisions",
+          // BOS-1097: holding up tickets is not urgency. Feed and browser only.
+          noPush: true });
+      }
       await log({ companyId, kind: "urgent_alert", reason: `one decision holds ${d.blocks.length} tickets`, after: { decisionId: d.id, tickets: d.blocks }, summary: `Boss Man paged the owner: one decision holds ${d.blocks.length} tickets (${d.blocks.join(", ")})` });
     }
   }
@@ -1403,6 +1488,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         .returning({ id: decisions.id });
       if (!closed.length) continue;
       await log({ companyId, kind: "alert_resolved", ticketId: ladder.ticketId, reason: note, after: { decisionId: d.id }, summary: `Boss Man settled the warning: ${note}` });
+      await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "closed by Boss Man", detail: note });
     }
   }
 
@@ -1721,7 +1807,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // DR-078 (BOS-2798): this path takes no needsNote / needsAttachment, so an option promising a hand-over is reworded.
       const handOver = handOverRefusal(input.options, undefined);
       if (handOver) throw new WatchdogError(422, handOver.replace(/flag this option .*?, or reword it/, "reword it (this tool can't flag it; raise_decision can)"));
-      const ask = checkAsk({ triedFirst: input.triedFirst, question: input.question, why: input.why, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, proof: input.proof, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
+      const ask = checkAsk({ triedFirst: input.triedFirst, question: input.question, why: input.why, minutes: input.minutes, ownerMustDo: input.ownerMustDo, steps: input.steps, options: input.options, proof: input.proof, hosts: deps.hosts ? await deps.hosts() : undefined, ...(deps.serverHost ? { serverHost: await deps.serverHost() } : {}), addons: input.steps?.length ? await deps.addons?.() : undefined, ...(input.steps?.length ? { projects: await projectNames(db, companyId) } : {}), ...(await openWorkflowReds(db, companyId, input.steps).then((workflowReds) => (workflowReds ? { workflowReds } : {}))) });
       if (ask.error) throw new WatchdogError(422, ask.error);
       // Don't ask again what the owner has already answered (BOS-123).
       if (!input.stillNeeded?.trim()) {
@@ -1780,9 +1866,14 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         case "raise_decision": {
           const [d] = await db.select().from(decisions).where(eq(decisions.id, after.decisionId!));
           if (!d || d.status !== "open") throw new WatchdogError(409, "The owner has already answered it (or it was withdrawn), so it can't be taken back.");
-          await db.update(decisions).set({ status: "withdrawn", dedupeKey: null }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+          const closed = await db
+            .update(decisions)
+            .set({ status: "withdrawn", answeredAt: now(), dedupeKey: null })
+            .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")))
+            .returning({ id: decisions.id });
           await markDecisionNotificationRead(db, d.id);
           await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, d.id));
+          if (closed.length) await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "withdrawn", detail: by.reason ? oneLine(by.reason) : "the owner undid the action that raised it" });
           // Back to where it was, if nothing else holds it now.
           const [t] = await db.select().from(tickets).where(eq(tickets.id, a.ticketId!));
           const held = (await openBlockers(db, a.ticketId!)).length > 0;

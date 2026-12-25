@@ -4,14 +4,17 @@
 // its own card, not overruling a person. Agent-raised questions have no conditions and are left to
 // a person, except an add-on's setup card (raise_decision with setsUp, DR-023 D, BOS-522), which goes
 // once that add-on is seen working.
-import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { releaseClearedKey } from "./card-keys.js";
+import { isAlertKind, kindRow } from "./alert-kinds.js";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
 import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
-import { agents, decisions, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { agents, decisions, expectations, features, fundingSources, reviewHolds, reviewRequests, runners, runs, secrets, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { COST_REPAIR_HELD } from "./cost-repair.js";
 import { record } from "./activity.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { signoffClearedReason } from "./signoff.js";
 import { allMergeOrder, commitIsLive } from "./go-live-wait.js";
 import { runnerImageCommit } from "./runner-image.js";
@@ -29,11 +32,17 @@ import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stu
 import { lineClearReason } from "./stuck-line-rules.js";
 import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
 import { folderFlag } from "./folder-ceilings.js";
+import { groupedUndeliveredQuestion, type UndeliveredGroup, type UndeliveredMember } from "./fault-match.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
 export type ClearWhen =
   | { kind: "runActive"; runId: string }
+  /**
+   * A silent-run card (BOS-4652): the run ended, or posted on its ticket after the card was raised.
+   * Unlike runActive this ignores lastEventAt, so a busy run that still has not posted keeps its card.
+   */
+  | { kind: "runPostedOrEnded"; runId: string }
   | { kind: "agentRanOk"; agentId: string }
   | { kind: "ticketDone"; ticketId: string }
   | { kind: "ticketLeft"; ticketId: string; state: string }
@@ -97,6 +106,10 @@ export type ClearWhen =
   | { kind: "costRepairReleased"; companyId: string }
   /** The Google sign-in card (BOS-3379): agy on the company's runner (any runner, on an older card) says it is signed in again. */
   | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string }
+  /** The Google-agents-stopped card (BOS-4616): the company's runner starts agy again (or there is no Google source or runner any more). */
+  | { kind: "googleAgyStarts"; companyId: string }
+  /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
+  | { kind: "ceoCanAct"; companyId: string }
   /** The idle-slots alert's card (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
   | { kind: "idleSlotsGone"; companyId: string }
   /** The daily-backup card (BOS-2176): a new automatic backup was saved, so the newest is under 36 hours old. */
@@ -141,7 +154,9 @@ export type ClearWhen =
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
    */
-  | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string };
+  | { kind: "unpricedModelGone"; fundingSourceId: string; model: string; sourceKind: string }
+  /** BOS-4538: a grouped undelivered-wakes alert holds each member's own clearWhen; each member drops off when met, and the card closes when none are left. */
+  | { kind: "undeliveredGroupCleared" };
 
 type Card = { id: string; companyId: string; status: string; createdAt: Date; question: string; context: unknown };
 
@@ -156,6 +171,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
     switch (c.kind) {
       case "runActive":
         if (typeof c.runId === "string") out.push({ kind: "runActive", runId: c.runId });
+        break;
+      case "runPostedOrEnded":
+        if (typeof c.runId === "string") out.push({ kind: "runPostedOrEnded", runId: c.runId });
         break;
       case "agentRanOk":
         if (typeof c.agentId === "string") out.push({ kind: "agentRanOk", agentId: c.agentId });
@@ -226,6 +244,12 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "googleSignedIn":
         if (typeof c.fundingSourceId === "string") out.push({ kind: "googleSignedIn", fundingSourceId: c.fundingSourceId, ...(typeof c.companyId === "string" ? { companyId: c.companyId } : {}) });
         break;
+      case "googleAgyStarts":
+        if (typeof c.companyId === "string") out.push({ kind: "googleAgyStarts", companyId: c.companyId });
+        break;
+      case "ceoCanAct":
+        if (typeof c.companyId === "string") out.push({ kind: "ceoCanAct", companyId: c.companyId });
+        break;
       case "idleSlotsGone":
         if (typeof c.companyId === "string") out.push({ kind: "idleSlotsGone", companyId: c.companyId });
         break;
@@ -286,6 +310,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "folderUnderCeiling":
         if (typeof c.key === "string") out.push({ kind: "folderUnderCeiling", key: c.key });
         break;
+      case "undeliveredGroupCleared":
+        out.push({ kind: "undeliveredGroupCleared" });
+        break;
       default:
         break;
     }
@@ -333,6 +360,8 @@ export type AlertClearingDeps = {
   serverCalm?: (rule: "memory" | "freezes") => string | null;
   /** How many more work runs the company could start now (the scheduler's `freeSlots`). No longer read by the "nothing is running" card's closer (BOS-2358). */
   freeSlots?: (companyId: string) => Promise<number>;
+  /** BOS-4616: whether the company's CEO can act on a card now (google-stopped-card.ts stuckCeo); without it that condition never clears. */
+  ceoCanAct?: (companyId: string) => Promise<boolean>;
   /** BOS-2359: whether the ticket still holds a landing turn in the company; without it the landing-turn-late card stays open. */
   landingTurnHeld?: (companyId: string, ticketId: string) => Promise<boolean>;
   /** The commit this server was built from (BOSSMAN_COMMIT); without it a "server has commit" condition never clears. */
@@ -346,6 +375,19 @@ export type AlertClearingDeps = {
 
 const hhmm = (d: Date) => d.toISOString().slice(11, 16);
 
+/**
+ * BOS-4788: the conditions that mean the problem itself is over, so an answered card may let go of its key.
+ * Left out: a card raised once ever (spend reconcile, held cost repair, stalled run), one whose answered key
+ * is read back (held-off portal), and one that only hands the news to someone else (ceoCanAct).
+ */
+const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
+  "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "checkFailureQuiet", "companyRanOk", "costBackInBand",
+  "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
+  "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
+  "queueGrowthOver", "quickChecksWithinCeiling", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
+  "stuckTrendCalm", "sweepStepOk", "unpricedModelGone",
+]);
+
 export function alertClearing(db: Db, deps: AlertClearingDeps) {
   const now = deps.now ?? (() => new Date());
 
@@ -357,6 +399,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!r) return "the run is no longer on record";
         if (r.endedAt) return `the run ended${(r.outcome ?? "").match(/^(error:|lost:|interrupted)/) ? "" : " normally"} at ${hhmm(r.endedAt)}`;
         if (r.lastEventAt && r.lastEventAt.getTime() > card.createdAt.getTime()) return "the run is active again";
+        return null;
+      }
+      case "runPostedOrEnded": {
+        const [r] = await db.select({ endedAt: runs.endedAt, lastPostAt: runs.lastPostAt, outcome: runs.outcome }).from(runs).where(eq(runs.id, c.runId));
+        if (!r) return "the run is no longer on record";
+        if (r.endedAt) return `the run ended${(r.outcome ?? "").match(/^(error:|lost:|interrupted)/) ? "" : " normally"} at ${hhmm(r.endedAt)}`;
+        if (r.lastPostAt && r.lastPostAt.getTime() > card.createdAt.getTime()) return `the agent posted on the ticket at ${hhmm(r.lastPostAt)}`;
         return null;
       }
       case "agentRanOk": {
@@ -488,6 +537,15 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         }
         return s.state === "signed_in" ? "Google's agy on the runner is signed in again" : null;
       }
+      case "googleAgyStarts": {
+        const [s] = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
+        if (!s) return "the Google subscription was removed";
+        const [r] = await db.select({ stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, c.companyId));
+        if (!r) return "the company's runner was removed";
+        return r.stop ? null : "the company's runner no longer holds Google agents back";
+      }
+      case "ceoCanAct":
+        return (await deps.ceoCanAct?.(c.companyId)) ? "the CEO can work again and deals with it from here" : null;
       case "idleSlotsGone":
         return idleSlotsGoneReason(db, c.companyId, (deps.now ?? (() => new Date()))());
       case "sweepStepOk":
@@ -557,6 +615,98 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
   }
 
   /**
+   * BOS-4538: a grouped undelivered-wakes alert holds each member's own clearWhen.
+   * Each member drops off when its own condition holds; the card updates its live member list
+   * and stays open until none are left, then returns the combined reasons so check() withdraws it.
+   */
+  async function evaluateUndeliveredGroup(row: Card, addonFacts: () => Promise<AddonFacts | null>): Promise<string | null> {
+    const ctx = row.context as {
+      undeliveredWakes?: UndeliveredGroup;
+      fault?: { kind?: string; key?: string; expectationId?: string; tallied?: boolean };
+      ladder?: { kind?: string; topRung?: string; rung?: string } & Record<string, unknown>;
+      decisionsKind?: string;
+    } | null;
+    const group = ctx?.undeliveredWakes;
+    if (!group || !Array.isArray(group.members) || !group.members.length) {
+      return "all grouped faults are cleared";
+    }
+    const clearedReasons: string[] = [];
+    // By key, not by card id: the tickets one blocker released share a card (BOS-4495), so they are members with one card id.
+    const clearedKeys = new Set<string>();
+    for (const member of group.members) {
+      const memberConditions = clearWhenOf({ clearWhen: member.clearWhen }).filter((mc) => mc.kind !== "undeliveredGroupCleared");
+      if (!memberConditions.length) continue;
+      const memberCard: Card = member.createdAt ? { ...row, createdAt: new Date(member.createdAt) } : row;
+      let memberCleared: string | null = null;
+      for (const mc of memberConditions) {
+        const reason = await reasonIfCleared(mc, memberCard, addonFacts);
+        if (reason) {
+          memberCleared = reason;
+          break;
+        }
+      }
+      if (memberCleared) {
+        clearedReasons.push(memberCleared);
+        clearedKeys.add(member.key);
+      }
+    }
+    if (!clearedKeys.size) return null;
+    // Re-read before writing or closing so a member folded in by receipts() during evaluation is not overwritten or dropped.
+    const [latest] = await db
+      .select({ status: decisions.status, context: decisions.context })
+      .from(decisions)
+      .where(eq(decisions.id, row.id));
+    if (!latest || latest.status !== "open") return null;
+    const latestCtx = latest.context as typeof ctx;
+    const latestGroup = latestCtx?.undeliveredWakes;
+    if (!latestGroup || !Array.isArray(latestGroup.members) || !latestGroup.members.length) {
+      return clearedReasons.length ? [...new Set(clearedReasons)].join(", and ") : "all grouped faults are cleared";
+    }
+    const freshRemaining = latestGroup.members.filter((m) => !clearedKeys.has(m.key));
+    if (!freshRemaining.length) {
+      return clearedReasons.length ? [...new Set(clearedReasons)].join(", and ") : "all grouped faults are cleared";
+    }
+    if (freshRemaining.length < latestGroup.members.length) {
+      // Review round 3 (C): a dropped member's expectation row still points at this open card, so openEpisode would treat its
+      // stall as still raised and the same subject could not be raised again until the whole group closed. Its own condition
+      // has cleared, so close its episode here, as a withdrawn standalone card would have.
+      const dropped = latestGroup.members.filter((m) => clearedKeys.has(m.key));
+      const episodeIds = [
+        ...new Set(
+          dropped.flatMap((m) => [
+            ...(m.expectationId ? [m.expectationId] : []),
+            ...clearWhenOf({ clearWhen: m.clearWhen }).flatMap((c) => (c.kind === "expectationMet" && c.expectationId ? [c.expectationId] : [])),
+          ]),
+        ),
+      ];
+      if (episodeIds.length) {
+        await db
+          .update(expectations)
+          .set({ metAt: now() })
+          .where(and(inArray(expectations.id, episodeIds), eq(expectations.faultId, row.id), isNull(expectations.metAt)));
+      }
+      const nextGroup: UndeliveredGroup = { ...latestGroup, grouped: true, members: freshRemaining };
+      const anyOwner = freshRemaining.some((m) => m.ownerLevel);
+      const downgradeOwner = !anyOwner && latestCtx?.decisionsKind === "alert:fault_owner" && latestCtx?.ladder?.rung !== "owner";
+      const nextFault = latestCtx?.fault ? { ...latestCtx.fault, kind: freshRemaining[0]!.kind } : undefined;
+      await db
+        .update(decisions)
+        .set({
+          question: groupedUndeliveredQuestion(nextGroup),
+          context: mergeContext({
+            undeliveredWakes: nextGroup,
+            ...(nextFault ? { fault: nextFault } : {}),
+            ...(downgradeOwner && latestCtx?.ladder
+              ? { decisionsKind: "alert:fault", ladder: { ...latestCtx.ladder, kind: "fault", topRung: "ceo" } }
+              : {}),
+          }),
+        })
+        .where(and(eq(decisions.id, row.id), eq(decisions.status, "open")));
+    }
+    return null;
+  }
+
+  /**
    * Closes every open card whose conditions have all cleared, on any tier, with the reasons in
    * `context.withdrawn`. Pass cards to check a handful, or nothing for every open card that carries
    * a condition. Returns how many it closed.
@@ -582,7 +732,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       // run stirred, or whose ticket finished). Every true one is named in the reason.
       const reasons: string[] = [];
       for (const c of clearWhen) {
-        const reason = await reasonIfCleared(c, row, addonFacts);
+        const reason = c.kind === "undeliveredGroupCleared" ? await evaluateUndeliveredGroup(row, addonFacts) : await reasonIfCleared(c, row, addonFacts);
         if (reason) reasons.push(reason);
       }
       if (!reasons.length) continue;
@@ -606,8 +756,30 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       // Named on that ticket's activity too, so the owner reads there that it's done.
       const ticketId = freed.find((f) => f.ticketId)?.ticketId;
       await record(db, { companyId: row.companyId, ...(ticketId ? { ticketId } : {}), kind: "decision_withdrawn", summary: `Boss Man closed "${done.question.slice(0, 120)}" by itself: ${note}`, at: t });
+      await notifyCeoPlansCardClosed(db, row.companyId, row.id, { how: "closed by Boss Man", detail: note });
     }
+    if (!cards) await releaseAnswered(addonFacts);
     return closed;
+  }
+
+  /** BOS-4788: an answered card whose problem is now gone lets go of its key, so the problem's return is news. */
+  async function releaseAnswered(addonFacts: () => Promise<AddonFacts | null>): Promise<void> {
+    const rows = await db
+      .select({ id: decisions.id, companyId: decisions.companyId, status: decisions.status, createdAt: decisions.createdAt, question: decisions.question, context: decisions.context, key: decisions.dedupeKey })
+      .from(decisions)
+      .where(and(ne(decisions.status, "open"), isNotNull(decisions.dedupeKey), sql`jsonb_typeof(${decisions.context}->'clearWhen') = 'array'`));
+    for (const row of rows) {
+      // A kind with a quiet time of its own keeps it: a looping agent's runs end cleanly, so one is no proof the loop is over.
+      const kind = (row.context as { ladder?: { kind?: unknown } } | null)?.ladder?.kind;
+      if (isAlertKind(kind) && kindRow(kind, undefined).repeat !== undefined) continue;
+      // Room in the quota figures is no proof that an account has stopped refusing runs.
+      if (kind === "account_limit") continue;
+      for (const c of clearWhenOf(row.context)) {
+        if (!SAYS_PROBLEM_GONE.has(c.kind) || !(await reasonIfCleared(c, row, addonFacts))) continue;
+        await releaseClearedKey(db, row.key!);
+        break;
+      }
+    }
   }
 
   /**

@@ -405,6 +405,21 @@ describe("a slot left empty is judged by free slots, not by whether anything run
     expect(view.line).toMatchObject({ state: "stuck", cause: "no_landing", reason: expect.stringMatching(/waits for another ticket's landing turn/) });
   });
 
+  it("is quiet while the only free slot is the one kept for quick checks, and warns when a second one is free", async () => {
+    const c = await inLine();
+    await job(c, await approved(c, "Checking", -40), { state: "running", startMin: -30, outputMin: -1 });
+    const view = await viewAt(c, 0, { ...free, mergeRoom: room(c, runnerOf(2)) });
+    expect(view.line.state).not.toBe("stuck");
+    expect(view.waiting.filter((w) => w.stuck)).toEqual([]);
+    expectAgreement(view, 0);
+    expect((await viewAt(c, 0, { ...free, mergeRoom: room(c, runnerOf(3)) })).line).toMatchObject(empty);
+  });
+
+  it("warns when no merge is running, so the kept slot is no reason to leave the other empty", async () => {
+    const c = await inLine();
+    expect((await viewAt(c, 0, { ...free, mergeRoom: room(c, runnerOf(2)) })).line).toMatchObject(empty);
+  });
+
   it("leaves out a merge check held back in line, which a free slot would not take", async () => {
     const c = await inLine();
     const view = await viewAt(c, 0, { ...free, mergeRoom: async (id) => ({ free: true, fullAt: null, queued: new Map([[(await c.db.select({ id: checkJobs.ticketId }).from(checkJobs).where(eq(checkJobs.companyId, id)))[0]!.id, null]]) }) });

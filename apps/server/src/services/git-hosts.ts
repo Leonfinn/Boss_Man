@@ -5,7 +5,7 @@
 // status checks, permissions) and 409 (conflicts, head out of date) with a message.
 import { strFromU8, unzipSync } from "fflate";
 import { apiBaseFor, parseRepoUrl, redactForModel, type GitHostKind } from "@boss-man/shared";
-import type { GithubWriteKind, GithubWriteLimiter, GithubWriteMeta } from "./github-write-limiter.js";
+import { GithubWriteCancelled, type GithubWriteKind, type GithubWriteLimiter, type GithubWriteMeta } from "./github-write-limiter.js";
 import { classifyGithubHttpResult, RATE_LIMIT_TEXT, type GithubCallEvent, type GithubCallKind } from "./github-calls.js";
 import { parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 
@@ -115,17 +115,26 @@ export function summaryCovered(message: string, named: string[]): boolean {
   });
 }
 /** BOS-2082: GitHub's answer to a re-run of failed jobs; `why` is said on the ticket when it refused. */
-export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true; /** BOS-4255: no call was made: this target never writes with the owner's token and has no second account's token. */ skipped?: true; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
+export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true; /** BOS-4255: no call was made: this target never writes with the owner's token and has no second account's token. */ skipped?: true; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date; /** BOS-4598: the caller stopped waiting for the write budget, so GitHub was never asked. */ notSent?: true };
+const RERUN_NOT_SENT: RerunAnswer = { ok: false, notSent: true, why: "nothing was sent: Boss Man stopped waiting for its turn to write to GitHub" };
+/**
+ * BOS-4598: the database's JSON refuses a NUL or half an emoji, which lost the whole row. Cleaned before redaction, so a NUL
+ * inside a token can't carry it past the redactor.
+ */
+export const storableText = (s: string): string => s.replace(/[\0\p{Cs}]/gu, "");
 /** GitHub's message in one line, redacted and cut (a refusal is quoted on cards and tickets). */
-export const saidOf = (message: string): string => redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
+export const saidOf = (message: string): string => storableText(redactForModel(storableText(message)).replace(/\s+/g, " ").slice(0, 200));
 /**
  * BOS-4238: what a refusal of an Actions write by the second account's token means. "stopped": the account or its token is
  * gone (401, or 403 saying suspended, revoked, bad credentials, or a blocked, disabled, flagged or locked account/user/token),
  * so the owner's own token must never be tried in its place. "rate_limited" (BOS-4319): GitHub answered with a rate-limit
  * refusal (429, or 403 with rate-limit headers/text), so the call must never be sent again with the other account's token.
  * "other": a missing permission or collaborator seat, which is what the fall back to GIT_TOKEN (BOS-2345) was written for.
- * Wording GitHub gives for a suspension is not yet confirmed from a real refusal, so a 403 with other words stays "other"
- * (the old fall back); a 401 is always "stopped".
+ * Wording GitHub gives for a suspension is not yet confirmed from a real refusal of ours, so a 403 with other words stays
+ * "other" (the old fall back); a 401 is always "stopped". Reported by others in public (secondhand, 16 Dec 2026, not opened by
+ * us): REST 403 "Sorry. Your account was suspended", git push "Your account is suspended", and the same REST words appeared
+ * wrongly in GitHub's Actions incident of 26 May 2026. BOS-4265: when the fall back runs, GitHub's status and words are written
+ * to the activity log (kind ci_token_fallback), so a 404 or a new wording shows up there.
  */
 const STOPPED_WORDS = /suspend|revoked|bad credentials|\b(?:account|user|token)\b[^.]{0,60}\b(?:blocked|disabled|flagged|locked)\b|\b(?:blocked|disabled|flagged|locked)\b[^.]{0,40}\b(?:account|user|token)\b/i;
 export function actionsRefusalKind(status: number | undefined, message: string, opts?: { rateLimited?: boolean }): "stopped" | "rate_limited" | "other" {
@@ -732,8 +741,9 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     /** BOS-4238: the same re-run, with GitHub's status and own words kept (a refused account is not a missing permission). */
     async rerunRunAnswer(cfg: GitHostConfig, token: string, runId: number, meta?: GithubWriteMeta): Promise<RerunAnswer> {
       if (cfg.kind !== "github") return { ok: false, why: "only GitHub can re-run a run" };
-      const res = await limitedWrite(cfg, "rerun", meta, () => call(cfg, token, "POST", `/actions/runs/${runId}/rerun`, undefined, { kind: "rerun" })).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
+      const res = await limitedWrite(cfg, "rerun", meta, () => call(cfg, token, "POST", `/actions/runs/${runId}/rerun`, undefined, { kind: "rerun" })).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined, notSent: e instanceof GithubWriteCancelled }));
       if (res.ok) return { ok: true };
+      if ("notSent" in res && res.notSent) return RERUN_NOT_SENT;
       const said = saidOf(messageOf(res.json, res.status));
       return {
         ok: false,
@@ -890,8 +900,9 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     async rerunFailedJobs(cfg: GitHostConfig, token: string, runId: number, meta?: GithubWriteMeta): Promise<RerunAnswer> {
       if (cfg.kind !== "github") return { ok: false, why: "only GitHub can re-run failed jobs" };
       if (!runId) return { ok: false, why: "GitHub named no workflow run to re-run" };
-      const res = await limitedWrite(cfg, "rerun", meta, () => call(cfg, token, "POST", `/actions/runs/${runId}/rerun-failed-jobs`, undefined, { kind: "rerun" })).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
+      const res = await limitedWrite(cfg, "rerun", meta, () => call(cfg, token, "POST", `/actions/runs/${runId}/rerun-failed-jobs`, undefined, { kind: "rerun" })).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined, notSent: e instanceof GithubWriteCancelled }));
       if (res.ok) return { ok: true };
+      if ("notSent" in res && res.notSent) return RERUN_NOT_SENT;
       return {
         ok: false,
         status: res.status,
