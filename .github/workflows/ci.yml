@@ -291,7 +291,7 @@ jobs:
       - name: Tailscale sidecar starts, stays up and keeps its state (docs/20-https-tailscale.md)
         run: scripts/rehearse/tailscale.sh
       - name: The move guide's mark and clear commands work against the real database (docs/21-move-to-new-host.md)
-        run: MOVE_GUIDE_REAL=1 scripts/move-guide-commands.test.sh
+        run: MOVE_GUIDE_REAL=1 scripts/test-shell.sh scripts/move-guide-commands.test.sh
 
   images:
     needs: changes

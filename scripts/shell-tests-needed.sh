@@ -30,6 +30,7 @@ needed_path() {
     apps/site/scripts/build.mjs) return 0 ;; # scripts/release-pick.test.sh checks the notes match its "Built from source" box
     apps/launcher/src/launcher.ts) return 0 ;; # scripts/install-images.test.sh checks its guard-missing compose command
     CHANGELOG.md) return 0 ;; # scripts/changelog-label.test.sh reads the real changelog's label rules
+    docs/21-move-to-new-host.md | apps/server/src/services/moved-away.ts) return 0 ;; # scripts/move-guide-commands.test.sh runs the guide's commands and checks the key the server reads
   esac
   return 1
 }

@@ -76,7 +76,7 @@ done
 ((ready == 1)) || fail "the database did not become ready"
 
 sql() { docker compose exec -T db psql -U bossman bossman -v ON_ERROR_STOP=1 -tAc "$1"; }
-# The settings table as apps/server/drizzle/0003_scheduler.sql makes it.
+# The settings table as the scheduler migration makes it.
 sql 'CREATE TABLE "settings" ("key" text PRIMARY KEY NOT NULL, "value" jsonb NOT NULL)' >/dev/null
 
 expect() { # command wanted-output
