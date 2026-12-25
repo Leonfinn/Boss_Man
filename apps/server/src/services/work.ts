@@ -20,6 +20,7 @@ import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
 import { liveRuns } from "./runs.js";
+import { unchosenGithubCi } from "./github-ci-setting.js";
 import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.js";
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
@@ -311,8 +312,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const columns = withWatchingColumn(given);
       const problems = columnProblems(columns);
       if (problems.length) throw new WorkError(422, problems.join(" "));
+      const githubCi = await unchosenGithubCi(db, companyId);
       const created = await db.transaction(async (tx) => {
-        const [p] = await tx.insert(projects).values({ companyId, name }).returning();
+        const [p] = await tx.insert(projects).values({ companyId, name, githubCi }).returning();
         await tx.insert(workflowColumns).values(columns.map((c, i) => ({ projectId: p!.id, name: c.name.trim(), systemState: c.systemState, wipLimit: c.wipLimit ?? null, position: i })));
         return p!;
       });

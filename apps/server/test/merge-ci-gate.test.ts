@@ -259,7 +259,8 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
     const { secret: ciSecret } = (await req("POST", "/api/secrets", { name: "GitHub CI", kind: "generic", value: "made-up-ci-token-value" })).json();
     await req("POST", `/api/secrets/${ciSecret.id}/grants`, { companyId: company.id, envName: "GIT_CI_TOKEN" });
   }
-  // BOS-4370: the project's own "GitHub CI" setting is the only switch; a new project starts on "off". `switchOn: false` keeps that.
+  // BOS-4370: the project's own "GitHub CI" setting is the only switch; `switchOn: false` keeps a new project's starting value
+  // ("review_only" here, the first company): no merge waits on GitHub.
   if (opts.switchOn !== false) expect((await req("PATCH", `/api/projects/${project.id}`, { githubCi: "every_merge" })).statusCode).toBe(200);
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
@@ -1461,7 +1462,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
 
   it("project not on Every merge: today's merge, nothing pushed for CI and nothing read from GitHub", async () => {
     const c = (ctx = await setup({ switchOn: false, queue: true }));
-    expect((await c.db.select({ githubCi: projects.githubCi }).from(projects))).toEqual([{ githubCi: "off" }]);
+    expect((await c.db.select({ githubCi: projects.githubCi }).from(projects))).toEqual([{ githubCi: "review_only" }]);
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     // Prepared, checked as a queued job, then pushed: nothing published for CI.
     expect(c.merges()).toEqual(["prepare", "finish"]);

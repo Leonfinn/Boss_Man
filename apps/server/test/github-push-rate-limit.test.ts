@@ -387,7 +387,7 @@ describe("GitHub per-repository 4-pushes-per-minute cap (BOS-4318)", () => {
     await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
     const { secret: ciSecret } = (await req("POST", "/api/secrets", { name: "GitHub CI", kind: "generic", value: "made-up-ci-token" })).json();
     await req("POST", `/api/secrets/${ciSecret.id}/grants`, { companyId: company.id, envName: "GIT_CI_TOKEN" });
-    // BOS-4370: the project's own GitHub CI setting is the only input (a new project starts on "off").
+    // BOS-4370: the project's own GitHub CI setting is the only input (a new project does not wait on GitHub).
     expect((await req("PATCH", `/api/projects/${project.id}`, { githubCi: "every_merge" })).statusCode).toBe(200);
 
     const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };

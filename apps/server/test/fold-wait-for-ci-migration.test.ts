@@ -44,9 +44,10 @@ beforeEach(async () => {
   ({ db, close } = await openPglite());
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false });
   await built.app.close();
-  // The oldest company is the home company (serverIsGoLive names it); dates are explicit so the order never depends on the clock.
-  home = (await db.insert(companies).values({ name: "Home Co", createdAt: new Date("2026-01-01T00:00:00Z") }).returning())[0]!.id;
-  other = (await db.insert(companies).values({ name: "Other Co", createdAt: new Date("2026-06-01T00:00:00Z") }).returning())[0]!.id;
+  // The oldest company is the home company (serverIsGoLive names it); dates a day apart so the order is never a tie.
+  const day = 86_400_000;
+  home = (await db.insert(companies).values({ name: "Home Co", createdAt: new Date(Date.now() - 2 * day) }).returning())[0]!.id;
+  other = (await db.insert(companies).values({ name: "Other Co", createdAt: new Date(Date.now() - day) }).returning())[0]!.id;
 });
 afterEach(async () => {
   await close();
@@ -74,6 +75,8 @@ const ALL: Seed[] = [
   { company: "other", name: "other-every", mode: "every_merge" },
   { company: "other", name: "other-before", mode: "before_release" },
   { company: "other", name: "other-off", mode: "off" },
+  { company: "other", name: "other-gitea", mode: "every_merge", host: "gitea" },
+  { company: "other", name: "other-nohost", mode: "every_merge", host: null },
 ];
 
 describe("the fold migration carries the company switch into each project (BOS-4370)", () => {
@@ -83,20 +86,17 @@ describe("the fold migration carries the company switch into each project (BOS-4
     expect(await db.select().from(activity).where(eq(activity.kind, "settings"))).toEqual([]);
   });
 
-  it.each(["off", "absent"] as const)("switch %s: a GitHub project on Every merge keeps only its run before review (home company) or none (any other); nothing else changes", async (state) => {
+  it.each(["off", "absent"] as const)("switch %s: a project on Every merge, on any host or none, keeps only its run before review (home company) or none (any other); other values are never touched", async (state) => {
     const out = await run(state, ALL);
-    expect(out.get("home-every")).toBe("review_only");
-    expect(out.get("other-every")).toBe("off");
-    // Never touched: other values, and projects whose host is not GitHub (or not known).
+    for (const name of ["home-every", "home-gitea", "home-nohost"]) expect(out.get(name), name).toBe("review_only");
+    for (const name of ["other-every", "other-gitea", "other-nohost"]) expect(out.get(name), name).toBe("off");
     expect(out.get("home-before")).toBe("before_release");
     expect(out.get("home-off")).toBe("off");
-    expect(out.get("home-gitea")).toBe("every_merge");
-    expect(out.get("home-nohost")).toBe("every_merge");
     expect(out.get("other-before")).toBe("before_release");
     expect(out.get("other-off")).toBe("off");
   });
 
-  it("writes one plain activity line per converted project, in that project's company, and none for the others", async () => {
+  it("writes one plain activity line per converted GitHub project, in that project's company, and none for the others", async () => {
     await run("off", ALL);
     const rows = await db.select({ companyId: activity.companyId, summary: activity.summary }).from(activity).where(eq(activity.kind, "settings"));
     expect(rows).toHaveLength(2);
@@ -117,7 +117,7 @@ describe("the fold migration carries the company switch into each project (BOS-4
     expect(await db.select().from(activity).where(eq(activity.kind, "settings"))).toHaveLength(2);
   });
 
-  it("new projects start on Off", async () => {
+  it("the column default is Off (the server writes a new project's starting value itself)", async () => {
     await db.execute(sql.raw(defaultStep()));
     const [p] = await db.insert(projects).values({ companyId: home, name: "fresh" }).returning();
     expect(p!.githubCi).toBe("off");

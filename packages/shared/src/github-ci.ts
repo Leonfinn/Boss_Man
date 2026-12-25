@@ -6,7 +6,7 @@
 export const GITHUB_CI_MODES = ["every_merge", "review_only", "before_release", "off"] as const;
 export type GithubCiMode = (typeof GITHUB_CI_MODES)[number];
 
-/** What a new project, and one whose stored value is unknown, gets: no GitHub run (the choice is made per project in Settings). */
+/** What an unknown stored value counts as: no GitHub run. A new project's starting value comes from the server's unchosenGithubCi. */
 export const DEFAULT_GITHUB_CI: GithubCiMode = "off";
 
 /** Reads a stored value; anything unknown (a null from an old row, a value from a newer build) counts as the default. */
@@ -37,11 +37,11 @@ export const fullCheckAtGateOn = (gitHost: string | null | undefined, value: str
 export const GITHUB_CI_LABELS: Record<GithubCiMode, { label: string; help: string }> = {
   every_merge: {
     label: "Every merge",
-    help: "Before each merge, and before review of a change to CI or image files, Boss Man sends the work to GitHub and waits for its CI run.",
+    help: "Before each merge Boss Man sends the work to GitHub and waits for its CI run. In the first company set up on this server, it also does so before review of a change to CI or image files.",
   },
   review_only: {
     label: "Only before review of CI and image changes",
-    help: "Merges never wait on GitHub and Boss Man sends it no merge copy to run CI on. Before review of a change to CI or image files, Boss Man still sends the branch to GitHub and waits for its run (for Boss Man's own company only). The usual check for the ticket's risk decides the merge (the full check only for high and critical work); GitHub still runs on the default branch after the merge and before a release.",
+    help: "Merges never wait on GitHub and Boss Man sends it no merge copy to run CI on. In the first company set up on this server, Boss Man still sends a branch that changes CI or image files to GitHub before review and waits for its run; in any other company this choice works the same as Off. The usual check for the ticket's risk decides the merge (the full check only for high and critical work); GitHub still runs on the default branch after the merge and before a release.",
   },
   before_release: {
     label: "Before a release only",

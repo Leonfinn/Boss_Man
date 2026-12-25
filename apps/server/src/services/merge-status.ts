@@ -18,6 +18,7 @@ import { mergeContext } from "./decision-context.js";
 import { record } from "./activity.js";
 import { inMergeLine, mergeLineApproved, remergePending } from "./merge-line-conflicts.js";
 import { clearPauseDates, pendingPreflight } from "./review-holds.js";
+import { serverIsGoLive } from "./go-live-wait.js";
 import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -214,12 +215,15 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
  */
 export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
   let gates = true;
+  let preReview = false;
   try {
     // BOS-4243: a project set to "before a release only" or "off" never sends a copy to GitHub, so the "no CI copy yet" line
     // below would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
     const own = await ctx.ticketWithRepo(ticketId, companyId);
     gates = own.gitHost !== "github" || gatesMerges(own.githubCi);
-    if (own.gitHost === "github" && !runsBeforeReview(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
+    // BOS-4370: the run before review happens only in the company serverIsGoLive() names, so only promise it there.
+    preReview = !gates && runsBeforeReview(own.githubCi) && (await serverIsGoLive(ctx.db, own.t.companyId));
+    if (!gates && !preReview && !own.t.mergeCommit && own.t.systemState !== "done") {
       return `GitHub CI is not used for this project (set to "${GITHUB_CI_LABELS[githubCiMode(own.githubCi)].label}"): Boss Man pushes no merge copy, so there is no CI run on this ticket.`;
     }
     const r = await this.branchChecksOrThrow(ticketId, companyId, true);
@@ -236,7 +240,7 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
     return `${what}: passed${c.total ? ` (${c.total} check${c.total === 1 ? "" : "s"})` : ""}.`;
   } catch (err) {
     if (err instanceof NoCiCopy) {
-      if (!gates) return `CI on the merge copy ${err.copy}: none. This project's merges send no copy to GitHub; one is pushed only before review of a change to CI or image files. The ticket's own branch is never pushed, so there is no CI on it.`;
+      if (!gates) return `CI on the merge copy ${err.copy}: none. This project's merges send no copy to GitHub${preReview ? "; one is pushed only before review of a change to CI or image files" : ""}. The ticket's own branch is never pushed, so there is no CI on it.`;
       const l = await this.landing(ticketId);
       const merging = l?.state === "running" && !l.stale;
       // BOS-4239: stacked ahead in the merge queue, it pushes no copy of its own while the one behind runs for it.
