@@ -71,10 +71,21 @@ export function usabilityGated(t: GateFields & { acceptanceCriteria?: readonly C
   return (t.acceptanceCriteria ?? []).some(isUsabilityCriterion) || needsUsabilityGate(t) || touchesInstallSurface(files);
 }
 
-/** The walk-through after a "Real use:" label, or null when there is none or it is too short to say anything. */
+const REAL_USE_HEADING = /^ {0,3}(#{1,6})[ \t]+(?:\d+[.)][ \t]+)?real[ -]use(?:[ \t]+walk[ -]?through)?(?:(?:[ \t]*\(|[ \t]+[—–-][ \t]).*)?[ \t#\r]*$/im;
+
+/** The section under a "## Real use" heading, up to the next heading at its level or above. */
+function underRealUseHeading(text: string): string {
+  const h = REAL_USE_HEADING.exec(text);
+  if (!h) return "";
+  const rest = text.slice(h.index + h[0].length);
+  const next = new RegExp(`^ {0,3}#{1,${h[1]!.length}}[ \\t]`, "m").exec(rest);
+  return rest.slice(0, next?.index).replace(/\r\n/g, "\n").trim();
+}
+
+/** The walk-through after a "Real use:" label or under a "Real use" heading, or null when there is none or it is too short to say anything. */
 export function realUseWalkthrough(text: string | null | undefined): string | null {
-  const m = /\breal[ -]use\s*:\s*([\s\S]*)/i.exec(text ?? "");
-  const said = m?.[1]?.trim() ?? "";
+  const labelled = /\breal[ -]use\s*:\s*([\s\S]*)/i.exec(text ?? "")?.[1]?.trim() ?? "";
+  const said = labelled.length >= REAL_USE_MIN_CHARS ? labelled : underRealUseHeading(text ?? "");
   return said.length >= REAL_USE_MIN_CHARS ? said : null;
 }
 
