@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { FIRST_LOAD_LIMIT, firstLoadFiles, firstLoadProblems, measureFirstLoad } from "../first-load";
+import { build } from "vite";
+import { FIRST_LOAD_LIMIT, firstLoadFiles, firstLoadLimit, firstLoadProblems, measureFirstLoad } from "../first-load";
 import { SETTINGS_PAGES } from "../src/pages/Settings";
 import { SETTINGS_PAGE_IDS, settingsRedirect } from "../src/pages/settings-redirect";
 
@@ -36,6 +37,70 @@ describe("first-load size check (BOS-1843)", () => {
     expect(problems.join("\n")).toContain("assets/main-AAA.js");
     expect(problems.join("\n")).toContain("lazyPage");
     expect(firstLoadProblems({ ...m, raw: 10, gzip: FIRST_LOAD_LIMIT.gzipBytes + 1 })[0]).toContain("gzipped");
+  });
+});
+
+async function buildFixture(files: Record<string, string>): Promise<{ error: unknown; dir: string }> {
+  const dir = mkdtempSync(path.join(tmpdir(), "first-load-build-"));
+  for (const [name, content] of Object.entries(files)) {
+    const file = path.join(dir, name);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, content);
+  }
+  const previous = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+  let error: unknown;
+  try {
+    await build({
+      configFile: false,
+      logLevel: "silent",
+      root: dir,
+      plugins: [firstLoadLimit()],
+      build: { outDir: path.join(dir, "dist"), emptyOutDir: true, minify: false },
+    });
+  } catch (e) {
+    error = e;
+  } finally {
+    if (previous === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous;
+  }
+  return { error, dir };
+}
+
+const page = (entry: string) => `<!doctype html><html><head></head><body><script type="module" src="${entry}"></script></body></html>`;
+
+describe("first-load limit plugin on a real build (BOS-4713)", () => {
+  it("keeps the bundler's error when a build fails on a fresh checkout with no dist/index.html", async () => {
+    const { error, dir } = await buildFixture({
+      "index.html": page("/src/main.ts"),
+      "src/main.ts": `import "./does-not-exist";\nconsole.log("hi");\n`,
+    });
+    try {
+      expect(error).toBeTruthy();
+      const message = error instanceof Error ? error.message : String(error);
+      expect(message).toContain("does-not-exist");
+      expect(message).toContain("main.ts");
+      expect(message).not.toContain("dist/index.html");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("still fails a build whose first load is over the limit", async () => {
+    const { error, dir } = await buildFixture({
+      "index.html": page("/src/main.ts"),
+      "src/main.ts": `import { big } from "./big";\nconsole.log(big);\n`,
+      "src/big.ts": `export const big = "${"x".repeat(FIRST_LOAD_LIMIT.rawBytes + 10_000)}";\n`,
+    });
+    try {
+      expect(error).toBeTruthy();
+      const message = error instanceof Error ? error.message : String(error);
+      expect(message).toContain("first-load JS is");
+      expect(message).toContain("over the");
+      expect(message).toContain("lazyPage");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
