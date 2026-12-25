@@ -418,9 +418,10 @@ describe("the merge/ticket events keep the table up to date", () => {
     await ctx.db.update(tickets).set({ createdAt: oldAt, stateChangedAt: oldAt }).where(eq(tickets.id, t.id));
     // Someone sets the feature In progress by hand after the ticket's last change; the hold keeps it In progress.
     expect((await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json().status).toBe("in_progress");
+    // Place the hand change in the past, still after the ticket's last change, so the go-live that follows is later.
+    await ctx.db.update(features).set({ statusSetAt: new Date(Date.now() - 10_000) }).where(eq(features.id, f.id));
     expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
     // The merge goes live: the go-live is after the hand change, so the hold lifts and the rule releases the feature.
-    await new Promise((r) => setTimeout(r, 5));
     await serverRuns(NEW);
     await server.built.review.releaseGoLiveWaiters(ctx.co.company.id);
     expect((await ctx.row(t.id)).liveAt).not.toBeNull();
