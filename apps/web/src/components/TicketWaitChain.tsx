@@ -13,16 +13,22 @@ const STATE_WORDS: Record<string, string> = {
 /** A link's reference in plain words: "BOS-12", or a generic name for a card or another company's work. */
 const refOf = (l: WaitChainLink) => (l.kind === "ticket" ? (l.ref ?? "a task") : l.kind === "engagement" ? "another company's work" : "your decision");
 
+/** A link's state in words; a finished ticket whose state still says review is "merged" (its merge landed). */
+function stateWord(l: WaitChainLink): string {
+  if (!l.open && l.kind === "ticket" && l.state !== "done") return "merged";
+  return STATE_WORDS[l.state] ?? l.state.replace(/_/g, " ");
+}
+
 /** How a link reads in one line: "BOS-12 Build the card (in review, with X)". */
 export function linkWords(l: WaitChainLink): string {
-  if (l.kind === "decision") return `${refOf(l)} ${l.title} (${l.rechecking ? "being re-checked" : STATE_WORDS[l.state] ?? l.state.replace(/_/g, " ")})`;
-  const state = STATE_WORDS[l.state] ?? l.state.replace(/_/g, " ");
+  if (l.kind === "decision") return `${refOf(l)} ${l.title} (${l.rechecking ? "being re-checked" : stateWord(l)})`;
+  const state = stateWord(l);
   const who = l.assignee ? `, with ${l.assignee}` : "";
   return `${refOf(l)} ${l.title} (${state}${who})`;
 }
 
 function stateAndWho(l: WaitChainLink): string {
-  const state = STATE_WORDS[l.state] ?? l.state.replace(/_/g, " ");
+  const state = stateWord(l);
   if (l.kind === "decision") return l.rechecking ? "being re-checked" : state;
   const who = l.assignee ? ` with ${l.assignee}` : ", with nobody assigned";
   return `${state}${who}`;
@@ -41,9 +47,9 @@ export function approvalResultWords(links: WaitChainLink[]): string {
     named.length === 1
       ? `merges after ${refOf(named[0]!)}, which is ${stateAndWho(named[0]!)}`
       : `merges after ${named.map((l) => `${refOf(l)}, which is ${stateAndWho(l)}`).join(" and ")}`;
-  const deepest = Math.max(...links.map((l) => l.depth));
+  const deepest = Math.max(...open.map((l) => l.depth));
   if (deepest > 1) {
-    const ends = links.filter((l) => l.depth === deepest);
+    const ends = open.filter((l) => l.depth === deepest);
     return `approved; ${directWords}; the list ends at ${ends.map((l) => `${refOf(l)} (${stateAndWho(l)})`).join(" and ")}`;
   }
   return `approved; ${directWords}`;
@@ -58,7 +64,7 @@ export function TicketWaitChain({ t, chain, approved }: { t: TicketDetail; chain
   const links = chain?.links ?? [];
   const open = links.filter((l) => l.open);
   if (!open.length) return null;
-  const deeper = links.some((l) => l.depth > 1);
+  const deeper = open.some((l) => l.depth > 1);
   if (!deeper && !approved) return null;
   return (
     <div className="card" role="status" data-ticket-wait-chain="true" style={{ marginBottom: 16 }}>
@@ -74,7 +80,7 @@ export function TicketWaitChain({ t, chain, approved }: { t: TicketDetail; chain
         {links.map((l, i) => (
           <li key={`${l.kind}:${l.id}:${i}`} style={{ marginBottom: 2 }}>
             <a href={l.link}>{linkWords(l)}</a>
-            {l.rechecking ? <span className="muted"> — being re-checked, so the list stops here</span> : !l.open ? <span className="muted"> — done, so the list stops here</span> : null}
+            {l.rechecking ? <span className="muted"> — being re-checked, so the list stops here</span> : !l.open ? <span className="muted"> — {l.kind === "ticket" && l.state !== "done" ? "merged" : "done"}, so the list stops here</span> : null}
           </li>
         ))}
       </ol>

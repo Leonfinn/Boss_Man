@@ -32,7 +32,7 @@ type MergeQueueData = { companyId: string; slots: number; serverHost?: string | 
 /** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). */
 export type ReleaseWindow = { projectId: string; project: string; label: string; closes: string; why: string; closesBy: string };
 /** BOS-3715: an open ticket three finished or more are waiting on, shown at the top of the Merge queue. */
-export type CrowdedBlocker = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; waitingFinished: number; waitingRefs: string[] };
+export type CrowdedBlocker = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
 
 const BLOCKER_STATE: Record<string, string> = { backlog: "in Backlog", ready: "Ready to start", in_progress: "in progress", blocked: "Blocked", watching: "Watching", review: "in review", done: "Done" };
 
@@ -46,13 +46,13 @@ export function CrowdedBlockers({ rows }: { rows: CrowdedBlocker[] }) {
   if (!rows.length) return null;
   return (
     <section className="mq-crowded" aria-labelledby="mq-crowded-h" data-crowded-blockers="true">
-      <SectionHead title="Finished work waiting on one ticket" fact="shown first, marked urgent" />
+      <SectionHead title="Finished work waiting on one ticket" fact={rows.some((r) => r.urgent) ? "shown first, marked urgent" : "shown first"} />
       <div className="mq-list">
         {rows.map((r) => (
           <article key={r.ticketId} className="card mq-item" data-crowded-blocker={r.ticketId}>
             <div className="mq-head">
               <TicketLink id={r.ticketId} ref={r.ref} title={r.title} />
-              <span className="tag amber">urgent</span>
+              {r.urgent && <span className="tag amber">urgent</span>}
             </div>
             <p className="mq-line">
               {r.waitingFinished} finished {r.waitingFinished === 1 ? "ticket waits" : "tickets wait"} on this one{r.waitingRefs.length ? ` (${listWords(r.waitingRefs)})` : ""}. It is{" "}

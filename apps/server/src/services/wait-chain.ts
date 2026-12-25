@@ -288,8 +288,8 @@ const URGENT_KIND = "blocker_marked_urgent";
 
 /**
  * BOS-3715 sweep step: for each open ticket three or more finished ones wait on, mark it urgent the first time and
- * tell the CEO once. The urgent mark is written once per incident (an activity row of URGENT_KIND keeps the owner's or
- * CEO's decision to switch it off, and bumps the ticket's version like any other urgent write); the CEO wake goes
+ * tell the CEO once. The urgent mark is written once per ticket, ever (an activity row of URGENT_KIND keeps the owner's
+ * or CEO's decision to switch it off, and bumps the ticket's version like any other urgent write); the CEO wake goes
  * through tellOnce and its ALREADY_KIND row is recorded only when a real wake started, so a failed wake is retried.
  */
 export async function raiseCrowdedBlockers(db: Db, deps: CrowdedDeps): Promise<{ marked: number; told: number }> {

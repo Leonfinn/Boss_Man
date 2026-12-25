@@ -326,7 +326,7 @@ describe("raised crowd (BOS-3715 criterion 3)", () => {
     expect(await crowdedBlockers(c.db)).toEqual([]);
   });
 
-  it("shows the crowded blocker at the top of the Merge queue's view", async () => {
+  it("shows the crowded blocker at the top of the Merge queue's view, with urgent true only while it is marked", async () => {
     const c = await setup();
     const blocker = await c.ticket({ title: "The one everyone waits on" });
     for (const title of ["Held one", "Held two", "Held three"]) {
@@ -335,10 +335,20 @@ describe("raised crowd (BOS-3715 criterion 3)", () => {
       await c.passed(f.id);
       await c.waits(f.id, blocker.id);
     }
-    const view = (await c.req("GET", `/api/companies/${c.company.id}/merge-queue`)).json() as { crowdedBlockers?: Array<{ ticketId: string; ref: string | null; title: string; waitingFinished: number; waitingRefs: string[] }> };
-    expect(view.crowdedBlockers).toHaveLength(1);
-    expect(view.crowdedBlockers![0]).toMatchObject({ ticketId: blocker.id, title: "The one everyone waits on", waitingFinished: 3 });
+    const viewOf = async () =>
+      (await c.req("GET", `/api/companies/${c.company.id}/merge-queue`)).json() as { crowdedBlockers?: Array<{ ticketId: string; ref: string | null; title: string; urgent: boolean; waitingFinished: number; waitingRefs: string[] }> };
+    // Before the sweep marks it urgent, the section still lists it but does not call it urgent.
+    const before = await viewOf();
+    expect(before.crowdedBlockers).toHaveLength(1);
+    expect(before.crowdedBlockers![0]).toMatchObject({ ticketId: blocker.id, title: "The one everyone waits on", urgent: false, waitingFinished: 3 });
+    await raiseCrowdedBlockers(c.db, { wake: async () => ({ id: "w1" }) });
+    const view = await viewOf();
+    expect(view.crowdedBlockers![0]).toMatchObject({ ticketId: blocker.id, urgent: true, waitingFinished: 3 });
     expect(view.crowdedBlockers![0]!.ref).toMatch(/^APP-\d+$/);
     expect(view.crowdedBlockers![0]!.waitingRefs).toHaveLength(3);
+    // The owner or CEO switches urgent off: the view follows the ticket.
+    await c.put(blocker.id, { urgent: false });
+    const off = await viewOf();
+    expect(off.crowdedBlockers![0]!.urgent).toBe(false);
   });
 });

@@ -348,7 +348,7 @@ export type RecentRow = {
 };
 
 /** BOS-3715: an open ticket three or more finished tickets are waiting on, as the Merge queue's top section names it. */
-export type CrowdedBlockerView = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; waitingFinished: number; waitingRefs: string[] };
+export type CrowdedBlockerView = { ticketId: string; ref: string | null; title: string; state: string; assignee: string | null; urgent: boolean; waitingFinished: number; waitingRefs: string[] };
 
 export type MergeQueueView = {
   companyId: string;
@@ -819,14 +819,14 @@ export function mergeQueueService(
       const crowded = await crowdedBlockers(db, { companyId }).catch(() => []);
       const crowdedTickets = crowded.length
         ? await db
-            .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assignee: agents.name })
+            .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, assignee: agents.name, urgent: tickets.urgent })
             .from(tickets)
             .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
             .where(inArray(tickets.id, crowded.map((c) => c.ticketId)))
         : [];
       const crowdedRows: CrowdedBlockerView[] = crowded.flatMap((c) => {
         const t = crowdedTickets.find((x) => x.id === c.ticketId);
-        return t ? [{ ticketId: c.ticketId, ref: ticketRef(prefix, t.number), title: t.title, state: t.state, assignee: t.assignee ?? null, waitingFinished: c.waitingFinished, waitingRefs: c.waitingRefs }] : [];
+        return t ? [{ ticketId: c.ticketId, ref: ticketRef(prefix, t.number), title: t.title, state: t.state, assignee: t.assignee ?? null, urgent: t.urgent, waitingFinished: c.waitingFinished, waitingRefs: c.waitingRefs }] : [];
       });
 
       const { live, slotOf, restarted, checkStart, ciWait, ciBudgetWait, turnWait, ranOnOf } = await liveMerges(companyId);

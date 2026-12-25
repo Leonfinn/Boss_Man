@@ -853,6 +853,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const earlyDecide = beingChecked || approvedMerging;
   // BOS-3715: a held ("Passed, held") or Blocked ticket shows its whole wait chain to the end, and says what the approval did.
   const allApproved = !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
+  // BOS-3715: only a ticket still in review can say its approval is waiting to merge; a Blocked or in-progress
+  // ticket may carry approved rows from an earlier round and will need a new review.
+  const approvedOnReview = allApproved && t.systemState === "review";
   const showWaitChain = !!links.data?.chain?.links?.some((l) => l.open) && (t.systemState === "blocked" || !!t.hold || approvedMerging);
   // BOS-3163: what a Blocked ticket waits on, named by reference as the Board's group line does.
   const prefix = t.ref?.replace(/-[0-9]+$/, "") ?? null;
@@ -938,7 +941,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       </header>
 
       {wait && <TicketWaitLine wait={wait} />}
-      {showWaitChain && <TicketWaitChain t={t} chain={links.data?.chain} approved={allApproved} />}
+      {showWaitChain && <TicketWaitChain t={t} chain={links.data?.chain} approved={approvedOnReview} />}
 
       {statusLine.data?.statusLine && (
         <div className="card" role="status" data-ticket-status-line="true" style={{ marginBottom: 16 }}>

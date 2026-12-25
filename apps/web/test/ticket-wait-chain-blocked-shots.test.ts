@@ -36,11 +36,16 @@ const blocked: Record<string, any> = {
   },
 };
 const held: Record<string, any> = { ...API, ...base };
+const approvedReview = [{ id: "r1", kind: "code", round: 1, seq: 1, status: "approved", reviewer: "Bella", notes: null, overruleReason: null, createdAt: ago(90), decidedAt: ago(60) }];
 const approved: Record<string, any> = {
   ...held,
-  "/api/tickets/t1/reviews": [
-    { id: "r1", kind: "code", round: 1, seq: 1, status: "approved", reviewer: "Bella", notes: null, overruleReason: null, createdAt: ago(90), decidedAt: ago(60) },
-  ],
+  "/api/tickets/t1/reviews": approvedReview,
+};
+// A Blocked ticket can still carry an approved review from an earlier round: it is NOT approved and will need a new
+// review, so the page must show its chain without saying the approval is waiting to merge.
+const blockedOldApproval: Record<string, any> = {
+  ...blocked,
+  "/api/tickets/t1/reviews": approvedReview,
 };
 
 const devices = [
@@ -50,13 +55,20 @@ const devices = [
 ] as const;
 
 const states = [
-  { name: "held", fixture: held, words: ["What it is waiting on, to the end", "APP-50", "APP-51", "APP-52", "APP-53"] },
+  { name: "held", fixture: held, words: ["What it is waiting on, to the end", "APP-50", "APP-51", "APP-52", "APP-53"], absent: [] },
   {
     name: "approved",
     fixture: approved,
     words: ["This approval did not put the work live", "approved; merges after APP-50, which is in progress with Bartholomew Featherstonehaugh", "the list ends at APP-53 (Ready to start with Dana)"],
+    absent: [],
   },
-  { name: "blocked", fixture: blocked, words: ["What it is waiting on, to the end", "APP-50", "APP-51", "APP-52", "APP-53"] },
+  { name: "blocked", fixture: blocked, words: ["What it is waiting on, to the end", "APP-50", "APP-51", "APP-52", "APP-53"], absent: [] },
+  {
+    name: "blocked-old-approval",
+    fixture: blockedOldApproval,
+    words: ["What it is waiting on, to the end", "APP-50", "APP-51", "APP-52", "APP-53"],
+    absent: ["This approval did not put the work live", "approved; merges after"],
+  },
 ] as const;
 
 describe.skipIf(!can)("ticket wait chain states (BOS-3715)", () => {
@@ -72,10 +84,13 @@ describe.skipIf(!can)("ticket wait chain states (BOS-3715)", () => {
           await card.waitFor({ timeout: 15_000 });
           const text = (await card.innerText()) as string;
           for (const word of s.words) expect(text).toContain(word);
+          for (const word of s.absent) expect(text).not.toContain(word);
           const over = await card.evaluate((el: HTMLElement) => el.scrollWidth - el.clientWidth);
           expect(over).toBeLessThanOrEqual(1);
           if (out) {
             mkdirSync(out, { recursive: true });
+            // Start from the top so the proof shot always shows the wait-chain card, not a scrolled view.
+            await page.evaluate(() => window.scrollTo(0, 0));
             await page.screenshot({ path: path.join(out, `bos3715-${s.name}-${d.name}.png`), fullPage: true });
           }
         } finally {

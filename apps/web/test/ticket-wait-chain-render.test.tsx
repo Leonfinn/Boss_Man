@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
 import type { TicketDetail, WaitChainLink } from "../src/api";
-import { TicketWaitChain } from "../src/components/TicketWaitChain";
+import { TicketWaitChain, approvalResultWords, linkWords } from "../src/components/TicketWaitChain";
 import { contentEdgeProblems } from "./content-edge";
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
@@ -84,6 +84,33 @@ const devices = [
   { name: "brave-foldable-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
   { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
+
+describe("BOS-3715 wait chain words follow open links (round 5)", () => {
+  it("A waits on B open, which once waited on C done: the list ends at B, not C", () => {
+    const links = [
+      link({ id: "b", ref: "APP-50", state: "in_progress", assignee: "Bella", open: true, depth: 1 }),
+      link({ id: "c", ref: "APP-53", state: "done", assignee: "Dana", open: false, depth: 2 }),
+    ];
+    const words = approvalResultWords(links);
+    expect(words).toBe("approved; merges after APP-50, which is in progress with Bella");
+    expect(words).not.toContain("APP-53");
+    const html = renderToStaticMarkup(<TicketWaitChain t={t} chain={{ links, chainEnds: true }} approved={true} />);
+    expect(html).toContain("APP-53");
+    expect(html).toContain("done, so the list stops here");
+  });
+
+  it("a finished ticket still saying review reads merged", () => {
+    expect(linkWords(link({ id: "c", ref: "APP-51", state: "review", assignee: "Carl", open: false, depth: 2 }))).toContain("(merged, with Carl)");
+  });
+
+  it("a chain whose only deeper link is finished does not show the chain on a held ticket", () => {
+    const links = [
+      link({ id: "b", ref: "APP-50", state: "in_progress", assignee: "Bella", open: true, depth: 1 }),
+      link({ id: "c", ref: "APP-53", state: "done", assignee: "Dana", open: false, depth: 2 }),
+    ];
+    expect(renderToStaticMarkup(<TicketWaitChain t={t} chain={{ links, chainEnds: true }} approved={false} />)).toBe("");
+  });
+});
 
 describe.skipIf(!browser)("ticket wait chain in a real browser (BOS-3715)", () => {
   for (const d of devices) {
