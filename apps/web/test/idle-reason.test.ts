@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { shareHeldReason } from "@boss-man/shared";
 import { idleReason, isWorkingNow } from "../src/idle-reason";
 
 const ref = (n: number) => `BOS-${n}`;
@@ -15,6 +16,8 @@ describe("BOS-3527: In progress without a live run", () => {
     expect(idleReason({ wipExempt: "busy", busyOnNumber: 3526 }, ref)).toBe("agent busy on BOS-3526");
     expect(idleReason({ wipExempt: "waits" }, ref)).toBe("waiting on other work");
     expect(idleReason({ quotaHeldUntil: "2026-12-04T12:00:00Z" }, ref)).toBe("held by the quota hold");
+    const quotaHeldReason = shareHeldReason({ company: "Acme", plan: "Claude Max", why: "over_share", lending: true });
+    expect(idleReason({ quotaHeldUntil: "2026-12-04T12:00:00Z", quotaHeldReason }, ref)).toBe("held: Acme has used its share of Claude Max");
     expect(idleReason({ ownCheck: true }, ref)).toContain("quick check");
     expect(idleReason({}, ref)).toContain("no reason recorded");
   });

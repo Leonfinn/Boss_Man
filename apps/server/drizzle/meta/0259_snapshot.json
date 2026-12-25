@@ -1,5 +1,5 @@
 {
-  "id": "c3140f88-14a5-4477-946c-0e3de368b685",
+  "id": "99d9168e-bfda-4a84-bb69-1c1bba47d3b0",
   "prevId": "924bb806-4268-43ed-9696-bc106d4db8d5",
   "version": "7",
   "dialect": "postgresql",
@@ -10943,13 +10943,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "stepped_down": {
-          "name": "stepped_down",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
         "started_at": {
           "name": "started_at",
           "type": "timestamp with time zone",
@@ -14310,6 +14303,12 @@
         },
         "not_before": {
           "name": "not_before",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "share_held_at": {
+          "name": "share_held_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false

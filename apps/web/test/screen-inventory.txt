@@ -270,6 +270,7 @@ sections:
   - Month by month
   - On your subscriptions
   - Pay-as-you-go spend
+  - Shares between companies …
 reads: 
   - /api/budgets
   - /api/companies/:id/projects

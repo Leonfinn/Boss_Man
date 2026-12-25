@@ -8,12 +8,16 @@
 import path from "node:path";
 
 /**
- * The environment that points the runner's own installs at the shared store. pnpm reads the store's location
- * from `npm_config_store_dir`, the same setting an agent's install gets, so every install on the runner reaches
- * the one shared store (`<dir>/vN` per pnpm major) rather than a new one in HOME on the root disk.
+ * The environment that points an install at a shared store: the runner's own, an agent's and a check's. pnpm reads the
+ * store's location from `npm_config_store_dir`, so every install reaches the one store (`<dir>/vN` per pnpm major)
+ * rather than a new one in HOME on the root disk.
+ *
+ * It also asks for hard links (BOS-3938). Left to choose, pnpm clones on a filesystem that can (ZFS, btrfs, XFS): the
+ * space is shared, but each copy is a new inode, so the disk report counts it in full. A method already set in `base`
+ * is kept, which is how an operator switches this off.
  */
-export function storeEnv(shared: string): NodeJS.ProcessEnv {
-  return { npm_config_store_dir: shared };
+export function storeEnv(store: string, base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  return { npm_config_store_dir: store, npm_config_package_import_method: base.npm_config_package_import_method || "hardlink" };
 }
 
 /** The merge gate's own store: the same kind of store, in a folder the fence never grants (see `assertSeparateStore`). */
