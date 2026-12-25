@@ -10,7 +10,7 @@ import { z, ZodError } from "zod";
 import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
-import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
+import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessProviders, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, usesGithubCi } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
@@ -65,7 +65,7 @@ import { serverHealthService, type ServerHealth, type ServerHealthDeps } from ".
 import { createPermissionLog } from "./services/permission-log.js";
 import { permissionStore } from "./services/permission-store.js";
 import { selfDeployService } from "./services/self-deploy.js";
-import { releaseWatchService } from "./services/release-watch.js";
+import { buildNtfyRouteReader, releaseWatchService } from "./services/release-watch.js";
 import { deployWaitService } from "./services/deploy-wait.js";
 import { readUpdateChain } from "./services/update-chain.js";
 import { hostFactsService, OWNER_FACTS } from "./services/host-facts.js";
@@ -96,6 +96,7 @@ import { deploysService } from "./services/deploys.js";
 import { runsService } from "./services/runs.js";
 import { recoveryService } from "./services/recovery.js";
 import { holdView } from "./services/review-holds.js";
+import type { HoldStamp } from "./services/overlap-hold.js";
 import { cleanVerdictOf, oneAtATime, returnHeldToReview, type CleanVerdict } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
@@ -130,7 +131,7 @@ import { mergeQueueService, runningCheckJobs, endedMergePlaces } from "./service
 import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
-import { mainCiService } from "./services/main-ci.js";
+import { latestDailyInstall, mainCiService } from "./services/main-ci.js";
 import { githubWriteLimiter, projectCapReader, type GithubWriteLimiter } from "./services/github-write-limiter.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
 import { secretScanService } from "./services/secret-scan.js";
@@ -452,7 +453,11 @@ export async function buildApp(opts: AppOptions) {
     const write = req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS";
     // Check bundles (BOS-1436) live in the leader's folder only, so a standby refuses their downloads too.
     const blocked = path.startsWith("/api/runner/") || path.startsWith("/api/check-worker/") || path.startsWith("/api/check-bundles/") || path === "/mcp" || (write && path.startsWith("/api/") && !STANDBY_WRITES.has(path));
-    if (blocked) return reply.code(503).header("retry-after", "2").send({ error: "standby", message: "Boss Man is switching to its new copy. Try again in a moment." });
+    if (!blocked) return;
+    // A moved-away copy (BOS-4041) is not switching over, so "try again" would be wrong there.
+    const why = leader.standbyReason();
+    const message = why ? `${why.charAt(0).toUpperCase()}${why.slice(1)}.` : "Boss Man is switching to its new copy. Try again in a moment.";
+    return reply.code(503).header("retry-after", "2").send({ error: "standby", message });
   });
   // The server-owned check queue (DR-003, BOS-316), always on since BOS-1503; wake is filled in once the scheduler exists.
   let checkWake: ((agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>) | undefined;
@@ -660,17 +665,19 @@ export async function buildApp(opts: AppOptions) {
   });
   // BOS-4495: two overlapping releases of one ticket join the first one's try, instead of the second reading a stale held
   // state and moving the ticket to Ready after the first already returned it to review.
+  // BOS-4573: only releases of the same hold join. One for a newer hold must not take the older one's answer.
   // shortcut: in-process in-flight release dedupe; lost on restart harmlessly because a fresh release re-reads the ticket.
   const releaseInFlight = new Map<string, Promise<boolean>>();
-  const releaseHeldOnce = (ticketId: string, run: () => Promise<boolean>): Promise<boolean> => {
-    const existing = releaseInFlight.get(ticketId);
+  const releaseHeldOnce = (ticketId: string, under: HoldStamp | undefined, run: () => Promise<boolean>): Promise<boolean> => {
+    const key = under ? `${ticketId}:${under.heldAt}:${under.holds}` : ticketId;
+    const existing = releaseInFlight.get(key);
     if (existing) return existing;
     const p = run()
       .catch(() => false)
       .finally(() => {
-        if (releaseInFlight.get(ticketId) === p) releaseInFlight.delete(ticketId);
+        if (releaseInFlight.get(key) === p) releaseInFlight.delete(key);
       });
-    releaseInFlight.set(ticketId, p);
+    releaseInFlight.set(key, p);
     return p;
   };
   const scheduler = schedulerService(db, {
@@ -688,8 +695,8 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2968: `review` is built further down; this only runs when a ticket's reviews are about to open.
     recordFiles: (ticketId) => review.recordFiles(ticketId),
     // BOS-3143: `review`, `runners` and `checkHold` are built further down; this only runs when a same-file hold lifts.
-    returnHeldToReview: (ticketId) =>
-      releaseHeldOnce(ticketId, () =>
+    returnHeldToReview: (ticketId, under) =>
+      releaseHeldOnce(ticketId, under, () =>
         returnHeldToReview(db, ticketId, {
           head: (id) => review.diff(id).then((d) => (d.unsynced ? null : d.head)).catch(() => null),
           cleanWithMain: async (id) => {
@@ -746,7 +753,7 @@ export async function buildApp(opts: AppOptions) {
           },
           settle: async (id) => checkHold?.settle(id),
           now: opts.now,
-        }),
+        }, under),
       ),
     quietHours: async () => (await notes.getSettings()).quietHours,
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
@@ -922,6 +929,7 @@ export async function buildApp(opts: AppOptions) {
     permissions: (companyId: string) => permLog.summary(companyId),
     // Synthetic's cached quota, for the CEO's server_status in chat and runs (BOS-239).
     syntheticUsage: (companyId: string) => funding.syntheticUsage(companyId),
+    dailyInstall: (companyId: string) => latestDailyInstall(db, companyId),
     claudeQuota: () => funding.claudeQuotaReports(),
     planShares: () => planShareAccuracy(db, new Date()),
     addons: addonFacts,
@@ -982,6 +990,7 @@ export async function buildApp(opts: AppOptions) {
   decisionsSvc.setSelfDeployHook(selfDeploy);
   decisionsSvc.setAgentHook((ctx, companyId, approved) => agentsSvc.onDecision(ctx, companyId, approved, (agentId, skill) => skillsSvc.give(companyId, skill, agentId, ctx.byAgentId)));
   decisionsSvc.setModelChangeHook((ctx, companyId, config) => agentsSvc.applyModelChange(ctx, companyId, config));
+  decisionsSvc.setSkillRemovalHook((ctx, companyId) => skillsSvc.removeApproved(companyId, ctx.skills.map((s) => s.id)));
   decisionsSvc.setTeamPlanHook((ctx, companyId, picks) => agentsSvc.hireTeam(companyId, picks.map((i) => ctx.hires[i]!), ctx.byAgentId, (agentId, skill) => skillsSvc.give(companyId, skill, agentId, ctx.byAgentId)));
   const disk = diskService(db, { send: (runnerId, command) => runners.send(runnerId, command), limits: opts.diskLimits, now: opts.now, dockerDf: () => hostFacts.dockerDf(), backupsReport: () => hostFacts.backupsReport() });
   async function quotaWatch(fundingSourceId: string) {
@@ -1376,6 +1385,7 @@ export async function buildApp(opts: AppOptions) {
   // The CEO's proposed skills (BOS-86): review by the Security Reviewer where required, the owner's decision, then install.
   const skillProposals = skillProposalsService(db, skillsSvc, {
     createTicket: (projectId, input) => work.createTicket(projectId, input),
+    raiseRemovalDecision: (input) => decisionsSvc.raiseSkillRemoval(input),
     raiseDecision: (input, tx) => decisionsSvc.raiseSkill(input, tx),
     withdrawDecision: (id) => decisionsSvc.withdrawSkill(id),
     tell: (agentId, note) => scheduler.notify(agentId, { reason: "skill decided", note, priority: 2 }),
@@ -1593,7 +1603,7 @@ export async function buildApp(opts: AppOptions) {
   app.addHook("onClose", async () => githubWrites.close());
   const gitHosts = gitHostService({ fetch: opts.fetch, onCall: (event) => githubCalls.record(event), rateLimit: githubRateLimit, writeLimiter: githubWrites, now: opts.now });
   const gitTokenProbe = gitTokenActionsProbe({ db, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, now: opts.now });
-  const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input) => agentsSvc.hire(companyId, input) });
+  const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input, hireOpts) => agentsSvc.hire(companyId, input, null, hireOpts) });
   const review = reviewService(db, {
     runners,
     work,
@@ -1852,6 +1862,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-4404: "nothing is under way" wakes the ticket's own assignee first; the CEO is woken at most every 30 minutes.
     wakeAssignee: ({ agentId, ticketId, note }) => scheduler.notify(agentId, { reason: PRIORITY_WATCH_REASON, ticketId, priority: 2, note }),
     ceoEveryMs: CEO_EVERY_MS,
+    branchHead: opts.branchHead ?? ((ticketId) => review.head(ticketId)),
     notify: (input) => notes.notify(input),
     now: opts.now,
     log: (m) => app.log.warn(m),
@@ -1971,12 +1982,10 @@ export async function buildApp(opts: AppOptions) {
   // BOS-2663: an install from the published images looks for a newer release at least daily and tells the owner once per version.
   // Without the three BOSSMAN_ values the updater hands each server colour (a source install), the service is off and offers nothing.
   // BOS-4040: also syncs the owner's saved ntfy route to the updater watchman and reports recorded outage incidents to the feed & CEO.
-  const readNtfyRoute = async () => {
-    const ntfy = (await notes.getSettings()).ntfy;
-    if (!ntfy) return null;
-    const token = ntfy.tokenSecretId ? await secretsSvc.reveal(ntfy.tokenSecretId).catch(() => null) : null;
-    return { url: ntfy.url, topic: ntfy.topic, token };
-  };
+  const readNtfyRoute = buildNtfyRouteReader({
+    getSettings: () => notes.getSettings(),
+    revealSecret: (id) => secretsSvc.reveal(id),
+  });
   const releaseWatch = releaseWatchService(db, {
     fetch: opts.fetch,
     now: opts.now,
@@ -2076,7 +2085,7 @@ export async function buildApp(opts: AppOptions) {
   // ---------- Public ----------
 
   // Public and cheap: no DB. Build facts only, nothing secret. The image HEALTHCHECK and the deploy script read `ok`.
-  const build = () => ({ version: SERVER_VERSION, commit: process.env.BOSSMAN_COMMIT || "dev", role: leader.role(), colour: colour(), startedAt: STARTED_AT });
+  const build = () => ({ version: SERVER_VERSION, commit: process.env.BOSSMAN_COMMIT || "dev", role: leader.role(), colour: colour(), startedAt: STARTED_AT, standbyReason: leader.standbyReason() });
   app.get("/api/health", async () => ({ ok: true, ...build() }));
   // Readiness: also proves the database answers.
   app.get("/api/ready", async (_req, reply) => {
@@ -2244,9 +2253,12 @@ export async function buildApp(opts: AppOptions) {
         // BOS-3666: a new company starts with a run time limit, so its first runaway run has a stop. The owner can
         // change or clear it on the setup step or in Settings; existing companies keep whatever they had (null = none).
         const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name), maxRunMinutes: DEFAULT_MAX_RUN_MINUTES, ...(body.purpose && purposePicked ? { purpose: body.purpose, purposeToggles: purposePicked.purposeToggles } : {}) }).returning();
+        // BOS-4646: with only one funding source the CEO starts on it, but only if its provider can run the CEO's harness.
+        const sources = await tx.select({ id: fundingSources.id, provider: fundingSources.provider }).from(fundingSources);
+        const singleSourceId = sources.length === 1 && harnessProviders(body.ceo.agentKind).includes(sources[0]!.provider) ? sources[0]!.id : null;
         const [ceo] = await tx
           .insert(agents)
-          .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, instructions: CEO_TEMPLATE.instructions })
+          .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, fundingSourceId: singleSourceId, instructions: CEO_TEMPLATE.instructions })
           .returning();
         // The wiki maintainer starts paused: the owner gives it a model and starts it (R73).
         await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: "claude", paused: true, duty: "wiki" });
@@ -2431,7 +2443,7 @@ export async function buildApp(opts: AppOptions) {
         throw err;
       }
     });
-    settingsLimitsRoutes(owner, { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers: checkWorkersSvc, dockerDf: () => hostFacts.dockerDf(), backupsReport: () => hostFacts.backupsReport(), githubWrites, now: opts.now });
+    settingsLimitsRoutes(owner, { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers: checkWorkersSvc, dockerDf: () => hostFacts.dockerDf(), backupsReport: () => hostFacts.backupsReport(), githubWrites, now: opts.now, screenSpeed: () => ownerTiming.summary().lastDay });
 
     // BOS-419: Settings → This host. The facts the host reported (with source and any conflict) and the ones only the owner can give.
     owner.get("/api/host-facts", async () => {
