@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { build } from "vite";
+import { preCompress } from "../compress";
 import { FIRST_LOAD_LIMIT, firstLoadFiles, firstLoadLimit, firstLoadProblems, measureFirstLoad } from "../first-load";
 import { SETTINGS_PAGES } from "../src/pages/Settings";
 import { SETTINGS_PAGE_IDS, settingsRedirect } from "../src/pages/settings-redirect";
@@ -55,7 +56,7 @@ async function buildFixture(files: Record<string, string>): Promise<{ error: unk
       configFile: false,
       logLevel: "silent",
       root: dir,
-      plugins: [firstLoadLimit()],
+      plugins: [firstLoadLimit(), preCompress()],
       build: { outDir: path.join(dir, "dist"), emptyOutDir: true, minify: false },
     });
   } catch (e) {

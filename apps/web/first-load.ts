@@ -67,7 +67,7 @@ export function firstLoadLimit(): Plugin {
     name: "boss-man:first-load-limit",
     apply: "build",
     configResolved(config) {
-      outDir = config.build.outDir;
+      outDir = path.resolve(config.root, config.build.outDir);
     },
     buildStart() {
       buildFailed = false;
