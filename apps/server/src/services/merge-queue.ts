@@ -960,8 +960,9 @@ export function mergeQueueService(
         .from(checkJobs)
         .where(and(merges, eq(checkJobs.state, "running"), gte(checkJobs.lastOutputAt, new Date(t.getTime() - silentAfter))))
         .limit(1);
-      // A push under way, a GitHub run or a landing with no check job is the queue at work too.
-      const busyNow = !!working || ciWait.size > 0 || ciBudgetWait.size > 0 || live.some((l) => l.pushingSince || l.ci);
+      // A push under way, a GitHub run or a landing with no check job is the queue at work too, and so are merge checks that
+      // all wait for a busy machine of their own (an out-of-memory retry, code another machine could not get).
+      const busyNow = !!working || !!room?.waitingOnBusy || ciWait.size > 0 || ciBudgetWait.size > 0 || live.some((l) => l.pushingSince || l.ci);
       // Only when nothing is busy now, and only live and recently queued jobs, through the (state, queued) index.
       const recentJobs = or(inArray(checkJobs.state, ["queued", "running"]), and(inArray(checkJobs.state, ["passed", "failed", "cancelled", "stuck"]), gte(checkJobs.queuedAt, new Date(t.getTime() - 24 * 3_600_000))));
       const [last] = busyNow ? [] : await db.select({ output: max(checkJobs.lastOutputAt), ended: max(checkJobs.endedAt) }).from(checkJobs).where(and(merges, recentJobs));

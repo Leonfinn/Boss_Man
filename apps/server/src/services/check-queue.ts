@@ -123,6 +123,14 @@ export const MACHINE_RUNNER = "runner";
  * per job, whether another machine would really accept that job (it takes that kind, can get the code, is not draining).
  */
 export type OthersUp = boolean | ((job: CheckJob, thisKey: string) => boolean);
+/** The dispatcher's per-job rules: the code a machine could not get (BOS-1436), and `OthersUp`. */
+export type MachineRules = { skip?: (jobId: string, thisKey: string) => boolean; othersUp?: OthersUp };
+
+/** Does a claim by this machine consider the job at all? The claim and `mergeRoom` both ask this (BOS-4671). */
+function offeredHere(j: CheckJob, thisKey: string, rules: MachineRules): boolean {
+  if (rules.skip?.(j.id, thisKey)) return false;
+  return !(j.avoidMachine === thisKey && (typeof rules.othersUp === "function" ? rules.othersUp(j, thisKey) : !!rules.othersUp));
+}
 
 export type EnqueueResult = { job: CheckJob; reused: "passed" | "live" | null };
 
@@ -251,7 +259,7 @@ const declineOf = (j: CheckJob, code: CheckDecline["code"], text: string, expect
 /** One machine as the queue view sees it, for "why it waits" (BOS-1602). */
 export type MachineView = { workerId: string | null; limit: number; policy: SlotPolicy };
 
-export type MergeRoom = { free: boolean; fullAt: Date | null; queued: Map<string, Date | null> };
+export type MergeRoom = { free: boolean; fullAt: Date | null; queued: Map<string, Date | null>; waitingOnBusy: boolean };
 
 export function checkQueue(db: Db) {
   async function slots(): Promise<number> {
@@ -730,8 +738,8 @@ export function checkQueue(db: Db) {
     // BOS-2218: an out-of-memory retry stays off the machine that lost its test process, but only while another machine is up;
     // with none, it runs here again rather than wait for ever.
     const thisKey = worker ?? MACHINE_RUNNER;
-    const avoided = (j: CheckJob) => j.avoidMachine === thisKey && (typeof opts.othersUp === "function" ? opts.othersUp(j, thisKey) : !!opts.othersUp);
-    const candidates = ofCompany.filter((j) => !skip?.(j.id) && !avoided(j)).filter((j) => !longHeld || !isLong(j));
+    const rules: MachineRules = { skip: skip && ((id) => skip(id)), othersUp: opts.othersUp };
+    const candidates = ofCompany.filter((j) => offeredHere(j, thisKey, rules)).filter((j) => !longHeld || !isLong(j));
     if (candidates.length === 0) {
       const heldLong = longHeld ? ofCompany.find((j) => isLong(j) && !skip?.(j.id)) : undefined;
       if (heldLong) return no(declineOf(heldLong, "update_hold", `merge and full checks are paused for a ${held ? "server" : "runner"} update`, true));
@@ -1199,8 +1207,10 @@ export function checkQueue(db: Db) {
    * BOS-4671: the merge slots on these machines, judged by the dispatcher's own rules (`admits`, `keepsQuickSlot`). `free`:
    * a merge check could start now.`fullAt`: the latest moment within `withinMs` when none could, whatever filled them (null: one always could).
    * `queued`: since when each ticket's merge check has waited in line (null: running, or held back, so a free slot would not take it).
+   * A queued job is judged only on the machines whose claim would consider it; `waitingOnBusy`: every queued one has such
+   * machines and all of them are full.
    */
-  async function mergeRoom(companyId: string, machines: MachineView[], now: Date, withinMs: number): Promise<MergeRoom> {
+  async function mergeRoom(companyId: string, machines: MachineView[], now: Date, withinMs: number, rules: MachineRules & { othersUp?: Exclude<OthersUp, boolean> } = {}): Promise<MergeRoom> {
     const workers = machines.flatMap((m) => (m.workerId ? [m.workerId] : []));
     const from = new Date(now.getTime() - withinMs);
     const rows = await db
@@ -1222,7 +1232,8 @@ export function checkQueue(db: Db) {
     const layout = machines.map((m) => ({ key: m.workerId ?? MACHINE_RUNNER, workerId: m.workerId, limit: m.limit, policy: m.policy }));
     const forMerge = layout.filter((m) => m.policy.takes !== "checks");
     const merge = { kind: "merge", scope: "full", fixesMain: false } as const;
-    const full = (at: number) => {
+    type Slots = (typeof layout)[number];
+    const full = (at: number, j: Pick<CheckJob, "kind" | "scope" | "fixesMain">, among: Slots[], otherCanTake: (m: Slots) => boolean) => {
       const then = rows.filter((r) => r.startedAt && r.startedAt.getTime() <= at && (r.state === "running" || r.endedAt!.getTime() > at));
       const uses = new Map<string, SlotUse>();
       for (const m of layout) {
@@ -1239,25 +1250,43 @@ export function checkQueue(db: Db) {
       }
       const company = { machines: layout, useOf: (m: SlotMachine) => uses.get(m.key)!, quickWaits, mergesRunning: then.filter((r) => r.kind === "merge" && r.companyId === companyId).length };
       return (
-        forMerge.length > 0 &&
-        forMerge.every((m) => {
-          const lastQuickSlot = keepsQuickSlot(merge, m, { ...company, otherCanTake: () => forMerge.some((o) => o.key !== m.key && o.limit > 0) });
-          return !admits(m.limit, m.policy, uses.get(m.key)!, merge, { quickWaits, lastQuickSlot });
+        among.length > 0 &&
+        among.every((m) => {
+          const lastQuickSlot = keepsQuickSlot(j, m, { ...company, otherCanTake: () => otherCanTake(m) });
+          return !admits(m.limit, m.policy, uses.get(m.key)!, j, { quickWaits, lastQuickSlot });
         })
       );
     };
     // Use only drops when a job ends, so the latest full moment is now or just before an end.
     const ends = rows.flatMap((r) => (r.state !== "running" && r.startedAt ? [r.endedAt!.getTime()] : [])).sort((a, b) => b - a);
-    const fullNow = full(now.getTime());
-    const fullAt = fullNow ? now.getTime() : ends.find((end) => full(end - 1));
+    const lastFull = (...of: [Pick<CheckJob, "kind" | "scope" | "fixesMain">, Slots[], (m: Slots) => boolean]) => (full(now.getTime(), ...of) ? now.getTime() : ends.find((end) => full(end - 1, ...of)));
+    const anotherOf = (m: Slots) => forMerge.some((o) => o.key !== m.key && o.limit > 0);
+    const fullNow = full(now.getTime(), merge, forMerge, anotherOf);
+    const fullAt = lastFull(merge, forMerge, anotherOf);
+    // With no dispatcher rules (a direct call), an avoided machine is left out while another could take merges.
+    const othersUp = rules.othersUp ?? ((j: CheckJob, thisKey: string) => forMerge.some((m) => m.key !== thisKey && m.key !== j.avoidMachine && m.limit > 0));
     const live = await db
       .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, state: checkJobs.state, queuedAt: checkJobs.queuedAt, lastOutputAt: checkJobs.lastOutputAt })
       .from(checkJobs)
       .where(and(inArray(checkJobs.state, ["queued", "running"]), eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge")));
     // A job put back in line (a runner swap) keeps its old queue time; it has waited only since it last wrote.
-    const queued = new Map(live.map((j) => [j.ticketId, ids.has(j.id) ? new Date(Math.max(j.queuedAt.getTime(), j.lastOutputAt?.getTime() ?? 0)) : null]));
+    const queued = new Map<string, Date | null>();
+    const busy: boolean[] = [];
+    for (const { id, ticketId, queuedAt, lastOutputAt } of live) {
+      const job = served.find((s) => s.id === id);
+      if (!job) {
+        queued.set(ticketId, null);
+        continue;
+      }
+      // With no machine at all to take it, it is not held back but stuck, so it still counts.
+      const takers = forMerge.filter((m) => offeredHere(job, m.key, { skip: rules.skip, othersUp }));
+      const takerFull = takers.length ? lastFull(job, takers, (m) => othersUp(job, m.key)) : undefined;
+      const heldNow = takerFull === now.getTime();
+      busy.push(heldNow);
+      queued.set(ticketId, heldNow ? null : new Date(Math.max(queuedAt.getTime(), lastOutputAt?.getTime() ?? 0, takerFull ?? 0)));
+    }
     for (const j of live) if (j.state === "running") queued.set(j.ticketId, null);
-    return { free: forMerge.length > 0 && !fullNow, fullAt: fullAt === undefined ? null : new Date(fullAt), queued };
+    return { free: forMerge.length > 0 && !fullNow, fullAt: fullAt === undefined ? null : new Date(fullAt), queued, waitingOnBusy: busy.length > 0 && busy.every(Boolean) };
   }
 
   /** The owner's merge train switch (BOS-1366, DR-059): off unless set to true. */

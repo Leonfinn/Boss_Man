@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkJobs, checkWorkers, decisions, projects, reviewRequests, tickets } from "../src/db/schema.js";
+import { checkJobs, checkWorkers, decisions, projects, reviewRequests, runners, tickets } from "../src/db/schema.js";
+import { checkDispatcher } from "../src/services/check-dispatcher.js";
 import { checkQueue, DEFAULT_SLOT_POLICY, type MachineView } from "../src/services/check-queue.js";
 import { lineOf, mergeJamService } from "../src/services/merge-jam.js";
 import { mergeLineHealth, type HealthInput } from "../src/services/merge-line-health.js";
@@ -47,13 +48,13 @@ async function approved(c: Ctx, title: string, sinceMin: number) {
   return id;
 }
 
-type Job = { state: string; startMin: number; endMin?: number; outputMin?: number; ranFull?: boolean; workerId?: string; kind?: "merge" | "pre_review" };
+type Job = { state: string; startMin: number; endMin?: number; outputMin?: number; ranFull?: boolean; workerId?: string; kind?: "merge" | "pre_review"; avoidMachine?: string };
 async function job(c: Ctx, ticketId: string, j: Job) {
   const sha = randomBytes(20).toString("hex");
   const kind = j.kind ?? "merge";
   const [row] = await c.db
     .insert(checkJobs)
-    .values({ companyId: c.company.id, projectId: c.project.id, ticketId, kind, scope: kind === "merge" ? "full" : "quick", commit: sha, tree: sha, state: j.state, queuedAt: at(j.startMin), startedAt: j.state === "queued" ? null : at(j.startMin), endedAt: j.endMin === undefined ? null : at(j.endMin), lastOutputAt: j.outputMin === undefined ? null : at(j.outputMin), ranFull: j.ranFull ?? true, workerId: j.workerId ?? null })
+    .values({ companyId: c.company.id, projectId: c.project.id, ticketId, kind, scope: kind === "merge" ? "full" : "quick", commit: sha, tree: sha, state: j.state, queuedAt: at(j.startMin), startedAt: j.state === "queued" ? null : at(j.startMin), endedAt: j.endMin === undefined ? null : at(j.endMin), lastOutputAt: j.outputMin === undefined ? null : at(j.outputMin), ranFull: j.ranFull ?? true, workerId: j.workerId ?? null, avoidMachine: j.avoidMachine ?? null })
     .returning({ id: checkJobs.id });
   return row!.id;
 }
@@ -422,8 +423,101 @@ describe("a slot left empty is judged by free slots, not by whether anything run
 
   it("leaves out a merge check held back in line, which a free slot would not take", async () => {
     const c = await inLine();
-    const view = await viewAt(c, 0, { ...free, mergeRoom: async (id) => ({ free: true, fullAt: null, queued: new Map([[(await c.db.select({ id: checkJobs.ticketId }).from(checkJobs).where(eq(checkJobs.companyId, id)))[0]!.id, null]]) }) });
+    const view = await viewAt(c, 0, { ...free, mergeRoom: async (id) => ({ free: true, fullAt: null, queued: new Map([[(await c.db.select({ id: checkJobs.ticketId }).from(checkJobs).where(eq(checkJobs.companyId, id)))[0]!.id, null]]), waitingOnBusy: false }) });
     expect(view.line).not.toMatchObject(empty);
+  });
+});
+
+describe("a queued merge check the claim holds back is not one a free slot would take (BOS-4671)", () => {
+  /** Our runner and one check worker behind the real dispatcher, so the claim's own per-job rules decide. */
+  async function dispatched(o: { runnerSlots: number; workerSlots: number; takes?: "both" | "checks"; canPack?: boolean }) {
+    const c = (ctx = await setup());
+    await landed(c, -90);
+    const [runner] = await c.db.insert(runners).values({ companyId: c.company.id, tokenHash: randomBytes(16).toString("hex") }).returning({ id: runners.id });
+    const [worker] = await c.db.insert(checkWorkers).values({ name: "Spare box", tokenHash: randomBytes(16).toString("hex"), companyIds: [c.company.id] }).returning({ id: checkWorkers.id });
+    await checkQueue(c.db).setSlots(o.runnerSlots);
+    if (o.takes) await checkQueue(c.db).setRunnerPolicy({ takes: o.takes, mergeKept: 0 });
+    const d = checkDispatcher(c.db, {
+      send: () => true,
+      isConnected: () => true,
+      can: () => true,
+      workers: { eligible: async () => [{ id: worker!.id, name: "Spare box", limit: o.workerSlots }], send: () => true, isConnected: () => true },
+      bundles: {
+        store: { remove: () => {}, sweep: () => [] },
+        canPack: () => true,
+        pack: async () => {
+          if (o.canPack === false) throw new Error("no code");
+          return { sha256: "f".repeat(64), bytes: 1, mainRef: "refs/remotes/origin/main", mainCommit: "a".repeat(40), empty: false };
+        },
+      },
+    });
+    const deps: Deps = { ...free, mergeRoom: (id, now, ms) => d.mergeRoom(id, now, ms) };
+    return { c, d, deps, runnerId: runner!.id, workerId: worker!.id };
+  }
+  const retry = async (c: Ctx, avoidMachine: string) => job(c, await approved(c, "Retried", -30), { state: "queued", startMin: -30, avoidMachine });
+  const merging = async (c: Ctx, workerId?: string) => job(c, await approved(c, "Checking", -60), { state: "running", startMin: -50, outputMin: -1, workerId });
+  const empty = { state: "stuck", cause: "no_landing", title: expect.stringMatching(/^A merge slot has been empty for .+ while \S+ waits to merge$/) };
+
+  async function quiet(c: Ctx, deps: Deps) {
+    const view = await viewAt(c, 0, deps);
+    expect(view.line.state).not.toBe("stuck");
+    expect(view.waiting.filter((w) => w.stuck)).toEqual([]);
+    expectAgreement(view, 0);
+    for (const n of await notified(c, view, 0)) expect(n.title).not.toMatch(/stuck/i);
+  }
+
+  it("is quiet for an out-of-memory retry waiting for the busy machine while the one it avoids has free slots", async () => {
+    const { c, deps, workerId } = await dispatched({ runnerSlots: 3, workerSlots: 1 });
+    await merging(c, workerId);
+    await retry(c, "runner");
+    await quiet(c, deps);
+  });
+
+  it.each(["runner", "worker"] as const)("warns for a retry a free machine would take, with %s avoided", async (avoided) => {
+    const { c, deps, workerId } = await dispatched({ runnerSlots: 3, workerSlots: 2 });
+    await merging(c, workerId);
+    await retry(c, avoided === "runner" ? "runner" : workerId);
+    expect((await viewAt(c, 0, deps)).line).toMatchObject(empty);
+  });
+
+  it("is quiet while the only machine for the retry is full of quick checks and no merge runs, and warns once it has freed", async () => {
+    const { c, deps, workerId } = await dispatched({ runnerSlots: 3, workerSlots: 1 });
+    const quick = await job(c, await ticket(c, "Quick", { systemState: "in_progress" }), { kind: "pre_review", state: "running", startMin: -20, outputMin: -1, workerId });
+    await retry(c, "runner");
+    await quiet(c, deps);
+    await c.db.update(checkJobs).set({ state: "passed", endedAt: at(-12), lastOutputAt: at(-12) }).where(eq(checkJobs.id, quick));
+    expect((await viewAt(c, 0, deps)).line).toMatchObject({ ...empty, title: expect.stringMatching(/empty for 12 min/) });
+  });
+
+  /** The worker is offered the queued merge, cannot get its code, and is left out for it from then on. */
+  async function codeRefused(o: { runnerSlots: number; takes?: "checks" }) {
+    const s = await dispatched({ ...o, workerSlots: 1, canPack: false });
+    const quick = await quickChecks(s.c, o.takes ? 0 : o.runnerSlots);
+    const merge = await job(s.c, await approved(s.c, "No code there", -30), { state: "queued", startMin: -30 });
+    await s.d.pump();
+    await s.d.settled();
+    await s.c.db.update(checkJobs).set({ lastOutputAt: null }).where(eq(checkJobs.id, merge));
+    expect((await s.c.db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.id, merge)))[0]!.state).toBe("queued");
+    return { ...s, quick };
+  }
+
+  it("is quiet while a worker that cannot get the code is the only free machine", async () => {
+    const { c, deps, quick } = await codeRefused({ runnerSlots: 1 });
+    await quiet(c, deps);
+    await c.db.update(checkJobs).set({ state: "passed", endedAt: at(-12), lastOutputAt: at(-12) }).where(eq(checkJobs.id, quick[0]!));
+    expect((await viewAt(c, 0, deps)).line).toMatchObject(empty);
+  });
+
+  it("still warns when no machine at all would take the queued merge check", async () => {
+    const { c, deps } = await codeRefused({ runnerSlots: 1, takes: "checks" });
+    expect((await viewAt(c, 0, deps)).line).toMatchObject(empty);
+  });
+
+  it("is quiet while an update holds new checks back, whatever is free", async () => {
+    const { c, deps } = await dispatched({ runnerSlots: 3, workerSlots: 1 });
+    await job(c, await approved(c, "Waiting", -30), { state: "queued", startMin: -30 });
+    expect((await viewAt(c, 0, deps)).line).toMatchObject(empty);
+    await quiet(c, { ...deps, runnerUpdateOn: async () => true });
   });
 });
 
@@ -506,7 +600,7 @@ describe("a red main has its own answer, never 'merging, but slowly' (BOS-4671)"
     expect(view.line).toMatchObject({ state: "held_behind_fix", held: 3 });
     expectAgreement(view, 0);
     await c.db.update(checkJobs).set({ state: "passed", endedAt: at(-30), lastOutputAt: at(-30) }).where(eq(checkJobs.id, other));
-    expect((await viewAt(c, 0, { ...deps, mergeRoom: async () => ({ free: false, fullAt: null, queued: new Map() }) })).line).toMatchObject({ state: "stuck", cause: "fix_stalled", reason: expect.stringMatching(/approved for 90 minutes and has not landed/) });
+    expect((await viewAt(c, 0, { ...deps, mergeRoom: async () => ({ free: false, fullAt: null, queued: new Map(), waitingOnBusy: false }) })).line).toMatchObject({ state: "stuck", cause: "fix_stalled", reason: expect.stringMatching(/approved for 90 minutes and has not landed/) });
   });
 
   it("knows a fix by its check queued as main's fix, without the mark", async () => {

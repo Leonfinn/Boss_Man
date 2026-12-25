@@ -11,7 +11,7 @@ import { bookCeoCheckWatch, ceoCheckWatchNote, consumeCeoCheckWatch, LIVE_CHECK_
 import { FIX_FIRST_WAKE, fixFirstNote, syncFixFirst, type FixFirstPick } from "./fix-first.js";
 import { isMainRerun } from "./main-rerun.js";
 import type { CheckBundleStore } from "./check-bundles.js";
-import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView, type SlotMachine } from "./check-queue.js";
+import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView, type SlotMachine, type SlotPolicy } from "./check-queue.js";
 
 /** R46: one machine with a free check slot that is not taking a queued job it could take. */
 export type IdleSlot = CheckDecline & { companyId: string; machineKey: string; machine: string; since: Date; minutes: number };
@@ -264,6 +264,19 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
   const idle = new Map<string, Omit<IdleSlot, "minutes">>();
 
   /** Start whatever the free slots allow. Safe to call any time: a job is never claimed twice. */
+  /**
+   * BOS-2225: an out-of-memory retry avoids a machine only if another machine would really accept this job, or it would
+   * sit queued with no card. A merge or full job needs a machine that takes merges and is not draining; a worker also
+   * needs the job's code (noCodeOn). A quick job is never avoided (only merge jobs carry an avoid).
+   */
+  function otherTakesRule(runnerPolicy: SlotPolicy | null, workers: Array<{ id: string; limit: number; policy?: SlotPolicy }>, workerQuickOnly: boolean) {
+    return (job: CheckJob, thisKey: string): boolean => {
+      const long = job.kind === "merge" || job.scope === "full";
+      if (thisKey !== MACHINE_RUNNER && runnerPolicy && job.avoidMachine !== MACHINE_RUNNER && (!long || runnerPolicy.takes !== "checks")) return true;
+      return workers.some((w) => w.id !== thisKey && w.id !== job.avoidMachine && w.limit > 0 && (!long || (!workerQuickOnly && w.policy?.takes !== "checks")) && !noCodeOn.get(job.id)?.has(w.id));
+    };
+  }
+
   async function pump(): Promise<void> {
     // BOS-3569 rule D: while main is red, the queued quick and merge checks of its fix are marked to start first; the CEO is
     // told once per ticket and red spell which ticket was picked and why, before the pick is recorded (a restart repeats it, never loses it).
@@ -330,9 +343,6 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       // an "either" slot. The second fills the either slots as before. With nothing set there are no such slots, the first
       // pass claims nothing and this is the old order: the runner first, then each worker.
       const split = !isDefaultPolicy(await queue.runnerPolicy()) || workers.some((w) => w.policy && !isDefaultPolicy(w.policy));
-      // BOS-2225: an out-of-memory retry avoids a machine only if another machine would really accept this job, or it would
-      // sit queued with no card. A merge or full job needs a machine that takes merges and is not draining; a worker also
-      // needs the job's code (noCodeOn). A quick job is never avoided (only merge jobs carry an avoid).
       const runnerPolicy = runnerUp ? await queue.runnerPolicy() : null;
       // BOS-4581: the company's ready machines, so the queue keeps the last quick-capable slot open across them all.
       const runnerLimit = runnerUp ? Math.min(await queue.slots(), runnerSlots.get(runner!.id) ?? Infinity) : 0;
@@ -340,11 +350,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         ...(runnerLimit > 0 && runnerPolicy ? [{ key: MACHINE_RUNNER, limit: runnerLimit, policy: runnerPolicy }] : []),
         ...workers.map((w) => ({ key: w.id, limit: w.limit, policy: w.policy ?? DEFAULT_SLOT_POLICY })),
       ];
-      const otherTakes = (job: CheckJob, thisKey: string): boolean => {
-        const long = job.kind === "merge" || job.scope === "full";
-        if (thisKey !== MACHINE_RUNNER && runnerUp && job.avoidMachine !== MACHINE_RUNNER && (!long || runnerPolicy!.takes !== "checks")) return true;
-        return workers.some((w) => w.id !== thisKey && w.id !== job.avoidMachine && w.limit > 0 && (!long || (!workerQuickOnly && w.policy?.takes !== "checks")) && !noCodeOn.get(job.id)?.has(w.id));
-      };
+      const otherTakes = otherTakesRule(runnerPolicy, workers, workerQuickOnly);
       for (const dedicatedOnly of split ? [true, false] : [false]) {
         // The company runner first, so a worker only gets what the runner has no free slot for. BOS-1471: the runner's
         // limit is also capped by the slots it reported in hello.
@@ -403,7 +409,12 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     const usable = (await machines(companyId))
       .filter((m) => m.workerId || up)
       .map((m) => (m.workerId ? m : { ...m, limit: Math.min(m.limit, cap) }));
-    return queue.mergeRoom(companyId, usable, now, withinMs);
+    // The claim's own rules, so a job it holds back is not read as one a free slot would take.
+    const workers = usable.flatMap((m) => (m.workerId ? [{ id: m.workerId, limit: m.limit, policy: m.policy }] : []));
+    return queue.mergeRoom(companyId, usable, now, withinMs, {
+      skip: (jobId, thisKey) => !!noCodeOn.get(jobId)?.has(thisKey),
+      othersUp: otherTakesRule(usable.find((m) => !m.workerId)?.policy ?? null, workers, false),
+    });
   }
 
   /**
