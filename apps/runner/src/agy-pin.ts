@@ -1,10 +1,14 @@
 /**
  * BOS-3379: the one version of Google's Antigravity CLI (`agy`) this runner installs, from Google's own release
  * manifests (`<updater>/manifests/linux_amd64.json` and `linux_arm64.json`, read 3 Dec 2026). The runner downloads
- * the archive only when the owner starts a Google sign-in, checks the SHA-512 and unpacks the one `antigravity`
- * binary, unmodified (Antigravity terms 6(b)). Like Claude Code (DR-050), agy is never baked into the image:
+ * the archive when the owner first starts a Google sign-in, and by itself at the next start when this pin has changed since
+ * (BOS-4616). It checks the SHA-512 and unpacks the one `antigravity` binary, unmodified (Antigravity terms 6(b)). Like Claude Code (DR-050), agy is never baked into the image:
  * Google's redistribution terms for it are unknown. A new version is a change to this file, reviewed like any other;
  * it installs beside the old one and the sign-in is untouched. Auto-update stays off (AGY_CLI_DISABLE_AUTO_UPDATE).
+ *
+ * BEFORE YOU CHANGE THIS PIN (BOS-4616): download the new agy, then run, from apps/runner,
+ * `BOSSMAN_TEST_AGY=<path to the new binary> npx vitest run test/agy-server-real.test.ts`. It shows that agy's local server
+ * still refuses callers without Boss Man's token. With a version that fails it, every Google agent stops at the next update.
  */
 export type AgyPlatform = "linux-x64" | "linux-arm64";
 export type AgyPin = { version: string; platforms: Record<AgyPlatform, { url: string; sha512: string }> };

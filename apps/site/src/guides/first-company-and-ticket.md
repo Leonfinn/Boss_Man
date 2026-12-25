@@ -178,6 +178,18 @@ The CEO replies in the chat with what it added.
 
 Add a task directly when you already know what you want and can write the Done when lines yourself. Let the CEO question you when the idea is rough, or when you are not sure what done looks like, what it touches or how risky it is.
 
+## Add another company later
+
+You don't need the setup wizard for a second company.
+
+1. Open the company list at the top of the sidebar and choose **+ New company**.
+2. Type the **New company name**. Under **What is it for?**, pick one of the four purposes, or leave it and pick later. Choose **Create company**.
+3. The new company opens on its first screen. If you left the purpose out, it starts with "Pick what this company is for".
+4. Under **What pays for the CEO**, choose the account the CEO runs on, or add one. The starter team runs on the same account.
+5. Under **Approve your starter team**, untick anyone you don't want and choose **Hire the starter team**. Then choose **Continue to create your first project**.
+
+To leave a step for now, choose **Skip for now** or **Do this later**. Either one closes the first screen and takes you to the project step. You can still pick the purpose in **Settings → Company → Purpose and toggles**.
+
 ## If nothing starts
 
 Check that the agent is not paused, and that **Settings → Server and runner → Runner** says **Connected**.

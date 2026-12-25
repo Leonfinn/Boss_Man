@@ -66,7 +66,7 @@ The review fits your purpose. For **Documents and wiki** the reviewer checks tha
 
 With any of those three purposes, a task can't be closed until its review is approved, so the agent moves it to **Review** first. A company whose purpose is not set closes these tasks as it did before. You can change this with the **Work with no repo: review before closing** toggle in **Settings → Company → Purpose and toggles**.
 
-For high and critical work, you sign off too: a card on **Decisions** asks you after the reviewer approves. You can also review any task in Review yourself: open it and choose **Approve** or **Request changes**.
+For high and critical work, you sign off too: a card on **Decisions** asks "Approve this work?" after the reviewer approves. Choose **Approve** or **Send it back**. You can also review any task in Review yourself: open it and choose **Approve** or **Request changes**.
 
 :::worked
 Your first task is finished when it shows in the **Done** column and **First task finished** is ticked on **Decisions**. Its page or files are under **What it produced** on the task.
