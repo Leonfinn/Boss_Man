@@ -29,7 +29,7 @@
 #   REPO               the git checkout          ($BOSSMAN_DEPLOYER/../src)
 #   WEBHOOK_URL        POSTed on failure; empty = off
 #   ROOT_SCRIPTS       approve (default) = a change to the scripts root runs (deploy.sh, rebuild-live.sh, update-runner.sh,
-#                      host-deployer.sh, install-deployer.sh, daily-backup.sh) is deployed after Approve, and this copy replaces
+#                      host-deployer.sh, install-deployer.sh, daily-backup.sh, prune-backups.sh) is deployed after Approve, and this copy replaces
 #                      itself from the deployed commit (BOS-2884); hand = the owner applies those by hand, as before.
 #                      approve only takes effect when deployer-run.sh started this run (BOSSMAN_RUN_WRAPPER=1): that is the way back.
 #   WEBHOOK_ON_SUCCESS 1 = also POST on success  (0)
@@ -148,13 +148,13 @@ INBOX="$D/inbox" OUTBOX="$D/outbox" STATE="$D/state" LOG="$D/deployer.log"
 # images the deploy builds itself, so they are not on the list (but a changed "# syntax=" line is hand-only, BOS-2910). .dockerignore stays on it (BOS-2908): it keeps the host's .env
 # out of every image, so a merged change to it is applied by the owner's hand. So does any *.dockerignore in a folder, such as
 # apps/runner/Dockerfile.dockerignore: Docker lets it replace the top-level one for that build.
-INFRA='^(scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup)\.sh$|([^/]*/)*[^/]*\.dockerignore$|\.env|deploy/)' # deploy/ files that are Compose files are taken out again in needs_hand (COMPOSE_FILES)
+INFRA='^(scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup|prune-backups)\.sh$|([^/]*/)*[^/]*\.dockerignore$|\.env|deploy/)' # deploy/ files that are Compose files are taken out again in needs_hand (COMPOSE_FILES)
 COMPOSE_FILES='^(docker-compose[^/]*\.ya?ml$|deploy/([^/]+/)*[^/]*\.ya?ml$)'
 # Under deploy/ but never used by Boss Man's own containers: the Penpot add-on is its own Compose project (docs/15).
 NOT_INFRA='^deploy/(penpot|ntfy|ntfy-bluegreen)\.yml$'
 # BOS-2884: the scripts root runs. With ROOT_SCRIPTS=approve (the default; host.conf) they are no longer "by hand": Approve takes
 # them in, and the deployer then swaps its own copy from the deployed commit (self_update). ROOT_RE is also what the card names.
-ROOT_RE='^scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup)\.sh$'
+ROOT_RE='^scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup|prune-backups)\.sh$'
 ROOT_REASON=""
 case $ROOT_SCRIPTS in approve | hand) ;; *) echo "ERROR: ROOT_SCRIPTS in host.conf must be approve or hand." >&2; exit 1 ;; esac
 # The way back (deployer-run.sh) is what makes approve safe: it puts the old copy back when a new one fails. A tick that
@@ -1221,6 +1221,41 @@ report_docker_facts() { # dir
     # shellcheck disable=SC2086 # docker's own ids, one per line
     dkr inspect -f '{{.RestartCount}}' $ids
   fi
+  # BOS-4108: memory in use per container (one `docker stats --no-stream`), then each container's memory limit, log
+  # path, driver and configured size. Root makes the same reads the reporter makes (container_facts in host-report.sh),
+  # over every container on the host (one unfiltered listing, with state and labels, so network guards, helpers and
+  # containers outside Compose are included and a failed inspect still leaves the labels known).
+  # Root also stats the log file itself, which the reporter (the checkout's owner) may not open, and hands its size
+  # over as BOSSMAN_REPORT_LOG_SIZES: one "<id> <bytes>" line per container whose log has a file.
+  local fmt_c='{{.ID}}\t{{.Names}}\t{{.State}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.launcher") "-"}}\t{{or (.Label "com.bossman.install") "-"}}'
+  dkr ps -a --format "$fmt_c"
+  local c_lst
+  dk_read ps -a --format "$fmt_c"; c_lst=$DK_OUT
+  local -a cids=()
+  local seen_c="" ccid ccname
+  while IFS=$'\t' read -r ccid ccname _; do
+    [[ $ccid =~ ^[0-9a-f]+$ && ${#ccid} -ge 6 && ${#ccid} -le 64 ]] || continue
+    [[ $ccname =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
+    [[ " $seen_c " == *" $ccname "* ]] && continue
+    seen_c+=" $ccname"; cids+=("$ccid")
+  done < <(printf '%s\n' "$c_lst")
+  local state_dir="${STATE:-$dir}"
+  # Reset every tick, so log sizes from containers that are gone are never handed over as today's.
+  : >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
+  if ((${#cids[@]})); then
+    dkr stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}"
+    local inspect_fmt='{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "boss-man.stack"}}|{{index .Config.Labels "boss-man.launcher"}}|{{index .Config.Labels "com.bossman.install"}}'
+    local loginfo logpath logsize
+    for ccid in "${cids[@]}"; do
+      dkr inspect -f "$inspect_fmt" "$ccid"
+      dk_read inspect -f "$inspect_fmt" "$ccid"; loginfo=$DK_OUT
+      logpath="${loginfo%%|*}"
+      if [[ -n $logpath && $logpath != "<no value>" ]]; then
+        logsize="$(stat -c %s "$logpath" 2>/dev/null)" || logsize=""
+        [[ $logsize =~ ^[0-9]+$ ]] && printf '%s %s\n' "$ccid" "$logsize"
+      fi
+    done >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
+  fi
   # The ntfy add-on: its name, its networks and start time, its subscriber count, and whether a server shares a network.
   dkr ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'
   dk_read ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'; ncont=${DK_OUT%%$'\n'*} # the first line
@@ -1305,7 +1340,7 @@ report_env_block() {
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
       BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
       BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES \
-      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_PENPOT_CONFIGURED; do
+      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_LOG_SIZES BOSSMAN_REPORT_PROJECT BOSSMAN_REPORT_STACK BOSSMAN_REPORT_PENPOT_CONFIGURED BOSSMAN_REPORT_BACKUPS; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
@@ -1396,6 +1431,20 @@ report_bluegreen_facts() {
     # shellcheck disable=SC2034 # as above
     BOSSMAN_REPORT_LIVE_COLOUR="$(live_colour 2>/dev/null || true)"
   fi
+  return 0
+}
+# BOS-4053: database backup folder sizes and the size limit in use (numbers only — never paths or file names), read by root
+# and handed to host-report.sh so even a private backup folder reports its sizes when the reporter runs as nobody. The
+# clean-up itself is asked (--facts), so the report always counts the folders and names the limit the clean-up works with.
+# With no root-owned copy of it nothing is handed over, and the reporter reads what it can by itself.
+report_backup_facts() {
+  # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
+  BOSSMAN_REPORT_BACKUPS="none" # not empty: empty means "run by hand", and the reporter would then ask the checkout's script
+  local facts
+  facts="$(run_pruner "${BOSSMAN_BACKUP_DIR:-$D/..}" --facts 2>/dev/null)" || return 0
+  [[ $facts =~ ^[0-9]+(:[0-9]+){6}$ ]] || return 0
+  # shellcheck disable=SC2034 # as above
+  BOSSMAN_REPORT_BACKUPS="$facts"
   return 0
 }
 report_env() { # $@ = a command; runs it with the reporter's short environment: PATH, the settings it reads, the facts' block
@@ -1606,6 +1655,20 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   # never the owner's) and hands it over, so the panel keeps the "hold" size when a release is held after a rollback.
   BOSSMAN_REPORT_HOLD_SIZE="$(stat -c %s "$STATE/hold" 2>/dev/null)" || BOSSMAN_REPORT_HOLD_SIZE=""
   [[ $BOSSMAN_REPORT_HOLD_SIZE =~ ^[0-9]{1,15}$ ]] || BOSSMAN_REPORT_HOLD_SIZE=""
+  # BOS-4108: the containers' log files' sizes root read from report_docker_facts (the reporter may not open them).
+  if [[ -r "$STATE/report-log-sizes.txt" ]]; then
+    # shellcheck disable=SC2034 # read by name in report_env_block
+    BOSSMAN_REPORT_LOG_SIZES="$(cat "$STATE/report-log-sizes.txt" 2>/dev/null)" || BOSSMAN_REPORT_LOG_SIZES=""
+  else
+    # shellcheck disable=SC2034 # read by name in report_env_block
+    BOSSMAN_REPORT_LOG_SIZES=""
+  fi
+  # BOS-4108: this install's live Compose project and stack, so the report labels only its own server/database/runners.
+  # shellcheck disable=SC2034 # read by name in report_env_block
+  BOSSMAN_REPORT_PROJECT="$(compose_project 2>/dev/null || true)"
+  # shellcheck disable=SC2034 # read by name in report_env_block
+  BOSSMAN_REPORT_STACK="${BOSSMAN_STACK:-$(env_file_value BOSSMAN_STACK)}"
+  BOSSMAN_REPORT_STACK="${BOSSMAN_REPORT_STACK//[\'\"]/}"
   # BOS-3347: root hands over the network guard's allow lines, but only for a checkout root owns: there the reporter runs as
   # `nobody` and cannot open a private .env, and only root could have put a link or another file at that path. An ordinary owner's
   # reporter runs as that owner and reads its own .env; a by-hand run is the file's reader already.
@@ -1614,6 +1677,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   ((root_owned == 0)) || report_netguard_facts # sets both (empty when nothing is handed over)
   report_bluegreen_facts # BOS-3364: root's own reading of blue/green and the live colour, whoever the reporter runs as
   report_penpot_facts # BOS-4485: whether Penpot's settings exist, handed over as yes/no (never the .env or a secret)
+  report_backup_facts # BOS-4053: database backup folder sizes (integers only), so a private backup folder still reports
   # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then
@@ -2021,16 +2085,55 @@ wait_ready() { # service role commit seconds
   done
 }
 
+# BOS-4053: runs the shared backup clean-up. This happens on ordinary ticks, with nobody approving anything, so it is root's
+# own copy beside this script ($D/prune-backups.sh, written from the deployed commit by install-deployer.sh), never the
+# checkout's file, which the checkout's owner can edit. The child gets no inherited file (fd 9 is the deploy lock), no
+# stdin, and only the settings it reads. Returns the clean-up's own exit code; 4 when there is no copy it may run.
+run_pruner() { # dir [flags]
+  local copy="$D/prune-backups.sh" dir=$1 st k
+  shift
+  [[ -f $copy && ! -L $copy ]] || return 4
+  st="$(stat -c '%u %a' "$copy" 2>/dev/null)" || return 4
+  [[ $st =~ ^([0-9]+)\ ([0-7]{3,4})$ && ${BASH_REMATCH[1]} == "$EUID" ]] || return 4
+  (((8#${BASH_REMATCH[2]} & 8#022) == 0)) || return 4
+  local -a vars=(PATH="$PATH" BOSSMAN_CHECKOUT="$REPO" BOSSMAN_BACKUP_DIR="$dir")
+  for k in BOSSMAN_DAILY_DIR BOSSMAN_BACKUP_KEEP BOSSMAN_BACKUP_MAX_GB BOSSMAN_BACKUP_MAX_BYTES BOSSMAN_REBUILD_MAX_DAYS BOSSMAN_DAILY_MAX_HOURS; do
+    [[ -z ${!k:-} ]] || vars+=("$k=${!k}")
+  done
+  (close_inherited_fds; cd "$REPO" && exec env -i "${vars[@]}" timeout 120 bash "$copy" "$@" </dev/null)
+}
+prune_backups() { # [dir]: 0 when the clean-up ran, else its exit code (3: it kept everything, there is no fresh daily backup)
+  local rc=0
+  run_pruner "${1:-${BOSSMAN_BACKUP_DIR:-$D/..}}" >>"$LOG" 2>&1 || rc=$?
+  ((rc != 4)) || log "Note: no old backups were removed: $D/prune-backups.sh is missing, or is not a file only this user can write. Run scripts/install-deployer.sh as root to put it in."
+  return "$rc"
+}
+
+# BOS-4053: run the clean-up once per UTC day on a normal tick so old rebuild-* dumps and over-ceiling backups clear even
+# when no server deploy runs for days. The day counts as done only when it ran: a run that kept everything (no fresh daily
+# backup yet), or failed, is tried again the next hour. Never runs on --dry-run or --rollback; never fails the tick.
+daily_prune_backups() {
+  ((!DRY && !ROLLBACK && !ACK)) || return 0
+  local today hour stamp="$STATE/prune-backups.day" last=""
+  today="$(date -u +%Y-%m-%d)" hour="$(date -u +%Y-%m-%dT%H)"
+  # `read` fails on an empty file, which would end every tick here. Anything but today or this hour means "not done yet".
+  if [[ -f $stamp ]]; then read -r last <"$stamp" || true; fi
+  [[ $last != "$today" && $last != "$hour" ]] || return 0
+  mkdir -p "$STATE" 2>/dev/null || return 0
+  if prune_backups; then last="$today"; else last="$hour"; fi
+  # Written beside it and renamed, so a full disk leaves the old file, never an empty one.
+  { printf '%s\n' "$last" >"$stamp.new" && mv -fT "$stamp.new" "$stamp"; } 2>/dev/null || rm -f "$stamp.new" 2>/dev/null || true
+}
+
 backup_database() {
-  local dir="${BOSSMAN_BACKUP_DIR:-$D/..}" old f
+  local dir="${BOSSMAN_BACKUP_DIR:-$D/..}"
   mkdir -p "$dir"
   BG_BACKUP="$dir/bossman-$(date +%F-%H%M).sql.gz"
   (set -o pipefail; umask 077; compose exec -T db pg_dump -U bossman bossman | gzip >"$BG_BACKUP.partial") || { rm -f "$BG_BACKUP.partial"; return 1; }
   { [[ -s $BG_BACKUP.partial ]] && gzip -t "$BG_BACKUP.partial"; } || { rm -f "$BG_BACKUP.partial"; return 1; }
   mv "$BG_BACKUP.partial" "$BG_BACKUP"
-  # Same retention as deploy.sh: only bossman-*.sql.gz, newest 14 kept.
-  old="$(find "$dir" -maxdepth 1 -type f -name 'bossman-*.sql.gz' -printf '%T@ %p\n' | sort -rn | tail -n +15 | cut -d' ' -f2-)"
-  [[ -z $old ]] || while IFS= read -r f; do rm -f -- "$f"; done <<<"$old"
+  # BOS-4053: unified retention and byte-ceiling prune across bossman-*, rebuild-* and daily/*.
+  prune_backups "$dir" || true
   ensure_daily_backup
 }
 
@@ -2966,6 +3069,8 @@ handle_phone_login() {
 
 main() {
   local req="$INBOX/request.json"
+  # BOS-4053: once a day, prune old rebuild-* dumps and enforce the backup byte ceiling before the host report reads them.
+  daily_prune_backups
   # What this host says about itself (BOS-427), refreshed every tick, so an owner card's steps can be
   # checked against the real folders before they reach the owner. BOS-2890: the report itself is
   # scripts/host-report.sh, which runs without root; this hands it the settings and log. A failure here

@@ -1,6 +1,6 @@
 // BOS-1152: the runners follow "Checks at once" after a launcher restart, and a lower limit always says why.
 import { describe, expect, it } from "vitest";
-import { agentsAtOnce, budgetLine, checkLimitReconciler, isTransientStagingRun, limitReason, MEMORY_DEADBAND_BYTES, memoryLine, runnerMemoryOverText, runnerOff, STAGING_TRANSIENT_CAP_MS } from "../src/services/check-limit.js";
+import { agentsAtOnce, budgetLine, checkLimitReconciler, isTransientStagingRun, limitReason, MEMORY_DEADBAND_BYTES, memoryLine, offWhy, runnerMemoryOverText, runnerOff, STAGING_TRANSIENT_CAP_MS } from "../src/services/check-limit.js";
 import type { LauncherChecks } from "../src/services/launcher.js";
 
 const GB = 1024 ** 3;
@@ -160,21 +160,35 @@ describe("checkLimitReconciler", () => {
   function setup(first: LauncherChecks, afterPush: LauncherChecks, hold = false) {
     let current = first;
     const calls: string[] = [];
+    const whys: string[] = [];
     let t = 0;
     const rec = checkLimitReconciler({
       slots: async () => 3,
       launch: { enabled: true, setChecks: async (n) => { calls.push(`set ${n}`); current = afterPush; }, checks: async () => current },
       holdActive: async () => hold,
-      startDrain: async () => { calls.push("drain"); },
+      startDrain: async (why) => { calls.push("drain"); whys.push(why); },
       now: () => t,
     });
-    return { rec, calls, tick: (ms: number) => (t += ms) };
+    return { rec, calls, whys, tick: (ms: number) => (t += ms) };
   }
 
   it("sends the setting again to a launcher that fell back to 1, then drains the runner", async () => {
-    const { rec, calls } = setup(lc({ requested: 1, slots: 1, runners: [{ slug: "a", slots: 1, memoryBytes: 16 * GB }] }), lc({ runners: [{ slug: "a", slots: 1, memoryBytes: 16 * GB }] }));
+    const { rec, calls, whys } = setup(lc({ requested: 1, slots: 1, runners: [{ slug: "a", slots: 1, memoryBytes: 16 * GB }] }), lc({ runners: [{ slug: "a", slots: 1, memoryBytes: 16 * GB }] }));
     expect(await rec.step()).toBe("draining");
     expect(calls).toEqual(["set 3", "drain"]);
+    // BOS-4360: the drain says which runner is off its plan and what differs, for the update's record.
+    expect(whys).toEqual(["Boss Man's once-a-minute runner sizing check found that the runner launcher's plan differs from what this runner was made with (a: check slots 1 → 3; memory 16 GB → 22 GB)."]);
+  });
+
+  it("BOS-4360: offWhy names only the runners off their plan, each with what differs (its own planned share when given)", () => {
+    const two = lc({
+      runners: [
+        { slug: "a", slots: 3, memoryBytes: 22 * GB },
+        { slug: "b", slots: 2, memoryBytes: 8 * GB, plannedSlots: 1, plannedBytes: 8 * GB },
+        { slug: "c", slots: 3, memoryBytes: 6 * GB, plannedSlots: 3, plannedBytes: 7 * GB },
+      ],
+    });
+    expect(offWhy(two)).toBe("the runner launcher's plan differs from what these runners were made with (b: check slots 2 → 1, c: memory 6 GB → 7 GB).");
   });
 
   it("does nothing when the launcher and runners already follow the setting", async () => {

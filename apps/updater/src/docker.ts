@@ -142,6 +142,7 @@ export type ContainerInfo = {
   Created?: string;
   RestartCount?: number;
   Config: { Labels: Record<string, string> | null; Image?: string; Env?: string[] | null };
+  HostConfig?: { LogConfig?: { Type?: string; Config?: Record<string, string> | null } | null };
   State: { Status?: string; Running?: boolean; ExitCode?: number; OOMKilled?: boolean; StartedAt?: string; FinishedAt?: string; Health?: { Status?: string } };
   NetworkSettings?: { Networks?: Record<string, { Aliases?: string[] | null }> };
 };

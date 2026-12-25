@@ -116,4 +116,19 @@ describe("formStepFindings: R18 over a card's steps", () => {
   it("passes a step that names no form at all", () => {
     expect(formStepFindings(["Open Settings → Server and runner → Updates and press Build and update runners."])).toEqual([]);
   });
+
+  it("asks for Ends on only when a secret step says to tick the expires box (BOS-4012)", () => {
+    const finding = (step: string) => formStepFindings([step]).find((f) => f.rule === "R18");
+    expect(
+      finding("In Boss Man open Settings → Secrets, press the Add button, set Variable name to `GIT_TOKEN`, paste the token into the value box, tick This secret expires and set Ends on to `2027-01-01`."),
+    ).toBeUndefined();
+    expect(
+      finding("In Boss Man open Settings → Secrets, press the Add button, set Variable name to `GIT_TOKEN`, paste the token into the value box, tick This secret expires and set Ends on to \"the token's own end date\"."),
+    ).toBeUndefined();
+    const ticked = finding("In Boss Man open Settings → Secrets, press the Add button, set Variable name to `GIT_TOKEN`, paste the token into the value box, then tick This secret expires.");
+    expect(ticked?.problem).toContain('"Ends on"');
+    // Unticked is the default: saying so, or saying the key never expires, must not demand a date.
+    expect(finding("In Boss Man open Settings → Secrets, press the Add button, set Variable name to `GIT_TOKEN`, paste the token into the value box, and leave This secret expires unticked.")).toBeUndefined();
+    expect(finding("In Boss Man open Settings → Secrets, press the Add button, set Variable name to `GIT_TOKEN`, paste the key (it never expires) into the value box.")).toBeUndefined();
+  });
 });

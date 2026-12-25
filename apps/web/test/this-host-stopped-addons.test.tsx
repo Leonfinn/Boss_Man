@@ -26,4 +26,19 @@ describe("This host problems with add-ons stopped on purpose vs crashed (BOS-448
     const p = reportedProblems(view({ "addon.penpot": "not_set_up" }));
     expect(p.addonsDown).toEqual(["penpot"]);
   });
+
+  it("a healthy host where every container log has a size limit has nothing missing on This host (BOS-4108)", () => {
+    const p = reportedProblems(
+      view({
+        "container.bm-server-1.memoryBytes": "754974720",
+        "container.bm-server-1.memoryLimitBytes": "2147483648",
+        "container.bm-server-1.logBytes": "52428800",
+        "container.bm-server-1.logLimitBytes": "52428800",
+        "container.bm-db-1.memoryBytes": "268435456",
+        "container.bm-db-1.logBytes": "10485760",
+        "container.bm-db-1.logLimitBytes": "10485760",
+      }),
+    );
+    expect(p).toEqual({ missing: [], failing: [], addonsDown: [] });
+  });
 });

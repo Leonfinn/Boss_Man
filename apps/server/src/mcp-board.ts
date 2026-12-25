@@ -10,6 +10,7 @@ import { agents, companies, features, milestones, objectives, projects, tickets 
 import { milestoneOfTicket, milestoneOut, sizeOut } from "./mcp-ticket-plan.js";
 import { record } from "./services/activity.js";
 import { WorkError } from "./services/work.js";
+import { planSaveCheck } from "./services/plan-refs.js";
 import { ageText, describeNote, MIN_QUOTE, NOTE_LIMITS, NoteError, notesService, originOf, REQUEST_LIMITS, requestLines } from "./services/agent-notes.js";
 import { DateStr } from "./routes/roadmap.js";
 import { fail, planningIn, refsOf, text, withNote, type Scope } from "./mcp-common.js";
@@ -81,9 +82,12 @@ export function registerRoadmap(server: McpServer, db: Db, work: Services["work"
           const [m] = await db.select({ id: milestones.id, title: milestones.title, objectiveId: milestones.objectiveId, companyId: objectives.companyId }).from(milestones).innerJoin(objectives, eq(objectives.id, milestones.objectiveId)).where(and(eq(milestones.id, milestoneId), eq(objectives.companyId, scope.companyId)));
           if (!m) return fail("No milestone with that id in your company. Call roadmap list for the ids.");
           const [o] = await db.select({ title: objectives.title }).from(objectives).where(eq(objectives.id, m.objectiveId));
+          // BOS-3953: a plan naming a card that is no longer open is refused, like a waitsOn on a closed card; a done ticket is a warning.
+          const planCheck = plan ? await planSaveCheck(db, scope.companyId, plan) : null;
+          if (planCheck?.refusal) return fail(planCheck.refusal);
           await planning.updateMilestone(m.id, { ceoPlan: plan });
           await log(plan ? `recorded the CEO's plan for the milestone "${m.title}"` : `cleared the CEO's plan for the milestone "${m.title}"`);
-          return text(plan ? `Recorded the plan for "${m.title}" under "${o?.title ?? "its objective"}". It shows under the milestone's reason line on the owner's Roadmap while it is At risk or Late.` : `Cleared the plan for "${m.title}".`);
+          return text(plan ? `Recorded the plan for "${m.title}" under "${o?.title ?? "its objective"}". It shows under the milestone's reason line on the owner's Roadmap while it is At risk or Late.${planCheck?.warning ?? ""}` : `Cleared the plan for "${m.title}".`);
         }
         if (!ticketId || milestoneId === undefined) return fail("Give ticketId and milestoneId (or null to take it out).");
         const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
