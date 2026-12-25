@@ -1138,7 +1138,7 @@ export async function buildApp(opts: AppOptions) {
     if (event.type === "run.ended") {
       // A deploy whose run ended without a report is failed, which also ends its secrets.
       // An interrupted run gets a recovery run (R42).
-      void deploysSvc
+      const firstSteps = deploysSvc
         .onRunEnded(event.runId)
         .then(() => (event.interrupted ? recovery.onInterrupted(event.runId) : null))
         .then(async () => {
@@ -1157,7 +1157,15 @@ export async function buildApp(opts: AppOptions) {
         })
         .then(() => limitRequeues.releaseReady())
         // A passing error resumes the run by itself, twice an hour per ticket at most; any other error is a CEO card now (BOS-2357).
-        .then(() => (event.interrupted || !event.error ? null : runErrorRetries.afterRun(event.runId)))
+        .then(() => (event.interrupted || !event.error ? null : runErrorRetries.afterRun(event.runId)));
+      // BOS-4583: any wake steered into this run that never reached the model goes back in the queue once, with its full note.
+      // It runs even when a step above failed, and its own failure stops nothing below; the sweep picks up what is left.
+      const requeued = firstSteps
+        .catch(() => null)
+        .then(() => scheduler.requeueUnreceivedSteeredWakes(event.runId))
+        .catch((err) => app.log.error({ err, companyId: runner.companyId }, "queuing unread steered wakes again failed"));
+      void firstSteps
+        .then(() => requeued)
         // A run that took the owner's message and ended without an answer wakes its agent again (BOS-425).
         .then(() => ownerReplies.afterRunEnded(event.runId))
         .then(() => (event.interrupted ? null : scheduler.afterTicketRun(event.runId)))
@@ -1334,6 +1342,8 @@ export async function buildApp(opts: AppOptions) {
     requeue: (input) => scheduler.wake(input),
     cancelOnRunner: (runnerId, runId) => runners.send(runnerId, { type: "run.cancel", runId }),
     endUnconfirmedCancels: (t) => runsSvc.endUnconfirmedCancels(t),
+    // BOS-4583: wakes steered into a run that ended without its run-ended step settling them.
+    requeueSteered: () => scheduler.requeueLeftSteeredWakes(),
     // The run time limit stops a run through the Stop button's own cancel (BOS-846).
     cancelRun: (runId, reason) => runsSvc.cancel(runId, undefined, reason),
     // BOS-1647: a push that landed but was never recorded is recorded, wherever the ticket sits now.

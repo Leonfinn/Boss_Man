@@ -16,8 +16,11 @@ import type { Db } from "../db/client.js";
 import { linkedSlugs, liveWikiPage } from "./wiki.js";
 import { checkJobsByCompany, updateWaitCountsRun } from "./runner-busy.js";
 import { pickAccount } from "./claude-accounts.js";
+import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisions, engagements, fundingQuotaHolds, fundingSources, mcpServers, projects, nudges, quotaSamples, runnerEvents, runners, runs, secretGrantAgents, secretGrants, settings, skillProposals, reviewRequests, ticketArtifacts, ticketDependencies, ticketMessages, tickets, wakes, wikiPages, workflowColumns } from "../db/schema.js";
+import { redact } from "./error-buffer.js";
+import { IDLE_FINISHED_TICKET_STOP } from "./runs.js";
+import { STATUS_REASON } from "./progress.js";
 import { shareHoldOf, shareHolds, type ShareCheck } from "./share-holds.js";
-import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisions, engagements, fundingQuotaHolds, fundingSources, mcpServers, projects, nudges, quotaSamples, runners, runs, secretGrantAgents, secretGrants, settings, skillProposals, reviewRequests, ticketArtifacts, ticketDependencies, ticketMessages, tickets, wakes, wikiPages, workflowColumns } from "../db/schema.js";
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
@@ -299,6 +302,47 @@ export type WakeInput = {
  */
 export type WakeResult = typeof wakes.$inferSelect & { outcome: WakeOutcome };
 const outcomeOf = (row: typeof wakes.$inferSelect, merged = false): WakeResult => ({ ...row, outcome: row.status === "dropped" ? "dropped" : row.status === "steered" ? "steered" : merged ? "merged" : row.status === "deferred" ? "deferred" : "queued" });
+/** What a wake steered into a run says until that run ends and the wake is settled (BOS-4583). */
+const steeredInto = (runId: string) => `delivered into run ${runId}`;
+/** The text a steered wake puts in front of the model. */
+const steerText = (reason: string, note: string | null | undefined) => `Message from Boss Man (${reason}): ${note ?? ""}`;
+/** The runner sends back at most this much of a delivered message, with the whole length beside it (apps/runner). */
+const DELIVERED_TEXT_MAX = 4000;
+/** The sweep leaves a run this long for its own run-ended step, and looks back no further than the second. */
+const STEER_SWEEP_GRACE_MS = 60_000;
+const STEER_SWEEP_BACK_MS = 60 * 60_000;
+
+/** One `message_delivered` report. `hidden` is how many characters the runner cut off its end. */
+type DeliveredReport = { text: string; hidden: number; at: Date };
+
+/**
+ * Whether a report shows that this steered text reached the model (BOS-4583). A runner may report several waiting
+ * messages joined into one text, and cuts what it reports, so a message can show in full, in part at the very end of
+ * the text, or not at all. The hidden length decides the last two: the part we can't see must fit in it. Messages are
+ * delivered in the order they were sent, so each one found takes its share of the hidden length and a later one can't
+ * count the same characters again. Call it oldest wake first.
+ */
+function takeDelivered(reports: DeliveredReport[], message: string, sentAt: Date): boolean {
+  const shapes = [...new Set([message, redact(message)])];
+  for (const r of reports) {
+    if (r.at < sentAt) continue;
+    if (shapes.some((s) => r.text.includes(s))) return true;
+    if (!r.hidden) continue;
+    // What is left of the message after the longest start of it that ends the text (all of it when none does).
+    const rest = Math.min(
+      ...shapes.map((s) => {
+        let shown = Math.min(s.length, r.text.length);
+        while (shown > 0 && !r.text.endsWith(s.slice(0, shown))) shown--;
+        return s.length - shown;
+      }),
+    );
+    if (r.hidden < rest) continue;
+    r.hidden -= rest;
+    return true;
+  }
+  return false;
+}
+
 /** A message the owner didn't send via a run counts as the owner's; one an agent sent is agent-started. */
 const wakeClassOf = (w: { reason: string; causedByRunId?: string | null }): WakeClass => (fromOwner(w) ? "waiting" : w.reason === "message" ? "agent" : wakeClass(w.reason));
 
@@ -1399,7 +1443,11 @@ export function schedulerService(
       if (await ownCheckLive(db, r.ticketId, w.agentId)) continue;
       const [waiting] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.agentId, w.agentId), eq(wakes.ticketId, r.ticketId), inArray(wakes.status, ["queued", "deferred"]))).limit(1);
       if (waiting) continue;
-      await deps.cancelRun(r.id, "its ticket is in review or done and the agent has a Ready ticket waiting");
+      // BOS-4583: re-check the ticket's state right before applying the stop in case a reviewer moved it back to In progress.
+      const [current] = await db.select({ state: tickets.systemState, changedAt: tickets.stateChangedAt }).from(tickets).where(eq(tickets.id, r.ticketId));
+      if (!current || (current.state !== "review" && current.state !== "done") || (current.changedAt && current.changedAt > before)) continue;
+      const stopped = await deps.cancelRun(r.id, IDLE_FINISHED_TICKET_STOP);
+      if (stopped && typeof stopped === "object" && "cancelled" in stopped && (stopped as { cancelled?: boolean }).cancelled === false) continue;
       await record(db, { companyId: r.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "monitor", summary: `Ended an idle run on "${r.title}" (already in review or done) so this ticket can start`, at: now() });
       return true;
     }
@@ -1988,12 +2036,24 @@ export function schedulerService(
         }
       }
       // A note steered into a live run starts nothing, so no run cap applies to it and the count below ignores it.
+      // BOS-4583: never steer into a run that has already ended or is already stopping; fall through and queue it instead.
       if (input.steerRunId) {
-        const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, agent.companyId));
-        const text = `Message from Boss Man (${input.reason}): ${input.note}`;
-        if (runner && deps.runners.send(runner.id, { type: "run.message", runId: input.steerRunId, text, interrupt: false })) {
-          const [row] = await db.insert(wakes).values({ ...base, status: "steered", statusReason: `delivered into run ${input.steerRunId}` }).returning();
-          return outcomeOf(row!);
+        const [target] = await db
+          .select({ id: runs.id })
+          .from(runs)
+          .where(and(eq(runs.id, input.steerRunId), isNull(runs.endedAt), isNull(runs.cancelRequestedAt)))
+          .limit(1);
+        if (target) {
+          const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, agent.companyId));
+          if (runner) {
+            // The row is written before the message goes, so a run that ends in between still finds the wake to queue again.
+            const statusReason = steeredInto(input.steerRunId);
+            const [row] = await db.insert(wakes).values({ ...base, status: "steered", statusReason }).returning();
+            if (deps.runners.send(runner.id, { type: "run.message", runId: input.steerRunId, text: steerText(input.reason, input.note), interrupt: false })) return outcomeOf(row!);
+            // Not sent: take the row back and queue the wake below, unless the run ended meanwhile and it was queued again already.
+            const gone = await db.delete(wakes).where(and(eq(wakes.id, row!.id), eq(wakes.statusReason, statusReason))).returning({ id: wakes.id });
+            if (!gone.length) return outcomeOf(row!);
+          }
         }
       }
       // Runs with no ticket (triage, chasing) cost as much as ticket work but are easy to set off in
@@ -2091,7 +2151,8 @@ export function schedulerService(
           .select({ id: runs.id })
           .from(runs)
           // BOS-1082: a reply run and a watch run name the ticket but have no checkout of it, so work is never steered into them.
-          .where(and(eq(runs.agentId, agentId), isNull(runs.endedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), ticketId ? or(isNull(runs.origin), ne(runs.origin, WATCH_REASON)) : undefined, ticketId ? eq(runs.ticketId, ticketId) : isNull(runs.ticketId), hasCheckout, input.causedByRunId ? ne(runs.id, input.causedByRunId) : undefined))
+          // BOS-4583: a run already stopping (cancelRequestedAt set) takes no steer; the wake queues instead.
+          .where(and(eq(runs.agentId, agentId), isNull(runs.endedAt), isNull(runs.cancelRequestedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), ticketId ? or(isNull(runs.origin), ne(runs.origin, WATCH_REASON)) : undefined, ticketId ? eq(runs.ticketId, ticketId) : isNull(runs.ticketId), hasCheckout, input.causedByRunId ? ne(runs.id, input.causedByRunId) : undefined))
           .orderBy(desc(runs.startedAt))
           .limit(1);
         if (live) return this.wake({ ...input, agentId, steerRunId: live.id });
@@ -3232,6 +3293,111 @@ export function schedulerService(
       // BOS-3249 (design 4G): a merged ticket may be the last of its feature; the ledger books its "not released" deadline.
       if (merged?.featureId) await startForFeatures(db, { featureIds: [merged.featureId] }).catch(() => 0);
       if (merged) await ownerActed(db, { companyId: merged.companyId, ticketIds: [ticketId], reason: "a ticket it is about merged", skipOverlapHeld: true, rootEvent: "merged", now: now() });
+    },
+
+    /**
+     * BOS-4583: if a run ended before a wake steered into it reached the model (no matching
+     * `message_delivered` event was recorded for that run), queue that wake again once with its
+     * full note. Each steered wake is claimed atomically via its statusReason so repeated calls
+     * never requeue it twice, and every wake it looks at ends with a reason of its own, so the sweep
+     * reads each once. One that can't be queued gets its old reason back for the sweep to try again.
+     * Returns the wakes that carry the notes now.
+     */
+    async requeueUnreceivedSteeredWakes(runId: string): Promise<string[]> {
+      const steeredReason = steeredInto(runId);
+      // Those settled earlier are read too: they still take their share of a cut report.
+      const steered = await db
+        .select()
+        .from(wakes)
+        .where(and(eq(wakes.status, "steered"), like(wakes.statusReason, `%${runId}%`)))
+        .orderBy(asc(wakes.createdAt));
+      if (!steered.some((w) => w.statusReason === steeredReason)) return [];
+      const settle = async (id: string, from: string, to: string) =>
+        (await db.update(wakes).set({ statusReason: to }).where(and(eq(wakes.id, id), eq(wakes.status, "steered"), eq(wakes.statusReason, from))).returning({ id: wakes.id })).length > 0;
+      const deliveredRows = await db
+        .select({
+          at: runnerEvents.receivedAt,
+          text: sql<string | null>`${runnerEvents.payload}->'update'->>'text'`,
+          fullLength: sql<number | null>`(${runnerEvents.payload}->'update'->>'fullLength')::int`,
+        })
+        .from(runnerEvents)
+        .where(
+          and(
+            sql`(${runnerEvents.payload}->>'runId') = ${runId}`,
+            eq(runnerEvents.type, "run.update"),
+            sql`${runnerEvents.payload}->'update'->>'kind' = 'message_delivered'`,
+          ),
+        )
+        .orderBy(asc(runnerEvents.seq));
+      const reports: DeliveredReport[] = deliveredRows.map((r) => {
+        const text = r.text ?? "";
+        // A full-size text with no length beside it was cut by an unknown amount.
+        const hidden = r.fullLength == null ? (text.length >= DELIVERED_TEXT_MAX ? Infinity : 0) : Math.max(0, r.fullLength - DELIVERED_TEXT_MAX);
+        return { text, hidden, at: r.at };
+      });
+      const requeued: string[] = [];
+      for (const w of steered) {
+        const read = takeDelivered(reports, steerText(w.reason, w.note), w.createdAt);
+        if (w.statusReason !== steeredReason) continue;
+        if (read) {
+          await settle(w.id, steeredReason, `read by run ${runId}`);
+          continue;
+        }
+        // A status check asks the live run it was steered into to post; once that run has ended the ask
+        // is moot, and queuing it again would start a whole new run just to say "still working".
+        if (w.reason === STATUS_REASON) {
+          await settle(w.id, steeredReason, `not queued again: run ${runId} it asked about has ended`);
+          continue;
+        }
+        const claimedReason = `requeued after run ${runId} ended without receiving it`;
+        if (!(await settle(w.id, steeredReason, claimedReason))) continue;
+        try {
+          requeued.push((await this.joinResume(runId, w)) ?? (await this.wake({
+            agentId: w.agentId,
+            ticketId: w.ticketId,
+            reason: w.reason,
+            note: w.note ?? undefined,
+            priority: w.priority,
+            causedByRunId: w.causedByRunId,
+            deployId: w.deployId,
+          })).id);
+        } catch (err) {
+          deps.log?.(`queuing a "${w.reason}" wake again after run ${runId} failed: ${(err as Error).message}`, w.companyId);
+          await settle(w.id, claimedReason, steeredReason);
+        }
+      }
+      return requeued;
+    },
+
+    /**
+     * BOS-4583: a cut-off run is already being resumed, so an unread note for the same ticket goes into that
+     * waiting resume instead of starting a second run beside it. A review request and an approved deploy need a run of
+     * their own, and a resume held for quiet hours would hold the note too. Null when no resume is waiting to start.
+     */
+    async joinResume(runId: string, w: typeof wakes.$inferSelect): Promise<string | null> {
+      if (w.deployId || w.reason === REVIEW_REASON) return null;
+      const [joined] = await db
+        .update(wakes)
+        .set({ note: sql`concat_ws(E'\n\n', ${wakes.note}, ${steerText(w.reason, w.note)}::text)`, priority: sql`greatest(${wakes.priority}, ${w.priority}::int)` })
+        .where(and(eq(wakes.resumeRunId, runId), eq(wakes.agentId, w.agentId), w.ticketId ? eq(wakes.ticketId, w.ticketId) : isNull(wakes.ticketId), eq(wakes.status, "queued"), isNull(wakes.runId)))
+        .returning({ id: wakes.id });
+      return joined?.id ?? null;
+    },
+
+    /**
+     * BOS-4583: the backstop for the run-ended step above: runs that ended in the last hour with a steered wake nobody
+     * settled (the step threw, or the server restarted before it ran). The hour keeps old history out of the queue.
+     */
+    async requeueLeftSteeredWakes(): Promise<number> {
+      const t = now().getTime();
+      const left = await db
+        .selectDistinct({ id: runs.id })
+        .from(wakes)
+        .innerJoin(runs, sql`${wakes.statusReason} = ${steeredInto("")}::text || ${runs.id}::text`)
+        .where(and(eq(wakes.status, "steered"), gt(runs.endedAt, new Date(t - STEER_SWEEP_BACK_MS)), lte(runs.endedAt, new Date(t - STEER_SWEEP_GRACE_MS))));
+      let n = 0;
+      for (const { id } of left) n += (await this.requeueUnreceivedSteeredWakes(id)).length;
+      return n;
     },
 
     /**
