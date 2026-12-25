@@ -20,6 +20,7 @@ type KindRow = {
   costMicros: number;
   looksLikeLookOnly: boolean;
   choiceProblem?: string | null;
+  choicePaused?: string | null;
 };
 type ModelChoice = { value: string };
 type FundingRow = { id: string; name: string; kind: string; provider: string; providerLabel: string };
@@ -193,6 +194,9 @@ function KindRowView({ company, row, pairs, onSaved }: { company: Company; row: 
           ))}
         </select>
         {problem && <p className="muted" style={{ fontSize: 13, margin: "4px 0 0" }}>Saved, not in use: {problem}.</p>}
+        {!problem && row.choicePaused && (
+          <p className="muted" style={{ fontSize: 13, margin: "4px 0 0" }}>{row.choicePaused.charAt(0).toUpperCase() + row.choicePaused.slice(1)}.</p>
+        )}
         {msg && <p role={msg.ok ? "status" : "alert"} className={msg.ok ? "muted" : "error"} style={{ fontSize: 13, margin: "4px 0 0" }}>{msg.text}</p>}
       </td>
     </tr>

@@ -62,8 +62,19 @@ const view = (stepped: boolean): WakeModelsView => ({
   ],
 });
 
-const pageHtml = (stepped: boolean) =>
-  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app"><main><section class="card" id="wake-models-h"><h2>A cheaper model for look-only wakes</h2>${renderToStaticMarkup(createElement(WakeModelsTable, { company, view: view(stepped) }))}</section></main></div></body></html>`;
+const pausedView = (): WakeModelsView => {
+  const base = view(true);
+  return {
+    ...base,
+    kinds: [
+      { ...base.kinds[0]!, choicePaused: "paused for Dev until 2026-12-26 14:30 UTC after the last stepped-down run on this model failed" },
+      ...base.kinds.slice(1),
+    ],
+  };
+};
+
+const pageHtml = (v: WakeModelsView) =>
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app"><main><section class="card" id="wake-models-h"><h2>A cheaper model for look-only wakes</h2>${renderToStaticMarkup(createElement(WakeModelsTable, { company, view: v }))}</section></main></div></body></html>`;
 
 const read = () => {
   const table = document.querySelector('[data-testid="wake-models-table"]')!;
@@ -98,6 +109,23 @@ describe("the wake model picker offers only payable models (BOS-3726)", () => {
     expect(html).toContain("saved, not in use: its funding source was removed");
   });
 
+  it("names which agents a cheap model is paused for and until when, without saying it is not in use", () => {
+    const base = view(true);
+    const paused: WakeModelsView = {
+      ...base,
+      kinds: [
+        {
+          ...base.kinds[0]!,
+          choicePaused: "paused for Dev until 2026-12-26 14:30 UTC after the last stepped-down run on this model failed",
+        },
+        ...base.kinds.slice(1),
+      ],
+    };
+    const html = renderToStaticMarkup(createElement(WakeModelsTable, { company, view: paused }));
+    expect(html).toContain("Paused for Dev until 2026-12-26 14:30 UTC after the last stepped-down run on this model failed.");
+    expect(html).not.toContain("Saved, not in use");
+  });
+
   it("does not offer a model on a funding source that can't pay for it", () => {
     const openai = { id: "s2", name: "OpenAI", kind: "api_payg", provider: "openai", providerLabel: "OpenAI" };
     const got = payableModels({
@@ -125,7 +153,7 @@ describe.skipIf(!browser)("the look-only wake model table renders at the owner's
       it(`${w.name} ${stepped ? "after: one kind stepped down to a cheaper model" : "before: every kind on the agent's own model"}`, async () => {
         const page = await browser!.newPage({ viewport: { width: w.width, height: w.height } });
         try {
-          await page.setContent(pageHtml(stepped), { waitUntil: "load" });
+          await page.setContent(pageHtml(view(stepped)), { waitUntil: "load" });
           const got = await page.evaluate(read);
           // Every wake kind gets its own model picker, and none runs off the side on either screen.
           expect(got.selectCount).toBe(5);
@@ -149,5 +177,23 @@ describe.skipIf(!browser)("the look-only wake model table renders at the owner's
         }
       });
     }
+    it(`${w.name} paused: a cheap model paused for one agent names it and when it is tried again`, async () => {
+      const page = await browser!.newPage({ viewport: { width: w.width, height: w.height } });
+      try {
+        await page.setContent(pageHtml(pausedView()), { waitUntil: "load" });
+        const got = await page.evaluate(read);
+        expect(got.selectCount).toBe(5);
+        expect(got.wrapperInsideCard).toBe(true);
+        expect(got.selectsInsideCard).toBe(true);
+        expect(got.pageOverflow).toBeLessThanOrEqual(0);
+        expect(got.firstValue).toBe("s1|haiku");
+        if (out) {
+          mkdirSync(out, { recursive: true });
+          await page.screenshot({ path: path.join(out, `bos-3726-${w.name}-paused.png`), fullPage: true });
+        }
+      } finally {
+        await page.close();
+      }
+    });
   }
 });

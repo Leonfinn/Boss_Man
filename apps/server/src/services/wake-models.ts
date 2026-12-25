@@ -6,8 +6,11 @@
 //   - the company set a model for this wake's reason,
 //   - the agent's harness can run it (a Claude Code agent can't run a DeepSeek model, and so on),
 //   - a funding source still exists that pays for the model, and
-//   - the last run on this ticket by this agent, if it was stepped down, did not do real work, did not end in an error,
-//     and has a reading (changedAnything null is treated as unknown, so the agent's own model is used).
+//   - the last run on this ticket by this agent, if it was stepped down, did not do real work, did not end in a model
+//     failure, and has a reading (changedAnything null is treated as unknown, so the agent's own model is used);
+//   - the agent's last stepped-down run on this model did not fail with a real model error in the pause window
+//     (passing and account errors do not count; a failure pauses the choice for a set time unless the choice was saved
+//     again after it).
 //
 // The scheduler then checks the step's own funding source against every account hold before the run starts; if that
 // account is held it falls back to the agent's own model and account (scheduler.ts chooseFunding()).
@@ -19,11 +22,15 @@ import { fitsFundingSources, harnessProviderProblem, modelFitProblem, modelProvi
 import type { Db } from "../db/client.js";
 import { fundingSources, settings } from "../db/schema.js";
 import { accountsFor, usedUpView } from "./account-used-up.js";
+import { classifyRunError } from "./run-error-retry.js";
 import { CHECK_MIN_RUNS, CHECK_SHARE, wakeSummary } from "./run-wakes.js";
 import { WAKE_CLASS } from "./wake-classes.js";
 
-/** A model chosen for one wake kind: what to run, who pays, and the provider, so the harness fit can be judged. */
-export type WakeModelChoice = { model: string; provider: string; fundingSourceId: string };
+/** BOS-3726 round 4: how long a non-passing, non-account model error pauses the choice for that agent. */
+export const STEP_MODEL_PAUSE_MS = 24 * 60 * 60 * 1000;
+
+/** A model chosen for one wake kind: what to run, who pays, the provider, and when the owner last saved it. */
+export type WakeModelChoice = { model: string; provider: string; fundingSourceId: string; savedAt?: string };
 
 /** The per-company map: wake kind (reason) → the model to run that kind on. An absent kind runs on the agent's own model. */
 export type WakeModelSetting = Record<string, WakeModelChoice>;
@@ -40,7 +47,7 @@ function parseSetting(value: unknown): WakeModelSetting {
     if (!WAKE_CLASS[kind]) continue;
     const c = choice as Partial<WakeModelChoice> | null;
     if (c && typeof c.model === "string" && c.model.trim() && typeof c.provider === "string" && typeof c.fundingSourceId === "string" && c.fundingSourceId.trim()) {
-      out[kind] = { model: c.model, provider: c.provider, fundingSourceId: c.fundingSourceId };
+      out[kind] = { model: c.model, provider: c.provider, fundingSourceId: c.fundingSourceId, ...(typeof c.savedAt === "string" ? { savedAt: c.savedAt } : {}) };
     }
   }
   return out;
@@ -108,13 +115,15 @@ export class WakeModelError extends Error {}
 /** Saves one wake kind's model (or clears it, when choice is null) for a company. Returns the new setting. */
 export async function writeWakeModelKind(db: Db, companyId: string, kind: string, choice: WakeModelChoice | null): Promise<WakeModelSetting> {
   if (!WAKE_CLASS[kind]) throw new WakeModelError(`There's no wake kind called ${kind}.`);
+  // Saving again stamps the choice, so a failure older than this save no longer pauses it and the next wake tries it.
+  const stored = choice ? { model: choice.model, provider: choice.provider, fundingSourceId: choice.fundingSourceId, savedAt: new Date().toISOString() } : null;
   // Merge the one kind into the stored map in the database, not read-modify-write in memory: two saves of different
   // kinds at once must not lose one another.
   const current = sql`(case when jsonb_typeof(${settings.value}) = 'object' then ${settings.value} else '{}'::jsonb end)`;
-  const value = choice ? sql`${current} || ${JSON.stringify({ [kind]: choice })}::jsonb` : sql`${current} - ${kind}`;
+  const value = stored ? sql`${current} || ${JSON.stringify({ [kind]: stored })}::jsonb` : sql`${current} - ${kind}`;
   await db
     .insert(settings)
-    .values({ key: keyOf(companyId), value: choice ? { [kind]: choice } : {} })
+    .values({ key: keyOf(companyId), value: stored ? { [kind]: stored } : {} })
     .onConflictDoUpdate({ target: settings.key, set: { value } });
   return readWakeModelSetting(db, companyId);
 }
@@ -124,19 +133,46 @@ type SourceInfo = { id: string; provider: string };
 /** One ended run's fields the step-back rules need. */
 export type WakeModelTicketRun = { steppedDown: boolean; changedAnything: boolean | null; outcome: string | null };
 
+/** One stepped-down run's ending, for the temporary model-failure pause. */
+export type StepModelRun = { outcome: string | null; endedAt: Date };
+
 /** Everything a pass needs to judge the wake model for its wakes, read once per pass (BOS-3726 round 3). */
 export type WakeModelPass = {
   settings: Map<string, WakeModelSetting>;
   sources: Map<string, SourceInfo>;
   /** Latest ended run by an agent on a ticket, keyed by `${agentId}|${ticketId}`. */
   lastOnTicket: Map<string, WakeModelTicketRun>;
-  /** Outcome of each agent's latest stepped-down run on a model, keyed by `${agentId}|${model}`. */
-  lastSteppedDown: Map<string, string | null>;
+  /** Each agent's latest stepped-down run on a model, keyed by `${agentId}|${model}`. */
+  lastSteppedDown: Map<string, StepModelRun>;
+  /** The pass's clock, so pause windows are judged once for every wake in the pass. */
+  now: Date;
 };
 
 const ticketRunKey = (agentId: string, ticketId: string) => `${agentId}|${ticketId}`;
 const modelRunKey = (agentId: string, model: string) => `${agentId}|${model}`;
 const rowsOf = <T>(r: unknown): T[] => (Array.isArray(r) ? (r as T[]) : ((r as { rows?: T[] }).rows ?? []));
+
+/** Only a real model error counts against a cheap model; errors that pass by themselves or account limits do not. */
+function countsAgainstModel(outcome: string | null | undefined): boolean {
+  if (!outcome || !/^error:/i.test(outcome)) return false;
+  return classifyRunError(outcome) === "other";
+}
+
+/** When a failed stepped-down run pauses the choice for its agent, or null when it does not. */
+function pauseUntil(run: StepModelRun, choice: WakeModelChoice): Date | null {
+  if (!countsAgainstModel(run.outcome)) return null;
+  const ended = run.endedAt.getTime();
+  if (!Number.isFinite(ended)) return null;
+  const saved = choice.savedAt ? Date.parse(choice.savedAt) : 0;
+  // Saving the choice again clears earlier failures so the next wake tries it straight away.
+  if (Number.isFinite(saved) && ended <= saved) return null;
+  return new Date(ended + STEP_MODEL_PAUSE_MS);
+}
+
+/** A time in UTC that reads the same everywhere in the panel ("2026-12-26 14:30 UTC"). */
+function utcTime(d: Date): string {
+  return `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
 
 /** The funding sources the saved choices name, in one read. */
 export async function loadWakeModelSources(db: Db, settings: Map<string, WakeModelSetting>): Promise<Map<string, SourceInfo>> {
@@ -153,7 +189,7 @@ export async function loadWakeModelRunState(
   agentModels: Array<{ agentId: string; model: string }>,
 ): Promise<Pick<WakeModelPass, "lastOnTicket" | "lastSteppedDown">> {
   const lastOnTicket = new Map<string, WakeModelTicketRun>(); // not state: local to this call
-  const lastSteppedDown = new Map<string, string | null>(); // not state: local to this call
+  const lastSteppedDown = new Map<string, StepModelRun>(); // not state: local to this call
   const tickets = [...new Map(ticketPairs.map((p) => [ticketRunKey(p.agentId, p.ticketId), p])).values()];
   if (tickets.length) {
     const rows = rowsOf<{ agentId: string; ticketId: string; steppedDown: boolean; changedAnything: boolean | null; outcome: string | null }>(
@@ -170,16 +206,16 @@ export async function loadWakeModelRunState(
   }
   const models = [...new Map(agentModels.map((p) => [modelRunKey(p.agentId, p.model), p])).values()];
   if (models.length) {
-    const rows = rowsOf<{ agentId: string; model: string; outcome: string | null }>(
+    const rows = rowsOf<{ agentId: string; model: string; outcome: string | null; endedAt: Date | string }>(
       await db.execute(sql`
-        select distinct on (agent_id, model) agent_id as "agentId", model, outcome
+        select distinct on (agent_id, step_model) agent_id as "agentId", step_model as "model", outcome, ended_at as "endedAt"
         from runs
-        where stepped_down = true and ended_at is not null
-          and (agent_id, model) in (${sql.join(models.map((p) => sql`(${p.agentId}::uuid, ${p.model})`), sql`, `)})
-        order by agent_id, model, ended_at desc
+        where stepped_down = true and ended_at is not null and step_model is not null
+          and (agent_id, step_model) in (${sql.join(models.map((p) => sql`(${p.agentId}::uuid, ${p.model})`), sql`, `)})
+        order by agent_id, step_model, ended_at desc
       `),
     );
-    for (const r of rows) lastSteppedDown.set(modelRunKey(r.agentId, r.model), r.outcome);
+    for (const r of rows) lastSteppedDown.set(modelRunKey(r.agentId, r.model), { outcome: r.outcome, endedAt: new Date(r.endedAt) });
   }
   return { lastOnTicket, lastSteppedDown };
 }
@@ -196,8 +232,8 @@ export function wakeModelApplies(agentKind: string, choice: WakeModelChoice, sou
 /**
  * The model to queue this wake's run on, or null for the agent's own model (the default), from a pass's preloaded
  * context. A choice is refused when the harness or source doesn't fit, when the agent's last stepped-down run on this
- * model failed (any wake, ticket or not, so a failing model stops being used), or when its last stepped-down run on
- * this ticket did real work, ended in error, or has no reading yet.
+ * model failed with a real model error inside the pause window (any wake, ticket or not), or when its last
+ * stepped-down run on this ticket did real work, ended in a real model error, or has no reading yet.
  */
 export function wakeModelChoiceFor(
   pass: WakeModelPass,
@@ -207,30 +243,12 @@ export function wakeModelChoiceFor(
   const chosen = pass.settings.get(agent.companyId)?.[wake.reason];
   if (!chosen || !wakeModelApplies(agent.agentKind, chosen, pass.sources)) return null;
   const failed = pass.lastSteppedDown.get(modelRunKey(agent.id, chosen.model));
-  if (failed !== undefined && /^error:/i.test(failed ?? "")) return null;
+  if (failed && (pauseUntil(failed, chosen)?.getTime() ?? 0) > pass.now.getTime()) return null;
   if (wake.ticketId) {
     const last = pass.lastOnTicket.get(ticketRunKey(agent.id, wake.ticketId));
-    if (last?.steppedDown && (last.changedAnything !== false || /^error:/i.test(last.outcome ?? ""))) return null;
+    if (last?.steppedDown && (last.changedAnything !== false || countsAgainstModel(last.outcome))) return null;
   }
   return chosen;
-}
-
-/**
- * The model to queue this wake's run on, or null for the agent's own model (the default). See the file header for the
- * conditions. The scheduler uses the batched pass loaders above; this single-wake form keeps the same rule for other
- * callers.
- */
-export async function wakeModelFor(
-  db: Db,
-  wake: { reason: string; ticketId: string | null },
-  agent: { id: string; companyId: string; agentKind: string },
-): Promise<WakeModelChoice | null> {
-  const settings = await readWakeModelSettings(db, [agent.companyId]);
-  const sources = await loadWakeModelSources(db, settings);
-  const chosen = settings.get(agent.companyId)?.[wake.reason];
-  if (!chosen || !wakeModelApplies(agent.agentKind, chosen, sources)) return null;
-  const runState = await loadWakeModelRunState(db, wake.ticketId ? [{ agentId: agent.id, ticketId: wake.ticketId }] : [], [{ agentId: agent.id, model: chosen.model }]);
-  return wakeModelChoiceFor({ settings, sources, ...runState }, wake, agent);
 }
 
 /** One wake kind's row in the setting: what the owner sees, and what the look-only record (BOS-3705/BOS-3441) says. */
@@ -250,33 +268,47 @@ export type WakeKindRow = {
   looksLikeLookOnly: boolean;
   /** Why a saved choice is not in use right now (source removed, wrong harness, used up), or null when it applies. */
   choiceProblem: string | null;
+  /** Which agents the choice is temporarily paused for after a model error, and until when; null when none. */
+  choicePaused?: string | null;
 };
 
-/** Why a saved choice would not be applied by the scheduler now, in plain words, or null when it still applies. */
-async function choiceProblemFor(db: Db, companyId: string, choice: WakeModelChoice, harnesses: string[], now: Date): Promise<string | null> {
+/** Why a saved choice would not be applied, and which agents it is paused for, in plain words. */
+async function choiceStatusFor(
+  db: Db,
+  companyId: string,
+  choice: WakeModelChoice,
+  harnesses: string[],
+  now: Date,
+): Promise<{ choiceProblem: string | null; choicePaused: string | null }> {
   const owner = modelProvider(choice.model);
-  if (owner && owner !== choice.provider) return "its provider does not serve this model";
+  if (owner && owner !== choice.provider) return { choiceProblem: "its provider does not serve this model", choicePaused: null };
   const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, choice.fundingSourceId));
-  if (!source) return "its funding source was removed";
-  if (source.provider !== choice.provider) return "its funding source no longer matches this model's provider";
+  if (!source) return { choiceProblem: "its funding source was removed", choicePaused: null };
+  if (source.provider !== choice.provider) return { choiceProblem: "its funding source no longer matches this model's provider", choicePaused: null };
   const kinds = harnesses.length ? harnesses : ["claude", "codex", "opencode"];
-  if (!kinds.some((h) => harnessProviderProblem(h, choice.provider) === null && modelFitProblem(h, choice.provider, choice.model) === null)) return "no agent's harness in this company can run it";
+  if (!kinds.some((h) => harnessProviderProblem(h, choice.provider) === null && modelFitProblem(h, choice.provider, choice.model) === null)) return { choiceProblem: "no agent's harness in this company can run it", choicePaused: null };
   const accounts = await accountsFor(db, source);
-  if (accounts.length && accounts.every((a) => usedUpView(a, now).state === "held")) return `its funding source (${source.name}) is used up`;
-  // A choice whose last stepped-down run by an agent failed is no longer used for that agent (wakeModelChoiceFor), so
-  // the owner sees it is saved but not in use rather than waiting for a failure they can't see.
-  const failed = rowsOf<{ outcome: string | null }>(
+  if (accounts.length && accounts.every((a) => usedUpView(a, now).state === "held")) return { choiceProblem: `its funding source (${source.name}) is used up`, choicePaused: null };
+  // A model error pauses the choice for that agent only, for a set time (wakeModelChoiceFor). Name the agents and
+  // when each is tried again, so the panel is true when other agents still use the choice.
+  const latest = rowsOf<{ name: string; outcome: string | null; endedAt: Date | string }>(
     await db.execute(sql`
-      select distinct on (r.agent_id) r.outcome
+      select distinct on (r.agent_id) a.name as name, r.outcome, r.ended_at as "endedAt"
       from runs r
       join agents a on a.id = r.agent_id
-      where r.company_id = ${companyId}::uuid and r.model = ${choice.model}
+      where r.company_id = ${companyId}::uuid and r.step_model = ${choice.model}
         and r.stepped_down = true and r.ended_at is not null and a.retired_at is null
       order by r.agent_id, r.ended_at desc
     `),
   );
-  if (failed.some((r) => /^error:/i.test(r.outcome ?? ""))) return "the last stepped-down run on this model failed";
-  return null;
+  const paused = latest
+    .map((r) => ({ name: r.name, until: pauseUntil({ outcome: r.outcome, endedAt: new Date(r.endedAt) }, choice) }))
+    .filter((p): p is { name: string; until: Date } => !!p.until && p.until.getTime() > now.getTime())
+    .sort((a, b) => a.name.localeCompare(b.name));
+  if (!paused.length) return { choiceProblem: null, choicePaused: null };
+  const who = paused.length === 1 ? `for ${paused[0]!.name}` : `for ${paused.length} agents (${paused.map((p) => `${p.name} until ${utcTime(p.until)}`).join("; ")})`;
+  const until = paused.length === 1 ? ` until ${utcTime(paused[0]!.until)}` : "";
+  return { choiceProblem: null, choicePaused: `paused ${who}${until} after the last stepped-down run on this model failed` };
 }
 
 /**
@@ -302,6 +334,7 @@ export async function wakeModelOverview(db: Db, companyId: string, from: Date, t
       const a = agg.get(reason);
       const share = a && a.read > 0 ? Math.round((a.lookOnly / a.read) * 1000) / 1000 : null;
       const choice = setting[reason] ?? null;
+      const status = choice ? await choiceStatusFor(db, companyId, choice, harnesses, to) : { choiceProblem: null, choicePaused: null };
       return {
         reason,
         choice,
@@ -310,7 +343,8 @@ export async function wakeModelOverview(db: Db, companyId: string, from: Date, t
         lookOnlyShare: share,
         costMicros: a?.costMicros ?? 0,
         looksLikeLookOnly: !!a && a.read >= CHECK_MIN_RUNS && share !== null && share >= CHECK_SHARE,
-        choiceProblem: choice ? await choiceProblemFor(db, companyId, choice, harnesses, to) : null,
+        choiceProblem: status.choiceProblem,
+        choicePaused: status.choicePaused,
       };
     }),
   );

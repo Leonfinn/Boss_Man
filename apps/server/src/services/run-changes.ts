@@ -13,10 +13,17 @@ import { activity, checkJobs, decisions, nudges, ownerChatMessages, projects, re
 
 /** BOS-3726: the branch head at launch was unreadable, so a commit during the run cannot be judged (next run uses own model). */
 export const START_HEAD_UNKNOWN = "?";
-/** BOS-3726: the branch had no head at launch (absent branch): any head at run end is new work. */
+/** BOS-3726: the ticket had no branch at launch (the runner says so, or it returned no head): an end head at the ticket's
+ * base commit is no commit, and a different head is new work. */
 export const START_HEAD_ABSENT = "";
 /** BOS-3726: no commit is possible for this run (no repo, or a chat/reply/watch run), so it is read as look-only. */
 export const START_HEAD_NONE = "-";
+
+/** Whether a branch-head read failed because the ticket has no branch on the runner yet, not because of another error. */
+export function isNoBranchHeadError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : typeof err === "string" ? err : ((err as { message?: unknown } | null)?.message ?? "");
+  return typeof message === "string" && /no workspace or branch/i.test(message);
+}
 
 /** What a run did, named by the kind of record that shows it. "note" is a ticket reply or a chat answer: it only looked. */
 export type RunChange =
@@ -69,7 +76,7 @@ export async function runChange(db: Db, runId: string, branchHead?: (ticketId: s
   let headUnknown = false;
   if (run.steppedDown && run.ticketId && branchHead) {
     const [ticket] = await db
-      .select({ progressHead: tickets.progressHead, repoUrl: projects.repoUrl })
+      .select({ progressHead: tickets.progressHead, baseCommit: tickets.baseCommit, repoUrl: projects.repoUrl })
       .from(tickets)
       .innerJoin(projects, eq(projects.id, tickets.projectId))
       .where(eq(tickets.id, run.ticketId));
@@ -77,9 +84,30 @@ export async function runChange(db: Db, runId: string, branchHead?: (ticketId: s
       if (run.startHead === null || run.startHead === START_HEAD_UNKNOWN) {
         headUnknown = true;
       } else {
-        const head = await branchHead(run.ticketId).catch(() => null);
-        if (head === null && run.startHead !== START_HEAD_ABSENT) headUnknown = true;
-        else if (head !== null && head !== run.startHead) {
+        let head: string | null = null;
+        let readable = true;
+        try {
+          head = await branchHead(run.ticketId);
+        } catch (err) {
+          // "No workspace or branch" at run end means the run created no branch: look-only. Any other read error leaves
+          // the reading unknown so the next run safely uses the agent's own model.
+          if (!isNoBranchHeadError(err)) readable = false;
+        }
+        if (!readable) headUnknown = true;
+        else if (run.startHead === START_HEAD_ABSENT) {
+          // No branch at launch: a branch now sitting at the ticket's base commit is no commit, and a missing head is
+          // still no branch. Without a recorded base commit the head cannot be judged, so leave it unknown.
+          if (head !== null) {
+            if (!ticket.baseCommit) headUnknown = true;
+            else if (head !== ticket.baseCommit) {
+              const at = run.endedAt ?? new Date();
+              await db.update(tickets).set({ progressHead: head, progressAt: at }).where(eq(tickets.id, run.ticketId));
+              commitSeen = true;
+            }
+          }
+        } else if (head === null) {
+          headUnknown = true;
+        } else if (head !== run.startHead) {
           const at = run.endedAt ?? new Date();
           await db.update(tickets).set({ progressHead: head, progressAt: at }).where(eq(tickets.id, run.ticketId));
           commitSeen = true;

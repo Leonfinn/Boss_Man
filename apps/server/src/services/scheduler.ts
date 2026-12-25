@@ -57,7 +57,7 @@ import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefa
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { loadWakeModelRunState, loadWakeModelSources, readWakeModelSettings, wakeModelApplies, wakeModelChoiceFor, type WakeModelChoice, type WakeModelPass } from "./wake-models.js";
-import { START_HEAD_ABSENT, START_HEAD_NONE, START_HEAD_UNKNOWN } from "./run-changes.js";
+import { isNoBranchHeadError, START_HEAD_ABSENT, START_HEAD_NONE, START_HEAD_UNKNOWN } from "./run-changes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
 export { WAKE_CLASS, wakeClass, type WakeClass, type WakeOutcome } from "./wake-classes.js";
@@ -1474,7 +1474,30 @@ export function schedulerService(
     if (step && runTicketId) {
       if (!ticket?.repoUrl || chat || reply || w.reason === WATCH_REASON) startHead = START_HEAD_NONE;
       else if (!deps.branchHead) startHead = START_HEAD_UNKNOWN;
-      else startHead = await deps.branchHead(runTicketId).then((h) => h ?? START_HEAD_ABSENT).catch(() => START_HEAD_UNKNOWN);
+      else {
+        // The real runner answers a ticket with no branch yet with an error, which means absent (not unreadable). A slow
+        // runner is waited on briefly, then left unknown so other starts in the pass aren't held up.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const read = deps.branchHead(runTicketId).then(
+            (h) => h ?? START_HEAD_ABSENT,
+            (err) => {
+              throw err;
+            },
+          );
+          startHead = await Promise.race([
+            read,
+            new Promise<string>((resolve) => {
+              timer = setTimeout(() => resolve(START_HEAD_UNKNOWN), 2500);
+              timer.unref?.();
+            }),
+          ]);
+        } catch (err) {
+          startHead = isNoBranchHeadError(err) ? START_HEAD_ABSENT : START_HEAD_UNKNOWN;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
     }
     const wakePrompt = chat ? await chat.prompt(w.companyId, w.agentId) : await prompt(workTicketId === w.ticketId || reply ? w : { ...w, ticketId: null }, agent, company.name, briefAt, notStarted);
     // A CEO's run belongs to its current chapter (CEO continuity); a reply run is outside it, as the long run holds the chapter.
@@ -1490,7 +1513,7 @@ export function schedulerService(
     // What the run may have, decided here once. It is written on the run (toolServersGiven) as well as used below for what is sent, so the server
     // answers the runner's secrets fetch from this record and never works it out again from the agent's role, duty or the run's purpose (BOS-4547).
     const caps = runCapabilities(agent, !!chat);
-    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: runSource, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: runModel, steppedDown: !!step, startHead, startedAt: now() });
+    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: runSource, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: runModel, steppedDown: !!step, stepModel: step ? step.model : null, startHead, startedAt: now() });
     if (chat) await chat.claim(w.companyId, w.agentId, runId);
     // BOS-1082: a run with no ticket checkout (no ticket, a watch or a reply) is told so, so it doesn't take its folder for a lost checkout.
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
@@ -2625,7 +2648,7 @@ export function schedulerService(
         stepCandidates.flatMap((c) => (c.ticketId ? [{ agentId: c.agent.id, ticketId: c.ticketId }] : [])),
         stepCandidates.map((c) => ({ agentId: c.agent.id, model: c.choice.model })),
       );
-      const wakePass: WakeModelPass = { settings: wakeSettings, sources: wakeSources, ...wakeRunState };
+      const wakePass: WakeModelPass = { settings: wakeSettings, sources: wakeSources, ...wakeRunState, now: t };
       const stepByWake = new Map<string, WakeModelChoice>();
       for (const c of stepCandidates) {
         const chosen = wakeModelChoiceFor(wakePass, { reason: c.reason, ticketId: c.ticketId }, c.agent);

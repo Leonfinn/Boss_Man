@@ -14,8 +14,10 @@ import type { RunnerCommand } from "@boss-man/shared";
 let ctx: Awaited<ReturnType<typeof setup>>;
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 const apps = appCache<Awaited<ReturnType<typeof buildApp>>>();
-// The branch head each ticket's branch reports during a test (read when a stepped-down run ends, BOS-3726).
+// The branch head each ticket's branch reports during a test (read when a stepped-down run starts and ends, BOS-3726).
 const ticketHeads = new Map<string, string>();
+// Errors the next branch-head reads should throw, in order, to imitate the real runner (no branch yet, read failure).
+const ticketHeadFailures = new Map<string, string[]>();
 beforeAll(async () => {
   shared = await sharedDatabase();
 });
@@ -28,8 +30,13 @@ afterAll(async () => {
 async function setup() {
   await shared.reset();
   ticketHeads.clear();
+  ticketHeadFailures.clear();
   const { db } = shared;
-  const built = await apps.get("wake-models", () => buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", branchHead: async (ticketId) => ticketHeads.get(ticketId) ?? null }));
+  const built = await apps.get("wake-models", () => buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", branchHead: async (ticketId) => {
+    const queued = ticketHeadFailures.get(ticketId);
+    if (queued?.length) throw new Error(queued.shift()!);
+    return ticketHeads.get(ticketId) ?? null;
+  } }));
   const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "Wake Co" })).json() as { company: { id: string } };
@@ -53,11 +60,16 @@ async function setup() {
   const endRun = (runId: string) => ingestEnd(runId);
   const endRunError = (runId: string, error: string) => ingestEnd(runId, { error });
   const setHead = (ticketId: string, head: string) => ticketHeads.set(ticketId, head);
+  const failNextHead = (ticketId: string, message: string) => {
+    const queued = ticketHeadFailures.get(ticketId) ?? [];
+    queued.push(message);
+    ticketHeadFailures.set(ticketId, queued);
+  };
   const tick = async () => {
     await built.scheduler.slow();
     return built.scheduler.tick();
   };
-  return { ...built, db, release, cookie, req, company, project, worker: worker!, source: source!, commands, endRun, endRunError, setHead, tick };
+  return { ...built, db, release, cookie, req, company, project, worker: worker!, source: source!, commands, endRun, endRunError, setHead, failNextHead, tick };
 }
 
 /** A ready ticket assigned to the worker (or the given agent), with any wake its creation made cleared, so only the wake a test gives is queued. */
@@ -110,6 +122,8 @@ describe("a model per wake kind (BOS-3726)", () => {
     ctx = await setup();
     await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "check due", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
     const t = await readyTicket(ctx);
+    // The branch is created from the ticket's base commit; the run commits past it.
+    await ctx.db.update(tickets).set({ baseCommit: "base000" }).where(eq(tickets.id, t.id));
     // First stepped-down run.
     await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
     await ctx.tick();
@@ -259,6 +273,7 @@ describe("the cheaper model follows the account holds (BOS-3726 round 2)", () =>
     ctx = await setup();
     await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "check due", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
     const t = await readyTicket(ctx);
+    await ctx.db.update(tickets).set({ baseCommit: "base000" }).where(eq(tickets.id, t.id));
     const note = `Please look at "Look at this" (ticket ${t.id})`;
     await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "check due", note });
     await ctx.tick();
@@ -408,12 +423,13 @@ describe("review round 3 fixes (BOS-3726)", () => {
     expect(chapters).toHaveLength(1);
   });
 
-  it("a failing cheap model stops being used on wakes with no ticket and shows as saved, not in use", async () => {
+  it("a failing cheap model stops being used on wakes with no ticket and the panel names the paused agent and time", async () => {
     ctx = await setup();
     await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
     await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this" });
     expect(await ctx.tick()).toMatchObject({ launched: 1 });
     expect(ctx.commands[0]).toMatchObject({ model: "haiku" });
+    expect((await ctx.db.select().from(runs).where(eq(runs.id, ctx.commands[0]!.runId)))[0]).toMatchObject({ stepModel: "haiku" });
     await ctx.endRunError(ctx.commands[0]!.runId, "There's an issue with the selected model (haiku). It may not exist or you may not have access to it.");
     for (let i = 1; i <= 2; i++) {
       ctx.commands.length = 0;
@@ -423,8 +439,12 @@ describe("review round 3 fixes (BOS-3726)", () => {
       expect(mine, `nudge ${i} started on the agent's own model`).toMatchObject({ model: "sonnet" });
       await ctx.endRun(mine!.runId);
     }
-    const view = (await ctx.req("GET", `/api/companies/${ctx.company.id}/wake-models`)).json() as { kinds: Array<{ reason: string; choiceProblem: string | null }> };
-    expect(view.kinds.find((k) => k.reason === "nudge")?.choiceProblem).toMatch(/last stepped-down run on this model failed/);
+    const view = (await ctx.req("GET", `/api/companies/${ctx.company.id}/wake-models`)).json() as { kinds: Array<{ reason: string; choiceProblem: string | null; choicePaused?: string | null }> };
+    const row = view.kinds.find((k) => k.reason === "nudge")!;
+    expect(row.choiceProblem).toBeNull();
+    expect(row.choicePaused).toMatch(/last stepped-down run on this model failed/);
+    expect(row.choicePaused).toContain("Dev");
+    expect(row.choicePaused).toContain("UTC");
   });
 
   it("Run now does not start a stepped-down run on the step's used-up account while the agent's own has room", async () => {
@@ -436,5 +456,172 @@ describe("review round 3 fixes (BOS-3726)", () => {
     await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "woken by owner", priority: 5, note: "Run this now." });
     expect(await ctx.tick()).toMatchObject({ launched: 1 });
     expect(ctx.commands[0]).toMatchObject({ model: "sonnet", fundingSourceId: ctx.source.id });
+  });
+});
+
+describe("review round 4 fixes (BOS-3726)", () => {
+  const commandFor = (c: NonNullable<typeof ctx>, agentId: string) => c.commands.find((cmd) => cmd.agentId === agentId);
+
+  it("a passing error does not pause the cheap model", async () => {
+    ctx = await setup();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    await ctx.endRunError(commandFor(ctx, ctx.worker.id)!.runId, "API Error: 529 overloaded_error");
+    await ctx.db.delete(wakes);
+    ctx.commands.length = 0;
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this again" });
+    await ctx.tick();
+    expect(commandFor(ctx, ctx.worker.id)).toMatchObject({ model: "haiku" });
+  });
+
+  it("an account limit error does not pause the cheap model", async () => {
+    ctx = await setup();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    const runId = commandFor(ctx, ctx.worker.id)!.runId;
+    // Record the account error directly so the account itself is not marked used up by the end event.
+    await ctx.db.update(runs).set({ endedAt: new Date(), outcome: "error: You've hit your weekly limit. Your limit will reset later.", changedAnything: false }).where(eq(runs.id, runId));
+    await ctx.db.delete(wakes);
+    ctx.commands.length = 0;
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this again" });
+    await ctx.tick();
+    expect(commandFor(ctx, ctx.worker.id)).toMatchObject({ model: "haiku" });
+  });
+
+  it("a real model error pauses the choice only for the pause window, then one run tries it again", async () => {
+    ctx = await setup();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    const failedRunId = commandFor(ctx, ctx.worker.id)!.runId;
+    await ctx.endRunError(failedRunId, "There's an issue with the selected model (haiku). It may not exist or you may not have access to it.");
+    await ctx.db.delete(wakes);
+    ctx.commands.length = 0;
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "during the pause" });
+    await ctx.tick();
+    const during = commandFor(ctx, ctx.worker.id);
+    expect(during).toMatchObject({ model: "sonnet" });
+    await ctx.endRun(during!.runId);
+    // Age the failed cheap run past the pause window: the next wake tries the cheap model again.
+    await ctx.db.update(runs).set({ endedAt: new Date(Date.now() - 25 * 3_600_000) }).where(eq(runs.id, failedRunId));
+    await ctx.db.delete(wakes);
+    ctx.commands.length = 0;
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "after the pause" });
+    await ctx.tick();
+    expect(commandFor(ctx, ctx.worker.id)).toMatchObject({ model: "haiku" });
+  });
+
+  it("saving the choice again tries it straight away", async () => {
+    ctx = await setup();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    await ctx.endRunError(commandFor(ctx, ctx.worker.id)!.runId, "There's an issue with the selected model (haiku). It may not exist or you may not have access to it.");
+    ctx.commands.length = 0;
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    await ctx.db.delete(wakes);
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "after saving again" });
+    await ctx.tick();
+    expect(commandFor(ctx, ctx.worker.id)).toMatchObject({ model: "haiku" });
+  });
+
+  it("a rewritten run model still matches the saved step model for the failure pause", async () => {
+    ctx = await setup();
+    const [synth] = await ctx.db.insert(fundingSources).values({ name: "Synthetic plan", kind: "subscription", provider: "synthetic" }).returning();
+    const [open] = await ctx.db.insert(agents).values({ companyId: ctx.company.id, name: "Flex", role: "worker", agentKind: "opencode", model: "synthetic/infinite:small:vision", fundingSourceId: synth!.id }).returning();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "synthetic/cheap", provider: "synthetic", fundingSourceId: synth!.id } });
+    await ctx.scheduler.wake({ agentId: open!.id, ticketId: null, reason: "nudge", note: "look at this" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    const first = commandFor(ctx, open!.id)!;
+    const runId = first.runId;
+    expect(first).toMatchObject({ model: "synthetic/cheap" });
+    // The runner reports the launched model it rewrote (OpenCode Infinite ids change), overwriting runs.model.
+    await ctx.db.update(runs).set({ model: "hf/infinite:cheap" }).where(eq(runs.id, runId));
+    await ctx.endRunError(runId, "There's an issue with the selected model (hf/infinite:cheap). It may not exist or you may not have access to it.");
+    await ctx.db.delete(wakes);
+    ctx.commands.length = 0;
+    await ctx.scheduler.wake({ agentId: open!.id, ticketId: null, reason: "nudge", note: "after the error" });
+    await ctx.tick();
+    expect(commandFor(ctx, open!.id)).toMatchObject({ model: "synthetic/infinite:small:vision" });
+    const view = (await ctx.req("GET", `/api/companies/${ctx.company.id}/wake-models`)).json() as { kinds: Array<{ reason: string; choicePaused?: string | null }> };
+    expect(view.kinds.find((k) => k.reason === "nudge")?.choicePaused).toContain("Flex");
+  });
+
+  it("pausing the choice for one agent leaves other agents using it and names only the paused agent", async () => {
+    ctx = await setup();
+    const [other] = await ctx.db.insert(agents).values({ companyId: ctx.company.id, name: "Zed", role: "worker", agentKind: "claude", model: "sonnet", fundingSourceId: ctx.source.id }).returning();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    await ctx.endRunError(commandFor(ctx, ctx.worker.id)!.runId, "There's an issue with the selected model (haiku). It may not exist or you may not have access to it.");
+    await ctx.db.delete(wakes);
+    ctx.commands.length = 0;
+    await ctx.scheduler.wake({ agentId: other!.id, ticketId: null, reason: "nudge", note: "look at this" });
+    await ctx.tick();
+    expect(commandFor(ctx, other!.id)).toMatchObject({ agentId: other!.id, model: "haiku" });
+    const view = (await ctx.req("GET", `/api/companies/${ctx.company.id}/wake-models`)).json() as { kinds: Array<{ reason: string; choiceProblem: string | null; choicePaused?: string | null }> };
+    const row = view.kinds.find((k) => k.reason === "nudge")!;
+    expect(row.choiceProblem).toBeNull();
+    expect(row.choicePaused).toContain("Dev");
+    expect(row.choicePaused).not.toContain("Zed");
+  });
+
+  it("a run launched before the branch exists is look-only when the branch ends at the base commit", async () => {
+    ctx = await setup();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "check due", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    const t = await readyTicket(ctx);
+    await ctx.db.update(tickets).set({ baseCommit: "base000" }).where(eq(tickets.id, t.id));
+    ctx.setHead(t.id, "base000");
+    // The real runner throws when the ticket has no branch yet; the branch is created from baseCommit by the run.
+    ctx.failNextHead(t.id, "That ticket has no workspace or branch on this runner.");
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    const runId = ctx.commands[0]!.runId;
+    expect(ctx.commands[0]).toMatchObject({ model: "haiku" });
+    expect((await ctx.db.select().from(runs).where(eq(runs.id, runId)))[0]).toMatchObject({ steppedDown: true, startHead: "" });
+    await ctx.endRun(runId);
+    const [ended] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
+    expect(ended).toMatchObject({ steppedDown: true, changedAnything: false, changeKind: null });
+    expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]?.progressAt).toBeNull();
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[1]).toMatchObject({ model: "haiku" });
+  });
+
+  it("a run launched before the branch exists is a commit when the branch ends away from the base commit", async () => {
+    ctx = await setup();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "check due", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    const t = await readyTicket(ctx);
+    await ctx.db.update(tickets).set({ baseCommit: "base000" }).where(eq(tickets.id, t.id));
+    ctx.setHead(t.id, "new333");
+    ctx.failNextHead(t.id, "That ticket has no workspace or branch on this runner.");
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    const runId = ctx.commands[0]!.runId;
+    await ctx.endRun(runId);
+    const [ended] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
+    expect(ended).toMatchObject({ steppedDown: true, changedAnything: true, changeKind: "commit" });
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[1]).toMatchObject({ model: "sonnet" });
+  });
+
+  it("a branch-head read error other than no-branch leaves the stepped-down run unread and the next run on the agent's own model", async () => {
+    ctx = await setup();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "check due", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    const t = await readyTicket(ctx);
+    ctx.failNextHead(t.id, "The runner connection closed before the branch head came back.");
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    const runId = ctx.commands[0]!.runId;
+    expect((await ctx.db.select().from(runs).where(eq(runs.id, runId)))[0]).toMatchObject({ steppedDown: true, startHead: "?" });
+    await ctx.endRun(runId);
+    const [ended] = await ctx.db.select().from(runs).where(eq(runs.id, runId));
+    expect(ended).toMatchObject({ steppedDown: true, changedAnything: null, changeKind: null });
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[1]).toMatchObject({ model: "sonnet" });
   });
 });

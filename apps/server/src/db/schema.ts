@@ -990,9 +990,14 @@ export const runs = pgTable("runs", {
    */
   steppedDown: boolean("stepped_down").notNull().default(false),
   /**
+   * BOS-3726 round 4: the chosen step model this run was launched on. `model` is overwritten by the runner's report (for
+   * example OpenCode Infinite ids are rewritten), so failure pauses match this column to the saved choice's model.
+   */
+  stepModel: text("step_model"),
+  /**
    * BOS-3726 round 3: the ticket branch head when this stepped-down run was launched, so a commit is credited only when
-   * it moved during the run. Null when not recorded (ordinary runs); "?" when the head was unreadable; "" when the branch
-   * had no head yet; "-" when no commit was possible (no repo, or a chat, reply-lane or watch run).
+   * it moved during the run. Null when not recorded (ordinary runs); "?" when the head was unreadable; "" when the ticket
+   * had no branch yet (or the runner said so); "-" when no commit was possible (no repo, or a chat, reply-lane or watch run).
    */
   startHead: text("start_head"),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
