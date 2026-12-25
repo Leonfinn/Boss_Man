@@ -265,6 +265,64 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
     return { actions, approve };
   }
 
+  /**
+   * BOS-3724: sends a row's push to the phone, replacing any earlier notice for the same row (sequenceId = row id).
+   * False when the card settled or left the owner's tier before the send, so nothing goes out.
+   */
+  async function deliverPush(s: NotifySettings, row: typeof notifications.$inferSelect, opts: { urgent: boolean; level: NotifyLevel; pushReason: string }): Promise<boolean> {
+    if (!s.ntfy) return true;
+    // BOS-1097: re-read the card just before sending. One answered, withdrawn or no longer the owner's
+    // (back with the CEO) while we were busy sends nothing.
+    if (row.decisionId && !(await stillOwnersOpenCard(row.decisionId))) {
+      deps.log?.(`phone push skipped: card ${row.decisionId} is settled or no longer the owner's`);
+      return false;
+    }
+    const { actions, approve } = row.decisionId ? await decisionButtons(s, row.decisionId, row.link) : { actions: [], approve: null };
+    try {
+      await push(s, { title: row.title, body: row.body, link: row.link, level: opts.level, urgent: opts.urgent, actions, sequenceId: row.id, ...(approve ? { body: approve.message, plain: true } : {}) });
+      const at = now();
+      await db.update(notifications).set({ pushedAt: at, pushAttemptedAt: at, pushReason: opts.pushReason, pushError: null, pushClearedAt: null, pushClearNote: null }).where(eq(notifications.id, row.id));
+      return true;
+    } catch (err) {
+      const msg = (err as Error).message;
+      // A link the phone never received must not stay live.
+      await approve?.revoke().catch(() => undefined);
+      deps.log?.(`phone push failed: ${msg}`);
+      await db.update(notifications).set({ pushAttemptedAt: now(), pushError: msg.slice(0, 500) }).where(eq(notifications.id, row.id));
+      return true;
+    }
+  }
+
+  /** The row syncDecisions raises for a card, by the same level, urgency and push rules (shared with holdUpCard). */
+  function cardInput(d: typeof decisions.$inferSelect, company: string): NotifyInput {
+    const options = d.options as string[];
+    // BOS-3865: the report card now offers "Got it" and "Ask a question". It is still an info-only card (nothing to
+    // do), so it stays a quiet "flag" (browser only) and never pushes to the phone like a card that needs an answer.
+    const alertOnly = (options.length === 1 && options[0] === "Got it") || (options.length === 2 && options[0] === "Got it" && options[1] === ASK_A_QUESTION);
+    // A deploy card carrying the fix for a live problem (BOS-639) is paged, once per fix: a later card for
+    // the same fix (main moved on) is a plain ask. Quiet hours still lower it, in notify, as for any page.
+    const c = d.context as DecisionContext;
+    const urgentFix = (c.type === "self_deploy" || c.type === "deploy") && d.tier !== "ceo" ? c.urgent : undefined;
+    const level: NotifyLevel = d.tier === "ceo" ? "note" : urgentFix && !urgentFix.repeat ? "page" : alertOnly ? "flag" : "ask";
+    // BOS-1097: only two kinds of card are urgent by themselves: a live-problem deploy, and a card the CEO
+    // marked urgent when escalating it (context.urgentPush). Blocking a ticket no longer counts, and a
+    // "Got it" notice never pushes. Pages come from notify_owner and the test push is urgent in `test`.
+    const mark = urgentPushOf(d.context);
+    const urgentReason = d.tier === "ceo" || alertOnly ? undefined : urgentFix ? (urgentFix.kind === "ready" ? "Work you marked Priority 1 has merged and is ready to put live" : "A deploy that carries the fix for a live problem") : mark ? `The CEO marked it urgent: ${mark.why}` : undefined;
+    // BOS-1010: the runner update is routine. It stays in the feed and the browser, and never goes to the phone,
+    // even under "All decisions". (A self_deploy card that is not the runner update is unchanged.)
+    // BOS-1462: unless it carries a live fix that pages (urgentFix, not a repeat): then it pages like a server card.
+    const routineRunner = c.type === "self_deploy" && c.target === "runner" && !(urgentFix && !urgentFix.repeat);
+    return { companyId: d.companyId, agentId: null, level, ...(urgentReason ? { urgentReason } : {}), title: d.tier === "ceo" ? `${company}: for the CEO` : urgentFix ? urgentFix.heading : `${company} needs a decision`, body: d.question, link: evidenceLink(c), decisionId: d.id, ...(routineRunner ? { noPush: true } : {}) };
+  }
+
+  /** The title and level a card's own row has once it waits on the owner (the same rules syncDecisions uses). */
+  function ownerCardFields(d: typeof decisions.$inferSelect, company: string, t: Date, s: NotifySettings) {
+    const input = cardInput(d, company);
+    const { level, demotedBy } = effectiveLevel(input.level, { overCap: false, quiet: inQuietHours(t, s.quietHours) });
+    return { title: input.title, requested: input.level, level, demotedBy, link: input.link };
+  }
+
   async function notify(input: NotifyInput) {
     const s = await getSettings();
     const t = now();
@@ -291,24 +349,8 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
     const routineToPhone = wantsEveryPush(s) && (level === "page" || level === "ask");
     const toPhone = s.ntfy && !input.noPush && (input.phoneOptIn ? !urgent : urgent ? level === "page" || level === "ask" : routineToPhone || (level === "flag" && flagsToPhone));
     if (toPhone) {
-      // BOS-1097: re-read the card just before sending. One answered, withdrawn or no longer the owner's
-      // (back with the CEO) while we were busy sends nothing.
-      if (row.decisionId && !(await stillOwnersOpenCard(row.decisionId))) {
-        deps.log?.(`phone push skipped: card ${row.decisionId} is settled or no longer the owner's`);
-        return row;
-      }
       const pushReason = input.phoneOptIn ? input.phoneOptIn : input.level === "page" ? (input.urgentReason ?? "A page: Boss Man marked it urgent") : urgent ? input.urgentReason! : routineToPhone ? "You chose to send all decisions to your phone" : "You chose to send flags to your phone";
-      const { actions, approve } = row.decisionId ? await decisionButtons(s, row.decisionId, row.link) : { actions: [], approve: null };
-      try {
-        await push(s, { ...row, actions, urgent, sequenceId: row.id, ...(approve ? { body: approve.message, plain: true } : {}) });
-        await db.update(notifications).set({ pushedAt: now(), pushReason }).where(eq(notifications.id, row.id));
-      } catch (err) {
-        const msg = (err as Error).message;
-        // A link the phone never received must not stay live.
-        await approve?.revoke().catch(() => undefined);
-        deps.log?.(`phone push failed: ${msg}`);
-        await db.update(notifications).set({ pushError: msg.slice(0, 500) }).where(eq(notifications.id, row.id));
-      }
+      if (!(await deliverPush(s, row, { urgent, level, pushReason }))) return row;
     }
     // BOS-2199: the owner's other destinations (Slack, Discord, webhook), after the card is saved and the phone push is done.
     await toDestinations(s, input, row, level);
@@ -396,7 +438,7 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         .leftJoin(decisions, eq(decisions.id, notifications.decisionId))
         .leftJoin(companies, eq(companies.id, notifications.companyId))
         .where(isNotNull(notifications.pushedAt))
-        .orderBy(desc(notifications.pushedAt))
+        .orderBy(desc(sql`coalesce(${notifications.pushAttemptedAt}, ${notifications.pushedAt})`))
         .limit(Math.min(limit, 50));
       return rows.map((r) => ({
         id: r.n.id,
@@ -423,7 +465,7 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         .leftJoin(agents, eq(agents.id, notifications.agentId))
         .where(and(eq(notifications.companyId, companyId), gt(notifications.createdAt, new Date(t.getTime() - 8 * 86_400_000))));
       return summarizeWeek(
-        rows.map((r) => ({ id: r.n.id, createdAt: r.n.createdAt, pushedAt: r.n.pushedAt, demotedBy: r.n.demotedBy, pushError: r.n.pushError, agentId: r.n.agentId, agentName: r.agentName, link: r.n.link, title: r.n.title })),
+        rows.map((r) => ({ id: r.n.id, createdAt: r.n.createdAt, pushedAt: r.n.pushedAt, pushAttemptedAt: r.n.pushAttemptedAt, demotedBy: r.n.demotedBy, pushError: r.n.pushError, agentId: r.n.agentId, agentName: r.agentName, link: r.n.link, title: r.n.title })),
         tz,
         t,
       );
@@ -436,6 +478,133 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
     },
 
     notify,
+
+    /**
+     * BOS-3724: a reminder about a card that is still open is the card's own row coming back, not a second item: the row
+     * counts the reminder ("Reminded 2 times"), is unread again, surfaces at the top of the feed and reaches the phone and
+     * browser the way the old flag did. False when the card has no row or is no longer the owner's open card, and the
+     * caller then raises a flag as it did before. The watchdog passes push:false above its flood limit and sends one
+     * summary push instead.
+     */
+    async remindCard(decisionId: string, opts: { push?: boolean } = {}): Promise<boolean> {
+      const t = now();
+      const [found] = await db
+        .select({ d: decisions, company: companies.name })
+        .from(decisions)
+        .innerJoin(companies, eq(companies.id, decisions.companyId))
+        .where(eq(decisions.id, decisionId));
+      if (!found || found.d.status !== "open" || found.d.tier !== "owner") return false;
+      const rung = (found.d.context as { ladder?: { rung?: string } } | null)?.ladder?.rung;
+      if (rung && rung !== "owner") return false;
+      const [row] = await db.select().from(notifications).where(eq(notifications.decisionId, decisionId));
+      if (!row) return false;
+      const s = await getSettings();
+      const quiet = inQuietHours(t, s.quietHours);
+      // A card that started with the CEO kept its quiet "<company>: for the CEO" note row; as the owner's open card,
+      // the first reminder rewrites it to the owner's own row so it can surface and notify like any other.
+      const ceoNote = row.level === "note" && row.title.endsWith(": for the CEO");
+      const fields = ceoNote ? ownerCardFields(found.d, found.company, t, s) : null;
+      const restore = !fields && row.level === "note" && row.demotedBy === "quiet hours" && !quiet;
+      const [updated] = await db
+        .update(notifications)
+        .set({
+          remindedCount: sql`${notifications.remindedCount} + 1`,
+          remindedAt: t,
+          readAt: null,
+          ...(fields ? { title: fields.title, requested: fields.requested, level: fields.level, demotedBy: fields.demotedBy, link: fields.link } : {}),
+          ...(restore ? { level: row.requested, demotedBy: null } : {}),
+        })
+        .where(eq(notifications.id, row.id))
+        .returning();
+      if (!updated) return false;
+      const flagsToPhone = s.pushLevels?.includes("flag") ?? false;
+      if (opts.push !== false && s.ntfy && flagsToPhone && !quiet) {
+        // A reminder replaces the card's earlier push; if that push was urgent, keep its priority and reason rather than downgrading it.
+        const priorReason = row.pushReason;
+        const urgentReason = priorReason !== null && (
+          priorReason.startsWith("The CEO marked it urgent:") ||
+          priorReason === "Work you marked Priority 1 has merged and is ready to put live" ||
+          priorReason === "A deploy that carries the fix for a live problem" ||
+          priorReason === "A page: Boss Man marked it urgent"
+        );
+        await deliverPush(s, updated, {
+          urgent: urgentReason,
+          level: urgentReason ? updated.level : "flag",
+          pushReason: urgentReason ? priorReason! : "You chose to send flags to your phone",
+        });
+      }
+      return true;
+    },
+
+    /**
+     * One phone notice for a pile of due reminders, under the old flag push rules, with no extra feed row (BOS-3724).
+     * The attempt is recorded on one of the reminded card rows (pushAttemptedAt, and pushError on a refusal) so ntfy
+     * health sees it and the weekly figures see a refusal; the weekly "pushed" count reads pushedAt, so an accepted
+     * summary is not counted there. pushedAt is deliberately not set: the summary has no sequence id, so answering
+     * the card cannot clear it.
+     */
+    async pushReminderSummary(n: { title: string; body: string; link: string; decisionId?: string }): Promise<boolean> {
+      const s = await getSettings();
+      const quiet = inQuietHours(now(), s.quietHours);
+      const flagsToPhone = s.pushLevels?.includes("flag") ?? false;
+      if (!s.ntfy || !flagsToPhone || quiet) return false;
+      const record = async (pushError: string | null) => {
+        if (!n.decisionId) return;
+        await db.update(notifications).set({ pushAttemptedAt: now(), pushError }).where(eq(notifications.decisionId, n.decisionId));
+      };
+      try {
+        await push(s, { title: n.title, body: n.body, link: n.link, level: "flag", urgent: false });
+        await record(null);
+        return true;
+      } catch (err) {
+        const msg = (err as Error).message;
+        deps.log?.(`phone push failed: ${msg}`);
+        await record(msg.slice(0, 500));
+        return false;
+      }
+    },
+
+    /**
+     * BOS-3724: "Your decision is holding up N tickets" is a view of the card too, not a second row: update the card's
+     * one Notifications row (tied to its decisionId, so answering or withdrawing it clears the row), raising the card's
+     * normal row first when it has none (so an urgent card keeps its own phone push if the sweep beats the sync).
+     */
+    async holdUpCard(decisionId: string, input: { companyId: string; title: string; body: string; link: string }): Promise<boolean> {
+      const t = now();
+      const [found] = await db
+        .select({ d: decisions, company: companies.name })
+        .from(decisions)
+        .innerJoin(companies, eq(companies.id, decisions.companyId))
+        .where(eq(decisions.id, decisionId));
+      if (!found || found.d.status !== "open") return false;
+      let [row] = await db.select().from(notifications).where(eq(notifications.decisionId, decisionId));
+      if (!row) {
+        // Raise the card by syncDecisions's own path and push rules, then put the holding-up wording on that row.
+        const created = await notify(cardInput(found.d, found.company));
+        if (created?.decisionId === decisionId) row = created;
+        else [row] = await db.select().from(notifications).where(eq(notifications.decisionId, decisionId));
+        if (!row) return false;
+      }
+      const s = await getSettings();
+      const quiet = inQuietHours(t, s.quietHours);
+      const ceoNote = row.level === "note" && row.title.endsWith(": for the CEO");
+      const fields = ceoNote ? ownerCardFields(found.d, found.company, t, s) : null;
+      const restore = !fields && row.level === "note" && row.demotedBy === "quiet hours" && !quiet;
+      await db
+        .update(notifications)
+        .set({
+          title: input.title,
+          body: input.body,
+          link: input.link,
+          readAt: null,
+          // Surfaces the row (and alerts the browser), without counting as one of the "Reminded N times" reminders.
+          remindedAt: t,
+          ...(fields ? { requested: fields.requested, level: fields.level, demotedBy: fields.demotedBy } : {}),
+          ...(restore ? { level: row.requested, demotedBy: null } : {}),
+        })
+        .where(eq(notifications.id, row.id));
+      return true;
+    },
 
     setApproveHook(hook: ApproveHook) {
       approveHook = hook;
@@ -478,33 +647,13 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
             gt(decisions.createdAt, new Date(now().getTime() - 7 * 86_400_000)),
             // Boss Man's own alerts (BOS-64) reach the owner only once they climb to them.
             sql`coalesce(${decisions.context}->'ladder'->>'rung', 'owner') = 'owner'`,
-            // Lesson decisions are the CEO's (BOS-105); the owner hears the outcome in the feed.
-            sql`coalesce(${decisions.context}->>'type', '') not in ('lesson', 'lesson_replace')`,
+            // Lesson decisions and stale-blocker alerts are the CEO's alone (BOS-105, BOS-4286); never notify the owner.
+            sql`coalesce(${decisions.context}->>'type', '') not in ('lesson', 'lesson_replace', 'stale_blocker')`,
           ),
         )
         .orderBy(decisions.createdAt)
         .limit(100);
-      for (const { d, company } of open) {
-        const options = d.options as string[];
-        // BOS-3865: the report card now offers "Got it" and "Ask a question". It is still an info-only card (nothing to
-        // do), so it stays a quiet "flag" (browser only) and never pushes to the phone like a card that needs an answer.
-        const alertOnly = (options.length === 1 && options[0] === "Got it") || (options.length === 2 && options[0] === "Got it" && options[1] === ASK_A_QUESTION);
-        // A deploy card carrying the fix for a live problem (BOS-639) is paged, once per fix: a later card for
-        // the same fix (main moved on) is a plain ask. Quiet hours still lower it, in notify, as for any page.
-        const c = d.context as DecisionContext;
-        const urgentFix = (c.type === "self_deploy" || c.type === "deploy") && d.tier !== "ceo" ? c.urgent : undefined;
-        const level: NotifyLevel = d.tier === "ceo" ? "note" : urgentFix && !urgentFix.repeat ? "page" : alertOnly ? "flag" : "ask";
-        // BOS-1097: only two kinds of card are urgent by themselves: a live-problem deploy, and a card the CEO
-        // marked urgent when escalating it (context.urgentPush). Blocking a ticket no longer counts, and a
-        // "Got it" notice never pushes. Pages come from notify_owner and the test push is urgent in `test`.
-        const mark = urgentPushOf(d.context);
-        const urgentReason = d.tier === "ceo" || alertOnly ? undefined : urgentFix ? (urgentFix.kind === "ready" ? "Work you marked Priority 1 has merged and is ready to put live" : "A deploy that carries the fix for a live problem") : mark ? `The CEO marked it urgent: ${mark.why}` : undefined;
-        // BOS-1010: the runner update is routine. It stays in the feed and the browser, and never goes to the phone,
-        // even under "All decisions". (A self_deploy card that is not the runner update is unchanged.)
-        // BOS-1462: unless it carries a live fix that pages (urgentFix, not a repeat): then it pages like a server card.
-        const routineRunner = c.type === "self_deploy" && c.target === "runner" && !(urgentFix && !urgentFix.repeat);
-        await notify({ companyId: d.companyId, agentId: null, level, ...(urgentReason ? { urgentReason } : {}), title: d.tier === "ceo" ? `${company}: for the CEO` : urgentFix ? urgentFix.heading : `${company} needs a decision`, body: d.question, link: evidenceLink(c), decisionId: d.id, ...(routineRunner ? { noPush: true } : {}) });
-      }
+      for (const { d, company } of open) await notify(cardInput(d, company));
       return open.length;
     },
 
@@ -514,9 +663,12 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
       // leave, newest first, stopping at the limit. % _ and \ in the text match as typed.
       const text = opts.q?.trim();
       const like = text ? `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%` : null;
+      // BOS-3724: a reminded card's row surfaces at the reminder time (later of created and reminded), and "Show older"
+      // uses the same key. The notifications_surfaced_time expression index covers both.
+      const surfacedAt = sql`coalesce(${notifications.remindedAt}, ${notifications.createdAt})`;
       const where = and(
         like ? or(sql`${notifications.title} ilike ${like}`, sql`${notifications.body} ilike ${like}`) : undefined,
-        opts.before ? lt(notifications.createdAt, opts.before) : undefined,
+        opts.before ? lt(surfacedAt, opts.before) : undefined,
         opts.status === "unread" ? isNull(notifications.readAt) : opts.status === "read" ? isNotNull(notifications.readAt) : undefined,
         opts.level ? eq(notifications.level, opts.level) : undefined,
         opts.company === "none" ? isNull(notifications.companyId) : opts.company ? eq(notifications.companyId, opts.company) : undefined,
@@ -526,7 +678,7 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         .from(notifications)
         .leftJoin(companies, eq(companies.id, notifications.companyId))
         .where(where)
-        .orderBy(desc(notifications.createdAt))
+        .orderBy(desc(surfacedAt), desc(notifications.createdAt))
         .limit(Math.min(opts.limit ?? 50, 200))
         .then((rows) => rows.map((r) => ({ ...r.n, company: r.company })));
     },
