@@ -152,8 +152,8 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "backlog"), isNull(tickets.assigneeAgentId), eq(tickets.assignedToOwner, false)))
       .orderBy(asc(tickets.createdAt));
     const nowBacklog = backlog.filter((t) => (t.featureStatus != null && t.featureStatus !== "declined" && featureHorizon({ status: t.featureStatus, horizon: t.featureHorizon }) === "now") || (nearestMilestoneId != null && (t.milestoneId ?? t.featureMilestoneId) === nearestMilestoneId));
-    // Sign-off cards whose owner sees a real conflict with a branch ahead in the merge line (BOS-1411): the same
-    // line the owner reads, so the CEO can order the two tickets. A warning only; nothing is linked.
+    // Sign-off cards whose owner sees a real conflict with another branch in the merge queue (BOS-1411, BOS-4662): the
+    // same line the owner reads, so the CEO can order the two tickets. A warning only; nothing is linked.
     const conflictCards = await db
       .select({ question: decisions.question, context: decisions.context })
       .from(decisions)
@@ -181,7 +181,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       ...(queueHeld.length ? [`New starts held: ${queueHeld.length} Ready ticket${queueHeld.length === 1 ? "" : "s"} wait${queueHeld.length === 1 ? "s" : ""} while the merge line or check queue is long${queueWhy ? ` (${queueWhy.replace(/^Held: /, "")})` : ""}. Finish and merge work in flight; they start by themselves when it is shorter.`] : []),
       ...section("Owner's setup (from the record: say nothing about it that this contradicts)", [...ownerSetupLines(await ownerSetupFacts(db, companyId)), ...(await workerSetupLines(db, companyId).catch(() => []))]),
       ...section("Needs you", capped(needLines, 8)),
-      ...section("Merge-line conflicts (warnings, nothing linked)", capped(conflictLines, 6)),
+      ...section("Merge-queue conflicts (warnings, nothing linked)", capped(conflictLines, 6)),
       ...section("PA answers to check", capped(audit.map((a) => `- ${a.id}: asked "${one(a.question, 100)}"; the PA said "${one(a.reply ?? "", 200)}" citing ${(a.cites as Array<{ kind: string; id: string }>).map((c) => `${c.kind} ${c.id}`).join(", ")}. Mark it with pa_verdict.`), 3)),
       ...section("In flight", capped(await flightLines(), 8)),
       ...section("Last done", [...done.map((t) => `- "${one(t.title, 60)}" (${t.outcome ?? "done"}, ${age(t.lastActivityAt)} ago).${noteOf(t)}`), ...(n("done") > done.length ? [MORE(n("done") - done.length)] : [])]),
@@ -194,7 +194,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     const ids = mine.map((t) => t.id);
     const deps = ids.length
       ? await db
-          .select({ blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, ticket: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, eng: engagements.title, engStatus: engagements.status, dec: decisions.question, decId: decisions.id, decStatus: decisions.status })
+          .select({ blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, ticket: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, checks: tickets.checksTicketId, until: ticketDependencies.until, eng:engagements.title, engStatus: engagements.status, dec: decisions.question, decId: decisions.id, decStatus: decisions.status })
           .from(ticketDependencies)
           .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
           .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
@@ -203,7 +203,8 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       : [];
     const waitsOn = (id: string) =>
       deps
-        .filter((d) => d.blocked === id)
+        // A build is not blocked by its own check (BOS-4632, notOwnCheck).
+        .filter((d) => d.blocked === id && d.checks !== id)
         .flatMap((d) => (d.blocker ? (!ticketBlockerFinished(d) ? [`"${one(d.ticket ?? "", 60)}"`] : []) : d.eng ? (d.engStatus !== "signed_off" ? [`engagement "${one(d.eng, 60)}"`] : []) : d.decStatus === "open" ? [`decision "${one(d.dec ?? "", 60)}"`] : []));
     const myLines = mine.map((t) => {
       const w = waitsOn(t.id);
