@@ -45,10 +45,11 @@ const ABOUT_THE_AGENT: Record<string, { reads: number; why: string }> = {
   "services/funding.ts": { reads: 2, why: "the 'not recorded' line names the agent's source only for runs with NO cost event (a tokens-only run), never for runs whose cost rows book them elsewhere, and deleting a source counts the agents still set to it. The paid-agent lists now come from currentAgents (BOS-4237), and the 'no price known' line reads pricedCoverage over servedBy(id) (BOS-3381)" },
   "services/google-stopped-card.ts": { reads: 1, why: "BOS-4616: whether the CEO's NEXT run is held because it is set to pay from Google, which picks who gets the card; no run is counted by it" },
   "services/import-checklist.ts": { reads: 1, why: "the import checklist checks each imported agent has an account set" },
+  "services/recommended-setup.ts": { reads: 1, why: "BOS-4645: the team row checks the CEO has an account set for the NEXT runs of the starter team it would hire; no run is counted by it" },
   "services/run-source-repair.ts": { reads: 1, why: "BOS-3609: the repair report names the agent's CURRENT setting only to say why a past run sat on a source that can't serve its model (its own setting vs the account switch); the run is moved by its own source and cost rows, never counted by this read" },
   "services/scheduler.ts": { reads: 3, why: "choosing the account for the NEXT run: infinite-model sources, the CEO's own setting, and which Google model groups the agents set on a Google source will use (BOS-3379 per-group hold)" },
   "services/setup.ts": { reads: 2, why: "the setup checklist and first-run steps read the account agents are set to; no run involved (BOS-4237: the team read is now in currentAgents)" },
-  "services/watchdog.ts": { reads: 1, why: "a stuck wake names the account its agent is set to wait on; no run is counted by it" },
+  "services/watchdog.ts": { reads: 1, why: "a stuck wake names the account its agent is set to wait on; no run is counted by it (BOS-4237: the spare-capacity team list now comes from currentAgents)" },
 };
 
 describe("served account guard (BOS-3390)", () => {

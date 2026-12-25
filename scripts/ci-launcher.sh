@@ -70,7 +70,20 @@ docker compose up -d --no-build db server launcher
 base="http://127.0.0.1:$BOSSMAN_HOST_PORT"
 for _ in $(seq 60); do curl -fs "$base/api/health" >/dev/null && break; sleep 2; done
 jar="$(mktemp)"
-curl -fs -c "$jar" -H 'content-type: application/json' -d '{"username":"ci","password":"correct horse battery"}' "$base/api/setup" >/dev/null
+# BOS-4208: a sign-up without the one-time setup code is refused by the really started server. Then the guides' command, exactly
+# as pasted, finds the code; it is shown with the code masked.
+refused="$(curl -sS -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"username":"ci","password":"correct horse battery"}' "$base/api/setup")"
+[[ "$refused" == 403 ]] || { echo "A sign-up without the setup code gave HTTP $refused, wanted 403." >&2; exit 1; }
+code_out="$(docker compose logs server | grep "One-time setup code" || true)"
+setup_code="$(grep -oE 'One-time setup code: [A-Z0-9-]+' <<<"$code_out" | tail -n 1 | awk '{print $NF}' || true)"
+if [[ -z "$setup_code" ]]; then
+  echo "The server log has no one-time setup code. Its last lines:" >&2
+  docker compose logs --tail 40 server >&2
+  exit 1
+fi
+echo "docker compose logs server | grep \"One-time setup code\" (code masked):"
+sed -E 's/(One-time setup code: ).*/\1XXXX-XXXX-XXXX-XXXX/' <<<"$code_out"
+curl -fsS -c "$jar" -H 'content-type: application/json' -d "{\"username\":\"ci\",\"password\":\"correct horse battery\",\"setupCode\":\"$setup_code\"}" "$base/api/setup" >/dev/null
 id="$(curl -fs -b "$jar" -H 'content-type: application/json' -d '{"name":"CI Co"}' "$base/api/companies" | node -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>console.log(JSON.parse(s).company.id))')"
 
 status=""

@@ -1,6 +1,7 @@
 // The dashboard (R74): what a company's agents are doing, the headline numbers, the last
 // 14 days of runs and tickets, and what happened recently. One read, for the home screen.
 import { and, desc, eq, gte, inArray, ne, sql } from "drizzle-orm";
+import { isShareHeldReason } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, costEvents, decisions, fundingSources, notifications, runners as runnersTable, runs, tickets, wakes } from "../db/schema.js";
 import { liveRuns, runOriginQuery } from "./runs.js";
@@ -26,8 +27,11 @@ const day = (d: Date) => d.toISOString().slice(0, 10);
 /** The "Right now" strip's server-side lines (BOS-1507). A line that couldn't be read is null, and the screen says "not known". */
 export type DashboardHealth = {
   runner: { registered: boolean; connected: boolean; lastSeenAt: string | null } | null;
-  /** Agents whose wakes a subscription usage limit holds: how many, which accounts, the earliest reset. */
-  usage: { agents: number; accounts: string[]; firstResetAt: string | null } | null;
+  /**
+   * Agents whose wakes a subscription usage limit holds: how many, which accounts, the earliest reset. `share` of them wait for
+   * their company's share (DR-099), which can end at any time or not at all: they are not in the accounts or the reset.
+   */
+  usage: { agents: number; share: number; accounts: string[]; firstResetAt: string | null } | null;
   /** A server update waiting for a quiet machine, or null when none is. `undefined` from an older server never happens here. */
   update: { waiting: boolean; phase: string | null; deadline: string | null } | null;
   /** BOS-1634: agents at once across all companies, as saved and in force, with why when lower (scheduler.limitsInForce). */
@@ -64,15 +68,18 @@ export function dashboardService(
     });
     const usage = await attempt(async () => {
       const held = await db
-        .select({ agentId: wakes.agentId, until: wakes.notBefore, account: fundingSources.name })
+        .select({ agentId: wakes.agentId, why: wakes.statusReason, until: wakes.notBefore, account: fundingSources.name })
         .from(wakes)
         .innerJoin(agents, eq(agents.id, wakes.agentId))
         .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
         .where(and(eq(wakes.companyId, companyId), eq(wakes.status, "deferred"), sql`${wakes.statusReason} like 'subscription %'`));
-      const times = held.map((h) => h.until?.getTime()).filter((n): n is number => typeof n === "number" && n > now().getTime());
+      const full = held.filter((h) => !isShareHeldReason(h.why));
+      const times = full.map((h) => h.until?.getTime()).filter((n): n is number => typeof n === "number" && n > now().getTime());
+      const all = new Set(held.map((h) => h.agentId)).size;
       return {
-        agents: new Set(held.map((h) => h.agentId)).size,
-        accounts: [...new Set(held.map((h) => h.account).filter((n): n is string => !!n))],
+        agents: all,
+        share: all - new Set(full.map((h) => h.agentId)).size,
+        accounts: [...new Set(full.map((h) => h.account).filter((n): n is string => !!n))],
         firstResetAt: times.length ? new Date(Math.min(...times)).toISOString() : null,
       };
     });

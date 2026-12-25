@@ -4,7 +4,7 @@
 // Penpot, and Tailscale's own container and login, stay `unknown` until the host reports them (BOS-419).
 // server_status shows these facts, and the card lint (R9) refuses owner steps that rely on an add-on
 // that isn't running.
-import { desc, isNotNull, or } from "drizzle-orm";
+import { desc, isNotNull, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { notifications } from "../db/schema.js";
 import type { notificationsService } from "./notifications.js";
@@ -90,16 +90,17 @@ export function addonsService(db: Db, deps: { trustedProxies: string[]; notifySe
       if (!s.ntfy) ntfy = { state: "not_set_up", since: null, source: "The Notifications page has no ntfy server" };
       else {
         const [last] = await db
-          .select({ createdAt: notifications.createdAt, pushedAt: notifications.pushedAt, pushError: notifications.pushError })
+          .select({ createdAt: notifications.createdAt, pushedAt: notifications.pushedAt, pushAttemptedAt: notifications.pushAttemptedAt, pushError: notifications.pushError })
           .from(notifications)
-          .where(or(isNotNull(notifications.pushedAt), isNotNull(notifications.pushError)))
-          .orderBy(desc(notifications.createdAt))
+          .where(or(isNotNull(notifications.pushedAt), isNotNull(notifications.pushAttemptedAt), isNotNull(notifications.pushError)))
+          .orderBy(desc(sql`coalesce(${notifications.pushAttemptedAt}, ${notifications.pushedAt}, ${notifications.createdAt})`))
           .limit(1);
+        const attemptedAt = last?.pushAttemptedAt ?? last?.pushedAt ?? last?.createdAt;
         ntfy = !last
           ? { state: "unknown", since: null, source: "ntfy is set up but no phone push has been sent yet" }
-          : last.pushedAt
-            ? { state: "running", since: last.pushedAt.toISOString(), source: "ntfy accepted the last push, which doesn't show the phone got it" }
-            : { state: "stopped", since: last.createdAt.toISOString(), source: "the last phone push failed", detail: last.pushError ?? undefined };
+          : last.pushError
+            ? { state: "stopped", since: attemptedAt!.toISOString(), source: "the last phone push failed", detail: last.pushError }
+            : { state: "running", since: attemptedAt!.toISOString(), source: "ntfy accepted the last push, which doesn't show the phone got it" };
         const test = deps.phoneTest ? await deps.phoneTest().catch(() => null) : null;
         ntfy.phone = { testSentAt: test?.sentAt ?? null, confirmedAt: test?.confirmedAt ?? null, ...(test?.url ? { testedUrl: test.url } : {}) };
         ntfy.phoneType = s.phoneType ?? "unknown";

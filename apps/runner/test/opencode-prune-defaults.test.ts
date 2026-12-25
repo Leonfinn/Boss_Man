@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_KEEP_DAYS, DEFAULT_MAX_DB_BYTES, DEFAULT_VACUUM_SLICE_STEPS, DEFAULT_VACUUM_TIMEOUT_MS } from "../src/opencode-prune.js";
 
 describe("OpenCode prune defaults", () => {
-  it("keeps sessions for three days by default (BOS-4049)", () => {
+  it("keeps sessions for three days by default (BOS-3475, BOS-4049)", () => {
     expect(DEFAULT_KEEP_DAYS).toBe(3);
     expect(Number.isInteger(DEFAULT_KEEP_DAYS)).toBe(true);
     expect(DEFAULT_KEEP_DAYS).toBeGreaterThan(0);

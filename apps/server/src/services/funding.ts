@@ -16,9 +16,12 @@ import {
   formatDate,
   parseClaudeRateLimit,
   parseCodexRateLimits,
+  parseOllamaBalance,
+  parseOllamaUsage,
   parseOpenRouterCredits,
   parseOpenRouterKeyUsage,
   parseSyntheticQuota,
+  PROVIDER_ACCOUNT_SOURCES,
   PROVIDER_USAGE_ENV,
   type ProviderUsage,
   windowBounds,
@@ -30,8 +33,10 @@ import {
 import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
-import { weeklyShares } from "./plan-share.js";
-import { majorAt, opencodeTransitions, type OpencodeTransition } from "./opencode-version.js";
+import { weeklyMeters, weeklyShares } from "./plan-share.js";
+import { readFundingShares } from "./funding-shares.js";
+import { shareStandings } from "./share-holds.js";
+import { majorAt, opencodeStoreTransitions, opencodeTransitions, storeCountedAt, type OpencodeStoreTransition, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { currentAgents } from "./agents.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
@@ -202,6 +207,34 @@ export type ProviderUsageView = {
   ageSeconds: number;
 };
 
+/**
+ * The provider's own figure for this cycle when its plan resets on a period (BOS-4260, Ollama Cloud): its
+ * remaining included credits and allowance, what it says was spent, and the period those cover. Read from
+ * readable spend for the 7-day window as Ollama's own report: `spentMicros` is the balance-derived figure
+ * (allowance − remaining) that covers the whole period, and `windowSpentMicros` is what the account says it
+ * spent in the same 7 days as the card's chart. Null when no key is readable, so the card falls back to
+ * Boss Man's estimate rather than show a guessed balance.
+ */
+export type ProviderAccountView = {
+  /** What is left of the plan's included credits for the period, in micro-dollars; null when unknown. */
+  remainingMicros: number | null;
+  /** The period's whole included allowance, in micro-dollars; null when unknown. */
+  allowanceMicros: number | null;
+  /** Spent of the included allowance this period (allowance − remaining), in micro-dollars; null when unknown. */
+  spentMicros: number | null;
+  /** The period's start and end, as the provider reports them; null when not sent. */
+  periodStart: string | null;
+  periodEnd: string | null;
+  /** Remaining unexpired purchased (top-up) credits, in micro-dollars; null when not sent. */
+  purchasedMicros: number | null;
+  /** The account's own spend in the same 7 days as the card's chart, in micro-dollars; null when unknown. */
+  windowSpentMicros: number | null;
+  /** The number of requests the account recorded in that window; null when not sent. */
+  windowRequests: number | null;
+  /** Seconds since the balance was read from the provider. */
+  ageSeconds: number;
+};
+
 export type ProviderQuotaView = {
   /** The current reading, or null counts when there is none and Synthetic couldn't be reached. */
   used: number | null;
@@ -294,29 +327,74 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   /** How long a provider's own usage figure is served before it is read again, the same 5 minutes as Synthetic's. */
   const PROVIDER_USAGE_REFRESH_MS = PROVIDER_QUOTA_REFRESH_MS;
 
+  /** How old a stored account balance may be before it stops being shown as the current balance (BOS-4260). */
+  const PROVIDER_ACCOUNT_MAX_AGE_MS = 24 * 60 * 60_000;
+
   /** The split between companies, or none when it can't be read: it must not take the card's balances and limits down with it. */
   async function weekByCompany(source: FundingRow, at: Date) {
     try {
-      return await weeklyShares(db, source, at);
+      // Read the month of runs once; the split and the share standings below both use these meters.
+      const meters = await weeklyMeters(db, source, at);
+      return { weekly: await weeklyShares(db, source, at, meters), meters };
     } catch (err) {
       // drizzle's own message holds the whole query; the reason is its cause.
       const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
       console.warn(`Funding: the week by company could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
-      return [];
+      return { weekly: [], meters: [] };
+    }
+  }
+
+  /** The saved shares between companies (DR-099, BOS-4677); null when they can't be read, so the card still loads. */
+  async function sharesOf(source: FundingRow) {
+    if (source.kind !== "subscription") return null;
+    try {
+      return await readFundingShares(db, source.id);
+    } catch (err) {
+      const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+      console.warn(`Funding: the shares between companies could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
+      return null;
+    }
+  }
+
+  /** The saved-share rows take their figures and "held" from the hold's own rule (BOS-4676); if that fails the card still loads. */
+  async function withShareStandings(
+    source: FundingRow,
+    weekly: Awaited<ReturnType<typeof weekByCompany>>["weekly"],
+    shares: Awaited<ReturnType<typeof sharesOf>>,
+    at: Date,
+    meters: Awaited<ReturnType<typeof weekByCompany>>["meters"],
+  ) {
+    if (!shares?.shares.length || !weekly.length) return weekly;
+    try {
+      const standings = await shareStandings(db, source, shares, at, meters);
+      const byWindow = new Map(standings.map((s) => [s.window, s]));
+      return weekly.map((w) => {
+        const standing = byWindow.get(w.window);
+        return standing ? { ...w, standing: standing.companies } : w;
+      });
+    } catch (err) {
+      const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+      console.warn(`Funding: the share standings could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
+      return weekly;
     }
   }
 
   /**
-   * The secret that holds this source's provider key: the one attached to the source, else the company
-   * grant under the provider's env name (Settings → Secrets), the same lookup Synthetic's uses.
+   * The secret that holds this source's provider key: the one attached to the source, else the company-wide
+   * grant under the provider's env name (Settings → Secrets). The company grant is used only when every grant
+   * under that name points to the same secret; with two companies on different keys it would be a guess whose
+   * account to show, so there is no figure until the owner attaches a key to the source (BOS-4260).
    */
-  async function providerKey(source: FundingRow): Promise<string | null> {
+  async function providerKey(source: FundingRow, envName = PROVIDER_USAGE_ENV[source.provider]): Promise<string | null> {
     if (!deps.reveal) return null;
     if (source.secretId) return deps.reveal(source.secretId);
-    const envName = PROVIDER_USAGE_ENV[source.provider];
     if (!envName) return null;
-    const [granted] = await db.select({ secretId: secretGrants.secretId }).from(secretGrants).where(eq(secretGrants.envName, envName));
-    return granted ? deps.reveal(granted.secretId) : null;
+    const grants = await db
+      .select({ secretId: secretGrants.secretId })
+      .from(secretGrants)
+      .where(and(eq(secretGrants.envName, envName), isNull(secretGrants.deployTargetId)));
+    const secretIds = [...new Set(grants.map((g) => g.secretId))];
+    return secretIds.length === 1 ? deps.reveal(secretIds[0]!) : null;
   }
 
   /**
@@ -391,17 +469,137 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     };
   }
 
+  /** The newest stored account reading for a source (BOS-4260). */
+  async function newestAccountReading(fundingSourceId: string): Promise<UsageReadingRow | null> {
+    const [row] = await db
+      .select()
+      .from(providerUsageReadings)
+      .where(and(eq(providerUsageReadings.fundingSourceId, fundingSourceId), eq(providerUsageReadings.scope, "account")))
+      .orderBy(desc(providerUsageReadings.takenAt))
+      .limit(1);
+    return row ?? null;
+  }
+
+  /**
+   * One read-only call to a provider that reports this cycle's balance (BOS-4260): Ollama Cloud's
+   * `/api/balance` (remaining and allowance of the plan's period) and `/api/usage?range=7d` (the account's own
+   * spend in the same 7 days as the card's chart). A plain API key reads both, so no admin key is needed. Never
+   * throws and never logs the request or the key: a failed call is null and the card keeps its last good reading
+   * or falls back to Boss Man's estimate.
+   */
+  async function callProviderAccount(source: FundingRow): Promise<(ProviderAccountView & { takenAt: Date }) | null> {
+    if (!PROVIDER_ACCOUNT_SOURCES.includes(source.provider as (typeof PROVIDER_ACCOUNT_SOURCES)[number])) return null;
+    try {
+      const key = await providerKey(source);
+      if (!key) return null;
+      const headers = { authorization: `Bearer ${key}` };
+      const get = async (url: string) => {
+        const res = await http(url, { headers, signal: AbortSignal.timeout(10_000) });
+        return res.ok ? res.json() : null;
+      };
+      const balance = parseOllamaBalance(await get("https://ollama.com/api/balance"));
+      // With no dollar allowance (a legacy plan with percentages, or a failed read) there is no headline balance to
+      // show, so the card keeps Boss Man's estimate rather than present a purchased-only figure as the plan's balance.
+      if (!balance || (balance.remainingMicros === null && balance.allowanceMicros === null)) return null;
+      const usage = parseOllamaUsage(await get("https://ollama.com/api/usage?range=7d"));
+      return {
+        takenAt: now(),
+        remainingMicros: balance.remainingMicros,
+        allowanceMicros: balance.allowanceMicros,
+        spentMicros: balance.spentMicros,
+        periodStart: balance.periodStart,
+        periodEnd: balance.periodEnd,
+        purchasedMicros: balance.purchasedMicros,
+        windowSpentMicros: usage?.usageMicros ?? null,
+        windowRequests: usage?.requestCount ?? null,
+        ageSeconds: 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** A source's failure entry for the provider-account path, kept apart from the other two. */
+  const accountFailedKey = (id: string) => `account:${id}`;
+
+  /**
+   * The provider's own figure for this cycle, cached like the others, or null for a provider with no
+   * such endpoint, no readable key, or no reading yet (BOS-4260). The stored row keeps the whole reading in
+   * `detail`, so a cached load shows the same period, purchased credit and 7-day usage as the first, and a real
+   * $0 spent is not confused with an unknown one. `usedMicros`/`limitMicros` mirror spent/allowance for older
+   * rows. A reading from a period that has ended, or one too old to trust, is not shown as the current balance.
+   */
+  async function providerAccount(source: FundingRow): Promise<ProviderAccountView | null> {
+    if (!PROVIDER_ACCOUNT_SOURCES.includes(source.provider as (typeof PROVIDER_ACCOUNT_SOURCES)[number])) return null;
+    const latest = await newestAccountReading(source.id);
+    const stale = !latest || now().getTime() - latest.takenAt.getTime() >= PROVIDER_USAGE_REFRESH_MS;
+    const failedAt = lastFailed.get(accountFailedKey(source.id));
+    const backingOff = failedAt !== undefined && now().getTime() - failedAt < PROVIDER_QUOTA_FAIL_BACKOFF_MS;
+    if (stale && !backingOff) {
+      const reading = await callProviderAccount(source);
+      if (!reading) {
+        // Keep the old reading for a failed call, the same rule the other provider figures use.
+        lastFailed.set(accountFailedKey(source.id), now().getTime());
+      } else {
+        await db.insert(providerUsageReadings).values({
+          fundingSourceId: source.id,
+          scope: "account",
+          usedMicros: reading.spentMicros ?? 0,
+          limitMicros: reading.allowanceMicros,
+          detail: {
+            remainingMicros: reading.remainingMicros,
+            allowanceMicros: reading.allowanceMicros,
+            spentMicros: reading.spentMicros,
+            periodStart: reading.periodStart,
+            periodEnd: reading.periodEnd,
+            purchasedMicros: reading.purchasedMicros,
+            windowSpentMicros: reading.windowSpentMicros,
+            windowRequests: reading.windowRequests,
+          },
+          takenAt: reading.takenAt,
+        });
+        await db.delete(providerUsageReadings).where(and(eq(providerUsageReadings.fundingSourceId, source.id), lt(providerUsageReadings.takenAt, new Date(reading.takenAt.getTime() - PROVIDER_QUOTA_HISTORY_MS))));
+        lastFailed.delete(accountFailedKey(source.id));
+        return reading;
+      }
+    }
+    const at = await newestAccountReading(source.id);
+    if (!at) return null;
+    const ageMs = Math.max(0, now().getTime() - at.takenAt.getTime());
+    if (ageMs > PROVIDER_ACCOUNT_MAX_AGE_MS) return null;
+    const d = at.detail;
+    const spent = d ? d.spentMicros : Number(at.usedMicros);
+    const allowance = d ? d.allowanceMicros : at.limitMicros === null ? null : Number(at.limitMicros);
+    const remaining = d
+      ? d.remainingMicros
+      : allowance !== null && spent !== null
+        ? Math.max(0, allowance - spent)
+        : null;
+    const periodEnd = d ? d.periodEnd : null;
+    // An old period's balance is not this cycle's: hide it until a fresh read arrives.
+    if (periodEnd && Number.isFinite(Date.parse(periodEnd)) && Date.parse(periodEnd) <= now().getTime()) return null;
+    return {
+      remainingMicros: remaining,
+      allowanceMicros: allowance,
+      spentMicros: spent,
+      periodStart: d ? d.periodStart : null,
+      periodEnd,
+      purchasedMicros: d ? d.purchasedMicros : null,
+      windowSpentMicros: d ? d.windowSpentMicros : null,
+      windowRequests: d ? d.windowRequests : null,
+      ageSeconds: Math.round(ageMs / 1000),
+    };
+  }
+
   /** One call to Synthetic; never throws and never logs the request or the key. */
   async function callProviderQuota(source: FundingRow): Promise<ProviderQuota> {
     // A failed or missing reading is unknown, never an error: it must not block a run.
     if (!deps.reveal) return unknown;
     try {
-      // A Synthetic source usually has no secret attached; the key is the one granted to the
-      // company as SYNTHETIC_API_KEY from Settings > Secrets.
-      const [granted] = source.secretId
-        ? [{ secretId: source.secretId }]
-        : await db.select({ secretId: secretGrants.secretId }).from(secretGrants).where(eq(secretGrants.envName, "SYNTHETIC_API_KEY"));
-      const key = granted ? await deps.reveal(granted.secretId) : null;
+      // A Synthetic source usually has no secret attached; the key is the one granted as SYNTHETIC_API_KEY from
+      // Settings > Secrets. Like the other providers, use it only when every grant points to one secret and ignore
+      // deploy-target grants, so two companies' keys are never guessed (BOS-4260 review).
+      const key = await providerKey(source, "SYNTHETIC_API_KEY");
       if (!key) return unknown;
       // Synthetic's quota endpoint is free and doesn't count against the plan's limits.
       const res = await http("https://api.synthetic.new/v2/quotas", { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
@@ -653,12 +851,21 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
    * whose agent is set to pay from this source: the card says so rather than counting them on the agent's setting.
    * The one place a run query reads the agent's setting, and only to say "these may be yours, nobody recorded it".
    */
-  async function notRecordedRuns(id: string, since: Date, now: Date) {
+  async function notRecordedRuns(id: string, since: Date, now: Date, companyId?: string) {
     const [row] = await db
       .select({ runs: count(), ...runTokensExpr() })
       .from(runs)
       .innerJoin(agents, eq(agents.id, runs.agentId))
-      .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), notRecorded(), eq(agents.fundingSourceId, id)));
+      .leftJoin(engagements, eq(engagements.id, runs.engagementId))
+      .where(
+        and(
+          gte(runs.startedAt, since),
+          lte(runs.startedAt, now),
+          notRecorded(),
+          eq(agents.fundingSourceId, id),
+          companyId ? sql`coalesce(${engagements.requesterCompanyId}, ${runs.companyId}) = ${companyId}` : undefined,
+        ),
+      );
     return { runs: Number(row?.runs ?? 0), tokens: tokensFromRow(row) };
   }
 
@@ -707,7 +914,17 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     },
 
     async update(id: string, patch: Partial<typeof fundingSources.$inferInsert>) {
+      const [prev] = await db.select({ secretId: fundingSources.secretId, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));
       const [row] = await db.update(fundingSources).set(patch).where(eq(fundingSources.id, id)).returning();
+      // A changed key or provider belongs to a different account: drop cached provider readings and failure backoffs,
+      // so the old account's balance isn't shown for up to a day or until the 5-minute refresh passes (BOS-4260 review).
+      const keyChanged = patch.secretId !== undefined && patch.secretId !== prev?.secretId;
+      const providerChanged = patch.provider !== undefined && patch.provider !== prev?.provider;
+      if (keyChanged || providerChanged) {
+        await db.delete(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, id));
+        lastFailed.delete(usageFailedKey(id));
+        lastFailed.delete(accountFailedKey(id));
+      }
       return row!;
     },
 
@@ -759,6 +976,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       return db.select().from(fundingSources).orderBy(fundingSources.name);
     },
 
+    async notRecorded(id: string, since: Date, now: Date, companyId?: string) {
+      return notRecordedRuns(id, since, now, companyId);
+    },
+
     async status(id: string, now = new Date(), timeZone = "Europe/London") {
       const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, id));
       if (!source) return null;
@@ -774,6 +995,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       // the account stopped reporting leaves the list; its saved on/off choice stays in quotaDisabledWindows (BOS-1916).
       // Synthetic keeps every name it has fed in, as before.
       const windowsSeen = source.kind !== "subscription" ? [] : source.provider === "synthetic" ? [...new Set((await db.selectDistinct({ window: quotaSamples.window }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, id))).map((r) => r.window))].sort() : quota.map((q) => q.window).sort();
+      const low = await this.opencodeLowSince(id, now, 7, timeZone);
+      const shares = await sharesOf(source);
+      const week = source.kind === "subscription" ? await weekByCompany(source, now) : { weekly: [], meters: [] };
+      const weekly = week.weekly.filter((w) => quota.some((q) => q.window === w.window));
       return {
         source,
         credit,
@@ -785,6 +1010,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         providerQuota: await providerQuota(source),
         /** The provider's own read-only usage figure beside Boss Man's count (BOS-3337); null when it has no endpoint or key. */
         providerUsage: await providerUsage(source),
+        /** A provider that reports this cycle's balance (Ollama Cloud, BOS-4260); null for other providers, no key, or no reading. */
+        providerAccount: await providerAccount(source),
         daily: await this.daily(id, now, timeZone),
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,
@@ -793,7 +1020,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         weeks: await this.weeklyHistory(id, now),
         byCompany: await this.byCompany(id, now, 7, timeZone),
         /** Each company's part of the plan's own weekly reading (BOS-4674), for the weekly limits shown above it. */
-        weeklyShares: source.kind === "subscription" ? (await weekByCompany(source, now)).filter((w) => quota.some((q) => q.window === w.window)) : [],
+        weeklyShares: await withShareStandings(source, weekly, shares, now, week.meters),
+        /** The saved shares between companies and the lending switch (DR-099, BOS-4677). */
+        shares,
         whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
         unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
         /**
@@ -802,7 +1031,13 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
          * null when every OpenCode run in it was served by OpenCode 2.x (every call counted) or none is OpenCode; see
          * `incompleteSince`.
          */
-        incompleteSince: await this.incompleteSince(id, now, 7, timeZone),
+        incompleteSince: low.incompleteSince,
+        /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */
+        incompleteUntil: low.incompleteUntil,
+        /** BOS-4508: the earliest OpenCode 1.x run served by a runner counting from OpenCode's own store; normally misses only the one title call per session (a failed store read falls back to the last model call). */
+        titleCallLowSince: low.titleCallLowSince,
+        /** BOS-4508: the latest store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
+        titleCallLowUntil: low.titleCallLowUntil,
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -834,12 +1069,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     },
 
     /**
-     * BOS-3540: on OpenCode 1.x a run records only its last model call's tokens (the ACP prompt reply carries one
-     * step, and 1.x sends no per-call token figure the runner could sum), so an OpenCode run's tokens — and, for a
+     * BOS-3540: on OpenCode 1.x a run normally records only its last model call's tokens (the ACP prompt reply carries
+     * one step, and 1.x sends no per-call token figure the runner could sum), so an OpenCode run's tokens — and, for a
      * source priced from tokens (Ollama Cloud), its money — read low by about the number of calls in the turn. Those
-     * figures were never stored apart from the low reply and cannot be re-costed. The real fix is the runner moving to
-     * OpenCode 2.x, whose reply carries the whole turn (its own ticket, after BOS-4046); this ticket makes the card
-     * say so instead of quietly claiming the low days are complete.
+     * figures were never stored apart from the low reply and cannot be re-costed. A runner moving to OpenCode 2.x, or
+     * counting from OpenCode's own store (BOS-4505), counts every call; this ticket makes the card say which runs read
+     * low instead of quietly claiming the low days are complete.
      *
      * Each run is judged by the OpenCode version that actually served it, from the runner's version history
      * (`opencode-version.ts`), not by what the runner reports now (Rex and Dougal: judging by the current runner hid
@@ -847,10 +1082,26 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * falsely flagged 2.x runs). A run whose version is unknown reads low. The window is the same `usageWindow` the
      * day bars and totals use (BOS-3593). A Claude or Codex run is unaffected (their reply already adds up every step).
      */
-    async incompleteSince(id: string, now = new Date(), days = 7, timeZone = "Europe/London"): Promise<Date | null> {
+    /**
+     * BOS-4508: splits the low-reading OpenCode runs in the window into the two reasons they read low and gives the
+     * first and last run of each kind, so the card can bound each note to the runs it is about even in a week of
+     * change or after a rollback:
+     *  - `incompleteSince`/`incompleteUntil`: 1.x (or unknown) runs not counted from OpenCode's store, which hold only
+     *    the last model call;
+     *  - `titleCallLowSince`/`titleCallLowUntil`: 1.x (or unknown) runs counted from the store (BOS-4505), which hold
+     *    every call except the one small title call OpenCode makes for each new session. BOS-4618 tracks runs whose
+     *    store read failed and fell back to the last model call, which the note must not claim complete.
+     * 2.x runs count every call and are never flagged. Each run is judged by the runner's histories at its start.
+     */
+    async opencodeLowSince(
+      id: string,
+      now = new Date(),
+      days = 7,
+      timeZone = "Europe/London",
+    ): Promise<{ incompleteSince: Date | null; incompleteUntil: Date | null; titleCallLowSince: Date | null; titleCallLowUntil: Date | null }> {
       const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       // A funding source is shared across companies and a runner is per company, so each OpenCode run is judged by the
-      // version history of the runner of the company it ran for. `runners.company_id` is unique, so the join is one row.
+      // histories of the runner of the company it ran for. `runners.company_id` is unique, so the join is one row.
       const rows = await db
         .select({ startedAt: runs.startedAt, runnerId: runners.id })
         .from(runs)
@@ -859,17 +1110,37 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), eq(agents.agentKind, "opencode"), servedBy(id)))
         .orderBy(runs.startedAt);
       const histories = new Map<string, OpencodeTransition[]>();
+      const storeHistories = new Map<string, OpencodeStoreTransition[]>();
       const historyOf = async (runnerId: string | null) => {
-        if (!runnerId) return []; // no runner row for that company: its version is unknown, so the run reads low
-        let h = histories.get(runnerId);
-        if (!h) {
-          h = await opencodeTransitions(db, runnerId);
-          histories.set(runnerId, h);
+        if (!runnerId) return { versions: [], stores: [] }; // no runner row: version and store count unknown, so it reads low
+        let versions = histories.get(runnerId);
+        if (!versions) {
+          versions = await opencodeTransitions(db, runnerId);
+          histories.set(runnerId, versions);
         }
-        return h;
+        let stores = storeHistories.get(runnerId);
+        if (!stores) {
+          stores = await opencodeStoreTransitions(db, runnerId);
+          storeHistories.set(runnerId, stores);
+        }
+        return { versions, stores };
       };
-      for (const r of rows) if (majorAt(await historyOf(r.runnerId), r.startedAt) < 2) return r.startedAt;
-      return null;
+      let incompleteSince: Date | null = null;
+      let incompleteUntil: Date | null = null;
+      let titleCallLowSince: Date | null = null;
+      let titleCallLowUntil: Date | null = null;
+      for (const r of rows) {
+        const h = await historyOf(r.runnerId);
+        if (majorAt(h.versions, r.startedAt) >= 2) continue;
+        if (storeCountedAt(h.stores, r.startedAt)) {
+          titleCallLowSince ??= r.startedAt;
+          titleCallLowUntil = r.startedAt;
+        } else {
+          incompleteSince ??= r.startedAt;
+          incompleteUntil = r.startedAt;
+        }
+      }
+      return { incompleteSince, incompleteUntil, titleCallLowSince, titleCallLowUntil };
     },
 
     /**
@@ -877,14 +1148,18 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * (a subscription's real measure) and the money its cost events add up to. Days are the
      * owner's local days (e.g. BST in a UK summer), since that's how Claude's limits are shown.
      */
-    async daily(id: string, now = new Date(), timeZone = "Europe/London", days = 7) {
+    async daily(id: string, now = new Date(), timeZone = "Europe/London", days = 7, companyId?: string) {
       // Calendar dates in that zone and the instant the oldest starts: the one window all the card's figures read (BOS-3593).
       const { dates, start: since } = usageWindow(now, timeZone, days);
       const runsHere = await db
         .select({ startedAt: runs.startedAt, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
         .from(runs)
-        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)));
-      const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now)));
+        .leftJoin(engagements, eq(engagements.id, runs.engagementId))
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id), companyId ? sql`coalesce(${engagements.requesterCompanyId}, ${runs.companyId}) = ${companyId}` : undefined));
+      const moneyWhere = companyId
+        ? and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now), sql`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId}) = ${companyId}`)
+        : and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now));
+      const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(moneyWhere);
       // One pass per row, not one per row per day (BOS-643: a week of runs froze the server).
       // `tokens` is all four kinds (BOS-3425); `inputTokens`/`outputTokens` are kept for older readers.
       const byDay = new Map(dates.map((d) => [d, { day: d, runs: 0, tokens: ZERO_TOKENS(), inputTokens: 0, outputTokens: 0, costMicros: 0 }]));
@@ -946,11 +1221,21 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * Man's own calls outside an agent run (BOS-3334) are held apart in `bossCalls`, from their cost rows, by what made
      * the call, and kept out of the agent and project splits so no agent looks like it spent them.
      */
-    async whoUsedIt(id: string, now = new Date(), days = 7, top = 5, timeZone = "Europe/London") {
+    async whoUsedIt(id: string, now = new Date(), days = 7, top = 5, timeZone = "Europe/London", companyId?: string) {
       const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       const micros = sql<number>`coalesce(sum(${costEvents.costMicros}), 0)::float8`;
-      const costWhere = and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now));
-      const runWhere = and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id));
+      const costWhere = and(
+        eq(costEvents.fundingSourceId, id),
+        gte(costEvents.occurredAt, since),
+        lte(costEvents.occurredAt, now),
+        companyId ? sql`coalesce(${costEvents.chargedCompanyId}, ${costEvents.companyId}) = ${companyId}` : undefined,
+      );
+      const runWhere = and(
+        gte(runs.startedAt, since),
+        lte(runs.startedAt, now),
+        servedBy(id),
+        companyId ? sql`coalesce(${engagements.requesterCompanyId}, ${runs.companyId}) = ${companyId}` : undefined,
+      );
       // Spend as before: every cost row on the source, Boss Man's own calls included (they are part of the total).
       const [spend] = await db.select({ micros }).from(costEvents).where(costWhere);
       const totalMicros = Number(spend?.micros ?? 0);
@@ -962,7 +1247,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .groupBy(costEvents.caller);
       // Tokens from the runner's own runs (all four kinds) plus Boss Man's own calls, so the total is everything the
       // source used and the shares add to 100%. The agent and project splits read only the runs.
-      const [runTotals] = await db.select(runTokensExpr()).from(runs).where(runWhere);
+      const [runTotals] = await db.select(runTokensExpr()).from(runs).leftJoin(engagements, eq(engagements.id, runs.engagementId)).where(runWhere);
       const totalTokens = bossRows.reduce((acc, r) => (addTokens(acc, tokensFromRow(r)), acc), tokensFromRow(runTotals));
       if (totalTokens.total <= 0 && totalMicros <= 0) return { days, totalTokens: ZERO_TOKENS(), totalMicros: 0, agents: [], projects: [], bossCalls: [] };
       // Spend per agent and per project, from the agent-run cost rows (a caller row would otherwise land under "No project").
@@ -986,6 +1271,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .select({ key: runs.agentId, name: agents.name, ...runTokensExpr(), engaged: sql<boolean>`coalesce(bool_or(${runs.engagementId} is not null), false)` })
         .from(runs)
         .leftJoin(agents, eq(agents.id, runs.agentId))
+        .leftJoin(engagements, eq(engagements.id, runs.engagementId))
         .where(runWhere)
         .groupBy(runs.agentId, agents.name);
       // Tokens per project. Engagement work is charged to the requester's company and project (R26), as its spend is; any
