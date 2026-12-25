@@ -139,6 +139,7 @@ describe("24 hours of live check jobs with urgent same-files tickets arriving (B
       // The case is really met, several times over.
       expect(r.urgentArrivals).toBeGreaterThanOrEqual(3);
       expect(r.ranOnPast).toBeGreaterThanOrEqual(r.urgentArrivals);
-    }, 180_000);
+      // About 10 to 17 s here; the limit only catches a hang, on GitHub's slower machines too.
+    }, 300_000);
   }
 });
