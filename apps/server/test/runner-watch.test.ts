@@ -43,7 +43,7 @@ async function setup(names: string[]) {
     notify: async (n) => void notes.push(n),
     alert: async (a) => {
       alertsRaised.push(a);
-      await db.insert(decisions).values({ companyId: a.companyId, kind: "question", question: a.question, recommendedOption: "Got it", dedupeKey: a.dedupeKey });
+      await db.insert(decisions).values({ companyId: a.companyId, kind: "question", question: a.question, recommendedOption: "Got it", dedupeKey: a.dedupeKey }).onConflictDoNothing();
     },
     now: () => new Date(t),
   });
@@ -423,6 +423,24 @@ describe("runner watch: stopping a runner withdraws its offline card (BOS-735)",
     expect(s.alertsRaised).toHaveLength(2);
     const cards = await s.db.select().from(decisions).where(eq(decisions.companyId, s.rows[0]!.companyId));
     expect(cards.map((c) => c.status).sort()).toEqual(["open", "withdrawn"]);
+  });
+
+  it("raises a new card when a runner drops again after its offline card was answered (BOS-4788)", async () => {
+    const s = await setup(["Alpha"]);
+    const outage = async () => {
+      s.up.clear();
+      await s.watch.step();
+      s.advance(OFFLINE_REPORT_MS);
+      await s.watch.step();
+    };
+    await s.watch.step();
+    await outage();
+    await s.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date() }).where(eq(decisions.companyId, s.rows[0]!.companyId));
+    s.up.add(s.rows[0]!.id);
+    await s.watch.step();
+    await outage();
+    const cards = await s.db.select().from(decisions).where(eq(decisions.companyId, s.rows[0]!.companyId));
+    expect(cards.map((c) => c.status).sort()).toEqual(["answered", "open"]);
   });
 
   it("withdraws the card too when the launcher stops wanting the runner (the older stop path), with no \"is back\" note", async () => {

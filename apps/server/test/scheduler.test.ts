@@ -1214,6 +1214,12 @@ describe("scheduler", () => {
       expect(await unblockedWakes(waiting.id)).toHaveLength(0);
       await ctx.req("POST", "/api/sweep");
       expect(await notices()).toHaveLength(1);
+      // BOS-4788: answered without assigning anyone, then it waits on more work that finishes a day later.
+      await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date(Date.now() - 25 * 60 * 60_000) }).where(eq(decisions.id, (await notices())[0]!.id));
+      const y = await mk("Y");
+      await ctx.req("POST", `/api/tickets/${waiting.id}/dependencies`, { ticketId: y.id });
+      await ctx.req("PATCH", `/api/tickets/${y.id}`, { state: "done" });
+      expect((await ctx.db.select().from(decisions)).filter((d) => d.question.includes('"Orphan"') && d.status === "open")).toHaveLength(1);
     });
 
     it("the sweep releases an already-stuck ticket exactly once", async () => {

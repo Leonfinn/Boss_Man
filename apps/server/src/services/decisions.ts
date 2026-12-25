@@ -959,6 +959,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
   // BOS-1650: every step was a `[when <fact>]` step whose fact is false, so there is nothing for the owner to do.
   // No card; the ticket says why. (The pass runs again at the next go-live, which settles the facts afresh.)
   if (!check.steps.length && check.dropped.length) {
+    await closeSetupFix(db, t.tickets, "Nothing left in the setup steps for the owner to do.");
     await record(db, { companyId: t.companyId, ticketId: first.ticketId, kind: "decision_raised", summary: `No setup card for "${first.title}": Boss Man checked its record at go-live and ${[...new Set(check.dropped.map((d) => d.fact))].map((f) => `"${f}" is not true`).join(", ")}, so there is nothing for the owner to do.`, at: new Date() });
     return null;
   }
@@ -989,10 +990,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
     .returning({ id: decisions.id, companyId: decisions.companyId });
   if (!row) return null;
   // The steps went out, so a CEO card about them is done with (DR-052).
-  for (const x of t.tickets) {
-    await clearOwnerTodo(db, ownerSetupFixKey(x.ticketId), `The fixed setup steps went to the owner.`);
-    await releaseClearedKey(db, ownerSetupFixKey(x.ticketId));
-  }
+  await closeSetupFix(db, t.tickets, `The fixed setup steps went to the owner.`);
   await record(db, {
     companyId: row.companyId,
     ticketId: first.ticketId,
@@ -1005,6 +1003,13 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
 
 /** The dedupe key for the CEO's card about a live ticket whose setup steps failed the card check (DR-052). */
 export const ownerSetupFixKey = (ticketId: string) => `owner-setup-fix:${ticketId}`;
+
+async function closeSetupFix(db: Db, covered: { ticketId: string }[], why: string) {
+  for (const x of covered) {
+    await clearOwnerTodo(db, ownerSetupFixKey(x.ticketId), why);
+    await releaseClearedKey(db, ownerSetupFixKey(x.ticketId));
+  }
+}
 export const OWNER_SETUP_FIX_PREFIX = "owner-setup-fix:";
 
 /**

@@ -309,6 +309,26 @@ describe("errors", () => {
     expect(card!.status).not.toBe("open");
   });
 
+  it("raises a new card when the token stops working again after its card was answered (BOS-4788)", async () => {
+    const c = await setup();
+    const cards = () => t!.db.select().from(decisions).where(eq(decisions.companyId, c.company.id));
+    const pass = async (mode: "ok" | "401") => {
+      c.gh.mode = mode;
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass("401");
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    await pass("401");
+    expect(await cards()).toHaveLength(1);
+    await pass("ok");
+    await pass("401");
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).not.toBe(first!.id);
+  });
+
   it("says plainly when the repo isn't found, the token lacks a permission, or no token is granted", async () => {
     const c = await setup();
     c.gh.mode = "404";
@@ -633,5 +653,26 @@ describe("security alerts (BOS-1929)", () => {
     await c.svc.runOne(c.project.id);
     expect((await c.svc.get(c.project.id))!.alertsError).toBeNull();
     expect((await t!.db.select().from(decisions).where(eq(decisions.companyId, c.company.id)))[0]!.status).not.toBe("open");
+  });
+
+  it("raises a new card when the alerts become unreadable again after that card was answered (BOS-4788)", async () => {
+    const c = await setup();
+    c.gh.secrets = [];
+    const cards = () => t!.db.select().from(decisions).where(eq(decisions.companyId, c.company.id));
+    const pass = async (dependabot: "forbidden" | []) => {
+      c.gh.dependabot = dependabot;
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass("forbidden");
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    await pass("forbidden");
+    expect(await cards()).toHaveLength(1);
+    await pass([]);
+    await pass("forbidden");
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).not.toBe(first!.id);
   });
 });

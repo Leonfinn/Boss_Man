@@ -204,6 +204,12 @@ describe("charge-back (R26)", () => {
     const alerts = await ctx.db.select().from(decisions).where(eq(decisions.kind, "budget"));
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toMatchObject({ companyId: ctx.appCo.company.id, question: '"Deploy v1.4" has used its $1.00 cost cap. Further work on it is charged to the providing company.' });
+
+    // BOS-4788: a raised cap that is reached again after the first notice was answered warns again.
+    await ctx.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date() }).where(eq(decisions.id, alerts[0]!.id));
+    await ctx.db.update(engagements).set({ budgetCapMicros: 2_000_000 }).where(eq(engagements.id, e.id));
+    await cost(1.5);
+    expect(await ctx.db.select().from(decisions).where(eq(decisions.kind, "budget"))).toHaveLength(2);
   });
 
   it("launches provider tickets as engagement runs", async () => {
