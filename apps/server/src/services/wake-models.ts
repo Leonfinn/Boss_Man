@@ -152,8 +152,8 @@ export async function loadWakeModelRunState(
   ticketPairs: Array<{ agentId: string; ticketId: string }>,
   agentModels: Array<{ agentId: string; model: string }>,
 ): Promise<Pick<WakeModelPass, "lastOnTicket" | "lastSteppedDown">> {
-  const lastOnTicket = new Map<string, WakeModelTicketRun>();
-  const lastSteppedDown = new Map<string, string | null>();
+  const lastOnTicket = new Map<string, WakeModelTicketRun>(); // not state: local to this call
+  const lastSteppedDown = new Map<string, string | null>(); // not state: local to this call
   const tickets = [...new Map(ticketPairs.map((p) => [ticketRunKey(p.agentId, p.ticketId), p])).values()];
   if (tickets.length) {
     const rows = rowsOf<{ agentId: string; ticketId: string; steppedDown: boolean; changedAnything: boolean | null; outcome: string | null }>(
