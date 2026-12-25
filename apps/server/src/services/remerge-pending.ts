@@ -8,7 +8,7 @@
 //  - While it is pending, holdsSameFilesPlace counts A as in the line: overlapHold holds B tickets moving to review behind
 //    it and releaseLeftOverlapHolds keeps the links it made.
 //  - At the send-back, approved same-files tickets whose merge check has not started get the existing yield link (B waits
-//    on A until merged, approvals kept). A ticket whose merge check is already running is left alone.
+//    on A until merged, approvals kept). A ticket whose merge check is already running or has passed is left alone.
 //  - Ceiling, so nothing starves: pending ends when A is approved again (the merge line holds it from there), leaves for
 //    another reason (a review sends it back, it is closed or parked), or after REMERGE_PENDING_MS. Ending without a
 //    return, the CEO gets one line (endRemergePending) and the same-files holds drop through the existing release with
@@ -19,11 +19,11 @@
 import { and, desc, eq, gt, gte, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, checkJobs, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
+import { activity, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
-import { OVERLAP_HOLD_KIND } from "./overlap-hold.js";
+import { mergeCheckUnderWay, OVERLAP_HOLD_KIND } from "./overlap-hold.js";
 import { priorSignoff } from "./signoff.js";
 import { addTicketDependency, ticketBlockerFinished } from "./ticket-links.js";
 
@@ -79,11 +79,10 @@ export async function markRemergePending(db: Db, ticketId: string, reason: strin
     const yielded: string[] = [];
     for (const b of t.diffFiles?.length ? await sharedWithOpenTickets(db, t, t.diffFiles) : []) {
       if (b.state !== "review" || !(await inMergeLine(db, b.ticketId)).inLine) continue;
-      // Its merge check already runs: left alone (stopping it is the CEO's call). Accepted gap (code review, round 1): a B
-      // whose merge check starts a moment after this read, or whose attempt is already past its merge waits, gets the link
-      // but lands anyway; the link then waits on nothing a merged B needs. Ordering two landings is best effort, never a stop.
-      const [running] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, b.ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running"))).limit(1);
-      if (running) continue;
+      // Its merge check already runs or has passed: left alone. The hold is read again just before the push (BOS-3888), so a link
+      // added now would throw that check away and restart the ones behind it, while A is out fixing its clash (BOS-4657).
+      // Accepted gap: a B whose merge check starts a moment after this read gets the link and is held at that point.
+      if (await mergeCheckUnderWay(db, b.ticketId)) continue;
       const [either] = await db
         .select({ id: ticketDependencies.id })
         .from(ticketDependencies)

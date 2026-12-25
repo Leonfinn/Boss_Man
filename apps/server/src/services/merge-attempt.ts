@@ -32,6 +32,7 @@ import { CHECK_MAIN_FAULT_KIND, failingTestFiles } from "./main-rerun.js";
 import { redCovers } from "./main-rot.js";
 import { mergeRounds } from "./merge-rounds.js";
 import { recordTicketMerge } from "./ticket-merges.js";
+import { takeTurnWhenReady } from "./overlap-hold.js";
 import { logSignature } from "./known-failure-signature.js";
 import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
 import { markRemergePending } from "./remerge-pending.js";
@@ -451,6 +452,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // that is the only way for a merge with checks; a pull-request landing still runs them on the branch (unqueuedChecks).
   const checkPrio = await ticketCheckPriority(db, t); // BOS-1403: urgent/fixesMergeCheck 0, ordinary 1, background lane 2
   const serverChecks = landing !== "pull_request" && checks.length > 0;
+  // BOS-4657: nothing above refused this merge, so the ticket is ready. An urgent one takes its turn from the same-files tickets
+  // let through first while it wasn't, unless their check has passed. Before the merge rounds, so it queues behind none of them.
+  await takeTurnWhenReady(db, ticketId, { trial: deps.runners });
 
   const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, deepAdded, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
   // BOS-1070: the GitHub CI step (merge-ci-step.ts) sets attempt.ci when this merge waits for GitHub CI.

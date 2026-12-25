@@ -17,11 +17,13 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { createLeader } from "../src/leader.js";
 import { trainSeatList } from "../src/services/stuck-line-reconcile.js";
-import { activity, checkJobs, checkResults, decisions, projects, reviewRequests, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, checkResults, decisions, projects, reviewRequests, settings, ticketDependencies, tickets } from "../src/db/schema.js";
+import { URGENT_YIELD_STOP_TEXT } from "../src/services/merge-rounds.js";
 import { checkQueue, FIX_FIRST_TEXT } from "../src/services/check-queue.js";
 import { resetTrains } from "../src/services/merge-train.js";
+import { lineEvent } from "../src/services/merge-line.js";
 import { overlapHold } from "../src/services/overlap-hold.js";
-import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
+import { answerTrial, clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 import { holdView } from "../src/services/review-holds.js";
 import { setInfraRetryBase } from "../src/services/review.js";
 
@@ -180,7 +182,7 @@ function fakeGitHub(git: ReturnType<typeof fakeGit>) {
  * served (BOS-3983): a queued job starts only when the real queue serves it (its status order, which is servable(): a red main
  * holds back every merge job without fixesMain). parkJobs: these tickets' queued merge jobs are left queued.
  */
-async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: string) => boolean; afterGatePassMs?: number; served?: boolean; parkJobs?: (who: string) => boolean; leader?: boolean } = {}) {
+async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: string) => boolean; afterGatePassMs?: number; served?: boolean; parkJobs?: (who: string) => boolean; leader?: boolean; /** BOS-4657: the runner answers trial merges; every shared file really clashes. */ trialMerges?: boolean } = {}) {
   resetTrains();
   const git = fakeGit();
   const gh = fakeGitHub(git);
@@ -214,6 +216,7 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
       const requestId = (c as { requestId: string }).requestId;
       const reply = (data: unknown) => queueMicrotask(() => b.runners.resolveReply({ requestId, ok: true, data }));
       if (c.type === "workspace.diff") reply(DIFF);
+      if (c.type === "workspace.trialMerge") void answerTrial(c, clashOnSharedFiles(db)).then(reply);
       if (c.type === "workspace.carried") reply({ carried: [] });
       if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
       if (c.type === "workspace.merge") {
@@ -235,7 +238,7 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
     // Deliberately omit "check-jobs": this harness drives `checkJobs` directly via `jobLoop` (honouring `parkJobs`/`holdJobs`)
     // and ignores `check.run`. Advertising "check-jobs" lets the real `checkDispatcher.pump()` (e.g. from `cancelCheck` when a
     // ticket leaves review) claim parked jobs and set `startedAt`, tripping `train.checkStarted` before `parkJobs` releases them.
-    ["carried-check", "merge-base", "merge-pin", "ci-publish"],
+    ["carried-check", "merge-base", "merge-pin", "ci-publish", ...(opts.trialMerges ? (["trial-merge"] as const) : [])],
   );
   connect(built);
   /** BOS-4239: the copy now in charge after a hand-over, on the same database and runner, with a fresh train. */
@@ -319,7 +322,7 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
   }, stopJobs: async () => {
     stopped = true;
     await jobLoop;
-  }, db, git, gh, req, ticket, approve, outcome, waitFor, names, events, allEvents, summaries, stateOf, companyId: company.id, projectId: project.id, workerId: worker.id, get serverStatus() { return built.serverStatus; }, faults, lead, promote, reviewed, restart };
+  }, db, git, gh, req, ticket, approve, outcome, waitFor, names, events, allEvents, summaries, stateOf, companyId: company.id, projectId: project.id, workerId: worker.id, get serverStatus() { return built.serverStatus; }, get scheduler() { return built.scheduler; }, faults, lead, promote, reviewed, restart };
   ctx = out;
   return out;
 }
@@ -661,25 +664,34 @@ describe("merge train: one GitHub push per stack (BOS-4239)", () => {
 // second failure then ended in "Passed, held" on those links instead of going back, its running check held a slot 5 minutes
 // after it left, and it would have rejoined the line to fail a third time.
 describe("merge train: a front seat whose own GitHub CI failure stands goes back (BOS-3747)", () => {
-  it("an urgent same-file ticket's yield link doesn't hold it: it goes back, its running check is stopped, the seat behind lands", async () => {
-    const c = await setup({ holdJobs: (who) => who === "A" });
-    // A breaks GitHub CI: every commit holding A fails (once the urgent ticket has moved to review), and so does GitHub's
+  // BOS-4657 changed when the yield link can be added: an urgent ticket that isn't approved no longer makes a ticket whose
+  // merge check is running or passed yield, and an approved one stops a still-running check at once (merge-urgent-yield-
+  // mid-check.test.ts). The case left for BOS-3747 is the one here: A's gate check has passed and A waits on its GitHub run
+  // when an approved urgent same-file ticket joins the line, so A yields; then A's own GitHub failure stands. (A running
+  // check stopped by GitHub's verdict is covered in ci-wait-restarts.test.ts and merge-ci-gate.test.ts.)
+  it("an urgent same-file ticket's yield link doesn't hold it: it goes back with nothing left running, the seat behind lands", async () => {
+    const c = await setup();
+    // A breaks GitHub CI: every commit holding A fails (once A has yielded to the urgent ticket), and so does GitHub's
     // re-run of the failed jobs. B's run without A passes.
     let yielded = false;
     c.gh.state.ci = (has) => (has.includes("A") ? (yielded ? "failed" : "running") : "passed");
     c.gh.state.retried = (has) => (has.includes("A") ? "failed" : "passed");
     const [a, b] = [await c.ticket("A"), await c.ticket("B")];
     await c.db.update(tickets).set({ diffFiles: ["src/a.ts"] }).where(eq(tickets.id, a));
-    // The urgent ticket moves to review once A is in the line, as on 5 Dec: the real overlap hold makes A yield to it.
     const urgent = await c.ticket("U");
     await c.db.update(tickets).set({ urgent: true, diffFiles: ["src/a.ts"] }).where(eq(tickets.id, urgent));
     await c.approve(a);
-    expect(await c.waitFor(() => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "A"))).toBe(true);
+    // A's gate check passes; A now waits on its GitHub run.
+    const aPassed = async () => (await c.db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, a), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed")))).length > 0;
+    expect(await c.waitFor(aPassed)).toBe(true);
     await c.approve(b);
     expect(await c.waitFor(() => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "B"))).toBe(true);
     // B changes another file, so only A yields to the urgent ticket.
     await c.db.update(tickets).set({ diffFiles: ["src/b.ts"] }).where(eq(tickets.id, b));
-    // BOS-4470: the yield follows a real clash from the trial merge; here the shared file really clashes.
+    // The urgent ticket is approved and in the merge queue (only its line row: it is not merged in this test), so the real
+    // overlap hold makes A yield to it. BOS-4470: the yield follows a real clash from the trial merge; here the shared
+    // file really clashes.
+    await lineEvent(c.db, { id: urgent, companyId: c.companyId }, { event: "approved", by: "Reviewer" });
     expect((await overlapHold(c.db, urgent, { trial: await fakeTrialRunner(c.db, c.companyId, clashOnSharedFiles(c.db)) })).yielded).toEqual([a]);
     yielded = true;
     expect(await c.outcome(a)).toBe("verify_failed");
@@ -688,11 +700,10 @@ describe("merge train: a front seat whose own GitHub CI failure stands goes back
     expect(await holdView(c.db, a)).toBeNull();
     expect((await c.events(a, "hold_started")).filter((e) => e.hold === "waits_on")).toEqual([]);
     expect(await c.db.select({ passed: checkResults.passed }).from(checkResults).where(and(eq(checkResults.ticketId, a), eq(checkResults.kind, "ci")))).toEqual([{ passed: false }]);
-    // Its merge check, still running when GitHub's verdict came, was stopped with the verdict: no slot held after it left.
-    const aJobs = await c.db.select({ state: checkJobs.state, reason: checkJobs.reason }).from(checkJobs).where(eq(checkJobs.ticketId, a));
+    // No check of A is left queued or running after it went back.
+    const aJobs = await c.db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.ticketId, a));
     expect(aJobs.length).toBeGreaterThan(0);
     expect(aJobs.filter((j) => j.state === "queued" || j.state === "running")).toEqual([]);
-    expect(aJobs.some((j) => j.state === "cancelled" && /left the merge line/.test(j.reason ?? ""))).toBe(true);
     // The seat behind restacks without A (uncharged) and lands.
     expect(await c.outcome(b)).toBe("merged");
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["B"]);
@@ -718,6 +729,126 @@ describe("merge train: a front seat whose own GitHub CI failure stands goes back
     expect(await c.db.select().from(checkResults).where(and(eq(checkResults.ticketId, b), eq(checkResults.kind, "ci"), eq(checkResults.passed, false)))).toEqual([]);
     expect(await c.stateOf(b)).toBe("done");
     expect(c.git.pushes[0]?.ticket).toBe("B");
+  }, 60_000);
+});
+
+// BOS-4657: on 23 Dec an urgent ticket that wasn't approved yet took an approved ticket's slot mid-check: a 65-minute pass was
+// thrown away and the two checks stacked behind it restarted. A is that approved ticket, C, D, … are stacked on it and touch
+// other files, and U is the urgent ticket that changes the same file as A. The two-ticket cases are in
+// merge-urgent-yield-mid-check.test.ts.
+describe("an urgent same-files ticket and the stack behind the one it clashes with (BOS-4657)", () => {
+  /** A and the ones behind it are approved and in their merge checks (as many as the slots hold; with 1 slot C waits for its turn). Then U moves to review. */
+  const stackThenUrgent = async (slots: number, o: { leader?: boolean } = {}) => {
+    const holding = new Set<string>();
+    const c = await setup({ slots, trialMerges: true, leader: o.leader, holdJobs: (who) => holding.has(who) });
+    const names = ["A", "C", "D", "E", "F"].slice(0, Math.max(2, slots));
+    const ids: string[] = [];
+    for (const name of names) {
+      const id = await c.ticket(name);
+      await c.reviewed(id);
+      ids.push(id);
+      holding.add(name);
+    }
+    const checking = ids.slice(0, slots);
+    for (const id of ids) {
+      await c.approve(id);
+      // Each is in the queue (its check running, or waiting for the one slot) before the next is approved.
+      expect(await c.waitFor(async () => (checking.includes(id) ? (await jobs(c, id)).at(-1)?.state === "running" : (await c.events(id, "hold_started")).some((e) => e.hold === "train")))).toBe(true);
+    }
+    // Every fake diff names src/a.ts; the ones behind A really change another file.
+    await c.db.update(tickets).set({ diffFiles: ["src/a.ts"] }).where(eq(tickets.id, ids[0]!));
+    await c.db.update(tickets).set({ diffFiles: ["src/other.ts"] }).where(inArray(tickets.id, ids.slice(1)));
+    const u = await c.ticket("U");
+    await c.db.update(tickets).set({ urgent: true, diffFiles: ["src/a.ts"] }).where(eq(tickets.id, u));
+    await c.scheduler.onTicketReview(u, null);
+    return { c, holding, names, a: ids[0]!, behind: ids.slice(1), checking, u };
+  };
+  /** A ticket's merge checks, oldest first. */
+  const jobs = (c: Ctx, id: string) => c.db.select({ id: checkJobs.id, state: checkJobs.state, reason: checkJobs.reason }).from(checkJobs).where(and(eq(checkJobs.ticketId, id), eq(checkJobs.kind, "merge"))).orderBy(asc(checkJobs.enqueuedAt));
+  /** The reviews the move to review opened pass, then the approval that starts U's merge. */
+  const approveU = async (c: Ctx, u: string) => {
+    const passed = await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(and(eq(reviewRequests.ticketId, u), eq(reviewRequests.status, "pending"))).returning({ id: reviewRequests.id });
+    expect(passed.length).toBeGreaterThan(0);
+    await c.approve(u);
+  };
+  const waitsOn = async (c: Ctx, id: string) => (await c.db.select({ b: ticketDependencies.blockerTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, id))).map((r) => r.b);
+
+  for (const slots of [1, 3, 5]) {
+    it(`${slots} slot${slots > 1 ? "s" : ""}: U isn't approved, so A lands on its own check and the checks stacked behind it are never restarted`, async () => {
+      const { c, holding, names, a, behind, checking } = await stackThenUrgent(slots);
+      expect(await waitsOn(c, a)).toEqual([]);
+      const before = new Map<string, Awaited<ReturnType<typeof jobs>>>();
+      for (const id of checking) before.set(id, await jobs(c, id));
+
+      holding.delete("A");
+      expect(await c.outcome(a)).toBe("merged");
+      // The very same jobs are still running after A merged: not cancelled, not replaced.
+      for (const id of checking.slice(1)) expect(await jobs(c, id)).toEqual(before.get(id));
+
+      holding.clear();
+      for (const id of behind) expect(await c.outcome(id)).toBe("merged");
+      expect(c.git.pushes.map((p) => p.ticket)).toEqual(names);
+      expect(await c.allEvents("restacked")).toEqual([]);
+      for (const id of [a, ...behind]) expect((await jobs(c, id)).map((j) => j.state)).toEqual(["passed"]);
+    }, 60_000);
+
+    it(`${slots} slot${slots > 1 ? "s" : ""}: U is approved while A's check runs, so that check stops and U lands before A; everything approved still lands`, async () => {
+      const { c, holding, names, a, behind, u } = await stackThenUrgent(slots);
+      await approveU(c, u);
+      expect(await c.waitFor(async () => (await jobs(c, a))[0]?.state === "cancelled")).toBe(true);
+      expect((await jobs(c, a))[0]!.reason).toBe(URGENT_YIELD_STOP_TEXT);
+      expect(await waitsOn(c, a)).toEqual([u]);
+      holding.clear();
+      expect(await c.waitFor(async () => (await Promise.all([u, a, ...behind].map(c.stateOf))).every((s) => s === "done"), 30_000)).toBe(true);
+      const landed = c.git.pushes.map((p) => p.ticket);
+      expect([...landed].sort()).toEqual([...names, "U"].sort());
+      expect(landed.indexOf("U")).toBeLessThan(landed.indexOf("A"));
+    }, 60_000);
+  }
+
+  it("a server restart after U was let wait: A's running check is taken over, not replaced, and lands with the stack behind it", async () => {
+    const { c, holding, a, behind } = await stackThenUrgent(3, { leader: true });
+    const before = await jobs(c, a);
+    const next = await c.restart();
+    await next.sweeps.resumeMergesOnPromotion(new Date());
+    expect(await c.waitFor(() => next.review.runningMerges().length === 3)).toBe(true);
+    expect(await waitsOn(c, a)).toEqual([]);
+    holding.clear();
+    for (const id of [a, ...behind]) expect(await c.waitFor(async () => (await c.stateOf(id)) === "done", 20_000)).toBe(true);
+    expect((await jobs(c, a)).map((j) => j.id)).toEqual(before.map((j) => j.id));
+    expect(c.git.pushes[0]!.ticket).toBe("A");
+  }, 60_000);
+
+  it("U is approved after a server restart: A's taken-over check is still stopped, and U lands before it", async () => {
+    const { c, holding, a, behind, u } = await stackThenUrgent(3, { leader: true });
+    const [job] = await jobs(c, a);
+    const next = await c.restart();
+    await next.sweeps.resumeMergesOnPromotion(new Date());
+    expect(await c.waitFor(() => next.review.runningMerges().length === 3)).toBe(true);
+    expect((await jobs(c, a)).map((j) => [j.id, j.state])).toEqual([[job!.id, "running"]]);
+    await approveU(c, u);
+    expect(await c.waitFor(async () => (await jobs(c, a))[0]?.state === "cancelled")).toBe(true);
+    expect((await jobs(c, a))[0]).toMatchObject({ id: job!.id, reason: URGENT_YIELD_STOP_TEXT });
+    holding.clear();
+    expect(await c.waitFor(async () => (await Promise.all([u, a, ...behind].map(c.stateOf))).every((s) => s === "done"), 30_000)).toBe(true);
+    const landed = c.git.pushes.map((p) => p.ticket);
+    expect(landed.indexOf("U")).toBeLessThan(landed.indexOf("A"));
+  }, 60_000);
+
+  it("a server restart after A gave way: A still waits for U, which lands first", async () => {
+    const { c, holding, a, u } = await stackThenUrgent(3, { leader: true });
+    holding.add("U");
+    await approveU(c, u);
+    expect(await c.waitFor(async () => (await jobs(c, a))[0]?.state === "cancelled")).toBe(true);
+    const next = await c.restart();
+    await next.sweeps.resumeMergesOnPromotion(new Date());
+    expect(await waitsOn(c, a)).toEqual([u]);
+    expect(await c.waitFor(async () => (await jobs(c, u)).at(-1)?.state === "running")).toBe(true);
+    expect((await jobs(c, a)).some((j) => j.state === "running" || j.state === "passed")).toBe(false);
+    holding.clear();
+    expect(await c.waitFor(async () => (await c.stateOf(u)) === "done" && (await c.stateOf(a)) === "done", 30_000)).toBe(true);
+    const landed = c.git.pushes.map((p) => p.ticket);
+    expect(landed.indexOf("U")).toBeLessThan(landed.indexOf("A"));
   }, 60_000);
 });
 

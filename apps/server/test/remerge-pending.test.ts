@@ -194,11 +194,16 @@ describe("a priority ticket sent back only for a clash keeps its place (BOS-3889
     const e = await mk("Funding export");
     await approve(e.id);
     await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: e.id, kind: "merge", state: "running", commit: "e".repeat(40), tree: "f".repeat(40) });
+    // BOS-4657: its check has passed and it is waiting to push, so a wait now would throw that check away.
+    const p = await mk("Funding page");
+    await approve(p.id);
+    await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: p.id, kind: "merge", state: "passed", commit: "c".repeat(40), tree: "d".repeat(40) });
 
     await sendBack(a.id, "merge conflicts");
     expect((await deps(d.id)).map((x) => [x.blockerTicketId, x.until])).toEqual([[a.id, "merged"]]);
     expect((await notes(d.id)).at(-1)).toContain(`Waits for ${ref(a.number)} "Gemini funding" to land first`);
     expect(await deps(e.id)).toEqual([]);
+    expect(await deps(p.id)).toEqual([]);
     // The sweep never removes it as a same-files hold: it is a yield.
     expect(await release(new Date())).toBe(0);
     expect(await deps(d.id)).toHaveLength(1);
