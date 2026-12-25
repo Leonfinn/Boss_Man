@@ -5,15 +5,15 @@
 // merge came to (`m1`) and the pull-request target, which landOnce's outcome reads; a merge-train re-run that passed
 // sets `a.flakyCheck`.
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, ne } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, ne, sql } from "drizzle-orm";
 import { gateMergeMessage } from "./missed-merges.js";
 import { parseRepoUrl, type MergeResult, type PushResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
-import { checkJobs, checkResults, checkWorkers, projects, tickets } from "../db/schema.js";
+import { activity, checkJobs, checkResults, checkWorkers, projects, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { clearMergeCards } from "./decisions.js";
 import { FIX_FIRST_TEXT, MACHINE_RUNNER, MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
-import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
+import { lastLandingAt, lineEvent, MERGE_LINE_KIND, TRAIN_CLASH_FILES } from "./merge-line.js";
 import { classifyGitPushError } from "./github-calls.js";
 import { parseGitPushRateLimitUntil } from "./github-rate-limit.js";
 import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
@@ -23,7 +23,7 @@ import { mainCiFailures } from "./main-ci.js";
 import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds } from "./review-holds.js";
-import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
+import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, failedToCompile, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
@@ -333,7 +333,23 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `This project's GitHub CI setting was changed to "Before a release only" while this merge was waiting, so Boss Man's own full check now runs before it lands (the merge had started without it). Nothing to do.` }).catch(() => undefined);
     return true;
   };
-  const runRound = async (ref: { prep: Prepared }, o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; onStarted?: (commit: string) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date }; notMine?: () => boolean; skip?: number }): Promise<RoundEnd> => {
+  /**
+   * BOS-4792: this tree's newest merge job, when it failed to compile and no send-back or hold has followed (a restart
+   * while the ticket waited on one ahead loses that wait, and enqueue only reuses a pass or a live job).
+   */
+  const unansweredCompileFailure = async (tree: string, command: string) => {
+    const [last] = await db.select().from(checkJobs).where(and(eq(checkJobs.projectId, t.projectId), eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.tree, tree), eq(checkJobs.command, command))).orderBy(desc(checkJobs.queuedAt)).limit(1);
+    if (last?.state !== "failed" || !last.endedAt || /timed out/i.test(last.reason ?? "") || checkNeverFinished({ timedOut: false, exitCode: last.exitCode, output: last.logTail ?? "" }) !== null) return null;
+    const log = (await queue.readLog(t.companyId, ticketId, last.id).catch(() => null))?.log ?? last.logTail ?? "";
+    if (!failedToCompile(log)) return null;
+    const answered = await db
+      .select({ id: activity.id })
+      .from(activity)
+      .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, last.endedAt), sql`(${activity.detail}->>'event' = 'attempt_failed' or (${activity.detail}->>'event' = 'hold_started' and ${activity.detail}->>'hold' not in ('train', 'turn', 'quick_check')))`))
+      .limit(1);
+    return answered.length ? null : last;
+  };
+  const runRound = async (ref: { prep: Prepared },o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; onStarted?: (commit: string) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date }; notMine?: () => boolean; skip?: number }): Promise<RoundEnd> => {
     let lastRefresh = Date.now();
     // BOS-4388: the for-of below reads queuedChecks' length at every step, so a command added here is run in this same round.
     // `skip`: the checks already passed on this very tree (a round that runs only the full check added after the GitHub wait).
@@ -350,7 +366,12 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         // nobody would wait for one queued now.
         if (await stopped()) return { status: "left_review" };
         const fixesMain = !!(await fixFirstReason(db, { ...t, fixesMergeCheck: await markedFix() }).catch(() => null));
-        const { job, reused } = await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
+        const uncompiled = o.oom ? null : await unansweredCompileFailure(prep.tree, command);
+        const { job, reused } = uncompiled
+          ? { job: uncompiled, reused: "failed" as const }
+          : await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
+        // A recorded result ran before this attempt, so only its queued and ended rows are written, now.
+        const recorded = reused === "passed" || reused === "failed";
         // BOS-1289: a merge that starts again after a restart has no waiter on the old process's job. It was adopted above when
         // the tree is the same; a job for another tree (main moved) is left over and would hold a slot beside this one.
         if (!reused && deps.cancelCheck) {
@@ -372,8 +393,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             await lineEvent(db, t, { event: "check_started", ...line, ranOn }, j.startedAt);
           }
         };
-        // An earlier pass of the same tree is reused as it is: it ran before this attempt, so only queued and ended are written, now.
-        if (reused !== "passed") await started(job);
+        if (!recorded) await started(job);
         let cur = job;
         while (cur.state === "queued" || cur.state === "running") {
           // BOS-1752: a copy that handed over (blue/green deploy) stops here. The server now in charge waits on this same job
@@ -485,7 +505,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         }
         // BOS-1752: the job ended while this copy handed over (between two polls): the server in charge records and lands it.
         if (deps.isLeader && !deps.isLeader()) return { status: "handed_over" };
-        await lineEvent(db, t, { event: "check_ended", ...line, passed: cur.state === "passed" ? true : cur.state === "failed" ? checkVerdict({ ok: false, exitCode: cur.exitCode, timedOut: /timed out/i.test(cur.reason ?? ""), output: cur.logTail ?? "", ms: 0 }) : null, ...(cur.reason && cur.state !== "passed" ? { why: cur.reason.slice(0, 200) } : {}) }, reused === "passed" ? new Date() : (cur.endedAt ?? new Date()));
+        await lineEvent(db, t, { event: "check_ended", ...line, passed: cur.state === "passed" ? true : cur.state === "failed" ? checkVerdict({ ok: false, exitCode: cur.exitCode, timedOut: /timed out/i.test(cur.reason ?? ""), output: cur.logTail ?? "", ms: 0 }) : null, ...(cur.reason && cur.state !== "passed" ? { why: cur.reason.slice(0, 200) } : {}) }, recorded ? new Date() : (cur.endedAt ?? new Date()));
         if (cur.state === "passed") {
           await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: prep.commit, kind: kindOf(command), passed: true, detail: null });
           // A merge card left by an earlier attempt no longer applies once the check has passed.
@@ -1276,6 +1296,16 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
                 continue;
               }
               if (mainFiles !== null && tests.length && !mainTouchesTests(mainFiles, tests)) return settle(r);
+              // BOS-4792: the same code fails to compile the same way, so there is no second try unless main now makes a
+              // different merge (only the head is built on main); that one is prepared and checked afresh.
+              if (failedToCompile(whole ?? r.result.output)) {
+                const fresh = train.isHead(ticketId) && (await retargetOn()) ? await prepare().catch(() => null) : null;
+                const stop = await goneOrCi();
+                if (stop) return stop;
+                if (fresh?.status !== "prepared" || fresh.tree === ref.prep.tree) return settle(r);
+                if (!(await restack("main_moved"))) return { status: "main_moved" };
+                continue;
+              }
             }
             // BOS-4356: the in-memory train.rerun flag is lost on a server restart. Read the failed merge jobs already recorded
             // for this tree and command (non-infra): this failure makes two, so that tree already had its one automatic re-run
