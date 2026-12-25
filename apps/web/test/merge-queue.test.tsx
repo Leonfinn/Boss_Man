@@ -193,7 +193,7 @@ describe("status line (BOS-1517)", () => {
       mode: "server",
       waitingCount: 1,
       running: [{ ...data.running[0]!, statusLine: { step: "slot 1: running the check", since, next: "It merges by itself if the check passes.", blocker: null } }],
-      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge queue", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, statusLine: { step: "waiting for a place in the merge queue", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: "Every place in the merge queue is taken." } }],
+      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge queue", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, statusLine: { step: "waiting for a place in the merge queue", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: null, message: "every place in the merge queue is taken" } }],
       recent: [],
     };
     vi.stubGlobal("fetch", vi.fn(async () => json(server)));
@@ -202,7 +202,7 @@ describe("status line (BOS-1517)", () => {
     const lines = document.querySelectorAll("[data-status-line]");
     expect(lines).toHaveLength(2);
     expect(lines[0]!.textContent).toMatch(/^Slot 1: running the check · since .*\(12m\)\. Next: It merges by itself if the check passes\.$/);
-    expect(lines[1]!.textContent).toMatch(/Next: It gets a place as soon as one frees; its check then starts by itself\. In the way: Every place in the merge queue is taken\.$/);
+    expect(lines[1]!.textContent).toMatch(/Why: every place in the merge queue is taken\. Next: It gets a place as soon as one frees; its check then starts by itself\.$/);
     // The page header's slot figures (BOS-1942) are not a "waiting for a check slot" line.
     expect(screen.queryByText(/waiting for a check slot/i)).toBeNull();
   });
@@ -235,7 +235,7 @@ describe("status line (BOS-1517)", () => {
       running: [],
       waiting: [
         { ...baseRow, ticketId: "t1", ref: "APP-12", title: "Behind the queue", statusLine: { step: "waiting for a place in the merge queue", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: null, message: "every place in the merge queue is taken" } },
-        { ...baseRow, ticketId: "t2", ref: "APP-13", title: "Restarted merge", statusLine: { step: "waiting for a place in the merge queue", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: "Only a few restarted merges go at once after a server update.", message: "the server restarted during its merge, so it is starting again" } },
+        { ...baseRow, ticketId: "t2", ref: "APP-13", title: "Restarted merge", statusLine: { step: "waiting for a place in the merge queue", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: "Only a few restarted merges go at once after a server update.", message: "the server restarted during its merge, so it is waiting to start again" } },
       ],
       recent: [],
     };
@@ -251,7 +251,7 @@ describe("status line (BOS-1517)", () => {
     expect(full.querySelector("[data-in-the-way]")).toBeNull();
     expect(full.textContent!.match(/every place in the merge queue is taken/gi)).toHaveLength(1);
     const restarted = rows.find((r) => r.textContent?.includes("Restarted merge"))!;
-    expect(restarted.querySelector("[data-seat-why]")!.textContent).toBe(" Why: the server restarted during its merge, so it is starting again.");
+    expect(restarted.querySelector("[data-seat-why]")!.textContent).toBe(" Why: the server restarted during its merge, so it is waiting to start again.");
     // The restart cap's own blocker adds something the cause doesn't say, so it still shows.
     expect(restarted.querySelector("[data-in-the-way]")!.textContent).toMatch(/Only a few restarted merges go at once after a server update\./);
   });

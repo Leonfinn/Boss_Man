@@ -18,7 +18,7 @@
 //
 // BOS-1509 (CEO told when urgent work goes backwards) had not merged when this was written, so the
 // backwards-move case is read here from the ticket's state history instead.
-import { and, desc, eq, gte, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { ageWords, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { notOwnCheck, ticketBlockerFinished } from "./ticket-links.js";
@@ -185,11 +185,11 @@ export function judge(f: Facts, now: Date): Verdict {
     const full = f.taken !== null && f.capacity !== null && f.capacity > 0 && f.taken >= f.capacity;
     // No train facts on this server: the older check-slot reading, kept so a free slot is still flagged.
     const text = full
-      ? `${took} for a place in the merge line (all ${f.capacity} places taken): moves first once one frees`
+      ? `${took} for a place in the merge queue (all ${f.capacity} places taken): moves first once one frees`
       : f.taken !== null
-        ? `${took} for a place in the merge line (${f.taken} of ${f.capacity ?? "?"} places taken) while a place is free: moves first once one frees`
+        ? `${took} for a place in the merge queue (${f.taken} of ${f.capacity ?? "?"} places taken) while a place is free: moves first once one frees`
         : f.seatsFree
-          ? `${took} for a place in the merge line while a check slot is free`
+          ? `${took} for a place in the merge queue while a check slot is free`
           : null;
     if (text) alarms.push({ cause: "seat_free", key: `seat_free:${lineEv!.at.toISOString()}`, text });
   }
@@ -220,42 +220,74 @@ export function judge(f: Facts, now: Date): Verdict {
 export const stopped = (v: Verdict) => v.alarms.some((a) => a.cause === "nothing" || a.cause === "seat_free");
 
 type LineRow = { id: string; at: Date; detail: unknown };
+const lineEventOf = (r: LineRow) => (r.detail ?? {}) as { event?: string; hold?: string; why?: string };
+
+/** BOS-4217: a merge-line row that records real progress (not a passive row, a hold ending, or a restart's interrupted hold). */
+const lineMovesTicket = (r: LineRow) => {
+  const e = lineEventOf(r);
+  if (!e.event || PASSIVE.includes(e.event) || e.event === "hold_ended") return false;
+  return !(e.event === "hold_started" && e.hold === "train" && e.why === "interrupted");
+};
+
+async function lineRowsBefore(db: Db, ticketId: string, before?: LineRow): Promise<LineRow[]> {
+  const older = before ? or(lt(activity.at, before.at), and(eq(activity.at, before.at), lt(activity.id, before.id))) : undefined;
+  return db
+    .select({ id: activity.id, at: activity.at, detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), older))
+    .orderBy(desc(activity.at), desc(activity.id))
+    .limit(50);
+}
 
 /**
- * BOS-4217: the start of the current unbroken run of merge-train seat holds. A change of cause writes a new hold_started row
- * with a hold_ended row between, so the age and alarm key of the wait come from the oldest train hold in the run, not the newest.
+ * BOS-4217: the start of the current unbroken run of merge-train seat holds, from the rows already read (`rows`, newest first)
+ * and the hold row the run starts at (`newest`, at `newestIndex`). A change of cause writes a new hold_started row with a
+ * hold_ended row between, so the run is followed back to the oldest train hold. With `skipInterrupted`, a restart's
+ * "interrupted" hold row is not a start (BOS-4587: a restart or retry writes no movement by itself).
  */
-async function trainHoldRunStart(db: Db, ticketId: string, initialRows: LineRow[], newest: LineRow): Promise<Date> {
-  let start = newest.at;
-  let rows = initialRows;
-  let from = initialRows.findIndex((r) => r.id === newest.id) + 1;
+async function trainHoldRunStartRow(db: Db, ticketId: string, rows: LineRow[], newest: LineRow, newestIndex: number, skipInterrupted = false): Promise<LineRow> {
+  let start = newest;
+  let pageRows = rows;
+  let from = newestIndex + 1;
   for (;;) {
-    for (let i = from; i < rows.length; i++) {
-      const r = rows[i]!;
-      const e = r.detail as { event?: string; hold?: string };
+    for (let i = from; i < pageRows.length; i++) {
+      const r = pageRows[i]!;
+      const e = lineEventOf(r);
       if (e.event === "hold_started" && e.hold === "train") {
-        start = r.at;
+        if (!skipInterrupted || e.why !== "interrupted") start = r;
         continue;
       }
       if (e.event === "hold_ended" && e.hold === "train") continue;
       return start;
     }
-    const cursor = rows[rows.length - 1]!;
-    const page = await db
-      .select({ id: activity.id, at: activity.at, detail: activity.detail })
-      .from(activity)
-      .where(
-        and(
-          eq(activity.ticketId, ticketId),
-          eq(activity.kind, MERGE_LINE_KIND),
-          or(lt(activity.at, cursor.at), and(eq(activity.at, cursor.at), lt(activity.id, cursor.id))),
-        ),
-      )
-      .orderBy(desc(activity.at), desc(activity.id))
-      .limit(50);
+    const cursor = pageRows[pageRows.length - 1]!;
+    const page = await lineRowsBefore(db, ticketId, cursor);
     if (!page.length) return start;
-    rows = page;
+    pageRows = page;
     from = 0;
+  }
+}
+
+/**
+ * BOS-4217: the newest merge-line row that records the ticket's real progress, or null. A restart's "interrupted" hold is
+ * skipped (BOS-4587), and a train hold resolves to the first row of its unbroken run, so a change of cause in the wait does
+ * not move the mark either.
+ */
+async function lineMovementRow(db: Db, ticketId: string): Promise<LineRow | null> {
+  let rows = await lineRowsBefore(db, ticketId);
+  for (;;) {
+    const index = rows.findIndex(lineMovesTicket);
+    if (index !== -1) {
+      const newest = rows[index]!;
+      const e = lineEventOf(newest);
+      if (!(e.event === "hold_started" && e.hold === "train")) return newest;
+      return trainHoldRunStartRow(db, ticketId, rows, newest, index, true);
+    }
+    const cursor = rows[rows.length - 1];
+    if (!cursor) return null;
+    const page = await lineRowsBefore(db, ticketId, cursor);
+    if (!page.length) return null;
+    rows = page;
   }
 }
 
@@ -332,12 +364,7 @@ export function priorityWatchService(
       .where(and(eq(activity.ticketId, t.id), inArray(activity.kind, ["state", "assigned"]), sql`${activity.summary} not like ${`%-> in_progress: ${STARTED_ON_WAKE}%`}`))
       .orderBy(desc(activity.at), desc(activity.id))
       .limit(1);
-    const [line] = await db
-      .select({ id: activity.id })
-      .from(activity)
-      .where(and(eq(activity.ticketId, t.id), eq(activity.kind, MERGE_LINE_KIND), notInArray(sql`${activity.detail}->>'event'`, [...PASSIVE, "hold_ended"])))
-      .orderBy(desc(activity.at), desc(activity.id))
-      .limit(1);
+    const line = await lineMovementRow(db, t.id);
     const [check] = await db.select({ at: sql<string | null>`max(${checkJobs.enqueuedAt})::text` }).from(checkJobs).where(eq(checkJobs.ticketId, t.id));
     const [review] = await db
       .select({ asked: sql<string | null>`max(${reviewRequests.createdAt})::text`, decided: sql<string | null>`max(${reviewRequests.decidedAt})::text` })
@@ -401,7 +428,7 @@ export function priorityWatchService(
       .limit(50);
     const last = lineRows.find((r) => !["hold_ended"].includes((r.detail as { event: string }).event));
     const d = last?.detail as { event: string; hold?: string; why?: string; to?: string } | undefined;
-    const lineAt = last && d && d.event === "hold_started" && d.hold === "train" ? await trainHoldRunStart(db, t.id, lineRows, last) : last?.at;
+    const lineAt = last && d && d.event === "hold_started" && d.hold === "train" ? (await trainHoldRunStartRow(db, t.id, lineRows, last, lineRows.findIndex((r) => r.id === last.id))).at : last?.at;
     const line = last && d && d.event !== "merged" && d.event !== "left" ? { event: d.event, hold: d.hold, why: d.why, at: lineAt! } : null;
     const githubCi = await pendingPreflight(db, t.id, at);
     const leftRow = lineRows.find((r) => (r.detail as { event: string }).event === "left" && r.at >= since);

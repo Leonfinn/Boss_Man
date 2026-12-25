@@ -274,7 +274,7 @@ export const SEAT_WAIT_WORDS: Record<SeatWaitReason, { words: string; blocker: s
   slots_full: { words: "every place in the merge queue is taken", blocker: null },
   check_slots_full: { words: "the merge queue is holding a free place open for it because every check place is busy", blocker: null },
   update_hold: { words: "no new merge starts while a server or runner update holds new checks", blocker: null },
-  interrupted: { words: "the server restarted during its merge, so it is starting again", blocker: "Only a few restarted merges go at once after a server update." },
+  interrupted: { words: "the server restarted during its merge, so it is waiting to start again", blocker: "Only a few restarted merges go at once after a server update." },
   queue_off: { words: "the merge queue is turned off, so it waits in the older one-at-a-time way", blocker: null },
   held_alone: { words: "it has to land on main alone, because it clashed with the merges ahead in the merge queue", blocker: null },
   behind_held_alone: { words: "a ticket ahead has to land on main alone, so nothing new takes a place behind it", blocker: null },

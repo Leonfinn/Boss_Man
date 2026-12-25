@@ -19,9 +19,9 @@ describe("statusLineText", () => {
       since: new Date(Date.now() - 20 * 60_000).toISOString(),
       next: "It gets a place as soon as one frees; its check then starts by itself.",
       blocker: "Only a few restarted merges go at once after a server update.",
-      message: "the server restarted during its merge, so it is starting again",
+      message: "the server restarted during its merge, so it is waiting to start again",
     });
-    expect(text).toContain("Why: the server restarted during its merge, so it is starting again.");
+    expect(text).toContain("Why: the server restarted during its merge, so it is waiting to start again.");
     expect(text).toContain("In the way: Only a few restarted merges go at once after a server update.");
     expect(text).not.toMatch(/merge line|\bseat\b|\btrain\b/i);
   });
