@@ -1820,6 +1820,8 @@ export const notifications = pgTable(
     /** A decision this tells the owner about; one notification per decision. */
     decisionId: uuid("decision_id").unique().references(() => decisions.id, { onDelete: "cascade" }),
     pushedAt: timestamp("pushed_at", { withTimezone: true }),
+    /** BOS-3724: when the latest phone-push attempt was made (accepted or refused), so health and weekly figures read the latest attempt on a reused row. */
+    pushAttemptedAt: timestamp("push_attempted_at", { withTimezone: true }),
     pushError: text("push_error"),
     /** Why this one counted as urgent enough for the phone (BOS-1097); null when it never pushed. */
     pushReason: text("push_reason"),
@@ -1828,11 +1830,15 @@ export const notifications = pgTable(
     /** Why a clear did not happen, e.g. the ntfy server is too old to clear (BOS-1097). */
     pushClearNote: text("push_clear_note"),
     readAt: timestamp("read_at", { withTimezone: true }),
+    /** BOS-3724: how many times Boss Man reminded the owner of this open card. A reminder updates this row instead of adding a flag. */
+    remindedCount: integer("reminded_count").notNull().default(0),
+    remindedAt: timestamp("reminded_at", { withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [
     index("notifications_agent_time").on(t.agentId, t.createdAt),
     index("notifications_time").on(t.createdAt),
+    index("notifications_surfaced_time").on(sql`coalesce(${t.remindedAt}, ${t.createdAt})`),
     // Every /api/notifications GET marks the unread ones for settled decisions (BOS-407).
     index("notifications_unread_decision").on(t.decisionId).where(sql`${t.readAt} is null`),
   ],

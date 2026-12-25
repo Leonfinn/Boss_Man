@@ -1431,6 +1431,9 @@ export async function buildApp(opts: AppOptions) {
       return { busy: company.running, limit: company.limit };
     },
     notifyOwner: (n) => notes.notify({ ...n, agentId: null }),
+    remindCard: (decisionId, o) => notes.remindCard(decisionId, o),
+    pushReminderSummary: (n) => notes.pushReminderSummary(n),
+    holdUpCard: (decisionId, n) => notes.holdUpCard(decisionId, n),
     hosts: () => hostFacts.hosts(),
     ownerAnswerEmbedder: (companyId) => semantic.ownerAnswerEmbedder(companyId),
     serverHost: () => hostFacts.serverHost(),
