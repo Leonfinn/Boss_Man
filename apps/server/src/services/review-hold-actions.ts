@@ -7,6 +7,8 @@ import { agents, ticketMessages, tickets } from "../db/schema.js";
 import { activeRows, decide, evaluate, latestRows, reviveSkipped, wakeReviewers } from "./review-kinds.js";
 import { record } from "./activity.js";
 import { closeHold, openHold } from "./review-holds.js";
+import { lineEvent } from "./merge-line.js";
+import { overrideReleaseWindow, releaseWindowHold } from "./release-window.js";
 import { goLiveWaitOf, serverIsGoLive } from "./go-live-wait.js";
 import { ReviewError, type HoldActor } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
@@ -25,12 +27,25 @@ export async function holdActorCheck(this: ReviewSelf, ctx: ReviewCtx, ticketId:
  * Release (BOS-808): the hold ends, the reviewer's pass stands, and the normal approve path runs next, so owner sign-off
  * and the merge gate apply exactly as for any approval.
  */
-export async function releaseHold(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, by: HoldActor, o: { companyId?: string; background?: boolean; causedByRunId?: string | null } = {}) {
+export async function releaseHold(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, by: HoldActor, o: { companyId?: string; background?: boolean; causedByRunId?: string | null; reason?: string } = {}) {
   const { db, ticketWithRepo } = ctx;
   const { t } = await ticketWithRepo(ticketId, o.companyId);
   const hold = await this.holdActorCheck(ticketId, by);
+  // BOS-4157: letting a ticket past an open release window requires an explicit reason, records the per-ticket override
+  // for this window, and writes who did it and why into the merge record.
+  const window = !hold.reviewerAgentId && !hold.reviewRequestId ? await releaseWindowHold(db, ticketId) : null;
+  const why = o.reason?.replace(/\s+/g, " ").trim() ?? "";
+  const fromPage = !by.agentId;
+  if (window && !why && !fromPage) throw new ReviewError(400, "Give a reason for letting this ticket past the release window.");
+  const note = why || "released by the owner from the ticket page";
+  if (window) await overrideReleaseWindow(db, ticketId, { by: by.name, agentId: by.agentId ?? null, reason: note, openedAt: window.openedAt });
   if (!(await closeHold(db, hold, "released", by.name))) throw new ReviewError(409, "That hold was already ended.");
-  await record(db, { companyId: t.companyId, agentId: by.agentId ?? null, ticketId, kind: "review_hold_released", summary: `${by.name} released the hold; the merge goes on.` });
+  if (window) {
+    await lineEvent(db, t, { event: "hold_overridden", hold: "release_window", by: by.name, note: note.slice(0, 200) });
+    await record(db, { companyId: t.companyId, agentId: by.agentId ?? null, ticketId, kind: "review_hold_released", summary: `${by.name} let this ticket past the release window: ${note}` });
+  } else {
+    await record(db, { companyId: t.companyId, agentId: by.agentId ?? null, ticketId, kind: "review_hold_released", summary: `${by.name} released the hold; the merge goes on.` });
+  }
   if (t.systemState !== "review") return { outcome: "released" as const, delivered: "released; the ticket is no longer in review, so there is nothing to merge" };
   const rows = await latestRows(db, ticketId);
   if (!rows.length || evaluate(rows) !== "passed") return { outcome: "released" as const, delivered: "released; the other reviews are still to come, and it merges when they pass" };

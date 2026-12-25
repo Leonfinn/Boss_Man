@@ -75,7 +75,10 @@ Do this on the host that will run staging, with `docker` and `git`. Nothing here
    ```
    scripts/deploy-staging.sh --check
    ```
-6. Deploy a commit (below). Before you open the page: the staging owner account must be a made-up email and password, never your live Boss Man login. Then open `http://<BOSSMAN_BIND>:3200`, create the staging owner account, then create a staging company; the launcher starts its runner.
+6. Deploy a commit (below). Before you open the page: the staging owner account must be a made-up email and password, never your live Boss Man login. Then open `http://<BOSSMAN_BIND>:3200`, create the staging owner account, then create a staging company; the launcher starts its runner. The page asks for a one-time setup code, which staging's server writes to its log at every start until the owner account exists. In the staging folder this prints it:
+   ```
+   docker compose logs server | grep "One-time setup code"
+   ```
 
 ## Deploy a commit to staging (one step)
 
@@ -126,7 +129,7 @@ To turn it off, remove the `STAGING_DIR` line; nothing else changes. Roll stagin
 | `agent_run` | always `skipped`: a real run costs model tokens, so check it by hand |
 | `production` | production's containers are the same ones that ran before the deploy |
 
-The sign-in checks need a smoke account: an owner on staging with a made-up name and password, and a file `smoke-credentials` in the deployer folder (mode 600, owned by the user the deployer runs as) holding two lines, `smoke_username=<name>` and `smoke_password=<password>`. You do not have to create the account on staging yourself: when staging has no owner yet (a new host, or its data removed), the smoke check creates it from the file through the first-run setup, which refuses once any owner exists. So the account is the one staging owner; do not run the staging setup page first with different details, or sign-in fails with "staging already has an owner whose name or password differs from the credentials file" (then either put that owner's name and password in the file, or reset staging as above and let the check create it). The password must be at least 12 characters (Boss Man refuses a shorter one), and the failure message names that case ("refused to create one ... at least 12 characters") apart from the "already has an owner" case. Without the file those three checks are `skipped: not set up`, never a failure. The password is only sent to staging's own address and is never printed or written to the status file.
+The sign-in checks need a smoke account: an owner on staging with a made-up name and password, and a file `smoke-credentials` in the deployer folder (mode 600, owned by the user the deployer runs as) holding two lines, `smoke_username=<name>` and `smoke_password=<password>`. You do not have to create the account on staging yourself: when staging has no owner yet (a new host, or its data removed), the smoke check creates it from the file through the first-run setup, which refuses once any owner exists. It reads the one-time setup code that needs from staging's own server log by itself and never prints it; if the code is not there or is refused, `signin` fails and says so. So the account is the one staging owner; do not run the staging setup page first with different details, or sign-in fails with "staging already has an owner whose name or password differs from the credentials file" (then either put that owner's name and password in the file, or reset staging as above and let the check create it). The password must be at least 12 characters (Boss Man refuses a shorter one), and the failure message names that case ("refused to create one ... at least 12 characters") apart from the "already has an owner" case. Without the file those three checks are `skipped: not set up`, never a failure. The password is only sent to staging's own address and is never printed or written to the status file.
 
 ## What an after-merge check on staging can and cannot cover
 

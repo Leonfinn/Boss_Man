@@ -8,6 +8,8 @@
 // The condition rows are DR-016's, and their checker is the one closer in alert-clearing.ts (BOS-470).
 // They are declared here so a kind's row carries its own closer; the closer matches on `kind`, so the
 // two never disagree about what would close a card.
+import type { Repeat } from "./card-keys.js";
+
 export type ClearWhen =
   | { kind: "runActive"; runId: string }
   | { kind: "agentRanOk"; agentId: string }
@@ -47,9 +49,10 @@ export type ClearWhen =
   | { kind: "ceoCardAnswered"; decisionId: string }
   /**
    * A token-expiry card (BOS-2825): the secret has a newer version than the one the card named, so a new value
-   * was saved. The date closing it would miss a token replaced early but saved without a new date.
+   * was saved; or its end date no longer matches the one the card named (changed or cleared, BOS-4012). The
+   * version alone would miss a token replaced early but saved without a new date, and a date changed on its own.
    */
-  | { kind: "secretReplaced"; secretId: string; version: number }
+  | { kind: "secretReplaced"; secretId: string; version: number; expiresAt?: string | null }
   /** The cost repair's held card (BOS-3206): the owner applied it anyway, so the held marker is gone. */
   | { kind: "costRepairReleased"; companyId: string }
   /** The Google sign-in card (BOS-3379): agy on the company's runner says it is signed in again. */
@@ -114,7 +117,11 @@ export type AlertKindRow = {
    */
   followsCeoCard?: string;
   startsWithOwner?: string;
+  /** BOS-4788: how soon after its answer the same key may raise again (default a day). "once": never. */
+  repeat?: Repeat;
 };
+
+const LOOP_REPEAT_MS = 60 * 60_000;
 
 /** A clean run by any agent named on the card says its loop is over (DR-017 E). */
 const ranOk = (cause: AlertCause): ClearWhen[] => {
@@ -131,6 +138,8 @@ export const ALERT_KINDS = {
   // sweeps.ts stalledRuns: the run spoke, then went quiet. Keep waiting / Cancel run are agent actions.
   stalled_run: {
     topRung: "ceo",
+    // The stall sweep frees the key itself, so "Keep waiting" holds as long as it says.
+    repeat: "once",
     clearWhen: (c) => (c.runId ? [{ kind: "runActive", runId: c.runId }] : []),
   },
   // run-time-limit.ts (BOS-846): a run was stopped for passing the owner's per-run time limit. The limit is the
@@ -166,6 +175,10 @@ export const ALERT_KINDS = {
   branch_clashes_table_size: {
     topRung: "ceo",
   },
+  // housekeeping.ts (BOS-4755): runner_events passed its 8 GB ceiling after the daily age and size prune.
+  runner_events_table_size: {
+    topRung: "ceo",
+  },
   // github-rate-limit.ts (BOS-4319): GitHub answered a call with a rate-limit refusal; Boss Man holds calls to that repo until the named time.
   github_rate_limited: {
     topRung: "ceo",
@@ -187,22 +200,27 @@ export const ALERT_KINDS = {
   ticketless_run: {
     topRung: "ceo",
   },
-  // scheduler.ts wake(): the self-wake limit and the chain-depth loop.
+  // scheduler.ts wake(): the self-wake limit and the chain-depth loop. A loop that carries on after its answer is news
+  // again after an hour, not a day.
   self_wake: {
     topRung: "ceo",
+    repeat: LOOP_REPEAT_MS,
     clearWhen: ranOk,
   },
   chain_loop: {
     topRung: "ceo",
+    repeat: LOOP_REPEAT_MS,
     clearWhen: ranOk,
   },
   ticketless_limit: {
     topRung: "ceo",
+    repeat: LOOP_REPEAT_MS,
     clearWhen: ranOk,
   },
   // scheduler.ts nudge(): two agents nudging each other.
   nudge_loop: {
     topRung: "ceo",
+    repeat: LOOP_REPEAT_MS,
   },
   // scheduler.ts flagFailedStart(): a wake that could not start. A runner that is offline gets no card
   // (DR-017 D, BOS-480): the runner watch owns it. The card closes once the runner is back and that wake
@@ -278,6 +296,8 @@ export const ALERT_KINDS = {
   // progress.ts unproven: a ticket whose cause has only been "likely / not proven" for hours.
   unproven_cause: {
     topRung: "ceo",
+    // One per note: the sweep goes on matching an unchanged note.
+    repeat: "once",
   },
   // Everything a runner restart leaves behind (DR-017 B, BOS-480): one card per runner boot, not one per run.
   runner_boot: {
@@ -311,10 +331,21 @@ export const ALERT_KINDS = {
   opencode_vacuum_cut: {
     topRung: "ceo",
   },
+  // runner-oom.ts (BOS-4036): the runner container's cgroup oom_kill counter rose (a process in the runner was killed for memory).
+  // Stops at the CEO; folds repeated kills into the open card for the same runner so the CEO is told once.
+  runner_oom_kill: {
+    topRung: "ceo",
+    // Raised only when a new kill happens, never for one already told: a kill after the answer is always news.
+    repeat: 0,
+    groupBy: (c) => (c.runnerId ? `runner-oom:${c.runnerId}` : null),
+    title: (_c, n) => `Runner killed processes for memory (${n} incidents)`,
+  },
   // watchdog.ts spareCapacity (BOS-659): the company is under-used while work waits, and picking the
   // next ticket is a judgement call. Stops at the CEO; one card per company folds the stretches together.
   spare_capacity: {
     topRung: "ceo",
+    // The watchdog raises once per quiet stretch; a company can be busy and quiet again within minutes.
+    repeat: 60 * 60_000,
     groupBy: (c) => (c.companyId ? `spare-capacity:${c.companyId}` : null),
     title: (_c, n) => `Spare capacity: ${n} checks found the company under-used while work waits`,
   },
@@ -359,12 +390,16 @@ export const ALERT_KINDS = {
   // the month is back in band or a month after it ended.
   spend_reconcile: {
     topRung: "ceo",
+    // The key already holds the month, and the check flags that month again every day.
+    repeat: "once",
   },
   // cost-repair.ts (BOS-3206): the one-time correction of the past cost rows was held back because November's
   // token-priced total fell outside the $10K-$25K the analysis expected. Stops at the CEO, never the owner; one card
   // per company, closed by itself (costRepairReleased) once the owner applies it anyway and the held marker is gone.
   cost_repair_held: {
     topRung: "ceo",
+    // A one-time correction of past rows: "not worth changing" is a final answer.
+    repeat: "once",
   },
   // antigravity.ts / app.ts (BOS-3379): Google's agy on the runner says it is signed out, so Google agents wait. Only
   // the owner can sign in to their Google Account, so it goes to the owner; one card per company, closed by itself
@@ -499,10 +534,13 @@ export const FAULT_REASON = "fault";
 export const UPDATE_FAULT_REASON = "update fault";
 /** The fault kinds whose wakes pass an update hold: they report on the update the hold waits for. */
 const UPDATE_FAULT_KINDS: readonly string[] = ["update-wait-overdue"];
-/** The wake reason for a fault card, from its stored context (stuck-ledger.ts FaultContext). */
+/** The wake reason for a fault card, from its stored context (stuck-ledger.ts FaultContext and grouped members). */
 export const faultWakeReason = (context: unknown): typeof FAULT_REASON | typeof UPDATE_FAULT_REASON => {
-  const kind = (context as { fault?: { kind?: unknown } } | null)?.fault?.kind;
-  return typeof kind === "string" && UPDATE_FAULT_KINDS.includes(kind) ? UPDATE_FAULT_REASON : FAULT_REASON;
+  const ctx = context as { fault?: { kind?: unknown }; undeliveredWakes?: { members?: Array<{ kind?: unknown }> } } | null;
+  const kind = ctx?.fault?.kind;
+  if (typeof kind === "string" && UPDATE_FAULT_KINDS.includes(kind)) return UPDATE_FAULT_REASON;
+  if (ctx?.undeliveredWakes?.members?.some((m) => typeof m.kind === "string" && UPDATE_FAULT_KINDS.includes(m.kind))) return UPDATE_FAULT_REASON;
+  return FAULT_REASON;
 };
 /**
  * BOS-3369: the wake a host-warning card sends the CEO, instead of the shared "decision" wake. A short reply-lane run

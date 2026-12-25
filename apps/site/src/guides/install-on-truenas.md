@@ -79,7 +79,9 @@ docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
 
 This writes the master key into a storage area Docker keeps for it (a Docker volume) called `ix-boss-man_config`, and the database password into one called `ix-boss-man_db-secret`. It is safe to run again: it never replaces a file that exists.
 
-**Copy both off this machine.** Without the master key, Boss Man cannot read your stored secrets again. This makes one file, `boss-man-keys.tgz`, readable only by you. Move it to another machine or disk and treat it like a password:
+It also prints a **one-time setup code**, on a line that starts `One-time setup code:`. Note it down: you type it in step 10, when you make the owner account, so nobody else can claim your Boss Man first. The code is kept in `ix-boss-man_config` too, so running the command again prints the same one.
+
+**Copy the master key and the database password off this machine.** Without the master key, Boss Man cannot read your stored secrets again. This makes one file, `boss-man-keys.tgz`, readable only by you. Move it to another machine or disk and treat it like a password:
 
 ```sh Run in the TrueNAS shell
 (umask 077 && docker run --rm -v ix-boss-man_config:/from/config:ro -v ix-boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
@@ -129,7 +131,7 @@ curl -sS http://127.0.0.1:3100/api/health
 
 ### 10. Make the owner account
 
-In your browser, open the same address you use for the TrueNAS web page, with `:3100` on the end and `http://` at the start. For example, `http://192.168.1.20:3100`.
+In your browser, open the same address you use for the TrueNAS web page, with `:3100` on the end and `http://` at the start. For example, `http://192.168.1.20:3100`. The setup code it asks for is the one step 6 printed in the TrueNAS shell.
 
 {{> install/owner-account}}
 

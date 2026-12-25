@@ -1,6 +1,6 @@
 {
-  "id": "19d1aa39-92ed-4c59-b85e-d82d36ab3f47",
-  "prevId": "1ee06cd9-b6a6-419c-a3b1-ad8887cb1141",
+  "id": "25689e62-dc85-4948-87aa-4c2d42046d14",
+  "prevId": "37a1b8a9-9c62-47bc-87f2-9282a92d788b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -3215,6 +3215,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "recommended_why": {
+          "name": "recommended_why",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "raised_by_agent_id": {
           "name": "raised_by_agent_id",
           "type": "uuid",
@@ -4113,6 +4119,12 @@
         "delivery": {
           "name": "delivery",
           "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "quiet_until": {
+          "name": "quiet_until",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
@@ -6702,6 +6714,166 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.known_failures": {
+      "name": "known_failures",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signature": {
+          "name": "signature",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "cause": {
+          "name": "cause",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "fix": {
+          "name": "fix",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "found_ticket_id": {
+          "name": "found_ticket_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recorded_by_agent_id": {
+          "name": "recorded_by_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_matched_at": {
+          "name": "last_matched_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "known_failures_signature": {
+          "name": "known_failures_signature",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "signature",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "known_failures_last_matched": {
+          "name": "known_failures_last_matched",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "last_matched_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "known_failures_company_id_companies_id_fk": {
+          "name": "known_failures_company_id_companies_id_fk",
+          "tableFrom": "known_failures",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "known_failures_found_ticket_id_tickets_id_fk": {
+          "name": "known_failures_found_ticket_id_tickets_id_fk",
+          "tableFrom": "known_failures",
+          "tableTo": "tickets",
+          "columnsFrom": [
+            "found_ticket_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "known_failures_recorded_by_agent_id_agents_id_fk": {
+          "name": "known_failures_recorded_by_agent_id_agents_id_fk",
+          "tableFrom": "known_failures",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "recorded_by_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.mcp_servers": {
       "name": "mcp_servers",
       "schema": "",
@@ -7285,6 +7457,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "push_attempted_at": {
+          "name": "push_attempted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "push_error": {
           "name": "push_error",
           "type": "text",
@@ -7311,6 +7489,19 @@
         },
         "read_at": {
           "name": "read_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reminded_count": {
+          "name": "reminded_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "reminded_at": {
+          "name": "reminded_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -7352,6 +7543,21 @@
               "expression": "created_at",
               "isExpression": false,
               "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "notifications_surfaced_time": {
+          "name": "notifications_surfaced_time",
+          "columns": [
+            {
+              "expression": "coalesce(\"reminded_at\", \"created_at\")",
+              "asc": true,
+              "isExpression": true,
               "nulls": "last"
             }
           ],
@@ -9557,6 +9763,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "detail": {
+          "name": "detail",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "taken_at": {
           "name": "taken_at",
           "type": "timestamp with time zone",
@@ -10743,6 +10955,21 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "runner_events_occurred_at": {
+          "name": "runner_events_occurred_at",
+          "columns": [
+            {
+              "expression": "occurred_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -11000,6 +11227,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "peak_agent_memory_bytes": {
+          "name": "peak_agent_memory_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "peak_children_memory_bytes": {
+          "name": "peak_children_memory_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
         "cost_check": {
           "name": "cost_check",
           "type": "text",
@@ -11009,6 +11248,12 @@
         "purpose": {
           "name": "purpose",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "tool_servers_given": {
+          "name": "tool_servers_given",
+          "type": "boolean",
           "primaryKey": false,
           "notNull": false
         },
@@ -13534,6 +13779,18 @@
         "watch_trigger": {
           "name": "watch_trigger",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "watch_outside": {
+          "name": "watch_outside",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "watch_asked_at": {
+          "name": "watch_asked_at",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
