@@ -165,7 +165,7 @@ export async function holdsSameFilesPlace(db: Db, ticketId: string, now: Date = 
  * an outage longer than the ceiling still ends it, with its one CEO line. The read stays small on the partial index
  * activity_remerge_pending: it returns only marks with no end row after them.
  */
-export async function endRemergePending(db: Db, tellCeo: (companyId: string, note: string) => Promise<unknown>, now: () => Date = () => new Date()): Promise<number> {
+export async function endRemergePending(db: Db, tellCeo: (companyId: string, note: string) => Promise<unknown>, now: () => Date = () => new Date(), o: { attributed?: boolean } = {}): Promise<number> {
   const at = now();
   const rows = await db
     .selectDistinct({ ticketId: activity.ticketId })
@@ -192,7 +192,7 @@ export async function endRemergePending(db: Db, tellCeo: (companyId: string, not
     const a = { ref: ticketRef(c?.prefix, t.number), title: t.title };
     await tellCeo(t.companyId, `Merge line: ${remergeEndedNote(a, state)} It was sent back for a clash with main (${p.detail.reason}) and kept its place since ${p.at.toISOString().slice(11, 16)} UTC. If it should still go first, add waits-on links by hand.`).catch(() => undefined);
   }
-  await releaseStrandedRemergeYields(db, at);
+  await releaseStrandedRemergeYields(db, at, o);
   return ended;
 }
 
@@ -208,9 +208,9 @@ export function remergeYieldReleasedNote(a: Named): string {
  * another reason; a second clash (the first clash's link is kept, not re-made, and ends with the second mark); and an
  * outage of any length. Returns how many links were removed.
  */
-export async function releaseStrandedRemergeYields(db: Db, at: Date = new Date()): Promise<number> {
+export async function releaseStrandedRemergeYields(db: Db, at: Date = new Date(), o: { attributed?: boolean } = {}): Promise<number> {
   // BOS-4383: stamp remerge links written without an origin by an older server before removing the stranded ones.
-  await attributeLegacyHoldLinks(db);
+  if (!o.attributed) await attributeLegacyHoldLinks(db);
   // Only the rows whose link still exists, on the partial index activity_remerge_yield: a released yield costs nothing later.
   // BOS-4383: only the link this clash wait made itself; a link a person added (origin manual) or one with no maker recorded (null) is kept.
   const links = await db

@@ -1,5 +1,5 @@
 {
-  "id": "cc38de84-8407-4fc0-8ef3-0f675d6a71ce",
+  "id": "a3059ec1-6f95-4e9a-897d-1a1c475f9d24",
   "prevId": "1ee06cd9-b6a6-419c-a3b1-ad8887cb1141",
   "version": "7",
   "dialect": "postgresql",
@@ -187,6 +187,28 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'run_repeat_watch'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_hold_links": {
+          "name": "activity_hold_links",
+          "columns": [
+            {
+              "expression": "ticket_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" in ('overlap_hold', 'dependency')",
           "concurrently": false,
           "method": "btree",
           "with": {}

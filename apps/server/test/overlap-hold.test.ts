@@ -584,6 +584,56 @@ describe("BOS-4383: blocked ticket ahead, and hand-made links", () => {
     expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (has an open card that holds its merge)`);
   });
 
+  it("an open merge-check fix that the held ticket would wait on too does not release a same-files hold", async () => {
+    const files = ["src/held-open-fix.ts"];
+    const a = await mk("Approved A behind open fix", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B behind open fix", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    // An open fix holds every merge in the project, A and B alike: releasing B gains nothing.
+    await mk("Fix the merge check", { systemState: "in_progress", fixesMergeCheck: true, diffFiles: ["src/gate.ts"], assigneeAgentId: ctx.other.id });
+
+    await ctx.sweeps.run();
+
+    expect(await origins(b.id)).toEqual([[a.id, "overlap_hold"]]);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect((await row(b.id)).systemState).toBe("review");
+    expect(await deps(a.id)).toEqual([]); // A has no waits-on link of its own to the fix
+  });
+
+  it("a held ticket marked as the merge-check fix is released so the fix can go first", async () => {
+    const files = ["src/held-is-fix.ts"];
+    const a = await mk("Approved A with an open fix", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B is the fix", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    await mk("Another open gate fix", { systemState: "in_progress", fixesMergeCheck: true, diffFiles: ["src/gate.ts"], assigneeAgentId: ctx.other.id });
+    await ctx.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, b.id));
+
+    await ctx.sweeps.run();
+
+    expect(await deps(b.id)).toEqual([]);
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (has an open waits-on link)`);
+  });
+
+  it("A's own waits-on link to the open merge-check fix still releases the held ticket", async () => {
+    const files = ["src/held-own-fix-link.ts"];
+    const a = await mk("Approved A linked to the fix", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B linked-fix", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    const fix = await mk("Fix the merge check", { systemState: "in_progress", fixesMergeCheck: true, diffFiles: ["src/gate.ts"], assigneeAgentId: ctx.other.id });
+    await ctx.work.addDependency(a.id, { ticketId: fix.id, until: "merged" }, null);
+
+    await ctx.sweeps.run();
+
+    expect(await deps(b.id)).toEqual([]);
+    expect((await row(b.id)).reviewHeldAt).toBeNull();
+    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} is itself blocked (has an open waits-on link)`);
+  });
+
   it("a reviewer's hold on A releases B with that reason", async () => {
     const files = ["src/held-reviewer.ts"];
     const a = await mk("Approved A on reviewer hold", { diffFiles: files, assigneeAgentId: ctx.other.id });

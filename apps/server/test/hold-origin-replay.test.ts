@@ -184,7 +184,9 @@ describe("24 hours of live merge-line rows through the BOS-4383 hold origins", (
     // Held at every sweep from the first hold until A's real merge, and free from then on; nothing is left held.
     for (const [t, who] of snapshots) expect(who.includes(PARTNER), new Date(t).toISOString()).toBe(t >= heldSnapshots[0]![0] && t < A_MERGED);
     expect(await heldNames()).toEqual([]);
-    for (const who of letters) expect(opened.has(who) || ROWS.find((r) => r.who === who)!.event !== "approved").toBe(true);
+    // Every ticket whose first row was approved got opened (none stayed stuck waiting in the hold queue).
+    const startedApproved = letters.filter((who) => ROWS.find((r) => r.who === who)!.event === "approved");
+    for (const who of startedApproved) expect(opened.has(who), who).toBe(true);
     // The hold record in the activity log is the real one, so the replay tested a genuine hold.
     expect(await db.select({ id: activity.id }).from(activity).where(eq(activity.kind, OVERLAP_HOLD_KIND))).not.toEqual([]);
   }, 300_000);

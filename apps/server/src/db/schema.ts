@@ -822,7 +822,7 @@ export const ticketDependencies = pgTable(
     untilReason: text("until_reason"),
     /** BOS-3480: when the waiting ticket's assignee was woken once, at the blocker's merge, to confirm an "until done" link. */
     doneConfirmWokenAt: timestamp("done_confirm_woken_at", { withTimezone: true }),
-    /** BOS-4383: who made the link: "manual" (a person or agent), "overlap_hold" / "remerge_hold" (Boss Man's own ordering holds), or null when the maker is unknown (made before this column and no hold record claims it, or an older server's link kept when unsure). Hold links from before the column are stamped by migration 0263 and the attribution sweep step. */
+    /** BOS-4383: who made the link: "manual" (a person or agent), "overlap_hold" / "remerge_hold" (Boss Man's own ordering holds), or null when the maker is unknown (made before this column and no hold record claims it, or an older server's link kept when unsure). Hold links from before the column are stamped by the attribution sweep step (attributeLegacyHoldLinks) from their hold record. */
     origin: text("origin"),
     /** BOS-4383: when the link was made; null on links that predate this column. */
     createdAt: timestamp("created_at", { withTimezone: true }),
@@ -2521,6 +2521,8 @@ export const activity = pgTable(
     index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
     // BOS-4548: the run repeat watch asks whether a live run was already marked, by the run id inside the detail.
     index("activity_repeat_watch").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_repeat_watch'`),
+    // BOS-4383: attributeLegacyHoldLinks reads a ticket's hold and dependency rows to stamp old links without a maker.
+    index("activity_hold_links").on(t.ticketId, t.at).where(sql`${t.kind} in ('overlap_hold', 'dependency')`),
   ],
 );
 

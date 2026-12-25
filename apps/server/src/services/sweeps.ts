@@ -2591,7 +2591,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // Before the release passes below, so a parked job whose own date has also passed is reopened by its schedule, with its reason.
       if (!held) await step("regular jobs", () => reopenDueRegularJobs(t), { reopened: 0, skipped: 0 });
       // BOS-4383: stamp hold links an older server wrote with no maker (a blue/green swap can still write them after the
-      // migration), before any release pass reads or removes them. Idempotent and small.
+      // migration), before any release pass reads or removes them. Runs once per sweep; the partial index
+      // activity_hold_links keeps it small, and the release/re-test steps are told it has already run.
       if (!held) await step("attribute hold links", () => attributeLegacyHoldLinks(db), undefined);
       const releasedResult = held ? { released: 0, parked: 0 } : await step("release unblocked", () => releaseUnblocked(), { released: 0, parked: 0 });
       if (!held) releasedResult.released += await step("release stranded blocked", () => releaseStrandedBlocked(t), 0);
@@ -2601,16 +2602,16 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // BOS-2968: a ticket held before review behind approved work that then left the merge line without merging is let go.
       // BOS-3889: a priority ticket sent back for a clash keeps its place for up to 4 hours; past that (or once it is back in
       // the line, or gone for another reason) its pending mark ends here, before the left holds below are let go.
-      if (!held) await step("end re-merge pending", () => endRemergePending(db, tellCeo, () => t), 0);
+      if (!held) await step("end re-merge pending", () => endRemergePending(db, tellCeo, () => t, { attributed: true }), 0);
       // BOS-4573: a release can wait minutes on the runner's trial merge, past this step's time limit, so neither hold step is
       // started again while its earlier run is still going.
-      if (!held && opts.releaseUnblocked) await step("release left overlap holds", alone("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t)), 0);
+      if (!held && opts.releaseUnblocked) await step("release left overlap holds", alone("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t, { attributed: true })), 0);
       // BOS-3884: finished work held before review waits in Review, not Blocked: one an older server parked in Blocked moves
       // there, and one whose hold lifted with no merge signal seen is released.
       if (!held && opts.releaseUnblocked) await step("held before review", alone("held before review", () => settleHeldBeforeReview(db, opts.releaseUnblocked!, () => t)), { moved: 0, released: 0 });
       // BOS-4470: once a project's runner can try a merge, today's same-files holds are tried again; the clean ones are released.
       if (!held && opts.releaseUnblocked && opts.trialRunners)
-        await step("overlap re-test", alone("overlap re-test", () => retestOverlapHolds(db, { trial: opts.trialRunners!, release: opts.releaseUnblocked!, tellCeo, now: () => t })), { projects: 0, tested: 0, released: 0, stillHeld: 0, noAnswer: 0 });
+        await step("overlap re-test", alone("overlap re-test", () => retestOverlapHolds(db, { trial: opts.trialRunners!, release: opts.releaseUnblocked!, tellCeo, now: () => t, attributed: true })), { projects: 0, tested: 0, released: 0, stillHeld: 0, noAnswer: 0 });
       // BOS-3568: after every release pass, a ticket the Board still shows as "no blocker recorded" past its promise is the CEO's card.
       if (!held && opts.detected) await step("no blocker recorded", () => alertNoBlocker(db, t, opts.detected!), 0);
       const missed = held ? { woken: 0, gaveUp: 0 } : await step("missed work", () => missedWork(t), { woken: 0, gaveUp: 0 });

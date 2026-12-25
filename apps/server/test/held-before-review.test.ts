@@ -3,9 +3,8 @@
 // and the brief's blocked count leave it out, and its reviews open only when the hold lifts. Tickets an older server held
 // in Blocked move to Review with their hold kept (sweep step settleHeldBeforeReview). Runs the real app's scheduler.
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, checkJobs, decisions, ticketDependencies, ticketMessages, tickets, wakes, reviewRequests } from "../src/db/schema.js";
@@ -259,13 +258,7 @@ describe("tickets an older server held in Blocked move to Review with their hold
 });
 
 describe("BOS-4383: links made before the origin column (upgrade, restart and blue/green swap)", () => {
-  /** The UPDATE statement from the committed 0263 migration, on its own. */
-  const migration = readFileSync(new URL("../drizzle/0263_ticket_link_origin.sql", import.meta.url), "utf8");
-  const start = migration.indexOf('UPDATE "ticket_dependencies"');
-  const end = migration.indexOf("--> statement-breakpoint", start);
-  const backfill = (end < 0 ? migration.slice(start) : migration.slice(start, end)).trim();
-
-  it("migration 0263 stamps old hold and remerge links from their hold rows, and leaves later hand links and unrelated links null", async () => {
+  it("the attribution step stamps old hold and remerge links from their hold rows, and leaves later hand links and unrelated links null", async () => {
     const t0 = new Date(Date.now() - 3_600_000);
     const t1 = new Date(Date.now() - 60_000);
     const old = async (title: string) => mk(title, { systemState: "blocked", diffFiles: DEPLOYER });
@@ -291,7 +284,7 @@ describe("BOS-4383: links made before the origin column (upgrade, restart and bl
     const b5 = await old("B manual only");
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b5.id, blockerTicketId: a5.id, until: "merged" });
 
-    await ctx.db.execute(sql.raw(backfill));
+    await attributeLegacyHoldLinks(ctx.db);
 
     const origin = async (id: string) => (await ctx.db.select({ origin: ticketDependencies.origin }).from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, id)))[0]!.origin;
     expect(await origin(b1.id)).toBe("overlap_hold");
@@ -301,13 +294,37 @@ describe("BOS-4383: links made before the origin column (upgrade, restart and bl
     expect(await origin(b5.id)).toBeNull();
   });
 
+  it("takes the label from the newest hold row for the pair, so an old remerge yield does not relabel a live same-files hold", async () => {
+    const a = await mk("Approved A newest hold", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B newest hold", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await links(b.id)).map((l) => l.origin)).toEqual(["overlap_hold"]);
+    // Rewrite the link as an old server wrote it (no maker), and add an older clash-remerge yield row for the same pair.
+    await ctx.db.update(ticketDependencies).set({ origin: null, createdAt: null }).where(eq(ticketDependencies.blockedTicketId, b.id));
+    await ctx.db.insert(activity).values({
+      companyId: ctx.co.company.id,
+      ticketId: b.id,
+      kind: OVERLAP_HOLD_KIND,
+      summary: "Waits for APP-1 to land first (sent back for a clash, keeps its place)",
+      detail: { blockerIds: [a.id], files: DEPLOYER, yieldTo: true, remerge: true },
+      at: new Date(Date.now() - 24 * 3_600_000),
+    });
+
+    await attributeLegacyHoldLinks(ctx.db);
+
+    expect((await links(b.id)).map((l) => l.origin)).toEqual(["overlap_hold"]);
+    expect(await settleHeldBeforeReview(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toEqual({ moved: 0, released: 0 });
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+  });
+
   it("an old-format hold in Review stays held after the upgrade while the ticket ahead is still approved, and releases when it leaves", async () => {
     const a = await mk("Approved A old hold", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     await approve(a.id);
     const b = await mk("Held B old hold", { diffFiles: DEPLOYER, reviewHeldAt: new Date(), stateNote: `Held: clashes with APP-1 in ${DEPLOYER[0]}. It stays in Review; its reviews open after APP-1 merges.` });
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: a.id, until: "merged" });
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "Held before review", detail: { blockerIds: [a.id], files: DEPLOYER } });
-    await ctx.db.execute(sql.raw(backfill));
+    await attributeLegacyHoldLinks(ctx.db);
     expect((await links(b.id)).map((l) => l.origin)).toEqual(["overlap_hold"]);
 
     // The first sweep must not read the old hold as lifted while A is still approved and ahead.

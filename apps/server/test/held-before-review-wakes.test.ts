@@ -78,7 +78,7 @@ async function held() {
 }
 
 describe("a ticket held before review is not woken while it is held (BOS-3752)", () => {
-  it("24 simulated hours of the stall, watchdog and re-check sweeps book no wake for the held author", async () => {
+  it("the stall, watchdog and re-check sweeps at hour 1 and hour 24 book no wake for the held author", async () => {
     const { b } = await held();
     // Full sweeps at an early hour and at the end of the simulated day: every wake rule is time-based, and 24 full passes
     // timed out at 30 s on a slow, busy CPU in the BOS-4383 squeeze run. The longer limit covers GitHub's slower machines.
