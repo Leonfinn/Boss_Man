@@ -174,6 +174,10 @@ export const ALERT_KINDS = {
   branch_clashes_table_size: {
     topRung: "ceo",
   },
+  // housekeeping.ts (BOS-4755): runner_events passed its 8 GB ceiling after the daily age and size prune.
+  runner_events_table_size: {
+    topRung: "ceo",
+  },
   // github-rate-limit.ts (BOS-4319): GitHub answered a call with a rate-limit refusal; Boss Man holds calls to that repo until the named time.
   github_rate_limited: {
     topRung: "ceo",

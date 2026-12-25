@@ -1737,6 +1737,13 @@
       "when": 1798137679862,
       "tag": "0266_watch_outside",
       "breakpoints": true
+    },
+    {
+      "idx": 267,
+      "version": "7",
+      "when": 1798159455824,
+      "tag": "0267_special_maelstrom",
+      "breakpoints": true
     }
   ]
 }

@@ -308,6 +308,8 @@ export const runnerEvents = pgTable(
     // BOS-4258: the cost-repair quota check reads the resumed-session events only before the quota cutoff (20 Nov); without
     // this the readout scanned every runner event of the last 60 days on each open of the owner's panel.
     index("runner_events_type_time").on(t.type, t.occurredAt),
+    // BOS-4755: the daily age/size prune finds and deletes the oldest rows without scanning the whole table.
+    index("runner_events_occurred_at").on(t.occurredAt),
   ],
 );
 
