@@ -2,7 +2,7 @@
 // finishes a merge whose commit was saved just before a server stop.
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, branchClashes, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
@@ -207,6 +207,60 @@ describe("BOS-4612: record the merge before releasing held tickets", () => {
     // Recorded once, and found on main: no second merge or push (a release's read-only "prepare" try is not a merge).
     expect(await ctx.mergedRows(a.id)).toHaveLength(1);
     expect(ctx.state.mergeCalls.filter((phase) => phase !== "prepare")).toEqual([]);
+  });
+
+  const events = async (id: string) =>
+    (await ctx.db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "merge_line"))).orderBy(asc(activity.at))).map((r) => (r.detail as { event: string }).event);
+
+  it("a server stop after the merged row was written but before the ticket left review records the merge once, for a ticket and its rider", async () => {
+    // Both stopped in the same place: merge commit saved, merged row written, still in review.
+    const a = await mergeReady("Stopped after its merged row");
+    const rider = await mergeReady("Rider stopped after its merged row", { assigneeAgentId: ctx.dev.id });
+    const blocked = await ctx.mk("Waiting on both", { systemState: "blocked" });
+    await ctx.db.insert(ticketDependencies).values([a, rider].map((t) => ({ blockedTicketId: blocked.id, blockerTicketId: t.id, until: "merged" as const })));
+    for (const t of [a, rider]) {
+      await ctx.db.update(tickets).set({ mergeCommit: MERGE, mergedAt: new Date() }).where(eq(tickets.id, t.id));
+      await lineEvent(ctx.db, t, { event: "merged", commit: MERGE });
+    }
+    ctx.state.diff = LANDED;
+
+    expect((await ctx.sweeps.resumeMergesOnPromotion(new Date())).started).toBe(2);
+    await vi.waitFor(
+      async () => {
+        expect((await ctx.row(a.id)).systemState).toBe("done");
+        expect((await ctx.row(rider.id)).systemState).toBe("done");
+        expect((await ctx.row(blocked.id)).systemState).toBe("ready");
+      },
+      { timeout: 10_000 },
+    );
+    // No second merged row, and no attempt left after the first.
+    expect(await events(a.id)).toEqual(["approved", "merged"]);
+    expect(await events(rider.id)).toEqual(["approved", "merged"]);
+    expect(ctx.state.mergeCalls.filter((phase) => phase !== "prepare")).toEqual([]);
+  });
+
+  it("the release window is read before the merged row is written, so the row and the move out of review sit together", async () => {
+    const files = [...FILES, "CHANGELOG.md"];
+    ctx.state.diff = { ...DIFF, files: files.map((path) => ({ path, added: 1, removed: 0 })) };
+    const a = await mergeReady("Merging changelog", { diffFiles: files });
+    const rowsAtRead: number[] = [];
+    (ctx.releaseWindow as unknown as { run: () => Promise<unknown> }).run = async () => {
+      rowsAtRead.push((await ctx.mergedRows(a.id)).length);
+      return { checked: 1, opened: 0, closed: 0 };
+    };
+    expect((await ctx.review.land(a.id, "test")).outcome).toBe("merged");
+    expect(rowsAtRead).toEqual([0]);
+    expect(await ctx.mergedRows(a.id)).toHaveLength(1);
+  });
+
+  it("a ticket reopened after its merge has its second merge recorded in full", async () => {
+    const a = await mergeReady("Merged, then reopened");
+    await lineEvent(ctx.db, a, { event: "merged", commit: MERGE });
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, a, { event: "attempt", by: "test" });
+    await lineEvent(ctx.db, a, { event: "merged", commit: "d".repeat(40) });
+    expect(await events(a.id)).toEqual(["approved", "merged", "attempt", "merged"]);
   });
 
   it("reads the release window before a held ticket's release starts (BOS-3211)", async () => {

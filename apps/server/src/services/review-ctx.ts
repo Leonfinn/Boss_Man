@@ -432,9 +432,6 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     // also covers criteria carried over as after merge on this merge). The merge has landed, so a failure here
     // must not undo it: the criterion then stays on the ticket as before.
     if (commit) await openLongWatchChecks(db, deps.work, t.id, { byAgentId: null, onMerge: true }).catch(() => undefined);
-    // BOS-4612: record the merge and move the ticket on before releasing dependents. Releasing them can wait on
-    // runner work for each held ticket; the merge record and ticket state must not stay "merging" behind that.
-    await lineEvent(db, t, { event: "merged", commit });
     // BOS-3211: read main now, before the ticket moves on and its held tickets are released, so a workflow-file merge
     // right behind it is already held. BOS-4470: a merge ends every open clash record it is part of.
     await deps.releaseWindow?.(t.id).catch(() => undefined);
@@ -442,6 +439,10 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     if (commit) await tellCeoLiveFix(t, commit).catch(() => undefined);
     if (commit) await pagePriorityMerge(t).catch(() => undefined);
     const left = afterMergeLeft(t);
+    // BOS-4612: record the merge and move the ticket on before releasing dependents. Releasing them can wait on
+    // runner work for each held ticket; the merge record and ticket state must not stay "merging" behind that.
+    // The row is written last, right before the move, so a server stop rarely falls between the two (lineEvent covers it if it does).
+    await lineEvent(db, t, { event: "merged", commit });
     // With a live check still to show, the ticket isn't finished: go straight to the assignee without a
     // brief done state in between, so done hooks (worktree release, notifications) never fire for it.
     // BOS-4612: its waiting tickets are released last, after every ticket in this merge is recorded and closed.

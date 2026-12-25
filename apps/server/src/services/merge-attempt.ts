@@ -609,9 +609,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     const [rider] = await db.select().from(tickets).where(eq(tickets.id, c.ticketId));
     if (rider) await tellCeoLiveFix(rider, m.commit).catch(() => undefined);
     if (rider) await pagePriorityMerge(rider).catch(() => undefined);
-    // BOS-4612: record the rider's merge and close it before releasing the tickets held behind it.
-    if (rider) await lineEvent(db, rider, { event: "merged", commit: m.commit });
     await clearClashesOf(db, c.ticketId, new Date());
+    // BOS-4612: record the rider's merge right before closing it, and both before releasing the tickets held behind it.
+    if (rider) await lineEvent(db, rider, { event: "merged", commit: m.commit });
     await deps.work.updateTicket(c.ticketId, { state: "done", outcome: "completed", overLimit: true }, { deferDependents: true });
     await announceMerged(c.ticketId);
     riderReleases.push(() => releaseMerged(c.ticketId, causedByRunId));

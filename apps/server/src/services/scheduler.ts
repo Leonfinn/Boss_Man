@@ -3179,8 +3179,9 @@ export function schedulerService(
           // BOS-4612: a merged ticket now moves to done before its releases run, so the lift line is posted from here too.
           if (blocker?.mergeCommit) await noteOverlapBlockerMerged(db, id, ticketId, now());
           await this.releaseIfUnblocked(id, causedByRunId);
-        } catch {
-          // BOS-4612: a failed release must not fail the landing or stop the other releases.
+        } catch (err) {
+          // BOS-4612: a failed release must not fail the landing or stop the other releases; the log says why it stayed held.
+          console.warn(`releasing ticket ${id} after ${ticketId} failed; the sweep tries again: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
       // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
