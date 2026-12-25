@@ -394,7 +394,7 @@ export const OWNER_FIELDS = {
     "Page address",
   ],
   Features: [
-    "Weight of demand", "The CEO triages new feedback (each batch costs a run)", "New criterion", "Weight", "New area",
+    "Weight of demand", "With no active Support agent, the CEO triages new feedback (each batch costs a run). A Support agent is always woken for it", "New criterion", "Weight", "New area",
     "New feature", "Area", "Search features", "Sort by", "Show released and declined", "Stalled only", "Unfinished setup", "New task", "Project", "Risk", "Description", "Status",
     "Effort", "Subfeature of", "Objective or milestone", "Roadmap column", "Rank",
     "Priority 1: every open task of it goes first, and you get one page when all of it has merged",

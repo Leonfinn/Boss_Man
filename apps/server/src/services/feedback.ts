@@ -97,6 +97,8 @@ export type NoteInput = {
   portalVoter?: string | null;
   /** BOS-1388: save it hidden until the visitor clicks the emailed link; no customer is made and nobody is woken yet. */
   pending?: { tokenHash: string; expiresAt: Date; email: string; name: string | null };
+  /** BOS-4261: false for a bare portal vote that arrives processed and needs no triage: no wake is queued for it. */
+  wake?: boolean;
 };
 
 /** The link-confirmation a portal write asks for: the visitor's address, and how long the link lives. */
@@ -277,7 +279,7 @@ export function feedbackService(
         portalVoter: input.portalVoter ?? null,
       })
       .returning();
-    if (!input.pending) await deps.onNote?.(n!);
+    if (!input.pending && input.wake !== false) await deps.onNote?.(n!);
     return n!;
   }
 
@@ -974,12 +976,14 @@ export function feedbackService(
       let noteId = existing?.noteId;
       if (noteId) {
         const customerId = customer ? await customerFor(companyId, { text, customer }) : undefined;
-        await db
+        const [u] = await db
           .update(feedbackNotes)
           .set({ text, title: comment ? `Portal comment: ${f.title}` : `Portal vote: ${f.title}`, ...(comment ? { state, processedAt: null } : {}), ...(customerId ? { customerId } : {}) })
-          .where(eq(feedbackNotes.id, noteId));
+          .where(eq(feedbackNotes.id, noteId))
+          .returning();
+        if (comment && u) await deps.onNote?.(u);
       } else {
-        const n = await createNote(companyId, { text, title: comment ? `Portal comment: ${f.title}` : `Portal vote: ${f.title}`, source: "portal", untrusted: true, portalVoter: voter, customer });
+        const n = await createNote(companyId, { text, title: comment ? `Portal comment: ${f.title}` : `Portal vote: ${f.title}`, source: "portal", untrusted: true, portalVoter: voter, customer, wake: !!comment });
         noteId = n.id;
         if (!comment) await db.update(feedbackNotes).set({ state, processedAt: now() }).where(eq(feedbackNotes.id, noteId));
       }

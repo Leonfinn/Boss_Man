@@ -119,6 +119,7 @@ import { planningService } from "./services/planning.js";
 import { planShown, setPlanWakeHook } from "./services/plan-refs.js";
 import { chaptersService } from "./services/chapters.js";
 import { FeedbackError, feedbackService } from "./services/feedback.js";
+import { ceoAgentFor, FEEDBACK_NOTE_REASON, feedbackNoteWakeText, hasPausedSupport, portalFeedbackWakeDeferral, supportAgentFor } from "./services/feedback-wake.js";
 import { portalRoutes, sendLogo, type PortalLimits } from "./portal.js";
 import { TicketImageError, ticketImagesService } from "./services/ticket-images.js";
 import { NOTE_KEEP_MAX, NOTE_PASTE_MAX, shrinkNote } from "./services/long-note.js";
@@ -597,15 +598,29 @@ export async function buildApp(opts: AppOptions) {
   const chapters = chaptersService(db, { now: opts.now });
   const feedback = feedbackService(db, {
     now: opts.now,
-    // New feedback wakes the CEO to triage it, when the owner has asked for that; one wake at a time.
+    // BOS-4261: a saved note wakes Support (the one who triages the inbox), batching notes into one wake in the
+    // scheduler; without a Support agent the wake falls back to the CEO, under the owner's CEO-triage setting.
     onNote: async (n) => {
+      if (n.state !== "unprocessed") return;
+      const support = await supportAgentFor(db, n.companyId);
+      if (support) {
+        if (n.createdByAgentId === support.id) return;
+        const defer = n.source === "portal" ? await portalFeedbackWakeDeferral(db, support.id, opts.now?.() ?? new Date()) : undefined;
+        await scheduler.notify(support.id, { reason: FEEDBACK_NOTE_REASON, priority: 1, note: feedbackNoteWakeText(n, { forCeo: false }), ...(defer ? { defer } : {}) });
+        return;
+      }
       if (!(await feedback.settings(n.companyId)).ceoTriage) return;
-      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, n.companyId), eq(agents.role, "ceo")));
+      const ceo = await ceoAgentFor(db, n.companyId);
       if (!ceo || n.createdByAgentId === ceo.id) return;
+      const pausedSupport = await hasPausedSupport(db, n.companyId);
+      const defer = n.source === "portal" ? await portalFeedbackWakeDeferral(db, ceo.id, opts.now?.() ?? new Date()) : undefined;
       await scheduler.notify(ceo.id, {
-        reason: "feedback",
+        reason: FEEDBACK_NOTE_REASON,
         priority: 1,
-        note: "New feedback is waiting. Use the feedback tool: read the inbox, link each request to a feature (create one if none fits) with how much it matters to them, and mark each note processed. Don't build anything yet; just triage.",
+        note: feedbackNoteWakeText(n, { forCeo: true, pausedSupport }),
+        feedbackForCeo: true,
+        feedbackPausedSupport: pausedSupport,
+        ...(defer ? { defer } : {}),
       });
     },
     onReleased: (f) => notes.notify({ companyId: f.companyId, level: "note", title: `Released: ${f.title}`, body: "Every ticket delivering it is done.", link: `#/features/${f.companyId}/${f.id}` }),
