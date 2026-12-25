@@ -522,7 +522,7 @@ export function dataHealthService(
         for (const check of checks) {
           const key = `serverhealth:${c.id}:${check.kind}`;
           if (!check.text) {
-            await closeClearedCard(db, key, "the latest reading is back under its limit", { now });
+            await closeClearedCard(db, key, "the latest reading is back to normal", { now });
             continue;
           }
           await releaseAnsweredKey(db, key, REPEAT_AFTER_MS, now());
