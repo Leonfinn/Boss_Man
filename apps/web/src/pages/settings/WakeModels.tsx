@@ -206,7 +206,7 @@ export function WakeModels({ company }: { company: Company }) {
   return (
     <Section id="wake-models-h" title="A cheaper model for look-only wakes">
       <p className="muted" style={{ fontSize: 14 }}>
-        {ownerTerm("look-only-wake")?.meaning} Off by default: every wake runs on the agent's own model. Here you can pick a cheaper model for a kind of wake that mostly only looks and routes (reads state, replies, or answers in chat). Only a reply or chat answer counts as look-only in the share; a run that nudges, moves a ticket, raises a card, requests a check, writes the wiki or commits counts as real work. If a cheaper run does real work like that on a ticket, the next run on that ticket goes back to the agent's own model. The share and cost are the last 7 days' runs. Only models a funding source you have can pay for are offered.
+        {ownerTerm("look-only-wake")?.meaning} Off by default: every wake runs on the agent's own model. Pick a cheaper model for a kind of wake that mostly only looks. If a cheaper run on a ticket does real work, the next run on that ticket goes back to the agent's own model. A CEO's chapter runs always stay on the CEO's own model so its chapter session stays together. The share and cost are the last 7 days' runs. Only models a funding source you have can pay for are offered.
       </p>
       {view ? (
         <WakeModelsTable company={company} view={view} onSaved={cur.reload} />

@@ -14,10 +14,10 @@
 //
 // The setting is stored in the shared settings table under wake_model:<companyId>, the same way agent_approvals is
 // kept (agents.ts). BOS-3538 (a per-kind on/off/step-down for work outside tickets) reads the same per-kind row.
-import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { fitsFundingSources, harnessProviderProblem, modelFitProblem, modelProvider, sourceServesModel, type FundingFit } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { fundingSources, runs, settings } from "../db/schema.js";
+import { fundingSources, settings } from "../db/schema.js";
 import { accountsFor, usedUpView } from "./account-used-up.js";
 import { CHECK_MIN_RUNS, CHECK_SHARE, wakeSummary } from "./run-wakes.js";
 import { WAKE_CLASS } from "./wake-classes.js";
@@ -33,10 +33,7 @@ const keyOf = (companyId: string) => `wake_model:${companyId}`;
 /** The reasons a wake can have, in the order the setting lists them (waiting, scheduled, agent; then by name). */
 export const WAKE_REASONS: readonly string[] = Object.keys(WAKE_CLASS);
 
-/** The saved setting for a company: an empty map when none, or when the saved value is malformed. */
-export async function readWakeModelSetting(db: Db, companyId: string): Promise<WakeModelSetting> {
-  const [row] = await db.select().from(settings).where(eq(settings.key, keyOf(companyId)));
-  const value = row?.value;
+function parseSetting(value: unknown): WakeModelSetting {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   const out: WakeModelSetting = {};
   for (const [kind, choice] of Object.entries(value as Record<string, unknown>)) {
@@ -45,6 +42,27 @@ export async function readWakeModelSetting(db: Db, companyId: string): Promise<W
     if (c && typeof c.model === "string" && c.model.trim() && typeof c.provider === "string" && typeof c.fundingSourceId === "string" && c.fundingSourceId.trim()) {
       out[kind] = { model: c.model, provider: c.provider, fundingSourceId: c.fundingSourceId };
     }
+  }
+  return out;
+}
+
+/** The saved setting for a company: an empty map when none, or when the saved value is malformed. */
+export async function readWakeModelSetting(db: Db, companyId: string): Promise<WakeModelSetting> {
+  const [row] = await db.select().from(settings).where(eq(settings.key, keyOf(companyId)));
+  return parseSetting(row?.value);
+}
+
+/**
+ * Every company's saved setting in one read, for a scheduler pass (BOS-3726 round 3): a pass reads settings once for
+ * all its companies instead of once per waiting wake. Companies with no row map to an empty setting.
+ */
+export async function readWakeModelSettings(db: Db, companyIds: string[]): Promise<Map<string, WakeModelSetting>> {
+  const out = new Map<string, WakeModelSetting>(companyIds.map((id) => [id, {}]));
+  if (!companyIds.length) return out;
+  const rows = await db.select().from(settings).where(inArray(settings.key, companyIds.map(keyOf)));
+  for (const row of rows) {
+    const companyId = row.key.slice(keyOf("").length);
+    if (out.has(companyId)) out.set(companyId, parseSetting(row.value));
   }
   return out;
 }
@@ -101,47 +119,118 @@ export async function writeWakeModelKind(db: Db, companyId: string, kind: string
   return readWakeModelSetting(db, companyId);
 }
 
+type SourceInfo = { id: string; provider: string };
+
+/** One ended run's fields the step-back rules need. */
+export type WakeModelTicketRun = { steppedDown: boolean; changedAnything: boolean | null; outcome: string | null };
+
+/** Everything a pass needs to judge the wake model for its wakes, read once per pass (BOS-3726 round 3). */
+export type WakeModelPass = {
+  settings: Map<string, WakeModelSetting>;
+  sources: Map<string, SourceInfo>;
+  /** Latest ended run by an agent on a ticket, keyed by `${agentId}|${ticketId}`. */
+  lastOnTicket: Map<string, WakeModelTicketRun>;
+  /** Outcome of each agent's latest stepped-down run on a model, keyed by `${agentId}|${model}`. */
+  lastSteppedDown: Map<string, string | null>;
+};
+
+const ticketRunKey = (agentId: string, ticketId: string) => `${agentId}|${ticketId}`;
+const modelRunKey = (agentId: string, model: string) => `${agentId}|${model}`;
+const rowsOf = <T>(r: unknown): T[] => (Array.isArray(r) ? (r as T[]) : ((r as { rows?: T[] }).rows ?? []));
+
+/** The funding sources the saved choices name, in one read. */
+export async function loadWakeModelSources(db: Db, settings: Map<string, WakeModelSetting>): Promise<Map<string, SourceInfo>> {
+  const ids = [...new Set([...settings.values()].flatMap((s) => Object.values(s).map((c) => c.fundingSourceId)))];
+  if (!ids.length) return new Map();
+  const rows = await db.select({ id: fundingSources.id, provider: fundingSources.provider }).from(fundingSources).where(inArray(fundingSources.id, ids));
+  return new Map(rows.map((r) => [r.id, r]));
+}
+
+/** Latest ended run per ticket and latest stepped-down run per agent/model, in two batched reads. */
+export async function loadWakeModelRunState(
+  db: Db,
+  ticketPairs: Array<{ agentId: string; ticketId: string }>,
+  agentModels: Array<{ agentId: string; model: string }>,
+): Promise<Pick<WakeModelPass, "lastOnTicket" | "lastSteppedDown">> {
+  const lastOnTicket = new Map<string, WakeModelTicketRun>();
+  const lastSteppedDown = new Map<string, string | null>();
+  const tickets = [...new Map(ticketPairs.map((p) => [ticketRunKey(p.agentId, p.ticketId), p])).values()];
+  if (tickets.length) {
+    const rows = rowsOf<{ agentId: string; ticketId: string; steppedDown: boolean; changedAnything: boolean | null; outcome: string | null }>(
+      await db.execute(sql`
+        select distinct on (agent_id, ticket_id) agent_id as "agentId", ticket_id as "ticketId",
+          stepped_down as "steppedDown", changed_anything as "changedAnything", outcome
+        from runs
+        where ended_at is not null
+          and (agent_id, ticket_id) in (${sql.join(tickets.map((p) => sql`(${p.agentId}::uuid, ${p.ticketId}::uuid)`), sql`, `)})
+        order by agent_id, ticket_id, ended_at desc
+      `),
+    );
+    for (const r of rows) lastOnTicket.set(ticketRunKey(r.agentId, r.ticketId), { steppedDown: r.steppedDown, changedAnything: r.changedAnything, outcome: r.outcome });
+  }
+  const models = [...new Map(agentModels.map((p) => [modelRunKey(p.agentId, p.model), p])).values()];
+  if (models.length) {
+    const rows = rowsOf<{ agentId: string; model: string; outcome: string | null }>(
+      await db.execute(sql`
+        select distinct on (agent_id, model) agent_id as "agentId", model, outcome
+        from runs
+        where stepped_down = true and ended_at is not null
+          and (agent_id, model) in (${sql.join(models.map((p) => sql`(${p.agentId}::uuid, ${p.model})`), sql`, `)})
+        order by agent_id, model, ended_at desc
+      `),
+    );
+    for (const r of rows) lastSteppedDown.set(modelRunKey(r.agentId, r.model), r.outcome);
+  }
+  return { lastOnTicket, lastSteppedDown };
+}
+
+/** Whether the agent's harness and the saved funding source still fit this choice. */
+export function wakeModelApplies(agentKind: string, choice: WakeModelChoice, sources: Map<string, SourceInfo>): boolean {
+  if (harnessProviderProblem(agentKind, choice.provider) || modelFitProblem(agentKind, choice.provider, choice.model)) return false;
+  const owner = modelProvider(choice.model);
+  if (owner && owner !== choice.provider) return false;
+  const source = sources.get(choice.fundingSourceId);
+  return !!source && source.provider === choice.provider && sourceServesModel(agentKind, source, choice.model);
+}
+
+/**
+ * The model to queue this wake's run on, or null for the agent's own model (the default), from a pass's preloaded
+ * context. A choice is refused when the harness or source doesn't fit, when the agent's last stepped-down run on this
+ * model failed (any wake, ticket or not, so a failing model stops being used), or when its last stepped-down run on
+ * this ticket did real work, ended in error, or has no reading yet.
+ */
+export function wakeModelChoiceFor(
+  pass: WakeModelPass,
+  wake: { reason: string; ticketId: string | null },
+  agent: { id: string; companyId: string; agentKind: string },
+): WakeModelChoice | null {
+  const chosen = pass.settings.get(agent.companyId)?.[wake.reason];
+  if (!chosen || !wakeModelApplies(agent.agentKind, chosen, pass.sources)) return null;
+  const failed = pass.lastSteppedDown.get(modelRunKey(agent.id, chosen.model));
+  if (failed !== undefined && /^error:/i.test(failed ?? "")) return null;
+  if (wake.ticketId) {
+    const last = pass.lastOnTicket.get(ticketRunKey(agent.id, wake.ticketId));
+    if (last?.steppedDown && (last.changedAnything !== false || /^error:/i.test(last.outcome ?? ""))) return null;
+  }
+  return chosen;
+}
+
 /**
  * The model to queue this wake's run on, or null for the agent's own model (the default). See the file header for the
- * three conditions. Pure database reads, no model call; the scheduler runs it when it queues the run.
+ * conditions. The scheduler uses the batched pass loaders above; this single-wake form keeps the same rule for other
+ * callers.
  */
 export async function wakeModelFor(
   db: Db,
   wake: { reason: string; ticketId: string | null },
   agent: { id: string; companyId: string; agentKind: string },
 ): Promise<WakeModelChoice | null> {
-  const chosen = (await readWakeModelSetting(db, agent.companyId))[wake.reason];
-  if (!chosen) return null;
-  // The agent's harness must be able to run the model (a Claude Code agent can't run an Ollama model, and so on).
-  if (harnessProviderProblem(agent.agentKind, chosen.provider) || modelFitProblem(agent.agentKind, chosen.provider, chosen.model)) return null;
-  // A model that belongs to another provider than the one chosen would need a source the runner doesn't get: only apply
-  // a step-down whose source still exists and pays for the model's provider.
-  if (!(await sourcePaysForModel(db, agent.agentKind, chosen))) return null;
-  // The last run on this ticket by this agent: if that run was stepped down and then did real work, ended in an error,
-  // or its reading is not in (unknown), the next run uses the agent's own model, so a look-only run that turned out to
-  // need work (or a model that stopped working) never keeps the cheaper model.
-  if (wake.ticketId) {
-    const [last] = await db
-      .select({ steppedDown: runs.steppedDown, changedAnything: runs.changedAnything, outcome: runs.outcome })
-      .from(runs)
-      .where(and(eq(runs.agentId, agent.id), eq(runs.ticketId, wake.ticketId), isNotNull(runs.endedAt)))
-      .orderBy(desc(runs.endedAt))
-      .limit(1);
-    if (last?.steppedDown && (last.changedAnything !== false || /^error:/i.test(last.outcome ?? ""))) return null;
-  }
-  return { model: chosen.model, provider: chosen.provider, fundingSourceId: chosen.fundingSourceId };
-}
-
-/** Whether the chosen funding source still exists, its provider matches the model's, and the harness can run it there. */
-async function sourcePaysForModel(db: Db, agentKind: string, choice: WakeModelChoice): Promise<boolean> {
-  const owner = modelProvider(choice.model);
-  if (owner && owner !== choice.provider) return false;
-  const [source] = await db
-    .select({ provider: fundingSources.provider })
-    .from(fundingSources)
-    .where(eq(fundingSources.id, choice.fundingSourceId));
-  if (!source || source.provider !== choice.provider) return false;
-  return sourceServesModel(agentKind, source, choice.model);
+  const settings = await readWakeModelSettings(db, [agent.companyId]);
+  const sources = await loadWakeModelSources(db, settings);
+  const chosen = settings.get(agent.companyId)?.[wake.reason];
+  if (!chosen || !wakeModelApplies(agent.agentKind, chosen, sources)) return null;
+  const runState = await loadWakeModelRunState(db, wake.ticketId ? [{ agentId: agent.id, ticketId: wake.ticketId }] : [], [{ agentId: agent.id, model: chosen.model }]);
+  return wakeModelChoiceFor({ settings, sources, ...runState }, wake, agent);
 }
 
 /** One wake kind's row in the setting: what the owner sees, and what the look-only record (BOS-3705/BOS-3441) says. */
@@ -164,7 +253,7 @@ export type WakeKindRow = {
 };
 
 /** Why a saved choice would not be applied by the scheduler now, in plain words, or null when it still applies. */
-async function choiceProblemFor(db: Db, choice: WakeModelChoice, harnesses: string[], now: Date): Promise<string | null> {
+async function choiceProblemFor(db: Db, companyId: string, choice: WakeModelChoice, harnesses: string[], now: Date): Promise<string | null> {
   const owner = modelProvider(choice.model);
   if (owner && owner !== choice.provider) return "its provider does not serve this model";
   const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, choice.fundingSourceId));
@@ -174,6 +263,19 @@ async function choiceProblemFor(db: Db, choice: WakeModelChoice, harnesses: stri
   if (!kinds.some((h) => harnessProviderProblem(h, choice.provider) === null && modelFitProblem(h, choice.provider, choice.model) === null)) return "no agent's harness in this company can run it";
   const accounts = await accountsFor(db, source);
   if (accounts.length && accounts.every((a) => usedUpView(a, now).state === "held")) return `its funding source (${source.name}) is used up`;
+  // A choice whose last stepped-down run by an agent failed is no longer used for that agent (wakeModelChoiceFor), so
+  // the owner sees it is saved but not in use rather than waiting for a failure they can't see.
+  const failed = rowsOf<{ outcome: string | null }>(
+    await db.execute(sql`
+      select distinct on (r.agent_id) r.outcome
+      from runs r
+      join agents a on a.id = r.agent_id
+      where r.company_id = ${companyId}::uuid and r.model = ${choice.model}
+        and r.stepped_down = true and r.ended_at is not null and a.retired_at is null
+      order by r.agent_id, r.ended_at desc
+    `),
+  );
+  if (failed.some((r) => /^error:/i.test(r.outcome ?? ""))) return "the last stepped-down run on this model failed";
   return null;
 }
 
@@ -208,7 +310,7 @@ export async function wakeModelOverview(db: Db, companyId: string, from: Date, t
         lookOnlyShare: share,
         costMicros: a?.costMicros ?? 0,
         looksLikeLookOnly: !!a && a.read >= CHECK_MIN_RUNS && share !== null && share >= CHECK_SHARE,
-        choiceProblem: choice ? await choiceProblemFor(db, choice, harnesses, to) : null,
+        choiceProblem: choice ? await choiceProblemFor(db, companyId, choice, harnesses, to) : null,
       };
     }),
   );

@@ -1737,6 +1737,13 @@
       "when": 1798179402317,
       "tag": "0266_stepped_down",
       "breakpoints": true
+    },
+    {
+      "idx": 267,
+      "version": "7",
+      "when": 1798183628654,
+      "tag": "0267_clumsy_apocalypse",
+      "breakpoints": true
     }
   ]
 }

@@ -8,7 +8,7 @@ import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { appCache, sharedDatabase } from "./helpers/shared-server.js";
-import { activity, agents, ceoChapters, fundingSources, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, ceoChapters, fundingSources, projects, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import type { RunnerCommand } from "@boss-man/shared";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -34,6 +34,8 @@ async function setup() {
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "Wake Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "App" })).json() as { id: string };
+  // A repo-backed project: commits are read from the injected branchHead reader in these tests.
+  await db.update(projects).set({ repoUrl: "https://example.com/org/app.git" }).where(eq(projects.id, project.id));
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   const commands: Extract<RunnerCommand, { type: "run.start" }>[] = [];
@@ -338,5 +340,101 @@ describe("the cheaper model follows the account holds (BOS-3726 round 2)", () =>
     const due = view.kinds.find((k) => k.reason === "check due")!;
     expect(due.choice).not.toBeNull();
     expect(due.choiceProblem).toMatch(/funding source was removed/);
+  });
+});
+
+describe("review round 3 fixes (BOS-3726)", () => {
+  it("a look-only stepped-down run on a ticket with earlier commits is not recorded as a commit", async () => {
+    ctx = await setup();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "check due", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    const t = await readyTicket(ctx);
+    await ctx.db.update(tickets).set({ baseCommit: "base000" }).where(eq(tickets.id, t.id));
+    ctx.setHead(t.id, "earlier-work");
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[0]).toMatchObject({ model: "haiku" });
+    await ctx.endRun(ctx.commands[0]!.runId);
+    const [ended] = await ctx.db.select().from(runs).where(eq(runs.id, ctx.commands[0]!.runId));
+    expect(ended).toMatchObject({ steppedDown: true, changedAnything: false, changeKind: null });
+    const [ticket] = await ctx.db.select().from(tickets).where(eq(tickets.id, t.id));
+    expect(ticket?.progressAt).toBeNull();
+    // The next run on the ticket still gets the cheap model.
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[1]).toMatchObject({ model: "haiku" });
+  });
+
+  it("a look-only stepped-down run in a project with no repo is read as look-only", async () => {
+    ctx = await setup();
+    await ctx.db.update(projects).set({ repoUrl: null }).where(eq(projects.id, ctx.project.id));
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "check due", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    const t = await readyTicket(ctx);
+    ctx.setHead(t.id, "should-not-count");
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    await ctx.endRun(ctx.commands[0]!.runId);
+    const [ended] = await ctx.db.select().from(runs).where(eq(runs.id, ctx.commands[0]!.runId));
+    expect(ended).toMatchObject({ steppedDown: true, changedAnything: false, changeKind: null });
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[1]).toMatchObject({ model: "haiku" });
+  });
+
+  it("an interrupted Claude run with no model set reopens its session", async () => {
+    ctx = await setup();
+    const [open] = await ctx.db.insert(agents).values({ companyId: ctx.company.id, name: "Unpinned", role: "worker", agentKind: "claude", model: null, fundingSourceId: ctx.source.id }).returning();
+    const t = await readyTicket(ctx, open!.id);
+    const [previous] = await ctx.db
+      .insert(runs)
+      .values({ companyId: ctx.company.id, agentId: open!.id, ticketId: t.id, fundingSourceId: ctx.source.id, model: "default", acpSessionId: "sess-abc", startedAt: new Date(Date.now() - 120_000), endedAt: new Date(Date.now() - 60_000), outcome: "end_turn" })
+      .returning();
+    await ctx.scheduler.wake({ agentId: open!.id, ticketId: t.id, reason: "check due", resumeRunId: previous!.id });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[0]?.resumeSessionId).toBe("sess-abc");
+  });
+
+  it("a new CEO chapter never opens on a cheap wake model", async () => {
+    ctx = await setup();
+    const [ceo] = await ctx.db.select().from(agents).where(eq(agents.role, "ceo"));
+    await ctx.db.update(agents).set({ agentKind: "claude", model: "opus", fundingSourceId: ctx.source.id }).where(eq(agents.id, ceo!.id));
+    await ctx.db.delete(wakes);
+    ctx.commands.length = 0;
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    await ctx.scheduler.wake({ agentId: ceo!.id, ticketId: null, reason: "nudge", note: "look at this" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[0]).toMatchObject({ model: "opus" });
+    expect(ctx.commands[0]?.resumeSessionId).toBeUndefined();
+    const chapters = await ctx.db.select().from(ceoChapters).where(eq(ceoChapters.agentId, ceo!.id));
+    expect(chapters).toHaveLength(1);
+  });
+
+  it("a failing cheap model stops being used on wakes with no ticket and shows as saved, not in use", async () => {
+    ctx = await setup();
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this" });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[0]).toMatchObject({ model: "haiku" });
+    await ctx.endRunError(ctx.commands[0]!.runId, "There's an issue with the selected model (haiku). It may not exist or you may not have access to it.");
+    for (let i = 1; i <= 2; i++) {
+      ctx.commands.length = 0;
+      await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: `look at this ${i}` });
+      await ctx.tick();
+      const mine = ctx.commands.find((c) => c.agentId === ctx.worker.id);
+      expect(mine, `nudge ${i} started on the agent's own model`).toMatchObject({ model: "sonnet" });
+      await ctx.endRun(mine!.runId);
+    }
+    const view = (await ctx.req("GET", `/api/companies/${ctx.company.id}/wake-models`)).json() as { kinds: Array<{ reason: string; choiceProblem: string | null }> };
+    expect(view.kinds.find((k) => k.reason === "nudge")?.choiceProblem).toMatch(/last stepped-down run on this model failed/);
+  });
+
+  it("Run now does not start a stepped-down run on the step's used-up account while the agent's own has room", async () => {
+    ctx = await setup();
+    const [held] = await ctx.db.insert(fundingSources).values({ name: "Held plan", kind: "subscription", provider: "anthropic" }).returning();
+    await ctx.db.update(fundingSources).set({ usedUpUntil: new Date(Date.now() + 3_600_000), usedUpSince: new Date(), usedUpResetKnown: true }).where(eq(fundingSources.id, held!.id));
+    await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "woken by owner", choice: { model: "haiku", provider: "anthropic", fundingSourceId: held!.id } });
+    const t = await readyTicket(ctx);
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "woken by owner", priority: 5, note: "Run this now." });
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[0]).toMatchObject({ model: "sonnet", fundingSourceId: ctx.source.id });
   });
 });

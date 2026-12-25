@@ -691,6 +691,8 @@ export async function buildApp(opts: AppOptions) {
     limits: opts.limits,
     workspaceRoot: opts.workspaceRoot,
     now: opts.now,
+    // BOS-3726: record the branch head when a stepped-down run starts, so only a commit during the run counts.
+    branchHead: opts.branchHead ?? ((ticketId) => review.head(ticketId)),
     // BOS-2780: runsSvc is built further down; this only runs when a held Ready ticket ends an idle run.
     cancelRun: (runId, reason) => runsSvc.cancel(runId, undefined, reason),
     // BOS-2968: `review` is built further down; this only runs when a ticket's reviews are about to open.

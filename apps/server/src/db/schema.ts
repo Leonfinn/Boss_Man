@@ -989,6 +989,12 @@ export const runs = pgTable("runs", {
    * model again. False for an ordinary run (the default: nothing changes until a wake model is set).
    */
   steppedDown: boolean("stepped_down").notNull().default(false),
+  /**
+   * BOS-3726 round 3: the ticket branch head when this stepped-down run was launched, so a commit is credited only when
+   * it moved during the run. Null when not recorded (ordinary runs); "?" when the head was unreadable; "" when the branch
+   * had no head yet; "-" when no commit was possible (no repo, or a chat, reply-lane or watch run).
+   */
+  startHead: text("start_head"),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true }),
   /** When the runner last reported anything for this run; a long silence is a stall (R32). */

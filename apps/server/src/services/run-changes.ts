@@ -9,7 +9,14 @@
 // A run whose only records are notes (a ticket reply, a chat answer) counts as look-only ("note"); every other kind is work.
 import { and, eq, gte, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { activity, checkJobs, decisions, nudges, ownerChatMessages, reviewRequests, runs, ticketArtifacts, ticketMessages, tickets, watchdogActions, wikiRevisions } from "../db/schema.js";
+import { activity, checkJobs, decisions, nudges, ownerChatMessages, projects, reviewRequests, runs, ticketArtifacts, ticketMessages, tickets, watchdogActions, wikiRevisions } from "../db/schema.js";
+
+/** BOS-3726: the branch head at launch was unreadable, so a commit during the run cannot be judged (next run uses own model). */
+export const START_HEAD_UNKNOWN = "?";
+/** BOS-3726: the branch had no head at launch (absent branch): any head at run end is new work. */
+export const START_HEAD_ABSENT = "";
+/** BOS-3726: no commit is possible for this run (no repo, or a chat/reply/watch run), so it is read as look-only. */
+export const START_HEAD_NONE = "-";
 
 /** What a run did, named by the kind of record that shows it. "note" is a ticket reply or a chat answer: it only looked. */
 export type RunChange =
@@ -49,26 +56,34 @@ type Span = { id: string; startedAt: Date; endedAt: Date | null };
  * returned only when that is all there is.
  */
 export async function runChange(db: Db, runId: string, branchHead?: (ticketId: string) => Promise<string | null>): Promise<RunChange | "unknown" | null> {
-  const [run] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, startedAt: runs.startedAt, endedAt: runs.endedAt, steppedDown: runs.steppedDown }).from(runs).where(eq(runs.id, runId));
+  const [run] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, startedAt: runs.startedAt, endedAt: runs.endedAt, steppedDown: runs.steppedDown, startHead: runs.startHead }).from(runs).where(eq(runs.id, runId));
   if (!run) return null;
   const since = run.startedAt;
   const agentId = run.agentId;
   // BOS-3726: a stepped-down run that committed code must send the next run on its ticket back to the agent's own model.
-  // The missed-work sweep only records a branch head after several missed nudges, so read the branch head now, when the
-  // run ends, and record any new commit on the ticket (the same head/progress fields the sweep keeps). If the head can't
-  // be read, the reading is left unknown so the next run safely uses the agent's own model.
+  // The launch recorded the branch head then, so count a commit only when the head moved during this run (earlier
+  // commits on the branch are not this run's work). A project with no repo, or a chat/reply/watch run, can never commit,
+  // so it is read as look-only. If the head can't be read, the reading is left unknown so the next run safely uses the
+  // agent's own model.
   let commitSeen = false;
   let headUnknown = false;
   if (run.steppedDown && run.ticketId && branchHead) {
-    const [ticket] = await db.select({ progressHead: tickets.progressHead, baseCommit: tickets.baseCommit }).from(tickets).where(eq(tickets.id, run.ticketId));
-    if (ticket) {
-      const head = await branchHead(run.ticketId).catch(() => null);
-      if (!head) headUnknown = true;
-      else if (head !== ticket.progressHead) {
-        const changed = !!ticket.progressHead || head !== ticket.baseCommit;
-        const at = run.endedAt ?? new Date();
-        await db.update(tickets).set({ progressHead: head, ...(changed ? { progressAt: at } : {}) }).where(eq(tickets.id, run.ticketId));
-        commitSeen = changed;
+    const [ticket] = await db
+      .select({ progressHead: tickets.progressHead, repoUrl: projects.repoUrl })
+      .from(tickets)
+      .innerJoin(projects, eq(projects.id, tickets.projectId))
+      .where(eq(tickets.id, run.ticketId));
+    if (ticket && ticket.repoUrl && run.startHead !== START_HEAD_NONE) {
+      if (run.startHead === null || run.startHead === START_HEAD_UNKNOWN) {
+        headUnknown = true;
+      } else {
+        const head = await branchHead(run.ticketId).catch(() => null);
+        if (head === null && run.startHead !== START_HEAD_ABSENT) headUnknown = true;
+        else if (head !== null && head !== run.startHead) {
+          const at = run.endedAt ?? new Date();
+          await db.update(tickets).set({ progressHead: head, progressAt: at }).where(eq(tickets.id, run.ticketId));
+          commitSeen = true;
+        }
       }
     }
   }
