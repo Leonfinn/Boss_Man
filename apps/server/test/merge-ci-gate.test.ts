@@ -61,6 +61,8 @@ import { setLockRetryBase } from "../src/services/review.js";
 import { landingTurns } from "../src/services/landing-turn.js";
 import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { holdView } from "../src/services/review-holds.js";
+import { CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
+import { recordKnownFailure } from "../src/services/known-failures.js";
 import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import { conversationLines } from "../src/services/ticket-chat.js";
 import { approveAndWait } from "./helpers.js";
@@ -947,6 +949,26 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect(wake!.note).toContain("apps/server/test/fence.test.ts:42: fence > blocks a write outside the clone: AssertionError: expected 0 to be 1");
     expect(wake!.note).not.toContain("Process completed with exit code");
     expect(await c.db.select().from(checkResults).where(and(eq(checkResults.ticketId, c.ticket.id), eq(checkResults.kind, "ci")))).toEqual([expect.objectContaining({ passed: false, detail: "images (arm64)" })]);
+  });
+
+  // BOS-3671: a red CI whose signature an agent recorded before goes back with one "Seen before" line: the cause, the fix and
+  // the ticket that found it. The signature is workflow / job / step > first failing test and its message.
+  it("a red CI whose failure was recorded before goes back with one Seen before line (BOS-3671)", async () => {
+    const KEY = "ci:ci / images (arm64) / run tests > apps/server/test/fence.test.ts:<n>: fence > blocks a write outside the clone: assertionerror: expected <n> to be <n>";
+    const c = (ctx = await setup({ queue: true }));
+    c.gh.state.checks = true;
+    c.gh.state.ci = (sha) => (sha === MERGE ? red([job("check", "success", 1), { ...job("images (arm64)", "failure", 7, "Run tests"), html_url: "https://github.com/leon/site/actions/runs/9/job/7" }]) : green());
+    c.gh.state.annotations.set(7, [{ annotation_level: "failure", path: "apps/server/test/fence.test.ts", start_line: 42, title: "fence > blocks a write outside the clone", message: "AssertionError: expected 0 to be 1" }]);
+    const [found] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title: "Found it first", number: 77, systemState: "done" } as never).returning();
+    await recordKnownFailure(c.db, { companyId: c.company.id, signature: KEY, cause: "The fence test races the clone's first write on slow machines", fix: "Wait for the clone's ready file before writing", foundTicketId: found!.id, agentId: null });
+    const res = (await approveAndWait(c.req, c.ticket.id)).json();
+    expect(res).toMatchObject({ outcome: "verify_failed" });
+    const [row] = await c.db.select({ signature: sql<string>`${activity.detail}->>'signature'` }).from(activity).where(and(eq(activity.ticketId, c.ticket.id), eq(activity.kind, CHECK_FAILURE_KIND)));
+    // The signature the gate kept for this failure is the one the record was made under (as tickets record_failure reads it).
+    expect(row!.signature).toBe(KEY);
+    const [wake] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id));
+    expect(wake!.note!.split("Seen before:")).toHaveLength(2);
+    expect(wake!.note).toMatch(/Seen before: The fence test races the clone's first write on slow machines\. Fix: Wait for the clone's ready file before writing\. Found on [A-Z]+-77\./);
   });
 
   // BOS-1643: main's CI broke while this merge's CI ran, and the CEO marked a fix (or linked a waits-on) meanwhile. The red

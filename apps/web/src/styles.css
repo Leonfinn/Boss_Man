@@ -626,6 +626,9 @@ tbody tr { border-top: 1px solid var(--line); }
 @media (max-width: 640px) {
   table.stack-table { min-width: 0; }
   table.stack-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  /* The header stays readable to screen readers but wraps inside its 1px box, so a longer label like "Times loaded"
+     cannot widen the hidden header past the row's content edge on a phone. */
+  table.stack-table thead th { padding: 0; white-space: normal; overflow-wrap: anywhere; }
   table.stack-table tbody tr { display: block; padding: 8px 0; }
   table.stack-table td { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 8px; padding: 2px 0; min-width: 0; overflow-wrap: anywhere; }
   table.stack-table td::before { content: attr(data-label); color: var(--muted); font-size: 13px; }
@@ -1674,6 +1677,13 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .host-facts-list dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 /* A last resort: a comma list breaks after its commas, and a single over-long word breaks anywhere. */
 .host-fact-value { overflow-wrap: anywhere; word-break: break-word; }
+/* BOS-4563: on a phone the label column would take nearly all the width and squeeze values into two-letter
+   lines, so each value goes under its name. The laptop layout stays two columns. */
+@media (max-width: 640px) {
+  .host-facts-list { grid-template-columns: minmax(0, 1fr); gap: 2px 0; }
+  .host-facts-list dd { margin-bottom: 8px; }
+  .host-facts-list dd:last-child { margin-bottom: 0; }
+}
 /* BOS-2828: the "More options" fold on the task page, and the sideways-scroll hint over the board. */
 .more-options > summary { cursor: pointer; color: var(--muted); font-size: 14px; padding: 4px 0; }
 .more-options[open] > summary { margin-bottom: 6px; }

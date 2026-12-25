@@ -371,7 +371,7 @@ describe("unmerged approvals sweep", () => {
 
   it("a server that handed over mid-merge leaves it to the one now in charge, without asking the owner", async () => {
     let leading = true;
-    const leader: Leader = { role: () => (leading ? "leader" : "standby") as never, isLeader: () => leading, onPromote: () => {}, onDemote: () => {}, start: async () => {}, stop: async () => {}, demote: async () => {}, promote: async () => {} };
+    const leader: Leader = { role: () => (leading ? "leader" : "standby") as never, isLeader: () => leading, standbyReason: () => null, onPromote: () => {}, onDemote: () => {}, start: async () => {}, stop: async () => {}, demote: async () => {}, promote: async () => {} };
     ctx = await setup(leader);
     const id = await ctx.forgotten("Ship the API", { systemState: "review" });
     const p2 = (await ctx.req("POST", `/api/companies/${ctx.company.id}/projects`, { name: "API" })).json() as { id: string };
