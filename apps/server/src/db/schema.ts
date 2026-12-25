@@ -2232,6 +2232,12 @@ export const features = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     releasedAt: timestamp("released_at", { withTimezone: true }),
     /**
+     * BOS-3632: when someone set this feature's status by hand (updateFeature). Automatic syncing waits until a
+     * delivery ticket is added or changes state after this, so a manual reopen or move to Planned is not undone by
+     * the minute sweep.
+     */
+    statusSetAt: timestamp("status_set_at", { withTimezone: true }),
+    /**
      * BOS-2686: when the feature first went live. The first ticket that delivers it is live once it is done and live,
      * or once this is set. Tickets on the feature from before this are delivery work; one created after it is a
      * follow-up, which shows on the feature but neither holds it nor reopens it.

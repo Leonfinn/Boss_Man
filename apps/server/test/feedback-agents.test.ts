@@ -246,6 +246,20 @@ describe("placing features on the roadmap", () => {
     await ceo3.close();
   });
 
+  it("BOS-3632: update_feature says a feature being built is always in Now", async () => {
+    const c = await setup();
+    const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Building" })).json();
+    await c.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" });
+    const ceo = await c.mcp(c.ceo.id);
+    const out = textOf(await ceo.callTool({ name: "feedback", arguments: { action: "update_feature", featureId: f.id, horizon: "next", reason: "Try Next." } }));
+    expect(out).toBe('Updated "Building": column next (a feature being built is always in Now).');
+    // The stored pin is untouched, but the roadmap still shows the feature under Now.
+    expect((await c.db.select().from(features).where(eq(features.id, f.id)))[0]!.horizon).toBe("next");
+    const board = (await c.req("GET", "/api/roadmap/features")).json() as Array<{ id: string; features: Array<{ id: string; column: string }> }>;
+    expect(board.find((x) => x.id === c.company.id)!.features.find((x) => x.id === f.id)!.column).toBe("now");
+    await ceo.close();
+  });
+
   it("sets a feature's public summary and show-publicly flag through the same path as the owner, and the roadmap read returns them", async () => {
     const c = await setup();
     const f = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Public feature" })).json();

@@ -112,6 +112,8 @@ export function feedbackService(
     onReleased?: (feature: typeof features.$inferSelect) => unknown;
     /** BOS-2686: the commit this server runs, used when nothing is recorded yet (a fresh install). */
     liveCommit?: () => string | null;
+    /** Where a background feature sync logs a failure that must not stop the rest of the pass (BOS-3632). */
+    log?: (message: string) => void;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
@@ -404,6 +406,8 @@ export function feedbackService(
       const portalVisible = patch.keepOffPortal ? false : patch.portalVisible;
       // The reason travels with the mark: set it when the mark goes on, clear it when the mark comes off.
       const keepOffReason = patch.keepOffPortal === true ? (patch.keepOffReason?.trim().slice(0, 500) || f.keepOffReason) : patch.keepOffPortal === false ? null : undefined;
+      // BOS-3632: a status set by hand holds until a delivery ticket is added or changes state after it.
+      const statusByHand = patch.status !== undefined && patch.status !== f.status;
       const [u] = await db
         .update(features)
         .set({
@@ -414,6 +418,7 @@ export function feedbackService(
           ...(patch.publicTitle !== undefined ? { publicTitle: patch.publicTitle?.trim() || null } : {}),
           ...(driverScores ? { driverScores } : {}),
           ...(patch.status === "released" && f.status !== "released" ? { releasedAt: now() } : patch.status && patch.status !== "released" ? { releasedAt: null } : {}),
+          ...(statusByHand ? { statusSetAt: now() } : {}),
           updatedAt: now(),
         })
         .where(eq(features.id, id))
@@ -795,15 +800,20 @@ export function feedbackService(
         open = true;
         if (t.systemState === "in_progress" || t.systemState === "review" || t.systemState === "blocked") started = true;
       }
-      const next: FeatureStatus | null = released
-        ? "released"
-        : f.status === "released"
-          ? open
-            ? "in_progress"
-            : null
-          : started && ["idea", "considering", "planned"].includes(f.status)
-            ? "in_progress"
-            : null;
+      // BOS-3632: a status set by hand holds until a delivery ticket is added or changes state after it. The sweep
+      // runs every pass, so without this it would undo a manual reopen or a move to Planned within a minute.
+      const heldByHand = !!f.statusSetAt && !delivery.some((t) => t.createdAt > f.statusSetAt! || t.stateChangedAt > f.statusSetAt!);
+      const next: FeatureStatus | null = heldByHand
+        ? null
+        : released
+          ? "released"
+          : f.status === "released"
+            ? open
+              ? "in_progress"
+              : null
+            : started && ["idea", "considering", "planned"].includes(f.status)
+              ? "in_progress"
+              : null;
       // Record the baseline only with the release it belongs to: a sync that leaves the feature in progress (its open
       // ticket has not gone live) must not stamp "the feature went live", or the next sync would release it (BOS-2893).
       if (baseline && next === "released") await db.update(features).set({ liveBaselineAt: baseline }).where(and(eq(features.id, f.id), isNull(features.liveBaselineAt)));
@@ -834,25 +844,23 @@ export function feedbackService(
     },
 
     /**
-     * BOS-3632: works out every open feature again, whatever event moved or failed to move it. The sweep calls this
-     * each pass, so a feature left behind (a ticket closed before its merge went live, or done before the release
-     * rule could see it) is corrected without a one-off script. Released and declined features are left alone: they
-     * have nothing left to work out by this table.
+     * BOS-4193 / BOS-3632: re-runs the release rule for every feature that isn't released yet, in one company when
+     * `companyId` is given or across every company when it is not. The sweep calls it each pass with no company, so a
+     * feature left behind (a ticket closed before its merge went live, or done before the release rule could see it)
+     * is corrected without a one-off script. It also runs when a server update or runner rebuild puts a merge live:
+     * a ticket with no after-merge checks closed as done at merge, before its code ran. Released and declined features
+     * are left alone, and one feature that throws is logged without stopping the rest of the pass.
      */
-    async syncOpenFeatures() {
-      const fs = await db.select({ id: features.id }).from(features).where(and(ne(features.status, "released"), ne(features.status, "declined")));
-      for (const f of fs) await this.syncFeature(f.id);
-    },
-
-    /**
-     * BOS-4193: re-runs the release rule for every feature in this company that isn't released yet. Called when a
-     * server update (or a runner rebuild) puts a ticket's merge live: a ticket with no after-merge checks closed as
-     * done at merge, before its code ran, so the move that would have released its feature happened too early and
-     * nothing re-checked it when the update went live.
-     */
-    async syncLiveFeatures(companyId: string) {
-      const rows = await db.select({ id: features.id }).from(features).where(and(eq(features.companyId, companyId), ne(features.status, "released"), ne(features.status, "declined")));
-      for (const f of rows) await this.syncFeature(f.id);
+    async syncLiveFeatures(companyId?: string) {
+      const where = companyId ? and(eq(features.companyId, companyId), ne(features.status, "released"), ne(features.status, "declined")) : and(ne(features.status, "released"), ne(features.status, "declined"));
+      const rows = await db.select({ id: features.id }).from(features).where(where);
+      for (const f of rows) {
+        try {
+          await this.syncFeature(f.id);
+        } catch (err) {
+          deps.log?.(`sync feature ${f.id} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
     },
 
     /** A ticket's description from a feature: what it is and what people asked for, strongest first. */

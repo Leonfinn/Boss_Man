@@ -14,7 +14,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { companies, features, runners, runs, settings, tickets } from "../src/db/schema.js";
+import { companies, features, notifications, runners, runs, settings, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { feedbackService, isDeliveryTicket, liveBaselineOf } from "../src/services/feedback.js";
 
@@ -369,6 +369,45 @@ describe("the merge/ticket events keep the table up to date", () => {
     expect((await ctx.feat(f.id)).status).toBe("in_progress");
     await ctx.req("PATCH", `/api/tickets/${t.id}`, { state: "done" });
     expect((await ctx.feat(f.id)).status).toBe("released");
+  });
+
+  it("BOS-3632: a status set by hand holds across the sweep until a delivery ticket is added or changes state after it", async () => {
+    await serverRuns(NEW);
+    const f = await ctx.feature({ status: "planned" });
+    const doneAt = new Date("2026-10-01T00:00:00Z");
+    const t = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, doneAt);
+    await ctx.db.update(tickets).set({ createdAt: doneAt, stateChangedAt: doneAt }).where(eq(tickets.id, t.id));
+    // The sweep releases a feature that was merely left behind, with its one note.
+    await ctx.built.sweeps.run();
+    expect((await ctx.feat(f.id)).status).toBe("released");
+    const notes = () => ctx.db.select().from(notifications).where(eq(notifications.title, `Released: ${f.title}`));
+    expect(await notes()).toHaveLength(1);
+    // Reopening it by hand stands: neither a direct sync nor the next sweep releases it again or sends another note.
+    const reopened = (await ctx.req("PATCH", `/api/features/${f.id}`, { status: "in_progress" })).json();
+    expect(reopened.status).toBe("in_progress");
+    expect(reopened.releasedAt).toBeNull();
+    expect(await ctx.feedback.syncFeature(f.id)).toBeNull();
+    await ctx.req("POST", "/api/sweep");
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    expect(await notes()).toHaveLength(1);
+    // A delivery ticket added after the hand change, done and live, lets the rule release it again.
+    const laterAt = new Date(Date.now() + 60_000);
+    const t2 = await merged({ featureId: f.id, systemState: "done", touchesRunner: false, goLiveWait: null }, laterAt);
+    await ctx.db.update(tickets).set({ createdAt: laterAt, stateChangedAt: laterAt }).where(eq(tickets.id, t2.id));
+    expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
+  });
+
+  it("BOS-3632: a feature set to Planned by hand stays Planned while its delivery ticket is blocked, until the ticket changes state", async () => {
+    const f = await ctx.feature({ status: "in_progress" });
+    const old = new Date("2026-10-01T00:00:00Z");
+    const t = await ctx.ticket({ featureId: f.id, systemState: "blocked" });
+    await ctx.db.update(tickets).set({ createdAt: old, stateChangedAt: old }).where(eq(tickets.id, t.id));
+    await ctx.req("PATCH", `/api/features/${f.id}`, { status: "planned" });
+    await ctx.req("POST", "/api/sweep");
+    expect((await ctx.feat(f.id)).status).toBe("planned");
+    // Once the ticket changes state after the hand change, the rule works again.
+    await ctx.req("PATCH", `/api/tickets/${t.id}`, { state: "review" });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
   });
 
   it("BOS-3632: the sweep works out every open feature again, so one left behind is corrected without a one-off script", async () => {
