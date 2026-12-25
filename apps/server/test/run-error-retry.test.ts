@@ -3,13 +3,16 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, type RunnerEvent } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, decisions, deployTargets, deploys, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { AGY_SIGNIN_RESUMES_PER_HOUR, RUN_ERROR_RESUME_KIND, classifyRunError, runErrorRetry } from "../src/services/run-error-retry.js";
 
 const MIN = 60_000;
+const GIB = 1024 ** 3;
+/** What the runner sends when the kernel killed the agent program for memory (BOS-4036). */
+const memoryKill = (stderr = "") => agentProcessExitedError(null, stderr, { signal: "SIGKILL", oomKill: { agentPeakBytes: 18 * GIB, childrenPeakBytes: 0 } });
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
   await ctx?.app.close();
@@ -68,6 +71,11 @@ describe("classifyRunError", () => {
     ["The agent could not parse the tool answer", "other"],
     // BOS-4616: the runner checks agy again by itself, so the work goes back in line; the runner's reading holds it with the reason.
     [`${AGY_RUN_STOPPED} because Boss Man couldn't confirm that Google's agy tool keeps other programs away from its sign-in.`, "transient"],
+    // BOS-4036: killed for memory is resumed under the same cap, whatever the program last wrote to its error output.
+    [memoryKill(), "transient"],
+    [memoryKill("You've hit your weekly limit · resets tomorrow"), "transient"],
+    // Any other kill stays an error Boss Man doesn't know.
+    [agentProcessExitedError(null, "", { signal: "SIGKILL" }), "other"],
   ])("%s is %s", (text, kind) => {
     expect(classifyRunError(text)).toBe(kind);
   });
@@ -88,6 +96,28 @@ describe("a run that ends on an error (BOS-2357)", () => {
     const cards = await c.cards();
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toMatch(/SSE read timed out/);
+  });
+
+  // BOS-4036, review round 1: a run killed for memory was left alone here, so its ticket sat still with nobody told.
+  it("a run killed for memory is resumed, twice an hour; the third raises the ticket's own card", async () => {
+    const c = (ctx = await setup());
+    await c.endWith(memoryKill());
+    await c.endWith(memoryKill());
+    const resumes = await c.db.select().from(wakes).where(eq(wakes.reason, "resume"));
+    expect(resumes).toHaveLength(2);
+    expect(resumes[0]!.note).toContain("Your previous run was killed because the runner ran out of memory, and this run picks it up.");
+    expect(resumes[0]!.note).not.toContain("usually passes by itself");
+    const logged = await c.db.select().from(activity).where(eq(activity.kind, RUN_ERROR_RESUME_KIND));
+    expect(logged.map((a) => a.summary)).toEqual([expect.stringMatching(/^Run was killed for memory; resumed it: /), expect.stringMatching(/^Run was killed for memory; resumed it: /)]);
+    expect(await c.cards()).toHaveLength(0);
+
+    await c.endWith(memoryKill());
+    expect(await c.resumeCount()).toBe(2);
+    const cards = await c.cards();
+    expect(cards).toHaveLength(1);
+    expect((cards[0]!.context as { ladder?: { ticketId?: string } }).ladder?.ticketId).toBe(c.ticketId);
+    expect(cards[0]!.question).toContain("or were killed for memory 3 times in the last hour");
+    expect(cards[0]!.question).toContain("killed for memory (killed by SIGKILL), after using up to 18.0 GB itself");
   });
 
   it("any other error raises a CEO card at once and does not resume", async () => {
@@ -173,10 +203,13 @@ describe("a run that ends on an error (BOS-2357)", () => {
     const retry = runErrorRetry(c.db, { now: () => new Date(), resume: async () => (resumed++, { outcome: "queued" }), alert: async (i) => (raised.push(i.question), { id: "x" }) });
     expect(await retry.afterRun(await mk("SSE read timed out", "failed"))).toBe("card");
     expect(await retry.afterRun(await mk("something odd", "failed"))).toBe("card");
+    // BOS-4036, review round 1: a deploy killed for memory may have half run too, so it gets the same card.
+    expect(await retry.afterRun(await mk(memoryKill(), "failed"))).toBe("card");
     expect(await retry.afterRun(await mk("SSE read timed out", "succeeded"))).toBe("skipped");
     expect(resumed).toBe(0);
-    expect(raised).toHaveLength(2);
+    expect(raised).toHaveLength(3);
     expect(raised[0]).toContain("Staging box");
+    expect(raised[2]).toMatch(/^The deploy to Staging box ended on an error and was not restarted.*killed for memory/);
   });
 
   it("a run that ended cleanly is left alone", async () => {

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { ageWords, changedWorkflowFiles, workflowWarningLine, isAfterMerge, readCriteria, RUNNER_BLIND_FROM, RUNNER_BLIND_REVIEW_LINE, runnerBlindRefusal, OWNER_STEPS_OK, REAL_USE_ASK, REAL_USE_LABEL, recurringDutyHits, recurringDutyInDiff, REVIEW_KINDS, touchesInstallSurface, untrusted, usabilityGated, type Criterion } from "@boss-man/shared";
+import { recommendedWhyLine, ageWords, changedWorkflowFiles, workflowWarningLine, isAfterMerge, readCriteria, RUNNER_BLIND_FROM, RUNNER_BLIND_REVIEW_LINE, runnerBlindRefusal, OWNER_STEPS_OK, REAL_USE_ASK, REAL_USE_LABEL, recurringDutyHits, recurringDutyInDiff, REVIEW_KINDS, touchesInstallSurface, untrusted, usabilityGated, type Criterion } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { agents, decisions as decisionsTable, tickets, tickets as ticketsTable } from "./db/schema.js";
 import { record } from "./services/activity.js";
@@ -143,6 +143,8 @@ export function registerDecisionTools(
             `${card.id}: [${card.kind}] ${card.status}${settled}`,
             `Question: ${untrusted("decision card", card.question)}`,
             `Options: ${card.options.join(" | ") || "none"} (recommended: ${card.recommended || "none"})`,
+            // BOS-3849: the card's one-line reason for the recommended answer, when it saved one.
+            ...(recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy }) ? [untrusted("decision card why", recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy })!)] : []),
             // The same steps lines as the list (BOS-2211), so reading one card by id doesn't hide them.
             ...cardStepLines((card.context ?? {}) as { triedFirst?: string; steps?: string[]; handSteps?: string[] }),
             card.answer ? `Answer: ${untrusted("decision card answer", card.answer)}${note}` : "Answer: not answered yet.",
@@ -223,6 +225,7 @@ export function registerDecisionTools(
                     ...(signoff ? [signoff] : []),
                     ...(r.reasons?.length ? [`Why it ranks here: ${r.reasons.join("; ")}`] : []),
                     `Options: ${(r.options as string[]).join(" | ") || "none"} (recommended: ${r.recommendedOption ?? "none"})`,
+                    ...(recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy }) ? [untrusted("decision card why", recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy })!)] : []),
                     ...(ctx.explain?.command ? [`Command: ${untrusted("decision card command", ctx.explain.command)}`] : []),
                     ...(ctx.planText ? ["Plan:", untrusted("decision card plan", ctx.planText.slice(0, 1500))] : []),
                     ...(ctx.output ? ["Last output:", untrusted("decision card check output", ctx.output.slice(0, 1500))] : []),
@@ -260,7 +263,8 @@ export function registerDecisionTools(
           open
             .map((d) => {
               const { planText: plan, explain, tempCleanup, workingCopy } = d.context as { planText?: string | null; explain?: { command?: string }; tempCleanup?: boolean; workingCopy?: unknown };
-              return [`${d.id}: ${tempCleanup ? "TEMP-FILE CLEANUP: " : workingCopy ? "WORKING-COPY CLEANUP: " : ""}${d.question}`, ...(explain?.command ? [`Command: ${explain.command}`] : []), `Options: ${(d.options as string[]).filter((o) => o !== "Let the CEO decide").join(" | ")} (recommended: ${d.recommendedOption ?? "none"})`, ...(plan ? ["Plan:", plan.slice(0, 8000)] : [])].join("\n");
+              const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+              return [`${d.id}: ${tempCleanup ? "TEMP-FILE CLEANUP: " : workingCopy ? "WORKING-COPY CLEANUP: " : ""}${d.question}`, ...(explain?.command ? [`Command: ${explain.command}`] : []), `Options: ${(d.options as string[]).filter((o) => o !== "Let the CEO decide").join(" | ")} (recommended: ${d.recommendedOption ?? "none"})`, ...(why ? [untrusted("decision card why", why)] : []), ...(plan ? ["Plan:", plan.slice(0, 8000)] : [])].join("\n");
             })
             .join("\n\n"),
         );

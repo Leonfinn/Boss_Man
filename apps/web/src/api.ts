@@ -232,6 +232,8 @@ export type Decision = {
   question: string;
   options: string[];
   recommendedOption: string | null;
+  /** BOS-3849: the one-line reason for the recommended answer (at most 160 characters); shown as "Why: …" under its button. */
+  recommendedWhy?: string | null;
   tier: "ceo" | "owner";
   createdAt: string;
   /** An owner action made this card possibly out of date; the raising agent is checking it (BOS-123). */
@@ -473,6 +475,29 @@ export type FundingStatus = {
     /** Seconds since the reading was taken from the provider. */
     ageSeconds: number;
   } | null;
+  /**
+   * A provider that reports this cycle's balance (Ollama Cloud, BOS-4260): its own figure for the plan's spending
+   * period and for Boss Man's 7-day window, read from the provider with the key the funding source holds. Null for
+   * other providers, no readable key, or no reading yet, so the card falls back to Boss Man's own estimate.
+   */
+  providerAccount?: {
+    /** What is left of the plan's included credits this period; null when unknown. */
+    remainingMicros: number | null;
+    /** The period's whole included allowance; null when unknown. */
+    allowanceMicros: number | null;
+    /** Spent of the included allowance this period (allowance − remaining); null when unknown. */
+    spentMicros: number | null;
+    periodStart: string | null;
+    periodEnd: string | null;
+    /** Remaining unexpired purchased (top-up) credits; null when not sent. */
+    purchasedMicros: number | null;
+    /** The account's own spend in the same 7 days as the card's chart; null when unknown. */
+    windowSpentMicros: number | null;
+    /** Requests the account recorded in that window; null when not sent. */
+    windowRequests: number | null;
+    /** Seconds since the figure was read from the provider. */
+    ageSeconds: number;
+  } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
   /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 and not counted from OpenCode's own store (1.x counts only the last model call; a run whose version is not known reads low too); null when every such run was counted from the store, served by 2.x (every call counted), or no run is OpenCode. Each run is judged by the histories in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
@@ -592,6 +617,9 @@ export type RunRow = {
   outputTokens?: number | null;
   cachedReadTokens?: number | null;
   cachedWriteTokens?: number | null;
+  /** Peak anonymous resident memory over the run, in bytes (BOS-4036): agent program itself and programs it started. */
+  peakAgentMemoryBytes?: number | null;
+  peakChildrenMemoryBytes?: number | null;
   /** "subscription" or "api_credit": subscriptions show tokens, API credit shows money. */
   fundingKind?: string | null;
   /** The cost check's result (BOS-1866/3381): "skipped:no_list_price" means this run's money is not counted. */

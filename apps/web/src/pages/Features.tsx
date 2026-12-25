@@ -218,7 +218,7 @@ function PrioritySettings({ companyId, onChanged }: { companyId: string; onChang
         </div>
         <label style={{ display: "flex", gap: 6, alignItems: "center", minHeight: 44, fontSize: 14 }}>
           <input type="checkbox" checked={d.ceoTriage} onChange={(e) => run(api(`/api/companies/${companyId}/feedback-settings`, { method: "PATCH", body: { ceoTriage: e.target.checked } }))} />
-          The CEO triages new feedback (each batch costs a run)
+          With no active Support agent, the CEO triages new feedback (each batch costs a run). A Support agent is always woken for it.
         </label>
       </div>
       <div>

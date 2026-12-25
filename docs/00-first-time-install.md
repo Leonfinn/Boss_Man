@@ -263,11 +263,19 @@ Container logs are capped so they can't slowly fill the disk: each container kee
 
 ## 6. Open the web page and make the owner account
 
+On a fresh install, Boss Man requires a **one-time setup code** so nobody else who reaches the server can claim the owner account first. If you used `scripts/install.sh`, it prints the code at the end. Otherwise, read it from the server log in `$B/src`:
+
+```sh
+docker compose logs server | grep "One-time setup code"
+```
+
+The server writes the same code to its log at every start until the owner account exists. If the command prints nothing, run `docker compose restart server`, wait a minute and try again.
+
 On your own computer, open `http://`, the `BOSSMAN_BIND` address and `:3100` in a browser, for example `http://192.168.1.20:3100`. Use the port from your `.env`.
 
 You see "Create the owner account. There's only one, and it controls every company on this server."
-1. Type a **Username** and a **Password** (at least 12 characters).
-2. Choose **Create owner account**.
+1. Type a **Username**, a **Password** (at least 12 characters), and the **Setup code** from your terminal.
+2. Choose **Create owner account**. Once the owner account exists, the setup code stops working.
 
 You are logged in and the **setup wizard** opens. It has eight steps, each skippable. It remembers where you were. If you leave it, **Finish setting up** shows on **Decisions**. **Settings > Run the setup wizard** brings it back.
 
@@ -327,11 +335,11 @@ Check it worked: the message says "The token can read and push to the repo." If 
 4. As that account, create a classic token: profile picture → Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token → Generate new token (classic). (Not yet confirmed on GitHub's current screen.) Tick the scopes **repo** and **workflow**. It has to be classic because a fine-grained token only reaches repos owned by its resource owner, not repos you are a collaborator on. A classic token can't be limited to one repository (the classic screen has no repository picker): it reaches whatever the account can reach. Keep the limit in the account: a dedicated account that is a collaborator only on this repo, owns no repos of its own and belongs to no organisations. If the repo belongs to an organisation, a fine-grained token with the organisation as resource owner (Contents and Workflows read and write) also works.
 
    Under **Expiration**, choose how the token ends:
-   - **90 days (recommended).** GitHub recommends an expiry. In step 5 Boss Man fills in the same 90 days under **Ends on**, and a week before that date you get one card saying how to replace the token. To replace it, make a new token the same way, paste it under **Rotate: new value** on the secret in Boss Man's Settings → Money and access → Secrets, choose **Rotate**, then delete the old token on GitHub.
-   - **No expiration.** Nothing to renew, but a leaked token works until you delete it. If you choose this, clear **Ends on** in step 5. GitHub deletes a token that hasn't been used for a year; the merge gate uses this one at every merge, so that only happens if nothing merges for a year.
+   - **90 days (recommended).** GitHub recommends an expiry. In step 5, tick **This secret expires** and set **Ends on** to the date the token ends; a week before that date you get one card saying how to replace the token. To replace it, make a new token the same way, paste it under **Rotate: new value** on the secret in Boss Man's Settings → Money and access → Secrets, choose **Rotate**, then delete the old token on GitHub.
+   - **No expiration.** Nothing to renew, but a leaked token works until you delete it. If you choose this, leave **This secret expires** unticked in step 5. GitHub deletes a token that hasn't been used for a year; the merge gate uses this one at every merge, so that only happens if nothing merges for a year.
 
    Copy the token.
-5. In Boss Man, open Settings → Money and access → Secrets, choose **Add**, then **Merge gate token (second account)** (secret name `GIT_CI_TOKEN`), paste the token and grant it to the company. **Ends on** is filled in 90 days ahead: set it to the token's own end date, or clear it for a token with no expiration. The card closes itself once the token is granted. Add `GIT_CI_USERNAME` only if your git host needs a user name (GitHub does not).
+5. In Boss Man, open Settings → Money and access → Secrets, choose **Add**, then **Merge gate token (second account)** (secret name `GIT_CI_TOKEN`), paste the token and grant it to the company. Tick **This secret expires** and set **Ends on** to the token's own end date, or leave the box unticked for a token with no expiration. The card closes itself once the token is granted. Add `GIT_CI_USERNAME` only if your git host needs a user name (GitHub does not).
 6. Last, as the second account, open Settings → Notifications → System → Actions and untick **Email** (not yet confirmed on GitHub's current screen). This is safe: runs on main are pushed with the owner's own token, so those emails still reach the owner. Without this step GitHub emails the second account about failed gate runs, and its address can still reach you.
 
 These sign-in steps are the ones GitHub's own docs name for protecting an account, and the ones people whose accounts were restored took afterwards (BOS-4311). No report shows that they prevent a suspension; they make getting the account back quicker, and they cost a few minutes.

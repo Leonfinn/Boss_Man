@@ -71,7 +71,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 
 ## H
 
-- **Held** (on the board): A finished ticket in In review whose reviews wait, because it changes the same files as approved work in the merge queue. Its tag names the other ticket. The reviews open by themselves once that work merges. ([The board and Decisions](/guides/board-and-decisions#held-in-review))
+- **Held** (on the board): A finished ticket in In review whose reviews wait, because its changes clash with approved work in the merge queue. Its tag names the other ticket and the file. The reviews open by themselves once that work merges. ([The board and Decisions](/guides/board-and-decisions#held-in-review))
 - **Hire**: Adding an agent to a company from **Agents → Hire**, starting from a ready-made role or a blank one. The CEO can also propose hires, which come to Decisions. ([Agents and models](/guides/agents-and-models#hire-an-agent))
 - **Host deployer**: An optional root script on your machine, run every minute, that lets a build-from-source install update from the web page. It will not apply changes to Compose files, Dockerfiles or the deploy scripts. An image install does not use it: its updater installs releases. ([Updating and backups](/guides/updates-and-backups#update-from-the-web-page-optional))
 

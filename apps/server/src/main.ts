@@ -23,6 +23,7 @@ import { repairRunSourcesOnce } from "./services/run-source-repair.js";
 import { repairOverwrittenPlansOnce } from "./services/plan-repair.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 import { installRejectionGuard } from "./process-guards.js";
+import { resolveInitialSetupCode } from "./setup-code.js";
 
 // BOS-4031: first, so a missed rejection anywhere below (start-up included) is logged instead of ending the server.
 const rejectionGuard = installRejectionGuard();
@@ -55,10 +56,12 @@ const leader = createLeader({
 });
 
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const setupCode = await resolveInitialSetupCode({ db, master, env });
 
 const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
+  setupCode,
   liveValidator: providerLiveValidator,
   // Per request: Secure over https through the trusted proxy, plain http on the LAN still logs in. With a trusted proxy set this wins over BOSSMAN_INSECURE_COOKIES, so leaving that flag in place is harmless.
   secureCookies: trustedProxies.length ? "auto" : env.BOSSMAN_INSECURE_COOKIES === "1" ? false : true,

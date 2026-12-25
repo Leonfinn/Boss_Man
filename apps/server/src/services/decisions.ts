@@ -83,6 +83,9 @@ import {
   optionNeeds,
   type OptionNeedFlags,
   actsNext,
+  cleanRecommendedWhy,
+  recommendedMissingFromOptions,
+  recommendedWhyLine,
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import type { SecondOpinionCard, SecondOpinionResult } from "./second-opinion.js";
@@ -126,6 +129,7 @@ import { planCostRange, type PlanCostRange } from "./plan-cost-range.js";
 import { cardInvalidReason, closeCardBySystem, isCheckableCard, hiddenWhileRechecked, holdsLiveRun, RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "./card-validity.js";
 import { runFolder } from "./run-folder.js";
 import { ensureFaultHold, heldTicketIds } from "./review-holds.js";
+import { notifyStaleHoldWording } from "./hold-wording.js";
 import { runCapabilities } from "./run-capabilities.js";
 
 /**
@@ -1616,6 +1620,19 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   const tallyCache = new Map<string, { tally: QueueTally; until: number }>();
   const clearTallyCache = () => tallyCache.clear();
 
+  // BOS-3849: a card whose recommended answer is not one of its buttons is still raised and shown (the page tags no button); the
+  // server says so once per card, naming its kind, so the next one built that way is found and fixed at its source.
+  // shortcut: the cards already reported; lost on restart, harmless because a restart reports each open one once more; cleared past 500 so it stays small.
+  const reportedNoRecButton = new Set<string>();
+  function reportRecommendedNotAButton(d: { id: string; kind: string; options: unknown; recommendedOption: string | null; context: unknown }) {
+    const options = Array.isArray(d.options) ? (d.options as string[]) : [];
+    if (!recommendedMissingFromOptions({ options, recommendedOption: d.recommendedOption }) || reportedNoRecButton.has(d.id)) return;
+    if (reportedNoRecButton.size > 500) reportedNoRecButton.clear();
+    reportedNoRecButton.add(d.id);
+    const type = (d.context as { type?: string } | null)?.type;
+    log(`decision ${d.id} (kind ${d.kind}${type ? `, type ${type}` : ""}): the recommended answer "${(d.recommendedOption ?? "").slice(0, 80)}" is not one of its ${options.length} buttons, so no button is tagged Recommended`);
+  }
+
   /** What the owner needs to judge a stalled run, worked out when asked (not stored). The last steps come from the run's own transcript. */
   async function stallEvidence(runId: string) {
     const [row] = await db
@@ -1809,7 +1826,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (oc.type !== "lesson_replace" || oc.projectId !== ctx.projectId) continue;
       const options = (o.options as string[]).filter((x) => replacedLesson(x) !== dropped);
       const recommendedOption = options.includes(o.recommendedOption ?? "") ? o.recommendedOption : LESSON_DONT_ADD;
-      await db.update(decisions).set({ options, recommendedOption }).where(eq(decisions.id, o.id));
+      // BOS-3849: a changed recommended answer leaves the old reason about the wrong answer, so it goes.
+      await db.update(decisions).set({ options, recommendedOption, ...(recommendedOption !== o.recommendedOption ? { recommendedWhy: null } : {}) }).where(eq(decisions.id, o.id));
     }
   }
 
@@ -1898,6 +1916,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       .set({
         context: sql`jsonb_set(${decisions.context}, '{judge,second}', ${JSON.stringify(note)}::jsonb)`,
         recommendedOption: sql`CASE WHEN ${decisions.status} = 'open' AND ${decisions.context} #>> '{judge,mode}' = 'advise' THEN ${suggest} ELSE ${decisions.recommendedOption} END`,
+        // BOS-3849: the answer may have just changed, so a reason saved for the old one goes with it.
+        recommendedWhy: sql`CASE WHEN ${decisions.status} = 'open' AND ${decisions.context} #>> '{judge,mode}' = 'advise' THEN NULL ELSE ${decisions.recommendedWhy} END`,
       })
       .where(and(eq(decisions.id, decisionId), sql`${decisions.context} #>> '{judge,second,state}' = 'pending'`));
     if (note.state === "failed") log(`second opinion for decision ${decisionId} failed (${note.reason}); the rules judge decided alone`);
@@ -2640,7 +2660,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       return { outcome, rule, decisionId: row?.id ?? null };
     },
 
-    async raise(input: { /** The open question card this one replaces (BOS-1193): it closes as superseded in the same call. Your own card, or any card for the CEO. BOS-3183: a list closes every one of them. */ replaces?: string | string[]; companyId: string; agentId: string | null; question: string; options: string[]; recommended: string; blocksTicketId?: string; /** Other tickets this one card holds too, so one answer releases them all (BOS-1591). */ alsoBlocksTicketIds?: string[]; /** Hold blocksTicketId's merge until this is answered (BOS-1078). */ holdsMerge?: boolean; triedFirst?: string; steps?: string[]; stepSources?: Array<StepSource | null>; stillNeeded?: string; ownerMustDo?: boolean; /** BOS-1660: the opening of a card with steps. */ opening?: CardOpening; approveSummary?: string; lint?: CardLint; setsUp?: Addon; /** Checkable conditions that close the card by itself (BOS-1161), already validated by the tool. */ clearWhen?: ClearWhen[]; /** The after-merge criteria this card settles, 0-based indexes into the ticket's list (BOS-963). */ criterionIndexes?: number[]; /** What each option means for those criteria (BOS-1155). */ optionVerdicts?: Record<string, "pass" | "fail" | "none">; /** The ticket's plan (BOS-531): stored on the ticket; approving the card sets planApprovedAt. */ plan?: string; /** BOS-3339: the plan's "For the owner:" summary, stored on the card and shown first. */ ownerSummary?: string; /** BOS-4428: the plan's Outcome line, and a warning when it only reports a problem. */ outcomeLine?: string; outcomeWarning?: string; doAfter?: OrderLink[]; doBefore?: OrderLink[]; resetsOnRestart?: boolean; /** Why only the owner can take this card (BOS-1318); it stays on the owner's queue. */ ownerOnly?: OwnerOnlyKind; /** The one-line reason an owner_choice card is the owner's. */ ownerOnlyWhy?: string; /** An agent's card via raise_decision (BOS-1318): goes to the CEO first unless it needs the owner. Plans and system cards leave it out and keep their routing. */ ceoFirst?: boolean; /** BOS-1797: the card asks what Boss Man's record has a value for; with ceoFirst it goes to the CEO first. */ recordSays?: boolean; /** BOS-2085: stored as goLive on the card, with the commit it names. */ goLive?: boolean; releasesCommit?: string; /** BOS-2742: options that need a screenshot attached; each must be one of the options. */ attachOptions?: string[]; /** BOS-2798: options that need text in the note; each must be one of the options. */ noteOptions?: string[] }) {
+    async raise(input: { /** The open question card this one replaces (BOS-1193): it closes as superseded in the same call. Your own card, or any card for the CEO. BOS-3183: a list closes every one of them. */ replaces?: string | string[]; companyId: string; agentId: string | null; question: string; options: string[]; recommended: string; /** BOS-3849: the one-line reason for the recommended answer, shown as "Why: …" under its button (cut to 160 characters). */ why?: string; blocksTicketId?: string; /** Other tickets this one card holds too, so one answer releases them all (BOS-1591). */ alsoBlocksTicketIds?: string[]; /** Hold blocksTicketId's merge until this is answered (BOS-1078). */ holdsMerge?: boolean; triedFirst?: string; steps?: string[]; stepSources?: Array<StepSource | null>; stillNeeded?: string; ownerMustDo?: boolean; /** BOS-1660: the opening of a card with steps. */ opening?: CardOpening; approveSummary?: string; lint?: CardLint; setsUp?: Addon; /** Checkable conditions that close the card by itself (BOS-1161), already validated by the tool. */ clearWhen?: ClearWhen[]; /** The after-merge criteria this card settles, 0-based indexes into the ticket's list (BOS-963). */ criterionIndexes?: number[]; /** What each option means for those criteria (BOS-1155). */ optionVerdicts?: Record<string, "pass" | "fail" | "none">; /** The ticket's plan (BOS-531): stored on the ticket; approving the card sets planApprovedAt. */ plan?: string; /** BOS-3339: the plan's "For the owner:" summary, stored on the card and shown first. */ ownerSummary?: string; /** BOS-4428: the plan's Outcome line, and a warning when it only reports a problem. */ outcomeLine?: string; outcomeWarning?: string; doAfter?: OrderLink[]; doBefore?: OrderLink[]; resetsOnRestart?: boolean; /** Why only the owner can take this card (BOS-1318); it stays on the owner's queue. */ ownerOnly?: OwnerOnlyKind; /** The one-line reason an owner_choice card is the owner's. */ ownerOnlyWhy?: string; /** An agent's card via raise_decision (BOS-1318): goes to the CEO first unless it needs the owner. Plans and system cards leave it out and keep their routing. */ ceoFirst?: boolean; /** BOS-1797: the card asks what Boss Man's record has a value for; with ceoFirst it goes to the CEO first. */ recordSays?: boolean; /** BOS-2085: stored as goLive on the card, with the commit it names. */ goLive?: boolean; releasesCommit?: string; /** BOS-2742: options that need a screenshot attached; each must be one of the options. */ attachOptions?: string[]; /** BOS-2798: options that need text in the note; each must be one of the options. */ noteOptions?: string[] }) {
       // BOS-1318: where this card goes. Decided by routeAgentCard from the card's structure, never its wording.
       if (input.ownerOnly === "owner_choice" && !input.ownerOnlyWhy?.trim()) throw new AnswerError("ownerOnly owner_choice needs ownerOnlyWhy: one line saying why this choice is the owner's.");
       // DR-078 (BOS-2798): an agent's option that promises a hand-over ("output pasted in my note", "link below") must be
@@ -2713,6 +2733,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             question: questionText,
             options: input.options,
             recommendedOption: input.recommended,
+            recommendedWhy: cleanRecommendedWhy(input.why),
             raisedByAgentId: input.agentId,
             ...(route.tier === "ceo" ? { tier: "ceo" as const } : {}),
             context: { type: "question", ...(input.ownerOnly ? { ownerOnly: input.ownerOnly, ...(input.ownerOnlyWhy?.trim() ? { ownerOnlyWhy: input.ownerOnlyWhy.trim().slice(0, 200) } : {}) } : {}), ...(route.tier === "ceo" ? { ladder: { rung: "ceo", since: now().toISOString(), minutes: CEO_QUESTION_HANDOVER_MINUTES, ticketId: input.blocksTicketId ?? null, about: input.agentId ? [input.agentId] : [], hops: [{ to: "ceo", at: now().toISOString(), why: route.why }] } } : {}), ...(input.blocksTicketId ? { ticketId: input.blocksTicketId } : {}), ...(input.blocksTicketId && input.holdsMerge ? { holdsMerge: true as const } : {}), ...(input.criterionIndexes?.length ? { criterionIndexes: input.criterionIndexes } : {}), ...(input.criterionIndexes?.length && input.optionVerdicts ? { optionVerdicts: input.optionVerdicts } : {}), ...(input.triedFirst ? { triedFirst: input.triedFirst } : {}), ...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}) } : {}), ...(input.stillNeeded ? { stillNeeded: input.stillNeeded } : {}), ...(input.opening ? { opening: input.opening } : {}), ...(input.ownerMustDo ? { ownerMustDo: true as const } : {}), ...(input.approveSummary ? { approveSummary: input.approveSummary } : {}), ...(input.lint ? { lint: input.lint } : {}), ...(input.plan ? { plan: true, planText: input.plan, ...(input.ownerSummary ? { ownerSummary: input.ownerSummary } : {}), ...(input.outcomeLine ? { outcomeLine: input.outcomeLine } : {}), ...(input.outcomeWarning ? { outcomeWarning: input.outcomeWarning } : {}) } : {}), ...(input.goLive ? { goLive: true as const, ...(input.releasesCommit ? { releasesCommit: input.releasesCommit } : {}) } : {}), ...(input.attachOptions?.some((o) => input.options.includes(o)) ? { attachOptions: input.attachOptions.filter((o) => input.options.includes(o)) } : {}), ...(input.noteOptions?.some((o) => input.options.includes(o)) ? { noteOptions: input.noteOptions.filter((o) => input.options.includes(o)) } : {}),
@@ -2781,6 +2802,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       await record(db, { companyId: input.companyId, agentId: input.agentId, ticketId: input.blocksTicketId, kind: "decision_raised", summary: `${route.tier === "ceo" ? "Asked the CEO first" : "Asked the owner"}: ${input.question}`, at: now() });
       // (BOS-996) A new card is in the queue: the kept tally is stale from this moment.
       clearTallyCache();
+      reportRecommendedNotAButton(raised.row);
       // BOS-1318: a team question waits with the CEO. If the CEO's wake is dropped it goes straight to the owner (wakeLadderCeo).
       if (route.tier === "ceo" && ceoRow) {
         const ladder = (raised.row.context as { ladder: Ladder }).ladder;
@@ -3247,6 +3269,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         question: d.question,
         options: d.options as string[],
         recommended: d.recommendedOption,
+        recommendedWhy: d.recommendedWhy,
         answer: d.answer,
         answerNote: (d.context as { settled?: { note?: string | null } }).settled?.note ?? (d.context as { answerNote?: string | null }).answerNote ?? null,
         answeredAt: d.answeredAt,
@@ -3328,6 +3351,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           ),
         );
       if (!open.length) return [];
+      for (const { d } of open) reportRecommendedNotAButton(d);
       const forIds = [...new Set(open.map((o) => o.d.forAgentId).filter((x): x is string => !!x))];
       const forNames = new Map(forIds.length ? (await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, forIds))).map((a) => [a.id, a.name]) : []);
 
@@ -3692,6 +3716,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const [held] = ticketId
         ? await db.select({ ticketId: tickets.id, title: tickets.title }).from(tickets).where(eq(tickets.id, ticketId))
         : [dependency];
+      const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
       const lines = permission
         ? [
             "The owner asked for your advice on a permission request. It stays open and the owner can still answer it.",
@@ -3700,6 +3725,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             `Boss Man's plain reading: ${permission.explain?.summary ?? "Boss Man couldn't read this request"}`,
             ...(permission.explain?.reason ? [`The agent says it is for: ${permission.explain.reason}`] : []),
             `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${d.recommendedOption})`,
+            ...(why ? [untrusted("decision card why", why)] : []),
             ...(held ? [`The ticket it belongs to: "${held.title}" (${held.ticketId}).`] : []),
             note ? `What's unclear, in the owner's words: ${note}` : "The owner wants to know what the command does and whether to allow it.",
             "Use the decisions tool, action advise, outcome advice: give what (what the command does, in plain words), needed (whether the ticket actually needs it), recommendation (allow or deny) and why (a short reason). The owner sees this on the card. If the card is genuinely yours to settle, you may instead use outcome handled with summary and answer, under the existing routing rules. Do this within the time limit or it returns to the owner as it was.",
@@ -3708,6 +3734,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             "The owner asked for your advice on a decision that arrived without enough detail. It stays open and the owner can still answer it.",
             `Decision ${d.id}: ${d.question}`,
             `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${d.recommendedOption})`,
+            ...(why ? [untrusted("decision card why", why)] : []),
             ...(ctx.type === "question" && ctx.triedFirst ? [`What was tried first: ${ctx.triedFirst}`] : []),
             ...(ctx.type === "question" && ctx.steps?.length ? [`Steps given: ${ctx.steps.join(" / ")}`] : []),
             ...(held ? [`It holds up the ticket "${held.title}" (${held.ticketId}).`] : []),
@@ -4173,6 +4200,23 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       await validate(d, answer, extra);
       if (handOff) return handToCeo(d);
       const ctx = d.context as DecisionContext;
+      // BOS-4290: an owner's sign-off or plan approval may end a hold named in the ticket, plan or card. Read the source
+      // wording now, before answering updates any state note, and check it once the answer has gone through.
+      const ownerDecided = !extra.settledBy && !extra.settledByJudge && extra.by !== "ceo";
+      const planApproved = (ctx as { plan?: boolean }).plan === true && (answer === APPROVE_PLAN || answer === ALLOW);
+      const signoffApproved = ctx.type === "risk_review" && answer === APPROVE_MERGE;
+      const otherApproval = ctx.type === "question" && !(ctx as { plan?: boolean }).plan && !!(ctx as { ticketId?: string | null }).ticketId && /^\s*(?:approve(?:d)?|sign(?:ed)?[\s-]?off)\b/i.test(answer);
+      const holdAction = ownerDecided ? (signoffApproved ? ("sign-off" as const) : planApproved ? ("plan approval" as const) : otherApproval ? ("approval" as const) : null) : null;
+      let holdSource: { ticketId: string | null; texts: string[] } | null = null;
+      if (holdAction) {
+        const sourceCtx = ctx as { ticketId?: string | null; planText?: string | null };
+        const tid = sourceCtx.ticketId ?? null;
+        const [tt] = tid ? await db.select({ title: tickets.title, body: tickets.body, stateNote: tickets.stateNote, plan: tickets.plan, ceoPlan: tickets.ceoPlan }).from(tickets).where(eq(tickets.id, tid)) : [];
+        holdSource = {
+          ticketId: tid,
+          texts: [d.question, sourceCtx.planText, tt?.title, tt?.body, tt?.stateNote, tt?.plan, tt?.ceoPlan].filter((x): x is string => typeof x === "string" && !!x.trim()),
+        };
+      }
       // What came in while the card was open, so every later write keeps it (BOS-376). Once the answer is
       // known each repeat is marked settled, and every later write keeps those marks (so a delivery that
       // fails and is re-sent doesn't lose the audit of what this one answer settled).
@@ -4678,6 +4722,15 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         } catch (err) {
           log(`answering decision ${id} was saved, but handing the owner's note to the CEO failed: ${(err as Error).message}`);
         }
+      }
+      if (holdAction && holdSource && wake) {
+        await notifyStaleHoldWording(db, {
+          companyId: d.companyId,
+          trigger: { action: holdAction, ticketId: holdSource.ticketId, cardTitle: d.question },
+          texts: holdSource.texts,
+          wake: (w) => wake!({ agentId: w.agentId, reason: w.reason, priority: w.priority, note: w.note }),
+          now: now(),
+        }).catch((err) => log(`answering decision ${id} was saved, but checking stale hold wording failed: ${(err as Error).message}`));
       }
       // BOS-4304: agent:ticket pairs the wakes below already reached, so the parked-ahead loop does not wake them twice.
       const parkedWoken = new Set<string>();

@@ -7,7 +7,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { ownerApprovedFiles } from "@boss-man/shared";
 import { checkFailureFacts, fullCheckAtGateOn, fullLogPointer, deepChecks, renderTemplate, RISK_TIERS, riskOf, type MergeResult, type PushResult, type VerifyResult, type WorkspaceDiff } from "@boss-man/shared";
 import { checkJobs, checkResults, checkWorkers, runners, ticketMessages, tickets } from "../db/schema.js";
-import { RunnerGone } from "./runners.js";
+import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
 import { GitHostError } from "./git-hosts.js";
 import type { CiTarget } from "./ci-publish.js";
@@ -197,7 +197,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // BOS-2089: why the last read failed, kept for the "restart" failure's note (20 Nov's seven failures left no reason).
   let diffError = "";
   const readDiff = () =>
-    whileActive(() => ask<WorkspaceDiff>((requestId) => ({ type: "workspace.diff", requestId, projectId: t.projectId, ticketId, baseRef: defaultBranch }), 60_000)).catch((err: unknown) => {
+    whileActive(() => ask<WorkspaceDiff>((requestId) => ({ type: "workspace.diff", requestId, projectId: t.projectId, ticketId, baseRef: defaultBranch }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS)).catch((err: unknown) => {
       if (err instanceof RunnerGone) throw err;
       diffError = String((err as Error)?.message ?? err).split("\n")[0]!.slice(0, 150);
       return null;

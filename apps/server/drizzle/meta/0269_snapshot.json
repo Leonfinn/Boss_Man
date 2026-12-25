@@ -1,5 +1,5 @@
 {
-  "id": "5bfc1bb5-785a-45d9-9806-74a9ebfff0bb",
+  "id": "c304603a-fe96-4819-b954-fd675c89be6c",
   "prevId": "c7e0a2f4-6b1d-4c9a-9e2f-3a5b7d9f1c24",
   "version": "7",
   "dialect": "postgresql",
@@ -11215,9 +11215,15 @@
           "primaryKey": false,
           "notNull": false
         },
-        "opencode_store_counted": {
-          "name": "opencode_store_counted",
-          "type": "boolean",
+        "peak_agent_memory_bytes": {
+          "name": "peak_agent_memory_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "peak_children_memory_bytes": {
+          "name": "peak_children_memory_bytes",
+          "type": "bigint",
           "primaryKey": false,
           "notNull": false
         },

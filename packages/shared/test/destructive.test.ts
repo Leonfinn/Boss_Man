@@ -2590,7 +2590,7 @@ describe("commands that print environment values are refused at once (BOS-4569)"
   });
 
   it("doesn't take a container's service name for the program", () => {
-    expect(evaluatePermission(exec("docker compose exec app env"), []).rule).not.toBe(ENV_PRINT_RULE);
+    expect(evaluatePermission(exec("docker compose exec env ls"), []).outcome).toBe("allow");
   });
 
   it("covers a command sent without the shell kind, or as the title alone", () => {
@@ -2600,7 +2600,7 @@ describe("commands that print environment values are refused at once (BOS-4569)"
   });
 
   it("names the safe forms in the hint, and those are not refused", () => {
-    for (const safe of ["env | cut -d= -f1", "printenv PATH", "env X=1 program"]) {
+    for (const safe of ["env -0 | cut -z -d= -f1 | tr '\\0' '\\n'", "printenv PATH", "env X=1 program"]) {
       expect(ENV_PRINT_HINT).toContain(`\`${safe}\``);
       expect(evaluatePermission(exec(safe), []).outcome, safe).toBe("allow");
     }
