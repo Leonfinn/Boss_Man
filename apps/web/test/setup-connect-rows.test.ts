@@ -50,6 +50,8 @@ describe("the setup wizard's connect rows (BOS-4794)", () => {
       it(`${o.id}: saving it sets the CEO's program, account and a model it serves`, async () => {
         const msg = await runConnect(o, company(null), "test-value", {}, {});
         expect(msg).toContain("pays for the CEO");
+        const created = calls.find((c) => c.method === "POST" && c.path === "/api/funding-sources");
+        expect(created?.body).toMatchObject({ kind: o.kind, provider: o.provider, secretId: "s1" });
         const patched = calls.filter((c) => c.method === "PATCH");
         expect(patched).toHaveLength(1);
         expect(patched[0]!.path).toBe("/api/agents/a1");

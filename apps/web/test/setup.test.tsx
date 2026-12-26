@@ -574,7 +574,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     // BOS-4794: sign-ins that can't reach an agent yet stay in the list, plainly marked and not pickable.
     { name: "ChatGPT plan", meta: "Not available yet · Fixed monthly" },
     { name: "OpenAI API key", meta: "Pay as you go · Browser only" },
-    { name: "Ollama Cloud plan", meta: "Not available yet · Fixed monthly" },
+    { name: "Ollama Cloud plan", meta: "Fixed monthly · Browser only" },
     { name: "Ollama Cloud API key", meta: "Pay as you go · Browser only" },
     { name: "Synthetic", meta: "Pay as you go, or a fixed monthly plan · Browser only" },
     { name: "OpenRouter", meta: "Pay as you go · Browser only" },
@@ -652,6 +652,49 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(mine[1]!.body).toMatchObject({ envName: "ANTHROPIC_API_KEY", companyId: "c1" });
     expect(mine[2]!.body).toMatchObject({ kind: "api_payg", provider: "anthropic", secretId: "s9" });
     expect(mine[3]!.body).toEqual({ fundingSourceId: "f9", agentKind: "claude", model: null });
+  });
+
+  it("the Ollama Cloud plan row takes an API key, says included credit comes first, and saves a subscription for OpenCode (BOS-4796)", async () => {
+    const writes: Array<{ url: string; method: string; body: unknown }> = [];
+    stub({ writes });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Ollama Cloud plan"));
+    const detail = screen.getByTestId("setup-connect-row-ollama-plan").querySelector(".connect-detail")!;
+    expect(detail.textContent).toContain("ollama.com: Settings → Keys → Create key");
+    expect(detail.textContent).toContain("The plan's included credit is used first, then any purchased credit, which is real money.");
+    expect(detail.textContent).not.toMatch(/Install|ollama signin|runner runs on/i);
+    fireEvent.change(screen.getByLabelText("Ollama key"), { target: { value: "made-up-ollama-key" } });
+    fireEvent.click(screen.getByText("Save and connect"));
+    await screen.findByText(/stored encrypted/);
+    const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
+    expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/secrets", "POST /api/secrets/s9/grants", "POST /api/funding-sources", "PATCH /api/agents/a1"]);
+    expect(mine[0]!.body).toMatchObject({ kind: "generic" });
+    expect(mine[1]!.body).toMatchObject({ envName: "OLLAMA_API_KEY", companyId: "c1" });
+    expect(mine[2]!.body).toMatchObject({ kind: "subscription", provider: "ollama", secretId: "s9" });
+    expect(mine[3]!.body).toEqual({ fundingSourceId: "f9", agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro" });
+  });
+
+  it("picking the Ollama Cloud plan row when an Ollama pay-as-you-go source uses the same key turns it into a subscription (BOS-4796)", async () => {
+    const writes: Array<{ url: string; method: string; body: unknown }> = [];
+    const onPayg: Company = {
+      ...withCeo,
+      agents: [{ ...withCeo.agents[0]!, fundingSourceId: "f5", agentKind: "claude" }],
+    };
+    stub({
+      writes,
+      grants: [{ id: "g5", envName: "OLLAMA_API_KEY", secretId: "s5", secretName: "App Co Ollama Cloud API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Ollama", kind: "api_payg", provider: "ollama", secretId: "s5" }],
+    });
+    render(<Setup companies={[onPayg]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Ollama Cloud plan"));
+    fireEvent.change(screen.getByLabelText("Ollama key"), { target: { value: "made-up-ollama-key" } });
+    fireEvent.click(screen.getByText("Save and connect"));
+    await screen.findByText(/stored encrypted/);
+    const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
+    expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["PUT /api/secrets/s5/value", "PATCH /api/funding-sources/f5", "PATCH /api/agents/a1"]);
+    expect(mine[0]!.body).toEqual({ value: "made-up-ollama-key" });
+    expect(mine[1]!.body).toEqual({ kind: "subscription", provider: "ollama" });
+    expect(mine[2]!.body).toEqual({ fundingSourceId: "f5", agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro" });
   });
 
   it("a key that doesn't start the way the provider's keys do says what to copy, tied to the field, and saves nothing", async () => {
@@ -734,11 +777,11 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(screen.queryByText("Save and connect")).toBeNull();
   });
 
-  it("the two sign-ins that can't reach an agent stay in the list but can't be picked; an available plan row says to install and sign in, then pays for the CEO with one click", async () => {
+  it("the sign-in that can't reach an agent stays in the list but can't be picked; an available plan row says to install and sign in, then pays for the CEO with one click", async () => {
     stub();
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     await screen.findByRole("list", { name: "Ways to connect an agent" });
-    for (const id of ["chatgpt-plan", "ollama-plan"]) {
+    for (const id of ["chatgpt-plan"]) {
       const row = screen.getByTestId(`setup-connect-row-${id}`);
       const button = row.querySelector("button")!;
       expect(button.disabled).toBe(true);

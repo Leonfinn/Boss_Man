@@ -12,22 +12,33 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
     expect(ids).toEqual(["claude-plan", "anthropic-key", "chatgpt-plan", "openai-key", "ollama-plan", "ollama-key", "synthetic", "openrouter", "google-plan", "other"]);
   });
 
-  it("every plan that needs a command has steps with a link, and the plans with no value say how to sign in", () => {
+  it("every plan that needs a command has steps with a link, and the ChatGPT plan with no value says how to sign in", () => {
     // A plan whose row needs a command on a computer has an install-first link (Rex's must-fix on BOS-2815).
     for (const o of CONNECT_OPTIONS.filter((x) => x.needs === "command" && x.command)) {
       expect(o.command!.installUrl, o.id).toMatch(/^https:\/\//);
       expect(o.command!.run, o.id).toBeTruthy();
     }
-    // ChatGPT and Ollama Cloud are signed in to in their own tool: install first, with a link, then sign in.
-    for (const id of ["chatgpt-plan", "ollama-plan"]) {
+    // ChatGPT is signed in to in Codex: install first, with a link, then sign in.
+    for (const id of ["chatgpt-plan"]) {
       const o = CONNECT_OPTIONS.find((x) => x.id === id)!;
       expect(o.signIn, id).not.toBeNull();
       expect(o.signIn!.installUrl, id).toMatch(/^https:\/\//);
       expect(o.signIn!.tool, id).toBeTruthy();
-      // They save no value here, so they are "set up elsewhere", not a box that would fail.
+      // It saves no value here, so it is "set up elsewhere", not a box that would fail.
       expect(connectSaves(o), id).toBe(false);
       expect(connectSetsUpElsewhere(o), id).toBe(true);
     }
+    // BOS-4796: the Ollama Cloud plan takes an API key in the browser with the same variable as the API key row.
+    const ollamaPlan = CONNECT_OPTIONS.find((x) => x.id === "ollama-plan")!;
+    const ollamaKey = CONNECT_OPTIONS.find((x) => x.id === "ollama-key")!;
+    expect(ollamaPlan.needs).toBe("browser");
+    expect(ollamaPlan.signIn).toBeNull();
+    expect(ollamaPlan.command).toBeNull();
+    expect(connectSaves(ollamaPlan)).toBe(true);
+    expect(ollamaPlan.secret).toEqual(ollamaKey.secret);
+    expect(ollamaPlan.secret!.envName).toBe("OLLAMA_API_KEY");
+    expect(ollamaPlan.steps!.url).toMatch(/^https:\/\//);
+    expect(ollamaPlan.billingNote).toMatch(/included credit is used first, then any purchased credit, which is real money/i);
     // Every option is either savable here, set up in its own tool, or (only "other") set in Settings → Secrets.
     for (const o of CONNECT_OPTIONS) expect(connectSaves(o) || connectSetsUpElsewhere(o) || o.id === "other", o.id).toBe(true);
   });
@@ -44,10 +55,8 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
       }
       if (["claude-plan", "anthropic-key", "openai-key", "chatgpt-plan", "google-plan"].includes(o.id)) expect(o.model, o.id).toBeNull();
     }
-    expect(CONNECT_OPTIONS.filter((o) => !connectAvailable(o)).map((o) => o.id)).toEqual(["chatgpt-plan", "ollama-plan"]);
-    for (const id of ["chatgpt-plan", "ollama-plan"]) {
-      expect(CONNECT_OPTIONS.find((o) => o.id === id)!.notAvailable, id).toMatch(/doesn't reach an agent/);
-    }
+    expect(CONNECT_OPTIONS.filter((o) => !connectAvailable(o)).map((o) => o.id)).toEqual(["chatgpt-plan"]);
+    expect(CONNECT_OPTIONS.find((o) => o.id === "chatgpt-plan")!.notAvailable).toMatch(/doesn't reach an agent/);
   });
 
   it("picks a fitting program and model outside the connect rows, keeping the current program only when it reads the account's login", () => {

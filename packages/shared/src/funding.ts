@@ -264,6 +264,8 @@ export type ConnectOption = {
   valueStarts: string | null;
   /** Who makes it on the web (shown with "confirmed on <date>" or "not yet confirmed" as the site changes it). */
   steps: { site: string; url: string; checked: string; note: string } | null;
+  /** What using this account costs beyond any included amount, in plain words; shown under its steps. */
+  billingNote?: string;
   /** The command path: where the tool is installed from, and the command that prints the value. */
   command: { install: { mac: string; windows: string }; installUrl: string; run: string; makeUrl: string; checked: string; note: string } | null;
   /** A plan signed in to in its own tool, where the wizard saves nothing: what to do (install, sign in), and where. */
@@ -348,27 +350,22 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     guide: "agents-and-models",
   },
   {
+    // BOS-4796: an API key is Ollama's documented route and the one OpenCode already reads, so a plan is saved
+    // as a subscription with the same OLLAMA_API_KEY variable as the pay-as-you-go row.
     id: "ollama-plan",
     name: "Ollama Cloud plan",
     cost: "Fixed monthly",
-    needs: "command",
+    needs: "browser",
     kind: "subscription",
     provider: "ollama",
-    secret: null,
+    secret: { kind: "generic", envName: "OLLAMA_API_KEY" },
     harness: "opencode",
     model: "ollama-cloud/kimi-k3.1-pro",
-    notAvailable: "Signing in to Ollama on the runner's computer doesn't reach an agent running inside its container yet.",
     valueStarts: null,
-    steps: null,
+    steps: { site: "ollama.com: Settings → Keys → Create key", url: "https://ollama.com/settings/keys", checked: "not yet confirmed", note: "Ollama's own pages; not yet walked through in a signed-in account." },
+    billingNote: "The plan's included credit is used first, then any purchased credit, which is real money.",
     command: null,
-    signIn: {
-      tool: "Ollama",
-      installUrl: "https://ollama.com/download",
-      site: "ollama.com: install Ollama, then run ollama signin and sign in with the account your Cloud plan is on",
-      url: "https://ollama.com/download",
-      checked: "not yet confirmed",
-      note: "Ollama's install and sign-in are set up on the computer the runner runs on; nothing is pasted into this page.",
-    },
+    signIn: null,
     guide: "agents-and-models",
   },
   {

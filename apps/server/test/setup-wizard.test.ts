@@ -206,6 +206,29 @@ describe("the setup wizard (R56)", () => {
     }
   });
 
+  it("BOS-4796: an Ollama Cloud plan key saves a subscription and the CEO's first task starts on OpenCode with an ollama-cloud model", async () => {
+    const c = (ctx = await setup());
+    const made = (await c.req("POST", "/api/companies", { name: "Ollama Plan Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Ollama Plan Co Ollama Cloud plan", kind: "generic", value: "made-up-ollama-key" })).json() as { secret: { id: string } };
+    expect((await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: made.company.id, envName: "OLLAMA_API_KEY", everyAgent: true })).statusCode).toBeLessThan(300);
+    const sourceRes = await c.req("POST", "/api/funding-sources", { name: "Ollama Plan Co Ollama", kind: "subscription", provider: "ollama", secretId: secret.id });
+    expect(sourceRes.statusCode).toBe(201);
+    const source = sourceRes.json() as { id: string };
+    const saved = await c.req("PATCH", `/api/agents/${made.ceo.id}`, { fundingSourceId: source.id, agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro" });
+    expect(saved.statusCode).toBe(200);
+    const [row] = await c.db.select().from(agents).where(eq(agents.id, made.ceo.id));
+    expect(row).toMatchObject({ agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: source.id });
+    const credential = ((await c.req("GET", `/api/companies/${made.company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!;
+    expect(credential.done).toBe(true);
+    const reg = (await c.req("POST", `/api/companies/${made.company.id}/runner`)).json() as { runnerId: string };
+    const sent: RunnerCommand[] = [];
+    c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true));
+    await c.req("POST", `/api/agents/${made.ceo.id}/wake`, { note: "Say hello." });
+    await c.scheduler.tick();
+    const start = sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === made.ceo.id);
+    expect(start).toMatchObject({ agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: source.id });
+  });
+
   it("BOS-4794: refuses an account and program that don't fit even with no model, and says what to change", async () => {
     const c = (ctx = await setup());
     const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Mismatch Wizard Co" })).json() as { company: { id: string }; ceo: { id: string } };

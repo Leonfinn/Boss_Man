@@ -15,7 +15,7 @@ export type ReadyFunding = { secretId: string; optionId: string };
 
 /** What a half-finished save already made, so a retry carries on instead of making a second secret or source. */
 type Made = { secretId?: string; granted?: boolean; sourceId?: string; replaced?: boolean };
-/** The one funding source a company uses to connect an agent, by secret, so two saves don't each make one. */
+/** Existing logins the connect step already holds, by `env:<variable>`, so a pasted value replaces its secret instead of making a second. */
 export type SourceBySecret = Record<string, string>;
 
 const guideUrl = (slug: string) => `https://github.com/Leonfinn/Boss_Man/blob/main/apps/site/src/guides/${slug}.md`;
@@ -58,9 +58,19 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
     made.granted = true;
   }
   if (!made.sourceId) {
-    const all = await api<Array<{ id: string; secretId?: string | null }>>("/api/funding-sources");
-    const source = known[made.secretId] ?? (Array.isArray(all) ? all.find((s) => s.secretId === made.secretId)?.id : undefined);
-    made.sourceId = source ?? (await api<{ id: string }>("/api/funding-sources", { method: "POST", body: { name: `${company.name} ${providerLabel(o.provider)}`, kind: o.kind, provider: o.provider, secretId: made.secretId } })).id;
+    const all = await api<Array<{ id: string; kind: string; provider: string; secretId?: string | null }>>("/api/funding-sources");
+    const sameSecret = Array.isArray(all) ? all.filter((s) => s.secretId === made.secretId) : [];
+    // BOS-4796: the Ollama plan and API key rows share OLLAMA_API_KEY, so the same key's source must match this row's
+    // kind and provider; choosing the plan must not silently keep a pay-as-you-go source (and vice versa).
+    const source = sameSecret.find((s) => s.kind === o.kind && s.provider === o.provider) ?? sameSecret[0];
+    if (source) {
+      made.sourceId = source.id;
+      if (source.kind !== o.kind || source.provider !== o.provider) {
+        await api(`/api/funding-sources/${source.id}`, { method: "PATCH", body: { kind: o.kind, provider: o.provider } });
+      }
+    } else {
+      made.sourceId = (await api<{ id: string }>("/api/funding-sources", { method: "POST", body: { name: `${company.name} ${providerLabel(o.provider)}`, kind: o.kind, provider: o.provider, secretId: made.secretId } })).id;
+    }
   }
   const stored = "Saved. It is stored encrypted and is not shown again.";
   const ceo = company.agents.find((a) => a.role === "ceo");
@@ -266,6 +276,11 @@ function ConnectDetail({ o, company, onSaved, known }: { o: ConnectOption; compa
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {o.needs === "command" ? <CommandSteps o={o} /> : <KeySteps o={o} />}
+      {o.billingNote && (
+        <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+          {o.billingNote}
+        </p>
+      )}
       <form onSubmit={save} style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 640 }} noValidate>
         <div className="field">
           <label htmlFor={boxId}>
@@ -372,10 +387,9 @@ export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; 
   const sourceList = Array.isArray(sources.data) ? sources.data : [];
   const granted = new Set(grants.data.map((g) => g.envName));
   const saved = CONNECT_OPTIONS.find((o) => o.secret && granted.has(o.secret.envName));
-  // By secret (funding source) and by variable (the secret it is), so a value is saved onto one already there.
+  // By variable, so a value is saved onto the secret already there.
   const known: SourceBySecret = {};
   for (const g of grants.data) if (g.secretId) known[`env:${g.envName}`] = g.secretId;
-  for (const s of sourceList) if (s.secretId) known[s.secretId] = s.id;
   const name = (o: ConnectOption) => o.name;
   // The account the Agents page shows for the CEO (its funding source), named only while that source still exists and
   // still has its key. A plan signed in to in its own tool has no key, so it is named with no secretId (BOS-3587).
