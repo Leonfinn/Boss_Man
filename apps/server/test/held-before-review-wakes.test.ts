@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { companies, eventWaits, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { companies, eventWaits, ticketDependencies, tickets, wakes, watchdogFlags } from "../src/db/schema.js";
 import { setStartHoldCounts } from "../src/services/agent-wip.js";
 import { EVENT_ARRIVED_REASON } from "../src/services/event-waits.js";
 import { lineEvent } from "../src/services/merge-line.js";
@@ -52,8 +52,9 @@ afterEach(async () => {
 });
 
 const FILES = ["apps/web/src/styles.css", "apps/web/src/pages/Board.tsx"];
+// Dated by the test's clock: the column defaults are the real date, which is after it, so no time limit was ever reached (BOS-4884).
 const mk = async (title: string, over: Partial<typeof tickets.$inferInsert> = {}) =>
-  (await ctx.db.insert(tickets).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, title, assigneeAgentId: ctx.dev.id, systemState: "review", ...over }).returning())[0]!;
+  (await ctx.db.insert(tickets).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, title, assigneeAgentId: ctx.dev.id, systemState: "review", createdAt: clock(), stateChangedAt: clock(), lastActivityAt: clock(), ...over }).returning())[0]!;
 const row = async (id: string) => (await ctx.db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
 const authorWakes = (id: string) => ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, id), eq(wakes.agentId, ctx.dev.id)));
 const approve = (id: string) => lineEvent(ctx.db, { id, companyId: ctx.co.company.id }, { event: "approved", by: "Reviewer" });
@@ -78,15 +79,28 @@ async function held() {
 }
 
 describe("a ticket held before review is not woken while it is held (BOS-3752)", () => {
-  it("24 simulated hours of the stall, watchdog and re-check sweeps book no wake for the held author", async () => {
+  // BOS-4884: one pass just past each limit a sweep or the watchdog acts on, not one for each of 24 hours. A pass costs about
+  // 0.25 CPU-s and the hours between limits wrote nothing, so 24 of them only ran out of time on a busy runner.
+  const PAST_EACH_LIMIT = [
+    1, // missed work and idle slots (30 min), the watchdog's idle agent and unassigned limits
+    3, // stale review (2 h)
+    5, // a missed-work repeat and the re-merge place (4 h)
+    9, // stale blocked (8 h)
+    22, // the watchdog's daily summary (08:00)
+    25, // stale blocker, and the once-a-day repeats (24 h)
+  ];
+  it("over a simulated day of the stall, watchdog and re-check sweeps, no wake is booked for the held author and no alert raised", async () => {
     const { b } = await held();
-    for (let h = 1; h <= 24; h++) {
+    for (const h of PAST_EACH_LIMIT) {
       offset = h * HOUR;
-      await ctx.sweeps.run();
+      expect((await ctx.sweeps.run()).failedSteps, `sweep steps at hour ${h}`).toEqual([]);
       await ctx.watchdog.run();
+      expect(await authorWakes(b.id), `wakes after hour ${h}`).toEqual([]);
+      // Nor is it called stalled: the watchdog is where the review limit is reached, and it knows the ticket is held.
+      expect((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, b.id))).map((f) => f.rule), `alerts after hour ${h}`).toEqual([]);
     }
     expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
-    expect(await authorWakes(b.id)).toEqual([]);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
   });
 
   it("each blocker's merge books no wake; the last one books exactly one 'unblocked', and no re-check on top of it", async () => {

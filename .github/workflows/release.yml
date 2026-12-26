@@ -52,10 +52,12 @@ on:
       - "scripts/pull-buildkit.sh"
       - "scripts/docker-login.sh"
       - "scripts/render-image-env.sh"
+      - "scripts/render-truenas-compose.sh"
       - "docker-compose.images.yml"
       - "docker-compose.ntfy.images.yml"
       - "docker-compose.cloudflared.images.yml"
       - "deploy/penpot.yml"
+      - "deploy/truenas-apps.yml"
       - "CHANGELOG.md"
   # BOS-4571: and after "Publish images" finishes on main, when the commit it published has its docs checked. The push that
   # records the check or the labels has no images yet when its push rehearsal runs; this one has them. Always a rehearsal.
@@ -179,6 +181,7 @@ jobs:
       contents: write # the GitHub release that carries release.json
       packages: write
       id-token: write
+      actions: read # BOS-4846: main's CI runs and their jobs (release-candidate.sh ci)
     env:
       # BOS-4148: 1 = a rehearsal (the writes below are off), 0 = a real release. Anything but the two real ways of starting
       # one (a weekly line, or Run workflow without the tick) is a rehearsal. The same expression is in run-name and concurrency.
@@ -269,8 +272,9 @@ jobs:
           # BOS-2666: green commits but no recorded docs check is a refusal, not a quiet skip: the run fails, so Boss Man's
           # main-CI watcher tells the CEO. Nothing has been tagged or released at this point.
           refuse="$(printf '%s\n' "$out" | sed -n 's/^refuse=//p' | head -n 1)"
+          # 3000 (GitHub shows about 4,000): the reason names every failed CI job and says last what to do (BOS-4846).
           if [ -n "$refuse" ] && [ "$REHEARSAL" != 1 ]; then
-            echo "::error title=Release refused::$(printf '%s' "$refuse" | tr '\n' ' ' | cut -c1-400)"
+            echo "::error title=Release refused::$(printf '%s' "$refuse" | tr '\n' ' ' | cut -c1-3000)"
             exit 1
           fi
           skip="$(printf '%s\n' "$out" | sed -n 's/^skip=//p')"
@@ -286,7 +290,7 @@ jobs:
             # BOS-4148: with nothing to rehearse (a workflow change just pushed has no images yet) the run ends green and
             # says so: not a pass, as there is no PASSED line, and not a fault. The watcher takes it as neither.
             if [ "$REHEARSAL" = 1 ]; then
-              echo "::warning title=Release rehearsal not run: nothing can be released yet::$(printf '%s' "$skip" | tr '\n' ' ' | cut -c1-400)"
+              echo "::warning title=Release rehearsal not run: nothing can be released yet::$(printf '%s' "$skip" | tr '\n' ' ' | cut -c1-3000)"
             else
               echo "::notice title=Weekly release skipped::$skip"
             fi
@@ -339,6 +343,11 @@ jobs:
           # main's, which left 0.1.0-beta.2 half-made on c94ebeb3 (runs #3 and #4).
           if ! scripts/publish-images.sh workflows-match "$SHA" 2> "$RUNNER_TEMP/err"; then
             echo "::error title=Commit can't be released by this workflow::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600)"; exit 1
+          fi
+          # BOS-4846: GitHub calls a CI run that skipped its test jobs a success, so each job's newest real run on this commit
+          # or before it on main must have passed: the rule the weekly run uses. Also when GitHub can't be read: refuse.
+          if ! scripts/release-candidate.sh ci "$SHA" 2> "$RUNNER_TEMP/err"; then
+            echo "::error title=Release blocked by main's test results::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-3000)"; exit 1
           fi
           echo "Releasing commit $SHA"
           {
@@ -667,6 +676,22 @@ jobs:
           # so the guide's pasted command downloads it from the release it installs. The script is taken from the released commit.
           sign_files=(images.env docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml penpot.yml)
           if [ -n "$install_script" ]; then cp scripts/install-images.sh install-images.sh; sign_files+=(install-images.sh); fi
+          # BOS-4545: docker-compose.truenas.yml, the whole install as one file with every setting written out, for TrueNAS SCALE's
+          # Apps screen (Install via YAML; no shell step). Made from the signed release.json with the generator as it was at the
+          # released commit; a commit from before the generator existed makes no file (the guide says which releases carry it). A
+          # generator that fails fails the release here, loudly, rather than shipping a file TrueNAS would refuse.
+          if git cat-file -e "$RELEASE_SHA:scripts/render-truenas-compose.sh" 2> /dev/null && git cat-file -e "$RELEASE_SHA:deploy/truenas-apps.yml" 2> /dev/null; then
+            git checkout "$RELEASE_SHA" -- scripts/render-truenas-compose.sh deploy/truenas-apps.yml
+            # The one image that is not ours (the database, a version tag in docker-compose.images.yml) is given by digest here too,
+            # so the whole file is by digest: the multi-architecture index digest, which pulls on x86 and arm64 alike.
+            db_tag="$(sed -n 's/.*BOSSMAN_DB_IMAGE:-\([^}]*\)}.*/\1/p' docker-compose.images.yml | head -n 1)"
+            [ -n "$db_tag" ] || { echo "::error title=No database image::Could not read the database image from docker-compose.images.yml."; exit 1; }
+            db_digest="$(scripts/publish-images.sh digest "$db_tag")"
+            BOSSMAN_DB_IMAGE="$db_tag@$db_digest" scripts/render-truenas-compose.sh release.json > docker-compose.truenas.yml
+            sign_files+=(docker-compose.truenas.yml)
+          else
+            echo "::notice title=No TrueNAS file::Commit $RELEASE_SHA has no scripts/render-truenas-compose.sh, so this release has no docker-compose.truenas.yml."
+          fi
           for f in "${sign_files[@]}"; do
             # BOS-4129: retried on a transient Sigstore/Rekor fault via scripts/cosign-sign.sh.
             scripts/cosign-sign.sh sign-blob --yes --bundle "$f.sigstore.json" "$f"

@@ -29,7 +29,11 @@ import {
   readbackFor,
   type ProviderUsage,
   windowBounds,
+  agyGroupLabel,
+  agyRealResetDate,
   agyWindowKey,
+  antigravityModelGroup,
+  compareAgyWindowKeys,
   type BudgetWindow,
   type QuotaSample,
   type SyntheticQuota,
@@ -977,7 +981,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       .from(quotaSamples)
       .where(eq(quotaSamples.fundingSourceId, source.id))
       .orderBy(quotaSamples.window, desc(quotaSamples.observedAt));
-    return source.provider === "synthetic" || !rows.length ? rows : currentReportSamples(rows, now);
+    const current = source.provider === "synthetic" || !rows.length ? rows : currentReportSamples(rows, now);
+    return source.provider === "google" ? [...current].sort((a, b) => compareAgyWindowKeys(a.window, b.window)) : current;
   }
 
   /**
@@ -1087,7 +1092,14 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       // The window names the latest report includes, so the owner can switch each one on or off (BOS-227). A limit
       // the account stopped reporting leaves the list; its saved on/off choice stays in quotaDisabledWindows (BOS-1916).
       // Synthetic keeps every name it has fed in, as before.
-      const windowsSeen = source.kind !== "subscription" ? [] : source.provider === "synthetic" ? [...new Set((await db.selectDistinct({ window: quotaSamples.window }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, id))).map((r) => r.window))].sort() : quota.map((q) => q.window).sort();
+      const windowsSeen =
+        source.kind !== "subscription"
+          ? []
+          : source.provider === "synthetic"
+            ? [...new Set((await db.selectDistinct({ window: quotaSamples.window }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, id))).map((r) => r.window))].sort()
+            : source.provider === "google"
+              ? quota.map((q) => q.window).sort(compareAgyWindowKeys)
+              : quota.map((q) => q.window).sort();
       const low = await this.opencodeLowSince(id, now, 7, timeZone);
       const shares = await sharesOf(source);
       const week = source.kind === "subscription" ? await weekByCompany(source, now) : { weekly: [], meters: [] };
@@ -1108,6 +1120,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         /** A provider that reports this cycle's balance (Ollama Cloud, BOS-4260); null for other providers, no key, or no reading. */
         providerAccount: await providerAccount(source),
         daily: await this.daily(id, now, timeZone),
+        /** For a Google subscription, the last 7 days' tokens and runs split by allowance model group (BOS-4098). */
+        ...(source.provider === "google" ? { byGroup: await this.byGroup(id, now, 7, timeZone) } : {}),
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,
         /** Runs of the last 7 days that no record ties to an account and whose agents are set to this source: shown apart, never in the bars (BOS-3385). */
@@ -1129,10 +1143,14 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         incompleteSince: low.incompleteSince,
         /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */
         incompleteUntil: low.incompleteUntil,
-        /** BOS-4508: the earliest OpenCode 1.x run served by a runner counting from OpenCode's own store; normally misses only the one title call per session (a failed store read falls back to the last model call). */
+        /** BOS-4508: the earliest OpenCode 1.x run counted completely from OpenCode's own store; normally misses only the one title call per session. */
         titleCallLowSince: low.titleCallLowSince,
-        /** BOS-4508: the latest store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
+        /** BOS-4508: the latest complete store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
         titleCallLowUntil: low.titleCallLowUntil,
+        /** BOS-4618: the earliest OpenCode 1.x run that read low by more than the title call: the store read failed, a reopened session had no starting reading, or the run was cut off before its last turn was counted. */
+        fallbackLowSince: low.fallbackLowSince,
+        /** BOS-4618: the latest such fallback run in the window, so its note can bound itself to its runs. */
+        fallbackLowUntil: low.fallbackLowUntil,
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -1183,22 +1201,32 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * change or after a rollback:
      *  - `incompleteSince`/`incompleteUntil`: 1.x (or unknown) runs not counted from OpenCode's store, which hold only
      *    the last model call;
-     *  - `titleCallLowSince`/`titleCallLowUntil`: 1.x (or unknown) runs counted from the store (BOS-4505), which hold
-     *    every call except the one small title call OpenCode makes for each new session. BOS-4618 tracks runs whose
-     *    store read failed and fell back to the last model call, which the note must not claim complete.
-     * 2.x runs count every call and are never flagged. Each run is judged by the runner's histories at its start.
+     *  - `titleCallLowSince`/`titleCallLowUntil`: 1.x (or unknown) runs counted completely from the store (BOS-4505),
+     *    which hold every call except the one small title call OpenCode makes for each new session;
+     *  - `fallbackLowSince`/`fallbackLowUntil`: BOS-4618 1.x runs on a store-counting runner whose store read failed or
+     *    had no starting reading, so they fell back to the reply's last-call figure, or that were cut off before their
+     *    last turn was counted; they read low by more than the title call.
+     * 2.x runs count every call and are never flagged. Each run's per-run `storeCounted` mark decides; an older runner
+     * that sent no mark falls back to its store-use history at the run's start.
      */
     async opencodeLowSince(
       id: string,
       now = new Date(),
       days = 7,
       timeZone = "Europe/London",
-    ): Promise<{ incompleteSince: Date | null; incompleteUntil: Date | null; titleCallLowSince: Date | null; titleCallLowUntil: Date | null }> {
+    ): Promise<{
+      incompleteSince: Date | null;
+      incompleteUntil: Date | null;
+      titleCallLowSince: Date | null;
+      titleCallLowUntil: Date | null;
+      fallbackLowSince: Date | null;
+      fallbackLowUntil: Date | null;
+    }> {
       const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       // A funding source is shared across companies and a runner is per company, so each OpenCode run is judged by the
       // histories of the runner of the company it ran for. `runners.company_id` is unique, so the join is one row.
       const rows = await db
-        .select({ startedAt: runs.startedAt, runnerId: runners.id })
+        .select({ startedAt: runs.startedAt, runnerId: runners.id, storeCounted: runs.opencodeStoreCounted })
         .from(runs)
         .innerJoin(agents, eq(agents.id, runs.agentId))
         .leftJoin(runners, eq(runners.companyId, runs.companyId))
@@ -1224,10 +1252,18 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       let incompleteUntil: Date | null = null;
       let titleCallLowSince: Date | null = null;
       let titleCallLowUntil: Date | null = null;
+      let fallbackLowSince: Date | null = null;
+      let fallbackLowUntil: Date | null = null;
       for (const r of rows) {
         const h = await historyOf(r.runnerId);
         if (majorAt(h.versions, r.startedAt) >= 2) continue;
-        if (storeCountedAt(h.stores, r.startedAt)) {
+        // BOS-4618: a runner that sends the per-run mark decides (false = fell back to the last-call figure or was cut
+        // off before its last turn was counted); an older runner sent none, so fall back to whether it was counting from
+        // the store when the run started.
+        if (r.storeCounted === false) {
+          fallbackLowSince ??= r.startedAt;
+          fallbackLowUntil = r.startedAt;
+        } else if (r.storeCounted === true || storeCountedAt(h.stores, r.startedAt)) {
           titleCallLowSince ??= r.startedAt;
           titleCallLowUntil = r.startedAt;
         } else {
@@ -1235,7 +1271,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           incompleteUntil = r.startedAt;
         }
       }
-      return { incompleteSince, incompleteUntil, titleCallLowSince, titleCallLowUntil };
+      return { incompleteSince, incompleteUntil, titleCallLowSince, titleCallLowUntil, fallbackLowSince, fallbackLowUntil };
     },
 
     /**
@@ -1272,6 +1308,30 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         if (b) b.costMicros += m.costMicros;
       }
       return [...byDay.values()];
+    },
+
+    /**
+     * A Google subscription's last 7 days' runs and tokens split by Antigravity allowance group (BOS-4098),
+     * reading the same `usageWindow` and `servedBy` rule as the card's header and daily bars so totals agree.
+     */
+    async byGroup(id: string, now = new Date(), days = 7, timeZone = "Europe/London") {
+      const since = usageWindow(now, timeZone, days).start;
+      const rows = await db
+        .select({ model: runs.model, runs: count(), ...runTokensExpr() })
+        .from(runs)
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)))
+        .groupBy(runs.model);
+      const grouped = new Map<string, { group: string; label: string; runs: number; tokens: TokenBreakdown }>();
+      for (const r of rows) {
+        const group = antigravityModelGroup(r.model) ?? "other";
+        const label = agyGroupLabel(group);
+        const cur = grouped.get(group) ?? { group, label, runs: 0, tokens: ZERO_TOKENS() };
+        cur.runs += Number(r.runs ?? 0);
+        addTokens(cur.tokens, tokensFromRow(r));
+        grouped.set(group, cur);
+      }
+      const order = (g: string) => (g === "gemini" ? 0 : g === "partner" ? 1 : 2);
+      return [...grouped.values()].sort((a, b) => order(a.group) - order(b.group) || a.group.localeCompare(b.group));
     },
 
     /**
@@ -1520,7 +1580,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           provider: "google",
           window: agyWindowKey(w),
           utilization: Math.min(Math.max(1 - w.remainingFraction, 0), 1),
-          resetsAt: w.resetsAt ? new Date(w.resetsAt) : null,
+          resetsAt: agyRealResetDate(w.resetsAt),
           status: w.remainingFraction <= 0 ? "rejected" : null,
           overageInUse: false,
         }));

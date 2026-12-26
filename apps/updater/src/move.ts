@@ -12,7 +12,7 @@ import { ADDONS_IMAGE, compareVersions, REQUIRED_IMAGE_NAMES, type Instruction }
 import { healSelfNetwork, NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
-import { type Colours, colourRef, colourRefOf, digestOf, ensureLeader, findColours, flipAlias,isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, runSwap,type Clock, type Probe, type SwapDeps } from "./swap.js";
+import { type Colours, colourRef, colourRefOf, digestOf, ensureLeader, findColours, flipAlias, isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, updatedMessage, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
 import type { ComposeLogCaps } from "./log-caps.js";
 import type { Watchman } from "./watch.js";
 
@@ -207,7 +207,7 @@ export async function recover(deps: MoveDeps, opts: { skipSelfNetwork?: boolean 
   if (s.stage === "stopping-old") {
     await ensureLeader(d, idle, live);
     await docker.stop(await colourRefOf(d, live), d.cfg.swap.stopGraceSeconds).catch(() => undefined);
-    state.finish("done", `Updated to ${s.version ?? "the new version"}. The previous version is kept stopped, ready to go back to.`, "info", { currentVersion: s.version, live: idle, idle: live, soakUntil: null });
+    state.finish("done", updatedMessage(s.version ?? "the new version"), "info", { currentVersion: s.version, live: idle, idle: live, soakUntil: null });
     return null;
   }
   if (s.stage === "updating-updater" && !cfg.rawEnv["UPDATER_IS_NEXT"]) {

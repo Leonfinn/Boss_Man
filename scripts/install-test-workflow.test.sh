@@ -124,10 +124,22 @@ if [ "$head_subj" != "GitHub CI before review (workflows from main)" ]; then
   cat > "$t/dlbin/gh" <<'EOF'
 #!/usr/bin/env bash
 dir=""
+# BOS-4545: `gh api repos/<r>/contents/scripts/render-truenas-compose.sh?ref=<commit>` answers 0 only when that commit has the
+# generator, "Not Found (HTTP 404)" when it does not, and FAKE_API_FAIL's words when GitHub itself is at fault.
+if [ "$1" = api ]; then
+  [ -z "${FAKE_API_FAIL:-}" ] || { echo "gh: $FAKE_API_FAIL" >&2; exit 1; }
+  [ -n "${FAKE_GENERATOR:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+  exit 0
+fi
 while [ $# -gt 0 ]; do if [ "$1" = --dir ]; then dir="$2"; shift 2; else shift; fi; done
 for f in release.json images.env docker-compose.images.yml; do
   echo "data" > "$dir/$f"; echo "sig" > "$dir/$f.sigstore.json"
 done
+echo '{"commit":"0123abc"}' > "$dir/release.json"
+if [ -n "${FAKE_HAS_TRUENAS:-}" ]; then
+  echo "name: ix-boss-man" > "$dir/docker-compose.truenas.yml"
+  echo "sig" > "$dir/docker-compose.truenas.yml.sigstore.json"
+fi
 if [ -n "${FAKE_HAS_SCRIPT:-}" ]; then
   echo "#!/bin/sh" > "$dir/install-images.sh"
   echo "sig" > "$dir/install-images.sh.sigstore.json"
@@ -144,7 +156,8 @@ EOF
     rm -rf "$rt"; mkdir -p "$rt"; : > "$t/cosign.log"; : > "$t/genv"
     (cd "$here/.." && env -i PATH="$t/dlbin:$PATH" RUNNER_TEMP="$rt" GITHUB_ENV="$t/genv" \
       GITHUB_EVENT_NAME="$ev" GITHUB_REPOSITORY=example/boss-man VERSION="$ver" \
-      FAKE_HAS_SCRIPT="$has" FAKE_COSIGN_LOG="$t/cosign.log" bash "$t/dl.sh")
+      FAKE_HAS_SCRIPT="$has" FAKE_HAS_TRUENAS="${4:-}" FAKE_GENERATOR="${5:-}" FAKE_API_FAIL="${6:-}" FAKE_COSIGN_LOG="$t/cosign.log" \
+      GITHUB_WORKSPACE="$PWD" RETRY_PAUSE=0 TMPDIR="$rt" bash "$t/dl.sh")
   }
   if run_dl workflow_run 0.1.0-beta.5 "" >"$t/dl.out" 2>&1; then
     fail "install-test.yml must fail for 0.1.0-beta.5 when release lacks install-images.sh"
@@ -159,6 +172,27 @@ EOF
     || fail "install-test.yml must pass for 0.1.0-beta.5 with install-images.sh: $(cat "$t/dl.out")"
   grep -qx 'LEGACY_PRE_SCRIPT=no' "$t/genv" || fail "beta.5 with script must set LEGACY_PRE_SCRIPT=no"
   grep -q 'install-images.sh$' "$t/cosign.log" || fail "beta.5 download step must cosign-verify install-images.sh"
+  # BOS-4545: the TrueNAS Apps file is verified and tested when the release has it; a release made from a commit that has the
+  # generator but carries no file fails; an older release (no generator at its commit) skips the TrueNAS step with a notice.
+  grep -qx 'TRUENAS_FILE=no' "$t/genv" || fail "a release from before the generator must set TRUENAS_FILE=no (got: $(cat "$t/genv"))"
+  run_dl workflow_run 0.1.0-beta.9 1 1 "" >"$t/dl.out" 2>&1 \
+    || fail "a release with docker-compose.truenas.yml must pass: $(cat "$t/dl.out")"
+  grep -qx 'TRUENAS_FILE=yes' "$t/genv" || fail "a release with the TrueNAS file must set TRUENAS_FILE=yes"
+  grep -q 'docker-compose.truenas.yml$' "$t/cosign.log" || fail "the download step must cosign-verify docker-compose.truenas.yml"
+  if run_dl workflow_run 0.1.0-beta.9 1 "" 1 >"$t/dl.out" 2>&1; then
+    fail "a release made from a commit with the generator but no docker-compose.truenas.yml must fail"
+  fi
+  grep -q 'carries no docker-compose.truenas.yml' "$t/dl.out" || fail "that failure must say the file is missing (got: $(cat "$t/dl.out"))"
+  for fault in "HTTP 503: Service Unavailable" "HTTP 403: Resource not accessible by integration"; do
+    if run_dl workflow_run 0.1.0-beta.9 1 "" "" "$fault" >"$t/dl.out" 2>&1; then
+      fail "with GitHub answering '$fault' the download step must fail, not skip the TrueNAS test"
+    fi
+    grep -q 'could not say whether' "$t/dl.out" || fail "that failure must say GitHub did not answer (got: $(cat "$t/dl.out"))"
+    grep -q '^TRUENAS_FILE=' "$t/genv" && fail "with GitHub answering '$fault' TRUENAS_FILE must not be set"
+  done
+  tn="$(printf '%s\n' "$install" | awk '/^      - name: Install the TrueNAS Apps file/ {on=1; next} on && /^      - / {exit} on {print}')"
+  printf '%s\n' "$tn" | grep -q "env.TRUENAS_FILE == 'yes'" || fail "the TrueNAS install step must run only when the release has the file"
+  printf '%s\n' "$tn" | grep -q 'scripts/truenas-file-live.sh' || fail "the TrueNAS install step must run scripts/truenas-file-live.sh"
 
   guide_step="$(printf '%s\n' "$install" | awk '/^      - name: Install with the guide'\''s pasted command/ {on=1; next} on && /^      - / {exit} on {print}')"
   [ -n "$guide_step" ] || fail "install-test.yml lacks the built-guide-command install step"
