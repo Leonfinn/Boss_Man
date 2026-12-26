@@ -80,7 +80,7 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     const hist = within(row).getByTestId("rm-history");
     expect(hist.textContent).toContain(`Date set ${s("2026-11-23")} (estimated); first target date ${s("2026-11-30")}.`);
     expect(hist.textContent).toContain(`${s("2026-11-29")}: moved from ${s("2026-11-30")} to ${s("2026-12-14")} by Owner — Needs a real install (estimated).`);
-    expect(hist.textContent).toContain(`Scope when its date was set (${s("2026-11-23")}): 3 tickets, 9 points (estimated).`);
+    expect(hist.textContent).toContain(`Tickets and points when its date was set (${s("2026-11-23")}): 3 tickets, 9 points (estimated).`);
 
     // Done milestones carry their history too, inside the folded Done group.
     const group = screen.getByText(/^Done \(1/).closest("details")!;

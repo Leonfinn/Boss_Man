@@ -262,7 +262,7 @@ export function historyLines(m: RoadmapMilestone): string[] {
     );
   }
   if (h.doneAt) lines.push(`Marked done ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}.`);
-  if (h.scope) lines.push(`Scope when its date was set (${shortDay(h.scope.at)}): ${countOf(h.scope.ticketCount, "ticket", "tickets")}, ${countOf(h.scope.points, "point", "points")}${estimated(h.scope.estimated)}.`);
+  if (h.scope) lines.push(`Tickets and points when its date was set (${shortDay(h.scope.at)}): ${countOf(h.scope.ticketCount, "ticket", "tickets")}, ${countOf(h.scope.points, "point", "points")}${estimated(h.scope.estimated)}.`);
   return lines;
 }
 
