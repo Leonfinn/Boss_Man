@@ -112,23 +112,30 @@ describe("agent_setup: every agent reads a colleague's setup and latest runs", (
     expect((await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy", runs: 11 } })).isError).toBe(true);
   });
 
-  it("names the company's own agents only", async () => {
+  it("names the company's own agents only, and no other company's thinking level", async () => {
     const other = ((await ctx.req("/api/companies", { name: "Other Co" })).json() as { company: { id: string } }).company.id;
     const outsider = (await ctx.req(`/api/companies/${other}/agents`, { name: "Outsider" })).json() as { id: string };
+    await ctx.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, outsider.id));
     const c = await ctx.mcp(ctx.dev.id);
     const r = await c.callTool({ name: "agent_setup", arguments: { agent: "Outsider" } });
     expect(r.isError).toBe(true);
     expect(textOf(r)).toMatch(/No live agent called Outsider/);
-    expect(JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: {} }))).map((a: { name: string }) => a.name)).not.toContain("Outsider");
+    const mine = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: {} }))) as AgentSetup[];
+    expect(mine.map((a) => a.name)).not.toContain("Outsider");
+    expect(JSON.stringify(mine)).not.toContain("Outsider");
     // And the other company's agent doesn't see Freddy.
     const theirs = await ctx.mcp(outsider.id, other);
     expect((await theirs.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } })).isError).toBe(true);
+    const theirsAll = JSON.parse(textOf(await theirs.callTool({ name: "agent_setup", arguments: {} }))) as AgentSetup[];
+    expect(theirsAll.find((a) => a.name === "Outsider")).toMatchObject({ thinking: "max" });
+    expect(theirsAll.map((a) => a.name)).not.toEqual(expect.arrayContaining(["Freddy - Reviewer", "Developer"]));
+    expect(JSON.stringify(theirsAll)).not.toContain("Freddy");
   });
 
   it("shows the thinking level, default when none is set, and for one agent when it was last changed and by whom (BOS-4871)", async () => {
     const c = await ctx.mcp(ctx.dev.id);
     const before = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
-    expect(before).toMatchObject({ thinking: "default", thinkingChangedAt: null, thinkingChangedBy: null });
+    expect(before).toMatchObject({ thinking: "default", thinkingChanged: "no change recorded" });
 
     await ctx.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, ctx.freddy.id));
     await ctx.db.insert(agentChanges).values([
@@ -136,17 +143,17 @@ describe("agent_setup: every agent reads a colleague's setup and latest runs", (
       { companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: ctx.dev.id, field: "thinking", before: "high", after: "max", createdAt: new Date("2026-12-21T11:30:00Z") },
     ]);
     const after = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
-    expect(after).toMatchObject({ thinking: "max", thinkingChangedAt: "2026-12-21T11:30:00.000Z", thinkingChangedBy: "Developer" });
+    expect(after).toMatchObject({ thinking: "max", thinkingChanged: { at: "2026-12-21T11:30:00.000Z", by: "Developer" } });
 
     // An owner's change is named as the owner.
     await ctx.db.insert(agentChanges).values({ companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: null, field: "thinking", before: "max", after: "max", createdAt: new Date("2026-12-22T09:00:00Z") });
     const owner = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
-    expect(owner).toMatchObject({ thinkingChangedAt: "2026-12-22T09:00:00.000Z", thinkingChangedBy: "owner" });
+    expect(owner).toMatchObject({ thinkingChanged: { at: "2026-12-22T09:00:00.000Z", by: "owner" } });
 
     // Listing everyone carries the level but not the history.
     const all = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: {} }))) as AgentSetup[];
-    expect(all.find((a) => a.name === "Freddy - Reviewer")).toMatchObject({ thinking: "max", thinkingChangedAt: null, thinkingChangedBy: null });
-    expect(all.find((a) => a.name === "Developer")).toMatchObject({ thinking: "default", thinkingChangedAt: null, thinkingChangedBy: null });
+    expect(all.find((a) => a.name === "Freddy - Reviewer")).toMatchObject({ thinking: "max", thinkingChanged: null });
+    expect(all.find((a) => a.name === "Developer")).toMatchObject({ thinking: "default", thinkingChanged: null });
   });
 
   it("states in the tool text that the level is the set level and a model that doesn't offer it uses the model's default (BOS-4871)", async () => {
@@ -211,7 +218,7 @@ describe("the record check knows what an agent runs on and which account paid fo
 describe("the ask rows (pure)", () => {
   const freddy: AgentSetup = {
     name: "Freddy - Reviewer", role: "worker", harness: "opencode", harnessLabel: "OpenCode", provider: "ollama", providerLabel: "Ollama", model: "ollama-cloud/glm-5.4",
-    thinking: "default", thinkingChangedAt: null, thinkingChangedBy: null,
+    thinking: "default", thinkingChanged: null,
     paidFrom: { name: "Ollama account", kind: "subscription" },
     runs: [{ startedAt: "2026-12-06T23:16:00.000Z", endedAt: "2026-12-06T23:26:00.000Z", outcome: "end_turn", model: "ollama-cloud/glm-5.4", bookedTo: "OpenRouter", inputTokens: 118_432, outputTokens: 6_017, cachedReadTokens: 0, cachedWriteTokens: 0 }],
   };

@@ -38,10 +38,8 @@ export type AgentSetup = {
   model: string;
   /** The thinking level the agent is set to ("default" when none is set). If the model doesn't offer it, the run uses the model's default. */
   thinking: string;
-  /** When the level was last changed (ISO time), from the saved history; null when it has never been changed or when no single agent was asked for. */
-  thinkingChangedAt: string | null;
-  /** Who last changed the level: the agent's name, or "owner"; null when it has never been changed or when no single agent was asked for. */
-  thinkingChangedBy: string | null;
+  /** For one named agent: when the level was last changed (ISO time) and by whom ("owner" or the agent's name), from the saved history; "no change recorded" when it has no such history; null when several agents are listed. */
+  thinkingChanged: { at: string; by: string } | "no change recorded" | null;
   /** The funding source the agent is paid from now: its name and kind, nothing else of it. */
   paidFrom: { name: string; kind: string } | null;
   /** Newest first. */
@@ -92,8 +90,7 @@ export async function agentSetups(db: Db, companyId: string, opts: { only?: stri
       providerLabel: r.provider ? providerLabel(r.provider) : null,
       model: r.model || "default", // an agent with no model of its own runs its harness's default, as the Agents page says
       thinking: r.thinking || "default",
-      thinkingChangedAt: lastThinking ? lastThinking.at.toISOString() : null,
-      thinkingChangedBy: lastThinking ? (lastThinking.by ?? "owner") : null,
+      thinkingChanged: !want ? null : lastThinking ? { at: lastThinking.at.toISOString(), by: lastThinking.by ?? "owner" } : "no change recorded",
       paidFrom: r.sourceName && r.sourceKind ? { name: r.sourceName, kind: r.sourceKind } : null,
       runs: latest.map((x) => ({
         startedAt: x.startedAt.toISOString(),

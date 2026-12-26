@@ -345,6 +345,16 @@ describe("the CEO builds the team (R62)", () => {
     await c.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, c.worker.id));
     const after = await options({ agent: "Engineer" });
     expect(after.current[0]).toMatchObject({ name: "Engineer", thinking: "max" });
+    // A CEO sees only their own company's agents and their thinking levels.
+    const beta = (await c.req("POST", "/api/companies", { name: "Beta Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const betaWorker = (await c.req("POST", `/api/companies/${beta.company.id}/agents`, { name: "Beta Engineer" })).json() as { id: string };
+    await c.db.update(agents).set({ thinking: "high" }).where(eq(agents.id, betaWorker.id));
+    expect((after.current as Array<{ name: string }>).map((a) => a.name)).not.toContain("Beta Engineer");
+    const betaClient = await c.mcpFor(beta.company.id, beta.ceo.id);
+    const betaOptions = JSON.parse(textOf(await betaClient.callTool({ name: "model_options", arguments: {} })));
+    expect(betaOptions.current.map((a: { name: string }) => a.name)).not.toContain("Engineer");
+    expect(betaOptions.current.find((a: { name: string }) => a.name === "Beta Engineer")).toMatchObject({ thinking: "high" });
+    await betaClient.close();
     expect(textOf(await client.callTool({ name: "model_options", arguments: { agent: "Engineer" } }))).toMatch(/this is the level that is set/i);
     const desc = (await client.listTools()).tools.find((t) => t.name === "model_options")!.description;
     expect(desc).toMatch(/this is the level that is set/i);
