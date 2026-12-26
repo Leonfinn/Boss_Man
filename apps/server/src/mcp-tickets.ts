@@ -55,6 +55,7 @@ import { SIGNED_OFF_HEAD_REFUSAL, signedOffHeadOutsideReview } from "./services/
 import { SETUP_CARD_RAISED, staleVersionMessage, startRefusal, WorkError } from "./services/work.js";
 import { criteriaWarning, delegateTarget, findProject, fail, FINISHED_STAYS_IN_REVIEW, FIXES_LIVE_HELP, FIXES_MERGE_CHECK_HELP, managerIn, planningIn, REF, stagingTexts, stagingWarning, STATES, waitsOnAdvice, text, thinTicketWarning, treeRefusal, unbackedPromise, unbackedPromiseStateNoteHeld, unlinkedOrderWarning, type Scope } from "./mcp-common.js";
 import type { McpHooks, Services } from "./mcp.js";
+import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import { CHAT_REASON } from "./services/chat.js";
 import { describeWait, resolveWaitFor, WAIT_EVENTS, WAIT_STATES } from "./services/event-waits.js";
 
@@ -172,7 +173,7 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       inputSchema: { ticketId: z.string().uuid(), risk: z.enum(RISK_TIERS), reason: z.string().min(1).max(240) },
     },
     async ({ ticketId, risk, reason }) => {
-      if (!(await isManager())) return fail("Only your company's CEO or a manager can rate a ticket's risk.");
+      if (!(await isManager())) return fail(TOOL_AUDIENCE.set_ticket_risk!.refusal);
       const [t] = await db.select({ risk: tickets.risk }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
       if (!t) return fail("No ticket with that ID in your company.");
       if (t.risk && RISK_TIERS.indexOf(risk) < RISK_TIERS.indexOf(t.risk)) return fail(`Nothing changed: it is already rated ${t.risk}, and only the owner can lower a rating. Keep ${t.risk} or raise it.`);
@@ -1012,6 +1013,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (state === "review" && !sameState) {
         const stray = await review.unsyncedReason(ticketId, scope.companyId).catch(() => null);
         if (stray) return fail(`Not moved to review: the ticket's copy holds commits the ticket's branch doesn't have, so a review would approve them and the merge would bring in nothing. ${stray}. Put the work on the ticket's branch, commit, then move the ticket to review again.`);
+      }
+      // BOS-4619: uncommitted files are not on the branch, so a review would read code the check never tested and the
+      // merge would send it back. No-code tickets skip this; Boss Man's own moves and the owner's hand moves use moveTicket directly.
+      if (state === "review" && !sameState && !withCriteria.noCode) {
+        const dirty = await review.uncommittedRefusal(ticketId, scope.companyId).catch(() => null);
+        if (dirty) return fail(dirty);
       }
       // BOS-1664: a branch that changes CI or image files needs GitHub's own jobs green (or marked not applicable) first.
       if (state === "review" && !sameState && checkRequests) {
