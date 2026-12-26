@@ -77,7 +77,8 @@ Release step: adding to this file is part of every release (Release Manager, on 
    scripts/release-candidate.sh newest on an up-to-date main. It prints the newest commit that can be released now (a green
    push CI run, every image published for both architectures, workflow files equal to main's), or the reason each of the
    newest commits fails; record that commit's sha, or when it prints none, fix the reason it names (no green CI run, an
-   image missing, or workflow files that differ) before recording anything. A branch that moves this line to a commit
+   image missing, or workflow files that differ) before recording anything. Since BOS-4846 a green run that skipped a test
+   job counts only when that job passed the last time it really ran on main; the reason names the job and the commit. A branch that moves this line to a commit
    these three rules turn down is refused before it can merge, so a wrong line is caught where it is written. Write the
    line and the image labels (step 8) in one change, on the same commit: scripts/docs-record-gate.sh record --label
    0.1.0-beta.N <sha> writes the line (replacing the old one, never adding a second), refuses a commit Release cannot
