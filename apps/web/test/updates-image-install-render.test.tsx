@@ -49,7 +49,7 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 
 const available = { version: "202611291200", url: "https://example.com/releases/tag/v202611291200", summary: "Faster checks and a clearer board.", publishedAt: "2026-11-29T12:00:00.000Z", prerelease: false };
 const finishedText =
-  'Updated to 202611291200. The 15-minute watch is over, and there is no switch back in the app. The previous version is kept stopped until the next update removes it. Returning to it means restoring a backup, which loses everything recorded since: see "Going back after an update" in "35 — Install from ready-made images".';
+  'Updated to 202611291200. The 15-minute watch is over, and there is no switch back in the app. The previous version is kept stopped until the next update removes it. Returning to it means restoring a backup, which loses everything recorded since: see "Go back to an earlier version" in "Updating and backups".';
 const failedText = "The database backup failed, so nothing was changed. Check the disk has free space, then try again.";
 
 // The live states this ticket names: nothing new, a newer release on offer, the 15-minute watch, a failed update, and a finished

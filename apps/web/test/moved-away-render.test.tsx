@@ -169,8 +169,9 @@ describe.skipIf(!browser)("Settings → Server: one copy stopped after a finishe
   const readNote = () => {
     const dl = document.querySelector('[data-testid="server-role"]') as HTMLElement;
     const note = document.querySelector('[data-testid="copy-down-note"]') as HTMLElement;
+    const link = note.querySelector("a") as HTMLAnchorElement | null;
     const r = (e: Element) => e.getBoundingClientRect();
-    return { text: dl.innerText, note: note.innerText, noteInside: r(note).right <= r(dl).right + 0.5 && r(note).height > 0, pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+    return { text: dl.innerText, note: note.innerText, linkHref: link?.getAttribute("href") ?? null, noteInside: r(note).right <= r(dl).right + 0.5 && r(note).height > 0, pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
   };
   const afterUpdate = page(
     renderToStaticMarkup(
@@ -195,7 +196,7 @@ describe.skipIf(!browser)("Settings → Server: one copy stopped after a finishe
     { name: "brave-1667", viewport: { width: 1667, height: 724 } },
     { name: "phone-380", viewport: { width: 380, height: 844 } },
   ]) {
-    it(`${dev.name}: the note agrees with the finished message and the images guide, inside the box`, async () => {
+    it(`${dev.name}: the note agrees with the finished message and the public guide, inside the box`, async () => {
       const p = await browser!.newPage({ viewport: dev.viewport, deviceScaleFactor: 2 });
       try {
         await p.setContent(afterUpdate, { waitUntil: "load" });
@@ -204,7 +205,10 @@ describe.skipIf(!browser)("Settings → Server: one copy stopped after a finishe
         expect(got.note).toContain("previous version is stopped on purpose and replaced at the next update");
         expect(got.note).toContain("15-minute watch");
         expect(got.note).toContain("no switch back in the app");
-        expect(got.note).toContain("The install guide you followed says how to return to an earlier version");
+        expect(got.note).toContain("To return to an earlier version, see Go back to an earlier version");
+        expect(got.note).toContain("in Updating and backups.");
+        expect(got.linkHref).toMatch(/\/guides\/updates-and-backups#go-back-to-an-earlier-version$/);
+        expect(got.note).not.toContain("install guide you followed");
         expect(got.note).not.toContain("nothing to switch back to");
         expect(got.note).not.toContain("ready to go back to");
         expect(got.noteInside).toBe(true);

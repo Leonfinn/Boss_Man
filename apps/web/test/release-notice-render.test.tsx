@@ -102,7 +102,7 @@ const idleEndOfRelease: Active = {
       error: null,
       report: {
         level: "problem",
-        text: 'Updated to 0.9.0-beta.4. The 15-minute watch is over, and there is no switch back in the app. The previous version is kept stopped until the next update removes it. Returning to it means restoring a backup, which loses everything recorded since: see "Going back after an update" in "35 — Install from ready-made images". Runner add-ons are on, but the runner image with them could not be prepared, so the runners use the plain image without the browser tools. The updater itself was updated to 0.9.0-beta.4.',
+        text: 'Updated to 0.9.0-beta.4. The 15-minute watch is over, and there is no switch back in the app. The previous version is kept stopped until the next update removes it. Returning to it means restoring a backup, which loses everything recorded since: see "Go back to an earlier version" in "Updating and backups". Runner add-ons are on, but the runner image with them could not be prepared, so the runners use the plain image without the browser tools. The updater itself was updated to 0.9.0-beta.4.',
         acknowledged: false,
       },
     },

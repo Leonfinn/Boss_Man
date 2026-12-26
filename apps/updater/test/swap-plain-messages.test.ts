@@ -76,7 +76,7 @@ describe("the message after the 15-minute watch (BOS-4811)", () => {
       expect(text).toContain("15-minute watch");
       expect(text).toMatch(/there is no switch back in the app/i);
       expect(text).toContain("restoring a backup, which loses everything recorded since");
-      expect(text).toContain('see "Going back after an update" in "35 — Install from ready-made images"');
+      expect(text).toContain('see "Go back to an earlier version" in "Updating and backups"');
     });
   }
 

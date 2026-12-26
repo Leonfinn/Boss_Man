@@ -275,12 +275,12 @@ async function removeOrStopNew(d: SwapDeps, idle: Colour, restore: boolean) {
 /**
  * BOS-4811: the words after the 15-minute watch ends. The updater only switches back by itself during that watch; once it is over
  * the old copy is kept stopped for the next update to replace, and there is no switch back in the app. Returning to it means
- * restoring a backup, which loses everything recorded since (see the images guide).
+ * restoring a backup, which loses everything recorded since (see the website guide, "Go back to an earlier version").
  */
 export const updatedMessage = (version: string, stopped = true) =>
   stopped
-    ? `Updated to ${version}. The 15-minute watch is over, and there is no switch back in the app. The previous version is kept stopped until the next update removes it. Returning to it means restoring a backup, which loses everything recorded since: see "Going back after an update" in "35 — Install from ready-made images".`
-    : `Updated to ${version}. The 15-minute watch is over, and there is no switch back in the app. The previous version could not be stopped; it no longer serves and the next update will remove it. Returning to it means restoring a backup, which loses everything recorded since: see "Going back after an update" in "35 — Install from ready-made images".`;
+    ? `Updated to ${version}. The 15-minute watch is over, and there is no switch back in the app. The previous version is kept stopped until the next update removes it. Returning to it means restoring a backup, which loses everything recorded since: see "Go back to an earlier version" in "Updating and backups".`
+    : `Updated to ${version}. The 15-minute watch is over, and there is no switch back in the app. The previous version could not be stopped; it no longer serves and the next update will remove it. Returning to it means restoring a backup, which loses everything recorded since: see "Go back to an earlier version" in "Updating and backups".`;
 
 /** Step 6 to 8 after the alias moved: soak, switch back by itself on a sustained failure, then stop the old colour. */
 export async function soakAndFinish(d: SwapDeps, live: Colour, idle: Colour, commit: string, version: string): Promise<"done" | "rolled-back"> {

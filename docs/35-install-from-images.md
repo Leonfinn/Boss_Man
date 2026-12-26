@@ -228,12 +228,26 @@ You do not run `docker compose pull` or `up -d` for a release any more, and you 
 
 **Going back after an update.** For 15 minutes after the switch, the updater watches the new version. If it stops answering for about a minute, the updater switches back to the previous version by itself. After those 15 minutes there is no switch back in the app: the previous version stays on the machine, stopped, until the next update removes it.
 
-To return to an earlier version after that, restore a backup into a fresh install of that version. **You lose everything Boss Man recorded after that backup.**
+To return to an earlier version after that, restore a backup into a fresh install of that version. **You lose everything Boss Man recorded after that backup. The backup holds the database only. Agents' working files and any work not yet merged or pushed to your git host are not in it, whatever their age, so merge or push what you want to keep first. Clearing this machine deletes them for good; using a new machine keeps the old copy until you are happy.**
 
 1. Copy the two key volumes and the database backups off the machine, as "Daily database backup, copy-off and restore" below shows. Do this first: "Start again from nothing" deletes the backups too.
-2. Use a new machine, or clear this one with "Start again from nothing".
-3. Follow section 1 by hand, not the one command, which would start Boss Man before the restore. In place of the line that starts `V=$(curl`, type `V=` and the earlier release's tag, for example `V=v0.1.0-beta.6`. Then do section 2, and section 3, step 2 if you need it.
-4. Follow "Restore onto a fresh install" below. At its step 4, load the `bossman-` file made just before the update (its name holds the date and time in UTC), not the newest `daily-` file. The updater keeps the last 3.
+2. If you are using a new machine, stop the old install before starting the new one, so only one Boss Man is live. Stop the updater first, because its watch starts a stopped server again, then the launcher, then everything else with the install label. `docker compose down` is not enough: Compose does not own the server or the launcher. These commands use the default project name `boss-man`; if you set `COMPOSE_PROJECT_NAME`, use your name in place of `boss-man`. **Not yet confirmed on a real Docker host.**
+
+   ```
+   docker stop boss-man-updater
+   ```
+
+   ```
+   docker stop boss-man-launcher
+   ```
+
+   ```
+   docker ps -q --filter label=com.bossman.install=boss-man | xargs -r docker stop -t 60
+   ```
+
+3. Use the new machine, or clear this one with "Start again from nothing".
+4. Follow section 1 by hand, not the one command, which would start Boss Man before the restore. In place of the line that starts `V=$(curl`, type `V=` and the earlier release's tag, for example `V=v0.1.0-beta.6`. Then do section 2, and section 3, step 2 if you need it.
+5. Follow "Restore onto a fresh install" below. At its step 4, load the `bossman-` file made just before the update (its name holds the date and time in UTC), not the newest `daily-` file. The updater keeps the last 3.
 
 The restore steps were confirmed on a Debian 12 machine with Docker 29.1.2 (x86) on 20 December 2026, with a 0.1.0-beta.5 backup restored into the newer 0.1.0-beta.6. Going back to an older release this way is not yet confirmed.
 
