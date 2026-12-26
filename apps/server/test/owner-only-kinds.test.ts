@@ -92,7 +92,7 @@ const OWNER_BY_TIER: Record<string, Reason | "per card"> = {
 const TEAM = ["stale_blocker", "stalled_run", "review_loop", "review_stall", "check_stuck", "hung_run", "hung_drain_command"];
 
 /** A place is named `file function-or-key`, so one that is swapped for another in the same file is seen. */
-type Listed = Array<[site: string, reason: Reason | null]>;
+type Listed = Array<[site: string, reason: Reason | null | "per card" | "not a card"]>;
 
 /**
  * Cards written straight into the table that can land on the owner's tier and whose type above doesn't already
@@ -105,6 +105,10 @@ const DIRECT_INSERTS: Listed = [
   ["services/decisions.ts advise", null],
   // "Your answer couldn't reach the runner".
   ["services/decisions.ts answer", null],
+  // An agent's own question: it goes to the CEO unless its mark or steps (above) make it the owner's.
+  ["services/decisions.ts raise", "per card"],
+  // `store.insert(entry)` writes the permission log; what it writes to can't be read from the call.
+  ["services/permission-log.ts decision", "not a card"],
   ...Array<Listed[number]>(5).fill(["services/disk.ts onReport", "host step"]),
   // The repeated-failure and review-loop fallbacks (null) and the account-limit one: used only with no alert ladder.
   ["services/loop-guards.ts failure", "secret"],
@@ -388,18 +392,63 @@ function cardTypes(): string[] {
   return [...new Set([...unionTypes(), ...written])].sort();
 }
 
-/** Inserts into `decisions` that don't name the CEO's tier and aren't a type whose reason is listed above. */
+/** What each name a file imports from db/schema stands for, so an alias of `decisions` is still that table. */
+const imported = new Map(
+  nodes
+    .filter((s) => s.node.type === "ImportSpecifier" && /db\/schema(\.js)?$/.test(s.up[0]!.source.value))
+    .map((s) => [`${s.rel} ${s.node.local.name}`, s.node.imported.name as string]),
+);
+
+/** Every value an object expression may give a key. undefined: it may be absent; null: it can't be read. */
+function possible(expression: Node, name: string): Array<Node | null | undefined> {
+  const e = unwrap(expression);
+  if (e.type === "ConditionalExpression") return [...possible(e.consequent, name), ...possible(e.alternate, name)];
+  if (e.type === "LogicalExpression" && e.operator === "&&") return [undefined, ...possible(e.right, name)];
+  if (e.type !== "ObjectExpression") return [null];
+  let found: Array<Node | null | undefined> = [undefined];
+  for (const p of e.properties) {
+    // Kept without repeats: a long row of optional spreads would otherwise double the list each time.
+    if (p.type === "SpreadElement") found = [...new Set(possible(p.argument, name).flatMap((v) => (v === undefined ? found : [v])))];
+    else if (p.computed) found = [null];
+    else if (keyOf(p) === name) found = [p.value];
+  }
+  return found;
+}
+
+/** The strings a row can hold, one entry per possible value; null when any is absent or can't be read. */
+function strings(expressions: Array<Node | null | undefined>): string[] | null {
+  const read = expressions.map((e) => (e ? values(e) : null));
+  return read.every((r) => r?.length) ? read.flatMap((r) => r!) : null;
+}
+
+/** True only when the row's own text shows it isn't an owner card that still needs listing. */
+function needsNoListing(row: Node): boolean {
+  const tiers = strings(possible(row, "tier"));
+  if (tiers && !tiers.includes("owner")) return true;
+  const types = strings(possible(row, "context").flatMap((c) => (c ? possible(c, "type") : [c])));
+  return !!types && types.every((t) => t !== "question" && (t in ALWAYS_OWNER || t in OWNER_BY_TIER));
+}
+
+/** The rows `.values(...)` is given: one object, an array of them, or what a `.map` callback returns. */
+function rowsOf(written: Node): Node[] {
+  if (written.type === "ArrayExpression") return written.elements;
+  const callback = written.type === "CallExpression" && written.callee.property?.name === "map" ? written.arguments[0] : undefined;
+  return [callback?.type === "ArrowFunctionExpression" ? callback.body : written];
+}
+
+/**
+ * Every insert that could put a card on the owner's tier: read from the insert's own `.values(...)`, and listed
+ * whenever that, or the table it writes to, can't be read.
+ */
 function directInserts(): string[] {
-  const found: string[] = [];
-  for (const { rel, raw, node, up } of nodes) {
-    if (node.type !== "CallExpression" || node.callee.property?.name !== "insert" || node.arguments[0]?.name !== "decisions") continue;
-    const rest = code(raw.slice(node.end - "insert(decisions)".length, node.end + 6000));
-    const end = rest.search(/\.onConflict|\.returning\(|\n\s*\);?\n/);
-    const body = end > 0 ? rest.slice(0, end) : rest;
-    // An agent's own card (routeAgentCard) and the alert ladder name "ceo" here; both are covered above.
-    if (/\btier:\s*"ceo"/.test(body)) continue;
-    const type = /context:\s*\{\s*type:\s*"([a-z_]+)"/.exec(body)?.[1];
-    if (type && type !== "question" && (type in ALWAYS_OWNER || type in OWNER_BY_TIER)) continue;
+  const found = sources.filter((s) => /insert\s+into\s+"?decisions\b/i.test(s.text)).map((s) => `${s.rel} (raw SQL)`);
+  for (const { rel, node, up } of nodes) {
+    if (node.type !== "CallExpression" || node.callee.property?.name !== "insert") continue;
+    const table = imported.get(`${rel} ${node.arguments[0]?.name}`);
+    if (table && table !== "decisions") continue;
+    const [member, call] = up;
+    const written = table && member!.property?.name === "values" && call!.type === "CallExpression" ? call!.arguments[0] : undefined;
+    if (written && rowsOf(written).every(needsNoListing)) continue;
     found.push(`${rel} ${nameOf(up)}`);
   }
   return found;
