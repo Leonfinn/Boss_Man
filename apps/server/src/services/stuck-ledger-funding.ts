@@ -424,6 +424,12 @@ export async function fundingFigureMismatch(
       accounts = [...accounts.filter((g) => !joins.includes(g)), [...joins.flat(), one]];
       continue;
     }
+    // A Synthetic source with no single key to read is never asked about (BOS-4715), so its missing reading is not a mismatch.
+    const asked = s.provider === "synthetic" && deps.reading ? await deps.reading(s.id, at) : null;
+    if (asked && !asked.ok && asked.account === undefined) {
+      await unread(s.id, asked.why);
+      continue;
+    }
     const v = await fundingFigureVerdict(db, s.id, at);
     if (!v) continue;
     if (v.verdict === "unread") {

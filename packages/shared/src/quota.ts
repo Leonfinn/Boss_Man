@@ -276,9 +276,10 @@ export const agyWindowKey = (w: { group: string; window: string }) => `${w.group
  * The secret each provider's usage probe reads (BOS-3337): the env name the connect step grants, so the
  * probe finds the same key the runs use. Only providers with a read-only usage endpoint a plain key may
  * read are here; every other provider gets no figure rather than a guessed one. Ollama's serves both the
- * card's balance (BOS-4260) and the daily readback of a complete day (BOS-3545).
+ * card's balance (BOS-4260) and the daily readback of a complete day (BOS-3545). Synthetic's is its quota, which the
+ * hold on new runs also reads (BOS-4715).
  */
-export const PROVIDER_USAGE_ENV: Partial<Record<string, string>> = { openrouter: "OPENROUTER_API_KEY", ollama: "OLLAMA_API_KEY" };
+export const PROVIDER_USAGE_ENV: Partial<Record<string, string>> = { openrouter: "OPENROUTER_API_KEY", ollama: "OLLAMA_API_KEY", synthetic: "SYNTHETIC_API_KEY" };
 
 /**
  * The providers whose read-only figure is this cycle's own spend and balance, not all-time usage (BOS-4260): Ollama

@@ -260,6 +260,8 @@ Synthetic (synthetic.new) is an OpenCode provider.
 1. Add its key under **Settings > Secrets > Add** as **Synthetic API key**. It reaches agents as `SYNTHETIC_API_KEY`, and OpenCode lists the models as `synthetic/<model>` (for example `synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017`).
 2. Under **Settings > Funding**, add a source with kind **Subscription (setup-token)** and provider **Synthetic** for a standard plan.
 
+Boss Man reads the plan with the key picked on the source (**Synthetic account key**). With none picked, it uses the key of the company whose runs used the source in the last 7 days, or, before the first run, the company whose agents are set to pay from it. It never reads one company's source with another company's key. If the companies using a source have different keys, or one of them has none, Boss Man can't tell whose plan it is: the card says so, and the hold and usage warnings are off until you pick a key there (**Edit** beside the source).
+
 The Funding page then shows **Weekly credits**: the percentage of this week's credits used and left, and how use has moved within the current period. Credits come back 2% at a time. If Synthetic reports no weekly credits for the account, the page shows its request window instead (requests used of the limit, and when it renews), labelled as such, because the weekly plan often doesn't spend it. Synthetic doesn't report the top-up credit balance, so the page can't show it; see it at synthetic.new.
 
 - Boss Man checks the plan at most every 5 minutes, and again right after a run on an agent paid from Synthetic ends. The page shows the stored reading. If Synthetic can't be reached, the card keeps the last good reading and says how old it is. Readings are kept for 30 days.

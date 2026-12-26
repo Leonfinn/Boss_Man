@@ -1807,6 +1807,13 @@
       "when": 1798216319164,
       "tag": "0276_funding_readbacks",
       "breakpoints": true
+    },
+    {
+      "idx": 277,
+      "version": "7",
+      "when": 1798284094170,
+      "tag": "0277_provider_quota_reading_key",
+      "breakpoints": true
     }
   ]
 }
