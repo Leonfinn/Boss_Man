@@ -71,6 +71,7 @@ export const READBACK_RULES: Record<ReadbackKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 60,
     source: "table",
+    closesWhen: "the ticket's assignee has run on the ticket or replied on it with the reading, or the ticket has left the state it was waiting in",
     async met(db, row) {
       const [t] = await db.select({ systemState: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, row.subject));
       if (!t) return "the ticket is gone";
@@ -110,6 +111,7 @@ export const READBACK_RULES: Record<ReadbackKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 60,
     source: "adapter",
+    closesWhen: "the pile is no longer that much higher than it was a week before",
     // An event, not a wait: there is nothing to "meet", so the rule never holds a card open (the raise is the whole point).
     met: async () => "a pile trend is a reading, not a wait to end",
     // Design 4G: the CEO is the fixer for pile size (a pile is re-measured and decisions are the CEO's).
@@ -129,6 +131,7 @@ export const READBACK_RULES: Record<ReadbackKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 60,
     source: "table",
+    closesWhen: "the feature is marked Released",
     async met(db, row) {
       const featureId = (row.subjectRef as FeatureRef).featureId;
       if (!featureId) return "no feature is named";

@@ -54,6 +54,28 @@ describe("the ledger on a real database", () => {
     }
   });
 
+  // BOS-3677: the fixer's wake used to tell every kind "this run already closes the fault", untrue for a review with no verdict.
+  it("every kind says what closes it, and the fixer's wake quotes those words", async () => {
+    for (const kind of EXPECT_KINDS) {
+      const words = EXPECT_RULES[kind].closesWhen;
+      expect(words.trim().length, kind).toBeGreaterThan(10);
+      expect(words, kind).not.toMatch(/\.$|\bseat\b|merge (line|train)/i);
+      const [ticket] = await t.db.insert(tickets).values({ companyId: t.companyId, projectId: t.projectId, title: `Stuck: ${kind}`, systemState: "in_progress", assigneeAgentId: t.dev.id }).returning();
+      const card = await t.built.ledger.raiseFault({ companyId: t.companyId, kind, key: `words:${kind}`, ticketId: ticket!.id, evidence: `Evidence for ${kind}.`, fixerAgentId: t.dev.id, blocksOwner: false, clearWhen: [] });
+      const [d] = await t.db.select().from(decisions).where(eq(decisions.id, card!.id));
+      const { ladder } = d!.context as { ladder: { rung: string; delivery?: { wakeId: string } } };
+      expect(ladder.rung, kind).toBe("fixer");
+      const [wake] = await t.db.select().from(wakes).where(eq(wakes.id, ladder.delivery!.wakeId));
+      expect(wake!.note, kind).toContain(`It closes by itself when ${words}.`);
+      expect(wake!.note, kind).toContain("If your run ends with the fault still open and no plan filed, it goes to");
+      expect(wake!.note, kind).not.toMatch(/already closes the fault/);
+    }
+    // The next test counts fault cards and wakes from zero.
+    await t.db.delete(decisions);
+    await t.db.delete(wakes);
+    await t.db.delete(tickets);
+  });
+
   // Criteria 5 and 7: a healthy day gives 0 fault wakes and 0 fault cards, and the tallies show the checks ran. Six blockers
   // merge through the day and each dependent starts within 10 minutes; one wrap-up wait ends before its expected end. The
   // pass runs every 10 minutes (144 passes), not every minute as on the server, to keep the file cheap on GitHub: every

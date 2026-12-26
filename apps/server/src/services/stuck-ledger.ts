@@ -16,7 +16,7 @@
 import { and, desc, eq, gte, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import { actsNext, isInfiniteModel, parkedOnPurpose, ticketRef, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, agents, companies, decisions, detectorTallies, expectations, reviewHoldWaits, runs, ticketDependencies, tickets, wakes } from "../db/schema.js";
+import { activity, agents, companies, decisions, detectorTallies, expectations, reviewHoldWaits, runnerEvents, runs, ticketDependencies, ticketMessages, tickets, wakes } from "../db/schema.js";
 import { mergeContext } from "./decision-context.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { agentWipHold } from "./agent-wip.js";
@@ -135,6 +135,11 @@ export type ExpectRule = {
   source: "table" | "adapter";
   /** How the card closes by itself: the shape alert-clearing.ts checks. */
   clearWhen: (row: ExpectRow) => ClearWhen;
+  /**
+   * BOS-3677: the same closer in plain words, quoted in the fixer's wake after "It closes by itself when". It must match what
+   * `met` and `clearWhen` check: say a run closes the fault only where one does.
+   */
+  closesWhen: string;
 };
 
 type BlockerRef = { blockerTicketId: string; event: "merged" | "done" };
@@ -164,6 +169,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     dueAfterMin: 30,
     actByMin: 30,
     source: "table",
+    closesWhen: "a run has started on every ticket it names, or a ticket with no run has moved to Review, Watching or Done or waits on something else (Blocked with a waits-on link, or a blocked-until date)",
     async met(db, row, { now }) {
       const ref = row.subjectRef as BlockerRef;
       const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
@@ -294,6 +300,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     dueAfterMin: 0,
     actByMin: 30,
     source: "adapter",
+    closesWhen: "that update wait is over: the update went ahead or was called off",
     async met(_db, row, { waits }) {
       const ref = row.subjectRef as WaitRef;
       return (await waits()).some((w) => w.kind === ref.waitKind && w.since === ref.since) ? null : "that update wait is over";
@@ -316,6 +323,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     dueAfterMin: REGULAR_JOB_START_MIN,
     actByMin: 30,
     source: "table",
+    closesWhen: "a run has started on the job, it has left Ready and In progress, or its schedule is paused",
     async met(db, row, { now }) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
       if (!t) return "the ticket is gone";
@@ -457,6 +465,12 @@ const QUEUED_BEHIND_RUN_MAX_MIN = 120;
 /** Outcomes of a run that never really started (sweeps.ts neverStartedRuns, a launch error). */
 const START_FAILED_OUTCOME = /never started|could not start|failed to start|start failed/i;
 const SUPERSEDED = "replaced by a newer wake for the same ticket";
+/** BOS-3677: outcomes of a run that was cut off, not finished (recovery.ts queues a resume wake for it a moment later). */
+const CUT_OFF_OUTCOME = /^(interrupted|lost|error)/i;
+/** BOS-3677: how long that resume wake has to appear before a cut-off fixer run counts as ended. */
+const RESUME_GRACE_MS = 2 * 60_000;
+/** BOS-3677: how much of the fixer's last reply the card keeps for the CEO. */
+const LAST_REPLY_MAX = 1000;
 /** BOS-3714: past an update wait's own end, the minutes the sweep that ends it has before the wait counts as not ended. */
 export const WAIT_END_GRACE_MS = 5 * 60_000;
 
@@ -553,6 +567,8 @@ export type DetectorFault = { kind: DetectorFaultKind; input: AlertInput; key?: 
 export type LedgerDeps = {
   /** app.ts's ladder itself, passed whole: this file's two .raise calls are the decision writers phone-approve-writers lists. */
   alerts: Pick<ReturnType<typeof alertLadder>, "raise" | "climbNow">;
+  /** BOS-3677: alert-clearing.ts's check on one card: closes it when its cause is gone, and says how many it closed. Absent: only the stored deadlines are read. */
+  closeIfOver?: (card: typeof decisions.$inferSelect) => Promise<number>;
   /** The live update waits, with the landing facts (app.ts currentUpdateWaits). Absent: activeWaits(db) alone. */
   updateWaits?: () => Promise<ActiveWait[]>;
   /** The company that runs Boss Man itself: its CEO and infra engineer own update faults. */
@@ -675,6 +691,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       fixerAgentId: f.fixerAgentId,
       ...(f.about?.length ? { about: f.about } : {}),
       minutes: f.kind in EXPECT_RULES ? EXPECT_RULES[f.kind as ExpectKind].actByMin : DETECTOR_ACT_BY_MIN[f.kind as DetectorKind],
+      ...(f.kind in EXPECT_RULES ? { closesWhen: EXPECT_RULES[f.kind as ExpectKind].closesWhen } : {}),
       clearWhen: [f.clearWhen].flat(),
       context: { fault: { kind: f.kind, key: f.key, ...(f.expectationId ? { expectationId: f.expectationId } : {}) } satisfies FaultContext },
     });
@@ -812,9 +829,75 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
     return raised;
   }
 
+  /** The last thing an agent said in a run: its newest reply on the ticket, or (a run with no ticket reply) its newest message. */
+  async function lastReplyOf(runId: string): Promise<string | null> {
+    const [m] = await db.select({ text: ticketMessages.text }).from(ticketMessages).where(and(eq(ticketMessages.runId, runId), eq(ticketMessages.author, "agent"))).orderBy(desc(ticketMessages.createdAt)).limit(1);
+    if (m?.text.trim()) return m.text.trim();
+    const [e] = await db
+      .select({ text: sql<string | null>`${runnerEvents.payload}->'update'->>'text'` })
+      .from(runnerEvents)
+      .where(and(sql`${runnerEvents.payload}->>'runId' = ${runId}`, eq(runnerEvents.type, "run.update"), sql`${runnerEvents.payload}->'update'->>'kind' = 'agent_message'`, sql`trim(coalesce(${runnerEvents.payload}->'update'->>'text', '')) <> ''`))
+      .orderBy(desc(runnerEvents.seq))
+      .limit(1);
+    return e?.text?.trim() || null;
+  }
+
+  /**
+   * BOS-3677: the fixer's run on a fault ended, the fault is still open and no plan was filed: why the card climbs now, with
+   * the fixer's last reply saved on it (`triedFirst`, which the CEO's wake and the decisions tool show). Null: not (yet) so.
+   * The card's act-by time still covers every case this leaves alone.
+   */
+  async function fixerRunEnded(d: typeof decisions.$inferSelect, ladder: Ladder, w: typeof wakes.$inferSelect, t: Date): Promise<string | null> {
+    if (w.status !== "launched" && w.status !== "steered" && w.status !== "dropped") return null;
+    if (ladder.planBy && ladder.planRung === "fixer") return null;
+    // A note put into a live run counts once the scheduler has marked it read there. One the run never read is queued again as a
+    // new wake (scheduler.ts requeueUnreceivedSteeredWakes), whose run is found below: until then nobody has tried.
+    if (w.status === "steered" && w.statusReason?.startsWith("delivered into run ")) return null;
+    const readBy = w.status === "steered" ? /^read by run ([0-9a-f-]{36})$/i.exec(w.statusReason ?? "")?.[1] : undefined;
+    const named = [w.runId, readBy].filter((x): x is string => !!x);
+    // The newest of the run that got the wake and any run of the same agent on the same ticket since: a resumed or newer run
+    // is still the fixer at work.
+    const since = and(eq(runs.agentId, w.agentId), w.ticketId ? eq(runs.ticketId, w.ticketId) : isNull(runs.ticketId), gte(runs.startedAt, new Date(ladder.delivery!.at)));
+    const [run] = await db
+      .select({ id: runs.id, endedAt: runs.endedAt, outcome: runs.outcome })
+      .from(runs)
+      .where(and(named.length ? or(inArray(runs.id, named), since) : since, sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`))
+      .orderBy(desc(runs.startedAt))
+      .limit(1);
+    if (!run?.endedAt) return null;
+    // The same work goes on in a wake that is already queued: the run cut off is picked up again, or the note is given again.
+    const [next] = await db
+      .select({ id: wakes.id })
+      .from(wakes)
+      .where(and(eq(wakes.agentId, w.agentId), w.ticketId ? eq(wakes.ticketId, w.ticketId) : isNull(wakes.ticketId), inArray(wakes.status, ["queued", "deferred"]), inArray(wakes.reason, ["resume", FAULT_REASON, UPDATE_FAULT_REASON])))
+      .limit(1);
+    if (next) return null;
+    if (CUT_OFF_OUTCOME.test(run.outcome ?? "") && t.getTime() - run.endedAt.getTime() < RESUME_GRACE_MS) return null;
+    // Still the fault it was? A cause the rule itself explains (knownCause) is not one to climb for, and a card whose cause is
+    // gone is closed here, not left to race the closer's own sweep.
+    const rows = await db.select().from(expectations).where(and(eq(expectations.faultId, d.id), isNull(expectations.metAt)));
+    const open: boolean[] = [];
+    for (const stored of rows) {
+      const row: ExpectRow = { ...stored, kind: stored.kind as ExpectKind };
+      const rule = EXPECT_RULES[row.kind];
+      if (!rule || (await rule.met(db, row, ruleCtx(t)))) continue;
+      open.push(!(await rule.knownCause?.(db, row, ruleCtx(t))));
+    }
+    if (open.length && !open.includes(true)) return null;
+    // The closer has the last word: a card may also stand on a cause with no deadline row (an update wait others joined).
+    if (deps.closeIfOver ? await deps.closeIfOver(d) : rows.length && !open.length) return null;
+    const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, w.agentId));
+    const ended = `${a?.name ?? "The fixer"}'s run ended at ${hhmm(run.endedAt)}`;
+    const reply = await lastReplyOf(run.id);
+    const tried = reply ? `${ended} with the fault still open. Its last reply: ${reply.length <= LAST_REPLY_MAX ? reply : `${reply.slice(0, LAST_REPLY_MAX - 1).trimEnd()}…`}` : `${ended} with the fault still open, and it left no reply.`;
+    await db.update(decisions).set({ context: mergeContext({ triedFirst: tried }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+    return `${ended} and the fault is still open`;
+  }
+
   /**
    * The receipt (design 3.2): a fault card's delivering wake must start. Held (deferred), dropped, still queued after
-   * QUEUED_RECEIPT_MIN, or launched into a run that never started or ended on a usage/auth error: the card climbs now.
+   * QUEUED_RECEIPT_MIN, or launched into a run that never started or ended on a usage/auth error: the card climbs now. So does
+   * one whose fixer's run ended with the fault still open and no plan (BOS-3677, fixerRunEnded).
    *
    * BOS-4538: several undelivered fixer wakes for the same agent raise one grouped alert naming every ticket rather than
    * one CEO alert per ticket, and later undelivered wakes for that agent join the same open alert.
@@ -875,7 +958,11 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         const [r] = await db.select({ endedAt: runs.endedAt, outcome: runs.outcome }).from(runs).where(eq(runs.id, w.runId));
         if (r?.endedAt && (START_FAILED_OUTCOME.test(r.outcome ?? "") || USAGE_OR_AUTH_OUTCOME.test(r.outcome ?? ""))) why = `its run did not get going (${r.outcome})`;
       }
-      if (!why) continue;
+      if (!why) {
+        const ended = w && ladder.rung === "fixer" ? await fixerRunEnded(d, ladder, w, t) : null;
+        if (ended && (await deps.alerts.climbNow(d.id, ended))) climbed++;
+        continue;
+      }
       const agentId = w?.agentId ?? ladder.fixerAgentId ?? d.forAgentId ?? null;
       if (undelivered && ladder.rung === "fixer" && agentId) {
         const key = `${d.companyId}:${agentId}`;

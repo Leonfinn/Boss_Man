@@ -1519,6 +1519,8 @@ export async function buildApp(opts: AppOptions) {
   let liveMergePhases: () => Promise<Map<string, string>> = async () => new Map();
   const ledger = stuckLedger(db, {
     alerts,
+    // BOS-3677: a fault whose fixer's run just ended is closed here if its cause is gone, before it can climb to the CEO.
+    closeIfOver: (card) => clearing.check([card]),
     updateWaits: () => currentUpdateWaits(),
     homeCompany: serverCo,
     // BOS-3247: the merge line's kinds read the train's seated tickets (leader memory) and the owner's sign-off facts.

@@ -70,6 +70,8 @@ export type Ladder = {
   parked?: string | null;
   /** DR-085: the agent the fault's rule names to fix it; holds the "fixer" rung. */
   fixerAgentId?: string | null;
+  /** BOS-3677: what closes the fault, in the rule's own words ("the verdict is given"); the fixer's wake quotes it. */
+  closesWhen?: string;
   /** DR-085: the wake that delivered the card to its current rung, which the ledger checks for a receipt. */
   delivery?: { wakeId: string; rung: Rung; at: string; /** Set when the receipt failed on a rung it can't climb from. */ failed?: string } | null;
   /** DR-085: the time the holder said its plan is done by (the `fault` tool); it is the rung's new deadline. */
@@ -116,6 +118,8 @@ export type AlertInput = {
   /** DR-085: a fault card's fixer (the "fixer" rung) and its act-by minutes (the rung's time limit instead of the company's). */
   fixerAgentId?: string | null;
   minutes?: number;
+  /** BOS-3677: what closes the fault, in words that follow "It closes by itself when". */
+  closesWhen?: string;
 };
 
 /** The first part of a raise's cause key, e.g. "start-fail" from "start-fail:<agent>:<wake>". */
@@ -288,23 +292,25 @@ export function alertLadder(
     return { agent: ceo };
   }
 
-  function note(rung: Exclude<Rung, "owner">, d: { id: string; question: string }, ladder: Ladder, minutes: number) {
+  function note(rung: Exclude<Rung, "owner">, d: { id: string; question: string; context: unknown }, ladder: Ladder, minutes: number) {
     const last = ladder.hops.at(-1);
     if (rung === "fixer") {
-      // DR-085: the fixer is a worker; it acts on the ticket. Starting work on it is what closes the card.
+      // DR-085: the fixer is a worker; it acts on the cause. BOS-3677: a run of its own closes only some kinds, so the note says
+      // what closes this one (the rule's closesWhen) and what happens when the run ends without it.
       return [
         `Boss Man's stuck-work check found something for you to fix (fault ${d.id}).`,
         untrusted("Boss Man alert", d.question),
-        ladder.ticketId
-          ? "This run on the ticket already closes the fault: carry on with the ticket's work. If it really has to wait, put it in Blocked with a waits-on link or a blocked-until date and say why on the ticket."
-          : "Look into it now: the fault closes by itself as soon as its cause is gone.",
-        `If nothing changes within ${minutes} minutes it goes to ${LABEL.ceo}.`,
+        `It closes by itself when ${ladder.closesWhen ?? "its cause is gone"}. Get that done in this run${ladder.ticketId ? " and carry on with the ticket's work" : ""}.`,
+        "If it can't be done now, file a plan with the fault tool (action plan: what you will do and by when, at most 24 hours ahead).",
+        `If your run ends with the fault still open and no plan filed, it goes to ${LABEL.ceo} at once with your last reply. It also goes there if nothing changes within ${ladder.minutes ?? minutes} minutes.`,
       ].join("\n");
     }
     if (rung === "ceo" && isFaultLadder(ladder)) {
+      const tried = (d.context as { triedFirst?: unknown } | null)?.triedFirst;
       return [
         `A stuck-work fault Boss Man found is with you (decision ${d.id})${last?.why ? `: ${last.why}` : ""}.`,
         untrusted("Boss Man alert", d.question),
+        ...(typeof tried === "string" ? ["What was tried first:", untrusted("agent reply", tried)] : []),
         `Get it moving (reassign, start or park the work), then answer it with the decisions tool (action answer): "${GOT_IT}", or "${NOT_A_FAULT}" if nothing was stuck. It also closes by itself once its cause is gone.`,
       ].join("\n");
     }
@@ -545,6 +551,7 @@ export function alertLadder(
         parked: null,
         ...(input.fixerAgentId !== undefined ? { fixerAgentId: input.fixerAgentId } : {}),
         ...(input.minutes !== undefined ? { minutes: input.minutes } : {}),
+        ...(input.closesWhen !== undefined ? { closesWhen: input.closesWhen } : {}),
         hops: [],
       };
       const clearWhen = input.clearWhen ?? (row.clearWhen && kindId ? row.clearWhen(cause) : await inferClearWhen(input));
