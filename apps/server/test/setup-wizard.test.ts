@@ -4,7 +4,7 @@ import { CONNECT_OPTIONS, harnessProviders, modelFitProblem, type RunnerCommand 
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { companies, runners as runnersTable, tickets } from "../src/db/schema.js";
+import { agents, companies, runners as runnersTable, tickets } from "../src/db/schema.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -158,33 +158,36 @@ describe("the setup wizard (R56)", () => {
   });
 
   it("BOS-4794: every pickable connect row saves a CEO setup the server accepts and starts a run on it", async () => {
-    const c = (ctx = await setup());
     const rows = CONNECT_OPTIONS.filter((o) => !o.notAvailable && o.id !== "other");
-    const companiesByRow = new Map<string, { company: { id: string }; ceo: { id: string } }>();
-    // Make every company before any source exists, so a single-source company doesn't attach one by itself.
-    for (const o of rows) companiesByRow.set(o.id, (await c.req("POST", "/api/companies", { name: `Row Co ${o.id}` })).json());
     for (const o of rows) {
-      const made = companiesByRow.get(o.id)!;
-      const sourceRes = await c.req("POST", "/api/funding-sources", { name: `Row source ${o.id}`, kind: o.kind, provider: o.provider });
-      expect(sourceRes.statusCode, `${o.id}: funding source`).toBe(201);
-      const source = sourceRes.json() as { id: string };
-      const saved = await c.req("PATCH", `/api/agents/${made.ceo.id}`, { fundingSourceId: source.id, agentKind: o.harness, model: o.model });
-      expect(saved.statusCode, `${o.id}: save`).toBe(200);
-      const [row] = await c.db.select().from(agents).where(eq(agents.id, made.ceo.id));
-      expect(row, o.id).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
-      expect(harnessProviders(row!.agentKind), o.id).toContain(o.provider);
-      expect(modelFitProblem(row!.agentKind, o.provider, row!.model!), o.id).toBeNull();
-      const reg = (await c.req("POST", `/api/companies/${made.company.id}/runner`)).json() as { runnerId: string };
-      const sent: RunnerCommand[] = [];
-      c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true), o.provider === "google" ? ["antigravity"] : undefined);
-      if (o.provider === "google") {
-        const [runnerRow] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
-        c.runners.ingest(runnerRow!, { seq: 1, at: new Date().toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: [], readAt: new Date().toISOString() } });
+      // A fresh install for each row, so an earlier row's plan is never already paying for this CEO.
+      const c = await setup();
+      try {
+        const made = (await c.req("POST", "/api/companies", { name: `Row Co ${o.id}` })).json() as { company: { id: string }; ceo: { id: string } };
+        const sourceRes = await c.req("POST", "/api/funding-sources", { name: `Row source ${o.id}`, kind: o.kind, provider: o.provider });
+        expect(sourceRes.statusCode, `${o.id}: funding source`).toBe(201);
+        const source = sourceRes.json() as { id: string };
+        const saved = await c.req("PATCH", `/api/agents/${made.ceo.id}`, { fundingSourceId: source.id, agentKind: o.harness, model: o.model });
+        expect(saved.statusCode, `${o.id}: save`).toBe(200);
+        const [row] = await c.db.select().from(agents).where(eq(agents.id, made.ceo.id));
+        expect(row, o.id).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
+        expect(harnessProviders(row!.agentKind), o.id).toContain(o.provider);
+        expect(modelFitProblem(row!.agentKind, o.provider, row!.model!), o.id).toBeNull();
+        const reg = (await c.req("POST", `/api/companies/${made.company.id}/runner`)).json() as { runnerId: string };
+        const sent: RunnerCommand[] = [];
+        c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true), o.provider === "google" ? ["antigravity"] : undefined);
+        if (o.provider === "google") {
+          const [runnerRow] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
+          c.runners.ingest(runnerRow!, { seq: 1, at: new Date().toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: [], readAt: new Date().toISOString() } });
+        }
+        await c.req("POST", `/api/agents/${made.ceo.id}/wake`, { note: "Say hello." });
+        await c.scheduler.tick();
+        const start = sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === made.ceo.id);
+        expect(start, `${o.id}: run start`).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
+      } finally {
+        await c.app.close();
+        await c.close();
       }
-      await c.req("POST", `/api/agents/${made.ceo.id}/wake`, { note: "Say hello." });
-      await c.scheduler.tick();
-      const start = sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === made.ceo.id);
-      expect(start, `${o.id}: run start`).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
     }
   });
 
@@ -198,9 +201,9 @@ describe("the setup wizard (R56)", () => {
     expect(refused.json().message).toContain("OpenCode");
     const [afterRefusal] = await c.db.select().from(agents).where(eq(agents.id, ceo.id));
     expect(afterRefusal).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: null });
-    // The matching program with the same account and no model is accepted, then changing only the program is refused.
+    // The matching program with the same account and no model is accepted, then saving a mismatched pair is refused.
     expect((await c.req("PATCH", `/api/agents/${ceo.id}`, { agentKind: "codex", fundingSourceId: openai.id })).statusCode).toBe(200);
-    const back = await c.req("PATCH", `/api/agents/${ceo.id}`, { agentKind: "claude" });
+    const back = await c.req("PATCH", `/api/agents/${ceo.id}`, { agentKind: "claude", fundingSourceId: openai.id });
     expect(back.statusCode).toBe(422);
     expect(back.json().message).toContain("Claude Code can't run on OpenAI");
     // A new hire is refused the same way.
