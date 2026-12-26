@@ -210,6 +210,7 @@ describe("the merge gate with the project's GitHub CI setting (BOS-4243)", () =>
     await c.req("PATCH", `/api/projects/${c.project.id}`, { githubCi: "review_only" });
     const note = (await c.db.select().from(notifications)).find((n) => n.title.includes('is now "Only before review of CI and image changes"'))!;
     expect(note.body!.includes("still gets a GitHub run before review")).toBe(promised);
+    expect(note.body).toContain('To go back, choose "Every merge"');
     const line = await c.review.branchChecksLine(c.ticket.id, c.company.id);
     expect(line?.startsWith("GitHub CI is not used for this project") ?? false).toBe(!promised);
   });

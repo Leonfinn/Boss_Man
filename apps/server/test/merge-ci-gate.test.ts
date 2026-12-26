@@ -1148,6 +1148,15 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect(await c.db.select().from(decisions).where(eq(decisions.status, "open"))).toHaveLength(1);
   });
 
+  it("outside the first company on the server, the GitHub CI card offers no run before review (BOS-4847)", async () => {
+    const c = (ctx = await setup());
+    await c.db.insert(companies).values({ name: "Older Co", createdAt: new Date(Date.now() - 86_400_000) });
+    c.gh.state.status = 403;
+    await approveAndWait(c.req, c.ticket.id);
+    const [card] = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `ci-access:${c.project.id}`));
+    expect(card!.question).toContain('set "GitHub CI" to "Before a release only" or "Off"');
+  });
+
   it("an Actions API that keeps failing is retried, then never merges and raises a card, with the CEO first (BOS-1873)", async () => {
     const c = (ctx = await setup());
     c.gh.state.status = 502;
