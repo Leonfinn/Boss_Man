@@ -68,6 +68,8 @@ export function describe(item: TranscriptItem): { tone: "text" | "tool" | "note"
           return { tone: "note", label: u.mode === "load" ? "Resumed the saved session after a restart" : "Started a fresh session after a restart" };
         case "checkpoint":
           return { tone: "note", label: `Checkpoint ${String(u.turn ?? "")}: ${Number(u.files ?? 0)} file${Number(u.files) === 1 ? "" : "s"} changed this turn` };
+        case "project_settings":
+          return { tone: "note", label: "Project settings not loaded", body: u.text ?? "" };
         case "message_delivered": {
           // The run carries only the start of a long message; say how much there was so it isn't read as the whole thing.
           const shown = String(u.text ?? "");

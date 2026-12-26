@@ -16,6 +16,7 @@ import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
+import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
@@ -628,6 +629,7 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     }),
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_DISABLE_CLAUDE_CODE: "1", // don't read ~/.claude as OpenCode config
+    OPENCODE_DISABLE_PROJECT_CONFIG: "1", // the project folder adds no settings, tool servers or approvals (BOS-4629)
   };
 }
 
@@ -701,6 +703,7 @@ export function withoutGitCredentials(secrets: Record<string, string>): Record<s
 }
 
 const require = createRequire(import.meta.url);
+const CODEX_HOOK = new URL("./codex-untrusted-hook.mjs", import.meta.url).href;
 /** OpenCode is its own ACP agent: `opencode acp`, from the opencode-ai npm package (the Dockerfile puts it on PATH). */
 export const adapterArgs = (agentKind: string): string[] => (agentKind === "opencode" ? ["acp"] : []);
 /**
@@ -1569,7 +1572,15 @@ export class SessionManager {
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
       // BOS-4439: Codex keeps its own model login in the commands it runs unless its shell environment policy says otherwise.
-      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}), shell_environment_policy: codexShellPolicy(existing.shell_environment_policy) });
+      env.CODEX_CONFIG = JSON.stringify({
+        ...existing,
+        ...(cmd.model ? { model: cmd.model } : {}),
+        shell_environment_policy: codexShellPolicy(existing.shell_environment_policy),
+        // BOS-4629: a skill in the project can't have Codex add a tool server.
+        features: { ...(existing.features as Record<string, unknown> | undefined), skill_mcp_dependency_install: false },
+      });
+      // BOS-4629: the adapter otherwise drops an attached server when a config file already uses its name.
+      env.DISABLE_MCP_CONFIG_FILTERING = "true";
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
     if (cmd.agentKind === "opencode") {
@@ -1913,6 +1924,16 @@ export class SessionManager {
     };
     try {
       mkdirSync(cmd.cwd, { recursive: true });
+      // BOS-4629: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start.
+      if (cmd.agentKind === "opencode") {
+        const refusal = opencodeAddOnRefusal(cmd.cwd);
+        if (refusal) throw new Error(refusal);
+        env.OPENCODE_CONFIG_CONTENT = withProjectInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
+      }
+      if (cmd.agentKind === "codex" || cmd.agentKind === "opencode") {
+        const note = unloadedSettingsNote(cmd.agentKind, cmd.cwd);
+        if (note) emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_settings", text: note } });
+      }
       if (cmd.agentKind === "antigravity") {
         const agy = this.opts.antigravity;
         if (!agy || (!agy.installed() && !agy.updateDue())) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
@@ -1935,6 +1956,11 @@ export class SessionManager {
         agyCommands = agy.commandsDir(cmd.runId);
         agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: [...set.readOnly, agyCommands] };
       } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
+      // BOS-4629: the real Codex adapter starts behind the hook that stops it trusting the project folder.
+      if (cmd.agentKind === "codex" && !this.opts.adapterBins?.codex) {
+        launchArgs = ["--import", CODEX_HOOK, bin, ...launchArgs];
+        bin = process.execPath;
+      }
     } catch (err) {
       dropSkills();
       dropAgy();
