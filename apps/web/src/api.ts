@@ -364,6 +364,10 @@ export type Ticket = {
   watchingFor?: string | null;
   watchUntil?: string | null;
   watchEndsAt?: string | null;
+  /** BOS-4626: true when watchEndsAt fell back to the 14-day default (no recorded date and no criteria rule). */
+  watchEndDefault?: boolean;
+  /** BOS-4626: when the watch began (go-live or merge), so a past-end tag counts days from the real start. */
+  watchStartedAt?: string | null;
   /** BOS-2934: merged, and it (or a check ticket's build) still waits for the update: counted as "waiting for go-live", not "watching". */
   goLiveWaiting?: boolean;
   /** BOS-2934: a check ticket whose build is itself still in the lane; the build's card counts the watch. */
@@ -501,10 +505,14 @@ export type FundingStatus = {
   incompleteSince?: string | null;
   /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */
   incompleteUntil?: string | null;
-  /** BOS-4508: the earliest OpenCode 1.x run in the window counted from OpenCode's own store (BOS-4505); it holds every model call except the one small title call per session, so it normally reads low by that (a failed store read falls back to the last model call). Null when none. */
+  /** BOS-4508: the earliest OpenCode 1.x run in the window counted completely from OpenCode's own store (BOS-4505); it holds every model call except the one small title call per session, so it reads low only by that. Null when none. */
   titleCallLowSince?: string | null;
-  /** BOS-4508: the latest store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
+  /** BOS-4508: the latest complete store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
   titleCallLowUntil?: string | null;
+  /** BOS-4618: the earliest OpenCode 1.x run in the window that read low by more than the one title call: the store read failed, a reopened session had no starting reading, or the run was cut off before its last turn was counted. Null when none. */
+  fallbackLowSince?: string | null;
+  /** BOS-4618: the latest such fallback run in the window, so its note can bound itself to its runs. */
+  fallbackLowUntil?: string | null;
   /** The zone the days are cut in: the server's own. */
   timeZone?: string;
   /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */
