@@ -67,7 +67,7 @@ Some changes cannot be applied from the web page, such as changes to how Boss Ma
 
 ## If an update fails
 
-**Image install.** The new version goes back to the old one by itself if it fails during its trial. The line on the Updates page says it went back, and why. Your data is unchanged.
+**Image install.** The new version goes back to the old one by itself if it fails during its trial. The line on the Updates page says it went back, and why. Your data is unchanged. After the 15-minute trial there is no switch back in the app; to return to an earlier version, see [Go back to an earlier version](/guides/updates-and-backups#go-back-to-an-earlier-version).
 
 **Build-from-source with the host deployer.** The Updates page shows **Update failed** and says "Boss Man is still on the earlier version, so nothing is broken", with the reason. Choose **Try again** once. If it fails again, tell the CEO in chat and give them the reason the page shows.
 
