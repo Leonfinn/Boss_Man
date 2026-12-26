@@ -114,22 +114,64 @@ export const HARNESS_PROVIDERS: Record<Harness, readonly FundingProvider[]> = {
 };
 export const harnessProviders = (harness: string): readonly string[] => HARNESS_PROVIDERS[harness as Harness] ?? [];
 
+/** The env variables each program reads as its model login (BOS-4794), matching the runner's command-env lists. */
+export const HARNESS_LOGINS: Record<string, readonly string[]> = {
+  claude: ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY"],
+  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+  opencode: ["OPENROUTER_API_KEY", "OLLAMA_API_KEY", "SYNTHETIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"],
+  antigravity: [],
+};
+
+/**
+ * BOS-4794: whether this program reads the login a funding account gives, judged by the account's provider and
+ * kind (a plan signs in to its own login; an API key gives a key), never by provider alone: Claude Code does not
+ * read OPENROUTER_API_KEY, and OpenCode does not read a Claude plan's setup-token.
+ */
+export function harnessReadsAccount(provider: string, kind: string | null | undefined, harness: string): boolean {
+  if (!harness || !harnessProviders(harness).includes(provider as FundingProvider)) return false;
+  if (provider === "anthropic") return kind && kind !== "subscription" ? harness === "claude" || harness === "opencode" : harness === "claude";
+  if (provider === "openai") return kind && kind !== "subscription" ? harness === "codex" || harness === "opencode" : harness === "codex";
+  if (provider === "openrouter" || provider === "ollama" || provider === "synthetic") return harness === "opencode";
+  if (provider === "google") return harness === "antigravity";
+  // Bedrock, Foundry and a gateway (Anthropic format) are Claude Code's.
+  return harness === "claude";
+}
+
 /** Why this harness can't run on this provider, in words for the Agents page; null when it can (or either is unset). */
-export function harnessProviderProblem(harness: string, provider: string): string | null {
+export function harnessProviderProblem(harness: string, provider: string, kind?: string | null): string | null {
   if (!harness || !provider) return null;
-  if (harness === "antigravity" && provider !== "google") return `Antigravity (Google) runs only on a Google subscription, so it can't be paid from ${providerLabel(provider)}.`;
+  if (harness === "antigravity" && provider !== "google") return `Antigravity (Google) runs only on a Google subscription, so it can't be paid from ${providerLabel(provider)}. Pick a Google subscription.`;
   if (provider === "google" && harness !== "antigravity") return `A Google subscription runs only through Google's own Antigravity tool (Google's terms), so ${harnessLabel(harness)} can't use it. Pick the Antigravity (Google) harness.`;
-  if (!harnessProviders(harness).includes(provider)) return `${harnessLabel(harness)} can't run on ${providerLabel(provider)}.`;
+  // BOS-4794: a Claude or ChatGPT plan's sign-in belongs to its own program, so never suggest OpenCode for it.
+  if (kind === "subscription" && (provider === "anthropic" || provider === "openai")) {
+    const planOwner = provider === "anthropic" ? "claude" : "codex";
+    if (harness !== planOwner) {
+      const plan = provider === "anthropic" ? "Claude" : "ChatGPT";
+      const alt = harnessProviders(harness).includes(provider as FundingProvider) ? `, or use an ${providerLabel(provider)} API key with ${harnessLabel(harness)}` : "";
+      return `${harnessLabel(harness)} can't use a ${plan} plan: its sign-in only works in ${harnessLabel(planOwner)}. Pick ${harnessLabel(planOwner)}${alt}.`;
+    }
+  }
+  if (!harnessProviders(harness).includes(provider)) {
+    const allowed = harnessProviders(harness).map(providerLabel);
+    return `${harnessLabel(harness)} can't run on ${providerLabel(provider)}.${allowed.length ? ` Use ${allowed.join(", ")}, or choose OpenCode for this provider.` : ""}`;
+  }
   return null;
 }
 
 /**
- * Google's Antigravity allowance is per model group (BOS-3386: `agy usage` reports a 5-hour and a weekly
- * window for "Gemini Models" and one pair for the other models agy offers, Claude and GPT). An agent's
- * model is in the Gemini group when its id says gemini; anything else agy serves is in the partner group.
+ * Google's Antigravity allowance is per model group (BOS-3386, BOS-4098: `agy usage` reports a 5-hour and a
+ * weekly window for "Gemini Models", one pair for "Claude and GPT models", and potentially future groups).
+ * Maps known models to their group (`gemini` or `partner`); returns null for any unknown or unset model so
+ * the scheduler fails safe and holds it against every group's limits rather than running unheld.
  */
 export type AntigravityGroup = "gemini" | "partner";
-export const antigravityModelGroup = (model: string | null | undefined): AntigravityGroup => (!model || /gemini/i.test(model) ? "gemini" : "partner");
+export function antigravityModelGroup(model: string | null | undefined): AntigravityGroup | null {
+  if (!model?.trim()) return null;
+  const id = model.trim().toLowerCase();
+  if (/gemini/.test(id)) return "gemini";
+  if (/(?:^|[\s/_-])(?:claude|gpt)/.test(id)) return "partner";
+  return null;
+}
 export const ANTIGRAVITY_GROUP_LABELS: Record<AntigravityGroup, string> = { gemini: "Gemini models", partner: "Claude and GPT models" };
 /**
  * A Google subscription never runs past its allowance (BOS-3379 plan: Google's paid AI credits stay off), so its card
@@ -245,6 +287,10 @@ export type ConnectOption = {
   secret: { kind: SecretKind; envName: string } | null;
   /** The harness its agents run on, so the runner reports the right models. */
   harness: Harness;
+  /** The model the setup wizard sets on the CEO for this account, one the account serves; null means the program's own default. */
+  model: string | null;
+  /** Why this row can't be picked yet, in plain words; absent when it can be. */
+  notAvailable?: string;
   /** The value's expected start, for the plain error under the box; null when Boss Man can't tell. */
   valueStarts: string | null;
   /** Who makes it on the web (shown with "confirmed on <date>" or "not yet confirmed" as the site changes it). */
@@ -269,6 +315,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "anthropic",
     secret: { kind: "claude_oauth_token", envName: "CLAUDE_CODE_OAUTH_TOKEN" },
     harness: "claude",
+    model: null,
     valueStarts: "sk-ant-oat01-",
     steps: null,
     command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "27 November 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
@@ -284,6 +331,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "anthropic",
     secret: { kind: "anthropic_api_key", envName: "ANTHROPIC_API_KEY" },
     harness: "claude",
+    model: null,
     valueStarts: "sk-ant-api",
     steps: { site: "platform.claude.com: Billing (buy credit), then Spend limits (set a monthly cap), then API keys → Create key", url: "https://platform.claude.com/settings/keys", checked: "27 November 2026", note: "Anthropic's help pages; not yet walked through in a signed-in Console." },
     command: null,
@@ -299,6 +347,8 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "openai",
     secret: null,
     harness: "codex",
+    model: null,
+    notAvailable: "Signing in to Codex on the runner's computer doesn't reach an agent running inside its container yet.",
     valueStarts: null,
     steps: null,
     command: null,
@@ -321,6 +371,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "openai",
     secret: { kind: "openai_api_key", envName: "OPENAI_API_KEY" },
     harness: "codex",
+    model: null,
     valueStarts: "sk-",
     steps: { site: "platform.openai.com: Billing (add credit and a monthly limit), then API keys → Create new secret key", url: "https://platform.openai.com/api-keys", checked: "not yet confirmed", note: "OpenAI changes this console often; check the page before following it." },
     command: null,
@@ -336,6 +387,8 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "ollama",
     secret: null,
     harness: "opencode",
+    model: "ollama-cloud/kimi-k3.1-pro",
+    notAvailable: "Signing in to Ollama on the runner's computer doesn't reach an agent running inside its container yet.",
     valueStarts: null,
     steps: null,
     command: null,
@@ -358,6 +411,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "ollama",
     secret: { kind: "generic", envName: "OLLAMA_API_KEY" },
     harness: "opencode",
+    model: "ollama-cloud/kimi-k3.1-pro",
     valueStarts: null,
     steps: { site: "ollama.com: Settings → Keys → Create key", url: "https://ollama.com/settings/keys", checked: "not yet confirmed", note: "Ollama's own pages; not yet walked through in a signed-in account." },
     command: null,
@@ -373,6 +427,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "synthetic",
     secret: { kind: "generic", envName: "SYNTHETIC_API_KEY" },
     harness: "opencode",
+    model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
     valueStarts: null,
     steps: { site: "synthetic.new: API keys → Create key", url: "https://synthetic.new/", checked: "not yet confirmed", note: "Synthetic's own pages; not yet walked through in a signed-in account." },
     command: null,
@@ -387,7 +442,10 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     kind: "api_payg",
     provider: "openrouter",
     secret: { kind: "generic", envName: "OPENROUTER_API_KEY" },
+    // OpenCode is the right harness here: its key is OPENROUTER_API_KEY, which only OpenCode reads (the runner's
+    // model-login list and the server's probe list); Claude Code has no OpenRouter login in the runner.
     harness: "opencode",
+    model: "openrouter/anthropic/claude-sonnet-4",
     valueStarts: null,
     steps: { site: "openrouter.ai: Credits (buy credit and set a limit), then Keys → Create key", url: "https://openrouter.ai/keys", checked: "not yet confirmed", note: "OpenRouter's own pages; not yet walked through in a signed-in account." },
     command: null,
@@ -406,6 +464,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "google",
     secret: null,
     harness: "antigravity",
+    model: null,
     valueStarts: null,
     steps: null,
     command: null,
@@ -428,6 +487,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "gateway",
     secret: null,
     harness: "claude",
+    model: null,
     valueStarts: null,
     steps: null,
     command: null,
@@ -435,6 +495,32 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     guide: "agents-and-models",
   },
 ];
+
+/** BOS-4794: the program to save with an account chosen outside the connect rows: keep the current program only
+ * when it reads the login this account gives, else the one the connect rows use for it. `kind` is the funding
+ * source's kind (a subscription plan or an API key); when it is unknown, only the connect row's program is used. */
+export function harnessForProvider(provider: string, currentHarness?: string | null, kind?: string | null): Harness {
+  if (currentHarness && harnessReadsAccount(provider, kind, currentHarness)) return currentHarness as Harness;
+  const row =
+    CONNECT_OPTIONS.find((o) => o.provider === provider && !o.notAvailable && o.id !== "other") ??
+    CONNECT_OPTIONS.find((o) => o.provider === provider && o.id !== "other") ??
+    CONNECT_OPTIONS.find((o) => o.provider === provider);
+  if (row) return row.harness;
+  if (provider === "bedrock" || provider === "foundry" || provider === "gateway") return "claude";
+  return "opencode";
+}
+
+/** BOS-4794: the model to save with an account chosen outside the connect rows: keep the current model when the
+ * program stays the same and it serves this provider, else the connect row's model for that program (null means
+ * the program's own default). */
+export function modelForProvider(provider: string, harness: string, currentModel?: string | null, currentHarness?: string | null): string | null {
+  if (harness === currentHarness && currentModel && (modelProvider(currentModel) ?? provider) === provider && modelFitProblem(harness, provider, currentModel) === null) return currentModel;
+  const row = CONNECT_OPTIONS.find((o) => o.provider === provider && !o.notAvailable && o.id !== "other" && o.harness === harness);
+  return row?.model ?? null;
+}
+
+/** Whether a connect row can be picked and saved in the wizard; false while its sign-in can't reach an agent yet. */
+export const connectAvailable = (o: ConnectOption): boolean => !o.notAvailable;
 
 /** The env variables the connect step can save: a plan's or key's own, and the others (each harness has a key it starts on). */
 export const CONNECT_ENV_NAMES: readonly string[] = CONNECT_OPTIONS.flatMap((o) => (o.secret ? [o.secret.envName] : []));
@@ -526,11 +612,10 @@ export type FundingFit = {
  * then the rest by name. Empty means no source can pay for this model.
  */
 export function fitsFundingSources(harness: string, model: string, sources: readonly FundingFit[], currentId?: string | null): FundingFit[] {
-  const allowed = harnessProviders(harness);
   // A blank model is the harness's own default: the agent runs on whichever model its harness picks, so any
   // account that can run the harness can pay for it (BOS-3586). This is why a Default hire is never left unpaid.
   if (!model.trim()) {
-    const blankFits = sources.filter((s) => allowed.includes(s.provider));
+    const blankFits = sources.filter((s) => !harnessProviderProblem(harness, s.provider, s.kind));
     const order = (s: FundingFit) => (s.id === currentId ? 0 : s.accountsForModels ? 1 : s.kind === "subscription" ? 2 : 3);
     return [...blankFits].sort((a, b) => order(a) - order(b) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name));
   }
@@ -539,7 +624,8 @@ export function fitsFundingSources(harness: string, model: string, sources: read
   const owner = modelProvider(model);
   const fits = (s: FundingFit) => {
     // A source whose provider the harness can't run on never pays for it, whatever model it lists (BOS-3586).
-    if (!allowed.includes(s.provider)) return false;
+    // BOS-4794: a plan the program can't use is skipped too, so an auto-pick never saves a mismatch.
+    if (harnessProviderProblem(harness, s.provider, s.kind)) return false;
     if (owner) return s.provider === owner && modelFitProblem(harness, s.provider, model) === null;
     const listed = s.models ?? [];
     // A known model list judges it: the model must be on it (Infinite mode is offered on top, BOS-279).
