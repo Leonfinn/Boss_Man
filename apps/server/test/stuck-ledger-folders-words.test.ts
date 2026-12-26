@@ -6,15 +6,13 @@ import { folderFaultWords } from "../src/services/stuck-ledger-folders.js";
 const GB = 1024 ** 3;
 const keys = Object.keys(FOLDER_CEILINGS) as (keyof typeof FOLDER_CEILINGS)[];
 const withCleanUp = keys.find((k) => FOLDER_CEILINGS[k].cleanUp);
-const withoutCleanUp = keys.find((k) => !FOLDER_CEILINGS[k].cleanUp);
 
 const over = (key: string) => ({ key, mode: "over" as const, bytes: 20.26 * GB, ceiling: 17 * GB, since: "2026-12-08T03:45:12.000Z", hours: 30 });
 const growing = (key: string) => ({ key, mode: "growing" as const, bytes: 12.04 * GB, days: 7, growthBytes: 2.5 * GB });
 
 describe("folderFaultWords", () => {
-  it("has a folder with a clean-up and one without in the table to test with", () => {
+  it("has a folder with a clean-up in the table to test with", () => {
     expect(withCleanUp).toBeDefined();
-    expect(withoutCleanUp).toBeDefined();
   });
 
   it("over: size and ceiling in GB to one decimal, the since time in UTC, the hours, and that it closes by itself", () => {
@@ -46,15 +44,11 @@ describe("folderFaultWords", () => {
       expect(words).toContain(` Its clean-up: ${FOLDER_CEILINGS[key].cleanUp}.`);
       expect(words).not.toContain("Nothing cleans this folder up yet.");
     });
-    it(`${mode}: a folder without a clean-up says nothing cleans it`, () => {
-      const key = withoutCleanUp!;
-      const words = folderFaultWords(flag(key));
+    // Every folder in the table has a clean-up since BOS-4102, so a folder without one is a key this build doesn't know (a newer runner's).
+    it(`${mode}: a folder with no known clean-up says nothing cleans it`, () => {
+      const words = folderFaultWords(flag("not-a-known-folder"));
       expect(words).toContain(" Nothing cleans this folder up yet.");
       expect(words).not.toContain("Its clean-up:");
-    });
-    it(`${mode}: a key not in the table still reads as words with no clean-up`, () => {
-      const words = folderFaultWords(flag("not-a-known-folder"));
-      expect(words).toContain("Nothing cleans this folder up yet.");
     });
   }
 });

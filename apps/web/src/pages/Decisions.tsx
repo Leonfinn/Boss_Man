@@ -502,7 +502,7 @@ function useQueueView() {
 
 /** Current vs proposed harness, provider, model and paid from on a model-change card (BOS-128). */
 function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Decision; editing: boolean; onEdit: () => void; onCancel: () => void; onSubmit: (config: ModelConfigView) => void; busy: boolean }) {
-  const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 60_000, `model-change-sources-${d.id}`);
+  const sources = usePoll((signal) => (d.companyId ? api<FundingSource[]>(`/api/companies/${d.companyId}/funding-sources`, { signal }) : Promise.resolve([])), 60_000, `model-change-sources-${d.id}`);
   const before = d.context?.before;
   // Once answered, show what actually landed (the owner's Edit values), not the CEO's proposal.
   const proposed = d.context?.applied?.config ?? d.context?.proposed;

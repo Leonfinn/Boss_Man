@@ -865,9 +865,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           }
         }
       }
+      const monitorOutside = input.waitFor ? null : input.outside?.trim() || null;
       const [row] = await db
         .update(tickets)
-        .set({ monitorAt: input.at, monitorNote: note, ...(input.maxChecks ? { monitorMax: input.maxChecks } : {}), ...(!input.by && !t.monitorAt ? { monitorAttempts: 0 } : {}) })
+        .set({ monitorAt: input.at, monitorNote: note, monitorOutside, ...(input.maxChecks ? { monitorMax: input.maxChecks } : {}), ...(!input.by && !t.monitorAt ? { monitorAttempts: 0 } : {}) })
         .where(eq(tickets.id, ticketId))
         .returning();
       const [who] = input.by ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, input.by.agentId)) : [];
@@ -889,7 +890,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // BOS-3450: an event wait is the check too (its deadline passing clears monitorAt but leaves it open), so clearing ends it.
       const endedWait = await closeWaits(db, ticketId, "cleared by the agent", now());
       if (!t.monitorAt && !endedWait) return t;
-      const [row] = await db.update(tickets).set({ monitorAt: null, monitorAttempts: 0 }).where(eq(tickets.id, ticketId)).returning();
+      const [row] = await db.update(tickets).set({ monitorAt: null, monitorOutside: null, monitorAttempts: 0 }).where(eq(tickets.id, ticketId)).returning();
       await record(db, { companyId: t.companyId, agentId: by?.agentId, ticketId, kind: "monitor", summary: "Cleared the scheduled check", at: now() });
       return row!;
     },
@@ -1100,7 +1101,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "assigned", agentId: patch.byAgentId ?? undefined, summary: `Assigned to ${to?.name ?? "nobody"}`, at: now() });
         // BOS-2309: a check the old assignee booked was their plan, not the new assignee's: drop it, and the new assignee books their own.
         if (updated!.monitorAt) {
-          await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorAttempts: 0 }).where(eq(tickets.id, t.id));
+          await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null, monitorAttempts: 0 }).where(eq(tickets.id, t.id));
           await record(db, { companyId: t.companyId, ticketId: t.id, kind: "monitor", summary: "Cleared the scheduled check: the ticket was reassigned", at: now() });
         }
       }

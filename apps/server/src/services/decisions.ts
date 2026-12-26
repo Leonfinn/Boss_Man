@@ -383,7 +383,9 @@ export type DecisionContext =
   /** A change a workflow retro proposed (workflow_changes); Apply carries it out, Skip leaves things as they are. */
   | { type: "workflow_change"; changeId: string }
   /** The check on an applied change (part 4): Keep it or Revert it, with the measured result. */
-  | { type: "workflow_check"; changeId: string };
+  | { type: "workflow_check"; changeId: string }
+  /** BOS-3745: the PM proposes a new milestone date; the owner's Approve changes it, Keep the old date leaves it. */
+  | { type: "milestone_date"; milestoneId: string; targetDate: string; oldTargetDate: string | null; milestoneTitle: string; reason: string };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -400,6 +402,9 @@ export const RAISE_BUDGET = "Raise it by half";
 export const HARD_STOP = "Make it a hard stop";
 export const LEAVE_BUDGET = "Leave it";
 export const APPROVE_PLAN = "Approve plan";
+/** BOS-3745: the owner's choices on a proposed milestone date. */
+export const APPROVE_MILESTONE_DATE = "Approve";
+export const KEEP_MILESTONE_DATE = "Keep the old date";
 export const KEEP_PLANNING = "Keep planning";
 export const APPROVE_MERGE = "Approve and merge";
 /** BOS-4017: with nothing to merge (a project with no code repo), the card's approve option says just that. */
@@ -1337,6 +1342,8 @@ export type DeployWaitHook = {
 
 type TeamPlanHook = (ctx: Extract<DecisionContext, { type: "team_plan" }>, companyId: string, picks: number[]) => Promise<unknown>;
 type SkillHook = (ctx: Extract<DecisionContext, { type: "skill" }>, companyId: string, answer: string, by: string) => Promise<unknown>;
+/** BOS-3745: what to do once the owner answers a proposed milestone date; the answer text is one of the two choices. */
+type MilestoneDateHook = (ctx: Extract<DecisionContext, { type: "milestone_date" }>, companyId: string, answer: string, card: { raisedByAgentId: string | null; question: string }) => Promise<unknown>;
 /** BOS-3819: removes the skills of an approved removal card (services/skills.ts removeApproved). */
 type SkillRemovalHook = (ctx: Extract<DecisionContext, { type: "skill_removal" }>, companyId: string) => Promise<{ removed: { id: string; name: string; source: string; pack: string | null }[]; left: { name: string; why: string }[] }>;
 /** The workflow retro's side of its decisions (services/retro.ts): a check before Apply, and what to do once answered. */
@@ -1606,6 +1613,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   let retroHook: RetroHook | null = null;
   let onTeamPlan: TeamPlanHook | null = null;
   let onSkill: SkillHook | null = null;
+  let onMilestoneDate: MilestoneDateHook | null = null;
   let onSkillRemoval: SkillRemovalHook | null = null;
   let loopHooks: LoopHooks | null = null;
   let selfDeploy: SelfDeployHook | null = null;
@@ -2185,6 +2193,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         return `engagement:${c.engagementId}`;
       case "goal_check":
         return `feature:${c.featureId}`;
+      case "milestone_date":
+        return `milestone:${c.milestoneId}`;
       case "budget_limit":
         return `budget:${c.policyId}`;
       case "project_cap":
@@ -2946,6 +2956,48 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
 
     setSkillHook(hook: SkillHook) {
       onSkill = hook;
+    },
+
+    /** BOS-3745: what applies a proposed milestone date once the owner answers. */
+    setMilestoneDateHook(hook: MilestoneDateHook) {
+      onMilestoneDate = hook;
+    },
+
+    /**
+     * BOS-3745: the owner's call on a milestone's new date. One open card per milestone: a new proposal for the same
+     * milestone closes the old one as superseded (it no longer applies) and raises this one, so the queue keeps one
+     * card per milestone. A closed card's dedupe key is dropped first, so a fresh proposal can use it again.
+     */
+    async raiseMilestoneDate(input: { companyId: string; agentId: string | null; milestoneId: string; milestoneTitle: string; oldTargetDate: string | null; targetDate: string; question: string; reason: string }, dbc: Db = db) {
+      const dedupeKey = `milestone_date:${input.milestoneId}`;
+      const at = now();
+      const options = [APPROVE_MILESTONE_DATE, KEEP_MILESTONE_DATE];
+      const row = await dbc.transaction(async (tx) => {
+        // The card this replaces: closed as superseded, its key freed so this one can take it.
+        const old = await tx.select({ id: decisions.id, question: decisions.question }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open")));
+        for (const o of old) {
+          await tx.update(decisions).set({ status: "withdrawn", dedupeKey: null, answeredAt: at }).where(and(eq(decisions.id, o.id), eq(decisions.status, "open")));
+        }
+        await tx.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, dedupeKey), ne(decisions.status, "open")));
+        const [inserted] = await tx
+          .insert(decisions)
+          .values({
+            companyId: input.companyId,
+            kind: "approval",
+            tier: "owner",
+            question: input.question,
+            options,
+            recommendedOption: APPROVE_MILESTONE_DATE,
+            raisedByAgentId: input.agentId,
+            dedupeKey,
+            context: { type: "milestone_date", milestoneId: input.milestoneId, milestoneTitle: input.milestoneTitle, oldTargetDate: input.oldTargetDate, targetDate: input.targetDate, reason: input.reason } satisfies Extract<DecisionContext, { type: "milestone_date" }>,
+            createdAt: at,
+          })
+          .returning({ id: decisions.id });
+        return { id: inserted!.id, replaced: old.map((o) => o.id) };
+      });
+      for (const id of row.replaced) await markDecisionNotificationRead(dbc, id, at);
+      return row;
     },
 
     setSkillRemovalHook(hook: SkillRemovalHook) {
@@ -4536,6 +4588,20 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           // Restore the pre-answer context, so a CEO's settled-by record doesn't stay on the reopened card.
           await db.update(decisions).set({ status: "open", answer: null, answeredAt: null, context: d.context as object }).where(eq(decisions.id, id));
           throw err;
+        }
+      } else if (ctx.type === "milestone_date") {
+        try {
+          await onMilestoneDate?.(ctx, d.companyId, answer, { raisedByAgentId: d.raisedByAgentId, question: d.question });
+        } catch (err) {
+          // Nothing changed, so leave the card open for another try, with its pre-answer context.
+          await db.update(decisions).set({ status: "open", answer: null, answeredAt: null, context: d.context as object }).where(eq(decisions.id, id));
+          // The date moved, or the milestone went, while the card was open: another try can't succeed, so the card is closed (as BOS-3824).
+          if ((err as { staleCard?: boolean }).staleCard) {
+            const reason = (err as Error).message;
+            await closeCardBySystem(db, d, reason, { markRead: (cid, when) => markDecisionNotificationRead(db, cid, when), release: (tid) => releaseIfFree(tid), now, notify: feed });
+            throw new AnswerError(`Nothing was changed, because ${reason}. Boss Man closed this card, and there is nothing more for you to do.`);
+          }
+          throw err instanceof AnswerError ? err : new AnswerError((err as Error).message);
         }
       } else if (ctx.type === "hire" || ctx.type === "instructions" || ctx.type === "rename" || ctx.type === "standing_rules") {
         try {
