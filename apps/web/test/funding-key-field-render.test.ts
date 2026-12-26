@@ -42,7 +42,7 @@ const api = {
   "/api/funding-sources/s-ollama/status": status,
   "/api/secrets": secrets,
   "/api/budgets": [],
-  "/api/health": { role: "leader", version: "1.2.0", commit: "aaaaaaaaaaaa", colour: null, startedAt: "2026-12-23T00:00:00Z" },
+  "/api/health": { role: "leader", version: "1.2.0", commit: "aaaaaaaaaaaa", colour: null, startedAt: new Date(Date.now() - 3_600_000).toISOString() },
   "/api/bluegreen": { enabled: false },
   "/api/self-deploy": { enabled: false },
   "/api/kill-switch": { paused: false },

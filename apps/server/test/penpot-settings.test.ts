@@ -20,6 +20,10 @@ const KEY = "launcher-key-".padEnd(43, "x");
 /** A stand-in launcher that records each allow list it is sent, and reports one hand .env entry for Penpot. */
 function fakeLauncher() {
   const calls: Array<{ method: string; path: string; body: unknown }> = [];
+  let allowGate: Promise<void> | null = null;
+  let releaseAllow: (() => void) | null = null;
+  let allowArrivedResolve: (() => void) | null = null;
+  const allowArrived = new Promise<void>((r) => (allowArrivedResolve = r));
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
@@ -29,10 +33,24 @@ function fakeLauncher() {
     if (method === "GET" && url.pathname === "/netguard") return json(200, { mode: "auto", allow: ["penpot.example.lan:9001"] });
     if (method === "GET" && url.pathname === "/wanted") return json(200, []);
     if (method === "GET" && url.pathname === "/runners") return json(200, []);
+    if (method === "PUT" && url.pathname.endsWith("/allow") && allowGate) {
+      allowArrivedResolve?.();
+      await allowGate;
+    }
     if (method === "PUT") return json(200, { slug: url.pathname.split("/")[2], id: "abc" });
     return json(404, { error: "unknown" });
   }) as typeof globalThis.fetch;
-  return { fetch, calls };
+  return {
+    fetch,
+    calls,
+    allowArrived,
+    holdAllow() {
+      allowGate = new Promise<void>((r) => (releaseAllow = r));
+    },
+    releaseAllow() {
+      releaseAllow?.();
+    },
+  };
 }
 
 async function setup() {
@@ -106,6 +124,28 @@ describe("Penpot in Settings (BOS-1582)", () => {
     // An agent's run gets the four values (the runner side is unchanged).
     const env = await c.secrets.resolveCompanyEnv(c.co.id, "check");
     expect(env).toMatchObject({ PENPOT_URL: "http://192.168.1.50:9001", PENPOT_TOKEN: TOKEN, PENPOT_EMAIL: "agent@example.com", PENPOT_PASSWORD: PASSWORD });
+  });
+
+  it("answers a Penpot save without waiting for the launcher's allow reply (BOS-4729)", async () => {
+    const c = (ctx = await setup());
+    const url = `/api/companies/${c.co.id}/penpot`;
+    await c.req("PUT", url, { url: "http://192.168.1.50:9001", token: TOKEN, agentIds: [], exportAgentIds: [] });
+    await vi.waitFor(() => expect(c.lastAllow()).toEqual({ allow: ["192.168.1.50:9001"], private: ["192.168.1.50:9001"] }));
+    c.fake.calls.length = 0;
+    c.fake.holdAllow();
+    const save = c.req("PUT", url, { url: "http://192.168.1.60:9001", agentIds: [], exportAgentIds: [] });
+    try {
+      await c.fake.allowArrived;
+      // The launcher has the request but has not replied yet; the save still answers.
+      const res = await save;
+      expect(res.statusCode).toBe(200);
+      expect((await c.req("GET", url)).json()).toMatchObject({ url: "http://192.168.1.60:9001" });
+      expect(c.fake.calls.filter((x) => x.method === "PUT" && x.path === "/runners/app-co/allow")).toHaveLength(1);
+    } finally {
+      c.fake.releaseAllow();
+    }
+    await save;
+    await vi.waitFor(() => expect(c.lastAllow()).toEqual({ allow: ["192.168.1.60:9001"], private: ["192.168.1.60:9001"] }));
   });
 
   it("shows an install set up by hand on the Secrets page as already set, with nothing to re-enter, and its .env line as one that can go", async () => {

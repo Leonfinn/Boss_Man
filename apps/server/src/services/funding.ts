@@ -459,13 +459,23 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     }
   }
 
+  type ProviderGrant = { secretId: string; companyId: string; envName: string; deployTargetId: string | null };
+
+  /** Every company grant under one provider-key env name, so a before/after comparison can see which key a source resolved to. */
+  async function grantsForEnv(envName: string): Promise<ProviderGrant[]> {
+    return db
+      .select({ secretId: secretGrants.secretId, companyId: secretGrants.companyId, envName: secretGrants.envName, deployTargetId: secretGrants.deployTargetId })
+      .from(secretGrants)
+      .where(eq(secretGrants.envName, envName));
+  }
+
   /**
    * The secret that holds this source's provider key: the one attached to the source, else the one granted under the
    * provider's env name (Settings → Secrets) to the companies whose runs used this source in the last 7 days, which is the
    * key those runs were given. Never another company's (BOS-3545): its account is not this source's. With no such key, or
    * when the companies hold different ones, there is no single account to read, and `why` says so for the card.
    */
-  async function providerSecret(source: FundingRow, at: Date): Promise<{ secretId: string } | { why: string }> {
+  async function providerSecret(source: FundingRow, at: Date, knownGrants?: ProviderGrant[]): Promise<{ secretId: string } | { why: string }> {
     if (source.secretId) return { secretId: source.secretId };
     const envName = PROVIDER_USAGE_ENV[source.provider];
     const label = providerLabel(source.provider);
@@ -475,7 +485,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     const ran = await db.selectDistinct({ id: runs.companyId }).from(runs).where(and(eq(runs.fundingSourceId, source.id), gte(runs.endedAt, since)));
     const users = [...new Set([...booked, ...ran].map((r) => r.id))];
     if (!users.length) return { why: `no run has used this source in the last 7 days, so there is no ${label} key to read its usage with` };
-    const grants = await db.select({ secretId: secretGrants.secretId }).from(secretGrants).where(and(eq(secretGrants.envName, envName), inArray(secretGrants.companyId, users), isNull(secretGrants.deployTargetId)));
+    const userSet = new Set(users);
+    const grants = (knownGrants ?? (await grantsForEnv(envName))).filter((g) => g.envName === envName && !g.deployTargetId && userSet.has(g.companyId));
     if (!grants.length) return { why: `no company using this source has an ${label} API key (add it as ${envName} in Settings → Secrets)` };
     if (grants.length < users.length) return { why: `not every company using this source has an ${label} API key (add it as ${envName} in Settings → Secrets)` };
     if (new Set(grants.map((g) => g.secretId)).size > 1) return { why: `the companies using this source have different ${label} API keys, so no one account's usage covers it` };
@@ -494,15 +505,31 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
    * whose account to show, so there is no figure until the owner attaches a key to the source (BOS-4260). Its quota also
    * feeds the hold on new runs, so unlike `providerSecret` it doesn't wait for a run to have used the source.
    */
+  function syntheticSecretId(source: FundingRow, grants: ProviderGrant[]): string | null {
+    if (source.secretId) return source.secretId;
+    const secretIds = [...new Set(grants.filter((g) => g.envName === "SYNTHETIC_API_KEY" && !g.deployTargetId).map((g) => g.secretId))];
+    return secretIds.length === 1 ? secretIds[0]! : null;
+  }
+
   async function syntheticKey(source: FundingRow): Promise<string | null> {
     if (!deps.reveal) return null;
     if (source.secretId) return deps.reveal(source.secretId);
-    const grants = await db
-      .select({ secretId: secretGrants.secretId })
-      .from(secretGrants)
-      .where(and(eq(secretGrants.envName, "SYNTHETIC_API_KEY"), isNull(secretGrants.deployTargetId)));
-    const secretIds = [...new Set(grants.map((g) => g.secretId))];
-    return secretIds.length === 1 ? deps.reveal(secretIds[0]!) : null;
+    const id = syntheticSecretId(source, await grantsForEnv("SYNTHETIC_API_KEY"));
+    return id ? deps.reveal(id) : null;
+  }
+
+  /**
+   * Which account a no-key source reads through company grants, as a secret id (null when it has none or no single one).
+   * Used to compare what a source resolved to before and after a grant or secret change, so a change that leaves the same
+   * key in place does not wipe its history or lift its hold (BOS-4729 code review).
+   */
+  async function resolvedKeyId(source: FundingRow, at: Date, grants: ProviderGrant[]): Promise<string | null> {
+    if (source.secretId) return source.secretId;
+    if (source.provider === "synthetic") return syntheticSecretId(source, grants);
+    const envName = PROVIDER_USAGE_ENV[source.provider];
+    if (!envName) return null;
+    const found = await providerSecret(source, at, grants);
+    return "secretId" in found ? found.secretId : null;
   }
 
   /**
@@ -1216,22 +1243,52 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * env name — now points at a different account, so clear its readings, holds and backoffs. Returns their ids
      * so callers can also forget cached model lists. `sourceIds` and `grants` are for a delete: the FK has already
      * nulled `secretId` and cascaded the grants away, so the caller passes what it read before deleting.
+     * A grant-resolved source is cleared only when the key it resolved to actually changed (or is this replaced key),
+     * so replacing one company's secret leaves a source on another company's key alone.
      */
-    async secretChanged(secretId: string, info: { grants?: Array<{ envName: string; deployTargetId?: string | null }>; sourceIds?: string[] } = {}) {
+    async secretChanged(
+      secretId: string,
+      info: {
+        removed?: boolean;
+        grants?: Array<{ envName: string; deployTargetId?: string | null; companyId?: string; secretId?: string }>;
+        sourceIds?: string[];
+      } = {},
+    ) {
       const ids = new Set(info.sourceIds ?? []);
       const direct = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.secretId, secretId));
       for (const r of direct) ids.add(r.id);
-      const grants = info.grants ?? (await db.select({ envName: secretGrants.envName, deployTargetId: secretGrants.deployTargetId }).from(secretGrants).where(eq(secretGrants.secretId, secretId)));
+      const grants =
+        info.grants ??
+        (await db
+          .select({ envName: secretGrants.envName, deployTargetId: secretGrants.deployTargetId, companyId: secretGrants.companyId, secretId: secretGrants.secretId })
+          .from(secretGrants)
+          .where(eq(secretGrants.secretId, secretId)));
       const envNames = new Set(grants.filter((g) => !g.deployTargetId).map((g) => g.envName));
       const providers = Object.entries(PROVIDER_KEY_ENV)
         .filter(([, env]) => envNames.has(env))
         .map(([provider]) => provider) as FundingRow["provider"][];
-      if (providers.length) {
-        const viaGrant = await db
-          .select({ id: fundingSources.id })
+      const at = now();
+      for (const provider of providers) {
+        const envName = PROVIDER_KEY_ENV[provider]!;
+        const current = await grantsForEnv(envName);
+        // On a delete the secret's grants are already gone from the table; put them back to know what each source used before.
+        const gone: ProviderGrant[] = info.removed
+          ? grants
+              .filter((g) => g.envName === envName && !g.deployTargetId && g.companyId)
+              .map((g) => ({ secretId: g.secretId ?? secretId, companyId: g.companyId!, envName, deployTargetId: null }))
+          : [];
+        const before = info.removed ? [...current, ...gone] : current;
+        const rows = await db
+          .select()
           .from(fundingSources)
-          .where(and(isNull(fundingSources.secretId), inArray(fundingSources.provider, providers)));
-        for (const r of viaGrant) ids.add(r.id);
+          .where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
+        for (const source of rows) {
+          const beforeId = await resolvedKeyId(source, at, before);
+          const afterId = await resolvedKeyId(source, at, current);
+          // Clear when the resolved key changed, or when this replaced secret itself is the key the source uses.
+          if (beforeId === afterId && beforeId !== secretId) continue;
+          ids.add(source.id);
+        }
       }
       for (const id of ids) {
         bumpReadings(id);
@@ -1242,18 +1299,50 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       return [...ids];
     },
 
-    /** A provider grant under a usage env name changed (granted, revoked or replaced): clear no-key sources of that provider. */
-    async providerGrantChanged(envName: string) {
-      const provider = Object.entries(PROVIDER_KEY_ENV).find(([, env]) => env === envName)?.[0] as FundingRow["provider"] | undefined;
-      if (!provider) return [];
-      const rows = await db.select({ id: fundingSources.id }).from(fundingSources).where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
-      for (const { id } of rows) {
-        bumpReadings(id);
+    /**
+     * A provider grant under a usage env name changed (granted or revoked). Clear a no-key source of that provider only
+     * when the key it resolves to is different before and after, so granting the same key to another company or adding a
+     * deploy-target grant keeps its readings, history and hold (BOS-4729 code review). Rotation and deletion are handled
+     * by `secretChanged`, where the value change is known.
+     */
+    async providerGrantChanged(change: {
+      companyId?: string;
+      envName: string;
+      secretId?: string;
+      deployTargetId?: string | null;
+      action?: "grant" | "revoke" | "rotate" | "remove";
+    }) {
+      if (change.action !== "grant" && change.action !== "revoke") return [];
+      // A deploy-target grant is never the key providerSecret/syntheticKey resolve to.
+      if (change.deployTargetId) return [];
+      const provider = Object.entries(PROVIDER_KEY_ENV).find(([, env]) => env === change.envName)?.[0] as FundingRow["provider"] | undefined;
+      if (!provider || !change.companyId || !change.secretId) return [];
+      const current = await grantsForEnv(change.envName);
+      const changedRow: ProviderGrant = { secretId: change.secretId, companyId: change.companyId, envName: change.envName, deployTargetId: null };
+      const before =
+        change.action === "grant"
+          ? (() => {
+              const i = current.findIndex((g) => g.secretId === changedRow.secretId && g.companyId === changedRow.companyId && !g.deployTargetId);
+              return i === -1 ? current : [...current.slice(0, i), ...current.slice(i + 1)];
+            })()
+          : [...current, changedRow];
+      const rows = await db
+        .select()
+        .from(fundingSources)
+        .where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
+      const at = now();
+      const changed: string[] = [];
+      for (const source of rows) {
+        const beforeId = await resolvedKeyId(source, at, before);
+        const afterId = await resolvedKeyId(source, at, current);
+        if (beforeId === afterId) continue;
+        changed.push(source.id);
+        bumpReadings(source.id);
         const changedAt = now();
-        await db.transaction(async (tx) => clearAccountReadings(id, tx, changedAt));
-        bumpReadings(id);
+        await db.transaction(async (tx) => clearAccountReadings(source.id, tx, changedAt));
+        bumpReadings(source.id);
       }
-      return rows.map((r) => r.id);
+      return changed;
     },
 
     async list() {

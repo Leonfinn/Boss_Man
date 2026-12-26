@@ -427,14 +427,14 @@ export async function buildApp(opts: AppOptions) {
   const models = modelsService(db, { reveal: (id) => secretsSvc.reveal(id), fetch: opts.fetch, now: opts.now });
   const launch = launcherService(db, { runners, options: opts.launcher, fetch: opts.fetch, lookup: opts.lookup, penpotUrl: (companyId) => secretsSvc.grantedValue(companyId, PENPOT_ENV.url) });
   // BOS-1582: the guard opens the company's Penpot from its PENPOT_URL grant, so a change to that grant re-sends the list.
-  // BOS-4729: a provider-key grant change (or secret value replacement/deletion) changes the account a source reads,
-  // so clear its old readings and cached model list.
-  secretsSvc.onGrantChange(async ({ companyId, envName }) => {
-    if (envName === PENPOT_ENV.url) await launch.syncAllow(companyId);
-    for (const id of await funding.providerGrantChanged(envName)) models.forget(id);
+  // BOS-4729: a provider-key grant change (or secret value replacement/deletion) can change the account a source reads,
+  // so clear its old readings and cached model list when the resolved key actually changes.
+  secretsSvc.onGrantChange(async (change) => {
+    if (change.envName === PENPOT_ENV.url) void launch.syncAllow(change.companyId);
+    for (const id of await funding.providerGrantChanged(change)) models.forget(id);
   });
   secretsSvc.onSecretChange(async (change) => {
-    for (const id of await funding.secretChanged(change.secretId, { grants: change.grants, sourceIds: change.sourceIds })) models.forget(id);
+    for (const id of await funding.secretChanged(change.secretId, { removed: change.removed, grants: change.grants, sourceIds: change.sourceIds })) models.forget(id);
   });
   // BOS-2335: the second-account card closes when GIT_CI_TOKEN is granted, not at the next merge.
   watchCiTokenGrant(secretsSvc, db);

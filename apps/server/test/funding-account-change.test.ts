@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { fundingQuotaHolds, fundingSources, fundingWindowSummaries, providerQuotaReadings, providerQuotaWarnings, quotaSamples } from "../src/db/schema.js";
+import { costEvents, deployTargets, fundingQuotaHolds, fundingSources, fundingWindowSummaries, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples } from "../src/db/schema.js";
 import { endUsedUpOnCleanRun, recordUsedUp } from "../src/services/account-used-up.js";
 
 const QUOTA_URL = "https://api.synthetic.new/v2/quotas";
@@ -75,6 +75,13 @@ const rowsFor = {
 async function secret(c: Ctx, name: string, value: string) {
   return (await c.req("POST", "/api/secrets", { name, kind: "generic", value })).json().secret as { id: string };
 }
+
+async function company(c: Ctx, name: string) {
+  return (await c.req("POST", "/api/companies", { name })).json().company as { id: string };
+}
+
+const grant = (c: Ctx, secretId: string, companyId: string, envName: string, deployTargetId?: string) =>
+  c.req("POST", `/api/secrets/${secretId}/grants`, { companyId, envName, ...(deployTargetId ? { deployTargetId } : {}) });
 
 describe("a funding source's account change drops the old account's readings (BOS-4729)", () => {
   it("clears Synthetic's quota readings, hold samples, warnings, window history, holds, backoff, used-up hold and notified flags on a key change", async () => {
@@ -298,5 +305,114 @@ describe("a funding source's account change drops the old account's readings (BO
     expect(row).toMatchObject({ secretId: one.id, provider: "synthetic" });
     expect(await rowsFor.readings(c, source.id), "the source and its readings roll back together").toHaveLength(1);
     expect(await rowsFor.samples(c, source.id)).toHaveLength(1);
+    await c.db.execute(sql`DROP TRIGGER fail_quota_sample_delete ON quota_samples`);
+    await c.db.execute(sql`DROP FUNCTION fail_quota_sample_delete()`);
+  });
+
+  it("keeps a no-key source's hold and history when the same key is granted to a second company and then revoked from it", async () => {
+    const c = (ctx = await setup());
+    const a = await company(c, "App Co");
+    const b = await company(c, "Other Co");
+    const one = await secret(c, "Ollama key", "sk-ollama-one");
+    const source = await c.req("POST", "/api/funding-sources", { name: "Ollama shared", kind: "subscription", provider: "ollama" }).then((r) => r.json() as { id: string });
+    await c.db.insert(costEvents).values({ fundingSourceId: source.id, companyId: a.id, costMicros: 1, occurredAt: new Date(c.clock.at) });
+    expect((await grant(c, one.id, a.id, "OLLAMA_API_KEY")).statusCode).toBe(201);
+    const resetsAt = new Date(c.clock.at.getTime() + 3_600_000);
+    await c.db.insert(providerUsageReadings).values({ fundingSourceId: source.id, scope: "key", usedMicros: 500, takenAt: new Date(c.clock.at) });
+    await c.db.insert(fundingWindowSummaries).values({ fundingSourceId: source.id, window: "seven_day", resetsAt, peakUtilization: 0.5 });
+    await c.db.insert(quotaSamples).values({ fundingSourceId: source.id, window: "seven_day", utilization: 0.5, resetsAt });
+    await c.db.insert(fundingQuotaHolds).values({ fundingSourceId: source.id, window: "seven_day" });
+    await c.db.update(fundingSources).set({ ...oldHold(), accountChangedAt: null }).where(eq(fundingSources.id, source.id));
+
+    const kept = async () => {
+      const [row] = await rowsFor.source(c, source.id);
+      expect(row).toMatchObject({
+        usedUpUntil: expect.any(Date),
+        usedUpSince: expect.any(Date),
+        usedUpResetKnown: true,
+        usedUpWindow: "the weekly limit",
+        quotaHeldNotified: true,
+        quotaOverageNotified: true,
+        accountChangedAt: null,
+      });
+      expect(await c.db.select().from(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, source.id))).toHaveLength(1);
+      expect(await rowsFor.samples(c, source.id)).toHaveLength(1);
+      expect(await rowsFor.summaries(c, source.id)).toHaveLength(1);
+      expect(await rowsFor.holds(c, source.id)).toHaveLength(1);
+    };
+
+    // The same secret granted to a second company leaves the key this source resolves to unchanged.
+    const same = await grant(c, one.id, b.id, "OLLAMA_API_KEY");
+    expect(same.statusCode).toBe(201);
+    await kept();
+    // Revoking it from the second company leaves the same key still granted to the first.
+    expect((await c.req("DELETE", `/api/grants/${same.json().id}`)).statusCode).toBe(204);
+    await kept();
+  });
+
+  it("keeps a no-key source's hold and history on a deploy-target grant and its revoke", async () => {
+    const c = (ctx = await setup());
+    const a = await company(c, "App Co");
+    const b = await company(c, "Target Co");
+    c.answers["sk-syn-one"] = { used: 96 };
+    const one = await secret(c, "Synthetic one", "sk-syn-one");
+    const two = await secret(c, "Synthetic two", "sk-syn-two");
+    expect((await grant(c, one.id, a.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
+    const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic deploy target", kind: "subscription", provider: "synthetic" }).then((r) => r.json() as { id: string });
+    expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 9600, limit: 10_000 });
+    await c.refreshSyntheticQuota();
+    await c.db.insert(fundingQuotaHolds).values({ fundingSourceId: source.id, window: "synthetic_weekly" });
+    await c.db.update(fundingSources).set(oldHold()).where(eq(fundingSources.id, source.id));
+
+    const kept = async () => {
+      const [row] = await rowsFor.source(c, source.id);
+      expect(row).toMatchObject({ usedUpUntil: expect.any(Date), quotaHeldNotified: true, quotaOverageNotified: true, accountChangedAt: null });
+      expect(await rowsFor.readings(c, source.id)).toHaveLength(1);
+      expect(await rowsFor.warnings(c, source.id)).toHaveLength(3);
+      expect(await rowsFor.samples(c, source.id)).toHaveLength(1);
+      expect(await rowsFor.summaries(c, source.id)).toHaveLength(1);
+      expect(await rowsFor.holds(c, source.id)).toHaveLength(1);
+    };
+
+    const [target] = await c.db.insert(deployTargets).values({ companyId: b.id, name: "prod", kind: "ssh", endpoint: "deploy@example.com" }).returning();
+    const deployGrant = await grant(c, two.id, b.id, "SYNTHETIC_API_KEY", target!.id);
+    expect(deployGrant.statusCode).toBe(201);
+    await kept();
+    expect((await c.req("DELETE", `/api/grants/${deployGrant.json().id}`)).statusCode).toBe(204);
+    await kept();
+  });
+
+  it("clears a no-key source's hold and history when a different key is granted under its env name", async () => {
+    const c = (ctx = await setup());
+    const a = await company(c, "App Co");
+    const b = await company(c, "Other Co");
+    c.answers["sk-syn-one"] = { used: 96 };
+    const one = await secret(c, "Synthetic one", "sk-syn-one");
+    const two = await secret(c, "Synthetic two", "sk-syn-two");
+    expect((await grant(c, one.id, a.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
+    const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic different key", kind: "subscription", provider: "synthetic" }).then((r) => r.json() as { id: string });
+    expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 9600, limit: 10_000 });
+    await c.refreshSyntheticQuota();
+    await c.db.insert(fundingQuotaHolds).values({ fundingSourceId: source.id, window: "synthetic_weekly" });
+    await c.db.update(fundingSources).set(oldHold()).where(eq(fundingSources.id, source.id));
+    expect(await rowsFor.readings(c, source.id)).toHaveLength(1);
+
+    const different = await grant(c, two.id, b.id, "SYNTHETIC_API_KEY");
+    expect(different.statusCode, different.body).toBe(201);
+    const [cleared] = await rowsFor.source(c, source.id);
+    expect(cleared).toMatchObject({
+      usedUpUntil: null,
+      usedUpSince: null,
+      usedUpResetKnown: false,
+      usedUpWindow: null,
+      quotaHeldNotified: false,
+      quotaOverageNotified: false,
+    });
+    expect(cleared!.accountChangedAt).not.toBeNull();
+    expect(await rowsFor.readings(c, source.id)).toHaveLength(0);
+    expect(await rowsFor.warnings(c, source.id)).toHaveLength(0);
+    expect(await rowsFor.samples(c, source.id)).toHaveLength(0);
+    expect(await rowsFor.summaries(c, source.id)).toHaveLength(0);
+    expect(await rowsFor.holds(c, source.id)).toHaveLength(0);
   });
 });
