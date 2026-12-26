@@ -15,7 +15,16 @@ sha=$(sha512sum "$t/agy.tgz" | cut -d' ' -f1)
 cat >"$t/src/top/node_modules/.bin/vitest" <<'EOF'
 #!/usr/bin/env bash
 for a in "$@"; do case "$a" in --outputFile.json=*) printf '%s' "$STUB_JSON" >"${a#*=}" ;; esac; done
-echo "fence: partial; made up"
+coloured=0
+if [ "${STUB_ANSI:-}" = always ]; then coloured=1
+elif [ "${STUB_ANSI:-}" = respect ]; then
+  coloured=1
+  [ "${NO_COLOR:-}" = 1 ] && coloured=0
+  [ "${FORCE_COLOR:-}" = 0 ] && coloured=0
+  [ -z "${FORCE_COLOR:-}" ] && coloured=0
+fi
+line="fence: full; the run's agy had the server token: yes"
+if [ "$coloured" = 1 ]; then printf '\033[36m%s\033[0m\n' "$line"; else printf '%s\n' "$line"; fi
 exit "$STUB_RC"
 EOF
 chmod +x "$t/src/top/node_modules/.bin/vitest"
@@ -59,10 +68,25 @@ check() { # <name> <expected exit> <expected line> <arch> <json> <vitest exit>
 json() { # <total> <passed> <failed> <skipped> <assertions>
   printf '{"numTotalTests":%s,"numPassedTests":%s,"numFailedTests":%s,"numPendingTests":%s,"numTodoTests":0,"testResults":[{"message":"","assertionResults":[%s]}]}' "$1" "$2" "$3" "$4" "$5"
 }
+check_env() { # <name> <expected exit> <expected line> <env>...
+  local rc=0 out name=$1 want=$2 line=$3
+  shift 3
+  : >"$t/urls"
+  out=$(env "$@" PATH="$t/bin:$PATH" STUB_DIR="$t" STUB_JSON="$(json 5 5 0 0 '')" STUB_RC=0 bash "$here/agy-real-check.sh" arm64 "$ref" 2>&1) || rc=$?
+  if [ "$rc" = "$want" ] && grep -qF -- "$line" <<<"$out"; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name (exit $rc, wanted $want and '$line')"
+    echo "$out"
+    fails=1
+  fi
+}
 
 repo "$sha"
 check "all tests pass" 0 "result: PASS" arm64 "$(json 5 5 0 0 '')" 0
 check "the pass names the agy version" 0 "agy: 9.9.9 (pin 9.9.9)" arm64 "$(json 5 5 0 0 '')" 0
+check_env "colour forced on still reports the fence line" 0 "fence: full; the run's agy had the server token: yes" FORCE_COLOR=1 STUB_ANSI=respect
+check_env "colour codes in the log are stripped" 0 "fence: full; the run's agy had the server token: yes" STUB_ANSI=always
 check "skipped tests are not a pass" 2 "result: NOT RUN" arm64 "$(json 5 0 0 5 '')" 0
 check "one skipped test is not a pass" 2 "tests: 4 passed, 0 failed, 1 not run, of 5" arm64 "$(json 5 4 0 1 '')" 0
 check "no tests is not a pass" 2 "result: NOT RUN" arm64 "$(json 0 0 0 0 '')" 0
