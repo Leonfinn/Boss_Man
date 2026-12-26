@@ -157,8 +157,9 @@ export type DiskCardView =
   | { reported: false; note: string }
   | {
       reported: true;
-      readAt: string;
-      ageSeconds: number;
+      /** BOS-4721: when the oldest folder report counted on this disk was read; null when unknown (no folder report, or one saved before its time was kept). */
+      readAt: string | null;
+      ageSeconds: number | null;
       note: string;
       usedBytes: number;
       usedGb: number;
@@ -236,13 +237,14 @@ export function dataHealthService(
     });
 
   // BOS-3455: runners that reported their folder sizes in the last 3 days (an older report is of a runner that is gone).
+  // BOS-4721: the folders' own time lives inside diskFolders (diskCheckedAt moves on reports that carry no folders).
   const runnerFolders =
     deps.runnerFolders ??
     (async () => {
       try {
         const since = new Date(now().getTime() - 3 * DAY_MS);
-        const rows = await db.select({ f: runners.diskFolders, at: runners.diskCheckedAt }).from(runners).where(and(isNotNull(runners.diskFolders), gte(runners.diskCheckedAt, since)));
-        return rows.flatMap((r) => (r.f ? [{ ...r.f, ...(r.at ? { reportedAt: r.at.toISOString() } : {}) }] : []));
+        const rows = await db.select({ f: runners.diskFolders }).from(runners).where(and(isNotNull(runners.diskFolders), gte(runners.diskCheckedAt, since)));
+        return rows.flatMap((r) => (r.f ? [r.f] : []));
       } catch {
         return [];
       }
@@ -390,7 +392,7 @@ export function dataHealthService(
     const df = await dockerDf().catch(() => null);
     const wsBytes = await workspacesBytes().catch(() => null);
     const reports = await runnerFolders().catch(() => []);
-    const { here: folders, elsewhereBytes, opencode } = d ? foldersOnThisDisk(reports, d.totalBytes) : { here: [], elsewhereBytes: 0, opencode: undefined };
+    const { here: folders, elsewhereBytes, opencode, foldersReadAt } = d ? foldersOnThisDisk(reports, d.totalBytes) : { here: [], elsewhereBytes: 0, opencode: undefined, foldersReadAt: null };
     const backups = await backupsBytes().catch(() => null);
     const bkReport = await backupsReport().catch(() => null);
     const docker: DockerCategory[] = [];
@@ -419,7 +421,7 @@ export function dataHealthService(
           ...(opencode ? { opencode } : {}),
         })
       : null;
-    return { df, wsBytes, reports, folders, elsewhereBytes, docker, workspaces, breakdown, backups, bkReport, backupsWeekAgo };
+    return { df, wsBytes, reports, folders, elsewhereBytes, foldersReadAt, docker, workspaces, breakdown, backups, bkReport, backupsWeekAgo };
   }
 
   /** Keeps today's reading (first one of the day wins) and returns the readings from `days` days ago and the day before. */
@@ -533,13 +535,15 @@ export function dataHealthService(
     const lines: DiskCardLine[] = [...b.parts.map((p) => line(p, "part")), ...b.apart.map((p) => line(p, "apart"))];
     if (b.overlap > 0) lines.push({ key: "overlap", kind: "leftover", name: "Overlap", bytes: b.overlap, gb: cardGb(b.overlap), note: OVERLAP_NOTE });
     else if (b.remainder > 0) lines.push({ key: "notItemised", kind: "leftover", name: b.remainderLabel, bytes: b.remainder, gb: cardGb(b.remainder), note: null });
-    const times = inputs.reports.map((r) => (r.reportedAt ? Date.parse(r.reportedAt) : NaN)).filter((n) => Number.isFinite(n));
-    const readAtMs = times.length ? Math.max(...times) : at.getTime();
+    const readAtMs = inputs.foldersReadAt ? Date.parse(inputs.foldersReadAt) : NaN;
+    const readAtKnown = Number.isFinite(readAtMs);
     return {
       reported: true,
-      readAt: new Date(readAtMs).toISOString(),
-      ageSeconds: Math.max(0, Math.round((at.getTime() - readAtMs) / 1000)),
-      note: "The Server health disk card's last stored figures from the same reports the card reads; no folder is measured again here. readAt is when the newest runner disk report was read; the used and total figures are read from the server's disk now.",
+      readAt: readAtKnown ? new Date(readAtMs).toISOString() : null,
+      ageSeconds: readAtKnown ? Math.max(0, Math.round((at.getTime() - readAtMs) / 1000)) : null,
+      note: readAtKnown
+        ? "The Server health disk card's last stored figures from the same reports the card reads; no folder is measured again here. readAt is when the oldest runner folder report counted on this disk was read; the used and total figures are read from the server's disk now."
+        : "The Server health disk card's last stored figures from the same reports the card reads; no folder is measured again here. When the folder sizes were read is unknown: no runner folder report is stored, or a report was saved before its read time was kept, or did not carry one. readAt and ageSeconds are null for that reason; the used and total figures are read from the server's disk now.",
       usedBytes: b.total,
       usedGb: cardGb(b.total),
       totalBytes: d.totalBytes,

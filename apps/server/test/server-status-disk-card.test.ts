@@ -7,13 +7,14 @@ import { sectionPart, serverStatusService, serverStatusSummary } from "../src/se
 // BOS-4721: server_status carries the Server health disk card's last stored figures (every line's name, size, ceiling
 // when it has one, what is inside it, used and total, when read) from the same service and stored reports the card reads.
 const GB = 1024 ** 3;
-const NOW = new Date("2026-12-26T09:00:00Z");
+const NOW = new Date();
 const REPORTED_AT = new Date(NOW.getTime() - 30 * 60_000);
 const statfs = () => ({ bsize: 1024, blocks: (500 * GB) / 1024, bavail: (200 * GB) / 1024 });
 const df: DockerDf = { images: { size: 19 * GB, reclaimable: 4 * GB }, buildCache: { size: 20 * GB, reclaimable: 20 * GB }, volumes: { size: 5 * GB, reclaimable: 0 }, containers: { size: 1 * GB, reclaimable: 0 } };
 const backups: BackupsReport = { totalBytes: 3 * GB, limitBytes: 35 * GB, bossman: { bytes: 1 * GB, files: 4 }, rebuild: { bytes: 1 * GB, files: 2 }, daily: { bytes: 1 * GB, files: 7 } };
 const storedFolders = {
   totalBytes: 500 * GB,
+  foldersReadAt: REPORTED_AT.toISOString(),
   folders: [
     { key: "workspaces" as const, bytes: 60 * GB, inDockerVolume: false, inside: [{ name: "tickets", bytes: 40 * GB }, { name: "scratch", bytes: 20 * GB }] },
     {
@@ -35,7 +36,7 @@ const storedFolders = {
 let close: (() => Promise<void>) | undefined;
 afterEach(async () => { await close?.(); close = undefined; });
 
-async function setup(opts: { report?: boolean; otherCompany?: string } = {}) {
+async function setup(opts: { report?: boolean; hostReports?: boolean; legacyFolders?: boolean; otherCompany?: string } = {}) {
   const opened = await openPglite();
   close = opened.close;
   const [co] = await opened.db.insert(companies).values({ name: "Co" }).returning();
@@ -44,9 +45,11 @@ async function setup(opts: { report?: boolean; otherCompany?: string } = {}) {
     await opened.db.insert(runners).values({ companyId: other!.id, tokenHash: "other", diskCheckedAt: REPORTED_AT, diskFolders: { totalBytes: 500 * GB, folders: [{ key: "claude", bytes: 4 * GB, inDockerVolume: false }] } as never });
   }
   if (opts.report !== false) {
-    await opened.db.insert(runners).values({ companyId: co!.id, tokenHash: "h", diskUsedBytes: 47 * GB, diskCheckedAt: REPORTED_AT, diskFolders: storedFolders as never });
+    const { foldersReadAt: _readAt, ...storedWithoutReadTime } = storedFolders;
+    await opened.db.insert(runners).values({ companyId: co!.id, tokenHash: "h", diskUsedBytes: 47 * GB, diskCheckedAt: REPORTED_AT, diskFolders: (opts.legacyFolders ? storedWithoutReadTime : storedFolders) as never });
   }
-  const stored = opts.report !== false;
+  const hasRunner = opts.report !== false;
+  const stored = opts.hostReports ?? hasRunner;
   const deps = {
     role: () => "leader", isConnected: () => false, hold: async () => null,
     errors: { recent: () => [], count: () => 0, untagged: () => 0 } as never,
@@ -119,6 +122,26 @@ describe("server_status diskCard section (BOS-4721)", () => {
     expect(view).not.toHaveProperty("usedBytes");
     expect(view).not.toHaveProperty("lines");
     expect(JSON.stringify(view)).not.toContain('"gb":0');
+  });
+
+  it("does not claim a read time when only the Docker and backup host reports are stored (no runner folder report)", async () => {
+    const { status } = await setup({ report: false, hostReports: true });
+    const view = status.diskCard;
+    expect(view.reported).toBe(true);
+    if (!view.reported) throw new Error("expected stored host reports");
+    expect(view.readAt).toBeNull();
+    expect(view.ageSeconds).toBeNull();
+    expect(view.note).toMatch(/When the folder sizes were read is unknown/);
+  });
+
+  it("does not claim a read time for a runner folder row saved before its read time was kept", async () => {
+    const { status } = await setup({ legacyFolders: true });
+    const view = status.diskCard;
+    expect(view.reported).toBe(true);
+    if (!view.reported) throw new Error("expected a stored report");
+    expect(view.readAt).toBeNull();
+    expect(view.ageSeconds).toBeNull();
+    expect(view.note).toMatch(/saved before its read time was kept/);
   });
 
   it("holds no host path, address or other company's name", async () => {
