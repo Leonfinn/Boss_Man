@@ -12,8 +12,8 @@
 #   --soak           seconds the new version is watched before the old one is stopped (default 900, as installed)
 #   --wait           seconds to wait for the whole update on top of that (default 1800)
 #   --by-hand        update the way the guide tells the owner of an install whose button cannot work: install the older release exactly
-#                    as published, then put the new install file and images.env in its place, remove the old updater and start. The new
-#                    updater then moves the server by itself. --compose and --updater are what it is given at that point.
+#                    as published, then paste the guide's own block (taken from the guide, unchanged). The new updater then moves the
+#                    server by itself. Only what the block downloads is supplied here: --to's files, with --compose and --updater.
 # Without --compose and --updater, a release whose own updater has no temporary folder (0.1.0-beta.7 and older: its button cannot
 # work) is started with the newer release's install file and updater, and the output says so.
 #
@@ -127,6 +127,12 @@ settings() { # <folder of a release's files>: its images.env with this test's ow
   echo "BOSSMAN_FRONT_RANGE=$net.72/29"
   echo "BOSSMAN_FRONT_PROXY_IP=$net.66"
   [ -z "${BOSSMAN_DOCKER_SOCK:-}" ] || echo "BOSSMAN_DOCKER_SOCK=$BOSSMAN_DOCKER_SOCK"
+  # The guide's block is run without -p, so it reads the project's name here, as on an install with a name of its own.
+  [ "$by_hand" = 0 ] || echo "COMPOSE_PROJECT_NAME=$P"
+}
+GUIDE=apps/site/src/guides/updates-and-backups.md
+guide_block() { # the one command block under "Updating when the Install button fails"
+  awk '/^### /{ in_part = ($0 == "### Updating when the Install button fails") } in_part && /^```/{ if (inside) exit; inside = 1; next } inside' "$GUIDE"
 }
 settings "$T/from" >"$T/images.env"
 
@@ -212,12 +218,35 @@ fetch(process.env.BOSSMAN_UPDATER_URL + p, { method: m, headers: { authorization
 updater_digest() { docker inspect -f '{{.Config.Image}}' "$UP" 2>&1 | sed 's/.*@//'; }
 
 if [ "$by_hand" = 1 ]; then
-  echo "--- Putting the new files in place, as the guide says, and waiting for the server to move to $to by itself"
-  settings "$T/to" >"$T/images.env"
-  use_files "$compose" "$updater"
-  docker rm -f "$UP" >"$T/rm.log" 2>&1 || cat "$T/rm.log"
-  dc up -d >"$T/up.log" 2>&1 || { tail -n 20 "$T/up.log" | cut -c1-300; bad "the start command failed with the new files"; exit 1; }
-  ok "the start command works with the new files"
+  echo "--- Pasting the guide's block, and waiting for the server to move to $to by itself"
+  mkdir -p "$T/served" "$T/bin"
+  guide_block >"$T/block.sh"
+  grep -q 'docker compose .* up -d' "$T/block.sh" || { bad "the guide's block was not found in $GUIDE"; exit 1; }
+  cp "$T/to/images.env" "$T/served/images.env"
+  # The install file as released, with this test's shorter watch and, when given, the updater under test.
+  sed -e "s|^      UPDATER_REPO: .*|&\n      UPDATER_SOAK_SECONDS: \"$soak\"|" ${updater:+-e "s|^    image: .*/boss-man-updater@.*|    image: $updater|"} \
+    "$compose" >"$T/served/docker-compose.images.yml"
+  grep -q 'UPDATER_SOAK_SECONDS' "$T/served/docker-compose.images.yml" && { [ -z "$updater" ] || grep -qF "image: $updater" "$T/served/docker-compose.images.yml"; } \
+    || { bad "could not put this test's settings into the install file"; exit 1; }
+  # Stands in for curl while the block runs: the newest release is --to, and its files are the ones above.
+  cat >"$T/bin/curl" <<EOF
+#!/usr/bin/env bash
+out="" url=""
+while [ "\$#" -gt 0 ]; do case "\$1" in -o) out="\$2"; shift ;; -*) ;; *) url="\$1" ;; esac; shift; done
+case "\$url" in
+  https://github.com/$repo/releases.atom) echo 'releases/tag/v$to' ;;
+  https://github.com/$repo/releases/download/v$to/images.env) cp "$T/served/images.env" "\$out" ;;
+  https://github.com/$repo/releases/download/v$to/docker-compose.images.yml) cp "$T/served/docker-compose.images.yml" "\$out" ;;
+  *) echo "updater-press: the guide's block asked for \$url" >&2; exit 22 ;;
+esac
+EOF
+  chmod +x "$T/bin/curl"
+  (cd "$T" && PATH="$T/bin:$PATH" bash block.sh </dev/null) >"$T/block.log" 2>&1 || { tail -n 20 "$T/block.log" | cut -c1-300; bad "the guide's block failed"; exit 1; }
+  say "it ended with: $(tail -n 1 "$T/block.log" | cut -c1-300)"
+  files=(-f "$T/docker-compose.images.yml")
+  grep -qxF "BOSSMAN_HOST_PORT=$port" "$T/images.env" && grep -qxF "BOSSMAN_VERSION=$to" "$T/images.env" && ok "the guide's block works, and it carried the owner's own settings across" \
+    || { bad "the guide's block lost the owner's settings or did not bring the new release's"; exit 1; }
+  cmp -s "$T/from/docker-compose.images.yml" "$T/files-before-update/docker-compose.images.yml" && ok "it kept a copy of the old files" || bad "it kept no copy of the old files"
   first_updater="$(docker inspect -f '{{.Id}}' "$UP")"
   began_with="$(updater_digest)"
 else

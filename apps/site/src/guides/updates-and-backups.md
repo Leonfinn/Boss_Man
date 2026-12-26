@@ -23,6 +23,62 @@ You need no scripts and no source code. Run the commands below in the folder wit
 
 Take a new release from **Settings → Server and runner → Updates**: choose **Install** and the version. The steps, and what you see, are in [How updates work](/guides/how-updates-work#on-an-image-install). The runners update with the release, so there is no separate runner update. **Build and update runners** and `scripts/deploy.sh` do not apply to this install.
 
+### Updating when the Install button fails
+
+**Did you install 0.1.0-beta.5, beta.6 or beta.7 from the ready-made images?** Then the **Install** button can't work until you do this once. In those releases the updater, the helper that installs new versions, has no way out to the internet (beta.5 and beta.6) or nowhere to write a temporary file (all three). A newer version fixes it, and from then on the button works for every update.
+
+You are in the right place if **Install** stopped with one of these, and your server stayed on the version it had:
+
+- "no answer in time", or "The updater can't reach GitHub from this install"
+- "The updater's list of trusted signers is out of date"
+- "The updater couldn't write a temporary file on this machine"
+
+**What happens.** You paste one block. It downloads the newest release's two files, keeps a copy of your old ones and carries your own settings across. Then it restarts Boss Man's database, the part that serves its pages, and the updater, so Boss Man is away for a short while and agents' work stops. After that the new updater moves the server by itself, as the button does: it checks the release's signature, backs up the database, starts the new version beside the old one, and goes back by itself if the new one fails in its first 15 minutes.
+
+**Before you start:**
+
+1. Check that no update is running: **Settings → Server and runner → Updates** shows no steps and no 15-minute watch.
+2. Pick a time when no agent is working, or [ask agents to wrap up](/guides/stopping-work#ask-agents-to-wrap-up).
+3. Copy your keys and your newest backups off the machine, with the two commands further down: [the backups](#backups-made-before-each-update) and [the keys](#copy-the-two-keys).
+
+**Then paste this**, in the folder with `images.env`:
+
+```sh Run in the folder with images.env
+(
+set -e
+V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3)
+[ -n "$V" ] || { echo "Nothing was changed: the newest release could not be found. Wait a few minutes and paste this again."; exit 1; }
+P=$(docker compose --env-file images.env -f docker-compose.images.yml config | sed -n 's/^name: //p')
+[ -n "$(docker ps -aq --filter "label=com.bossman.install=$P")" ] || { echo "Nothing was changed: no Boss Man called '$P' runs here. Are you in the right folder?"; exit 1; }
+mkdir -p new-files
+curl -fsSL -o new-files/docker-compose.images.yml "https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.images.yml"
+curl -fsSL -o new-files/images.env "https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env"
+grep -q '/tmp:size=16m' new-files/docker-compose.images.yml || { echo "Nothing was changed: the newest release, $V, does not have the fix yet."; exit 1; }
+awk -F= 'NR==FNR { if (/^[A-Za-z_]/) new[$1]=1; next } /^[A-Za-z_]/ && !($1 in new)' new-files/images.env images.env > new-files/own-settings
+cat new-files/own-settings >> new-files/images.env
+docker compose --env-file new-files/images.env -f new-files/docker-compose.images.yml pull
+[ -d files-before-update ] || { mkdir files-before-update; cp images.env docker-compose.images.yml files-before-update/; }
+cp new-files/images.env new-files/docker-compose.images.yml .
+docker rm -f "$P-updater"
+docker compose --env-file images.env -f docker-compose.images.yml up -d
+echo "The new files are in place. The updater now installs $V by itself."
+)
+```
+
+**Success:** the last line starts "The new files are in place." Within a few minutes **Settings → Server and runner → Updates** shows the update's steps, and then that the server is on the new version. If the last line is anything else, it says what stopped. You can then paste the block again: it changes nothing until everything has been downloaded.
+
+- **Your own settings.** Lines you added to `images.env`, such as the address or port, are carried over. If you changed something inside `docker-compose.images.yml` itself, make that change again in the new file: your old one is in the folder `files-before-update`.
+- **The line that removes the updater** (`docker rm -f`) is there because an updater that has already updated itself blocks the start command. It removes only that helper, no data. This is a stopgap until that fault is fixed.
+- **You used the earlier fix** (a file called `update-fix.yml`)? Paste the same block. You don't need that file any more.
+- **"does not have the fix yet":** the fixed release isn't out. To update before it is, use the steps under "Until a release with the fix is out" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md).
+- **If it goes back to the old version,** or shows no steps after 15 minutes, run `docker logs --tail 40 boss-man-updater` and tell the CEO in chat what it says. Your data is unchanged.
+
+Never run `docker compose down -v`: `-v` deletes the volumes that hold your database and keys.
+
+**Where this has been run:** not yet confirmed.
+
+If your install is from before 0.1.0-beta.5 and the Updates page says "This server was made before the Install button existed", follow [Install a release by hand](/guides/install-a-release-by-hand) instead.
+
 ### Backups made before each update
 
 An image install makes two kinds of database backup. Both go into the same Docker volume, `boss-man_backups`:

@@ -49,12 +49,15 @@ const pages = [
   {
     path: "/guides/updates-and-backups.html",
     commands: [
+      // BOS-4805: the one-paste update for an install whose Install button cannot work.
+      { snippet: "files-before-update", must: "/tmp:size=16m" },
       { snippet: "boss-man-backups.tgz", must: "umask 077 &&" },
       { snippet: "boss-man-keys.tgz", must: "umask 077 &&" },
       { snippet: "before-restore-", must: "umask 077;" },
     ],
     shots: [
-      { name: "backups", title: "Backups made before each update" },
+      { name: "button-fails", title: "Updating when the Install button fails" },
+      { name: "backups", title:"Backups made before each update" },
       { name: "keys", title: "Copy the two keys" },
       { name: "restore", title: "Restore the live database" },
     ],

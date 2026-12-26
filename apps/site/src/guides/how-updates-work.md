@@ -40,7 +40,9 @@ A blue/green install keeps two copies of the server, called blue and green, and 
 
 ## On an image install
 
-**Not yet confirmed on a real image install:** the **Install** button below has not been tried on one yet.
+**Did you install from 0.1.0-beta.5, beta.6 or beta.7?** The **Install** button can't work there until you do one step by hand, once: see [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails).
+
+**Tried on one real image install so far:** with that step done, the button took a Debian 12 machine from beta.6 to beta.7 on 25 December 2026.
 
 Once a day, Boss Man checks whether a new release is out.
 
