@@ -32,6 +32,7 @@ import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stu
 import { lineClearReason } from "./stuck-line-rules.js";
 import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
 import { folderFlag } from "./folder-ceilings.js";
+import { dailyInstallFreshReason } from "./stuck-ledger-daily-install.js";
 import { groupedUndeliveredQuestion, type UndeliveredGroup, type UndeliveredMember } from "./fault-match.js";
 import type { ActiveWait } from "./update-waits.js";
 
@@ -121,8 +122,8 @@ export type ClearWhen =
   | { kind: "hostWarningGone"; key: string }
   /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
   | { kind: "ceoCardAnswered"; decisionId: string }
-  /** A token-expiry card (BOS-2825): that secret now has a newer version, so a new value was saved. */
-  | { kind: "secretReplaced"; secretId: string; version: number }
+  /** A token-expiry card (BOS-2825): that secret now has a newer version (a new value was saved), or its end date changed (BOS-4012). */
+  | { kind: "secretReplaced"; secretId: string; version: number; expiresAt?: string | null }
   /** BOS-2870: the card about a review hold left unreleased: the hold was released or cancelled. */
   | { kind: "holdClosed"; holdId: string }
   /** DR-085 (BOS-3245): a stuck-work fault from the ledger's table: its rule's `met` is now true (stuck-ledger.ts). */
@@ -150,6 +151,8 @@ export type ClearWhen =
   | { kind: "fundingFiguresAgree"; sourceId: string }
   /** BOS-3548: a Boss Man folder is back under its ceiling, or has stopped growing, or is no longer measured (folder-over-ceiling's fault). */
   | { kind: "folderUnderCeiling"; key: string }
+  /** BOS-4225: the daily install test's stored newest run is fresh and green again (daily-install-stale's fault). */
+  | { kind: "dailyInstallFresh"; companyId: string }
   /**
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
@@ -164,6 +167,13 @@ type Card = { id: string; companyId: string; status: string; createdAt: Date; qu
 export function clearWhenOf(context: unknown): ClearWhen[] {
   const raw = (context as { clearWhen?: unknown } | null)?.clearWhen;
   if (!Array.isArray(raw)) return [];
+  // Cards raised before BOS-4012 keep the token's date only in tokenExpiry.expiresAt; fall back to it so clearing or
+  // moving the stored date still closes them.
+  const tokenExpiry = (context as { tokenExpiry?: unknown } | null)?.tokenExpiry;
+  const raisedExpiresAt =
+    tokenExpiry && typeof tokenExpiry === "object" && typeof (tokenExpiry as Record<string, unknown>).expiresAt === "string"
+      ? ((tokenExpiry as Record<string, unknown>).expiresAt as string)
+      : undefined;
   const out: ClearWhen[] = [];
   for (const x of raw) {
     if (!x || typeof x !== "object") continue;
@@ -260,7 +270,15 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         if (typeof c.decisionId === "string") out.push({ kind: "ceoCardAnswered", decisionId: c.decisionId });
         break;
       case "secretReplaced":
-        if (typeof c.secretId === "string" && typeof c.version === "number") out.push({ kind: "secretReplaced", secretId: c.secretId, version: c.version });
+        if (typeof c.secretId === "string" && typeof c.version === "number") {
+          const expiresAt = typeof c.expiresAt === "string" || c.expiresAt === null ? c.expiresAt : raisedExpiresAt;
+          out.push({
+            kind: "secretReplaced",
+            secretId: c.secretId,
+            version: c.version,
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+          });
+        }
         break;
       case "sweepStepOk":
         if (typeof c.step === "string") out.push({ kind: "sweepStepOk", step: c.step });
@@ -309,6 +327,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "folderUnderCeiling":
         if (typeof c.key === "string") out.push({ kind: "folderUnderCeiling", key: c.key });
+        break;
+      case "dailyInstallFresh":
+        if (typeof c.companyId === "string") out.push({ kind: "dailyInstallFresh", companyId: c.companyId });
         break;
       case "undeliveredGroupCleared":
         out.push({ kind: "undeliveredGroupCleared" });
@@ -555,9 +576,12 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "ceoCardAnswered":
         return ceoCardAnsweredReason(db, c.decisionId);
       case "secretReplaced": {
-        const [s] = await db.select({ version: secrets.version, name: secrets.name }).from(secrets).where(eq(secrets.id, c.secretId));
+        const [s] = await db.select({ version: secrets.version, name: secrets.name, expiresAt: secrets.expiresAt }).from(secrets).where(eq(secrets.id, c.secretId));
         if (!s) return "the secret is no longer on record";
-        return s.version > c.version ? `a new value was saved for ${s.name}` : null;
+        if (s.version > c.version) return `a new value was saved for ${s.name}`;
+        if (c.expiresAt !== undefined && (s.expiresAt ?? null) !== (c.expiresAt ?? null))
+          return s.expiresAt ? `the end date for ${s.name} was changed` : `the end date was removed from ${s.name}`;
+        return null;
       }
       case "holdClosed": {
         const [h] = await db.select({ status: reviewHolds.status, closedBy: reviewHolds.closedBy }).from(reviewHolds).where(eq(reviewHolds.id, c.holdId));
@@ -600,6 +624,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       }
       case "folderUnderCeiling":
         return (await folderFlag(db, c.key, now())) ? null : "the folder is back under its ceiling, or has stopped growing";
+      case "dailyInstallFresh":
+        return dailyInstallFreshReason(db, c.companyId, now());
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone
         // ticks it on (a publish by hand or by the CEO/PM), or the feature goes from record. The keep-off

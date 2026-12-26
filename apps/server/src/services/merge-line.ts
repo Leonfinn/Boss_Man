@@ -50,7 +50,7 @@
 // lookup off the company-wide range), so it survives a server restart. Recording never fails the merge it
 // describes: a write error is swallowed. The rows carry no agent, so the brief and "what did this run do"
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -75,6 +75,8 @@ export type MergeLineEvent =
   | { event: "check_ended"; check: string; way: CheckWay; jobId?: string; passed: boolean | null; why?: string }
   | { event: "hold_started"; hold: HoldReason; note?: string; carried?: Array<{ ticketId: string; title: string }>; decisionId?: string | null }
   | { event: "hold_ended"; hold: HoldReason; since: string; heldMs: number }
+  /** BOS-4157: CEO (or owner) let one held ticket past a release-window hold by hand, with who did it and why. */
+  | { event: "hold_overridden"; hold: HoldReason; by: string; note: string }
   | { event: "merged"; commit: string | null }
   /** BOS-1461: a merge attempt that did not land, with why (`reason`) and the check job it was about, when there is one. */
   | { event: "attempt_failed"; reason: FailReason; jobId?: string; note?: string }
@@ -191,6 +193,7 @@ const SUMMARY: { [K in MergeLineEvent["event"]]: (e: Extract<MergeLineEvent, { e
   check_ended: (e) => `Merge line: check ${e.passed === true ? "passed" : e.passed === false ? "failed" : "did not finish"}`,
   hold_started: (e) => (e.hold === "turn" ? `Merge line: waiting behind another ticket's landing turn${e.note ? `: ${e.note}` : ""}` : `Merge line: held (${e.hold})${e.note ? `: ${e.note}` : ""}`),
   hold_ended: (e) => `Merge line: hold (${e.hold}) ended after ${Math.round(e.heldMs / 60_000)} min`,
+  hold_overridden: (e) => `Merge line: hold (${e.hold}) overridden by ${e.by}: ${e.note}`,
   merged: (e) => `Merge line: merged${e.commit ? ` as ${e.commit.slice(0, 12)}` : ""}`,
   attempt_failed: (e) => `Merge line: merge attempt failed (${e.reason})${e.note ? `: ${e.note}` : ""}`,
   train_clash: (e) => {
@@ -503,14 +506,26 @@ const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extrac
   a.hold === b.hold &&
   (a.carried ?? []).map((c) => c.ticketId).sort().join(",") === (b.carried ?? []).map((c) => c.ticketId).sort().join(",");
 
+/** True when the ticket is in review and has not changed state since `at`. A ticket reopened after its merge has, so its next merge is recorded in full. */
+async function stillInReviewSince(db: Db, ticketId: string, at: Date): Promise<boolean> {
+  const [row] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), lte(tickets.stateChangedAt, at)));
+  return !!row;
+}
+
 /**
  * Records one moment of a ticket's pass through the merge line. Closes an open hold first when anything else
  * happens. A repeat of the hold already open is not written again, and "left" (and a hold) is only written for
  * a ticket that is in the line, so moving an unapproved ticket out of review leaves no row. Never throws.
+ *
+ * BOS-4612: a server stop between the "merged" row and the move out of review leaves a landed ticket in review, and the
+ * restart lands it again only to finish that move. Nothing is written for that second pass (no "attempt", no second
+ * "merged"), so the merge counts once.
  */
 export async function lineEvent(db: Db, t: { id: string; companyId: string }, e: MergeLineEvent, at: Date = new Date()): Promise<void> {
   try {
-    const prev = (await lastEvent(db, t.id))?.detail;
+    const before = await lastEvent(db, t.id);
+    const prev = before?.detail;
+    if (before && prev?.event === "merged" && (await stillInReviewSince(db, t.id, before.at))) return;
     const inLine = !!prev && prev.event !== "merged" && prev.event !== "left";
     if ((e.event === "left" || e.event === "hold_started") && !inLine) return;
     if (e.event === "merged" && prev?.event === "merged") return;

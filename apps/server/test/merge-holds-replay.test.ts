@@ -13,7 +13,7 @@ import { resetTrains } from "../src/services/merge-train.js";
 import { createHold, mergeHolds, mergeWaits } from "../src/services/review-holds.js";
 import { isSignoffPending, ReviewHeldError } from "../src/services/review-common.js";
 import { reviewContext, type ReviewDeps } from "../src/services/review-ctx.js";
-import { RELEASE_WINDOW_LIMIT_MS, releaseWindowKey, type ReleaseWindowState } from "../src/services/release-window.js";
+import { RELEASE_WINDOW_LIMIT_MS, recordDocsRecordChange, releaseWindowKey, type ReleaseWindowState } from "../src/services/release-window.js";
 import { DEC7_CHECK_JOBS, DEC7_HOLD_EVENTS } from "./fixtures/merge-line-7-dec.js";
 
 const shared = openPglite();
@@ -163,6 +163,33 @@ describe("24h live hold & takeover replay through refuseIfHeld beforePush (BOS-3
       .values({ companyId: co!.id, projectId: p!.id, title: "Blocker", number: 900, assigneeAgentId: dev!.id, systemState: "in_progress" })
       .returning();
 
+    // BOS-4157: a half-made release window holds workflow-file and docs-record changes through the same live rows and
+    // takeovers, and releases them once a Release succeeds (the window closes).
+    const now = new Date();
+    const wState: ReleaseWindowState = {
+      record: "b".repeat(40),
+      seen: true,
+      checkedAt: now.toISOString(),
+      open: {
+        record: "b".repeat(40),
+        openedAt: now.toISOString(),
+        closesBy: new Date(now.getTime() + RELEASE_WINDOW_LIMIT_MS).toISOString(),
+        halfMade: { runId: 12, url: "https://github.example.com/runs/12", version: "0.1.0-beta.5", failedAt: now.toISOString() },
+      },
+    };
+    await db.insert(settings).values({ key: releaseWindowKey(p!.id), value: wState }).onConflictDoUpdate({ target: settings.key, set: { value: wState } });
+    const heldByWindow = async (title: string, diffFiles: string[], docsRecord = false) => {
+      const [t] = await db
+        .insert(tickets)
+        .values({ companyId: co!.id, projectId: p!.id, title, number: 910 + diffFiles.length + (docsRecord ? 1 : 0), assigneeAgentId: dev!.id, systemState: "review", diffFiles })
+        .returning();
+      await db.insert(activity).values({ companyId: co!.id, ticketId: t!.id, kind: "merge_line", summary: "Merge line: approved", detail: { event: "approved", by: "Reviewer" } });
+      if (docsRecord) await recordDocsRecordChange(db, t!.id, true);
+      return t!.id;
+    };
+    const wfId = await heldByWindow("Workflow held", [".github/workflows/ci.yml"]);
+    const docsId = await heldByWindow("Docs record held", ["CHANGELOG.md"], true);
+
     let seq = 1;
     const heldTickets: Array<{ id: string; kind: string; clear: () => Promise<void> }> = [];
     let takeovers = 0;
@@ -175,6 +202,10 @@ describe("24h live hold & takeover replay through refuseIfHeld beforePush (BOS-3
         // Every still-held ticket remains held after takeover.
         for (const h of heldTickets) {
           expect((await mergeHolds(db, h.id)).length).toBeGreaterThan(0);
+        }
+        for (const id of [wfId, docsId]) {
+          expect((await mergeHolds(db, id)).some((h) => h.kind === "release_window")).toBe(true);
+          expect(await rctx.refuseIfHeld(id, { beforePush: true }).catch((e) => e)).toBeInstanceOf(ReviewHeldError);
         }
         continue;
       }
@@ -242,15 +273,8 @@ describe("24h live hold & takeover replay through refuseIfHeld beforePush (BOS-3
     await createHold(db, { ticketId: revT!.id, reviewRequestId: null, reviewerAgentId: rev!.id, reason: "Hold for sequence", releaseAt: null, waits: [{ ticketId: blocker!.id }] });
     expect(await rctx.refuseIfHeld(revT!.id, { beforePush: true }).catch((e) => e)).toBeInstanceOf(ReviewHeldError);
 
-    const [winT] = await db
-      .insert(tickets)
-      .values({ companyId: co!.id, projectId: p!.id, title: "Workflow held", number: seq++, assigneeAgentId: dev!.id, systemState: "review", diffFiles: [".github/workflows/ci.yml"] })
-      .returning();
-    await db.insert(activity).values({ companyId: co!.id, ticketId: winT!.id, kind: "merge_line", summary: "Merge line: approved", detail: { event: "approved", by: "Reviewer" } });
-    const now = new Date();
-    const wState: ReleaseWindowState = { record: "b".repeat(40), seen: true, checkedAt: now.toISOString(), open: { record: "b".repeat(40), openedAt: now.toISOString(), closesBy: new Date(now.getTime() + RELEASE_WINDOW_LIMIT_MS).toISOString() } };
-    await db.insert(settings).values({ key: releaseWindowKey(p!.id), value: wState }).onConflictDoUpdate({ target: settings.key, set: { value: wState } });
-    expect(await rctx.refuseIfHeld(winT!.id, { beforePush: true }).catch((e) => e)).toBeInstanceOf(ReviewHeldError);
+    expect((await mergeHolds(db, wfId)).some((h) => h.kind === "release_window")).toBe(true);
+    expect((await mergeHolds(db, docsId)).some((h) => h.kind === "release_window")).toBe(true);
 
     expect(takeovers).toBe(3);
     expect(heldTickets.length).toBe(8);
@@ -259,6 +283,14 @@ describe("24h live hold & takeover replay through refuseIfHeld beforePush (BOS-3
     for (const h of heldTickets) {
       await h.clear();
       await expect(rctx.refuseIfHeld(h.id, { beforePush: true })).resolves.toBeUndefined();
+    }
+
+    // A Release run succeeds (window closes): the half-made holds lift and both tickets may push again.
+    const closedState: ReleaseWindowState = { ...wState, open: null };
+    await db.insert(settings).values({ key: releaseWindowKey(p!.id), value: closedState }).onConflictDoUpdate({ target: settings.key, set: { value: closedState } });
+    for (const id of [wfId, docsId]) {
+      await db.update(reviewHolds).set({ status: "released", closedAt: new Date(), closedBy: "Boss Man" }).where(and(eq(reviewHolds.ticketId, id), eq(reviewHolds.status, "open")));
+      await expect(rctx.refuseIfHeld(id, { beforePush: true })).resolves.toBeUndefined();
     }
   });
 });

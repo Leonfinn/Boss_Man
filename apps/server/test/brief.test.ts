@@ -180,6 +180,23 @@ describe("ticket agent brief (R84)", () => {
     expect(b).not.toContain("Someone else's");
   });
 
+  it("adds a card's Why line after its recommended answer, and none on a card with one button or no reason (BOS-3849)", async () => {
+    await ctx.db.insert(decisions).values({ companyId: cid(), kind: "question", question: "Which session store?", options: ["Redis", "Postgres"], recommendedOption: "Postgres", recommendedWhy: "It is already running.", raisedByAgentId: ctx.dev.id });
+    const devBrief = await brief(ctx.dev.id, "worker");
+    expect(devBrief).toContain('"Which session store?" (recommended: Postgres; Why: It is already running.)');
+
+    await ctx.db.insert(decisions).values([
+      { companyId: cid(), kind: "question", question: "Use deSEC for DNS?", options: ["Yes", "No"], recommendedOption: "Yes", recommendedWhy: "It is the cheaper of the two.", tier: "ceo" },
+      { companyId: cid(), kind: "question", question: "Which colour?", options: ["Red", "Blue"], recommendedOption: "Red", tier: "ceo" },
+      { companyId: cid(), kind: "question", question: "Disk is filling.", options: ["Got it"], recommendedOption: "Got it", recommendedWhy: "A one-button card tags nothing.", tier: "ceo" },
+    ]);
+    const ceoBrief = await brief(ctx.co.ceo.id, "ceo");
+    expect(ceoBrief).toContain('Decision: "Use deSEC for DNS?" (recommended: Yes; Why: It is the cheaper of the two.)');
+    expect(ceoBrief).toContain('Decision: "Which colour?" (recommended: Red)');
+    expect(ceoBrief).toContain('Decision: "Disk is filling." (recommended: Got it)');
+    expect(ceoBrief).not.toContain("A one-button card tags nothing.");
+  });
+
   it("lists changes that touch my tickets, their blockers and dependents, and leaves out the rest and my own", async () => {
     const mine = await ctx.ticket("Add checkout", { assigneeAgentId: ctx.dev.id });
     const blocker = await ctx.ticket("Pick a provider");

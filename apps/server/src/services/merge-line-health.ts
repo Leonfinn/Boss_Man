@@ -288,11 +288,37 @@ export function slowText(s: SlowLine, clock: (iso: string) => string): string {
   return `Merging, but slowly: ${slowLineCounts(s)}${eta}${last}.${s.advice ? ` ${s.advice}` : ""}`;
 }
 
+/**
+ * The stuck verdict in the banner's words: what is stuck, why, and the one step that fixes it, then how many wait behind it.
+ * BOS-4386: the jam alert and the CEO's brief both read this, so the CEO never tells the owner something the banner contradicts.
+ */
+export function stuckWords(s: StuckLine): { title: string; body: string } {
+  const end = (t: string) => (/[.!?]$/.test(t) ? t : `${t}.`);
+  return {
+    title: s.title,
+    // R43: the banner's own words for this figure (mergeQueue.behindIt).
+    body: `${end(s.reason)} Fix: ${end(s.fix)}${s.others > 0 ? ` ${figureText("mergeQueue.behindIt", s.others)}.` : ""}`,
+  };
+}
+
 /** The held line as one plain sentence; `clock` turns the start into HH:MM (the server uses UTC). Amber, never "stuck". */
 export function heldText(h: HeldLine, clock: (iso: string) => string): string {
   const fixes = h.fixes.map(fixText).join(" and ");
   const owner = h.fixes.some((f) => f.ownerUpdate) ? " It goes on once you run the server update." : " They merge by themselves once it is merged and live.";
   return `Merges are held: ${figureText("mergeQueue.heldBehindFix", h.held)} the fix ${fixes}${h.since ? `, since ${clock(h.since)}` : ""}.${owner}`;
+}
+
+/**
+ * BOS-4386: the red or amber banner the owner sees, as the one text the CEO's brief carries: "Merges are stuck: <title>. <why> Fix: ..."
+ * for a stuck line, the held sentence for a line held behind a fix, null when the line shows no banner. `clock` turns a time into HH:MM.
+ */
+export function lineBannerText(line: MergeLineHealth, clock: (iso: string) => string): string | null {
+  if (line.state === "stuck") {
+    const w = stuckWords(line);
+    return `Merges are stuck: ${w.title}. ${w.body}`;
+  }
+  if (line.state === "held_behind_fix") return heldText(line, clock);
+  return null;
 }
 
 /** The paused line as one plain sentence; `clock` turns a time into HH:MM (the server uses UTC). */
