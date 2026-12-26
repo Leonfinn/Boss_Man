@@ -11,7 +11,7 @@ lead: Boss Man backs up its database before every update. This guide covers upda
 
 For what an update changes, whether work stops and what you press, in plain words, see [How updates work](/guides/how-updates-work). This page has the command-line steps.
 
-**Which install do you have?** If your Boss Man folder holds `images.env` and `docker-compose.images.yml`, you installed from ready-made images: read [On an image install](#on-an-image-install) just below, and skip the rest of the page. If you cloned the code into a `src` folder and built it, everything after that section is for you.
+**Which install do you have?** If your Boss Man folder holds `images.env` and `docker-compose.images.yml`, you installed from ready-made images: read [On an image install](#on-an-image-install) and the image-install part of [Go back to an earlier version](#go-back-to-an-earlier-version) just below, and skip the rest of the page. If you cloned the code into a `src` folder and built it, read the build-from-source part of [Go back to an earlier version](#go-back-to-an-earlier-version), then the rest of the page.
 
 ## On an image install
 
@@ -49,6 +49,24 @@ The master key is in the volume `boss-man_config` and the database password in `
 The file is readable only by you and holds your keys. Move it off the machine to somewhere only you can open, then delete it here with `rm boss-man-keys.tgz`.
 
 [Export a company](#export-a-company), at the end of this page, works the same on both installs.
+
+## Go back to an earlier version
+
+### Image install
+
+For 15 minutes after a server update, Boss Man watches the new version and switches back to the old one by itself if the new one fails. After those 15 minutes there is no switch back in the app: **Settings → Server and runner → Updates** offers only newer releases, and the previous version stays on the machine, stopped, until the next update removes it.
+
+To go back to an earlier version after that, restore a database backup into a fresh install of that version. The full steps, including how to stop the old install before you start the new one, are under "Going back after an update" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md).
+
+**The backup holds the database only.** Agents' working files, and any work not yet merged or pushed to your git host, are not in it, whatever their age, so merge or push what you want to keep first. A restore also loses everything Boss Man recorded after the backup. Clearing the machine with "Start again from nothing" deletes the working files for good; using a new machine keeps the old copy until you are happy. Follow the steps in docs/35 to copy the keys and backups off the machine first.
+
+The restore steps were confirmed on a Debian 12 machine with Docker on 20 December 2026. Going back to an older release this way is not yet confirmed.
+
+### Build from source
+
+If only the code is wrong, put the previous code back; your data stays as it is. On a single-server install, run `scripts/deploy.sh --rollback` from the `src` folder as root. On a blue/green install, the rollback steps are under "Go back to the previous release after the 15 minutes" in [docs/06-install-truenas.md](@repo/blob/main/docs/06-install-truenas.md); run them there as root (not yet confirmed on a real host). They start the old colour, hand over and check, put themselves back if the checks fail, and never touch the database.
+
+If the data itself is damaged, that is a database restore, not a code rollback: see [Restore the live database](#restore-the-live-database) below. It replaces the live data and loses everything written after the backup.
 
 ## Update the server
 

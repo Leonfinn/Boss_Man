@@ -92,7 +92,7 @@ describe("priority watch: what counts as a next step", () => {
     // BOS-3879: this server has no train for the project (taken/capacity null), so the check-slot reading and older words stand.
     const line = { event: "hold_started", hold: "train", at: ago(8 * MIN) };
     expect(causes(facts({ state: "review", line, seatsFree: true }))).toEqual(["seat_free"]);
-    // BOS-3642: the alarm's own words say "a place in the merge queue", never "merge-train seat".
+    // BOS-3642 / BOS-4217: the alarm's own words say "a place in the merge queue", never "merge-train seat".
     const [alarm] = judge(facts({ state: "review", line, seatsFree: true }), NOW).alarms;
     expect(alarm!.text).toMatch(/for a place in the merge queue while a check slot is free$/);
     expect(causes(facts({ state: "review", line, seatsFree: false }))).toEqual([]);
@@ -113,6 +113,13 @@ describe("priority watch: what counts as a next step", () => {
     const [alarm] = judge(facts({ state: "review", line, seatsFree: true, taken: 2, capacity: 4 }), NOW).alarms;
     expect(alarm!.cause).toBe("seat_free");
     expect(alarm!.text).toMatch(/\(2 of 4 places taken\)/);
+  });
+
+  it("an interrupted hold is a deliberate restart wait, not a free place (BOS-4217)", () => {
+    const line = { event: "hold_started", hold: "train", why: "interrupted", at: ago(10 * MIN) };
+    const v = judge(facts({ state: "review", line, seatsFree: true, taken: 0, capacity: 3 }), NOW);
+    expect(v.alarms).toEqual([]);
+    expect(v.underWay.join(" ")).toContain("waiting to restart after the server update");
   });
 
   it("registers its wake as one that is never dropped", () => {
@@ -675,6 +682,54 @@ describe("priority watch: the sweep", () => {
     await ctx.db.insert(runs).values({ companyId: ctx.company.id, ticketId: t.id, startedAt: ago(MIN) });
     // A live run is not progress, so the episode is kept (BOS-4587).
     expect(await ctx.watch.run(true)).toMatchObject({ told: 0, cleared: 0 });
+  });
+
+  it("BOS-4217: a cause change in a train wait keeps the wait's first start and alarm key, across more than six rows", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const t = await c.ticket("Urgent, seat wait");
+    await c.db.update(tickets).set({ urgent: true, systemState: "review", lastActivityAt: ago(30 * MIN) }).where(eq(tickets.id, t.id));
+    const m = (min: number) => new Date(NOW.getTime() - min * MIN);
+    const row = (event: string, at: Date, hold?: string, why?: string) =>
+      c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: MERGE_LINE_KIND, summary: event, detail: { event, ...(hold ? { hold } : {}), ...(why ? { why } : {}) }, at });
+    await row("hold_started", m(20), "train", "slots_full");
+    let prev = 20;
+    for (const [min, why] of [[17, "update_hold"], [14, "slots_full"], [11, "update_hold"], [8, "slots_full"]] as const) {
+      await row("hold_ended", new Date(m(prev).getTime() + 1), "train");
+      await row("hold_started", m(min), "train", why);
+      prev = min;
+    }
+    await row("hold_ended", new Date(m(prev).getTime() + 1), "train");
+    await row("hold_started", m(2), "train", "update_hold");
+    // The newest row is two minutes old, but the unbroken wait began twenty minutes ago: it alarms once.
+    expect(await c.watch.run(true)).toMatchObject({ told: 1, ownerTold: 0, cleared: 0 });
+    expect(c.told[0]!.note).toContain("for a place in the merge queue");
+    // Another cause change does not restart the wait, move the mark, or wake the CEO again for the same key: the
+    // owner's escalation still fires past OWNER_AFTER_MS.
+    await row("hold_ended", new Date(m(1).getTime() + 1), "train");
+    await row("hold_started", new Date(m(1).getTime() + 2), "train", "slots_full");
+    c.advance(OWNER_AFTER_MS);
+    expect(await c.watch.run(true)).toMatchObject({ told: 0, cleared: 0, ownerTold: 1 });
+    expect(c.told).toHaveLength(1);
+    expect(c.sent).toHaveLength(1);
+  });
+
+  it("BOS-4217/BOS-4587: a restart's interrupted hold row is not movement, so a stopped urgent ticket's owner is still told once", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const t = await c.ticket("Urgent, restart wait");
+    await c.db.update(tickets).set({ urgent: true, systemState: "review", lastActivityAt: ago(30 * MIN) }).where(eq(tickets.id, t.id));
+    const m = (min: number) => new Date(NOW.getTime() - min * MIN);
+    const row = (event: string, at: Date, hold?: string, why?: string) =>
+      c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: MERGE_LINE_KIND, summary: event, detail: { event, ...(hold ? { hold } : {}), ...(why ? { why } : {}) }, at });
+    await row("attempt", m(30));
+    expect(await c.watch.run(true)).toMatchObject({ told: 1, ownerTold: 0, cleared: 0 });
+    // The restart sweep writes an interrupted train hold and starting again writes a passive attempt row: neither is movement.
+    await row("hold_started", m(10), "train", "interrupted");
+    await row("attempt", m(9));
+    c.advance(OWNER_AFTER_MS);
+    expect(await c.watch.run(true)).toMatchObject({ told: 0, cleared: 0, ownerTold: 1 });
+    expect(c.sent).toHaveLength(1);
   });
 
   it("review -> blocked made by the merge (merged, waiting for go-live) raises nothing; the same move with no merge still alarms (BOS-1774)", async () => {

@@ -102,6 +102,8 @@ describe("wake classes: the table", () => {
     "nothing is recorded yet about which version the server runs",
     // The status reason on a wake the maintenance hold stopped holding (BOS-1414), not a wake reason.
     "released: the runner update waited past its deadline and is waiting for the owner's answer; new runs are not held for it",
+    // The setup start-block reason shown to people (services/setup.ts, BOS-4794), not a wake reason.
+    "the company has no working account to run on yet",
   ]);
 
   it("classifies every reason the server uses to wake an agent", () => {
@@ -385,6 +387,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/github-watch.ts": NEVER_DROPPED + " (github feedback and github security are scheduled)",
     "services/review.ts": DROP_RECORDED + " (ci passed is scheduled and never dropped)",
     "services/release-log.ts": CHECKS_OUTCOME + " (a dropped release wake is logged and retried next pass)",
+    "services/release-result-watch.ts": CHECKS_OUTCOME + " (a dropped install-result wake is logged, the release is not marked seen, and the next pass wakes again)",
     "services/review-kinds.ts": NEVER_DROPPED,
     "services/runs.ts": NEVER_DROPPED,
     "services/scheduler.ts": CHECKS_OUTCOME + " (check due retries next tick; nudge reports the drop)",
@@ -395,6 +398,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/ticket-chat.ts": NEVER_DROPPED,
     "services/merge-stall.ts": NEVER_DROPPED + " (merge queue stalled is a waiting reason; deps.notify is the owner's notification, not a wake)",
     "services/milestone-risk.ts": CHECKS_OUTCOME + " (milestone at risk is a waiting reason, sent through tellOnce: a dropped, failed or no-CEO wake is logged and tried again next pass)",
+    "services/milestone-date.ts": NEVER_DROPPED + " (milestone date answered is a waiting reason: the PM who proposed the date is told the owner's answer)",
     "services/release-watch.ts": NEVER_DROPPED + " (deps.notify is the owner's notification, not a wake)",
     "services/github-ci-setting.ts": NEVER_DROPPED + " (deps.notify is the owner's note about a changed GitHub CI setting, not a wake)",
     "services/priority-watch.ts": NEVER_DROPPED + " (priority watch is a waiting reason; deps.notify is the owner's notification, not a wake)",

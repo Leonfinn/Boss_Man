@@ -1,7 +1,7 @@
 ---
 title: Agents and models
 seoTitle: Choose a model for each AI agent: Claude, Codex, OpenCode
-description: Pick Claude Code, Codex or OpenCode per agent, use a plan or API key, and handle plan limits.
+description: Pick Claude Code, Codex, OpenCode or Google's Antigravity per agent, use a plan or API key, and handle plan limits.
 group: Set it up your way
 order: 5
 lead: Each agent runs one of four agent programs, with a model and a thinking level you choose. This guide covers the AI accounts you can use and how to set each agent up.
@@ -55,7 +55,7 @@ Chats and reviews always carry on. Use the default if the account has no extra u
 
 Agents on Synthetic's unlimited models (their names start `infinite:`) are never held, because those runs don't spend the plan's credits. Another agent on the same plan with a normal model is still held.
 
-**More than one company on a plan.** The plan's card also shows how much of each weekly limit each company has used, under **By company**. See [Where to see what agents spend](/guides/what-agents-cost#where-to-see-what-agents-spend).
+**More than one company on a plan.** The plan's card also shows what each company has used, under **By company**. See [Where to see what agents spend](/guides/what-agents-cost#where-to-see-what-agents-spend).
 
 **Agents with nothing under Paid from.** A Claude agent with no funding source chosen uses the company's default Claude login. When that login's plan is used up, Boss Man holds these agents too and sends you one card. They start again by themselves when the plan resets. If Boss Man can't tell when that is, it tries one run every 30 minutes, and the hold ends as soon as a run works. **Run now** and **Priority 1** start a task despite the hold.
 
@@ -135,7 +135,7 @@ The sign-in reaches more than Gemini: Google's tool asks for access to the accou
 
 Google uses these conversations to improve its products unless you turn that off in Antigravity's settings. (Where exactly: not yet confirmed.)
 
-**What is left.** The runner reads Google's usage report every 10 minutes. The card shows what is left of the 5-hour and weekly limits, separately for Gemini models and for the other models Google's tool offers. If the runner can't read it, the card says the allowance is unknown. An agent is held only by its own model's limits, as in [When a plan is nearly used up](#when-a-plan-is-nearly-used-up). A Google subscription always holds work at its limit: Boss Man never runs Google agents on Google's paid AI credits, so the card has no extra-usage choice.
+**What is left.** The runner reads Google's usage report every 10 minutes. The card shows what is left of the 5-hour and weekly limits, separately for Gemini models and for the other models Google's tool offers. If the runner can't read it, the card says the allowance is unknown. An agent is held by its own model's limits, as in [When a plan is nearly used up](#when-a-plan-is-nearly-used-up). A model Boss Man can't match to a limit in the report is held by all of them. A Google subscription always holds work at its limit: Boss Man never runs Google agents on Google's paid AI credits, so the card has no extra-usage choice.
 
 **If Google signs you out.** Google agents wait, and you get one card. Press **Sign in to Google** on the Funding page again. The waiting work starts by itself once you are signed in, and the card closes.
 

@@ -60,8 +60,8 @@ const clock = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hou
 const hoursText = (ms: number) => waitedText(Math.max(0, Math.round(ms / 60_000)));
 
 /** The four lines, always in this order: Runner, Merges, Usage limits, Update. */
-export function healthLines(input: { health: HealthData | null | undefined; merges: MergeHealthView | null | undefined; stuck: StuckSummary | null; slow?: SlowSummary | null; running: number; companyId: string; now?: number; /** BOS-2819: false for a company with no code project: no Merges line. */ hasCode?: boolean; /** BOS-2814: a must-have is missing, so no agent can start. */ cantStart?: boolean }): HealthLine[] {
-  const { health, merges, stuck, slow, running, companyId, cantStart } = input;
+export function healthLines(input: { health: HealthData | null | undefined; merges: MergeHealthView | null | undefined; stuck: StuckSummary | null; slow?: SlowSummary | null; running: number; companyId: string; now?: number; /** BOS-2819: false for a company with no code project: no Merges line. */ hasCode?: boolean; /** BOS-2814: a must-have is missing, so no agent can start. */ cantStart?: boolean; /** BOS-4794: a must-have is missing for some agents while another can start. */ startBlocked?: boolean }): HealthLine[] {
+  const { health, merges, stuck, slow, running, companyId, cantStart, startBlocked } = input;
   const now = input.now ?? Date.now();
   const system = `#/settings/${companyId}/updates`;
   const runnerHref = `#/settings/${companyId}/runner`;
@@ -102,7 +102,7 @@ export function healthLines(input: { health: HealthData | null | undefined; merg
     const text = u.share === u.agents ? "Waiting for this company's share of a subscription." : `${who}${reset}.${u.share ? " Some wait for this company's share of a subscription." : ""}`;
     usage = { key: "usage", tone: "warn", symbol: "‖", state: figureText("usage.held", u.agents), pill: u.firstResetAt && !u.share ? `${u.agents} held till ${clock(u.firstResetAt)}` : `${u.agents} held`, text, href: "#/agents", linkText: "Agents" };
   } else if (cantStart) usage = { key: "usage", tone: "warn", symbol: "‖", state: "No usage limit holds, but no agent can start yet", pill: "Can't start yet", text: "Agents can't start until setup is finished.", href: "#/setup", linkText: "Finish setting up" };
-  else usage = { key: "usage", tone: "ok", symbol: "✓", state: "No agent held by a usage limit", pill: "No limit holds", text: "Every agent can start when it has work.", href: "#/agents", linkText: "Agents" };
+  else usage = { key: "usage", tone: "ok", symbol: "✓", state: "No agent held by a usage limit", pill: "No limit holds", text: startBlocked ? "No usage limit holds." : "Every agent can start when it has work.", href: "#/agents", linkText: "Agents" };
 
   let update: HealthLine;
   const up = health?.update;

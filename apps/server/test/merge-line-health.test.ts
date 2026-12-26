@@ -116,6 +116,21 @@ describe("mergeLineHealth", () => {
     expect(mergeLineHealth(input({ waiting: [row({ minutes: 3, stuck: false })], recent: [merged(600, 1)] }), { now: NOW })).toEqual({ state: "healthy" });
   });
 
+  it("BOS-4499: 3 merge checks running for 30 minutes, one waiting 48, last landing 50 minutes ago: not stuck", () => {
+    const running = [0, 1, 2].map((i) => ({ ticketId: `r${i}`, ref: `X-${i}`, title: `Run ${i}`, phase: "checking", startedAt: ago(30), startedBy: "Boss Man", minutes: 30, what: "merge_check", slot: i + 1, overLimit: false }));
+    const waiting = queue(1, { ticketId: "w1", ref: "X-10", minutes: 48 });
+    expect(mergeLineHealth(input({ running: running as never, waiting, recent: [merged(50, 1)] }), { now: NOW })).toEqual({ state: "healthy" });
+  });
+
+  it("BOS-4499: a slot that only just emptied is not stuck until the ledger's 10-minute grace passes", () => {
+    const waiting = queue(1, { ticketId: "w1", ref: "X-10", minutes: 46 });
+    const view = input({ waiting, recent: [merged(50, 1)] });
+    const ended = NOW.getTime() - 5 * 60_000;
+    expect(mergeLineHealth(view, { now: NOW, lastCheckEndedAt: ended }).state).toBe("healthy");
+    const later = new Date(ended + 11 * 60_000);
+    expect(mergeLineHealth(view, { now: later, lastCheckEndedAt: ended })).toMatchObject({ state: "stuck", cause: "no_landing" });
+  });
+
   it("a check running past the hour is stuck even while others land", () => {
     const running = [{ what: "merge_check", overLimit: true, ref: "X-9", title: "Nine", minutes: 130, phase: "checking" }] as never;
     expect(mergeLineHealth(input({ running, recent: [merged(5, 1)] }), { now: NOW })).toMatchObject({ state: "stuck", cause: "check_too_long", title: "X-9 has been in its check for 2 h 10 min" });
@@ -162,7 +177,7 @@ describe("the jam alert reads the same verdict", () => {
   let close: (() => Promise<void>) | undefined;
   afterEach(async () => void (await close?.()));
 
-  async function setup(view: { line: unknown }) {
+  async function setup(view: { line?: unknown; [key: string]: unknown }) {
     const { db, close: c } = await openPglite();
     close = c;
     const [co] = await db.insert(companies).values({ name: "Co", ticketPrefix: "X" } as never).returning({ id: companies.id });
@@ -193,6 +208,14 @@ describe("the jam alert reads the same verdict", () => {
     await c.service.run();
     expect(c.sent).toHaveLength(2);
     expect(c.sent.every((n) => n.level === "note")).toBe(true);
+  });
+
+  it("BOS-4499: sends nothing while merge checks are running inside their usual time (the ticket's case)", async () => {
+    const running = [0, 1, 2].map((i) => ({ ticketId: `r${i}`, ref: `X-${i}`, title: `Run ${i}`, phase: "checking", startedAt: ago(30), startedBy: "Boss Man", minutes: 30, what: "merge_check", slot: i + 1, overLimit: false }));
+    const waiting = queue(1, { ticketId: "w1", ref: "X-10", minutes: 48 });
+    const c = await setup({ running, waiting, recent: [merged(50, 1)] });
+    expect(await c.service.run()).toEqual({ alerted: 0, reminded: 0, cleared: 0 });
+    expect(c.sent).toEqual([]);
   });
 
   it("stuck flags the owner with the cause and the fix", async () => {
