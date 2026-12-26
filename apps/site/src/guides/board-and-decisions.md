@@ -89,7 +89,9 @@ A strip at the top of the board says how many tickets wait on you.
 
 ### Held in review
 
-Two agents sometimes change the same files. If one ticket is already approved and in the merge queue, the other waits in In review when it is finished, with an amber tag such as **Held · FERN-12**. Its reviews have not opened yet, so nobody spends time on code that is about to change.
+Two agents sometimes change the same files. A finished ticket can then wait in In review until approved work in the merge queue has merged. Its amber tag starts with **Held** and names the other ticket. Its reviews have not opened yet, so nobody spends time on code that is about to change.
+
+From 0.1.0-beta.8, Boss Man tries the merge first and holds the ticket only if the two changes really clash. The tag then names the file too, such as **Held · clashes with FERN-12 in app.ts**. In older releases, changing the same file is enough to be held.
 
 You do not need to do anything. When the other ticket merges, the reviews open by themselves. If the work no longer fits, it goes back to its agent first.
 
@@ -111,7 +113,7 @@ On the ticket page you can also:
 
 Open **Decisions** in the sidebar. The number beside it counts only the cards that need you now. Cards in "Waiting, nothing to do yet" are not in that number: the page heading shows them separately, for example "3 need you · 2 with the team". Alerts the team is still handling are folded under **Being handled by the team**.
 
-Each card shows what kind it is (Plan, Permission, Approval, Question, Stale blocker, Stalled run and others), what is being asked and the options.
+Each card shows what kind it is (Plan, Permission, Approval, Question, Stalled run and others), what is being asked and the options.
 
 Each card also says which project it is for, or **Company-wide** when it is not about one project. When cards come from more than one project, chips at the top filter the list: **All projects**, one chip per project, and **Company-wide**. Decisions remembers your choice in this browser. If no open card belongs to the project you chose any more, the list goes back to **All projects**.
 

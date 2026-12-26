@@ -1,7 +1,7 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep } from "@boss-man/shared";
+import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep, UncommittedFiles } from "@boss-man/shared";
 
 export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress };
 
@@ -140,8 +140,8 @@ export type Project = {
   landing: "merge" | "pull_request";
   gitHost: "github" | "gitea" | null;
   gitApiBase: string | null;
-  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge", "before_release" or "off". */
-  githubCi?: "every_merge" | "before_release" | "off";
+  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge", "review_only", "before_release" or "off". */
+  githubCi?: "every_merge" | "review_only" | "before_release" | "off";
   starred: boolean;
   ticketCostCapMicros: number | null;
   monthlyCapMicros: number | null;
@@ -232,16 +232,10 @@ export type Decision = {
   question: string;
   options: string[];
   recommendedOption: string | null;
+  /** BOS-3849: the one-line reason for the recommended answer (at most 160 characters); shown as "Why: …" under its button. */
+  recommendedWhy?: string | null;
   tier: "ceo" | "owner";
   createdAt: string;
-  /** An owner action made this card possibly out of date; the raising agent is checking it (BOS-123). */
-  staleAt?: string | null;
-  staleReason?: string | null;
-  /** BOS-1193: set while the card is being re-checked but still shown (urgent, a live run, a merge card): who is checking it. */
-  /** BOS-1691: `hidden` when it is off the main list for the re-check (a line shows in its place); `backBy` is the latest it returns. */
-  rechecking?: { by: string; stage: "author" | "ceo"; backBy?: string; hidden?: boolean } | null;
-  /** BOS-1193: set when nobody re-checked the card in an hour; says plainly who failed to. */
-  notRechecked?: string | null;
   companyName: string;
   agentName: string | null;
   /** The agent a CEO-tier decision is put to instead of the CEO (review policy). */
@@ -370,6 +364,10 @@ export type Ticket = {
   watchingFor?: string | null;
   watchUntil?: string | null;
   watchEndsAt?: string | null;
+  /** BOS-4626: true when watchEndsAt fell back to the 14-day default (no recorded date and no criteria rule). */
+  watchEndDefault?: boolean;
+  /** BOS-4626: when the watch began (go-live or merge), so a past-end tag counts days from the real start. */
+  watchStartedAt?: string | null;
   /** BOS-2934: merged, and it (or a check ticket's build) still waits for the update: counted as "waiting for go-live", not "watching". */
   goLiveWaiting?: boolean;
   /** BOS-2934: a check ticket whose build is itself still in the lane; the build's card counts the watch. */
@@ -382,6 +380,8 @@ export type Ticket = {
   heldBeforeReview?: string | null;
   /** BOS-1906: with reviewStage "checking", where its quick check stands ("running now", "no. 3 in line"). */
   checkLine?: string | null;
+  /** BOS-4231: with reviewStage "checking", its quick check has passed and GitHub's CI before review is held: on a merge-check fix, or because the git host refused the push or was unreachable. */
+  checkDeferred?: { why: "push" | "fix"; fixes: string[] } | null;
   /** BOS-2435: the git host's build result for a card in Review; null with no git host or no branch. */
   build?: { state: "passed" | "failed" | "running" | "none" | "unavailable"; failing: string[] } | null;
   /** A reviewer passed it but holds the merge (BOS-808). */
@@ -392,14 +392,12 @@ export type Ticket = {
   ownerQuestion?: string | null;
   /** The open card behind `ownerQuestion`, so the Board's button opens that exact card. */
   ownerQuestionId?: string | null;
-  /** The agent re-checking a card this ticket waits on (BOS-1193); the board says so instead of asking the owner to answer. */
-  recheckingBy?: string | null;
   approvedBy?: string | null;
 };
 /** A reviewer's "Passed, hold merge" (BOS-808): why, what it waits on, and the line the badge shows. */
 export type ReviewHold = { id: string; /** Boss Man placed it (no reviewer re-checks it): it releases itself. */ system?: boolean; reason: string; reviewer: string | null; releaseAt: string | null; ready: boolean; /** BOS-2870: when Boss Man first asked the holder to release it. */ readySince?: string | null; label: string; waits: Array<{ kind: "ticket" | "decision"; id: string; label: string; closed: boolean }> };
 export type TicketDetail = Ticket & { /** BOS-3077: when it went live and when it merged, for the "until" date of the wait line. */ liveAt?: string | null; mergedAt?: string | null;/** BOS-3076: set while its quick check is queued or running (Being checked); no reviewer is asked until it passes. */ checkHoldAt?: string | null;/** What the merged ticket's after-merge checks still wait for (BOS-1021). */ goLiveWait?: "server" | "runner" | "both" | "own" | null; hold?: ReviewHold | null; ref?: string | null; milestoneId: string | null; featureId: string | null; body: string | null; project: string; projectId: string; companyId: string; repoUrl: string | null; defaultBranch: string; assignee: string | null; mergeCommit: string | null; lastActivityAt: string; createdAt: string; landing: "merge" | "pull_request"; verifyCommand: string | null; ownerSignoff: boolean; pullRequestUrl: string | null; pullRequestNumber: number | null; pullRequestNote: string | null; watcherAgentId: string | null; watchEveryMinutes: number | null; watchedAt: string | null; monitorAt: string | null; monitorNote: string | null; monitorAttempts: number; monitorMax: number; acceptanceCriteria: Criterion[]; ownerSetup: string | null; /** The go-live card's opening lines (BOS-1650): what the setup changes, and what happens if it is skipped. */ ownerSetupWhy?: string | null; ownerSetupIfSkipped?: string | null; /** "Fixes live" (BOS-639): the live symptom this ticket fixes, set by the CEO, its author or a reviewer. */ fixesLive?: string | null; /** The CEO's plan and its deadline (BOS-1509). */ ceoPlan?: string | null; ceoPlanDeadline?: string | null; noCode: boolean; urgent: boolean; quotaHeldUntil?: string | null; quotaHeldReason?: string | null; /** The account the ticket's agent is paid from, by name (BOS-471). */ quotaHeldSource?: string | null; /** When another ticket really holds the agent, which one (BOS-471). */ quotaHeldOther?: { ref: string; title: string } | null; /** The owner's sign-off card for this ticket is open (BOS-471). */ signoffWaiting?: boolean; /** Where it stands on the owner's sign-off (BOS-503): waiting (card open), missing (owed, card being raised again), signed_off, or null when not needed. */ signoff?: "waiting" | "missing" | "signed_off" | null; stateNote: string | null; /** When an agent last posted on it, a reply or a state note (BOS-314). */ lastPostAt?: string | null; blockedUntil: string | null; blockedUntilReason: string | null; /** Other open tickets of the project changing the same files (BOS-2179); advisory. */ branchOverlaps?: Array<{ ticketId: string; ref: string | null; title: string; state: string; files: string[]; more: number }> };
-export type WorkspaceDiff = { baseCommit: string; head: string; commits: Array<{ sha: string; subject: string }>; files: Array<{ path: string; added: number; removed: number }>; diff: string; truncated: boolean; turn?: { number: number; at: string } };
+export type WorkspaceDiff = { baseCommit: string; head: string; commits: Array<{ sha: string; subject: string }>; files: Array<{ path: string; added: number; removed: number }>; diff: string; truncated: boolean; turn?: { number: number; at: string }; uncommitted?: UncommittedFiles };
 /** A run going now that no card on the board shows (BOS-155). */
 export type UnticketedRun = { id: string; agent: string | null; ticketId: string | null; ticket: string | null; purpose: string | null; origin: string | null; originFrom: string | null; originNote: string | null; wakeNote: string | null; runTicketId: string | null; startedAt: string };
 /** `workingAgents` is the number of agents with a run going, the Dashboard's figure. */
@@ -473,16 +471,48 @@ export type FundingStatus = {
     /** Seconds since the reading was taken from the provider. */
     ageSeconds: number;
   } | null;
+  /**
+   * BOS-3545: the daily readback. `against` is what the source is checked against (null when nothing: `none` says why, in
+   * plain words starting "No outside figure to check against"); `last` is the newest day's result with both figures.
+   */
+  readback?: { against: string | null; none: string | null; last: { day: string; verdict: string; words: string } | null };
+  /**
+   * A provider that reports this cycle's balance (Ollama Cloud, BOS-4260): its own figure for the plan's spending
+   * period and for Boss Man's 7-day window, read from the provider with the key the funding source holds. Null for
+   * other providers, no readable key, or no reading yet, so the card falls back to Boss Man's own estimate.
+   */
+  providerAccount?: {
+    /** What is left of the plan's included credits this period; null when unknown. */
+    remainingMicros: number | null;
+    /** The period's whole included allowance; null when unknown. */
+    allowanceMicros: number | null;
+    /** Spent of the included allowance this period (allowance − remaining); null when unknown. */
+    spentMicros: number | null;
+    periodStart: string | null;
+    periodEnd: string | null;
+    /** Remaining unexpired purchased (top-up) credits; null when not sent. */
+    purchasedMicros: number | null;
+    /** The account's own spend in the same 7 days as the card's chart; null when unknown. */
+    windowSpentMicros: number | null;
+    /** Requests the account recorded in that window; null when not sent. */
+    windowRequests: number | null;
+    /** Seconds since the figure was read from the provider. */
+    ageSeconds: number;
+  } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
   /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 and not counted from OpenCode's own store (1.x counts only the last model call; a run whose version is not known reads low too); null when every such run was counted from the store, served by 2.x (every call counted), or no run is OpenCode. Each run is judged by the histories in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
   incompleteSince?: string | null;
   /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */
   incompleteUntil?: string | null;
-  /** BOS-4508: the earliest OpenCode 1.x run in the window counted from OpenCode's own store (BOS-4505); it holds every model call except the one small title call per session, so it normally reads low by that (a failed store read falls back to the last model call). Null when none. */
+  /** BOS-4508: the earliest OpenCode 1.x run in the window counted completely from OpenCode's own store (BOS-4505); it holds every model call except the one small title call per session, so it reads low only by that. Null when none. */
   titleCallLowSince?: string | null;
-  /** BOS-4508: the latest store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
+  /** BOS-4508: the latest complete store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
   titleCallLowUntil?: string | null;
+  /** BOS-4618: the earliest OpenCode 1.x run in the window that read low by more than the one title call: the store read failed, a reopened session had no starting reading, or the run was cut off before its last turn was counted. Null when none. */
+  fallbackLowSince?: string | null;
+  /** BOS-4618: the latest such fallback run in the window, so its note can bound itself to its runs. */
+  fallbackLowUntil?: string | null;
   /** The zone the days are cut in: the server's own. */
   timeZone?: string;
   /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */
@@ -588,6 +618,9 @@ export type RunRow = {
   outputTokens?: number | null;
   cachedReadTokens?: number | null;
   cachedWriteTokens?: number | null;
+  /** Peak anonymous resident memory over the run, in bytes (BOS-4036): agent program itself and programs it started. */
+  peakAgentMemoryBytes?: number | null;
+  peakChildrenMemoryBytes?: number | null;
   /** "subscription" or "api_credit": subscriptions show tokens, API credit shows money. */
   fundingKind?: string | null;
   /** The cost check's result (BOS-1866/3381): "skipped:no_list_price" means this run's money is not counted. */
