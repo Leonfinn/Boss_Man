@@ -468,6 +468,11 @@ export type FundingStatus = {
     ageSeconds: number;
   } | null;
   /**
+   * BOS-3545: the daily readback. `against` is what the source is checked against (null when nothing: `none` says why, in
+   * plain words starting "No outside figure to check against"); `last` is the newest day's result with both figures.
+   */
+  readback?: { against: string | null; none: string | null; last: { day: string; verdict: string; words: string } | null };
+  /**
    * A provider that reports this cycle's balance (Ollama Cloud, BOS-4260): its own figure for the plan's spending
    * period and for Boss Man's 7-day window, read from the provider with the key the funding source holds. Null for
    * other providers, no readable key, or no reading yet, so the card falls back to Boss Man's own estimate.
