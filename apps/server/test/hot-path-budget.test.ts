@@ -176,11 +176,13 @@ const SETTLE_MS = 5;
 // taken off each stall. What still counts: all the work the item does, and time it holds the loop asleep (a synchronous
 // file read or child process). Where the figure can't be read (macOS), nothing is taken off.
 //
-// BOS-4800: one reading of a SLEEP can be far too short, so never judge on one blockOf; use measure(), whose median needs 4
-// of 7 readings to be wrong. Since kernel 6.12 a thread that has just gone to sleep may stay on the CPU's queue for a
-// moment, and if the kernel moves it to another CPU then, its whole sleep is booked as queuing: a 250 ms sleep read 0.6 ms
-// when moved on purpose, and 63 and 27 ms in two merge checks. CPU work is never booked that way. No other per-thread
-// figure tells the two apart, and not taking queuing off would bring back the BOS-4698 failures.
+// BOS-4800: Linux can also book a SLEEP as queuing. Since kernel 6.12 a thread that goes to sleep just after using more than
+// its share may stay on the CPU's queue, and if the kernel then moves it to another CPU, the rest of its sleep is booked as
+// queuing: 250 ms sleeps read 63 and 27 ms in two merge checks, and 3 ms on a dev machine. CPU work is never booked that way.
+// So a stall has at most MAX_QUEUE_MS taken off for each turn on the CPU (the file's third figure): a sleep is one or two
+// turns however long it is, while work that queues takes a new turn each time. With 18 busy loops on 4 CPUs real queuing
+// averaged under 20 ms a turn over 208 stalls (the most was 52, in a stall of 1 to 3 turns). Still under-read: a sleep in the same stall as a lot of CPU work on a busy machine.
+const MAX_QUEUE_MS = 50;
 const schedstat = (() => {
   try {
     return openSync("/proc/thread-self/schedstat", "r");
@@ -189,18 +191,27 @@ const schedstat = (() => {
   }
 })();
 const schedstatText = Buffer.alloc(128);
-/** Milliseconds this thread has spent, since it started, ready to run but waiting for a CPU (the file's second figure, in ns). */
-function queuedMs(): number {
-  if (schedstat === undefined) return 0;
-  return Number(schedstatText.toString("latin1", 0, readSync(schedstat, schedstatText, 0, schedstatText.length, 0)).split(" ")[1]) / 1e6;
+/** Since this thread started: milliseconds spent ready to run but waiting for a CPU (the file's second figure, in ns), and its turns on a CPU (the third). */
+function queuing(): { queued: number; turns: number } {
+  if (schedstat === undefined) return { queued: 0, turns: 0 };
+  const figures = schedstatText.toString("latin1", 0, readSync(schedstat, schedstatText, 0, schedstatText.length, 0)).split(" ");
+  return { queued: Number(figures[1]) / 1e6, turns: Number(figures[2]) };
 }
-/** The clock with the queuing time taken off. Read again if this thread lost the CPU between the two readings. */
-function ownClock(): number {
+type Reading = { now: number; queued: number; turns: number };
+/** The clock and the queuing figures at one moment. Read again if this thread lost the CPU between the two. */
+function reading(): Reading {
   for (;;) {
-    const queued = queuedMs();
+    const q = queuing();
     const now = performance.now();
-    if (queuedMs() === queued) return now - queued;
+    if (queuing().queued === q.queued) return { now, ...q };
   }
+}
+/** Milliseconds from one reading to the next with the queuing taken off, at most MAX_QUEUE_MS for each turn. */
+const stallMs = (from: Reading, to: Reading) => to.now - from.now - Math.min(to.queued - from.queued, (to.turns - from.turns) * MAX_QUEUE_MS);
+/** The clock with the queuing time taken off, for CPU work only (a sleep can be booked as queuing). */
+function ownClock(): number {
+  const r = reading();
+  return r.now - r.queued;
 }
 
 /** Fake work: keeps the CPU busy for `ms` by the meter's own clock. By the wall clock a busy machine would cut it short. */
@@ -211,10 +222,10 @@ function spin(ms: number) {
 
 async function blockOf(fn: () => Promise<unknown>): Promise<{ block: number; wall: number }> {
   let block = 0;
-  let last = ownClock();
+  let last = reading();
   const tick = () => {
-    const now = ownClock();
-    block = Math.max(block, now - last);
+    const now = reading();
+    block = Math.max(block, stallMs(last, now));
     last = now;
   };
   const timer = setInterval(tick, 1);
@@ -415,8 +426,15 @@ describe("hot-path budget (BOS-653)", () => {
     expect(yielding.block).toBeLessThan(LIMIT_MS);
   });
 
+  // BOS-4800, on readings taken beside busy loops: a sleep booked as queuing still reads as a block, real queuing comes off whole.
+  it("the meter takes off no more queuing than the turns on the CPU allow", () => {
+    const stall = (wall: number, queued: number, turns: number) => stallMs({ now: 0, queued: 0, turns: 0 }, { now: wall, queued, turns });
+    expect(stall(251.4, 248.3, 1)).toBeCloseTo(201.4);
+    expect(stall(256.6, 213.3, 11)).toBeCloseTo(43.3);
+  });
+
   // BOS-4698: a loop held asleep uses no CPU but is still a block, so it must read as one. BOS-4800: judged on the median, like
-  // every item (see queuedMs). The thread sleeps by itself: a child's `sleep` runs on while this thread really queues.
+  // every item. The thread sleeps by itself: a child's `sleep` runs on while this thread really queues.
   it("the meter catches a loop held asleep", async () => {
     const cell = new Int32Array(new SharedArrayBuffer(4));
     const asleep = await measure(async () => Atomics.wait(cell, 0, 0, LIMIT_MS * 2.5));
