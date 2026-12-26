@@ -23,6 +23,7 @@ import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { applyProtectedLaunchEnv, CLAUDE_MANAGED_SETTINGS, clearNonFolders, mergeCodexConfig, openFolder, resetProtectedFiles, type ConfigResetResult, type ReviewedFiles } from "./protected-files.js";
 import { setAsideNote } from "./set-aside.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
+import { clearOpencodeStoreSettings } from "./opencode-store.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { addonList, checkAddons } from "./addons.js";
@@ -2125,6 +2126,13 @@ export class SessionManager {
         reviewed,
         log: (m) => emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${m}` }),
       }));
+      // OpenCode takes settings from its own database too, and only an OpenCode run reads it.
+      const dataHome = cmd.agentKind === "opencode" && cleanHome ? opencodeDataHomeOf(env) : null;
+      if (dataHome) {
+        const cleared: string[] = [];
+        await clearOpencodeStoreSettings(dataHome, cleared);
+        for (const c of cleared) emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: cleared settings an earlier run left in OpenCode's database: ${c}` });
+      }
     } catch (err) {
       dropSkills();
       dropTmp();
