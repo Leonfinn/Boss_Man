@@ -126,7 +126,7 @@ async function expectOldAccountKept(c: Ctx, sourceId: string) {
   expect(await rowsFor.holds(c, sourceId)).toHaveLength(1);
 }
 
-async function idleOllamaSource(c: Ctx) {
+async function idleOllamaSource(c: Ctx, idleDays = 8) {
   const a = await company(c, "App Co");
   const b = await company(c, "Other Co");
   const one = await secret(c, "Ollama key", "sk-ollama-one");
@@ -135,7 +135,7 @@ async function idleOllamaSource(c: Ctx) {
   expect(granted.statusCode).toBe(201);
   await c.db.insert(costEvents).values({ fundingSourceId: source.id, companyId: a.id, costMicros: 1, occurredAt: new Date(c.clock.at) });
   await seedOldAccount(c, source.id, new Date(c.clock.at));
-  c.advance(8 * 86_400_000);
+  if (idleDays) c.advance(idleDays * 86_400_000);
   return { a, b, one, source, grantId: granted.json().id as string };
 }
 
@@ -470,6 +470,13 @@ describe("a funding source's account change drops the old account's readings (BO
     expect(await rowsFor.samples(c, source.id)).toHaveLength(0);
     expect(await rowsFor.summaries(c, source.id)).toHaveLength(0);
     expect(await rowsFor.holds(c, source.id)).toHaveLength(0);
+  });
+
+  it("clears a no-key Ollama source's hold and history when its granted key is rotated with a recent run", async () => {
+    const c = (ctx = await setup());
+    const { one, source } = await idleOllamaSource(c, 0);
+    expect((await c.req("PUT", `/api/secrets/${one.id}/value`, { value: "sk-ollama-two" })).statusCode).toBe(200);
+    await expectOldAccountCleared(c, source.id);
   });
 
   it("clears a no-key Ollama source's hold and history when its granted key is rotated after a run-free week", async () => {
