@@ -341,7 +341,7 @@ const ASK_TABLE: AskRow[] = [
     // owner is not the one to ask. Only a question about what an agent runs on now: "Which model should Freddy move to?"
     // is the owner's choice and passes. The text must name a live agent; a card that names none is never answered here.
     key: "agent.setup",
-    asks: (t) => isQuestion(t) && !CHOICE.test(t) && /\b(?:model|harness|provider|thinking(?: level)?|funding source|paid (?:from|by)|(?:runs?|running) on)\b/i.test(t),
+    asks: (t) => isQuestion(t) && !CHOICE.test(t) && /\b(?:model|harness|provider|thinking (?:level|setting)|funding source|paid (?:from|by)|(?:runs?|running) on)\b/i.test(t),
     answer: (r, text) =>
       namedAgents(text, r.agents).map((a) => ({
         value: `${shortAgentName(a.name)} runs on ${a.harnessLabel}, provider ${a.providerLabel ?? "not set"}, model ${a.model}, thinking ${a.thinking}, paid from ${a.paidFrom ? `${a.paidFrom.name} (${a.paidFrom.kind})` : "no funding source"}`,

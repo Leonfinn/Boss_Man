@@ -137,18 +137,21 @@ describe("agent_setup: every agent reads a colleague's setup and latest runs", (
     const before = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
     expect(before).toMatchObject({ thinking: "default", thinkingChanged: "no change recorded" });
 
+    const t0 = new Date(Date.now() - 3 * 86_400_000);
+    const t1 = new Date(t0.getTime() + 86_400_000 + 3_600_000 + 1_800_000);
+    const t2 = new Date(t1.getTime() + 86_400_000 - 2_400_000);
     await ctx.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, ctx.freddy.id));
     await ctx.db.insert(agentChanges).values([
-      { companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: null, field: "thinking", before: null, after: "high", createdAt: new Date("2026-12-20T10:00:00Z") },
-      { companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: ctx.dev.id, field: "thinking", before: "high", after: "max", createdAt: new Date("2026-12-21T11:30:00Z") },
+      { companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: null, field: "thinking", before: null, after: "high", createdAt: t0 },
+      { companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: ctx.dev.id, field: "thinking", before: "high", after: "max", createdAt: t1 },
     ]);
     const after = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
-    expect(after).toMatchObject({ thinking: "max", thinkingChanged: { at: "2026-12-21T11:30:00.000Z", by: "Developer" } });
+    expect(after).toMatchObject({ thinking: "max", thinkingChanged: { at: t1.toISOString(), by: "Developer" } });
 
     // An owner's change is named as the owner.
-    await ctx.db.insert(agentChanges).values({ companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: null, field: "thinking", before: "max", after: "max", createdAt: new Date("2026-12-22T09:00:00Z") });
+    await ctx.db.insert(agentChanges).values({ companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: null, field: "thinking", before: "max", after: "max", createdAt: t2 });
     const owner = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
-    expect(owner).toMatchObject({ thinkingChanged: { at: "2026-12-22T09:00:00.000Z", by: "owner" } });
+    expect(owner).toMatchObject({ thinkingChanged: { at: t2.toISOString(), by: "owner" } });
 
     // Listing everyone carries the level but not the history.
     const all = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: {} }))) as AgentSetup[];
@@ -200,6 +203,30 @@ describe("the record check knows what an agent runs on and which account paid fo
     expect(textOf(r)).toMatch(/Boss Man already knows/);
     expect(textOf(r)).toContain("thinking max");
     expect(await openCards()).toHaveLength(0);
+  });
+
+  it("ordinary uses of the word thinking are not mistaken for a question about the setting", async () => {
+    const extra = await Promise.all(
+      [1, 2].map((i) =>
+        ctx.db
+          .insert(tickets)
+          .values({ companyId: ctx.companyId, projectId: ctx.ticket.projectId, title: `Other question ${i}`, systemState: "in_progress", assigneeAgentId: ctx.dev.id })
+          .returning()
+          .then((rows) => rows[0]!),
+      ),
+    );
+    const ticketIds = [ctx.ticket.id, ...extra.map((t) => t.id)];
+    const questions = [
+      "Freddy has been thinking about this for two days. Can you give an answer on the licence?",
+      "Freddy is thinking of leaving the old API in place. Is that OK with you?",
+      "Are you still thinking about whether Freddy may have the Stripe account?",
+    ];
+    const c = await ctx.mcp(ctx.dev.id);
+    for (const [i, q] of questions.entries()) {
+      const r = await c.callTool({ name: "raise_decision", arguments: { question: q, options: ["Yes", "No"], recommended: "Yes", triedFirst: TRIED, blocksTicketId: ticketIds[i]! } });
+      expect(r.isError, `${q} -> ${textOf(r)}`).not.toBe(true);
+    }
+    expect(await openCards()).toHaveLength(3);
   });
 
   it("a card asking the owner to choose a model for Freddy still reaches them", async () => {
