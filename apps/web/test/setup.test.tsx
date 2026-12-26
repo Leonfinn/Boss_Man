@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Setup, SetupChecklist } from "../src/pages/Setup";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -70,6 +71,27 @@ describe("setup wizard checks", () => {
     expect(screen.queryByLabelText("Variable name")).toBeNull();
     expect(screen.queryByRole("button", { name: /Check the token against/ })).toBeNull();
     expect(screen.getByText(/pull request/, { selector: "strong" })).toBeTruthy();
+  });
+
+  it("says who gets the git token, and sends that choice with it (BOS-4444)", async () => {
+    const writes: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === "POST") writes.push({ url, body: JSON.parse(String(init.body)) });
+        const body =
+          url === "/api/setup-progress" ? { dismissed: false, step: 4, companyId: "c1" }
+          : url.endsWith("/projects") ? [project]
+          : url === "/api/secrets" && init?.method === "POST" ? { secret: { id: "s1" }, warnings: [] }
+          : [];
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+    render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.change(await screen.findByLabelText("Git token"), { target: { value: "fake-git-token" } });
+    expect(screen.getByText(/No agent is handed this token/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save the token" }));
+    await vi.waitFor(() => expect(writes.find((w) => w.url === "/api/secrets/s1/grants")?.body).toEqual({ companyId: "c1", envName: "GIT_TOKEN", everyAgent: true }));
   });
 
   it("with a saved token, Check fills in the repo's default branch (BOS-2823)", async () => {
@@ -191,9 +213,11 @@ describe("setup wizard: connect and runner steps (BOS-1495, BOS-2815)", () => {
     const mine = calls.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
     expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/secrets", "POST /api/secrets/s1/grants", "POST /api/funding-sources", "PATCH /api/agents/a1"]);
     expect(mine[0]!.body).toMatchObject({ kind: "claude_oauth_token" });
-    expect(mine[1]!.body).toMatchObject({ envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    // BOS-4444: the model login goes to every agent as an explicit choice, so a new company's agents can all start in this pass; the step says so.
+    expect(mine[1]!.body).toEqual({ companyId: "c1", envName: "CLAUDE_CODE_OAUTH_TOKEN", everyAgent: true });
+    expect(screen.getByText(/This login goes to every agent in .*, so each one can start/)).toBeTruthy();
     expect(mine[2]!.body).toMatchObject({ kind: "subscription", provider: "anthropic", secretId: "s1" });
-    expect(mine[3]!.body).toEqual({ fundingSourceId: "f1" });
+    expect(mine[3]!.body).toEqual({ fundingSourceId: "f1", agentKind: "claude", model: null });
   });
 
   const allDone = ["company", "project", "runner", "credential", "git", "checks", "funding", "ticket"].map((id) => ({ id, label: id, done: true }));
@@ -345,7 +369,59 @@ describe("setup wizard frame (BOS-2826)", () => {
   });
 });
 
+describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
+  const withLimit: Company = { ...company, maxRunMinutes: 480 };
+
+  it("shows the limit the new company was given, on the company step", async () => {
+    stubFetchByUrl({
+      "/api/setup-progress": { dismissed: false, step: 0, companyId: "c1" },
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [],
+    });
+    render(<Setup companies={[withLimit]} go={() => {}} onChanged={() => {}} />);
+    const field = (await screen.findByLabelText("Longest an agent may work in one go (minutes)")) as HTMLInputElement;
+    expect(field.value).toBe("480");
+  });
+
+  it("lets the owner clear it, and the clear goes to the server as no limit", async () => {
+    const patches: unknown[] = [];
+    stubFetchByUrl({
+      "/api/setup-progress": (_url: string, init?: RequestInit) => {
+        if (init?.method === "PUT") return {};
+        return { dismissed: false, step: 0, companyId: "c1" };
+      },
+      "/api/companies/c1": (_url: string, init?: RequestInit) => {
+        if (init?.method === "PATCH") patches.push(JSON.parse(String(init.body)));
+        return withLimit;
+      },
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [],
+    });
+    render(<Setup companies={[withLimit]} go={() => {}} onChanged={() => {}} />);
+    const field = (await screen.findByLabelText("Longest an agent may work in one go (minutes)")) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save run time limit" }));
+    await waitFor(() => expect(patches).toContainEqual({ maxRunMinutes: null }), { timeout: 5000 });
+  });
+});
+
 describe("setup wizard refresh", () => {
+  it("BOS-3586 review: the Setup CEO picker lists only accounts this company can use", async () => {
+    const own = { id: "own", name: "Our Claude", kind: "subscription", provider: "anthropic" };
+    stubFetchByUrl({
+      "/api/setup-progress": { dismissed: false, step: 6, companyId: "c1" },
+      "/api/companies/c1/funding-sources": [own],
+      "/api/funding-sources": [own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }],
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [project],
+    });
+    const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Not set", "Our Claude"]));
+    expect([...select.options].some((o) => o.textContent?.includes("Other Co"))).toBe(false);
+  });
+
   it("shows Next right after the CEO's funding is saved, without waiting for a poll", async () => {
     let saved = false;
     vi.stubGlobal(
@@ -355,7 +431,7 @@ describe("setup wizard refresh", () => {
         const body =
           url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
           : url.endsWith("/setup-checklist") ? [{ id: "funding", label: "Funding", done: saved }]
-          : url === "/api/funding-sources" ? [{ id: "f1", name: "Max", kind: "subscription", provider: "anthropic" }]
+          : url === "/api/funding-sources" || url === "/api/companies/c1/funding-sources" ? [{ id: "f1", name: "Max", kind: "subscription", provider: "anthropic" }]
           : url.endsWith("/projects") ? [project]
           : {};
         return new Response(JSON.stringify(body), { status: 200 });
@@ -367,6 +443,103 @@ describe("setup wizard refresh", () => {
     await screen.findByRole("option", { name: "Max" });
     fireEvent.change(await screen.findByLabelText("The CEO runs on"), { target: { value: "f1" } });
     expect(await screen.findByText(/^Next: /)).toBeTruthy();
+  });
+});
+
+describe("the What pays for the CEO picker sets a fitting program and model (BOS-4794)", () => {
+  const sources = [
+    { id: "s-openai", name: "OpenAI key", kind: "api_payg", provider: "openai" },
+    { id: "s-ollama", name: "Ollama key", kind: "api_payg", provider: "ollama" },
+    { id: "s-synthetic", name: "Synthetic key", kind: "api_payg", provider: "synthetic" },
+    { id: "s-openrouter", name: "OpenRouter key", kind: "api_payg", provider: "openrouter" },
+    { id: "s-google", name: "Google AI", kind: "subscription", provider: "google" },
+    { id: "s-anthropic", name: "Claude Max", kind: "subscription", provider: "anthropic" },
+    { id: "s-anthropic-key", name: "Anthropic API key", kind: "api_payg", provider: "anthropic" },
+  ];
+  const ceoWith = (over: Record<string, unknown>) =>
+    ({
+      id: "a1",
+      companyId: "c1",
+      name: "CEO",
+      role: "ceo",
+      agentKind: "claude",
+      model: "claude-opus-4-5",
+      fundingSourceId: null,
+      paused: false,
+      starred: false,
+      duty: null,
+      ...over,
+    }) as Company["agents"][number];
+  function renderPicker(ceo: Company["agents"][number], writes: Array<Record<string, unknown>>) {
+    stubFetchByUrl({
+      "/api/setup-progress": { dismissed: false, step: 6, companyId: "c1" },
+      "/api/companies/c1/funding-sources": sources,
+      "/api/funding-sources": sources,
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [project],
+      "/api/agents/a1": (_url: string, init?: RequestInit) => {
+        if (init?.method === "PATCH") writes.push(JSON.parse(String(init.body)));
+        return { ok: true };
+      },
+    });
+    render(<Setup companies={[{ ...company, agents: [ceo] }]} go={() => {}} onChanged={() => {}} />);
+  }
+  it("switches from a Claude CEO to each non-Claude provider with a valid set, and back to Claude from Codex", async () => {
+    const expected: Record<string, { agentKind: string; model: string | null }> = {
+      "s-openai": { agentKind: "codex", model: null },
+      "s-ollama": { agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro" },
+      "s-synthetic": { agentKind: "opencode", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" },
+      "s-openrouter": { agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4" },
+      "s-google": { agentKind: "antigravity", model: null },
+    };
+    for (const [sourceId, want] of Object.entries(expected)) {
+      const writes: Array<Record<string, unknown>> = [];
+      renderPicker(ceoWith({}), writes);
+      const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+      await waitFor(() => expect(select.options.length).toBe(sources.length + 1));
+      fireEvent.change(select, { target: { value: sourceId } });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      expect(writes[0]).toEqual({ fundingSourceId: sourceId, ...want });
+      cleanup();
+    }
+    // Back to Claude from a Codex CEO on an OpenAI account: the program changes to Claude Code and the old model is cleared.
+    const writes: Array<Record<string, unknown>> = [];
+    renderPicker(ceoWith({ agentKind: "codex", model: "gpt-5", fundingSourceId: "s-openai" }), writes);
+    const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(select.options.length).toBe(sources.length + 1));
+    fireEvent.change(select, { target: { value: "s-anthropic" } });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toEqual({ fundingSourceId: "s-anthropic", agentKind: "claude", model: null });
+    cleanup();
+  });
+  it("moves an OpenCode CEO off a Claude plan to Claude Code, keeps it on an Anthropic key, and repairs a stored OpenRouter mismatch", async () => {
+    // A Claude plan's setup-token is read only by Claude Code, so an OpenCode CEO on it has no login to use.
+    const planWrites: Array<Record<string, unknown>> = [];
+    renderPicker(ceoWith({ agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4", fundingSourceId: "s-openrouter" }), planWrites);
+    const planSelect = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(planSelect.options.length).toBe(sources.length + 1));
+    fireEvent.change(planSelect, { target: { value: "s-anthropic" } });
+    await waitFor(() => expect(planWrites).toHaveLength(1));
+    expect(planWrites[0]).toEqual({ fundingSourceId: "s-anthropic", agentKind: "claude", model: null });
+    cleanup();
+    // An Anthropic API key is read by OpenCode too, so the same program and model stay.
+    const keyWrites: Array<Record<string, unknown>> = [];
+    renderPicker(ceoWith({ agentKind: "opencode", model: "claude-opus-4-5", fundingSourceId: "s-ollama" }), keyWrites);
+    const keySelect = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(keySelect.options.length).toBe(sources.length + 1));
+    fireEvent.change(keySelect, { target: { value: "s-anthropic-key" } });
+    await waitFor(() => expect(keyWrites).toHaveLength(1));
+    expect(keyWrites[0]).toEqual({ fundingSourceId: "s-anthropic-key", agentKind: "opencode", model: "claude-opus-4-5" });
+    cleanup();
+    // Re-picking the same OpenRouter account while the CEO is on Claude Code repairs the pair instead of keeping it.
+    const repairWrites: Array<Record<string, unknown>> = [];
+    renderPicker(ceoWith({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: "s-openrouter" }), repairWrites);
+    const repairSelect = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(repairSelect.options.length).toBe(sources.length + 1));
+    fireEvent.change(repairSelect, { target: { value: "s-openrouter" } });
+    await waitFor(() => expect(repairWrites).toHaveLength(1));
+    expect(repairWrites[0]).toEqual({ fundingSourceId: "s-openrouter", agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4" });
+    cleanup();
   });
 });
 
@@ -396,17 +569,18 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
   const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
   // The owner's list (the card's answer): plans and keys by provider, nothing favoured; the rows come from funding.ts.
   const TEST_SITE_STEPS = [
-    { name: "Claude Pro or Max plan", cost: "Fixed monthly", needs: "One command on a computer" },
-    { name: "Anthropic API key", cost: "Pay as you go", needs: "Browser only" },
-    { name: "ChatGPT plan", cost: "Fixed monthly", needs: "One command on a computer" },
-    { name: "OpenAI API key", cost: "Pay as you go", needs: "Browser only" },
-    { name: "Ollama Cloud plan", cost: "Fixed monthly", needs: "One command on a computer" },
-    { name: "Ollama Cloud API key", cost: "Pay as you go", needs: "Browser only" },
-    { name: "Synthetic", cost: "Pay as you go, or a fixed monthly plan", needs: "Browser only" },
-    { name: "OpenRouter", cost: "Pay as you go", needs: "Browser only" },
+    { name: "Claude Pro or Max plan", meta: "Fixed monthly · One command on a computer" },
+    { name: "Anthropic API key", meta: "Pay as you go · Browser only" },
+    // BOS-4794: sign-ins that can't reach an agent yet stay in the list, plainly marked and not pickable.
+    { name: "ChatGPT plan", meta: "Not available yet · Fixed monthly" },
+    { name: "OpenAI API key", meta: "Pay as you go · Browser only" },
+    { name: "Ollama Cloud plan", meta: "Not available yet · Fixed monthly" },
+    { name: "Ollama Cloud API key", meta: "Pay as you go · Browser only" },
+    { name: "Synthetic", meta: "Pay as you go, or a fixed monthly plan · Browser only" },
+    { name: "OpenRouter", meta: "Pay as you go · Browser only" },
     // BOS-3379: the sign-in runs in the browser (Google's page, then the code pasted on the Funding card).
-    { name: "Google AI plan", cost: "Fixed monthly", needs: "Browser only" },
-    { name: "Other API provider", cost: "Pay as you go", needs: "Browser only" },
+    { name: "Google AI plan", meta: "Fixed monthly · Browser only" },
+    { name: "Other API provider", meta: "Pay as you go · Browser only" },
   ];
 
   const stub = (opts: { grants?: unknown; sources?: unknown; writes?: Array<{ url: string; method: string; body: unknown }> } = {}) =>
@@ -435,8 +609,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
       const button = r.querySelector("button")!;
       const name = button.querySelector(".connect-name")!.textContent;
       const meta = button.querySelector(".connect-meta")!.textContent!;
-      const [cost, needs] = meta.split(" · ");
-      return { name, cost, needs, expanded: button.getAttribute("aria-expanded"), classes: r.className };
+      return { name, meta, expanded: button.getAttribute("aria-expanded"), classes: r.className };
     });
     expect(picked.map(({ classes: _, ...rest }) => rest)).toEqual(TEST_SITE_STEPS.map((s) => ({ ...s, expanded: "false" })));
     // Equal rows: one class, so no row is styled apart, and no text marks one as recommended or the default.
@@ -478,7 +651,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(mine[0]!.body).toMatchObject({ kind: "anthropic_api_key" });
     expect(mine[1]!.body).toMatchObject({ envName: "ANTHROPIC_API_KEY", companyId: "c1" });
     expect(mine[2]!.body).toMatchObject({ kind: "api_payg", provider: "anthropic", secretId: "s9" });
-    expect(mine[3]!.body).toEqual({ fundingSourceId: "f9" });
+    expect(mine[3]!.body).toEqual({ fundingSourceId: "f9", agentKind: "claude", model: null });
   });
 
   it("a key that doesn't start the way the provider's keys do says what to copy, tied to the field, and saves nothing", async () => {
@@ -561,51 +734,54 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(screen.queryByText("Save and connect")).toBeNull();
   });
 
-  it("a plan signed in to in its own tool says to install it first, with a link, then sign in and pay for the CEO with one click", async () => {
+  it("the two sign-ins that can't reach an agent stay in the list but can't be picked; an available plan row says to install and sign in, then pays for the CEO with one click", async () => {
     stub();
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
-    fireEvent.click(await screen.findByText("ChatGPT plan"));
-    const detail = screen.getByTestId("setup-connect-row-chatgpt-plan").querySelector(".connect-detail")!;
+    await screen.findByRole("list", { name: "Ways to connect an agent" });
+    for (const id of ["chatgpt-plan", "ollama-plan"]) {
+      const row = screen.getByTestId(`setup-connect-row-${id}`);
+      const button = row.querySelector("button")!;
+      expect(button.disabled).toBe(true);
+      expect(row.querySelector(".connect-detail")).toBeNull();
+      fireEvent.click(button);
+      expect(row.querySelector(".connect-detail")).toBeNull();
+    }
+    fireEvent.click(await screen.findByText("Google AI plan"));
+    const detail = screen.getByTestId("setup-connect-row-google-plan").querySelector(".connect-detail")!;
     const items = Array.from(detail.querySelectorAll("ol li")).map((li) => li.textContent!);
-    expect(items[0]).toContain("Install Codex");
-    expect(detail.querySelector("ol li a")!.getAttribute("href")).toBe("https://github.com/openai/codex");
-    expect(items[1]).toContain("codex login");
+    expect(items[0]).toContain("Install Antigravity (Google's agy) on the computer the runner runs on");
+    expect(detail.querySelector("ol li a")!.getAttribute("href")).toBe("https://antigravity.google/");
+    expect(items[1]).toContain("Google subscription");
     expect(detail.textContent).toMatch(/not yet confirmed/);
     // The plan is paid for with one click on this row, not a value box that would fail, nor the full funding form.
-    expect(screen.getByRole("button", { name: "Pay for the CEO with ChatGPT plan" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Pay for the CEO with Google AI plan" })).toBeTruthy();
     expect(screen.queryByText("Save and connect")).toBeNull();
-    // The Ollama Cloud plan is the same: install first, with a link.
-    fireEvent.click(screen.getByText("Ollama Cloud plan"));
-    const ollama = screen.getByTestId("setup-connect-row-ollama-plan").querySelector(".connect-detail")!;
-    expect(ollama.querySelector("ol li")!.textContent).toContain("Install Ollama");
-    expect(ollama.querySelector("ol li a")!.getAttribute("href")).toBe("https://ollama.com/download");
-    expect(screen.getByRole("button", { name: "Pay for the CEO with Ollama Cloud plan" })).toBeTruthy();
   });
 
   it("pressing a plan row's one click makes its funding source and points the CEO at it, so step 7 is done", async () => {
     const writes: Array<{ url: string; method: string; body: unknown }> = [];
     stub({ writes });
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
-    fireEvent.click(await screen.findByText("ChatGPT plan"));
-    fireEvent.click(await screen.findByRole("button", { name: "Pay for the CEO with ChatGPT plan" }));
-    await screen.findByText(/ChatGPT plan now pays for the CEO/);
+    fireEvent.click(await screen.findByText("Google AI plan"));
+    fireEvent.click(await screen.findByRole("button", { name: "Pay for the CEO with Google AI plan" }));
+    await screen.findByText(/Google AI plan now pays for the CEO/);
     const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
-    // A subscription source for OpenAI with no value pasted, then the CEO pointed at it.
+    // A subscription source for Google with no value pasted, then the CEO set to Antigravity and Gemini.
     expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/funding-sources", "PATCH /api/agents/a1"]);
-    expect(mine[0]!.body).toMatchObject({ kind: "subscription", provider: "openai" });
-    expect(mine[1]!.body).toEqual({ fundingSourceId: "f9" });
+    expect(mine[0]!.body).toMatchObject({ kind: "subscription", provider: "google" });
+    expect(mine[1]!.body).toEqual({ fundingSourceId: "f9", agentKind: "antigravity", model: null });
   });
 
   it("pressing a plan row's one click reuses the subscription source the company already holds", async () => {
     const writes: Array<{ url: string; method: string; body: unknown }> = [];
-    stub({ writes, sources: [{ id: "f9", name: "App Co OpenAI", kind: "subscription", provider: "openai", secretId: null }] });
+    stub({ writes, sources: [{ id: "f9", name: "App Co Google AI", kind: "subscription", provider: "google", secretId: null }] });
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
-    fireEvent.click(await screen.findByText("ChatGPT plan"));
-    fireEvent.click(await screen.findByRole("button", { name: "Pay for the CEO with ChatGPT plan" }));
-    await screen.findByText(/ChatGPT plan now pays for the CEO/);
+    fireEvent.click(await screen.findByText("Google AI plan"));
+    fireEvent.click(await screen.findByRole("button", { name: "Pay for the CEO with Google AI plan" }));
+    await screen.findByText(/Google AI plan now pays for the CEO/);
     expect(writes.filter((c) => c.method === "POST" && c.url === "/api/funding-sources")).toEqual([]);
     const patch = writes.filter((c) => c.method === "PATCH" && c.url === "/api/agents/a1").at(-1)!;
-    expect(patch.body).toEqual({ fundingSourceId: "f9" });
+    expect(patch.body).toEqual({ fundingSourceId: "f9", agentKind: "antigravity", model: null });
   });
 
   it("step 7 says to go back to the connect step until something there is saved, above the form", async () => {
@@ -616,7 +792,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
           JSON.stringify(
             url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
             : url.endsWith("/setup-checklist") ? []
-            : url === "/api/funding-sources" ? []
+            : url === "/api/funding-sources" || url === "/api/companies/c1/funding-sources" ? []
             : url.endsWith("/projects") ? [project]
             : url.includes("check-presets") ? { standard: [], none: { id: "none", label: "Nothing", command: "", needs: [] }, detected: [], tools: null, error: null }
             : [],

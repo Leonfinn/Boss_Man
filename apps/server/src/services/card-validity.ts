@@ -9,7 +9,7 @@
 //   3. a plan card, and the ticket is in review (clearsWhen, row 6, stays in alert-clearing.ts)
 // Closing never counts as an answer, never touches an approval already given (BOS-371, `planApprovedAt` is only
 // read), and is conditional on the card still being open, so an owner answer that races it leaves one outcome.
-import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { decisions, engagements, runs, ticketDependencies, tickets } from "../db/schema.js";
 import { systemMoveTicket } from "./ticket-transition.js";
@@ -17,12 +17,10 @@ import { openBlockers } from "./ticket-links.js";
 import { mergeContext } from "./decision-context.js";
 import { record } from "./activity.js";
 import { revokeApproveTokens } from "./approve-tokens.js";
+import { releaseClearedKey } from "./card-keys.js";
 import { leaveClosedNotice, systemClosedNotice } from "./closed-notice.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import type { NotifyInput } from "./notifications.js";
-
-/** How long the author, then the CEO, has to settle a card that is being re-checked. */
-export const RECHECK_AUTHOR_MS = 30 * 60_000;
-export const RECHECK_CEO_MS = 30 * 60_000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -102,30 +100,6 @@ export async function cardInvalidReason(db: Db, d: CardRow): Promise<string | nu
   return newer ? `superseded by ${newer.id}` : null;
 }
 
-/** Card types that are about a ticket's merge or review loop: they stay in the owner's list while being re-checked. */
-const MERGE_OR_REVIEW_TYPES = new Set(["review_loop", "risk_review", "check_stuck", "review_stall"]);
-
-/**
- * Which of these cards are folded away from the owner's list while they are re-checked (BOS-1193, DR-054 point 4): a card in
- * the author's or the CEO's stage, unless it is urgent (a stored urgent mark, or a ladder alert), a request holding a live run,
- * or a merge/review-loop card. A lapsed card is not hidden. The Decisions list and the Board both use this, so they agree.
- */
-export async function hiddenWhileRechecked(db: Db, cards: Array<{ id: string; staleAt: Date | null; recheckStage: string | null; context: unknown }>): Promise<Set<string>> {
-  const checking = cards.filter((c) => c.staleAt && (c.recheckStage === "author" || c.recheckStage === "ceo"));
-  if (!checking.length) return new Set();
-  const runIds = [...new Set(checking.map((c) => (c.context as Ctx).runId).filter((r): r is string => typeof r === "string" && UUID_RE.test(r)))];
-  const live = new Set(runIds.length ? (await db.select({ id: runs.id }).from(runs).where(and(inArray(runs.id, runIds), isNull(runs.endedAt)))).map((r) => r.id) : []);
-  return new Set(
-    checking
-      .filter((c) => {
-        const x = c.context as Ctx & { urgentPush?: unknown; ladder?: unknown };
-        const visible = !!x.urgentPush || !!x.ladder || MERGE_OR_REVIEW_TYPES.has(x.type ?? "") || (x.type === "permission" && typeof x.runId === "string" && live.has(x.runId));
-        return !visible;
-      })
-      .map((c) => c.id),
-  );
-}
-
 export type CloseDeps = {
   /** Marks the card's notification read and takes its push off the phone; default is decisions.ts markDecisionNotificationRead. */
   markRead?: (decisionId: string, at: Date) => Promise<unknown>;
@@ -154,7 +128,7 @@ export async function closeCardBySystem(db: Db, d: { id: string; companyId: stri
   const closed = await db.transaction(async (tx) => {
     const [row] = await tx
       .update(decisions)
-      .set({ status: "withdrawn", answeredAt: at, dedupeKey: null, recheckStage: null, context: mergeContext({ withdrawn: { by: "system", note, at: at.toISOString(), ...(deps.newer ? { newer: deps.newer } : {}) } }) })
+      .set({ status: "withdrawn", answeredAt: at, dedupeKey: null, context: mergeContext({ withdrawn: { by: "system", note, at: at.toISOString(), ...(deps.newer ? { newer: deps.newer } : {}) } }) })
       .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")))
       .returning({ id: decisions.id });
     if (row) await revokeApproveTokens(tx as unknown as Db, d.id, at);
@@ -168,7 +142,21 @@ export async function closeCardBySystem(db: Db, d: { id: string; companyId: stri
   const ticketId = freed.find((f) => f.ticketId)?.ticketId;
   await record(db, { companyId: d.companyId, ...(ticketId ? { ticketId } : {}), kind: "decision_withdrawn", summary: `Boss Man closed "${d.question.slice(0, 120)}" by itself: ${note}`, at });
   await leaveSystemNotice(db, d.id, note, deps, at);
+  await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "closed by Boss Man", detail: note });
   return true;
+}
+
+/**
+ * BOS-4788: the code saw the problem gone. Closes the card still open under `key` (left unanswered it would hide the next
+ * one) and frees an answered one, so the problem's return is a new card with that day's figures.
+ */
+export async function closeClearedCard(db: Db, key: string, note: string, deps: CloseDeps = {}): Promise<void> {
+  const [open] = await db
+    .select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question })
+    .from(decisions)
+    .where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open")));
+  if (open) await closeCardBySystem(db, open, note, deps);
+  await releaseClearedKey(db, key);
 }
 
 /**

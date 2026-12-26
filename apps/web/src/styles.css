@@ -225,6 +225,7 @@ p { margin: 0; }
 .field select { min-width: 0; text-overflow: ellipsis; }
 .field label { font-size: 13px; font-weight: 500; }
 .field input, .field select { min-height: 40px; padding: 6px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--field); color: var(--ink); }
+.funding-key-field select { padding: 6px 12px 6px 8px; font-size: 14px; }
 
 /* ---------- Auth ---------- */
 .auth { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
@@ -265,6 +266,11 @@ p { margin: 0; }
 .decision .rec-tag { margin-left: 6px; }
 /* On the filled button a darker chip keeps white text above 4.5:1 (a lighter one dropped it to about 3.9). */
 .decision .btn.primary .rec-tag { background: rgba(0, 0, 0, 0.28); color: #fff; }
+/* BOS-3849: the "Why: …" line (160 characters at most) directly under the recommended button. Only a card that saved a reason has the wrapper, so every other card is unchanged. */
+.decision .rec-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1 1 100%; min-width: 0; }
+.decision .rec-why { margin: 0; font-size: 14px; line-height: 1.4; color: var(--ink); overflow-wrap: anywhere; max-width: 100%; }
+.decision .actions.stacked .answer .rec-why { grid-column: 1 / -1; }
+.decision .actions.wide .rec-wrap { align-items: stretch; }
 /* A question's own options: full-width rows, left-aligned, long text wrapping inside. */
 .decision .actions.wide { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
 .decision .actions.wide .btn { width: 100%; text-align: left; height: auto; white-space: normal; overflow-wrap: anywhere; }
@@ -277,7 +283,7 @@ p { margin: 0; }
 .decision .advice-row .field { flex: 1 1 240px; min-width: 0; }
 .decision .advice-row .actions { flex: none; }
 @media (max-width: 640px) { .decision .advice-row .field { flex-basis: 100%; } }
-@media (max-width: 520px) { .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .body { padding: 14px 16px 16px; } }
+@media (max-width: 520px) { .decision .rec-wrap { align-items: stretch; } .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .body { padding: 14px 16px 16px; } }
 
 /* (BOS-809) Closed cards fold to one clipped line each inside the "Closed (N)" group, so the full-size
    card (and its narrow "A newer update card covers this one" column that wrapped one word per line) is
@@ -556,6 +562,55 @@ details.funding-roll-up > .body { display: flex; flex-direction: column; gap: 8p
 /* The standing one-line warning at the top of a card (the Google sign-in): a "!" mark and bold words, never colour alone. */
 .card-warning { display: flex; gap: 6px; font-size: 12px; }
 .card-warning::before { content: "!"; flex: none; font-weight: 700; color: var(--amber-ink); }
+/* Shares between companies on a subscription's card (DR-099, BOS-4677; design BOS-4672). Every control in the block
+   is at least 44 px high, as the design note asks at all three measured sizes. */
+.shares-block { border-top: 1px solid var(--line); padding-top: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.shares-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.shares-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--head); overflow-wrap: anywhere; }
+.shares-title .muted { font-weight: 600; }
+.shares-line { font-size: 13px; }
+.shares-block .btn, .shares-block .btn.small { min-height: 44px; }
+.shares-block .btn.small { padding: 8px 14px; }
+.shares-block .linkish { min-height: 44px; display: inline-flex; align-items: center; }
+.share-edit-list { display: flex; flex-direction: column; gap: 8px; }
+.share-edit-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; font-size: 14px; }
+.share-edit-row > label { flex: 1 1 10ch; min-width: 0; overflow-wrap: anywhere; }
+.share-edit-box { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.share-input { width: 72px; min-height: 44px !important; text-align: right; }
+.share-box-error { flex: 1 0 100%; }
+.share-noshares { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.share-noshares > summary { list-style: none; cursor: pointer; min-height: 44px; display: flex; align-items: center; padding: 6px 0; }
+.share-noshares > summary::-webkit-details-marker { display: none; }
+.share-noshares > summary::before { content: "▸"; color: var(--muted); width: 14px; flex: none; }
+.share-noshares[open] > summary::before { content: "▾"; }
+.share-noshares-label { flex: 1; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 10px; font-size: 14px; min-width: 0; }
+.share-noshares-body { display: flex; flex-direction: column; gap: 8px; padding: 4px 0 8px 14px; }
+.share-total { font-size: 13px; margin: 0; }
+.share-warning { margin: 0; color: var(--amber-ink); }
+.share-choice { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.share-choice-legend { font-size: 13px; font-weight: 600; color: var(--head); padding: 0; margin-bottom: 4px; }
+.share-option { display: flex; align-items: flex-start; gap: 8px; min-height: 44px; padding: 4px 0; font-size: 14px; cursor: pointer; }
+.share-option > input[type="radio"] { margin-top: 4px; flex: none; }
+.share-option-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.share-option-main .muted { font-size: 12px; }
+.share-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.share-remove { padding: 0 4px; }
+.share-error { margin: 0; }
+.shares-estimated { margin: 0; font-size: 13px; color: var(--amber-ink); }
+.share-rows { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.share-row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.share-row-top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 10px; font-size: 14px; }
+.share-name { flex: 1 1 12ch; min-width: 0; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.share-used { flex: none; }
+.share-bar { display: flex; width: 100%; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.share-bar-used { display: block; height: 100%; background: var(--accent); }
+.share-bar-borrowed { display: block; height: 100%; background-image: repeating-linear-gradient(135deg, var(--amber) 0 3px, var(--amber-ink) 3px 6px); }
+.share-row-foot { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 10px; font-size: 12px; }
+.share-detail { flex: 1 1 12ch; min-width: 0; overflow-wrap: anywhere; }
+.share-own { flex: none; }
+.shares-outside, .shares-note { margin: 0; font-size: 12px; }
+.share-other { display: flex; flex-direction: column; gap: 6px; }
+.share-other-title { font-size: 13px; font-weight: 600; }
 @media (max-width: 640px) {
   .card.source-card { padding: 14px 14px; }
   /* A checkbox and its text on the first row, the percentage under it rather than squeezed beside it. */
@@ -577,10 +632,25 @@ tbody tr { border-top: 1px solid var(--line); }
 @media (max-width: 640px) {
   table.stack-table { min-width: 0; }
   table.stack-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  /* The header stays readable to screen readers but wraps inside its 1px box, so a longer label like "Times loaded"
+     cannot widen the hidden header past the row's content edge on a phone. */
+  table.stack-table thead th { padding: 0; white-space: normal; overflow-wrap: anywhere; }
   table.stack-table tbody tr { display: block; padding: 8px 0; }
   table.stack-table td { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 8px; padding: 2px 0; min-width: 0; overflow-wrap: anywhere; }
   table.stack-table td::before { content: attr(data-label); color: var(--muted); font-size: 13px; }
   table.stack-table td.stack-empty { display: none; }
+}
+
+/* BOS-3726: the wake-model picker table; on a phone the kind and the picker take the whole row so the chosen model and
+   its paying account are readable without scrolling sideways. */
+table.wake-models-table { min-width: 0; }
+.wake-models-table .wake-num { text-align: right; }
+@media (max-width: 640px) {
+  .wake-models-table .wake-num { text-align: left; }
+  table.stack-table.wake-models-table td.wake-kind-cell,
+  table.stack-table.wake-models-table td.wake-model-cell { display: block; }
+  table.stack-table.wake-models-table td.wake-kind-cell::before,
+  table.stack-table.wake-models-table td.wake-model-cell::before { display: block; margin-bottom: 4px; }
 }
 
 /* On a phone the sidebar becomes a compact bar above the page. */
@@ -1625,6 +1695,13 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .host-facts-list dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 /* A last resort: a comma list breaks after its commas, and a single over-long word breaks anywhere. */
 .host-fact-value { overflow-wrap: anywhere; word-break: break-word; }
+/* BOS-4563: on a phone the label column would take nearly all the width and squeeze values into two-letter
+   lines, so each value goes under its name. The laptop layout stays two columns. */
+@media (max-width: 640px) {
+  .host-facts-list { grid-template-columns: minmax(0, 1fr); gap: 2px 0; }
+  .host-facts-list dd { margin-bottom: 8px; }
+  .host-facts-list dd:last-child { margin-bottom: 0; }
+}
 /* BOS-2828: the "More options" fold on the task page, and the sideways-scroll hint over the board. */
 .more-options > summary { cursor: pointer; color: var(--muted); font-size: 14px; padding: 4px 0; }
 .more-options[open] > summary { margin-bottom: 6px; }
@@ -2387,7 +2464,8 @@ html:has(.shortcuts-tip) { scroll-padding-bottom: 200px; }
 .connect-list { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
 .connect-row { border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
 .connect-pick { all: unset; box-sizing: border-box; display: flex; flex-direction: column; gap: 2px; width: 100%; min-height: 56px; padding: 10px 14px; border-radius: 10px; cursor: pointer; color: var(--ink); }
-.connect-pick:hover { border-color: var(--line-strong); }
+.connect-pick:not(:disabled):hover { border-color: var(--line-strong); }
+.connect-pick:disabled { cursor: default; }
 .connect-pick:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
 .connect-pick[aria-expanded="true"] { border-bottom: 1px solid var(--line); border-radius: 10px 10px 0 0; }
 .connect-name { font-size: 15px; font-weight: 600; }

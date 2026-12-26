@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { AGENT_TEMPLATES, OUTGOING_LINE, REAL_USE_ASK, PLAN_REAL_USE_MISSING, SENIOR_DEV_TEMPLATE, USABILITY_CRITERION, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
+import { AGENT_TEMPLATES, cutPermissionDetail, OUTGOING_LINE, REAL_USE_ASK, PLAN_REAL_USE_MISSING, SENIOR_DEV_TEMPLATE, USABILITY_CRITERION, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, features, reviewRequests, runs, tickets } from "../src/db/schema.js";
@@ -25,6 +25,7 @@ afterEach(async () => {
 });
 
 const WALK = "Real use: day 1 it runs on its own; after a runner update or restart it carries on with no owner step, and a week on there is nothing to repeat.";
+const PREAMBLE = "For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\nOutcome: When this works, the owner sees fewer slow moments.\n\nDesign A (chosen): sliding window.\nDesign B (rejected): fixed bucket.\n\n";
 
 async function setup() {
   const { db, close } = await openPglite();
@@ -199,7 +200,7 @@ describe("plans and review texts carry the gate", () => {
       const runId = randomUUID();
       await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId, startedAt: new Date() });
       const requestId = randomUUID();
-      await c.decisions.onPermissionRequest({ id: randomUUID(), companyId: c.company.id }, { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "reject_once"], detail: `For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\nOutcome: When this works, the owner sees fewer slow moments.\n\nDesign A (chosen): sliding window.\nDesign B (rejected): fixed bucket.\n\n${planText}` } as never);
+      await c.decisions.onPermissionRequest({ id: randomUUID(), companyId: c.company.id }, { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "reject_once"], detail: `${PREAMBLE}${planText}` } as never);
       return (await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `permission:${requestId}`)))[0]!;
     };
     const gated = await c.raw({ featureId: c.feature.id, planFirst: true });
@@ -208,6 +209,17 @@ describe("plans and review texts carry the gate", () => {
     expect((await card(walked.id, `Build it.\n${WALK}`)).question).not.toContain(PLAN_REAL_USE_MISSING);
     const plain = await c.raw({ planFirst: true });
     expect((await card(plain.id, "Build it.")).question).not.toContain(PLAN_REAL_USE_MISSING);
+    // BOS-4617: a heading with no colon is a walk-through.
+    const headed = await c.raw({ featureId: c.feature.id, planFirst: true });
+    expect((await card(headed.id, `Build it.\n\n## Real use\n\n${WALK.replace("Real use: ", "- ")}`)).question).not.toContain(PLAN_REAL_USE_MISSING);
+    // BOS-4617: a plan too long to send whole keeps its closing walk-through, and one with none is still told.
+    const long = "Build it.\n".repeat(3_000);
+    const sent = async (end: string) => {
+      const t = await c.raw({ featureId: c.feature.id, planFirst: true });
+      return (await card(t.id, cutPermissionDetail(`${PREAMBLE}${long}${end}`).slice(PREAMBLE.length))).question;
+    };
+    expect(await sent(`\n## Real use\n\n${WALK.replace("Real use: ", "- ")}`)).not.toContain(PLAN_REAL_USE_MISSING);
+    expect(await sent("")).toContain(PLAN_REAL_USE_MISSING);
   });
 
   it("the review wake's guidance names the lifecycle and the fail rule, for every company", () => {

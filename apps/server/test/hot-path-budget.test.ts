@@ -4,8 +4,8 @@
 // Why: the dateIn freeze (BOS-643) was an O(rows x days) loop that no test caught, because tests use tiny data.
 //
 // How a block is measured, and why this isn't flaky on a busy runner:
-// - Each item runs ITERATIONS times after one warm-up. Each run gets its own monitorEventLoopDelay histogram
-//   (1 ms resolution); its `max` is the longest single stall of the loop during that run.
+// - Each item runs ITERATIONS times after one warm-up. A 1 ms timer ticks through each run; the longest gap between two
+//   ticks is the longest single stall of the loop, less any time this thread queued for a CPU (BOS-4698, see queuedMs).
 // - The assertion is on the MEDIAN of those maxima, so one slow run (a busy CPU, a GC pause) can't fail it, but
 //   an item that blocks every time does. The limit is 100 ms; the BOS-643 loop took 3-4 s.
 // - PGlite runs the database inside this process, so database time counts as block here. Real Postgres is a
@@ -13,8 +13,8 @@
 // - Items that block over the limit today are listed in KNOWN_SLOW with the follow-up ticket and skipped.
 //
 // Set BOSSMAN_HOT_PATH_REPORT=1 to print each item's median block and median wall time.
-import { monitorEventLoopDelay } from "node:perf_hooks";
 import { randomBytes } from "node:crypto";
+import { openSync, readSync } from "node:fs";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
@@ -166,23 +166,82 @@ const median = (a: number[]) => [...a].sort((x, y) => x - y)[Math.floor(a.length
  */
 // BOS-1940: SETTLE_MS was 20. blockOf runs about 16 times per item (warm-up, samples, reference readings), so the two
 // waits cost ~19 s of this file's ~35 s of tests while measuring nothing. 5 ms is still 5 ticks of the 1 ms histogram
-// timer, and both waits only need one: Node starts counting at the histogram's first tick, and a stall is recorded by
-// the first tick after it. That tick is due before our 5 ms timer, and timers fire in due order, so this holds on a
-// busy machine too.
+// timer (a 1 ms interval since BOS-4698), and both waits only need one: a stall is recorded by the first tick after it.
+// That tick is due before our 5 ms timer, and timers fire in due order, so this holds on a busy machine too.
 const SETTLE_MS = 5;
 
+// BOS-4698: a stall used to be timed by the wall clock, so on a full check machine (14 tasks on 4 cores) it also counted the
+// time this thread was ready to run and another task had the CPU. The two longest items then read 106 to 122% of their limit
+// on every attempt, with their code unchanged. Linux keeps that queuing time per thread, exact to the nanosecond, so it is
+// taken off each stall. What still counts: all the work the item does, and time it holds the loop asleep (a synchronous
+// file read or child process). Where the figure can't be read (macOS), nothing is taken off.
+//
+// BOS-4800: Linux can also book a SLEEP as queuing. Since kernel 6.12 a thread that goes to sleep just after using more than
+// its share may stay on the CPU's queue, and if the kernel then moves it to another CPU, the rest of its sleep is booked as
+// queuing: 250 ms sleeps read 63 and 27 ms in two merge checks, and 3 ms on a dev machine. CPU work is never booked that way.
+// So a stall has at most QUEUE_PER_CPU_MS taken off for each millisecond of CPU it used (the file's first figure): a sleep
+// uses next to none, while work that queues is queuing to use some. Beside 13 and 18 busy loops on 4 CPUs, stalls with 20 ms
+// or more of CPU queued 3.7 times their CPU time on average and 9 at most. (A limit per turn on the CPU, the third figure,
+// did not hold: each move adds a turn.) Still under-read: a sleep in the same stall as a lot of CPU work.
+const QUEUE_PER_CPU_MS = 10;
+const schedstat = (() => {
+  try {
+    return openSync("/proc/thread-self/schedstat", "r");
+  } catch {
+    return undefined;
+  }
+})();
+const schedstatText = Buffer.alloc(128);
+/** Milliseconds this thread has spent, since it started, on a CPU and ready to run but waiting for one (the file's first two figures, in ns). */
+function queuing(): { cpu: number; queued: number } {
+  if (schedstat === undefined) return { cpu: 0, queued: 0 };
+  const figures = schedstatText.toString("latin1", 0, readSync(schedstat, schedstatText, 0, schedstatText.length, 0)).split(" ");
+  return { cpu: Number(figures[0]) / 1e6, queued: Number(figures[1]) / 1e6 };
+}
+type Reading = { now: number; cpu: number; queued: number };
+/** The clock and the queuing figures at one moment. Read again if this thread lost the CPU between the two. */
+function reading(): Reading {
+  for (;;) {
+    const q = queuing();
+    const now = performance.now();
+    if (queuing().queued === q.queued) return { now, ...q };
+  }
+}
+/** Milliseconds from one reading to the next with the queuing taken off, at most QUEUE_PER_CPU_MS for each millisecond of CPU used. */
+const stallMs = (from: Reading, to: Reading) => to.now - from.now - Math.min(to.queued - from.queued, (to.cpu - from.cpu) * QUEUE_PER_CPU_MS);
+/** The clock with the queuing time taken off, for CPU work only (a sleep can be booked as queuing). */
+function ownClock(): number {
+  const r = reading();
+  return r.now - r.queued;
+}
+
+/** Fake work: keeps the CPU busy for `ms` by the meter's own clock. By the wall clock a busy machine would cut it short. */
+function spin(ms: number) {
+  const end = ownClock() + ms;
+  while (ownClock() < end);
+}
+
 async function blockOf(fn: () => Promise<unknown>): Promise<{ block: number; wall: number }> {
-  const h = monitorEventLoopDelay({ resolution: 1 });
-  h.enable();
-  // Let the histogram's own timer run a few times first: a stall that starts before its first tick is not recorded.
-  await new Promise((r) => setTimeout(r, SETTLE_MS));
-  const t0 = performance.now();
-  await fn();
-  const wall = performance.now() - t0;
-  // The histogram records a stall only when its timer fires after it, so give the loop a few ticks before stopping.
-  await new Promise((r) => setTimeout(r, SETTLE_MS));
-  h.disable();
-  return { block: h.max / 1e6, wall };
+  let block = 0;
+  let last = reading();
+  const tick = () => {
+    const now = reading();
+    block = Math.max(block, stallMs(last, now));
+    last = now;
+  };
+  const timer = setInterval(tick, 1);
+  try {
+    // Let the timer run a few times first, so what came before is not read as part of the item's first stall.
+    await new Promise((r) => setTimeout(r, SETTLE_MS));
+    const t0 = performance.now();
+    await fn();
+    const wall = performance.now() - t0;
+    // A stall is recorded only by the first tick after it, so give the loop a few ticks before stopping.
+    await new Promise((r) => setTimeout(r, SETTLE_MS));
+    return { block, wall };
+  } finally {
+    clearInterval(timer);
+  }
 }
 
 /** A fixed piece of database work: one scan and sum over the 50k cost events. Its block is this machine's speed at database work, right now. */
@@ -359,10 +418,6 @@ describe("hot-path budget (BOS-653)", () => {
   // Proves the meter sees a block like the dateIn freeze (BOS-643): a loop 2.5x the limit (250 ms here) must read as over it,
   // and the same work split into 5 ms slices that yield must not.
   it("the meter catches a loop that blocks and passes one that yields", async () => {
-    const spin = (ms: number) => {
-      const end = performance.now() + ms;
-      while (performance.now() < end);
-    };
     const blocking = await measure(async () => spin(LIMIT_MS * 2.5));
     expect(blocking.block).toBeGreaterThan(LIMIT_MS);
     const yielding = await measure(async () => {
@@ -374,14 +429,25 @@ describe("hot-path budget (BOS-653)", () => {
     expect(yielding.block).toBeLessThan(LIMIT_MS);
   });
 
+  // BOS-4800, on readings taken beside busy loops: a sleep booked as queuing still reads as a block, real queuing comes off whole.
+  it("the meter takes off no more queuing than the CPU time used allows", () => {
+    const stall = (wall: number, queued: number, cpu: number) => stallMs({ now: 0, cpu: 0, queued: 0 }, { now: wall, cpu, queued });
+    expect(stall(251.4, 248.3, 0.7)).toBeCloseTo(244.4);
+    expect(stall(256.6, 213.3, 42.7)).toBeCloseTo(43.3);
+  });
+
+  // BOS-4698: a loop held asleep uses no CPU but is still a block, so it must read as one. BOS-4800: judged on the median, like
+  // every item. The thread sleeps by itself: a child's `sleep` runs on while this thread really queues.
+  it("the meter catches a loop held asleep", async () => {
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    const asleep = await measure(async () => Atomics.wait(cell, 0, 0, LIMIT_MS * 2.5));
+    expect(asleep.block, `readings: ${asleep.blocks.map((b) => b.toFixed(0)).join(", ")} ms`).toBeGreaterThan(LIMIT_MS * 2);
+  });
+
   // BOS-1801: proves the re-measure on fake items. The limit here is a fifth of LIMIT_MS so the spins stay short; the
   // over item spins 3x its limit at the 2.5x load cap, so it is over on any machine.
   it("re-measures a miss: one that clears later passes, one over on every attempt fails", async () => {
     const limit = LIMIT_MS / 5;
-    const spin = (ms: number) => {
-      const end = performance.now() + ms;
-      while (performance.now() < end);
-    };
     let calls = 0;
     const perAttempt = ITERATIONS + 1; // measure() runs one warm-up, then ITERATIONS samples
     const results = await budgetCheck(

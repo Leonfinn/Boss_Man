@@ -2,7 +2,7 @@
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
 import { useRef, useState, type FormEvent } from "react";
-import { CONNECT_OPTIONS, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, defaultEndsOn, providerLabel, type ConnectOption } from "@boss-man/shared";
+import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
 import { LoadError } from "../components/LoadError";
@@ -37,7 +37,8 @@ export async function existingConnection(company: Company): Promise<ConnectOptio
  * new or rotated key actually takes effect (not a second secret, and never a silent reuse of the old value).
  */
 export async function runConnect(o: ConnectOption & { secret: NonNullable<ConnectOption["secret"]> }, company: Company, value: string, made: Made, known: SourceBySecret): Promise<string> {
-  const grantBody = { companyId: company.id, envName: o.secret.envName };
+  // BOS-4444: the model login goes to every agent on purpose, so every agent can start in this one pass (and any agent hired later too); the step says so, and Settings → Secrets can narrow it afterwards.
+  const grantBody = { companyId: company.id, envName: o.secret.envName, everyAgent: true };
   // An already save grants this option's key: that secret is used again, and its value replaced with the new one,
   // so changing a revoked key works and no second secret is made. The `replaced` flag stops a retry rotating twice.
   if (!made.secretId) made.secretId = known[`env:${o.secret.envName}`];
@@ -49,9 +50,8 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
       made.replaced = true;
     }
   } else {
-    // A token that expires on a date (the Claude setup-token, about a year) is filled in, so its card can warn in time (BOS-2825).
-    const endsOn = defaultEndsOn(o.secret.kind);
-    made.secretId = (await api<{ secret: { id: string } }>("/api/secrets", { method: "POST", body: { name: `${company.name} ${o.name}`, kind: o.secret.kind, value: value.trim(), ...(endsOn ? { endsOn } : {}) } })).secret.id;
+    // No end date is filled in here (BOS-4012): this step never asks for one, so the secret saves with none.
+    made.secretId = (await api<{ secret: { id: string } }>("/api/secrets", { method: "POST", body: { name: `${company.name} ${o.name}`, kind: o.secret.kind, value: value.trim() } })).secret.id;
   }
   if (!made.granted) {
     await api(`/api/secrets/${made.secretId}/grants`, { method: "POST", body: grantBody });
@@ -67,7 +67,11 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
   if (!ceo) return `${stored} This company has no CEO yet, so choose what pays for it on the "What pays for the CEO" step.`;
   const kept = await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`);
   if (kept) return `${stored} ${kept}`;
-  await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId } });
+  // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
+  // as that program reads this account's login.
+  if (!(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
+    await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
+  }
   return `${stored} It also pays for the CEO, so the "What pays for the CEO" step is done.`;
 }
 
@@ -113,6 +117,7 @@ export function theCeoAccountInUse(
  * pasted here, so this is the one pick step 7 offers for a plan row instead of the full funding form.
  */
 export async function runPlan(o: ConnectOption, company: Company, made: Made): Promise<string> {
+  if (!connectAvailable(o)) return `${o.name} isn't available yet: ${o.notAvailable}`;
   if (!made.sourceId) {
     const all = await api<Array<{ id: string; kind: string; provider: string }>>("/api/funding-sources");
     const found = Array.isArray(all) ? all.find((s) => s.kind === o.kind && s.provider === o.provider)?.id : undefined;
@@ -121,9 +126,13 @@ export async function runPlan(o: ConnectOption, company: Company, made: Made): P
   const ceo = company.agents.find((a) => a.role === "ceo");
   const kept = ceo ? await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`) : null;
   if (kept) return kept;
-  if (ceo) await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId } });
+  // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
+  // as that program reads this account's login.
+  if (ceo && !(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
+    await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
+  }
   return ceo
-    ? `${o.name} now pays for the CEO. Sign in to it on the computer the runner runs on, as the steps above say.`
+    ? `${o.name} now pays for the CEO. Sign in to it under Settings → Funding, as the steps above say.`
     : "This company has no CEO yet, so there is nothing to point at it. The funding source is ready for when there is.";
 }
 
@@ -291,6 +300,9 @@ function ConnectDetail({ o, company, onSaved, known }: { o: ConnectOption; compa
         <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={act.busy || !value.trim()}>
           {act.busy ? "Saving…" : "Save and connect"}
         </button>
+        <small className="muted" style={{ fontSize: 13 }}>
+          This login goes to every agent in {company.name}, so each one can start. You can limit it to named agents later under Settings → Secrets.
+        </small>
       </form>
       {act.view}
     </div>
@@ -305,13 +317,31 @@ export function ConnectList({ options, open, company, known, onPick, onSaved }: 
   return (
     <div role="list" aria-label="Ways to connect an agent" className="connect-list">
       {options.map((o) => {
-        const isOpen = open === o.id;
+        const available = connectAvailable(o);
+        const isOpen = open === o.id && available;
         return (
           <div key={o.id} role="listitem" className="connect-row" data-testid={`setup-connect-row-${o.id}`}>
-            <button type="button" className="connect-pick" aria-expanded={isOpen} onClick={() => onPick(o.id)}>
+            <button
+              type="button"
+              className="connect-pick"
+              aria-expanded={isOpen}
+              disabled={!available}
+              title={o.notAvailable}
+              onClick={() => {
+                if (available) onPick(o.id);
+              }}
+            >
               <span className="connect-name">{o.name}</span>
               <span className="connect-meta">
-                {o.cost} · {o.needs === "browser" ? "Browser only" : "One command on a computer"}
+                {available ? (
+                  <>
+                    {o.cost} · {o.needs === "browser" ? "Browser only" : "One command on a computer"}
+                  </>
+                ) : (
+                  <>
+                    {"Not available yet"} · {o.cost}
+                  </>
+                )}
               </span>
             </button>
             {isOpen && (

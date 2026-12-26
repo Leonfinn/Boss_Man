@@ -95,6 +95,10 @@ export const WAKE_REASON_KIND: Readonly<Record<string, WorkKind>> = {
   "owner hand-back": "manager_cards",
   "a result for the owner": "manager_cards",
   "rule request": "manager_cards",
+  // BOS-3745: the owner answered a proposed milestone date; the agent who proposed it is told.
+  "milestone date answered": "manager_cards",
+  // BOS-4290: the owner's sign-off ended a hold; the CEO clears the old wording once.
+  "stale hold wording": "manager_cards",
   retro: "workflow_report",
   "wiki upkeep": "wiki_upkeep",
   "idle agents": "idle",
@@ -135,6 +139,8 @@ export const WAKE_REASON_KIND: Readonly<Record<string, WorkKind>> = {
   "fix first picked": "merge_line",
   // BOS-4234: a prioritised or fixesLive ticket's check ended; the CEO hears about the check pipeline.
   "live check result": "merge_line",
+  // BOS-4386: a ticket was marked as the fix for the merge check; the CEO hears it was started.
+  "merge fix marked": "merge_line",
   "update alert": "update_alerts",
   "update fault": "update_alerts",
   "failed update": "update_alerts",
@@ -150,7 +156,11 @@ export const WAKE_REASON_KIND: Readonly<Record<string, WorkKind>> = {
   "github alerts unreadable": "security",
   "github feedback": "feedback",
   feedback: "feedback",
+  // BOS-4261: a saved feedback note wakes Support to triage it.
+  "feedback note": "feedback",
   engagement: "engagements",
+  // BOS-4301: the daily list of engagements nobody has touched for 3 days.
+  "idle engagements": "engagements",
   resume: "restart",
   "review requested": "ticket_work",
   assigned: "ticket_work",

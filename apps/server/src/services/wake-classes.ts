@@ -20,6 +20,8 @@ const WAKE_TABLE = {
   message: "waiting",
   "rule request": "waiting",
   "decision answered": "waiting",
+  // BOS-3745: the owner answered a proposed milestone date; the PM who proposed it is told. Never dropped.
+  "milestone date answered": "waiting",
   // BOS-3513: the owner took back an answer they gave by mistake; the raiser must treat it as not given. Never dropped.
   "decision taken back": "waiting",
   "deploy approved": "waiting",
@@ -47,6 +49,8 @@ const WAKE_TABLE = {
   "line holder sent back": "waiting",
   // Line holder stuck (R40, BOS-1685): a main fix has held the merge line over 2 hours; the CEO picks quarantine or revert, once per fix.
   "line holder stuck": "waiting",
+  // BOS-4386: a ticket was marked as the fix for the merge check: the CEO hears it was moved to Ready and its assignee woken. Never dropped.
+  "merge fix marked": "waiting",
   // BOS-3569: main is red and Boss Man picked a ticket as its fix (its checks now go first); the CEO hears which and why, once per ticket.
   "fix first picked": "waiting",
   // BOS-4234: a prioritised or fixesLive ticket's next check ended (pass, fail or stuck); the CEO hears at once. Never dropped.
@@ -86,6 +90,9 @@ const WAKE_TABLE = {
   // BOS-3565: the CEO's chat reply promised later work and no ticket backs it (mcp-common.ts UNBACKED_PROMISE_REASON); the
   // reply was already sent, so the CEO is woken to file the ticket. The owner was told it would happen: never dropped.
   "unbacked promise": "waiting",
+  // BOS-4290: an owner sign-off or plan approval ended a named hold, and old hold wording is still in instructions, notes,
+  // tickets, plans or wiki pages. The CEO clears it, once. Never dropped.
+  "stale hold wording": "waiting",
   // Scheduled by Boss Man.
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",
@@ -96,6 +103,9 @@ const WAKE_TABLE = {
   "urgent idle": "scheduled",
   "idle slot": "scheduled",
   "idle agents": "scheduled",
+  // BOS-4301: the daily idle-engagement check woke the CEO with one list of open engagements nobody has touched for 3 days.
+  // Boss Man's own clock, so it is never dropped; it starts no work of its own.
+  "idle engagements": "scheduled",
   // BOS-2997: a Backlog ticket's re-check date passed; its assignee (or the CEO) decides. Boss Man moves nothing.
   "backlog re-check": "scheduled",
   // BOS-3263: a regular job's next time came; Boss Man reopened the ticket and its assignee does the round.
@@ -109,6 +119,7 @@ const WAKE_TABLE = {
   retro: "scheduled",
   "ci passed": "scheduled",
   check_result: "scheduled",
+  // BOS-3682: nothing books this any more; kept so a wake queued before the update still has a class.
   "checking an old card": "scheduled",
   "live release": "scheduled",
   "review hold ready": "scheduled",
@@ -116,6 +127,9 @@ const WAKE_TABLE = {
   "merge held by a stale card": "scheduled",
   // The GitHub watcher filed new notes (BOS-1393): one wake per pass, never dropped, merged while it waits.
   "github feedback": "scheduled",
+  // BOS-4261: a feedback note was saved (log, log_feedback, portal) and Support is woken to triage it; notes
+  // arriving close together merge into one wake naming every note id. Never dropped.
+  "feedback note": "scheduled",
   // A GitHub post that looks like a security report goes to the CEO at once (BOS-1393).
   "github security": "scheduled",
   // The GitHub watcher opened a ticket for a Dependabot or secret-scanning alert, or can't read them (BOS-1929): once per alert, never dropped.
@@ -216,6 +230,8 @@ const CEO_TREATMENT = {
   message: "immediate",
   "rule request": "immediate",
   "decision answered": "immediate",
+  // BOS-3745: the owner answered a proposed milestone date; the PM who proposed it is told the result. Never dropped.
+  "milestone date answered": "immediate",
   "decision taken back": "immediate",
   "deploy approved": "immediate",
   "deploy rejected": "immediate",
@@ -228,6 +244,7 @@ const CEO_TREATMENT = {
   "update fault": "immediate",
   "host warning": "immediate",
   "unbacked promise": "immediate",
+  "stale hold wording": "immediate",
   // "The CEO must hear it", often against a deadline.
   "priority watch": "immediate",
   "merge line stalled": "immediate",
@@ -237,6 +254,7 @@ const CEO_TREATMENT = {
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
   "line holder stuck": "immediate",
+  "merge fix marked": "immediate",
   "fix first picked": "immediate",
   "live check result": "immediate",
   "merge start brake off": "immediate",
@@ -274,6 +292,7 @@ const CEO_TREATMENT = {
   "urgent idle": "clock",
   "idle slot": "clock",
   "idle agents": "clock",
+  "idle engagements": "clock",
   "backlog re-check": "clock",
   "regular job due": "clock",
   "spare capacity": "clock",
@@ -288,6 +307,8 @@ const CEO_TREATMENT = {
   "review hold ready": "clock",
   "merge held by a stale card": "clock",
   "github feedback": "clock",
+  // BOS-4261: the wake for a new feedback note (Support, or the CEO fallback), never batched by the CEO's batch; merged bounded in notify().
+  "feedback note": "immediate",
   "github security": "clock",
   "github security alert": "clock",
   "github secret alert": "clock",

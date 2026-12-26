@@ -7,7 +7,7 @@ import { raisedAgo } from "../age";
 import type { MergeHealthView, SlowSummary, StuckSummary } from "./MergesStuckBanner";
 import { heldSummary, heldText, inLineOf, pausedSlotsText, pausedSummary, pausedText, slowText, waitedText } from "./MergesStuckBanner";
 // R43 (BOS-1716): each count in these panels is written with its one label from the shared list.
-import { figureText } from "@boss-man/shared";
+import { effectiveRecommendation, figureText, whyUnderRecommended } from "@boss-man/shared";
 import { inForceHeadline, inForceReason, type LimitInForce } from "../limit-in-force";
 import { GuideLink } from "../guide-links";
 
@@ -22,7 +22,8 @@ export function shortTitle(question: string): string {
 /** What the server's dashboard read says about the lines it owns; a missing field is an older server. */
 export type HealthData = {
   runner?: { registered: boolean; connected: boolean; lastSeenAt: string | null } | null;
-  usage?: { agents: number; accounts: string[]; firstResetAt: string | null } | null;
+  /** `share`: how many of the agents wait for their company's share of a subscription; absent from an older server. */
+  usage?: { agents: number; share?: number; accounts: string[]; firstResetAt: string | null } | null;
   update?: { waiting: boolean; phase: string | null; deadline: string | null } | null;
   /** BOS-1634: agents at once across all companies, as saved and in force; absent from an older server. */
   runLimit?: LimitInForce | null;
@@ -59,8 +60,8 @@ const clock = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hou
 const hoursText = (ms: number) => waitedText(Math.max(0, Math.round(ms / 60_000)));
 
 /** The four lines, always in this order: Runner, Merges, Usage limits, Update. */
-export function healthLines(input: { health: HealthData | null | undefined; merges: MergeHealthView | null | undefined; stuck: StuckSummary | null; slow?: SlowSummary | null; running: number; companyId: string; now?: number; /** BOS-2819: false for a company with no code project: no Merges line. */ hasCode?: boolean; /** BOS-2814: a must-have is missing, so no agent can start. */ cantStart?: boolean }): HealthLine[] {
-  const { health, merges, stuck, slow, running, companyId, cantStart } = input;
+export function healthLines(input: { health: HealthData | null | undefined; merges: MergeHealthView | null | undefined; stuck: StuckSummary | null; slow?: SlowSummary | null; running: number; companyId: string; now?: number; /** BOS-2819: false for a company with no code project: no Merges line. */ hasCode?: boolean; /** BOS-2814: a must-have is missing, so no agent can start. */ cantStart?: boolean; /** BOS-4794: a must-have is missing for some agents while another can start. */ startBlocked?: boolean }): HealthLine[] {
+  const { health, merges, stuck, slow, running, companyId, cantStart, startBlocked } = input;
   const now = input.now ?? Date.now();
   const system = `#/settings/${companyId}/updates`;
   const runnerHref = `#/settings/${companyId}/runner`;
@@ -96,9 +97,11 @@ export function healthLines(input: { health: HealthData | null | undefined; merg
   else if (u.agents > 0) {
     const who = u.accounts.length === 1 ? `${u.accounts[0]} account` : u.accounts.length > 1 ? `${u.accounts.length} accounts` : "An account";
     const reset = u.firstResetAt ? (u.accounts.length > 1 ? `, first resets at ${clock(u.firstResetAt)}` : ` resets at ${clock(u.firstResetAt)}`) : " has no reset time yet";
-    usage = { key: "usage", tone: "warn", symbol: "‖", state: figureText("usage.held", u.agents), pill: u.firstResetAt ? `${u.agents} held till ${clock(u.firstResetAt)}` : `${u.agents} held`, text: `${who}${reset}.`, href: "#/agents", linkText: "Agents" };
+    // A share's hold (DR-099) can end sooner than the reset, or not at it, so it gets no time.
+    const text = u.share === u.agents ? "Waiting for this company's share of a subscription." : `${who}${reset}.${u.share ? " Some wait for this company's share of a subscription." : ""}`;
+    usage = { key: "usage", tone: "warn", symbol: "‖", state: figureText("usage.held", u.agents), pill: u.firstResetAt && !u.share ? `${u.agents} held till ${clock(u.firstResetAt)}` : `${u.agents} held`, text, href: "#/agents", linkText: "Agents" };
   } else if (cantStart) usage = { key: "usage", tone: "warn", symbol: "‖", state: "No usage limit holds, but no agent can start yet", pill: "Can't start yet", text: "Agents can't start until setup is finished.", href: "#/setup", linkText: "Finish setting up" };
-  else usage = { key: "usage", tone: "ok", symbol: "✓", state: "No agent held by a usage limit", pill: "No limit holds", text: "Every agent can start when it has work.", href: "#/agents", linkText: "Agents" };
+  else usage = { key: "usage", tone: "ok", symbol: "✓", state: "No agent held by a usage limit", pill: "No limit holds", text: startBlocked ? "No usage limit holds." : "Every agent can start when it has work.", href: "#/agents", linkText: "Agents" };
 
   let update: HealthLine;
   const up = health?.update;
@@ -276,7 +279,9 @@ export function NeedsYou({ decisions, tally, cantStart = false }: { decisions: D
           {shown.map((d) => {
             const k = needsKind(d);
             const ref = d.about?.[0]?.ref ?? d.blocks[0]?.ref ?? null;
-            const small = [ref, d.agentName ?? d.forAgentName ?? null, d.recommendedOption ? `recommends ${d.recommendedOption}` : null, raisedAgo(d.createdAt, Date.now())].filter(Boolean).join(" · ");
+            // BOS-3849: the same recommendation and "Why: …" as the Decisions page (including the CEO's advice on a permission card).
+            const eff = effectiveRecommendation(d);
+            const small = [ref, d.agentName ?? d.forAgentName ?? null, eff.option ? `recommends ${eff.option}` : null, whyUnderRecommended(d, eff.option), raisedAgo(d.createdAt, Date.now())].filter(Boolean).join(" · ");
             return (
               <li key={d.id} className="dash-needs-item">
                 <span className="tag amber">{k.tag}</span>

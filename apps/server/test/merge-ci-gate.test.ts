@@ -49,7 +49,7 @@ vi.mock("../src/services/merge-line.js", async (importActual) => {
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, checkResults, companies, decisions, githubCallCounts, reviewRequests, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, checkResults, companies, decisions, githubCallCounts, projects, reviewRequests, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { createLeader } from "../src/leader.js";
 import { CANT_RERUN_EXIT, FLAKE_RETRY_KIND, GATE_RERUN_MARK, TOUCHED_EXIT } from "../src/services/ci-flake.js";
 import { CI_GAVE_UP_KIND, CI_GAVE_UP_WINDOW_MS } from "../src/services/merge-ci-step.js";
@@ -61,6 +61,8 @@ import { setLockRetryBase } from "../src/services/review.js";
 import { landingTurns } from "../src/services/landing-turn.js";
 import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { holdView } from "../src/services/review-holds.js";
+import { CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
+import { recordKnownFailure } from "../src/services/known-failures.js";
 import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import { conversationLines } from "../src/services/ticket-chat.js";
 import { approveAndWait } from "./helpers.js";
@@ -257,7 +259,9 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
     const { secret: ciSecret } = (await req("POST", "/api/secrets", { name: "GitHub CI", kind: "generic", value: "made-up-ci-token-value" })).json();
     await req("POST", `/api/secrets/${ciSecret.id}/grants`, { companyId: company.id, envName: "GIT_CI_TOKEN" });
   }
-  if (opts.switchOn !== false) expect((await req("PUT", "/api/settings/wait-for-ci", { on: true })).json()).toEqual({ on: true });
+  // BOS-4370: the project's own "GitHub CI" setting is the only switch; `switchOn: false` keeps a new project's starting value
+  // ("review_only" here, the first company): no merge waits on GitHub.
+  if (opts.switchOn !== false) expect((await req("PATCH", `/api/projects/${project.id}`, { githubCi: "every_merge" })).statusCode).toBe(200);
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
   const held: Array<() => void> = [];
@@ -949,6 +953,26 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect(await c.db.select().from(checkResults).where(and(eq(checkResults.ticketId, c.ticket.id), eq(checkResults.kind, "ci")))).toEqual([expect.objectContaining({ passed: false, detail: "images (arm64)" })]);
   });
 
+  // BOS-3671: a red CI whose signature an agent recorded before goes back with one "Seen before" line: the cause, the fix and
+  // the ticket that found it. The signature is workflow / job / step > first failing test and its message.
+  it("a red CI whose failure was recorded before goes back with one Seen before line (BOS-3671)", async () => {
+    const KEY = "ci:ci / images (arm64) / run tests > apps/server/test/fence.test.ts:<n>: fence > blocks a write outside the clone: assertionerror: expected <n> to be <n>";
+    const c = (ctx = await setup({ queue: true }));
+    c.gh.state.checks = true;
+    c.gh.state.ci = (sha) => (sha === MERGE ? red([job("check", "success", 1), { ...job("images (arm64)", "failure", 7, "Run tests"), html_url: "https://github.com/leon/site/actions/runs/9/job/7" }]) : green());
+    c.gh.state.annotations.set(7, [{ annotation_level: "failure", path: "apps/server/test/fence.test.ts", start_line: 42, title: "fence > blocks a write outside the clone", message: "AssertionError: expected 0 to be 1" }]);
+    const [found] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title: "Found it first", number: 77, systemState: "done" } as never).returning();
+    await recordKnownFailure(c.db, { companyId: c.company.id, signature: KEY, cause: "The fence test races the clone's first write on slow machines", fix: "Wait for the clone's ready file before writing", foundTicketId: found!.id, agentId: null });
+    const res = (await approveAndWait(c.req, c.ticket.id)).json();
+    expect(res).toMatchObject({ outcome: "verify_failed" });
+    const [row] = await c.db.select({ signature: sql<string>`${activity.detail}->>'signature'` }).from(activity).where(and(eq(activity.ticketId, c.ticket.id), eq(activity.kind, CHECK_FAILURE_KIND)));
+    // The signature the gate kept for this failure is the one the record was made under (as tickets record_failure reads it).
+    expect(row!.signature).toBe(KEY);
+    const [wake] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id));
+    expect(wake!.note!.split("Seen before:")).toHaveLength(2);
+    expect(wake!.note).toMatch(/Seen before: The fence test races the clone's first write on slow machines\. Fix: Wait for the clone's ready file before writing\. Found on [A-Z]+-77\./);
+  });
+
   // BOS-1643: main's CI broke while this merge's CI ran, and the CEO marked a fix (or linked a waits-on) meanwhile. The red
   // CI is main's, so the ticket stays approved in "Passed, held", as a failed own check does (BOS-1173), and isn't sent back.
   const markedMidCi = async (mark: (c: Awaited<ReturnType<typeof setup>>, fix: string) => Promise<unknown>) => {
@@ -1436,9 +1460,9 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect(await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"))).toEqual([{ dedupeKey: `merge-stuck:${c.ticket.id}` }]);
   });
 
-  it("switch off: today's merge, nothing pushed for CI and nothing read from GitHub", async () => {
+  it("project not on Every merge: today's merge, nothing pushed for CI and nothing read from GitHub", async () => {
     const c = (ctx = await setup({ switchOn: false, queue: true }));
-    expect((await c.req("GET", "/api/settings/wait-for-ci")).json()).toEqual({ on: false });
+    expect((await c.db.select({ githubCi: projects.githubCi }).from(projects))).toEqual([{ githubCi: "review_only" }]);
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     // Prepared, checked as a queued job, then pushed: nothing published for CI.
     expect(c.merges()).toEqual(["prepare", "finish"]);

@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -94,10 +94,15 @@ export function BeforeStep({ items, onFix }: { items: ChecklistItem[]; onFix: (s
   );
 }
 
-function CompanyStep({ company, onCreated }: { company: Company | undefined; onCreated: (id: string) => void }) {
+export function CompanyStep({ company, onCreated }: { company: Company | undefined; onCreated: (id: string) => void }) {
   const [name, setName] = useState(company?.name ?? "");
   const [mission, setMission] = useState(company?.mission ?? "");
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  // The run time limit (BOS-3666): a new company starts with one so its first runaway run has a stop. The owner can
+  // change it or clear it here; it is the same setting as Settings → Team and CEO → Run time limit.
+  const [typedMins, setMins] = useState<string | null>(null);
+  const mins = typedMins ?? (company?.maxRunMinutes != null ? String(company.maxRunMinutes) : "");
+  const limitNote = mins.trim() === "" ? "Empty means no limit: an agent can keep going until you stop it." : "An agent still working after this many minutes is stopped, so a stuck agent can't keep going all night. You'll be asked whether to give it more time.";
   // The mission box is kept in this browser as it is typed (DR-045); it goes once the company is saved.
   const missionKey = `setup-mission/${company?.id ?? "new"}`;
   const [busy, setBusy] = useState(false);
@@ -122,6 +127,23 @@ function CompanyStep({ company, onCreated }: { company: Company | undefined; onC
       setBusy(false);
     }
   };
+  // The run limit's own save: it is a separate PATCH so the owner can change just it without re-saving the name.
+  const limitNum = Number(mins);
+  const limitEmpty = mins.trim() === "";
+  const limitValid = limitEmpty || (Number.isInteger(limitNum) && limitNum >= 1 && limitNum <= 10_080);
+  const saveLimit = async () => {
+    if (!company || !limitValid) return;
+    setBusy(true);
+    try {
+      await api(`/api/companies/${company.id}`, { method: "PATCH", body: { maxRunMinutes: limitEmpty ? null : limitNum } });
+      onCreated(company.id);
+      setNote({ ok: true, text: limitEmpty ? "Saved: no run time limit." : "Saved." });
+    } catch (err) {
+      setNote({ ok: false, text: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <form onSubmit={save} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
       <div className="field">
@@ -138,6 +160,16 @@ function CompanyStep({ company, onCreated }: { company: Company | undefined; onC
         <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy || !name.trim()}>
           Create the company
         </button>
+      )}
+      {company && (
+        <div className="field">
+          <label htmlFor="setup-run-limit">Longest an agent may work in one go (minutes)</label>
+          <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            <input id="setup-run-limit" type="number" min={1} max={10080} step={1} placeholder="No limit" value={mins} onChange={(e) => setMins(e.target.value)} style={{ width: 100 }} />
+            <SaveButton dirty={mins.trim() !== (company.maxRunMinutes != null ? String(company.maxRunMinutes) : "")} saved={false} busy={busy} disabled={!limitValid} ariaLabel="Save run time limit" onClick={() => void saveLimit()} />
+          </div>
+          <p className="muted" style={{ fontSize: 14, margin: 0 }}>{limitNote}</p>
+        </div>
       )}
       {note && (
         <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"}>
@@ -555,7 +587,8 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
     e.preventDefault();
     void act.run(async () => {
       if (!made.current.secretId) made.current.secretId = (await api<{ secret: { id: string } }>("/api/secrets", { method: "POST", body: { name: `${company.name} git token`, kind: "generic", value: value.trim() } })).secret.id;
-      await api(`/api/secrets/${made.current.secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: "GIT_TOKEN" } });
+      // BOS-4444: not asked who gets it, because no agent does: the runner strips the git login from every agent's environment.
+      await api(`/api/secrets/${made.current.secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: "GIT_TOKEN", everyAgent: true } });
       made.current = {};
       setValue("");
       grants.reload();
@@ -593,6 +626,9 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
           <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={act.busy || !value.trim()}>
             Save the token
           </button>
+          <small className="muted" style={{ fontSize: 13 }}>
+            It is saved for {company.name}. No agent is handed this token: Boss Man keeps it and uses it to save their work.
+          </small>
         </form>
       )}
       {projects.data && <TokenHelp projects={withRepo} />}
@@ -622,7 +658,7 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
  * guide's funding step and a new company's first screen, so both ask the same way.
  */
 export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId = "setup-ceo-funding", onPicked }: { company: Company; onChanged: () => void; goTo?: (to: number) => void; saved?: boolean; pollKey: string; selectId?: string; onPicked?: (fundingSourceId: string) => void }) {
-  const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 15_000, pollKey);
+  const sources = usePoll((signal) => api<FundingSource[]>(`/api/companies/${company.id}/funding-sources`, { signal }), 15_000, pollKey);
   const ceo = company.agents.find((a) => a.role === "ceo");
   const [error, setError] = useState<string | null>(null);
   return (
@@ -642,7 +678,19 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
             value={ceo.fundingSourceId ?? ""}
             onChange={(e) => {
               const fundingSourceId = e.target.value;
-              void api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: fundingSourceId || null } }).then(
+              const picked = (sources.data ?? []).find((s) => s.id === fundingSourceId);
+              // BOS-4794: a chosen account may need another program (and a model it serves); keep the CEO's own
+              // program and model only when that program reads this account's login, and otherwise save a fitting set together.
+              const body =
+                !picked || fundingSourceId === ""
+                  ? { fundingSourceId: fundingSourceId || null }
+                  : ceo.fundingSourceId === picked.id && harnessReadsAccount(picked.provider, picked.kind, ceo.agentKind)
+                    ? { fundingSourceId: picked.id }
+                    : (() => {
+                        const agentKind = harnessForProvider(picked.provider, ceo.agentKind, picked.kind);
+                        return { fundingSourceId: picked.id, agentKind, model: modelForProvider(picked.provider, agentKind, ceo.model, ceo.agentKind) };
+                      })();
+              void api(`/api/agents/${ceo.id}`, { method: "PATCH", body }).then(
                 () => {
                   setError(null);
                   onChanged();
@@ -677,7 +725,7 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
 function TicketStep({ company }: { company: Company }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-ticket-${company.id}`);
   const ceo = company.agents.find((a) => a.role === "ceo");
-  // BOS-2814: "starts straight away" only when Claude, what pays for the CEO and the runner are all in place.
+  // BOS-2814: "starts straight away" only when an account, what pays for the CEO and the runner are all in place.
   const block = useStartBlock(company.id);
   const ready = block !== null && block.items.length === 0;
   const [form, setForm] = useState({ title: "", body: "", toCeo: false });
@@ -714,7 +762,7 @@ function TicketStep({ company }: { company: Company }) {
       {ceo && (
         <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
           <input type="checkbox" checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
-          {ready ? `Give it to ${ceo.name} now (it starts straight away)` : `Give it to ${ceo.name}. It starts once Claude is connected and the runner is running.`}
+          {ready ? `Give it to ${ceo.name} now (it starts straight away)` : `Give it to ${ceo.name}. It starts once an account is connected and the runner is running.`}
         </label>
       )}
       <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={!form.title.trim()}>

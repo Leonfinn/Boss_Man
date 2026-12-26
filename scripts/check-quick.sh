@@ -119,7 +119,13 @@ step() { # step <label> <command...>
   # "Test Files  N passed | M failed (T)" total T; a step that ran no vitest prints no line.
   n="$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^ *Test Files ' | tail -n 1 | sed -n 's/.*(\([0-9][0-9]*\))[[:space:]]*$/\1/p')" || n=""
   [ -z "$n" ] || echo "check-quick: test files $n"
+  step_rc=$rc
   if [ "$rc" -eq 0 ]; then echo "PASS  $label"; else echo "FAIL  $label (exit $rc)"; printf '%s\n' "$out" | tail -n 40 | sed 's/^/      /'; failed=1; fi
+}
+# BOS-4792: in a merge check, code that did not compile is not tested: the check fails anyway, and the tests held the slot 30+ min.
+compile_stop=0 step_rc=0
+test_step() { # test_step <label> <command...>: a step left out once a typecheck has failed in a merge check
+  if [ "$compile_stop" -eq 1 ]; then echo "SKIP  $1: a typecheck failed, so this merge check ends without it"; else step "$@"; fi
 }
 has() { grep -Eq "$1" <<<"$changed"; }
 
@@ -494,9 +500,10 @@ fi
     failed=$((tl_before | failed))
   fi
   # BOS-4539: the test-clock guard (scripts/check-test-clock.mjs, BOS-3564) was only in check-guards.sh and the full check, so a
-  # new test with a literal date within 60 days of today passed here and bounced at the merge check (BOS-4342; BOS-4381 the same
-  # on main). It scans every test file in about 0.3 s with plain node. Only a hit in a file THIS branch changed fails the step: a
-  # date already on main that has just come into the window is main's fault (the full check and CI report it), not a branch's.
+  # new test with a literal date near today passed here and bounced at the merge check (BOS-4342; BOS-4381 the same on main). It
+  # scans every test file in about 0.3 s with plain node. Only a hit in a file THIS branch changed fails the step: one already on
+  # main is main's fault (the full check and CI report it), not a branch's. A passing day adds no hit (BOS-4896), so what passes
+  # here can't fail the same scan on main later.
   # shellcheck disable=SC2317  # called through step below
   test_clock_changed() {
     local hits mine f
@@ -508,14 +515,14 @@ fi
       grep -qxF -- "${f%%:*}" <<<"$changed" && mine="$mine$f"$'\n'
     done <<<"$hits"
     if [ -n "$mine" ]; then
-      printf '%s' "$mine" | sed 's/^/the literal date is within 60 days of today and the test reads the real clock: /'
-      echo "Make the date relative to now (a server test imports daysFromToday from apps/server/test/helpers/today.ts) or pin the clock (vi.useFakeTimers + vi.setSystemTime); if the date cannot reach the clock, put test-clock-ok: <why> on its line or above it. Run it alone: scripts/check-guards.sh test-clock"
+      printf '%s' "$mine" | sed 's/^/the literal date is today or still to come and the test reads the real clock: /'
+      echo "Make the date relative to now (a server test imports daysFromToday from apps/server/test/helpers/today.ts) or pin the clock (vi.useFakeTimers + vi.setSystemTime); for a date that means never, use 2099-01-01; if the date cannot reach the clock, put test-clock-ok: <why> on its line or above it. Run it alone: scripts/check-guards.sh test-clock"
       return 1
     fi
     return 0 # (a step hides the output of a pass, so main's own hits are not printed here; check-guards.sh test-clock lists them)
   }
   if has '(^|/)test/|\.(test|spec)\.(ts|tsx|mjs|js)$|^scripts/check-test-clock' && [ -z "${BOSSMAN_FULL_CHECK_NEXT:-}" ] && [ -f scripts/check-test-clock.mjs ]; then
-    step "guard: test clock (no new literal date near today in a test)" test_clock_changed
+    step "guard: test clock (no new literal date still to come in a test)" test_clock_changed
   fi
 if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.mjs; fi
   # Compose files and CI workflows (BOS-1036): validated by the Docker CLI's compose plugin (no daemon, no socket) and actionlint.
@@ -743,7 +750,7 @@ related_ran=""
 note_ran() { # note_ran <package dir> <file relative to it>...: those files were run by a vitest step of this check
   local d=$1
   shift
-  [ "${CHECK_QUICK_DEDUPE:-1}" != 0 ] || return 0
+  [ "${CHECK_QUICK_DEDUPE:-1}" != 0 ] && [ "$compile_stop" -eq 0 ] || return 0
   [ "$#" -gt 0 ] || return 0
   related_ran="$related_ran$(printf '%s\n' "$@" | { grep . || true; } | sed "s#^#$d:#")"$'\n'
 }
@@ -771,7 +778,7 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
   # BOS-4207: build apps/web once before any browser test runs (related, near, removed-string or whole-repo) so it never
   # skips when apps/web/dist is missing, and mark the temp file so the outer run does not build apps/web a second time.
   build_web_for_browser() {
-    [ "$web_built_in_heavy" -eq 0 ] || return 0
+    [ "$web_built_in_heavy" -eq 0 ] && [ "$compile_stop" -eq 0 ] || return 0
     web_built_in_heavy=1
     step "build web (before the browser tests)" pnpm --filter @boss-man/web build
     [ -z "${CHECK_QUICK_WEB_BUILT_MARK:-}" ] || echo 1 >"$CHECK_QUICK_WEB_BUILT_MARK"
@@ -780,10 +787,17 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
     [ "$#" -gt 0 ] || return 1
     (cd apps/web && grep -qlE "$whole_repo_browser" "$@" </dev/null 2>/dev/null)
   }
+  typecheck_failed=0
   for d in "${pkgs[@]}"; do
     name="$(node -p "require('./$d/package.json').name")"
     step "typecheck $name" pnpm --filter "$name" typecheck
+    [ "$step_rc" -eq 0 ] || typecheck_failed=1
   done
+  # Every typecheck has run by now, so the author sees all the compile errors at once. A hand run still runs its tests.
+  if [ "$typecheck_failed" -eq 1 ] && [ -n "${BOSSMAN_MERGE_CHECK:-}" ]; then
+    compile_stop=1
+    [ -z "${CHECK_QUICK_COMPILE_MARK:-}" ] || echo 1 >"$CHECK_QUICK_COMPILE_MARK"
+  fi
   for d in "${pkgs[@]}" apps/site; do
     files="$(related_list "$d")"
     [ -n "$files" ] || continue
@@ -795,7 +809,7 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
       if [ -n "$near" ]; then
         [ "$d" != apps/web ] || ! has_browser_file $near || build_web_for_browser
-        step "tests near $name changes ($(grep -c . <<<"$near") files)" pnpm --filter "$name" exec vitest run $near
+        test_step "tests near $name changes ($(grep -c . <<<"$near") files)" pnpm --filter "$name" exec vitest run $near
         # shellcheck disable=SC2086
         note_ran "$d" $near
       fi
@@ -809,7 +823,7 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       [ -z "$web_rel_tests" ] || ! has_browser_file $web_rel_tests || build_web_for_browser
     fi
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-    step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files
+    test_step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files
     # shellcheck disable=SC2086
     note_ran "$d" $listed
   done
@@ -825,7 +839,7 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
     [ "$d" != apps/web ] || ! has_browser_file $files || build_web_for_browser
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-    step "tests naming a string the branch removed ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
+    test_step "tests naming a string the branch removed ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
     # shellcheck disable=SC2086
     note_ran "$d" $files
   done
@@ -836,7 +850,7 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
     [ "$left_out" -eq 0 ] || echo "INFO  $left_out test files left out of the changed-route step (apps/server): an earlier step of this check ran them (BOS-3878)"
     if [ -n "$files" ]; then
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-      step "server tests calling a changed route ($(grep -c . <<<"$files") files)" pnpm --filter @boss-man/server exec vitest run $files
+      test_step "server tests calling a changed route ($(grep -c . <<<"$files") files)" pnpm --filter @boss-man/server exec vitest run $files
       # shellcheck disable=SC2086
       note_ran apps/server $files
     fi
@@ -895,7 +909,7 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       [ -n "$files" ] || continue
       # Not on a queued pre-review check that skipped the browser sweep: its SKIP line above is the whole story there, and a
       # "N of M run" or "all of them run" line would contradict it.
-      if [ "$d" = apps/web ] && ! { pre_review_skip_browser && [[ " ${pkgs[*]-} " == *" apps/web "* ]]; }; then web_browser_info "$files"; fi
+      if [ "$d" = apps/web ] && [ "$compile_stop" -eq 0 ] && ! { pre_review_skip_browser && [[ " ${pkgs[*]-} " == *" apps/web "* ]]; }; then web_browser_info "$files"; fi
       name="$(node -p "require('./$d/package.json').name")"
       # The browser tests of apps/web open the built app (apps/web/dist) and skip when it is missing: build it first, here in
       # the slot, so they really run. The build step after the slot wait is then left out (web_built_early). A browser test
@@ -903,13 +917,13 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
       if [ "$d" = apps/web ] && { { ! pre_review_skip_browser && [[ " ${pkgs[*]-} " == *" apps/web "* ]]; } || has_browser_file $files; }; then build_web_for_browser; fi
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-      step "whole-repo tests ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
+      test_step "whole-repo tests ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
     done
   fi
   # BOS-4138: a shared guide block is a .md, so no related test picks it; the site's own gate test builds the real site and
   # fails when a block a page pulls in carries a command the reader would fill in. It also runs in a hand run (in the
   # slot): the step is the same and a hand edit of a shared block is where a broken command is most likely.
-  if [ "$site_block_guide" -eq 1 ]; then step "the website's own publish gate (a shared guide block changed)" pnpm --filter @boss-man/site exec vitest run test/commands-site-gate.test.ts; fi
+  if [ "$site_block_guide" -eq 1 ]; then test_step "the website's own publish gate (a shared guide block changed)" pnpm --filter @boss-man/site exec vitest run test/commands-site-gate.test.ts; fi
   return "$failed"
 fi
 
@@ -989,10 +1003,12 @@ fi
 web_built_early=0
 if [ "$need_slot" -eq 1 ]; then
   web_built_mark="$(mktemp 2>/dev/null || true)"
+  compile_mark="$(mktemp 2>/dev/null || true)"
   # The slot wait streams through, so the agent sees "waiting for a free check slot (place N of M ...)".
   rc=0
-  CHECK_QUICK_WEB_BUILT_MARK="$web_built_mark" BOSSMAN_CHECK_CHILD=1 CHECK_ALL_CHECK_KIND=quick CHECK_ALL_SLOT_COMMAND="CHECK_QUICK_PHASE=heavy '$PWD/scripts/check-quick.sh'" "$PWD/scripts/check-all.sh" || rc=$?
+  CHECK_QUICK_WEB_BUILT_MARK="$web_built_mark" CHECK_QUICK_COMPILE_MARK="$compile_mark" BOSSMAN_CHECK_CHILD=1 CHECK_ALL_CHECK_KIND=quick CHECK_ALL_SLOT_COMMAND="CHECK_QUICK_PHASE=heavy '$PWD/scripts/check-quick.sh'" "$PWD/scripts/check-all.sh" || rc=$?
   [ -z "$web_built_mark" ] || { [ ! -s "$web_built_mark" ] || web_built_early=1; rm -f "$web_built_mark"; }
+  [ -z "$compile_mark" ] || { [ ! -s "$compile_mark" ] || compile_stop=1; rm -f "$compile_mark"; }
   # The heavy phase prints its own PASS/FAIL lines; two outcomes print none, so name them here. Exit 75 means nothing ran
   # (check-all gave up waiting for a slot): check-quick exits 75 too unless another step failed, so the merge gate
   # retries instead of sending an approved ticket back. check-all's own "gave up waiting" line streams through above.
@@ -1010,7 +1026,7 @@ if has '\.sh$'; then step "ShellCheck" scripts/check-shell.sh; fi
 if whole_repo_on; then
   shell_tests="$(scripts/shell-tests-for-changes.sh <<<"$changed")"
   # shellcheck disable=SC2086  # one argument per file; tracked shell test paths have no spaces
-  [ -z "$shell_tests" ] || step "shell tests ($(grep -c . <<<"$shell_tests"): $(tr '\n' ' ' <<<"$shell_tests" | sed 's/ $//'))" scripts/test-shell.sh $shell_tests
+  [ -z "$shell_tests" ] || test_step "shell tests ($(grep -c . <<<"$shell_tests"): $(tr '\n' ' ' <<<"$shell_tests" | sed 's/ $//'))" scripts/test-shell.sh $shell_tests
 fi
 # BOS-3008: GitHub runs the shell tests as root; no machine of ours can (the runner and the check-worker image run as uid 1000 with
 # every capability dropped and no-new-privileges, and `unshare -r` is refused), so the root-only cases of the host deployer tests
@@ -1020,7 +1036,7 @@ if [ -n "$root_only_files" ]; then
   echo "SKIP  root-only cases (first run is GitHub): $(tr '\n' ' ' <<<"$root_only_files" | sed 's/ $//')"
 fi
 # If the heavy phase already built apps/web before running browser tests (web_built_early), skip building it again.
-if [ "$web_build" -eq 1 ] && [ "$web_built_early" -eq 0 ]; then step "build web" pnpm --filter @boss-man/web build; fi
+if [ "$web_build" -eq 1 ] && [ "$web_built_early" -eq 0 ]; then test_step "build web" pnpm --filter @boss-man/web build; fi
 
 # BOS-2484: the squeeze step. Each new or changed vitest file (web, server, shared, launcher, updater; not the runner, and
 # not scripts/squeeze-skip.txt) runs on one slow, busy CPU (scripts/squeeze-test.sh). In BOS-1754 that showed 4 of 6 new tests
