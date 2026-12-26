@@ -190,6 +190,20 @@ describe("a run and the saved login", () => {
   });
 });
 
+describe("moving to a new host", () => {
+  it("the guide leaves the login's folder out of the copy, by the name the runner gives it", () => {
+    const repo = path.join(import.meta.dirname, "..", "..", "..");
+    const folder = /new ChatgptSignin\(\{\s*root: path\.join\(dataDir, "([^"]+)"\)/.exec(readFileSync(path.join(repo, "apps/runner/src/main.ts"), "utf8"))?.[1];
+    expect(folder).toBeTruthy();
+    const guide = readFileSync(path.join(repo, "docs/21-move-to-new-host.md"), "utf8").split("\n");
+    // The step that says what to copy, and the table that says what moves.
+    const copy = guide.find((l) => l.startsWith("4. Copy the backup"));
+    expect(copy).toContain(`without any \`runner-data/${folder}/\``);
+    expect(copy).toContain(`--exclude='runner-data/${folder}/'`);
+    expect(guide.find((l) => l.startsWith("| A ChatGPT sign-in"))).toMatch(new RegExp(`runner-data/${folder}/.*\\*\\*Never copied\\.\\*\\*`));
+  });
+});
+
 describe("the project's own code and the saved login", () => {
   const look = (file: string) => `grep -c '"refresh":"' ${file} || true`;
 
