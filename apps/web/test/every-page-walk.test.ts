@@ -83,6 +83,7 @@ const api = urlStub({
   "/api/agents/a1/record": { days: 30, finished: 0, runs: 0, failedRuns: 0, passedFirstTime: 0, sendBacks: 0, medianMergeMs: null, costPerFinishedMicros: null, recent: [] },
   "/api/agent-templates": { templates: [] },
   "/api/funding-sources": [],
+  "/api/companies/c1/funding-sources": [],
   "/api/companies/c1/models": { runner: {}, api: [] },
   "/api/companies/c1/review-policy": { trivial: lvl, low: lvl, medium: lvl, high: { ...lvl, ownerSignoff: true }, critical: { ...lvl, ownerSignoff: true } },
   "/api/companies/c1/skills": [],

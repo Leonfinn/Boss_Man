@@ -63,12 +63,14 @@ const boxes = [
   `<div class="field" id="several">${field({ id: "f2", model: "claude-opus-4-5", agentKind: "claude", value: "", onChange: noop, sources: several, lists: null })}</div>`,
   `<div class="field" id="none">${field({ id: "f3", model: "synthetic/model-x", agentKind: "opencode", value: "", onChange: noop, sources: [source("c", "Claude Max", "anthropic")], lists: null })}</div>`,
   `<div class="field" id="long">${field({ id: "f4", model: "claude-opus-4-5", agentKind: "claude", value: "", onChange: noop, sources: longName, lists: null })}</div>`,
+  // BOS-3586: a blank model (the harness's default) reads the account that can run the harness, not a refusal.
+  `<div class="field" id="blank">${field({ id: "f5", model: "", agentKind: "claude", value: "", onChange: noop, sources: several, lists: null })}</div>`,
 ];
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><form style="max-width:520px;display:flex;flex-direction:column;gap:12px">${boxes.join("")}</form></main></body></html>`;
 
 /** What the owner sees in each field, measured from the rendered page. */
 const read = () =>
-  ["one", "several", "none", "long"].map((id) => {
+  ["one", "several", "none", "long", "blank"].map((id) => {
     const el = document.getElementById(id) as HTMLElement;
     const p = el.querySelector("p") as HTMLElement | null;
     const select = el.querySelector("select") as HTMLSelectElement | null;
@@ -100,7 +102,7 @@ describe.skipIf(!browser)("paid from follows the model in a real browser (BOS-33
       try {
         await page.setContent(html, { waitUntil: "load" });
         const got = await page.evaluate(read);
-        const [oneGot, severalGot, noneGot, longGot] = got;
+        const [oneGot, severalGot, noneGot, longGot, blankGot] = got;
 
         // One source can pay: a read-only line naming it, with the changed-from line.
         expect(oneGot!.readOnly).toBe(true);
@@ -114,6 +116,10 @@ describe.skipIf(!browser)("paid from follows the model in a real browser (BOS-33
         // None: a plain refusal naming Settings → Funding.
         expect(noneGot!.text).toContain("No funding source can pay for this model");
         expect(noneGot!.text).toContain("Settings → Funding");
+
+        // A blank model is the harness's default: it is a short list of the accounts that can run it, never a refusal.
+        expect(blankGot!.isSelect).toBe(true);
+        expect(blankGot!.options).toEqual(["Claude Max", "Claude Max 2"]);
 
         // A long source name stays a field that fits its container and doesn't scroll sideways.
         for (const g of got) {

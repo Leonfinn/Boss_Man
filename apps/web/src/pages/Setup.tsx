@@ -654,7 +654,7 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
  * guide's funding step and a new company's first screen, so both ask the same way.
  */
 export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId = "setup-ceo-funding", onPicked }: { company: Company; onChanged: () => void; goTo?: (to: number) => void; saved?: boolean; pollKey: string; selectId?: string; onPicked?: (fundingSourceId: string) => void }) {
-  const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 15_000, pollKey);
+  const sources = usePoll((signal) => api<FundingSource[]>(`/api/companies/${company.id}/funding-sources`, { signal }), 15_000, pollKey);
   const ceo = company.agents.find((a) => a.role === "ceo");
   const [error, setError] = useState<string | null>(null);
   return (

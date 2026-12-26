@@ -56,6 +56,7 @@ function setup(opts: { quotaOverage?: "pause" | "urgent" | "all" } = {}) {
     const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
     const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json();
     const { secret } = (await req("POST", "/api/secrets", { name: "Synthetic key", kind: "generic", value: "sk-syn-secret" })).json();
+    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "SYNTHETIC_API_KEY" });
     const source = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic", secretId: secret.id, ...(opts.quotaOverage !== undefined ? { quotaOverage: opts.quotaOverage } : {}) })).json() as { id: string };
     const port = (built.app.server.address() as { port: number }).port;
     const mcp = async () => {
@@ -360,6 +361,7 @@ describe("Synthetic usage for the CEO (BOS-239)", () => {
     await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", fundingSourceId: c.source.id });
     // A second company on the same Synthetic plan, with an agent of its own.
     const b = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    await c.req("POST", `/api/secrets/${c.secret.id}/grants`, { companyId: b.company.id, envName: "SYNTHETIC_API_KEY" });
     await c.req("POST", `/api/companies/${b.company.id}/agents`, { name: "Secret Agent", fundingSourceId: c.source.id });
 
     const aView = await c.funding.syntheticUsage(c.company.id);

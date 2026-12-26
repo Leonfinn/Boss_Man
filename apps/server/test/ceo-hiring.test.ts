@@ -27,13 +27,14 @@ async function setup() {
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
   const funding = (await req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
-  const mcp = async (agentId: string) => {
-    const token = await issueRunToken(db, { companyId: company.id, agentId, runId: randomUUID() });
+  const mcpFor = async (companyId: string, agentId: string) => {
+    const token = await issueRunToken(db, { companyId, agentId, runId: randomUUID() });
     const c = new Client({ name: "t", version: "0" });
     await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     return c;
   };
-  return { ...built, db, close, req, company, ceo, worker, funding, mcp };
+  const mcp = (agentId: string) => mcpFor(company.id, agentId);
+  return { ...built, db, close, req, company, ceo, worker, funding, mcp, mcpFor };
 }
 
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
@@ -96,6 +97,49 @@ describe("the CEO builds the team (R62)", () => {
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Hire" })).statusCode).toBeLessThan(300);
     expect((await c.db.select().from(agents).where(eq(agents.name, "Quinn")))[0]).toMatchObject({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: c.funding.id });
     expect((await c.db.select().from(notifications)).map((n) => n.title)).toEqual([]);
+  });
+
+  it("proposes a hire on the default model, with the account that can run the harness, when model is left out (BOS-3586)", async () => {
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    // model omitted (the harness's own default) and no source named: the only Claude-capable account is picked.
+    const { model: _model, ...noModel } = setupArgs(c, { name: "Default Quinn", template: "qa", reason: "Releases need testing." });
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: noModel }))).toMatch(/waiting for the owner's approval/);
+    await client.close();
+    const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
+    expect(d!.question).toContain("Model: default");
+    expect(d!.question).toContain("Paid from: Claude Max");
+  });
+
+  it("proposes default-model hires and team plans from the company's own account, never another company's (BOS-3586 review)", async () => {
+    const c = (ctx = await setup());
+    // App Co's Claude plan is tied to its own secret, granted to App Co only.
+    const { secret: appSecret } = (await c.req("POST", "/api/secrets", { name: "App Co Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-app-co-token" })).json();
+    await c.req("POST", `/api/secrets/${appSecret.id}/grants`, { companyId: c.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    await c.db.update(fundingSources).set({ name: "A App Co Claude", secretId: appSecret.id }).where(eq(fundingSources.id, c.funding.id));
+    // Beta Co has no account it can use yet: its CEO's default-model proposal refuses instead of picking App Co's account.
+    const beta = (await c.req("POST", "/api/companies", { name: "Beta Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const client = await c.mcpFor(beta.company.id, beta.ceo.id);
+    const blankHire = { name: "Default Dev", harness: "claude", provider: "anthropic", reason: "Builds things." };
+    const refused = await client.callTool({ name: "propose_hire", arguments: blankHire });
+    expect(refused).toMatchObject({ isError: true });
+    expect(textOf(refused)).toContain("Settings → Funding");
+    expect(await c.db.select().from(decisions).where(eq(decisions.companyId, beta.company.id))).toEqual([]);
+    // Beta connects its own token: propose_hire and propose_team both pick Beta's account, never App Co's.
+    const { secret: betaSecret } = (await c.req("POST", "/api/secrets", { name: "Beta Co Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-beta-co-token" })).json();
+    await c.req("POST", `/api/secrets/${betaSecret.id}/grants`, { companyId: beta.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const betaPlan = (await c.req("POST", "/api/funding-sources", { name: "Z Beta Claude", kind: "subscription", provider: "anthropic", secretId: betaSecret.id })).json() as { id: string };
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: blankHire }))).toMatch(/waiting for the owner's approval/);
+    const [hire] = (await c.db.select().from(decisions).where(eq(decisions.companyId, beta.company.id))).filter((d) => d.question.includes("Default Dev"));
+    expect((hire!.context as { proposal: { fundingSourceId: string } }).proposal.fundingSourceId).toBe(betaPlan.id);
+    const plan = await client.callTool({
+      name: "propose_team",
+      arguments: { covered: "The CEO covers planning.", hires: [{ name: "Team Dev", template: "qa", harness: "claude", provider: "anthropic", reason: "Tests releases." }] },
+    });
+    expect(textOf(plan)).toMatch(/team plan is waiting for the owner/);
+    const [team] = (await c.db.select().from(decisions).where(eq(decisions.companyId, beta.company.id))).filter((d) => (d.context as { type?: string }).type === "team_plan");
+    expect((team!.context as { hires: Array<{ fundingSourceId: string }> }).hires[0]!.fundingSourceId).toBe(betaPlan.id);
+    await client.close();
   });
 
   it("lists the valid model choices and refuses combinations the server can't run", async () => {
@@ -265,9 +309,10 @@ describe("the CEO builds the team (R62)", () => {
     expect(textOf(await client.callTool({ name: "propose_model_change", arguments: change }))).toMatch(/waiting for the owner/);
     const [d] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change");
     expect(d).toMatchObject({ options: ["Approve", "Edit", "Reject"], recommendedOption: "Approve" });
-    // Nothing changes until the owner answers.
-    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: null });
-    expect(d!.question).toContain("Harness: Claude Code · Provider: not set · Model: default · Paid from: not set");
+    // Nothing changes until the owner answers. The Engineer starts on the blank (Default) model, paid from the only
+    // Claude plan, so the card shows that as its current setup and the proposal only takes effect on the owner's say-so.
+    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: c.funding.id });
+    expect(d!.question).toContain("Current: Harness: Claude Code · Provider: Anthropic · Model: default · Paid from: Claude Max");
     expect(d!.question).toContain("Harness: OpenCode · Provider: Ollama · Model: qwen3:8b · Paid from: Ollama Cloud");
 
     // An edit is checked with the same rules: a Claude Code harness on Ollama is refused and the card stays open.
@@ -278,7 +323,7 @@ describe("the CEO builds the team (R62)", () => {
 
     // Reject changes nothing.
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Reject" })).statusCode).toBe(200);
-    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: null });
+    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: c.funding.id });
 
     // A second proposal, approved, lands only between runs and says so.
     await client.callTool({ name: "propose_model_change", arguments: change });

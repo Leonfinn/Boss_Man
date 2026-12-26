@@ -17,6 +17,7 @@ import { cleanPath, LIMITS, needsLine, noInstructionsReason, normalise, parseSki
 import { sha256 } from "./skill-files.js";
 import { allowsPrivate, gitHostAddress, reachesStack, sendableAddress } from "./launcher.js";
 import { normalizeStandingRules, standingRulesError } from "./standing-rules.js";
+import { fittingSubscriptionForCompany } from "./company-funding.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { applySettings, PackageSettings, screenSettings } from "./company-settings-package.js";
 import { AGENT_NOTES_FILE, applyNotes, notesLine, screenNotes, screenWatchdog } from "./company-way-of-working.js";
@@ -719,10 +720,16 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     if (!c) throw new ImportError(500, "The import could not create the company: the database returned no row for it, so nothing was saved. Try the import again.");
     const companyId = c.id;
 
+    // BOS-3586: when the owner names no account for the import, each imported agent is saved paid from a
+    // subscription that can run it when one is connected, so none starts unpaid. A named account is kept as given;
+    // a pay-as-you-go account is never linked automatically. BOS-3586 review: only an account the imported company
+    // can use is linked (the import grants no secrets, so a source with another company's secret is not usable).
+    const fundingRows = opts.fundingSourceId ? [] : await tx.select().from(fundingSources);
     for (const { a, templateId } of plans) {
+      const fundingSourceId = opts.fundingSourceId ?? (await fittingSubscriptionForCompany(tx, companyId, a.agentKind, a.model ?? "", fundingRows))?.id ?? null;
       const [row] = await tx
         .insert(agents)
-        .values({ companyId, name: a.name, role: a.role, title: a.title ?? null, template: templateId ?? a.template ?? null, duty: a.duty ?? null, agentKind: a.agentKind, model: a.model ?? null, thinking: a.thinking ?? null, instructions: (templateId && templateInstructions(templateId)) || (a.instructions ?? null), fundingSourceId: opts.fundingSourceId ?? null, paused: true, avatarAt: a.avatar ? new Date() : null })
+        .values({ companyId, name: a.name, role: a.role, title: a.title ?? null, template: templateId ?? a.template ?? null, duty: a.duty ?? null, agentKind: a.agentKind, model: a.model ?? null, thinking: a.thinking ?? null, instructions: (templateId && templateInstructions(templateId)) || (a.instructions ?? null), fundingSourceId, paused: true, avatarAt: a.avatar ? new Date() : null })
         .returning();
       agentId.set(a.slug, row!.id);
       if (a.ref) agentRef.set(a.ref, row!.id);

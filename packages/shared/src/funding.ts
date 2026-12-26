@@ -13,6 +13,7 @@ export const HARNESSES = [
   { value: "antigravity", label: "Antigravity (Google)" },
 ] as const;
 export type Harness = (typeof HARNESSES)[number]["value"];
+
 /** The harnesses that load an agent's skills: Claude Code and OpenCode (BOS-2264). Codex doesn't, so a skill given to a Codex agent does nothing. */
 export const SKILL_HARNESSES: readonly string[] = ["claude", "opencode"];
 export const harnessLoadsSkills = (value: string) => SKILL_HARNESSES.includes(value);
@@ -459,11 +460,20 @@ export type FundingFit = {
  * then the rest by name. Empty means no source can pay for this model.
  */
 export function fitsFundingSources(harness: string, model: string, sources: readonly FundingFit[], currentId?: string | null): FundingFit[] {
-  if (!model.trim()) return [];
+  const allowed = harnessProviders(harness);
+  // A blank model is the harness's own default: the agent runs on whichever model its harness picks, so any
+  // account that can run the harness can pay for it (BOS-3586). This is why a Default hire is never left unpaid.
+  if (!model.trim()) {
+    const blankFits = sources.filter((s) => allowed.includes(s.provider));
+    const order = (s: FundingFit) => (s.id === currentId ? 0 : s.accountsForModels ? 1 : s.kind === "subscription" ? 2 : 3);
+    return [...blankFits].sort((a, b) => order(a) - order(b) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name));
+  }
   // A model an "ollama-cloud/" prefix names is Ollama Cloud's: only an Ollama account can pay for it, never
   // another source whose list happens to match or a fallback (BOS-3526). The same rule modelFitProblem uses.
   const owner = modelProvider(model);
   const fits = (s: FundingFit) => {
+    // A source whose provider the harness can't run on never pays for it, whatever model it lists (BOS-3586).
+    if (!allowed.includes(s.provider)) return false;
     if (owner) return s.provider === owner && modelFitProblem(harness, s.provider, model) === null;
     const listed = s.models ?? [];
     // A known model list judges it: the model must be on it (Infinite mode is offered on top, BOS-279).
@@ -477,16 +487,42 @@ export function fitsFundingSources(harness: string, model: string, sources: read
 }
 
 /**
+ * Harnesses whose blank model is a fixed default that one provider's plan pays for. OpenCode's default model
+ * follows its own config and logged-in provider rather than a single plan, so a blank-model OpenCode agent is
+ * never linked automatically (BOS-3586 review); its owner picks the account.
+ */
+const AUTO_LINK_DEFAULT_HARNESSES: readonly string[] = ["claude", "codex", "antigravity"];
+
+/**
+ * The subscription that pays for an agent on `harness` (a blank model is its default), in the owner's pick
+ * order, or null when no subscription can run it (BOS-3586). Deliberately narrow: only a subscription is
+ * picked automatically, never a pay-as-you-go account nobody chose (BOS-3335's confirm).
+ */
+export function fittingSubscriptionFor<T extends { id: string; name: string; kind: string; provider: string; fallbackRank?: number | null }>(
+  harness: string,
+  rows: readonly T[],
+  model = "",
+): T | null {
+  if (!model.trim() && !AUTO_LINK_DEFAULT_HARNESSES.includes(harness)) return null;
+  const fits: FundingFit[] = rows
+    .filter((s) => s.kind === "subscription")
+    .map((s) => ({ id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank, accountsForModels: true }));
+  const pick = fitsFundingSources(harness, model, fits, null)[0];
+  return pick ? rows.find((s) => s.id === pick.id) ?? null : null;
+}
+
+/**
  * The line under "Paid from" on a form (BOS-3335): the only source, the changed one, or that none fits.
  * Plain words, no company names; `picked` is the source it would use now, `before` the source already set.
  */
 export function fundingPickLine(fits: readonly FundingFit[], picked: FundingFit | null, before: FundingFit | null, model: string): string {
-  if (!model.trim()) return "";
-  if (!fits.length) return "No funding source can pay for this model. Add one in Settings → Funding, or pick another model.";
+  // A blank model is the harness's default, not "no model": say which account pays for it, or that none can.
+  const forWhat = model.trim() ? "this model" : "this agent's default model";
+  if (!fits.length) return `No funding source can pay for ${forWhat}. Add one in Settings → Funding, or pick another model.`;
   if (!picked) return "";
-  if (before && before.id === picked.id) return fits.length === 1 ? `Paid from: ${picked.name}, the only source for this model.` : `Paid from: ${picked.name}.`;
+  if (before && before.id === picked.id) return fits.length === 1 ? `Paid from: ${picked.name}, the only source for ${forWhat}.` : `Paid from: ${picked.name}.`;
   if (before) return `Paid from changed: ${before.name} → ${picked.name}.`;
-  return fits.length === 1 ? `Paid from: ${picked.name}, the only source for this model.` : `Paid from: ${picked.name}.`;
+  return fits.length === 1 ? `Paid from: ${picked.name}, the only source for ${forWhat}.` : `Paid from: ${picked.name}.`;
 }
 
 /** Whether moving to this source goes from a subscription (a plan) to a pay-as-you-go one (API credit), which the owner must confirm (BOS-3335). */

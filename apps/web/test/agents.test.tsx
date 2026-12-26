@@ -66,17 +66,18 @@ describe("unpriced model warning (BOS-3384)", () => {
     );
     render(<Agents company={company} onChanged={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: /hire/i }));
+    // Ollama runs only on OpenCode, so that is the harness whose paid-from follows the Ollama model.
+    fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "opencode" } });
     // Only the Ollama source can pay for an Ollama model, so "Paid from" is a read-only line (BOS-3335).
     const funding = await waitFor(() => {
       const label = screen.getByText("Paid from", { selector: "label" });
       return label.nextElementSibling as HTMLElement;
     });
     expect(funding.tagName).toBe("P");
-    expect(funding.textContent).toBe("No funding source");
     // The warning follows the model and the source it derives (BOS-3384 read with BOS-3335's automatic pick).
     const warning = () => screen.queryByText(/has no price for this model/);
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:14b" } });
-    expect(funding.textContent).toBe("Ollama Cloud");
+    await waitFor(() => expect(funding.textContent).toBe("Ollama Cloud"));
     expect(warning()).toBeTruthy();
     // BOS-3377: Ollama Cloud models the Ollama table prices (kimi-k3.1-pro), and priced models on the same source, are quiet.
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "ollama/kimi-k3.1-pro" } });
