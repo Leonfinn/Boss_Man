@@ -281,10 +281,11 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     signIn: {
       tool: "Codex",
       installUrl: "https://github.com/openai/codex",
-      site: "OpenAI's Codex page: install Codex, then run codex login and sign in with the ChatGPT account your plan is on",
+      // BOS-4885: a sign-in with Codex on the runner's computer never reached a run. Agents use this one from BOS-4886 on.
+      site: "Settings → Funding → Add funding source → OpenAI subscription, then Continue with ChatGPT: open OpenAI's link on any device, approve it and paste back the address of the page that doesn't load",
       url: "https://chatgpt.com/codex",
       checked: "not yet confirmed",
-      note: "Codex's install and login are set up on the computer the runner runs on; nothing is pasted into this page.",
+      note: "There is nothing to install. The sign-in stays on the runner and is never sent to the server.",
     },
     guide: "agents-and-models",
   },

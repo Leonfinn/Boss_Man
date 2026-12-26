@@ -432,6 +432,26 @@ export class Workspaces {
   checkFence: { home: string; pnpmStore?: string; tmpRoot?: string } | null = null;
 
   /**
+   * BOS-4885: takes the owner's saved ChatGPT login off this runner's disk (chatgpt-signin.ts). Called before a check or an
+   * install runs the project's code outside the fence, where that code could read it; when it throws, the code doesn't run.
+   */
+  removeSavedLogin: (() => Promise<void>) | null = null;
+  private outside = 0;
+  /** Project code is running outside the fence right now. */
+  unfencedWorkLive(): boolean {
+    return this.outside > 0;
+  }
+  private async outsideFence<T>(work: () => Promise<T>): Promise<T> {
+    this.outside++;
+    try {
+      await this.removeSavedLogin?.();
+      return await work();
+    } finally {
+      this.outside--;
+    }
+  }
+
+  /**
    * opts.repo is the shared repo a clone at opts.cwd borrows from: the one folder outside the clone
    * its fenced git may read. It's the caller's, never read from the clone, whose alternates file the
    * agent can rewrite to point at another project.
@@ -1006,7 +1026,8 @@ export class Workspaces {
         const args = ["install", "--frozen-lockfile", "--prefer-offline", "--config.confirmModulesPurge=false"];
         const launch = fence.wrap ? fence.wrap(pnpm, args) : { bin: pnpm, args };
         const env = { PATH: this.baseEnv.PATH, CI: "1", ...fence.env } as NodeJS.ProcessEnv;
-        const r = await runGroup(launch.bin, launch.args, dir, env, timeoutMs);
+        const install = () => runGroup(launch.bin, launch.args, dir, env, timeoutMs);
+        const r = await (fence.wrap ? install() : this.outsideFence(install));
         if (r.code === 0) return { installed: true, detail: "installed" };
         return { installed: false, detail: `${r.timedOut ? `timed out after ${Math.round(timeoutMs / 1000)} s` : `exit ${r.code}`}: ${r.output.slice(-500)}` };
       } catch (err) {
@@ -1610,7 +1631,9 @@ export class Workspaces {
       const blocked = await this.scanBeforeCheck(dir, scan.projectId, scan.list);
       if (blocked) return { ok: false, exitCode: 1, timedOut: false, output: `${blocked}\ncheck stopped: the secrets and private-details scan found something, so the branch's own checks did not run.`, ms: Date.now() - started };
     }
-    return this.spawnCheck(dir, command, timeoutMs, queueMaxMs, job, fenceProject);
+    const check = () => this.spawnCheck(dir, command, timeoutMs, queueMaxMs, job, fenceProject);
+    const fenced = job ? !!job.fence?.wrap : fenceProject !== null && this.checkFence !== null;
+    return fenced ? check() : this.outsideFence(check);
   }
 
   /**
