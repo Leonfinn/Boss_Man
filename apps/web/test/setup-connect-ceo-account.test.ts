@@ -4,10 +4,10 @@ import type { Company } from "../src/api";
 
 // BOS-3587: connecting a second account in the setup wizard never moves the CEO off the account it is paid from,
 // and says so in plain words naming both. Live shape: a Claude plan is kind "subscription", an Ollama key "api".
-const calls: Array<{ path: string; method: string }> = [];
+const calls: Array<{ path: string; method: string; body?: unknown }> = [];
 vi.mock("../src/api", () => ({
-  api: async (path: string, opts?: { method?: string }) => {
-    calls.push({ path, method: opts?.method ?? "GET" });
+  api: async (path: string, opts?: { method?: string; body?: unknown }) => {
+    calls.push({ path, method: opts?.method ?? "GET", ...(opts?.body !== undefined ? { body: opts.body } : {}) });
     if (path === "/api/funding-sources") return [{ id: "old", name: "App Co Claude plan", kind: "subscription", secretId: "s1" }, { id: "new", name: "App Co Ollama Cloud", kind: "api", secretId: "s2" }];
     if (path === "/api/secrets") return { secret: { id: "s2" } };
     return {};
@@ -33,6 +33,17 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
     const msg = await runConnect(ollama as never, company(null), "key", { sourceId: "new" }, {});
     expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
     expect(msg).toContain("pays for the CEO");
+  });
+
+  it("saves a new secret with no end date, since the wizard has no expiry tickbox (BOS-4012)", async () => {
+    const claude = CONNECT_OPTIONS.find((o) => o.secret?.kind === "claude_oauth_token")!;
+    for (const option of [claude, ollama]) {
+      calls.length = 0;
+      await runConnect(option as never, company(null), "made-up-value", {}, {});
+      const created = calls.find((c) => c.path === "/api/secrets" && c.method === "POST");
+      expect(created, `${option.id} posts its secret`).toBeTruthy();
+      expect(created!.body, `${option.id} sends no endsOn`).not.toHaveProperty("endsOn");
+    }
   });
 });
 

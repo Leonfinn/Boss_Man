@@ -26,8 +26,9 @@ async function setup(fetch: typeof globalThis.fetch) {
   return { ...built, db, close, req };
 }
 
-async function syntheticSource(c: Awaited<ReturnType<typeof setup>>) {
+async function syntheticSource(c: Awaited<ReturnType<typeof setup>>, companyId?: string) {
   const { secret } = (await c.req("POST", "/api/secrets", { name: "Synthetic key", kind: "generic", value: KEY })).json();
+  if (companyId) await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId, envName: "SYNTHETIC_API_KEY" });
   return (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic", secretId: secret.id })).json() as { id: string };
 }
 
@@ -36,8 +37,8 @@ const UNKNOWN = { used: null, limit: null, renewsAt: null };
 describe("Synthetic provider QA (BOS-226)", () => {
   it("sets an agent to OpenCode + the Synthetic model + paid from Synthetic", async () => {
     const c = (ctx = await setup((async () => new Response("{}", { status: 500 })) as typeof fetch));
-    const src = await syntheticSource(c);
     const { company } = (await c.req("POST", "/api/companies", { name: "Test Co" })).json();
+    const src = await syntheticSource(c, company.id);
     const hired = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Syn", role: "worker", agentKind: "opencode", model: MODEL, fundingSourceId: src.id });
     expect(hired.statusCode, hired.body).toBe(201);
     expect(hired.json()).toMatchObject({ agentKind: "opencode", model: MODEL, fundingSourceId: src.id });

@@ -4,7 +4,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, companies,decisions, projects, runners, serverSizeReadings, settings, tickets } from "../src/db/schema.js";
 import { limitCounts, recordLimitHit, resetLimitCounts } from "../src/db/limit-counts.js";
 import { makeLimitWatcher, dbPoolLimits } from "../src/db/client.js";
-import { maskQuery, dataHealthService, HEALTH_LIMITS, type BackupsReport, type DockerDf } from "../src/services/data-health.js";
+import { maskQuery, dataHealthService, HEALTH_LIMITS, type BackupsReport, type DockerDf, type ContainerReading } from "../src/services/data-health.js";
 import type { RunnerFolders } from "../src/services/disk-breakdown.js";
 
 const GB = 1024 ** 3;
@@ -19,7 +19,7 @@ afterEach(async () => {
 // reservedGb: space the filesystem keeps back for root, as free blocks a normal user cannot use (bfree − bavail). Left out: no free-block count at all.
 const disk = (freeGb: number, totalGb = 100, reservedGb?: number) => () => ({ bsize: 1024, blocks: (totalGb * GB) / 1024, bavail: (freeGb * GB) / 1024, ...(reservedGb === undefined ? {} : { bfree: ((freeGb + reservedGb) * GB) / 1024 }) });
 
-async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null>; backupsReport?: () => Promise<BackupsReport | null> } = {}) {
+async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null>; containers?: () => Promise<ContainerReading[] | null>; imageInstall?: () => boolean; backupsReport?: () => Promise<BackupsReport | null> } = {}) {
   const opened = await openPglite();
   close = opened.close;
   let clock = opts.at ?? new Date("2026-11-23T09:00:00Z");
@@ -32,6 +32,8 @@ async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: num
     // The tests that do not look at the new parts get none, so the figures they check stay as they were.
     runnerFolders: opts.runnerFolders ?? (async () => []),
     backupsBytes: opts.backupsBytes ?? (async () => null),
+    containers: opts.containers,
+    imageInstall: opts.imageInstall,
     backupsReport: opts.backupsReport ?? (async () => null),
   });
   return { db: opened.db, svc, companyId: co!.id, setClock: (d: Date) => (clock = d) };
@@ -111,14 +113,63 @@ describe("server health", () => {
     expect(h.database.bytes).toBeNull();
   });
 
-  it("warns below 10% or 5 GB free, once a day per company", async () => {
+  it("warns below 10% or 5 GB free, with one open card per company", async () => {
     const low = await setup({ freeGb: 9 }); // 9% of 100 GB
     expect(await low.svc.checkWarnings()).toBe(1);
     expect(await low.svc.checkWarnings()).toBe(0);
     const [d] = await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId));
     expect(d!.question).toMatch(/9\.0 GB free of 100\.0 GB/);
     low.setClock(new Date("2026-11-24T09:00:00Z"));
-    expect(await low.svc.checkWarnings()).toBe(1);
+    expect(await low.svc.checkWarnings()).toBe(0);
+  });
+
+  it("raises again when the disk is fixed and fills up again the same day, and a day after an answer (BOS-4788)", async () => {
+    let freeGb = 9;
+    const at = new Date("2026-11-23T09:00:00Z");
+    const low = await setup({ at });
+    const svc = dataHealthService(low.db, { now: () => clock, statfs: () => disk(freeGb)(), workspacesBytes: async () => null, runnerFolders: async () => [], backupsBytes: async () => null, backupsReport: async () => null });
+    let clock = at;
+    const cards = async () => (await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId))).filter((d) => d.question.startsWith("The server's data disk is running low"));
+    const answer =() => low.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: clock }).where(eq(decisions.status, "open"));
+    expect(await svc.checkWarnings()).toBe(1);
+    await answer();
+    expect(await svc.checkWarnings()).toBe(0);
+    // Hovering just over the 10 GB level is not "fixed".
+    freeGb = 10.5;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 9;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 50;
+    expect(await svc.checkWarnings()).toBe(0);
+    freeGb = 9;
+    expect(await svc.checkWarnings()).toBe(1);
+    // Unchanged and answered: quiet for a day, then asked again.
+    await answer();
+    clock = new Date(at.getTime() + DAY - 1);
+    expect(await svc.checkWarnings()).toBe(0);
+    clock = new Date(at.getTime() + DAY);
+    expect(await svc.checkWarnings()).toBe(1);
+    expect(await cards()).toHaveLength(3);
+  });
+
+  it("closes an unpressed disk card once the space is back, so the next shortage is a new card (BOS-4788)", async () => {
+    let freeGb = 9;
+    const low = await setup();
+    const svc = dataHealthService(low.db, { statfs: () => disk(freeGb)(), workspacesBytes: async () => null, runnerFolders: async () => [], backupsBytes: async () => null, backupsReport: async () => null });
+    const cards = async () => (await low.db.select().from(decisions).where(eq(decisions.companyId, low.companyId))).filter((d) => d.question.startsWith("The server's data disk is running low"));
+    expect(await svc.checkWarnings()).toBe(1);
+    // Hovering just over the 10 GB level leaves the card open.
+    freeGb = 10.5;
+    await svc.checkWarnings();
+    expect((await cards()).map((d) => d.status)).toEqual(["open"]);
+    freeGb = 50;
+    await svc.checkWarnings();
+    expect((await cards()).map((d) => d.status)).toEqual(["withdrawn"]);
+    freeGb = 1;
+    expect(await svc.checkWarnings()).toBe(1);
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("1.0 GB free");
   });
 
   it("does not warn at 10% or more, and warns on under 5 GB of a small disk", async () => {
@@ -379,6 +430,73 @@ describe("server health", () => {
 
 // BOS-3455: the used space as parts that add up. Made-up figures in the proportions of the case that was reported: a data disk
 // with a fifth of its used space in the parts Docker reports and the rest in the runner's own folders.
+describe("memory by container part (BOS-4108)", () => {
+  const MB = 1024 ** 2;
+  it("shows each runner and other container part, with the total, and names any log with no size limit", async () => {
+    const readings: ContainerReading[] = [
+      { name: "bm-server-1", part: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB, logBytes: 40 * MB, logLimitBytes: 50 * MB },
+      { name: "bm-db-1", part: "database", memoryBytes: 300 * MB, memoryLimitBytes: 1 * GB, logBytes: 5 * MB, logLimitBytes: 10 * MB },
+      { name: "bm-runner-1", part: "runner", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB, logBytes: 250 * MB, logLimitBytes: null },
+      { name: "bm-runner-2", part: "runner", memoryBytes: 500 * MB, memoryLimitBytes: 2 * GB, logBytes: 0, logLimitBytes: null },
+      // A container with no memory limit first, then one with a limit: the part must still say it has no limit in all.
+      { name: "penpot-frontend", part: "other", memoryBytes: 200 * MB, memoryLimitBytes: null, logBytes: 2 * MB, logLimitBytes: null },
+      // Another project's names are "other" (classified by labels in host-facts.ts), never Server or Database.
+      { name: "penpot-postgres", part: "other", memoryBytes: 100 * MB, memoryLimitBytes: null, logBytes: 0, logLimitBytes: 10 * MB },
+      { name: "boss-man-staging-server-1", part: "other", memoryBytes: 150 * MB, memoryLimitBytes: 3 * GB, logBytes: 0, logLimitBytes: 10 * MB },
+      { name: "boss-man-staging-db-1", part: "other", memoryBytes: 50 * MB, memoryLimitBytes: 1 * GB, logBytes: 0, logLimitBytes: 10 * MB },
+      { name: "bm-worker-2", part: "other", memoryBytes: 1 * GB, memoryLimitBytes: 4 * GB, logBytes: 0, logLimitBytes: null },
+    ];
+    const { svc } = await setup({ containers: async () => readings });
+    const h = await svc.read();
+    expect(h.memory).not.toBeNull();
+    const m = h.memory!;
+    expect(m.totalBytes).toBe(900 * MB + 300 * MB + 3 * GB + 500 * MB + 200 * MB + 100 * MB + 150 * MB + 50 * MB + 1 * GB);
+    const by = Object.fromEntries(m.parts.map((p) => [p.key, p]));
+    expect(by.server).toMatchObject({ label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB });
+    expect(by.db).toMatchObject({ label: "Database", memoryBytes: 300 * MB, memoryLimitBytes: 1 * GB });
+    // Each runner is its own part, not one combined total.
+    expect(by["runner:bm-runner-1"]).toMatchObject({ label: "Runner bm-runner-1", kind: "runner", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB });
+    expect(by["runner:bm-runner-2"]).toMatchObject({ label: "Runner bm-runner-2", kind: "runner", memoryBytes: 500 * MB, memoryLimitBytes: 2 * GB });
+    // A check worker, a front end and another project's Postgres/server/db containers land in "other". One container
+    // with no limit leaves the combined part with no limit.
+    expect(by.other).toMatchObject({ label: "Other containers", memoryBytes: 1 * GB + 200 * MB + 100 * MB + 150 * MB + 50 * MB, memoryLimitBytes: null });
+    // A log with no size limit is named even when it is still empty: it can grow until the disk is full.
+    expect(m.noLogLimit).toEqual(["bm-runner-1", "bm-runner-2", "penpot-frontend", "bm-worker-2"]);
+    expect(m.missingMemory).toEqual([]);
+  });
+
+  it("leaves out a container whose memory was not read (never 0) and marks the total partial (BOS-4108)", async () => {
+    const readings: ContainerReading[] = [
+      { name: "bm-server-1", part: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB, logBytes: 0, logLimitBytes: 10 * MB },
+      { name: "bm-db-1", part: "database", memoryBytes: null, memoryLimitBytes: 1 * GB, logBytes: 5 * MB, logLimitBytes: 10 * MB },
+      { name: "bm-runner-1", part: "runner", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB, logBytes: 1 * MB, logLimitBytes: null },
+    ];
+    const m = (await (await setup({ containers: async () => readings })).svc.read()).memory!;
+    expect(m.totalBytes).toBe(900 * MB + 3 * GB);
+    expect(m.missingMemory).toEqual(["bm-db-1"]);
+    expect(m.parts.map((p) => p.key).sort()).toEqual(["runner:bm-runner-1", "server"]);
+    expect(m.noLogLimit).toEqual(["bm-runner-1"]);
+    // When no memory figure could be read at all, the total is unknown (null), never 0.
+    const none = (await (await setup({ containers: async () => [{ ...readings[1]! }] })).svc.read()).memory!;
+    expect(none.totalBytes).toBeNull();
+    expect(none.missingMemory).toEqual(["bm-db-1"]);
+    expect(none.parts).toEqual([]);
+  });
+
+  it("says why memory is not measured on an image install or before the host report includes it", async () => {
+    const host = await setup({ containers: async () => null });
+    const h = await host.svc.read();
+    expect(h.memory).toBeNull();
+    expect(h.memoryMissing).toBe("host-report");
+    const image = await setup({ containers: async () => [], imageInstall: () => true });
+    const hi = await image.svc.read();
+    expect(hi.memory).toBeNull();
+    expect(hi.memoryMissing).toBe("image-install");
+    const measured = await setup({ containers: async () => [{ name: "bm-server-1", part: "server", memoryBytes: 1 * MB, memoryLimitBytes: null, logBytes: 0, logLimitBytes: 10 * MB }] });
+    expect((await measured.svc.read()).memoryMissing).toBeNull();
+  });
+});
+
 describe("where the used space goes (BOS-3455)", () => {
   const df: DockerDf = { images: { size: 19 * GB, reclaimable: 4 * GB }, buildCache: { size: 20 * GB, reclaimable: 20 * GB }, volumes: { size: 5 * GB, reclaimable: 0 }, containers: { size: 1 * GB, reclaimable: 0 } };
   const hostFolders = (over: Partial<RunnerFolders> = {}): RunnerFolders => ({
@@ -747,5 +865,27 @@ describe("database backup ceiling and disk alert (BOS-4053)", () => {
     const text = await question(off);
     expect(text).toMatch(/Database backups grew 100% in 7 days, from 40\.0 GB to 80\.0 GB/);
     expect(text).not.toMatch(/over the .* limit/);
+  });
+
+  it("does not raise again for a reading that dips just under its limit after an answer (BOS-4788)", async () => {
+    let backupsGb = 36;
+    const s = await setup({ freeGb: 50, backupsReport: async () => makeBackups(backupsGb, 0, 0) });
+    const bytes = (await s.svc.read()).database.bytes!;
+    await s.db.delete(serverSizeReadings);
+    await s.db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 1, diskTotalBytes: 100 * GB });
+    // Sets how much the database and the used disk grew over the last 7 days.
+    const grown = (database: number, diskGb: number) =>
+      s.db.update(serverSizeReadings).set({ dbBytes: Math.floor(bytes / (1 + database)), diskUsedBytes: Math.round((50 - diskGb) * GB) }).where(eq(serverSizeReadings.day, "2026-11-16"));
+    const check = async (database: number, diskGb: number, backups: number) => {
+      backupsGb = backups;
+      await grown(database, diskGb);
+      return s.svc.checkWarnings();
+    };
+    expect(await check(0.6, 6, 36)).toBe(3);
+    await s.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date("2026-11-23T09:00:00Z") });
+    expect(await check(0.47, 4.8, 34)).toBe(0);
+    expect(await check(0.6, 6, 36)).toBe(0);
+    expect(await check(0.2, 1, 10)).toBe(0);
+    expect(await check(0.6, 6, 36)).toBe(3);
   });
 });
