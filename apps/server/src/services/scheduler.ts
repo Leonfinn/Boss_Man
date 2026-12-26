@@ -2620,44 +2620,57 @@ export function schedulerService(
       queue.sort((a, b) => first(b) - first(a) || rank(b) - rank(a) || a.createdAt.getTime() - b.createdAt.getTime());
 
       // BOS-4706: a review request is class waiting, so it always sorted ahead of the agent's own work wakes and an
-      // agent who also reviews never got to work that had waited hours. Once an own-work wake has waited long enough,
-      // or the agent has run a set number of reviews in a row, the oldest own-work wake moves ahead of ordinary
-      // review requests. It stops at an urgent or fixes-live wake (those keep their place) and at any non-review wake.
+      // agent who also reviews never got to work that had waited hours. Once an agent with an ordinary review queued is
+      // due a fair turn (own work has waited long enough, or its last work runs were reviews), its own work wakes move
+      // ahead of its own ordinary review requests, within the queue positions that agent already holds. Other agents'
+      // and other companies' wakes never move, other waiting wakes (urgent and fixes-live reviews, cards, messages)
+      // stay ahead, and all the agent's own work wakes go together so one held by a check result, cost cap or quota
+      // does not spend the turn without the wake that can start getting its chance.
+      const fairTurnPromoted = new Set<string>();
       if (OWN_WORK_FAIR_TURN) {
         const protectedTicket = (w: (typeof queue)[number]) => !!w.ticketId && passesForTicket(ticketFacts.get(w.ticketId));
         const ordinaryReview = (w: (typeof queue)[number]) => w.reason === REVIEW_REASON && !protectedTicket(w);
-        if (queue.some(ordinaryReview)) {
-          const workByAgent = new Map<string, (typeof queue)[number][]>();
-          for (const w of queue) {
-            if (!isOwnWorkWake(w, w.ticketId ? ticketAssignee.get(w.ticketId) : null)) continue;
-            const mine = workByAgent.get(w.agentId);
-            if (mine) mine.push(w);
-            else workByAgent.set(w.agentId, [w]);
+        const agentsWithReview = new Set(queue.filter(ordinaryReview).map((w) => w.agentId));
+        for (const agentId of agentsWithReview) {
+          const slots: number[] = [];
+          const mine: (typeof queue)[number][] = [];
+          for (let i = 0; i < queue.length; i++) {
+            if (queue[i]!.agentId !== agentId) continue;
+            slots.push(i);
+            mine.push(queue[i]!);
           }
-          const promoted: (typeof queue)[number][] = [];
-          for (const [agentId, mine] of workByAgent) {
-            const oldest = mine.reduce((a, b) => (b.createdAt.getTime() < a.createdAt.getTime() || (b.createdAt.getTime() === a.createdAt.getTime() && b.id < a.id) ? b : a));
-            const waited = t.getTime() - oldest.createdAt.getTime();
-            let reviewsInARow = 0;
-            if (waited < FAIR_TURN_WAIT_MS) {
-              const recent = await db.select({ origin: runs.origin }).from(runs).where(eq(runs.agentId, agentId)).orderBy(desc(runs.startedAt)).limit(FAIR_TURN_REVIEWS_IN_A_ROW);
-              for (const r of recent) {
-                if (r.origin === REVIEW_REASON) reviewsInARow++;
-                else break;
-              }
-            }
-            if (fairTurnDue(waited, reviewsInARow)) promoted.push(oldest);
-          }
-          promoted.sort((a, b) => queue.indexOf(a) - queue.indexOf(b));
-          for (const w of promoted) {
-            const i = queue.indexOf(w);
-            let j = i;
-            while (j > 0 && ordinaryReview(queue[j - 1]!)) j--;
-            if (j < i) {
-              queue.splice(i, 1);
-              queue.splice(j, 0, w);
+          const ownWork = mine.filter((w) => isOwnWorkWake(w, w.ticketId ? ticketAssignee.get(w.ticketId) : null));
+          if (!ownWork.length) continue;
+          const waited = (w: (typeof queue)[number]) => t.getTime() - w.createdAt.getTime();
+          let reviewsInARow = 0;
+          if (!ownWork.some((w) => waited(w) >= FAIR_TURN_WAIT_MS)) {
+            const recent = await db
+              .select({ origin: runs.origin })
+              .from(runs)
+              .where(and(eq(runs.agentId, agentId), or(isNull(runs.purpose), and(ne(runs.purpose, "chat"), ne(runs.purpose, REPLY_PURPOSE))), or(isNull(runs.origin), ne(runs.origin, WATCH_REASON))))
+              .orderBy(desc(runs.startedAt))
+              .limit(FAIR_TURN_REVIEWS_IN_A_ROW);
+            for (const r of recent) {
+              if (r.origin === REVIEW_REASON) reviewsInARow++;
+              else break;
             }
           }
+          // A check-result wake goes with the turn even when it is young: it is what frees work held for it (BOS-1555).
+          const promoted = ownWork.filter((w) => fairTurnDue(waited(w), reviewsInARow) || w.reason === CHECK_RESULT_REASON);
+          if (!promoted.length) continue;
+          // BOS-3133 keeps a resume ahead of fresh work, so it goes before the other own work wakes.
+          const byAge = (a: (typeof queue)[number], b: (typeof queue)[number]) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id);
+          promoted.sort((a, b) => (a.reason === "resume" ? 0 : 1) - (b.reason === "resume" ? 0 : 1) || byAge(a, b));
+          for (const w of promoted) fairTurnPromoted.add(w.id);
+          const promotedIds = new Set(promoted.map((w) => w.id));
+          const rest = mine.filter((w) => !promotedIds.has(w.id));
+          const desired = [
+            ...rest.filter((w) => wakeClassOf(w) === "waiting" && !ordinaryReview(w)),
+            ...promoted,
+            ...rest.filter(ordinaryReview),
+            ...rest.filter((w) => wakeClassOf(w) !== "waiting" && !ordinaryReview(w)),
+          ];
+          for (let k = 0; k < slots.length; k++) queue[slots[k]!] = desired[k]!;
         }
       }
 
@@ -3202,7 +3215,8 @@ export function schedulerService(
         const stepChoice = waker ? (stepByWake.get(w.id) ?? null) : null;
         const backgroundWake = !isChat && !isReply && isInfiniteModel(stepChoice?.model ?? waker?.model);
         // Chats with the owner are held only by their agent's one chat slot; work wakes face all three limits.
-        const spare = wakeClassOf(w) === "waiting" ? 0 : reserved;
+        // BOS-4706: a promoted own-work wake takes the slot the agent's own waiting review would have taken.
+        const spare = wakeClassOf(w) === "waiting" || fairTurnPromoted.has(w.id) ? 0 : reserved;
         // The most specific limit that holds the wake is the one named, so server_status tells the
         // all-companies limit apart from the company's own (BOS-582). A company with nothing running
         // may use the slot kept for cards across all companies, as a card may: otherwise a busy

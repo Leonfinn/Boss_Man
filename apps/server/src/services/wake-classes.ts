@@ -364,9 +364,10 @@ export function agedRank(priority: number, cls: WakeClass, waitedMs: number): nu
 /**
  * BOS-4706: an agent who also reviews gets a fair turn at its own queued work. A new "review requested"
  * wake is class waiting, so it always sorts ahead of the agent's own work wakes (assigned, nudge, review
- * sent back, unblocked, check result). After an own-work wake has waited this long, or after this many
- * reviews have run in a row, the agent's oldest own-work wake goes ahead of ordinary review requests.
- * Reviews still go first otherwise; urgent and fixes-live tickets keep their place.
+ * sent back, unblocked, check result, and a resume of the agent's own cut-off run). After an own-work wake
+ * has waited this long, or after this many work runs in a row were reviews, that agent's own-work wakes go
+ * ahead of its ordinary review requests, within the queue positions that agent already holds. Reviews still
+ * go first otherwise; urgent and fixes-live tickets keep their place.
  *
  * Rollback: set OWN_WORK_FAIR_TURN to false to switch the fair turn off and restore the old order.
  */
@@ -381,7 +382,10 @@ export function fairTurnDue(waitedMs: number, reviewsInARow: number): boolean {
   return waitedMs >= FAIR_TURN_WAIT_MS || reviewsInARow >= FAIR_TURN_REVIEWS_IN_A_ROW;
 }
 
-/** A wake for work on the agent's own ticket: not a review request, a watch report or a resume. */
+/**
+ * A wake for work on the agent's own ticket: not a review request or a watch report. A resume of the agent's
+ * own cut-off run counts as its own work (BOS-4706 round 2); BOS-3133 still keeps it ahead of fresh work.
+ */
 export function isOwnWorkWake(w: { agentId: string; ticketId: string | null; reason: string }, assignee: string | null | undefined): boolean {
-  return !!w.ticketId && assignee === w.agentId && w.reason !== "review requested" && w.reason !== "ticket watch" && w.reason !== "resume";
+  return !!w.ticketId && assignee === w.agentId && w.reason !== "review requested" && w.reason !== "ticket watch";
 }
