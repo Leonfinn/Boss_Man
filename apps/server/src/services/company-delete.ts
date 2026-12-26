@@ -14,7 +14,7 @@
 // belong to the install), other companies, and history with no link (permission decisions, the secret access log).
 import { and, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, budgetPolicies, checkJobs, checkWorkers, companies, engagements, notifications, projects, runs, secretGrants, settings } from "../db/schema.js";
+import { agents, budgetPolicies, checkJobs, checkWorkers, companies, costEvents, engagements, notifications, projects, runs, secretGrants, settings } from "../db/schema.js";
 
 export const DELETE_MARK = "company-delete:";
 const SLUG_KEY = "runner-slug:";
@@ -52,8 +52,8 @@ export function companyDeleteService(
     cancelRun: (runId: string, companyId: string) => Promise<unknown>;
     /** Stops one queued or running check job. */
     cancelCheck: (jobId: string, reason: string) => Promise<unknown>;
-    /** Tells funding which secret grants the delete cascaded away, so a no-key source forgets the old account's readings. */
-    grantsRemoved?: (companyId: string, grants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId: string | null }>) => Promise<unknown> | void;
+    /** Tells funding which secret grants the delete cascaded away and which sources the company used, so a no-key source forgets the old account's readings only when its key really changes. */
+    grantsRemoved?: (companyId: string, grants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId: string | null }>, usedSourceIds: string[]) => Promise<unknown> | void;
     log: (msg: string) => void;
     /** Tells the owner once when a delete stays stuck past DELETE_STUCK_NOTIFY_MS. */
     notify?: (n: { companyId: string; title: string; body: string; link: string }) => Promise<unknown>;
@@ -183,6 +183,9 @@ export function companyDeleteService(
       const agentIds = db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
       const projectIds = db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId));
       let removedGrants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId: string | null }> = [];
+      // Recorded before the cascade removes its runs and clears its cost rows' company, so funding knows which shared
+      // sources this company really used (BOS-3869 review).
+      let usedSourceIds: string[] = [];
       await withTx(() =>
         db.transaction(async (tx) => {
           // Lock every company row and repeat every check here, so two deletes at once can never remove the last company.
@@ -193,6 +196,9 @@ export function companyDeleteService(
             .select({ secretId: secretGrants.secretId, companyId: secretGrants.companyId, envName: secretGrants.envName, deployTargetId: secretGrants.deployTargetId })
             .from(secretGrants)
             .where(eq(secretGrants.companyId, companyId));
+          const usedByCost = await tx.selectDistinct({ id: costEvents.fundingSourceId }).from(costEvents).where(eq(costEvents.companyId, companyId));
+          const usedByRun = await tx.selectDistinct({ id: runs.fundingSourceId }).from(runs).where(eq(runs.companyId, companyId));
+          usedSourceIds = [...new Set([...usedByCost, ...usedByRun].map((r) => r.id).filter((id): id is string => id !== null))];
           await tx
             .delete(budgetPolicies)
             .where(
@@ -214,7 +220,7 @@ export function companyDeleteService(
         }),
       );
       if (removedGrants.length && deps.grantsRemoved) {
-        await Promise.resolve(deps.grantsRemoved(companyId, removedGrants)).catch((err: unknown) => deps.log(`deleting company ${companyId} could not clear funding readings for its removed grants: ${String((err as Error)?.message ?? err)}`));
+        await Promise.resolve(deps.grantsRemoved(companyId, removedGrants, usedSourceIds)).catch((err: unknown) => deps.log(`deleting company ${companyId} could not clear funding readings for its removed grants: ${String((err as Error)?.message ?? err)}`));
       }
       deps.log(`company ${companyId} ("${m.name}") deleted by the owner; ${purged.slug ? `runner ${purged.slug} removed, ${purged.freedBytes} bytes freed${purged.folderRemoved ? "" : ", folder left for an older launcher"}` : purged.launcher ? "no launcher runner" : "no launcher; hand-registered runner and folder left on the host"}`);
       return { name: m.name, freedBytes: purged.freedBytes, folderLeft: !purged.folderRemoved, leftOnHost: !purged.launcher };

@@ -1116,14 +1116,19 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     /**
      * BOS-3869: a deleted company's secret grants went with it (cascade), and its runs and cost rows too. A no-key
      * source that read its provider key from those grants must forget the old account's readings and hold whenever
-     * the set of keys it can read changes. The deleted company is counted as a user before the delete, even though its
-     * usage rows are gone by now, and kept cost rows with no company are ignored.
+     * the set of keys it can read changes. The deleted company counts as a user before the delete only for the sources
+     * it really used (recorded before the delete removed its runs and cleared its cost rows' company), and kept cost
+     * rows with no company are ignored. Synthetic resolves from every company's grant, not only its users; two
+     * different keys are ambiguous (no cached reading could have come from either), so an unrelated company's key
+     * counts there only when it was the single key in effect.
      */
     async companyGrantsRemoved(change: {
       companyId: string;
       grants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId?: string | null }>;
+      usedSourceIds: string[];
     }) {
       const removed = change.grants.filter((g) => g.companyId === change.companyId && !g.deployTargetId);
+      const usedSources = new Set(change.usedSourceIds);
       const envNames = new Set(removed.map((g) => g.envName));
       const providers = Object.entries(PROVIDER_KEY_ENV)
         .filter(([, env]) => envNames.has(env))
@@ -1136,9 +1141,13 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         const before = [...current, ...gone];
         const rows = await db.select().from(fundingSources).where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
         for (const source of rows) {
+          const used = usedSources.has(source.id);
           const afterUsers = source.provider === "synthetic" ? undefined : await companiesThatUsed(source.id);
-          const beforeUsers = afterUsers ? new Set([...afterUsers, change.companyId]) : undefined;
-          if (sameKeyIds(resolvedKeyIds(source, before, beforeUsers), resolvedKeyIds(source, current, afterUsers))) continue;
+          const beforeUsers = afterUsers ? new Set([...afterUsers, ...(used ? [change.companyId] : [])]) : undefined;
+          const beforeKeys = resolvedKeyIds(source, before, beforeUsers);
+          const afterKeys = resolvedKeyIds(source, current, afterUsers);
+          if (sameKeyIds(beforeKeys, afterKeys)) continue;
+          if (source.provider === "synthetic" && !used && beforeKeys.size !== 1) continue;
           changed.push(source.id);
           await clearSourceAccountReadings(source.id);
         }

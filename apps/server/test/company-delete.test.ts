@@ -221,6 +221,102 @@ describe("deleting a company (BOS-3869)", () => {
     expect(after?.usedUpUntil).not.toBeNull();
   });
 
+  it("leaves a shared Ollama source's hold and history alone when the deleted company has its own key but never used it", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    const b = await c.seed("Main Co");
+    const [source] = await c.db.insert(fundingSources).values({ name: "Ollama plan", kind: "api_payg", provider: "ollama" }).returning();
+    const [mainKey] = await c.db.insert(secrets).values({ name: "Main Ollama key", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
+    const [trialKey] = await c.db.insert(secrets).values({ name: "Trial Ollama key", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
+    await c.db.insert(secretGrants).values([
+      { secretId: mainKey!.id, companyId: b.company.id, envName: "OLLAMA_API_KEY" },
+      { secretId: trialKey!.id, companyId: a.company.id, envName: "OLLAMA_API_KEY" },
+    ]);
+    // Only Main Co ever ran on the source; Trial Co has its own provider key but never used it.
+    await c.db.update(runs).set({ fundingSourceId: source!.id }).where(eq(runs.id, b.runId));
+    await c.db.insert(providerUsageReadings).values({ fundingSourceId: source!.id, scope: "account", usedMicros: 456 });
+    await c.db.insert(quotaSamples).values({ fundingSourceId: source!.id, window: "weekly", utilization: 0.9 });
+    await c.db.insert(fundingWindowSummaries).values({ fundingSourceId: source!.id, window: "weekly", resetsAt: new Date(), peakUtilization: 0.9 });
+    await c.db.insert(fundingQuotaHolds).values({ fundingSourceId: source!.id, window: "weekly" });
+    await c.db.insert(providerQuotaReadings).values({ fundingSourceId: source!.id, used: 10, limit: 100 });
+    await c.db.insert(providerQuotaWarnings).values({ fundingSourceId: source!.id, period: "p", threshold: 80 });
+    const holdUntil = new Date(Date.now() + 86_400_000);
+    await c.db.update(fundingSources).set({ usedUpUntil: holdUntil, usedUpWindow: "weekly" }).where(eq(fundingSources.id, source!.id));
+
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(200);
+
+    const [after] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, source!.id));
+    expect(after).toMatchObject({ usedUpWindow: "weekly" });
+    expect(after?.usedUpUntil?.getTime()).toBe(holdUntil.getTime());
+    expect(await c.db.select().from(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, source!.id))).toHaveLength(1);
+    expect(await c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source!.id))).toHaveLength(1);
+    expect(await c.db.select().from(fundingWindowSummaries).where(eq(fundingWindowSummaries.fundingSourceId, source!.id))).toHaveLength(1);
+    expect(await c.db.select().from(fundingQuotaHolds).where(eq(fundingQuotaHolds.fundingSourceId, source!.id))).toHaveLength(1);
+    expect(await c.db.select().from(providerQuotaReadings).where(eq(providerQuotaReadings.fundingSourceId, source!.id))).toHaveLength(1);
+    expect(await c.db.select().from(providerQuotaWarnings).where(eq(providerQuotaWarnings.fundingSourceId, source!.id))).toHaveLength(1);
+  });
+
+  it("leaves a shared Synthetic source's hold and history alone when the deleted company has a second key but never used it", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    const b = await c.seed("Main Co");
+    const [source] = await c.db.insert(fundingSources).values({ name: "Synthetic plan", kind: "subscription", provider: "synthetic" }).returning();
+    const [mainKey] = await c.db.insert(secrets).values({ name: "Main Synthetic key", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
+    const [trialKey] = await c.db.insert(secrets).values({ name: "Trial Synthetic key", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
+    await c.db.insert(secretGrants).values([
+      { secretId: mainKey!.id, companyId: b.company.id, envName: "SYNTHETIC_API_KEY" },
+      { secretId: trialKey!.id, companyId: a.company.id, envName: "SYNTHETIC_API_KEY" },
+    ]);
+    // Only Main Co ever ran on the source; Trial Co has its own provider key but never used it.
+    await c.db.update(runs).set({ fundingSourceId: source!.id }).where(eq(runs.id, b.runId));
+    await c.db.insert(providerUsageReadings).values({ fundingSourceId: source!.id, scope: "key", usedMicros: 123 });
+    await c.db.insert(quotaSamples).values({ fundingSourceId: source!.id, window: "five_hour", utilization: 0.5 });
+    await c.db.insert(fundingWindowSummaries).values({ fundingSourceId: source!.id, window: "five_hour", resetsAt: new Date(), peakUtilization: 0.5 });
+    await c.db.insert(fundingQuotaHolds).values({ fundingSourceId: source!.id, window: "five_hour" });
+    await c.db.insert(providerQuotaReadings).values({ fundingSourceId: source!.id, used: 10, limit: 100 });
+    await c.db.insert(providerQuotaWarnings).values({ fundingSourceId: source!.id, period: "p", threshold: 80 });
+    const holdUntil = new Date(Date.now() + 86_400_000);
+    await c.db.update(fundingSources).set({ usedUpUntil: holdUntil, usedUpWindow: "five_hour" }).where(eq(fundingSources.id, source!.id));
+
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(200);
+
+    const [after] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, source!.id));
+    expect(after).toMatchObject({ usedUpWindow: "five_hour" });
+    expect(after?.usedUpUntil?.getTime()).toBe(holdUntil.getTime());
+    expect(await c.db.select().from(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, source!.id))).toHaveLength(1);
+    expect(await c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source!.id))).toHaveLength(1);
+    expect(await c.db.select().from(fundingWindowSummaries).where(eq(fundingWindowSummaries.fundingSourceId, source!.id))).toHaveLength(1);
+    expect(await c.db.select().from(fundingQuotaHolds).where(eq(fundingQuotaHolds.fundingSourceId, source!.id))).toHaveLength(1);
+    expect(await c.db.select().from(providerQuotaReadings).where(eq(providerQuotaReadings.fundingSourceId, source!.id))).toHaveLength(1);
+    expect(await c.db.select().from(providerQuotaWarnings).where(eq(providerQuotaWarnings.fundingSourceId, source!.id))).toHaveLength(1);
+  });
+
+  it("clears a shared Ollama source's hold and history when the deleted company used it and its key goes", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    const b = await c.seed("Main Co");
+    const [source] = await c.db.insert(fundingSources).values({ name: "Ollama plan", kind: "api_payg", provider: "ollama" }).returning();
+    const [mainKey] = await c.db.insert(secrets).values({ name: "Main Ollama key", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
+    const [trialKey] = await c.db.insert(secrets).values({ name: "Trial Ollama key", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
+    await c.db.insert(secretGrants).values([
+      { secretId: mainKey!.id, companyId: b.company.id, envName: "OLLAMA_API_KEY" },
+      { secretId: trialKey!.id, companyId: a.company.id, envName: "OLLAMA_API_KEY" },
+    ]);
+    // Both companies used the source, on different keys, so removing Trial Co takes its account's key out of effect.
+    await c.db.update(runs).set({ fundingSourceId: source!.id }).where(eq(runs.id, a.runId));
+    await c.db.update(runs).set({ fundingSourceId: source!.id }).where(eq(runs.id, b.runId));
+    await c.db.insert(providerUsageReadings).values({ fundingSourceId: source!.id, scope: "account", usedMicros: 456 });
+    await c.db.insert(quotaSamples).values({ fundingSourceId: source!.id, window: "weekly", utilization: 0.9 });
+    await c.db.update(fundingSources).set({ usedUpUntil: new Date(), usedUpWindow: "weekly" }).where(eq(fundingSources.id, source!.id));
+
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(200);
+
+    const [after] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, source!.id));
+    expect(after).toMatchObject({ usedUpUntil: null, usedUpWindow: null });
+    expect(await c.db.select().from(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, source!.id))).toEqual([]);
+    expect(await c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source!.id))).toEqual([]);
+  });
+
   it("refuses a wrong name, the last company and a company with open work with another company, and changes nothing", async () => {
     const c = (ctx = await setup());
     const a = await c.seed("Trial Co");

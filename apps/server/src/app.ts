@@ -993,7 +993,7 @@ export async function buildApp(opts: AppOptions) {
     purge: (id) => launch.purge(id),
     cancelRun: (runId, companyId) => runsSvc.cancel(runId, companyId),
     cancelCheck: (jobId, reason) => checks.cancel(jobId, reason),
-    grantsRemoved: (companyId, grants) => funding.companyGrantsRemoved({ companyId, grants }),
+    grantsRemoved: (companyId, grants, usedSourceIds) => funding.companyGrantsRemoved({ companyId, grants, usedSourceIds }),
     log: (m) => app.log.warn(m),
     notify: async (n) => {
       await notes.notify({ companyId: n.companyId, agentId: null, level: "flag", title: n.title, body: n.body, link: n.link });
