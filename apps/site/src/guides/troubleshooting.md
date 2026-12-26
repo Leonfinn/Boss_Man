@@ -60,6 +60,15 @@ On both, open the page with the same address every time, because the login only 
 
 From: [Install Boss Man](/guides/install-boss-man).
 
+### It asks for a setup code and I do not have it.
+
+A new install needs a one-time setup code to create the owner account. To see the code again:
+
+- **Image install:** in the folder with `images.env`, run `docker compose --env-file images.env -f docker-compose.images.yml run --rm setup`. It prints the same code again and replaces nothing.
+- **Build-from-source install:** in `$B/src`, run `docker compose logs server | grep "One-time setup code"`. If it prints nothing, see [Make the owner account](/guides/install-boss-man#6-make-the-owner-account).
+
+From: [Install Boss Man](/guides/install-boss-man).
+
 ### I want to reach Boss Man from outside my home.
 
 Do not forward the web port on your router. Use the Tailscale add-on, which gives Boss Man an HTTPS address that only your own devices can reach.
@@ -156,6 +165,8 @@ From: [Agents and models](/guides/agents-and-models#google-ai-subscription-antig
 ### An agent didn't answer my chat message.
 
 You do not need to resend it. If an agent's chat run ends without a reply, the chat says so and why it stopped, and the agent is asked again once, straight away. If that run also ends without a reply, the chat says your message is kept, and you get a notification. The agent's next chat run answers it; sending another message starts one.
+
+If you write while the agent is replying, Boss Man passes your message into that reply. An agent on OpenCode reads it when its current turn ends.
 
 From: [Your first company and task](/guides/first-company-and-ticket).
 
@@ -298,21 +309,21 @@ From: [Updating and backups](/guides/updates-and-backups).
 - **Volumes**
 - **Containers**
 
-Above them, **Where the … used goes** adds the runner's folders on the disk outside Docker (**Runner workspaces**, **Runner working data**, **OpenCode run history**, **Claude run history**) and **Daily database backups**. Whatever it cannot measure shows as **Not itemised**: the host's own files and other apps on the same disk. The runner's folders are measured every few hours, so they show nothing until the runner has reported them once after an update.
+Above them, **Where the … used goes** adds the runner's folders on the disk outside Docker (**Runner workspaces**, **Runner working data**, **OpenCode run history**, **Claude run history**) and the database backups. These show as **Database backups** (every kind) when the host deployer reports them, and as **Daily database backups** when it does not. A folder's line can also say what is inside it. Agents' own OpenCode histories count under **Runner working data**. Whatever it cannot measure shows as **Not itemised**: the host's own files and other apps on the same disk. The runner's folders are measured every few hours, so they show nothing until the runner has reported them once after an update.
 
 **When the disk fills fast.** The daily warning on **Decisions** names the part that grew most, for example "Rebuild leftovers +40.0 GB this week; 68.0 GB in all can be freed". The last figure is for the whole part, not only this week's growth.
 
 **What Boss Man does about runner workspaces.** **Settings → Server and runner → Runner** shows the size of the runner's **Workspaces**. Each company has a disk limit, 20 GB by default. Boss Man tells you at most once a day while a company is over it. This is only a warning: nothing is stopped. To raise the limit, open **Settings → Server and runner → Runner**, and under **Workspace disk** set **Most disk to use (GB)** higher.
 
-Boss Man also clears the workspaces of tickets that finished more than 7 days ago. Before it clears one, it saves any unsaved work as a file you can apply later, and the ticket's branch stays.
+Boss Man also clears workspaces by itself. A merged ticket's workspace goes after about 6 hours with no activity, and any other finished ticket's after 7 days. Before it clears one, it saves any unsaved work as a file you can apply later, and the ticket's branch stays.
 
 From: [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md), Troubleshooting.
 
 ### I cannot find my backups.
 
-On an image install they are in the Docker volume `boss-man_backups`, which keeps the newest 3 (see [Backups made before each update](/guides/updates-and-backups#backups-made-before-each-update)).
+On an image install they are in the Docker volume `boss-man_backups`, which keeps the newest 3 made before updates and the newest 14 daily ones (see [Backups made before each update](/guides/updates-and-backups#backups-made-before-each-update)).
 
-On a build-from-source install they are in the install folder, `$B`, next to `src`, unless you set `BOSSMAN_BACKUP_DIR` in `.env`. The start of each file name says which script made it: `bossman-` (before each update), `rebuild-`, `restore-test-` or `penpot-`.
+On a build-from-source install they are in the install folder, `$B`, next to `src`, unless you set `BOSSMAN_BACKUP_DIR` in `.env`. The start of each file name says which script made it: `bossman-` (before each update), `rebuild-`, `restore-test-` or `penpot-`. Daily backups start with `daily-` and are in the `daily` folder. Old ones are cleared: see [Updating and backups](/guides/updates-and-backups).
 
 From: [Updating and backups](/guides/updates-and-backups).
 

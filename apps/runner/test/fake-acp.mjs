@@ -16,7 +16,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     if (!process.env.FAKE_PERMISSION_OPTIONS) process.exit(3); // a probe must never prompt
     promptId = msg.id;
     const options = JSON.parse(process.env.FAKE_PERMISSION_OPTIONS);
-    send({ id: "perm-1", method: "session/request_permission", params: { sessionId: "s1", toolCall: { toolCallId: "tc-1", title: "touch /tmp/x", kind: "execute", rawInput: { command: "touch /tmp/x" } }, options } });
+    const text = process.env.FAKE_PERMISSION_TEXT;
+    send({ id: "perm-1", method: "session/request_permission", params: { sessionId: "s1", toolCall: { toolCallId: "tc-1", title: "touch /tmp/x", kind: "execute", rawInput: { command: "touch /tmp/x" }, ...(text ? { content: [{ type: "content", content: { type: "text", text } }] } : {}) }, options } });
   } else if (msg.id === "perm-1" && !msg.method) {
     if (process.env.DUMP) writeFileSync(process.env.DUMP, JSON.stringify(msg.result ?? msg.error));
     if (process.env.FAKE_TOOL_UPDATE) {

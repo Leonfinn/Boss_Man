@@ -4,7 +4,7 @@
 // service as `this` (so calls to other methods go through the assembled object, where tests spy on them) and the shared
 // context as `ctx`. review.ts keeps one delegate line per method.
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
-import { deepChecks, fullCheckAtGateOn, githubCiNotUsedLine, usesGithubCi, type WorkspaceDiff } from "@boss-man/shared";
+import { deepChecks, fullCheckAtGateOn, gatesMerges, githubCiNotUsedLine, type WorkspaceDiff } from "@boss-man/shared";
 import { agents, checkJobs, projects, runners, tickets } from "../db/schema.js";
 import { MERGE_CANCELLED_CHECK_TEXT } from "./check-queue.js";
 import { RunnerGone } from "./runners.js";
@@ -178,8 +178,8 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
       if (r.outcome === "merged" && ctx.landing !== "pull_request" && ctx.gitHost === "github") {
         const [live] = await db.select({ value: projects.githubCi }).from(projects).where(eq(projects.id, t.projectId)).catch(() => []);
         const finalMode = live ? live.value : githubCi;
-        if (!usesGithubCi(finalMode)) text = `${text} ${githubCiNotUsedLine(finalMode)}`;
-        else if (!usesGithubCi(githubCi)) text = `${text} ${githubCiNotUsedLine(githubCi)}`;
+        if (!gatesMerges(finalMode)) text = `${text} ${githubCiNotUsedLine(finalMode)}`;
+        else if (!gatesMerges(githubCi)) text = `${text} ${githubCiNotUsedLine(githubCi)}`;
       }
     } catch (err) {
       // A hold found mid-merge (a merge-check fix, waits-on link, holding card, reviewer hold, pending check, or open
