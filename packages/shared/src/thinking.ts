@@ -76,7 +76,7 @@ export function clipField(text: string, max: number): { text: string; cut: boole
 }
 
 /** Boss Man's own tool names (an `mcp__bossman__` tool), by what they do. */
-const LOOK_TOOLS = new Set(["tickets", "wiki", "whats_new", "board", "features", "decisions", "list_my_work", "sizing_guide", "server_status", "runs", "model_options", "agent_instructions", "devices", "engagement", "feedback"]);
+const LOOK_TOOLS = new Set(["tickets", "wiki", "whats_new", "board", "features", "decisions", "list_my_work", "sizing_guide", "server_status", "runs", "model_options", "agent_instructions", "devices", "engagement", "feedback", "figures_reading"]);
 const WRITE_TOOLS = new Set(["create_ticket", "update_ticket", "create_feature", "update_feature", "create_objective", "create_milestone", "link_tickets", "set_milestone", "nudge", "assign_ticket", "set_ticket_risk", "raise_decision", "withdraw_decision", "notify_owner", "ticket_reply", "log_feedback", "propose_hire", "propose_team", "propose_model_change", "rename_agent", "set_agent_picture", "update_instructions", "notes", "request_note", "request_engagement", "propose_rule", "attach_image", "handoff", "deploy", "review", "schedule_check", "clear_check", "report_key_result", "roadmap", "skills"]);
 
 /**

@@ -157,6 +157,12 @@ export type AgyUsage = { signedIn: true; windows: AgyWindow[] } | { signedIn: fa
  */
 export const AGY_SIGNIN_NEEDED = "Google sign-in needed:";
 
+/**
+ * How a Google run's end error starts when the runner would not start agy (BOS-4616). The runner reports the reason beside it
+ * (`stopped` on runner.antigravity), which holds the next wake and makes the one card, so such a run is put back like a passing error.
+ */
+export const AGY_RUN_STOPPED = "This Google run didn't start";
+
 /** "Please sign in to view account usage" is what agy prints when no one is signed in (BOS-3379 spike, agy 1.5.23). */
 export const AGY_SIGNED_OUT = /please sign in|sign in to view|not signed in|authentication required/i;
 
@@ -271,7 +277,87 @@ export const agyWindowKey = (w: { group: string; window: string }) => `${w.group
  * probe finds the same key the runs use. Only providers with a read-only usage endpoint a plain key may
  * read are here; every other provider gets no figure rather than a guessed one.
  */
-export const PROVIDER_USAGE_ENV: Partial<Record<string, string>> = { openrouter: "OPENROUTER_API_KEY" };
+export const PROVIDER_USAGE_ENV: Partial<Record<string, string>> = { openrouter: "OPENROUTER_API_KEY", ollama: "OLLAMA_API_KEY" };
+
+/**
+ * The providers whose read-only figure is this cycle's own spend and balance, not all-time usage (BOS-4260): Ollama
+ * Cloud's plan resets monthly, so its figures name the period they cover. An all-time figure (OpenRouter) can't be
+ * read as this cycle's spend, so the card shows those two kinds differently.
+ */
+export const PROVIDER_ACCOUNT_SOURCES = ["ollama"] as const;
+
+/**
+ * Ollama Cloud's own balance: `GET https://ollama.com/api/balance` sends
+ * `{included: {balance_usd, allowance_usd, period: {from, until}}, purchased: {balance_usd}}`. `balance_usd` is what
+ * is left of the plan's included credits and `allowance_usd` the whole period's, so spent = allowance − balance.
+ * A legacy plan's `included` is `{session, weekly}` with `remaining_percent`, which has no dollar figure here, so it
+ * reads as "no dollar balance" (null) rather than a guessed one. Anything unrecognised is null, never 0.
+ */
+export type OllamaBalance = {
+  /** What is left of the plan's included credits for the period, in micro-dollars. */
+  remainingMicros: number | null;
+  /** The period's whole included allowance, in micro-dollars. */
+  allowanceMicros: number | null;
+  /** Spent of the included allowance (allowance − remaining), in micro-dollars; null when either is unknown. */
+  spentMicros: number | null;
+  /** The included period's start and end (Ollama's own reset schedule); null when not sent. */
+  periodStart: string | null;
+  periodEnd: string | null;
+  /** Remaining unexpired purchased (top-up) credits, in micro-dollars; null when not sent. */
+  purchasedMicros: number | null;
+};
+
+export function parseOllamaBalance(resp: unknown): OllamaBalance | null {
+  if (!isRecord(resp) || !isRecord(resp["included"])) return null;
+  const included = resp["included"];
+  const money = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? usdToMicros(v) : null);
+  const remaining = money(included["balance_usd"]);
+  const allowance = money(included["allowance_usd"]);
+  const period = isRecord(included["period"]) ? included["period"] : null;
+  const purchased = isRecord(resp["purchased"]) ? money(resp["purchased"]["balance_usd"]) : null;
+  // A legacy plan (session/weekly percentages) has no dollar balance; its included object has neither field.
+  if (remaining === null && allowance === null && purchased === null) return null;
+  return {
+    remainingMicros: remaining,
+    allowanceMicros: allowance,
+    spentMicros: remaining !== null && allowance !== null ? Math.max(0, allowance - remaining) : null,
+    periodStart: period && typeof period["from"] === "string" ? period["from"] : null,
+    periodEnd: period && typeof period["until"] === "string" ? period["until"] : null,
+    purchasedMicros: purchased,
+  };
+}
+
+/**
+ * Ollama Cloud's own usage: `GET https://ollama.com/api/usage?range=7d` sends
+ * `{totals: {request_count, usage_usd, ...}, from, until, ...}`, where `usage_usd` is the total value of the requests
+ * (plan-covered and purchased alike). `totals.usage_usd` is what the account spent in the range; null when absent.
+ * The same response's buckets are the account's own days, which is how BOS-4260 draws the card's headline.
+ */
+export type OllamaUsage = {
+  /** The account's own spend in the range, in micro-dollars (totals.usage_usd); null when not sent. */
+  usageMicros: number | null;
+  /** The number of requests the account recorded in the range; null when not sent. */
+  requestCount: number | null;
+  /** The range's start and end as Ollama reports them; null when not sent. */
+  from: string | null;
+  until: string | null;
+};
+
+export function parseOllamaUsage(resp: unknown): OllamaUsage | null {
+  if (!isRecord(resp) || !isRecord(resp["totals"])) return null;
+  const totals = resp["totals"];
+  const money = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? usdToMicros(v) : null);
+  const count = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
+  const usage = money(totals["usage_usd"]);
+  const requests = count(totals["request_count"]);
+  if (usage === null && requests === null) return null;
+  return {
+    usageMicros: usage,
+    requestCount: requests,
+    from: typeof resp["from"] === "string" ? resp["from"] : null,
+    until: typeof resp["until"] === "string" ? resp["until"] : null,
+  };
+}
 
 /**
  * A provider's own read-only spend figure, beside Boss Man's own count (BOS-3337). It is never the same

@@ -17,7 +17,7 @@ The top of each wizard page says which step you are on, for example "Setting up 
 
 ## Your company
 
-Type a **Company name** and a sentence or two under **What it's for**, for example "We write market research reports for small shops". The CEO, the agent in charge of your company, plans the work from this. See [The CEO](/guides/the-ceo). Choose **Create the company**, then **Next**.
+Type a **Company name** and a sentence or two under **What it's for**, for example "We write market research reports for small shops". The CEO, the agent in charge of your company, plans the work from this. See [The CEO](/guides/the-ceo). Choose **Create the company**. The step then shows **Longest an agent may work in one go (minutes)**, set to 480. Leave it, change it, or empty it for no limit. You can change it later in **Settings → Team and CEO**. Then choose **Next**.
 
 Boss Man creates the company's CEO agent and a paused Wiki Maintainer. The runner is your agents' workspace. If Boss Man's runner starter (the launcher) is on, Boss Man also starts the company's runner for you. The image install always turns the launcher on. The build install turns it on with one line, `BOSSMAN_LAUNCHER=1` in `.env`, as [Install Boss Man](/guides/install-boss-man#build-from-source) shows. If it is off, you start the runner yourself at the workspace step.
 
@@ -177,6 +177,18 @@ Boss Man asks the CEO to finish like this:
 The CEO replies in the chat with what it added.
 
 Add a task directly when you already know what you want and can write the Done when lines yourself. Let the CEO question you when the idea is rough, or when you are not sure what done looks like, what it touches or how risky it is.
+
+## Add another company later
+
+You don't need the setup wizard for a second company.
+
+1. Open the company list at the top of the sidebar and choose **+ New company**.
+2. Type the **New company name**. Under **What is it for?**, pick one of the four purposes, or leave it and pick later. Choose **Create company**.
+3. The new company opens on its first screen. If you left the purpose out, it starts with "Pick what this company is for".
+4. Under **What pays for the CEO**, choose the account the CEO runs on, or add one. The starter team runs on the same account.
+5. Under **Approve your starter team**, untick anyone you don't want and choose **Hire the starter team**. Then choose **Continue to create your first project**.
+
+To leave a step for now, choose **Skip for now** or **Do this later**. Either one closes the first screen and takes you to the project step. You can still pick the purpose in **Settings → Company → Purpose and toggles**.
 
 ## If nothing starts
 

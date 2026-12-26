@@ -7,7 +7,7 @@ order: 7
 lead: Every change an agent makes is reviewed by another agent, then checked and merged by Boss Man. The ticket's risk level decides who reviews it and whether you sign it off.
 ---
 
-![A ticket's path from review to live: review by risk level, your sign-off for high and critical work, the merge line, the merge check with a way back to the agent, the merge, then go-live and the after-merge checks.](/img/review-to-live.svg =1160x600 narrow=/img/review-to-live-narrow.svg:360x1330 "From review to live: a change is reviewed, checked and merged, then waits until it is running before its last checks.")
+![A ticket's path from review to live: review by risk level, your sign-off for high and critical work, the merge queue, the merge check with a way back to the agent, the merge, going live, the after-merge checks, then Done.](/img/review-to-live.svg =1160x600 narrow=/img/review-to-live-narrow.svg:360x1330 "From review to live: a change is reviewed, checked and merged, then waits until it is running before its last checks.")
 
 ## Risk levels
 
@@ -23,9 +23,13 @@ If the company has no senior developer, the CEO reviews instead. A ticket with n
 
 The table is a starting point. In **Settings → Reviews**, you can change who approves the plan and who reviews the code at each level, and turn on extra reviews: **Security review**, **Infrastructure review** and **Adversarial review**. Each can name one agent or several. All the reviews a ticket needs must approve before it merges. To give one project its own rules, open it on the **Projects** page and use **Reviews for this project**.
 
+A plan must compare at least two designs, except for one-line fixes, tasks that only watch something and work with no visible change. Boss Man returns a plan that doesn't. For what a plan shows you, see [the plan card](/guides/board-and-decisions#the-plan-card).
+
 ## What a review checks
 
 Before an agent can ask for review, it must report pass or fail against each Done when line. The reviewer reads the change, the line-by-line diff and the Done when results. Then it approves or sends the ticket back with comments.
+
+If a finished ticket clashes with approved work in the merge queue, its reviews wait until that work merges. Boss Man tries the merge to find out: changing the same file is not enough on its own. The board marks the ticket **Held** and names the file (see [Held in review](/guides/board-and-decisions#held-in-review)).
 
 If you review a ticket yourself, open it and choose **Approve and merge** (or **Approve and open a pull request**), or **Request changes**. With changes requested, you can add a one-line lesson. The CEO decides whether it goes into the project's brief, and you are told the outcome.
 
@@ -92,15 +96,16 @@ Two settings in the **Checks** box under **Settings → Server and runner → Li
 - **Land passed merges when main moved elsewhere**: a passed change lands even though main moved, as long as main's newer changes touch none of its files and none of the project's files that list its parts, set up its build, set up GitHub's checks or change its database. GitHub's own automatic checks then run on the result on main. Turn it off to test every change again whenever main moves.
 - **Landing turn**: how many minutes a turn lasts, from 0 to 240 (60 by default). 0 turns landing turns off. Choose **Save landing turn**.
 
-### Wait for GitHub CI
+### GitHub CI for each project
 
-In the same place, tick **Wait for GitHub CI before merging** to merge only once GitHub CI passes as well as Boss Man's own check. It is off by default and works for projects on GitHub only. Each merge then uses GitHub Actions minutes, which a private repository pays for. If CI fails, the ticket goes back to the agent with the failing jobs and tests.
+Each project on GitHub chooses how much it uses GitHub CI. Open **Projects**, choose **Edit settings** next to the project, set **GitHub CI** and choose **Save**:
 
-Each GitHub project can also choose for itself. Open **Projects**, choose **Edit settings** next to the project, set **GitHub CI** and choose **Save**:
-
-- **Every merge** (the default): merges wait for GitHub CI when **Wait for GitHub CI before merging** is ticked.
+- **Every merge**: each merge waits for GitHub CI as well as Boss Man's own check. This uses GitHub Actions minutes, which a private repository pays for. If CI fails, the ticket goes back to the agent with the failing jobs and tests.
+- **Only before review of CI and image changes**: merges never wait on GitHub. In the first company set up on this server, GitHub runs on a branch that changes CI or image files, before review. In any other company this works the same as **Off**.
 - **Before a release only**: merges and reviews never wait on GitHub. Every merge runs the project's full check instead, which takes 30 to 50 minutes, so fill in the project's full check command first.
 - **Off**: merges and reviews never wait on GitHub. The usual check for the ticket's risk decides.
+
+A new project starts on **Only before review of CI and image changes** in the first company set up on this server, and on **Off** in any other. On a server where an earlier version waited for GitHub CI on every merge, a new project starts on **Every merge**.
 
 With the last two, a locked, suspended or rate-limited GitHub account does not hold up your merges, and the ticket page says "GitHub CI was not used for this merge" and why. GitHub still runs its checks on main after each merge, and a release still needs a passing GitHub CI run on its commit.
 

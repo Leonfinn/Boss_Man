@@ -368,6 +368,29 @@ g checkout -q -B wr3 origin/main; commit packages/shared/src/other.ts
 run 0 "a shared change at the gate" env BOSSMAN_MERGE_CHECK=1
 logged "@boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "gate shared server"
 logged "@boss-man/web exec vitest run" "gate shared web"
+# BOS-4792: when the typechecks pass, nothing is left out of a merge check.
+logged "@boss-man/shared exec vitest related --run src/other.ts" "passing typechecks: related tests run"
+! grep -q "a typecheck failed" "$t/out" || fail "passing typechecks left a step out: $(cat "$t/out")"
+
+# BOS-4792: in a merge check a failed typecheck lets the other typechecks finish, then ends the check without the tests.
+g checkout -q -B compile1 wr3; mkdir -p "$repo/scripts"; echo 'exit 0' >"$repo/scripts/compiled.test.sh"; commit apps/server/src/other.ts
+run 1 "a typecheck fails in a merge check" env BOSSMAN_MERGE_CHECK=1 "FAIL_ON=server typecheck" "FAIL_MSG=src/a.ts(1,2): error TS2304: Cannot find name 'x'."
+for p in server web shared other; do logged "pnpm --filter @boss-man/$p typecheck" "the other typechecks still run"; done
+! sed -n '/^pnpm --filter .* typecheck$/,$p' "$LOG" | grep -q "exec vitest" || fail "a test step ran after a failed typecheck: $(cat "$LOG")"
+wrt "FAIL  typecheck @boss-man/server (exit 1)" "compile failure named"
+wrt "error TS2304: Cannot find name 'x'." "compile error shown"
+for s in "tests related to @boss-man/shared changes" "tests related to @boss-man/server changes" "whole-repo tests (apps/server," "whole-repo tests (apps/web," "shell tests (1: scripts/compiled.test.sh)" "build web"; do
+  grep -F "SKIP  $s" "$t/out" | grep -qF ": a typecheck failed, so this merge check ends without it" || fail "no SKIP line with the reason for '$s': $(cat "$t/out")"
+done
+! grep -q "^PASS  shell tests" "$t/out" || fail "shell tests ran after a failed typecheck: $(cat "$t/out")"
+wrt "check-quick: FAILED" "compile failure ends the check as failed"
+# The same branch by hand still runs its tests.
+run 1 "a typecheck fails in a hand run" env "FAIL_ON=server typecheck"
+logged "@boss-man/shared exec vitest related --run" "hand run keeps its tests"
+# A failing test step is handled as before: the steps after it still run.
+run 1 "a failed test step stops nothing" env BOSSMAN_MERGE_CHECK=1 "FAIL_ON=vitest related"
+logged "@boss-man/server exec vitest run" "whole-repo tests after a failed related run"
+! grep -q "a typecheck failed" "$t/out" || fail "a failed test step left a step out: $(cat "$t/out")"
 
 # BOS-3878: a test file runs once per check. The server's whole-repo test that also imports the changed file is already in the
 # related run, so the whole-repo step leaves it out and says so; a browser test is never left out (it skips without the built
@@ -575,10 +598,12 @@ st scripts/quoted.test.sh "echo 'git ls-files' # git ls-files"
 st scripts/comment-ntfy.test.sh '  # reads deploy/ntfy.yml'
 st scripts/comment-x.test.sh '# runs x.sh'
 # A test marked fixture-paths-only (BOS-4516) names real repo paths in fixtures it never reads: the repo-path rule skips it (sh2),
-# but the file-name rule for its own folder still picks it when a script it names changes (sh3).
+# but the file-name rule for its own folder still picks it when a script it names changes (sh3). test-lines-baseline.json in
+# the same folder (scripts/test-lines-baseline.json, BOS-4564) does not pick it: the test only names it in a fixture. A data
+# file the test really reads (scripts/squeeze-skip.txt) still picks it (sh5).
 # shellcheck disable=SC2016
 st scripts/fixture-only.test.sh '# shell-tests-for-changes: fixture-paths-only
-: "deploy/ntfy.yml" "$here/x.sh"'
+: "deploy/ntfy.yml" "$here/x.sh" "$here/test-lines-baseline.json" "$here/squeeze-skip.txt"'
 g add -A; g commit -q -m "shell tests"; g update-ref refs/remotes/origin/main HEAD
 marks() { find "$t/marks" -maxdepth 1 -name 'ran-*' -printf '%f\n' | sed 's/^ran-//' | sort | tr '\n' ' '; }
 g checkout -q -B sh1 origin/main; commit scripts/subject.sh
@@ -600,6 +625,12 @@ rm -f "$t/marks"/*; run 0 "a queued check runs the shell test naming a changed c
 g checkout -q -B sh3 origin/main; commit apps/server/src/s.ts scripts/x.sh
 rm -f "$t/marks"/*; run 0 "x.sh does not pick check-x.test.sh" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
 [ "$(marks)" = "fixture-only.test.sh whole.test.sh " ] || fail "shell tests for a server change and x.sh: ran $(marks)"
+g checkout -q -B sh4 origin/main; commit scripts/test-lines-baseline.json
+rm -f "$t/marks"/*; run 0 "a scripts data file does not pick a fixture-paths-only test" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
+[ "$(marks)" = "whole.test.sh " ] || fail "shell tests for a baseline data-file change: ran $(marks)"
+g checkout -q -B sh5 origin/main; commit scripts/squeeze-skip.txt
+rm -f "$t/marks"/*; run 0 "a data file the fixture-paths-only test reads still picks it" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
+[ "$(marks)" = "fixture-only.test.sh whole.test.sh " ] || fail "shell tests for a read data-file change: ran $(marks)"
 # The full check that runs next runs every shell test itself: none here.
 g checkout -q sh1
 rm -f "$t/marks"/*; run 0 "full check next runs no shell tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_FULL_CHECK_NEXT=1 TMPDIR="$t/marks"
@@ -1307,5 +1338,45 @@ logged "pnpm --filter @boss-man/web exec vitest run test/removed-browser.test.ts
 grep -qF "SKIP  whole-repo browser tests (apps/web, 3 files): skipped on a pre-review check, the merge gate and GitHub CI run them" "$t/out" \
   || fail "removed-string browser test: skipped count should be 3: $(cat "$t/out")"
 notlogged "shell-layout.test.ts" "removed-string browser test skips unrelated browser tests"
+
+# BOS-4597: a queued pre-review check skips the blanket apps/server whole-repo sweep. It keeps the branch's own tests, a test
+# reading another package the branch changed (reads-web.test.ts, apps/web) and a test naming a changed file outside the
+# packages (names-caddy.test.ts, deploy/Caddyfile, which starts no other step); a test that only reads the server itself (guard-a.test.ts) waits for
+# the merge check. The merge check and CHECK_QUICK_WHOLE_REPO=1 still run all of them.
+g checkout -q -B prb-server-base origin/main
+wr apps/server/src/svc.ts 'export const svc = 1;'
+wr apps/server/test/guard-a.test.ts 'import { readdirSync } from "node:fs"; readdirSync(new URL("../src/", import.meta.url));'
+wr apps/server/test/names-caddy.test.ts 'import { readFileSync } from "node:fs"; readFileSync(new URL("../../../deploy/Caddyfile", import.meta.url));'
+wr deploy/Caddyfile 'example.com {}'
+g add -A; g commit -q -m "server whole-repo fixtures"; g update-ref refs/remotes/origin/main HEAD
+
+# 8. Server change plus the branch's own whole-repo test: only that test is kept, the other 3 are skipped.
+g checkout -q -B prb-server-own origin/main
+wr apps/server/test/own-guard.test.ts 'import { existsSync } from "node:fs"; existsSync(new URL("../src/svc.ts", import.meta.url));'
+g add -A; g commit -q -m "own server guard"; commit apps/server/src/svc.ts
+run 0 "pre-review server change skips blanket server sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP  whole-repo tests (apps/server, 3 of 4 files): skipped on a pre-review check, the merge check and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)" "$t/out" \
+  || fail "pre-review server: missing SKIP line: $(cat "$t/out")"
+logged "own-guard.test.ts" "pre-review server runs the branch's own whole-repo test"
+logged "pnpm --filter @boss-man/server exec vitest related --run" "pre-review server still runs the related tests"
+grep -q "^PASS  merge with origin" "$t/out" || fail "pre-review server: the cheap steps did not run: $(cat "$t/out")"
+notlogged "guard-a.test.ts" "pre-review server skips a test reading only the server"
+notlogged "names-caddy.test.ts" "pre-review server skips a Caddyfile test when the Caddyfile did not change"
+notlogged "reads-web.test.ts" "pre-review server skips a web-reading test when web did not change"
+
+# 9. Server, web and Caddyfile changes: the web-reading and Caddyfile-naming tests are kept, guard-a.test.ts is skipped.
+g checkout -q -B prb-server-cross origin/main; commit apps/server/src/svc.ts apps/web/src/lib/format.ts deploy/Caddyfile
+run 0 "pre-review server change keeps tests tied to the change" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP  whole-repo tests (apps/server, 1 of 3 files)" "$t/out" || fail "pre-review server cross: missing SKIP line: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/names-caddy.test.ts test/reads-web.test.ts" "pre-review server keeps tied tests"
+notlogged "guard-a.test.ts" "pre-review server cross skips guard-a"
+
+# 10. The merge check, and a pre-review check with CHECK_QUICK_WHOLE_REPO=1, run the whole server set with no SKIP line.
+run 0 "merge check runs the whole server sweep" env BOSSMAN_MERGE_CHECK=1
+! grep -q "SKIP  whole-repo tests (apps/server" "$t/out" || fail "merge check printed server SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/guard-a.test.ts test/names-caddy.test.ts test/reads-web.test.ts" "merge check runs all server whole-repo tests"
+run 0 "pre-review with CHECK_QUICK_WHOLE_REPO=1 runs the whole server sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_WHOLE_REPO=1
+! grep -q "SKIP  whole-repo tests (apps/server" "$t/out" || fail "CHECK_QUICK_WHOLE_REPO=1 printed server SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/guard-a.test.ts test/names-caddy.test.ts test/reads-web.test.ts" "CHECK_QUICK_WHOLE_REPO=1 runs all server whole-repo tests"
 
 echo "check-quick.test.sh: ok"

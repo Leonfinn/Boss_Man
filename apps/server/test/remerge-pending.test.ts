@@ -13,6 +13,7 @@ import { APPROVE_MERGE } from "../src/services/decisions.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
 import { REMERGE_PENDING_MS, endRemergePending, holdsSameFilesPlace, markRemergePending } from "../src/services/remerge-pending.js";
+import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -26,6 +27,8 @@ async function setup() {
   const dev = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Dev" })).json() as { id: string };
   const other = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Other" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
+  // BOS-4470: only a real clash holds; here every shared file really clashes (the stand-in runner's trial merge).
+  await fakeTrialRunner(db, co.company.id, clashOnSharedFiles(db), built.runners as never);
   return { ...built, db, close, co, dev, other, project };
 }
 
@@ -101,7 +104,8 @@ describe("a priority ticket sent back only for a clash keeps its place (BOS-3889
     expect(await row(c.id)).toMatchObject({ systemState: "review", reviewHeldAt: expect.any(Date) });
     expect((await deps(c.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
     const [note] = await notes(c.id);
-    expect(note).toContain(`Held before review: ${ref(a.number)} "Gemini funding" is ahead in the merge line (it was sent back only to fix a clash with main and keeps its place)`);
+    expect(note).toContain(`Held before review: this branch's changes clash with ${ref(a.number)} "Gemini funding" in `);
+    expect(note).toContain(`${ref(a.number)} is ahead in the merge queue (it was sent back only to fix a clash with main and keeps its place)`);
   });
 
   it("urgent or fixesLive count too, and a migration journal clash is a clash", async () => {
@@ -190,11 +194,16 @@ describe("a priority ticket sent back only for a clash keeps its place (BOS-3889
     const e = await mk("Funding export");
     await approve(e.id);
     await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: e.id, kind: "merge", state: "running", commit: "e".repeat(40), tree: "f".repeat(40) });
+    // BOS-4657: its check has passed and it is waiting to push, so a wait now would throw that check away.
+    const p = await mk("Funding page");
+    await approve(p.id);
+    await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: p.id, kind: "merge", state: "passed", commit: "c".repeat(40), tree: "d".repeat(40) });
 
     await sendBack(a.id, "merge conflicts");
     expect((await deps(d.id)).map((x) => [x.blockerTicketId, x.until])).toEqual([[a.id, "merged"]]);
     expect((await notes(d.id)).at(-1)).toContain(`Waits for ${ref(a.number)} "Gemini funding" to land first`);
     expect(await deps(e.id)).toEqual([]);
+    expect(await deps(p.id)).toEqual([]);
     // The sweep never removes it as a same-files hold: it is a yield.
     expect(await release(new Date())).toBe(0);
     expect(await deps(d.id)).toHaveLength(1);
@@ -289,6 +298,7 @@ describe("a restart partway through the wait (BOS-3889, BOS-3955)", () => {
     await ctx.app.close();
     const rebuilt = await buildApp({ db: ctx.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
     ctx = { ...ctx, ...rebuilt, db: ctx.db };
+    await fakeTrialRunner(ctx.db, ctx.co.company.id, clashOnSharedFiles(ctx.db), rebuilt.runners as never);
     vi.resetModules();
     const fresh = (await import("../src/services/remerge-pending.js")) as typeof import("../src/services/remerge-pending.js");
     const freshHold = (await import("../src/services/overlap-hold.js")) as typeof import("../src/services/overlap-hold.js");

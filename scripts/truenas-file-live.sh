@@ -7,8 +7,9 @@
 # What it proves, each with a line:
 #   1 the file passes `docker compose config -q` alone, in an empty folder, with an empty environment (TrueNAS's own check);
 #   2 `docker compose -p ix-boss-man -f <file> up -d`, with no setup step, no settings file and no shell edits, ends with
-#     /api/health answering and the owner-account page served;
-#   3 `up -d --force-recreate`, and TrueNAS's Redeploy (`down --remove-orphans`, then `up -d --force-recreate --remove-orphans`),
+#     /api/health answering and the owner-account page served; the one-time setup code is in the key step's log (what TrueNAS's
+#     View Logs shows), a sign-up without it is refused, and after step 3 that code makes the owner account;
+#   3`up -d --force-recreate`, and TrueNAS's Redeploy (`down --remove-orphans`, then `up -d --force-recreate --remove-orphans`),
 #     leave the master key and the database password byte for byte as they were (sha256 before and after) and the data intact
 #     (a made-up row put in the database before comes back);
 #   4 the TrueNAS backup copy, removal and restore commands of docs/35, read out of its code blocks and run as printed (`up -d`
@@ -75,7 +76,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-diag() { echo "--- containers: $(docker ps -a --format '{{.Names}} {{.Status}}' | tr '\n' ';')"; for c in "$P-updater" "$P-launcher" "$P-server-blue" "$P-setup-1" "$P-db-1"; do echo "--- $c"; docker logs --tail 15 "$c" 2>&1 | cut -c1-260; done; }
+mask_code() { sed -E 's/(One-time setup code: ).*/\1XXXX-XXXX-XXXX-XXXX/'; } # CI logs are public
+diag() { echo "--- containers: $(docker ps -a --format '{{.Names}} {{.Status}}' | tr '\n' ';')"; for c in "$P-updater" "$P-launcher" "$P-server-blue" "$P-setup-1" "$P-db-1"; do echo "--- $c"; docker logs --tail 15 "$c" 2>&1 | mask_code | cut -c1-260; done; }
+# The code as the owner reads it: from the key step's log.
+setup_code() { docker logs "$P-setup-1" 2>&1 | sed -nE 's/.*One-time setup code: ([A-Z0-9]{4}(-[A-Z0-9]{4}){3}).*/\1/p' | tail -n 1; }
+sign_up() { # sign_up <extra JSON fields>: the HTTP status of a first-owner sign-up with made-up details; the body goes in on stdin
+  curl -sS -o "$T/signup.log" -w '%{http_code}' -H 'content-type: application/json' --data-binary @- http://127.0.0.1:3100/api/setup <<< "{\"username\":\"ci\",\"password\":\"correct horse battery\"$1}" 2>&1
+}
 wait_health() { # wait_health <what>: /api/health with a deadline (a cold start pulls images and the updater makes the server)
   local deadline=$((SECONDS + ${INSTALL_WAIT_SECONDS:-420}))
   until curl -fs -o /dev/null http://127.0.0.1:3100/api/health; do
@@ -102,7 +109,11 @@ ok "up -d started the app with no setup step before it"
 wait_health "first start"
 ok "the server answers /api/health"
 page="$(curl -fsS http://127.0.0.1:3100/ 2>&1)" && grep -qi '<html' <<< "$page" && ok "the web page is served (the owner-account page, as nobody has signed up yet)" || bad "the web page is not served: ${page:0:200}"
-keys_before="$(keys_sum 2> "$T/keys.err")" && [ -n "$keys_before" ] && ok "both keys exist: $(awk '{print substr($1,1,12)"…"}' <<< "$keys_before" | tr '\n' ' ')" || { bad "could not read the keys: $(cat "$T/keys.err")"; exit 1; }
+code="$(setup_code)"
+[ -n "$code" ] && ok "the key step's log gives the one-time setup code" || { diag; bad "the key step's log gives no setup code"; }
+refused="$(sign_up '')"
+[ "$refused" = 403 ] && ok "a sign-up without the setup code is refused" || bad "a sign-up without the setup code gave '$refused', wanted 403"
+keys_before="$(keys_sum 2> "$T/keys.err")" &&[ -n "$keys_before" ] && ok "both keys exist: $(awk '{print substr($1,1,12)"…"}' <<< "$keys_before" | tr '\n' ' ')" || { bad "could not read the keys: $(cat "$T/keys.err")"; exit 1; }
 dc exec -T db psql -U bossman -d bossman -v ON_ERROR_STOP=1 -q -c "CREATE TABLE truenas_file_marker (x int); INSERT INTO truenas_file_marker VALUES (42)" > "$T/marker.log" 2>&1 && ok "a made-up row is in the database" || { bad "could not write the made-up row: $(cat "$T/marker.log")"; exit 1; }
 
 # 3. A second `up -d --force-recreate`, then TrueNAS's Redeploy. The keys and the row must survive both.
@@ -112,6 +123,7 @@ check_same() { # check_same <what>
   [ "$now" = "$keys_before" ] && ok "$1: the master key and the database password are unchanged (sha256 the same)" || bad "$1: the keys changed. before: $(echo "$keys_before" | tr '\n' ' ') after: $(echo "$now" | tr '\n' ' ')"
   rows="$(dc exec -T db psql -U bossman -d bossman -At -c "SELECT x FROM truenas_file_marker" 2>&1)"
   [ "$rows" = 42 ] && ok "$1: the data is intact (the made-up row is back)" || bad "$1: the made-up row is not back: $rows"
+  [ "$(setup_code)" = "$code" ] && ok "$1: the key step's log gives the same setup code" || bad "$1: the key step's log does not give the same setup code"
 }
 if dc up -d --force-recreate > "$T/up2.log" 2>&1; then ok "up -d --force-recreate worked"; else cat "$T/up2.log"; diag; bad "up -d --force-recreate failed"; exit 1; fi
 wait_health "after up -d --force-recreate"
@@ -121,6 +133,8 @@ if dc down --remove-orphans > "$T/down.log" 2>&1 && dc up -d --force-recreate --
 wait_health "after Redeploy"
 ok "the server answers /api/health after Redeploy"
 check_same "after Redeploy"
+made="$(sign_up ",\"setupCode\":\"$code\"")"
+[ "$made" = 201 ] && ok "the code from that log makes the owner account" || bad "a sign-up with the code from the log gave '$made', wanted 201: $(head -c 200 "$T/signup.log")"
 
 # 4. The guide's commands, each line run in this folder as printed; the first that fails stops the test.
 as_written() { # as_written <what> <command lines>

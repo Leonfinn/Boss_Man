@@ -65,7 +65,14 @@ describe("merge queue screen (BOS-587)", () => {
     await c.db.insert(runs).values({ companyId: c.company.id, agentId: zippy!.id, ticketId: fix.id, startedAt: new Date("2026-11-25T16:05:00Z") });
     expect((await queue(c)).line).toMatchObject({ fixes: [{ stateText: "being fixed by Zippy (started 16:05 UTC)" }] });
     await c.db.update(tickets).set({ systemState: "ready" }).where(eq(tickets.id, fix.id));
-    expect((await queue(c)).line).toMatchObject({ state: "stuck", cause: "fix_stalled", others: 2 });
+    // BOS-4386: assigned and woken but not started: the banner names who has it and never says "nobody is working on it" (17 Dec, BOS-4381).
+    const stalled = (await queue(c)).line as { state: string; cause: string; others: number; reason: string };
+    expect(stalled).toMatchObject({ state: "stuck", cause: "fix_stalled", others: 2 });
+    expect(stalled.reason).toMatch(/Zippy has it but has not started a run on it yet/);
+    expect(stalled.reason).not.toMatch(/nobody is working on it/);
+    // Truly nobody on it: the old words stay, because they are true.
+    await c.db.update(tickets).set({ assigneeAgentId: null }).where(eq(tickets.id, fix.id));
+    expect((await queue(c)).line).toMatchObject({ state: "stuck", cause: "fix_stalled", reason: expect.stringMatching(/it is not started, so nobody is working on it/) });
   });
 
   describe("held behind a fix: the fix's own state (R28)", () => {
@@ -176,6 +183,31 @@ describe("merge queue screen (BOS-587)", () => {
     const data = await queue(c);
     expect(data.waiting.find((r: { ticketId: string }) => r.ticketId === sign.id)).toMatchObject({ state: "waiting_for_sign_off", actor: "owner" });
     expect(data.waiting.find((r: { ticketId: string }) => r.ticketId === wait.id)).toMatchObject({ state: "waiting_for_slot" });
+  });
+
+  // BOS-4017: with no code repo there is nothing to merge, so the line says approving finishes the work.
+  it("a no-repo ticket waiting for the sign-off says nothing is merged, and a repo ticket keeps the merge line", async () => {
+    const c = (ctx = await setup());
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: "https://github.com/example/site.git" });
+    const noRepoProject = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Run & Maintain" })).json() as { id: string };
+    const sign = async (projectId: string, title: string) => {
+      const t = (await c.req("POST", `/api/projects/${projectId}/tickets`, { title })).json() as { id: string };
+      await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, t.id));
+      await approve(c, t.id);
+      const [d] = await c.db
+        .insert(decisions)
+        .values({ companyId: c.company.id, kind: "approval", question: "Merge it?", options: ["Approve and merge"], recommendedOption: "Approve and merge", tier: "owner", dedupeKey: `risk-review:${t.id}`, context: { type: "risk_review", ticketId: t.id } })
+        .returning({ id: decisions.id });
+      await c.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: d!.id });
+      return t.id;
+    };
+    const noRepo = await sign(noRepoProject.id, "Rotate the logs");
+    const withRepo = await sign(c.project.id, "Ship the page");
+    const data = await queue(c);
+    const noRepoRow = data.waiting.find((r: { ticketId: string }) => r.ticketId === noRepo);
+    expect(noRepoRow).toMatchObject({ state: "waiting_for_sign_off" });
+    expect(noRepoRow.next).toBe("Boss Man finishes the work as soon as you approve it; there is no code to merge.");
+    expect(data.waiting.find((r: { ticketId: string }) => r.ticketId === withRepo).next).toBe("Boss Man merges it as soon as you answer the sign-off.");
   });
 
   describe("the card that holds a merge (BOS-1078)", () => {

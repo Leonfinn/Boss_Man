@@ -20,17 +20,18 @@ import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
 import { liveRuns } from "./runs.js";
+import { unchosenGithubCi } from "./github-ci-setting.js";
 import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.js";
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
-import { heldBeforeReviewBy, heldBeforeReviewLabel } from "./overlap-hold.js";
+import { heldBeforeReviewLine } from "./overlap-hold.js";
+import { activeDeferredFor } from "./ci-preflight.js";
 import { fixesLiveProblem } from "./decisions.js";
-import { hiddenWhileRechecked } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
 import { closeWaits, describeWait, type ResolvedWait } from "./event-waits.js";
 import { agents, checkJobs, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
@@ -132,6 +133,8 @@ type TicketPatch = {
   reviewRound?: "new" | "keep";
   /** Why it moved, for the one history line (the owner's move says "Owner moved it to Done"). Defaults to the state note. */
   moveReason?: string;
+  /** Structured detail for the state history row (BOS-4636: Boss Man's own send-back mark). */
+  moveDetail?: Record<string, unknown>;
   /** Boss Man's own move (a review sent back, a landing): not an agent starting work, so the start check (BOS-254) does not apply. */
   internal?: boolean;
   /** Write only if the ticket is still at this version (R81, BOS-897): checked in the UPDATE itself, so a change landing after the caller's read is not overwritten. */
@@ -211,7 +214,7 @@ export function editConflicts(t: typeof tickets.$inferSelect, patch: TicketPatch
 
 export type WorkHooks = {
   onAssigned?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
-  onDone?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
+  onDone?: (ticket: typeof tickets.$inferSelect, opts?: { deferDependents?: boolean }) => Promise<unknown>;
   /** A move into review that asks for a round (the owner's): request the reviews and wake the reviewers. */
   onReview?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
   /** A task of this feature started, finished, reopened, moved or was added: its status may need to follow. */
@@ -309,8 +312,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const columns = withWatchingColumn(given);
       const problems = columnProblems(columns);
       if (problems.length) throw new WorkError(422, problems.join(" "));
+      const githubCi = await unchosenGithubCi(db, companyId);
       const created = await db.transaction(async (tx) => {
-        const [p] = await tx.insert(projects).values({ companyId, name }).returning();
+        const [p] = await tx.insert(projects).values({ companyId, name, githubCi }).returning();
         await tx.insert(workflowColumns).values(columns.map((c, i) => ({ projectId: p!.id, name: c.name.trim(), systemState: c.systemState, wipLimit: c.wipLimit ?? null, position: i })));
         return p!;
       });
@@ -380,18 +384,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           .map((d) => [d.id, (d.context as { reviewer?: string }).reviewer ?? null] as const),
       );
       // Any other open question for the owner that a ticket waits on (raise_decision with blocksTicketId, loop alerts).
-      const openOwnerCards = decisionIds.length ? await db.select({ id: decisions.id, question: decisions.question, staleAt: decisions.staleAt, recheckStage: decisions.recheckStage, context: decisions.context, raisedByAgentId: decisions.raisedByAgentId }).from(decisions).where(and(inArray(decisions.id, decisionIds), eq(decisions.status, "open"), eq(decisions.tier, "owner"))) : [];
-      // BOS-1193 (DR-054): a card being re-checked is not the owner's to answer yet, so the ticket it holds is not "waiting on
-      // you" either; the Decisions list folds it away by the same rule. Urgent, live-run and merge/review cards stay.
-      const hiddenCards = await hiddenWhileRechecked(db, openOwnerCards);
-      const rechecking = new Map<string, string>();
-      if (hiddenCards.size) {
-        const names = new Map((await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, openOwnerCards.filter((d) => hiddenCards.has(d.id) && d.raisedByAgentId).map((d) => d.raisedByAgentId!)))).map((a) => [a.id, a.name] as const));
-        for (const d of openOwnerCards) if (hiddenCards.has(d.id)) rechecking.set(d.id, (d.raisedByAgentId && names.get(d.raisedByAgentId)) || "the agent");
-      }
+      const openOwnerCards = decisionIds.length ? await db.select({ id: decisions.id, question: decisions.question }).from(decisions).where(and(inArray(decisions.id, decisionIds), eq(decisions.status, "open"), eq(decisions.tier, "owner"))) : [];
       const questions = new Map(
         openOwnerCards
-          .filter((d) => !signoffs.has(d.id) && !hiddenCards.has(d.id))
+          .filter((d) => !signoffs.has(d.id))
           .map((d) => [d.id, d.question] as const),
       );
       // BOS-3636: a blocker from another project is loaded by id (in byId) but has no row on this board, so the review-lane
@@ -428,6 +424,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const withPr = new Set([...rows.filter((r) => r.t.pullRequestUrl).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.pullRequestUrl)]);
       // BOS-1906: a ticket "Being checked" has no review open on purpose; it is not the owner's until its check has passed.
       const beingChecked = new Set([...rows.filter((r) => r.t.systemState === "review" && r.t.checkHoldAt).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.checkHoldAt)]);
+      // BOS-4231: a held ticket whose quick check passed and whose GitHub CI is deferred (a refused push or an open fix).
+      const deferredCi = await activeDeferredFor(db, [...beingChecked]);
       // BOS-3884: finished work held before review (same files) has no review open on purpose either; it shows "Held · waits on
       // BOS-n (same files)" in Review and is nobody's to act on until that merges.
       const heldBeforeReview = new Map<string, string>();
@@ -438,8 +436,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         ];
         const [co] = marked.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
         for (const t of marked) {
-          const by = await heldBeforeReviewBy(db, t.id);
-          if (by.length) heldBeforeReview.set(t.id, heldBeforeReviewLabel(co?.prefix, by));
+          const line = await heldBeforeReviewLine(db, t.id, co?.prefix);
+          if (line) heldBeforeReview.set(t.id, line);
         }
       }
       // BOS-1910: the watchdog's open flag per ticket is the "Looks stuck" verdict (the same flag that goes to the Scrum Master).
@@ -645,15 +643,16 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         waitingOnOwner,
         reviewStage,
         checkLine: reviewStage === "checking" ? (checkLines.get(t.id) ?? "waiting for its check") : null,
+        checkDeferred: reviewStage === "checking" ? (deferredCi.get(t.id) ?? null) : null,
         heldBeforeReview: reviewStage === "held_before_review" ? (heldBeforeReview.get(t.id) ?? null) : null,
         hold,
         mergeNote: reviewStage === "merging" ? mergeNote(t) : null,
         ownerQuestion: askedId ? (questions.get(askedId) ?? "Waiting for your sign-off.") : null,
         // The card itself, so "Answer in Decisions" opens that exact card (BOS-1159).
         ownerQuestionId: askedId,
-        // The agent re-checking a card this ticket waits on (BOS-1193): the board says so instead of asking the owner to answer it.
-        recheckingBy: [...rechecking].find(([cardId]) => deps.some((d) => d.blockedTicketId === t.id && d.blockerDecisionId === cardId))?.[1] ?? null,
         noReviewer: unreviewed.has(t.id),
+        // BOS-4017: its project has no code repo, so there is nothing to merge; the card says "approve", not "merge".
+        ...(!p.repoUrl ? { noRepo: true } : {}),
         build: t.systemState === "review" ? (builds.get(t.id) ?? null) : null,
         reviewWait: waits.get(t.id) ?? null,
         waitingDecisionId,
@@ -673,8 +672,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           const sig = b ? laneSignals(b) : null;
           return { ticketId: d.blockerTicketId, until: d.blockerTicketId ? d.until : null, ticketTitle: b?.title ?? null, ticketNumber: b?.number ?? null, ticketState: b?.systemState ?? null, ticketReviewStage: sig?.reviewStage ?? null, ticketWaitingOnOwner: sig?.waitingOnOwner ?? null, engagementId: d.blockerEngagementId, decisionId: d.blockerDecisionId };
         }),
-        // Why an in-progress ticket doesn't count towards a WIP limit (BOS-1172); null when it counts.
-        wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && linkOpen(d)), busyOn(t)?.id ?? null) : null,
+        // Why an in-progress ticket doesn't count towards a WIP limit (BOS-1172); null when it counts. A build's own check is no wait (BOS-4632, as in cantMoveSql).
+        wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && linkOpen(d) && byId.get(d.blockerTicketId!)?.checksTicketId !== t.id),busyOn(t)?.id ?? null) : null,
         // BOS-1908: the ticket this one's agent is running instead ("Agent busy on BOS-N"), and the one marked Next up in Ready.
         ownCheck: ownCheck.has(t.id),
         // BOS-3531: an In progress ticket with no run going may have a reason only the server knows (an update hold, or
@@ -806,6 +805,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         actor: { type: "agent", agentId: byAgentId },
       });
       // DR-080: merged work never waits in Blocked; the link is still recorded above.
+      // BOS-4632: nor does a build on its own check (a noCode or no-repo build's check made as its sub-task): the check
+      // reports only once the build is finished, and nothing would hold it in Blocked (openBlockers leaves that link out).
+      const [child] = await db.select({ checksTicketId: tickets.checksTicketId }).from(tickets).where(eq(tickets.id, childId));
+      if (child?.checksTicketId === parent.id) return;
       if ((parent.systemState === "ready" || parent.systemState === "in_progress") && !parent.mergeCommit) await this.updateTicket(parent.id, { state: "blocked", overLimit: true, byAgentId });
     },
 
@@ -862,9 +865,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           }
         }
       }
+      const monitorOutside = input.waitFor ? null : input.outside?.trim() || null;
       const [row] = await db
         .update(tickets)
-        .set({ monitorAt: input.at, monitorNote: note, ...(input.maxChecks ? { monitorMax: input.maxChecks } : {}), ...(!input.by && !t.monitorAt ? { monitorAttempts: 0 } : {}) })
+        .set({ monitorAt: input.at, monitorNote: note, monitorOutside, ...(input.maxChecks ? { monitorMax: input.maxChecks } : {}), ...(!input.by && !t.monitorAt ? { monitorAttempts: 0 } : {}) })
         .where(eq(tickets.id, ticketId))
         .returning();
       const [who] = input.by ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, input.by.agentId)) : [];
@@ -886,7 +890,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // BOS-3450: an event wait is the check too (its deadline passing clears monitorAt but leaves it open), so clearing ends it.
       const endedWait = await closeWaits(db, ticketId, "cleared by the agent", now());
       if (!t.monitorAt && !endedWait) return t;
-      const [row] = await db.update(tickets).set({ monitorAt: null, monitorAttempts: 0 }).where(eq(tickets.id, ticketId)).returning();
+      const [row] = await db.update(tickets).set({ monitorAt: null, monitorOutside: null, monitorAttempts: 0 }).where(eq(tickets.id, ticketId)).returning();
       await record(db, { companyId: t.companyId, agentId: by?.agentId, ticketId, kind: "monitor", summary: "Cleared the scheduled check", at: now() });
       return row!;
     },
@@ -930,7 +934,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       return true;
     },
 
-    async updateTicket(ticketId: string, patch: TicketPatch) {
+    async updateTicket(ticketId: string, patch: TicketPatch, doneOpts?: { deferDependents?: boolean }) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) throw new WorkError(404, "No such ticket.");
       const expected = patch.expectedVersion;
@@ -942,7 +946,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (patch.milestoneId) await assertLinkInCompany("milestone", patch.milestoneId, t.companyId);
       if (patch.keyResultId) await assertLinkInCompany("keyResult", patch.keyResultId, t.companyId);
       if (patch.featureId) await assertFeatureInCompany(patch.featureId, t.companyId);
-      const { overLimit: _ignored, internal: _internal, reviewRound: _round, moveReason: _why, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
+      const { overLimit: _ignored, internal: _internal, reviewRound: _round, moveReason: _why, moveDetail: _detail, expectedVersion: _v, titleLoaded: _tl, bodyLoaded: _bl, acceptanceCriteriaLoaded: _acl, state: _s, columnId: _c, projectId: _p, parentTicketId: newParent, featureExceptionReason: exceptionGiven, ...fields } = patch;
       const dest = patch.projectId && patch.projectId !== t.projectId ? await project(patch.projectId) : null;
       const kids = dest || newParent ? await db.select().from(tickets).where(eq(tickets.parentTicketId, t.id)) : [];
       if (dest) {
@@ -1039,6 +1043,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         expectedVersion: expected,
         outcome: patch.outcome,
         note: patch.moveReason ?? patch.stateNote,
+        detail: patch.moveDetail,
         // A move to another project keeps the state in that board's column and never stops at a limit.
         overLimit: patch.overLimit,
         internal: patch.internal,
@@ -1046,7 +1051,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         columnId: patch.columnId,
         projectId: dest?.id,
         fields: { ...fields, ...(patch.stateNote ? { stateNoteAt: at, stateNoteStaleAt: null } : {}) },
-        hooks,
+        hooks: doneOpts ? { ...hooks, onDone: (u) => hooks.onDone?.(u, doneOpts) } : hooks,
         now: at,
       });
       // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.
@@ -1071,9 +1076,24 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if (reparent) {
         // The old parent no longer waits on it; the new one does while it is open.
         if (t.parentTicketId) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, t.parentTicketId), eq(ticketDependencies.blockerTicketId, t.id)));
-        if (parent && updated!.systemState !== "done") await this.waitOnSubtask(parent, t.id, actor);
+        if (parent && updated!.systemState !== "done") {
+          // BOS-4565: reparenting a check ticket under its own unmerged build must not block the build before merge;
+          // replace any build -> check wait with check -> build (until merged). Only for a build that will get a merge
+          // commit (checkWaitsOnBuildMerge): a noCode or no-repo build never does, so it keeps the sub-task wait.
+          if (updated!.checksTicketId === parent.id && (await checkWaitsOnBuildMerge(db, parent))) {
+            await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, parent.id), eq(ticketDependencies.blockerTicketId, t.id)));
+            await this.addDependency(t.id, { ticketId: parent.id, until: "merged" }, actor);
+          } else {
+            await this.waitOnSubtask(parent, t.id, actor);
+          }
+        }
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "parent", summary: parent ? `Now a sub-task of "${parent.title}"` : "No longer a sub-task", at: now() });
       }
+      // BOS-4632: a build that turns noCode, or moves (with its sub-tasks) to a project with no repo, no longer gets a
+      // merge commit, so its open checks' "until merged" waits on it would never clear. Every noCode or project change
+      // after create goes through here (update_ticket, the page's PATCH, sub-tasks moved with their parent).
+      const builds = dest ? [updated!, ...kids] : !t.noCode && updated!.noCode ? [updated!] : [];
+      for (const b of builds) await this.alignCheckLinks({ ...b, projectId: updated!.projectId }, actor);
       // BOS-2682: the reason for joining a released (baselined) feature is kept on the ticket.
       if (featureExceptionReason && patch.featureId) await record(db, { companyId: t.companyId, ticketId: t.id, agentId: actor ?? undefined, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, patch.featureId)))[0]?.title ?? patch.featureId}" as an exception: ${featureExceptionReason}`, at: now() });
       if (updated!.assigneeAgentId !== t.assigneeAgentId) {
@@ -1081,7 +1101,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "assigned", agentId: patch.byAgentId ?? undefined, summary: `Assigned to ${to?.name ?? "nobody"}`, at: now() });
         // BOS-2309: a check the old assignee booked was their plan, not the new assignee's: drop it, and the new assignee books their own.
         if (updated!.monitorAt) {
-          await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorAttempts: 0 }).where(eq(tickets.id, t.id));
+          await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null, monitorAttempts: 0 }).where(eq(tickets.id, t.id));
           await record(db, { companyId: t.companyId, ticketId: t.id, kind: "monitor", summary: "Cleared the scheduled check: the ticket was reassigned", at: now() });
         }
       }
@@ -1089,6 +1109,40 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       if ((updated!.ownerSetup ?? null) !== (t.ownerSetup ?? null))
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "reorganised", agentId: patch.byAgentId ?? undefined, summary: `${patch.byAgentId ? ((await db.select({ name: agents.name }).from(agents).where(eq(agents.id, patch.byAgentId)))[0]?.name ?? "An agent") : "The owner"} changed the owner's setup steps`, at: now() });
       return updated;
+    },
+
+    /**
+     * BOS-4632: put an unmerged build's open check links (checksTicketId) in the direction checkWaitsOnBuildMerge gives
+     * for the build as it is now. For a build that will no longer get a merge commit (noCode, or a project with no repo)
+     * that is the one BOS-4565 sets at create for such a build: the check's "until merged" wait on it goes, and the build
+     * waits on the check until done (mergeWaits ignores that link, so it holds no merge). Other waits are left alone.
+     * The reverse change (back to code) needs nothing: a build -> check link never holds a merge.
+     */
+    async alignCheckLinks(build: { id: string; companyId: string; mergeCommit: string | null; noCode: boolean; projectId: string }, actor: string | null) {
+      if (build.mergeCommit || (await checkWaitsOnBuildMerge(db, build))) return;
+      const checks = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.checksTicketId, build.id), ne(tickets.systemState, "done")));
+      for (const c of checks) {
+        await this.removeDependency(c.id, build.id, actor);
+        try {
+          await this.addDependency(build.id, { ticketId: c.id, until: "done", untilReason: "The checked ticket closes only when its check reports." }, actor);
+        } catch (e) {
+          // The write that changed the build has happened; say why the link is missing rather than fail the whole call.
+          if (!(e instanceof WorkError)) throw e;
+          await record(db, { companyId: build.companyId, ticketId: build.id, kind: "dependency", summary: `Could not make it wait on its check ${c.id}: ${e.message}`, at: now() });
+        }
+      }
+    },
+
+    /**
+     * BOS-4632: a project whose repo is removed (the owner's PATCH /api/projects/:id with repoUrl null) changes no ticket's
+     * noCode or project, but its unmerged builds lose their merge commit all the same: align each one that has open checks.
+     */
+    async alignProjectCheckLinks(projectId: string, actor: string | null = null) {
+      const builds = await db
+        .select({ id: tickets.id, companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, projectId: tickets.projectId })
+        .from(tickets)
+        .where(and(eq(tickets.projectId, projectId), isNull(tickets.mergeCommit), ne(tickets.systemState, "done"), sql`exists (select 1 from tickets c where c.checks_ticket_id = ${tickets.id} and c.system_state <> 'done')`));
+      for (const b of builds) await this.alignCheckLinks(b, actor);
     },
 
     /** A ticket can wait on another ticket in its company, or on an engagement its company requested (R25). */

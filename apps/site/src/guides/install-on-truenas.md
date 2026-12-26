@@ -11,7 +11,7 @@ Not yet confirmed on a real TrueNAS machine. The screen names below come from Tr
 
 **Why an app on the Apps screen.** TrueNAS's own guidelines put an app you bring yourself on the Apps screen (**Install via YAML**, which takes a Docker Compose file), not in a shell. TrueNAS then lists the app, shows its logs and starts it with the machine. Each Boss Man release carries one file made for this screen, `docker-compose.truenas.yml`, with every setting already filled in and the step that makes Boss Man's two keys built in. So the whole install is one copy and one paste.
 
-**Which releases have the file.** Only a release made after 22 December 2026 lists `docker-compose.truenas.yml` under its Assets. If the newest release on the [releases page](@repo/releases) does not, the page you are reading is ahead of the release: wait for the next one.
+**Which releases have the file.** 0.1.0-beta.7 and older releases do not list `docker-compose.truenas.yml` under their Assets. If the newest release on the [releases page](@repo/releases) does not list it, the page you are reading is ahead of the release: wait for the next one.
 
 ## Install from ready-made images
 
@@ -47,15 +47,24 @@ The first start downloads the images, so it takes a few minutes. Not yet confirm
 
 ### 3. Wait until it runs
 
-On the Apps screen, the `boss-man` card should show the app running. Its containers are `ix-boss-man-db-1`, `ix-boss-man-proxy-1` and `ix-boss-man-updater` straight away, and `ix-boss-man-server-blue` and `ix-boss-man-launcher` a few minutes later.
+On the Apps screen, the `boss-man` app should show as running. Open it. Its **Workloads** card lists `db`, `proxy`, `updater`, `backup` and `setup`. Boss Man's server is not on that list, because the app's own file does not start it: the updater does, a few minutes later.
 
-One more, `ix-boss-man-setup-1`, shows as **exited with code 0**. That is right: it is the step that makes Boss Man's two keys the first time, and then stops. It runs again whenever the app starts, and never replaces a key that exists. Not yet confirmed how TrueNAS's Apps screen words this on its card. If its logs end with `Setup is done`, it did its job.
+The `setup` row shows **Exited**. That is right: it is the step that makes Boss Man's two keys the first time, and then stops. It runs again whenever the app starts, and never replaces a key that exists. Its log says `Setup is done` when it did its job. Not yet confirmed on a real TrueNAS screen.
 
 ### 4. Make the owner account
 
 In your browser, open the same address you use for the TrueNAS web page, with `:3100` on the end and `http://` at the start. For example, `http://192.168.1.20:3100`. The first page can take a few minutes to answer.
 
-{{> install/owner-account}}
+The page asks for a **Setup code**, so that nobody else who can reach your machine can claim your Boss Man first. The `setup` step wrote it in its log, which you read on the Apps screen:
+
+1. Open the `boss-man` app on the Apps screen.
+2. In the **Workloads** card, find the `setup` row and press its **View Logs** button.
+3. Press **Connect**.
+4. Copy the code from the line that starts `One-time setup code:`.
+
+Type a username, a password of at least 12 characters, and the **Setup code**, then choose **Create owner account**. Once your owner account exists, the code stops working. Not yet confirmed on a real TrueNAS screen.
+
+There is only one owner account, and it controls every company on the server. The setup wizard opens next. Carry on with [Your first company and task](/guides/first-company-and-ticket).
 
 That is the whole install: you used no shell.
 
@@ -147,7 +156,7 @@ Boss Man's data lives in Docker's own storage on your apps pool, so copy the key
 - **TrueNAS says the file is invalid, or a required variable is missing.** You pasted the release's `docker-compose.images.yml`, or only part of the file. Copy all of `docker-compose.truenas.yml` again, from its first line to its last.
 - **The release has no `docker-compose.truenas.yml`.** See "Which releases have the file" at the top of this page.
 - **The page does not open from another computer.** Check you used the TrueNAS address with `:3100` (or the port you chose in step 2). If the app shows running but the page does not open, a firewall is blocking that port.
-- **The app card says the app failed, and `ix-boss-man-setup-1` is the one that stopped.** Open the logs of that container. A normal run ends with `Setup is done`. If they say `Setup stopped and made no new key`, the master key has been lost: follow "If the master key is lost" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md#if-the-master-key-is-lost). Otherwise send what they say to the Boss Man team on [GitHub](@repo/issues).
+- **The app card says the app failed, and `setup` is the row that stopped.** Open its log with **View Logs**, as in step 4. A normal run says `Setup is done`. If it says `Setup stopped and made no new key`, the master key has been lost: follow "If the master key is lost" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md#if-the-master-key-is-lost). Otherwise send what it says to the Boss Man team on [GitHub](@repo/issues), without the line that holds the setup code.
 - **The install fails again with a different port.** Send the error TrueNAS shows to the Boss Man team on [GitHub](@repo/issues).
 
 {{> install/no-port-forward}}

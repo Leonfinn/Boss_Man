@@ -87,6 +87,35 @@ describe("Deployer script line in Settings → This host", () => {
     expect(screen.queryByTestId("staging-faults")).toBeNull();
   });
 
+  // BOS-4485: a deliberately stopped add-on gets a quiet line with how to start it again, never a problem tag.
+  it("shows Penpot stopped as a quiet line, not a warning", async () => {
+    const at = "2026-12-21T09:00:00Z";
+    const v = view({ state: "current" });
+    v.facts = { ...v.facts, "addon.penpot": { value: "taken_down", source: "host", at } } as typeof v.facts;
+    vi.stubGlobal("fetch", vi.fn(async () => json(v)));
+    render(<ThisHost />);
+    const line = await screen.findByTestId("stopped-addons");
+    expect(line.textContent).toContain("design-tool (Penpot) add-on is stopped");
+    expect(line.textContent).toContain("To start Penpot again");
+    expect(line.className).not.toMatch(/amber|warn|red/);
+    expect(screen.queryByTestId("host-facts-problems")).toBeNull();
+    const facts = screen.getByTestId("host-facts");
+    expect(facts.textContent).toContain("stopped on purpose");
+    expect(facts.textContent).not.toContain("taken_down");
+  });
+
+  // BOS-4485 review: `stopped` (containers present, none running) stays a warning: a crashed add-on still shows as a problem.
+  it("shows a crashed add-on (stopped) as a problem, not as the quiet taken-down line", async () => {
+    const at = "2026-12-21T09:00:00Z";
+    const v = view({ state: "current" });
+    v.facts = { ...v.facts, "addon.ntfy": { value: "stopped", source: "host", at } } as typeof v.facts;
+    vi.stubGlobal("fetch", vi.fn(async () => json(v)));
+    render(<ThisHost />);
+    const problem = await screen.findByTestId("host-facts-problems");
+    expect(problem.textContent).toContain("1 add-on not running");
+    expect(screen.queryByTestId("stopped-addons")).toBeNull();
+  });
+
   it("shows no line when the host has not reported", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => json(view({ state: "none" }))));
     render(<ThisHost />);

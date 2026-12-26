@@ -4,8 +4,9 @@ import { eq } from "drizzle-orm";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { mcpServers } from "../src/db/schema.js";
+import { agents, companies, fundingSources, mcpServers } from "../src/db/schema.js";
 import { screenExtras, type Package } from "../src/services/company-import.js";
+import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -37,7 +38,7 @@ async function setup() {
 
 describe("company import (docs/11, step 2)", () => {
   it("previews, then recreates an exported company as a new one: paused agents, remapped reviewers, no secrets", async () => {
-    const { req } = await setup();
+    const { req, db } = await setup();
     const { company } = (await req("POST", "/api/companies", { name: "Holiday Hours", mission: "Help people work out leave." })).json() as { company: { id: string } };
     const cid = company.id;
     const worker = (await req("POST", `/api/companies/${cid}/agents`, { name: "Celebrimbor", template: "engineer" })).json() as { id: string };
@@ -68,6 +69,9 @@ describe("company import (docs/11, step 2)", () => {
     expect(res.statusCode).toBe(201);
     const { companyId, checklist } = res.json() as { companyId: string; checklist: string[] };
     expect(checklist).toEqual(expect.arrayContaining(['Add the secret "Gitea token" and grant it as GITEA_TOKEN.', "Read the scripts in the skill deploy before agents use it."]));
+    // BOS-3666: an imported company is a new company, so it starts with the default run time limit too.
+    const [importedLimit] = await db.select({ v: companies.maxRunMinutes }).from(companies).where(eq(companies.id, companyId));
+    expect(importedLimit!.v).toBe(DEFAULT_MAX_RUN_MINUTES);
 
     const copy = ((await req("GET", "/api/companies")).json() as Array<{ id: string; name: string; mission: string; agents: Array<{ id: string; name: string; paused: boolean }> }>).find((c) => c.id === companyId)!;
     expect(copy).toMatchObject({ name: "Holiday Hours Copy", mission: "Help people work out leave." });
@@ -92,6 +96,46 @@ describe("company import (docs/11, step 2)", () => {
     const decisions = JSON.stringify((await req("GET", "/api/decisions")).json());
     expect(decisions).not.toContain("Holiday Hours Copy was imported");
     expect((await req("GET", `/api/companies/${companyId}/import-checklist`)).statusCode).toBe(200);
+  });
+
+  // BOS-3586: imported agents with no account named are paid from a connected plan, so none starts unpaid.
+  it("links imported agents with no account named to a connected subscription plan (BOS-3586)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Plan Co" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    const plan = (await req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Plan Co Copy" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const [claude] = await db.select().from(fundingSources).where(eq(fundingSources.id, plan.id));
+    expect(claude).toBeTruthy();
+    const imported = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(imported.length).toBeGreaterThan(0);
+    for (const a of imported) expect(a.fundingSourceId).toBe(plan.id);
+  });
+
+  // BOS-3586 review: an import links only an account the new company can use, never another company's.
+  it("does not link imported agents to another company's account, only to a shared plan (BOS-3586 review)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Source Co" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    // Source Co's own plan: its secret is granted to Source Co only.
+    const { secret } = (await req("POST", "/api/secrets", { name: "Source Co Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-source-co-token" })).json();
+    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const own = (await db.insert(fundingSources).values({ name: "A Source Co Claude", kind: "subscription", provider: "anthropic", secretId: secret.id }).returning())[0]!;
+    // A plan with no stored secret can pay for any company, including the imported one.
+    const shared = (await req("POST", "/api/funding-sources", { name: "Z Shared Claude", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Imported Co" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const imported = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(imported.length).toBeGreaterThan(0);
+    for (const a of imported) {
+      expect(a.fundingSourceId).toBe(shared.id);
+      expect(a.fundingSourceId).not.toBe(own.id);
+    }
   });
 
   // BOS-763: standing rules travel as plain text and the checklist lists them.

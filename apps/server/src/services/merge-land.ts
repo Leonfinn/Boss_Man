@@ -4,7 +4,7 @@
 // service as `this` (so calls to other methods go through the assembled object, where tests spy on them) and the shared
 // context as `ctx`. review.ts keeps one delegate line per method.
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
-import { deepChecks, fullCheckAtGateOn, githubCiNotUsedLine, usesGithubCi, type WorkspaceDiff } from "@boss-man/shared";
+import { deepChecks, fullCheckAtGateOn, gatesMerges, githubCiNotUsedLine, type WorkspaceDiff } from "@boss-man/shared";
 import { agents, checkJobs, projects, runners, tickets } from "../db/schema.js";
 import { MERGE_CANCELLED_CHECK_TEXT } from "./check-queue.js";
 import { RunnerGone } from "./runners.js";
@@ -15,6 +15,7 @@ import { record } from "./activity.js";
 import { leftLineSince, lineEvent, recordCancelled, type FailReason } from "./merge-line.js";
 import { recordFailedAttempt } from "./merge-failures.js";
 import { mainMoved } from "./merge-train.js";
+import { foldFromOpenCards } from "./ci-token-pause.js";
 import { openHold, releaseReadyHolds } from "./review-holds.js";
 import { carriedTitles } from "./merge-queue.js";
 import { INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, isSignoffPending, landingText, LOCK_RETRY_ATTEMPTS, LOCK_RETRY_BASE_MS, LOCK_RETRY_TEXT, MERGE_ACTIVITY_MS, ReviewError, ReviewHeldError, SETTLE_FREE_TRIES, SignoffPendingError, type LandingStatus, type LandOptions } from "./review-common.js";
@@ -177,8 +178,8 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
       if (r.outcome === "merged" && ctx.landing !== "pull_request" && ctx.gitHost === "github") {
         const [live] = await db.select({ value: projects.githubCi }).from(projects).where(eq(projects.id, t.projectId)).catch(() => []);
         const finalMode = live ? live.value : githubCi;
-        if (!usesGithubCi(finalMode)) text = `${text} ${githubCiNotUsedLine(finalMode)}`;
-        else if (!usesGithubCi(githubCi)) text = `${text} ${githubCiNotUsedLine(githubCi)}`;
+        if (!gatesMerges(finalMode)) text = `${text} ${githubCiNotUsedLine(finalMode)}`;
+        else if (!gatesMerges(githubCi)) text = `${text} ${githubCiNotUsedLine(githubCi)}`;
       }
     } catch (err) {
       // A hold found mid-merge (a merge-check fix, waits-on link, holding card, reviewer hold, pending check, or open
@@ -419,6 +420,9 @@ export async function gitRetryWait(ctx: Pick<ReviewCtx, "db" | "phases" | "beatN
 export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: string): Promise<string[]> {
   const { db, deps } = ctx;
   if (deps.isLeader && !deps.isLeader()) return [];
+  // BOS-4254: merge cards open for a push GitHub refused as the second account being suspended close into the one pause card, and
+  // their merges are held on it, before the holds are read. Only the sweep's and a merge's own pass (no ticket named) does this.
+  if (!ticketId) await foldFromOpenCards(db);
   return releaseReadyHolds(db, (id) => this.startLanding(id, "Boss Man (what this merge waited on is merged and live)"), ticketId);
 }
 

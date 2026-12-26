@@ -78,6 +78,7 @@ exit "${STUB_RC:-0}"
 STUB
 cp "$(dirname "$0")/prune-images.sh" "$T/w/scripts/" # the real one: BOS-2925 checks the swap calls it once it has finished
 cp "$(dirname "$0")/prune-build-cache.sh" "$T/w/scripts/" # the real one: BOS-2924 checks the blue/green swap calls it
+cp "$(dirname "$0")/prune-backups.sh" "$T/w/scripts/" # the real one: BOS-4053 shared backup prune
 chmod +x "$T"/w/scripts/*.sh
 echo a >"$T/w/apps/server/a"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm base; gpush "$T/w" origin HEAD:main
@@ -292,7 +293,7 @@ if(!h.paths.src||!h.paths.deployer||!h.paths.install)bad("paths");
 if(!Array.isArray(h.compose.files)||typeof h.compose.bluegreen!=="boolean")bad("compose");
 if(!Array.isArray(h.network.addresses)||typeof h.network.ports!=="object")bad("network");
 if(!(h.memory.totalKb>0)||h.memory.availableKb>h.memory.totalKb)bad("memory");
-for(const a of ["tailscale","ntfy","penpot"])if(!["not_set_up","stopped","needs_login","running"].includes(h.addons[a]))bad("addon "+a);
+for(const a of ["tailscale","ntfy","penpot"])if(!["not_set_up","taken_down","stopped","needs_login","running"].includes(h.addons[a]))bad("addon "+a);
 if(Object.keys(h.addons).length!==3)bad("addons list");
 if(!h.checks.state_file_sizes)bad("checks");
 ' "$D/outbox/host.json" || fail "host.json extra facts are malformed: $(cat "$D/outbox/host.json")"
@@ -896,6 +897,16 @@ if [[ $(id -u) == 0 ]]; then
   env BOSSMAN_DEPLOYER="$RO/deployer" REPO_PROBE_SECONDS=0 bash "$RO/src/scripts/host-deployer.sh" --report >"$T/out" 2>&1 || { cat "$T/out"; fail "the report failed on a root-owned checkout with a shared .env (BOS-3347)"; }
   has "$RO/deployer/outbox/host.json" '"netguardEnv": {"envFound": false, "lines": []}'
   rm -f "$RO/src/.env"
+  # BOS-4485: on a root-owned checkout, root reads whether Penpot's settings exist in the private .env and hands over
+  # only that yes/no fact. An empty value is not a setting; a secret value is never part of what is handed over.
+  pp_fns="$(sed -n '/^report_penpot_facts() {/,/^}/p' "$here/host-deployer.sh")"
+  pp_run() { (REPO="$RO/src" bash -c "$pp_fns"$'\n''report_penpot_facts; printf "%s" "$BOSSMAN_REPORT_PENPOT_CONFIGURED"'); }
+  printf 'SECRET_TOKEN=abc123\nPENPOT_BIND=\n' >"$RO/src/.env"; chown root:root "$RO/src/.env"; chmod 600 "$RO/src/.env"
+  [[ -z $(pp_run) ]] || fail "root treated an empty Penpot setting as configured (BOS-4485)"
+  printf 'SECRET_TOKEN=abc123\nPENPOT_SECRET_KEY=never-printed-secret\n' >"$RO/src/.env"; chown root:root "$RO/src/.env"; chmod 600 "$RO/src/.env"
+  pp_out="$(pp_run)"
+  [[ $pp_out == yes ]] || fail "root did not hand over that Penpot's settings exist in the private .env (BOS-4485): got '$pp_out'"
+  rm -f "$RO/src/.env"
   # A host with no usable `nobody` account (the lookup finds none) still refuses, with a stale line saying why.
   mkdir -p "$T/nonb"
   # shellcheck disable=SC2016 # this is the fake getent's own script body: its "$1"/"$2"/"$@" expand when it runs
@@ -1205,7 +1216,7 @@ infra_re="$(grep -o "^INFRA='[^']*'" "$here/host-deployer.sh" | sed "s/^INFRA='/
 compose_re="$(grep -o "^COMPOSE_FILES='[^']*'" "$here/host-deployer.sh" | sed "s/^COMPOSE_FILES='//; s/'\$//")"
 not_re="$(grep -o "^NOT_INFRA='[^']*'" "$here/host-deployer.sh" | sed "s/^NOT_INFRA='//; s/'\$//")"
 # Hand-only whatever the host's settings say: deploy scripts, .env*, and the files under deploy/ that are not Compose files.
-for p in scripts/deploy.sh scripts/rebuild-live.sh scripts/update-runner.sh scripts/host-deployer.sh scripts/install-deployer.sh scripts/daily-backup.sh .env.example .dockerignore apps/runner/Dockerfile.dockerignore apps/server/Dockerfile.dockerignore deploy/caddy/Caddyfile deploy/tailscale/serve.json deploy/x.toml deploy/cfg/app.xml deploy/index.html deploy/l; do # daily-backup.sh runs as root in the backup container (BOS-2176)
+for p in scripts/deploy.sh scripts/rebuild-live.sh scripts/update-runner.sh scripts/host-deployer.sh scripts/install-deployer.sh scripts/daily-backup.sh scripts/prune-backups.sh .env.example .dockerignore apps/runner/Dockerfile.dockerignore apps/server/Dockerfile.dockerignore deploy/caddy/Caddyfile deploy/tailscale/serve.json deploy/x.toml deploy/cfg/app.xml deploy/index.html deploy/l; do # daily-backup.sh and prune-backups.sh run as root (BOS-2176, BOS-4053)
   if ! echo "$p" | grep -Eq "$infra_re" || echo "$p" | grep -Eq "$compose_re" || echo "$p" | grep -Eq "$not_re"; then fail "$p should count as infra"; fi
 done
 # Compose files are candidates: hand only when the rendered settings say so (BOS-2885). needs_hand takes them out of INFRA's deploy/ clause.
