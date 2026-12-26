@@ -49,6 +49,29 @@ export const ChatgptReading = z
   .strict();
 export type ChatgptReading = z.infer<typeof ChatgptReading>;
 
+/** What the server keeps of a runner's last reading. `lost`: the runner was signed in and then had no saved login any more. */
+export type ChatgptSaved = Omit<ChatgptReading, "type"> & { lost?: boolean };
+export const CHATGPT_LOST = "The runner no longer has its saved sign-in.";
+
+/** Why a runner can't sign in right now, known before the owner tries. */
+export type ChatgptBlocked = "offline" | "old_runner" | "fence_off" | "no_fence";
+
+/** One company's runner on the ChatGPT part of an account's card. */
+export type ChatgptRunner = {
+  companyId: string;
+  companyName: string;
+  state: ChatgptState;
+  /** What the owner reads about the state; null when there is nothing to say. */
+  words: string | null;
+  email: string | null;
+  consentAt: string | null;
+  renewedAt: string | null;
+  readAt: string | null;
+  /** This runner is signed in for another account, by name; it holds one sign-in at a time. */
+  otherAccount: string | null;
+  blocked: ChatgptBlocked | null;
+};
+
 /** Everything that can stop a sign-in, a check or a hand-out, in the owner's words. */
 export const CHATGPT_ERRORS = {
   no_fence: "This computer can't fence agents, so an agent could read your ChatGPT sign-in. Boss Man won't keep it here. Settings → Permissions says what the fence needs.",
@@ -78,8 +101,12 @@ export const CHATGPT_FENCE_OFF_WARNING = "This also signs Boss Man out of ChatGP
 /** A run outside the fence that ended before it began, because the sign-in is still on the disk. */
 export const CHATGPT_NOT_REMOVED =
   "This run didn't start: it works outside the agent fence, where an agent could read your ChatGPT sign-in, and the runner couldn't remove the sign-in from its disk first. Check the runner's disk, then press Disconnect in Settings → Funding.";
-/** Refused by the server while the owner's fence setting is Off. */
-export const CHATGPT_FENCE_IS_OFF = "The agent fence is off, so an agent could read your ChatGPT sign-in. Turn the fence on in Settings → Permissions, then sign in.";
+export const CHATGPT_BLOCKED_WORDS: Record<ChatgptBlocked, string> = {
+  offline: "The runner is offline. Try again once it is connected.",
+  old_runner: "The runner is too old to sign in with ChatGPT: update it from Settings → Server and runner → Updates → Build and update runners.",
+  fence_off: "The agent fence is off, so an agent could read your ChatGPT sign-in. Turn the fence on in Settings → Permissions, then sign in.",
+  no_fence: CHATGPT_ERRORS.no_fence,
+};
 /** The tick box the owner ticks before the sign-in button works. */
 export const CHATGPT_CONSENT_LABEL = "Agents may use my ChatGPT plan when I'm not here";
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";

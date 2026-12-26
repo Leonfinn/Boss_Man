@@ -1814,6 +1814,13 @@
       "when": 1798224488818,
       "tag": "0277_mighty_skullbuster",
       "breakpoints": true
+    },
+    {
+      "idx": 278,
+      "version": "7",
+      "when": 1798298980025,
+      "tag": "0278_chatgpt_signin",
+      "breakpoints": true
     }
   ]
 }

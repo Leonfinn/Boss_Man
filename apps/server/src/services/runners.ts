@@ -7,6 +7,7 @@ import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
 import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
+import { recordChatgpt } from "./chatgpt-signin.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
@@ -69,6 +70,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
   let onGoogleSignin: ((companyId: string, reading: GoogleReading) => Promise<unknown>) | null = null;
+  let onChatgptSignin: ((companyId: string, lapsed: boolean) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -513,6 +515,11 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         const r = await funding.recordAntigravity(runner.id, event, tx);
         return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, { signedIn: event.signedIn, lapsed: r.lapsed, wasStopped: r.wasStopped, stopped: event.stopped, ownerSignedOut: event.ownerSignedOut })] : [];
       }
+      case "runner.chatgpt": {
+        // BOS-4885: what the runner says about the owner's ChatGPT sign-in; the card (or its closing) follows after commit.
+        const { lapsed } = await recordChatgpt(tx, runner.id, event);
+        return onChatgptSignin ? [async () => onChatgptSignin?.(runner.companyId, lapsed)] : [];
+      }
       case "run.permission_request":
         // Kept out of the transaction: it may send a verdict over the socket and wake the CEO. Its
         // rows are dedupe-keyed by request id, so re-running it on the resend is harmless.
@@ -899,6 +906,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     /** BOS-3379: a Google agy reading after it is stored. */
     setGoogleSigninHook(hook: (companyId: string, reading: GoogleReading) => Promise<unknown>) {
       onGoogleSignin = hook;
+    },
+    /** BOS-4885: a runner's ChatGPT reading after it is stored, and whether it was a lapse. */
+    setChatgptSigninHook(hook: (companyId: string, lapsed: boolean) => Promise<unknown>) {
+      onChatgptSignin = hook;
     },
     setPermissionHook(hook: PermissionHook) {
       onPermission = hook;
