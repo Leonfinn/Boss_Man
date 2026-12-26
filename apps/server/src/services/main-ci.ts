@@ -211,6 +211,8 @@ type ProjectState = {
   latestPublish?: LatestPublishRun;
   /** BOS-4139: newest daily install test run on main that tested the website, green or red, shown by server_status. */
   latestDailyInstall?: LatestPublishRun;
+  /** BOS-4225: when the watcher first saw any run of the Daily install test workflow for this project (even one that tested nothing), so the 36-hour alert can count from there before a result exists. */
+  dailyInstallSeenAt?: string;
   /** BOS-4159: open ticket on the release owner's queue collecting cancelled Release runs when no press ticket is open. */
   cancelledReleaseTicketId?: string;
 };
@@ -230,26 +232,48 @@ export type DailyInstallResult = {
   failedSteps: Array<{ job: string; step: string }>;
 };
 
-/** The newest daily install test run Boss Man has read on main for this company, across its projects, or null if none yet (BOS-4139). */
-export async function latestDailyInstall(db: Db, companyId: string): Promise<DailyInstallResult | null> {
+/** What the daily-install alert reads from the watcher's stored project state (BOS-4225). */
+export type DailyInstallWatch = {
+  /** The newest run that tested the website, or null if none has been read yet. */
+  result: DailyInstallResult | null;
+  /** When the watcher first saw any run of the workflow in a project with no stored result, if it has. */
+  seen?: { project: string; at: string };
+};
+
+async function readDailyInstallWatch(db: Db, companyId: string): Promise<DailyInstallWatch> {
   const projRows = await db.select({ id: projects.id, name: projects.name }).from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt)));
   let best: DailyInstallResult | null = null;
+  let seen: { project: string; at: string } | null = null;
   for (const p of projRows) {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, STATE_KEY(p.id)));
-    const r = (row?.value as ProjectState | undefined)?.latestDailyInstall;
-    if (!r) continue;
-    if (best && Date.parse(best.at) >= Date.parse(r.createdAt)) continue;
-    best = {
-      project: p.name,
-      result: BAD.has(String(r.conclusion)) ? "fail" : "pass",
-      at: r.createdAt,
-      ...(r.runNumber ? { runNumber: r.runNumber } : {}),
-      url: r.url,
-      headSha: r.headSha,
-      failedSteps: r.failedSteps,
-    };
+    const state = row?.value as ProjectState | undefined;
+    const r = state?.latestDailyInstall;
+    if (r) {
+      if (best && Date.parse(best.at) >= Date.parse(r.createdAt)) continue;
+      best = {
+        project: p.name,
+        result: BAD.has(String(r.conclusion)) ? "fail" : "pass",
+        at: r.createdAt,
+        ...(r.runNumber ? { runNumber: r.runNumber } : {}),
+        url: r.url,
+        headSha: r.headSha,
+        failedSteps: r.failedSteps,
+      };
+    } else if (state?.dailyInstallSeenAt) {
+      if (!seen || Date.parse(state.dailyInstallSeenAt) < Date.parse(seen.at)) seen = { project: p.name, at: state.dailyInstallSeenAt };
+    }
   }
-  return best;
+  return { result: best, ...(seen ? { seen } : {}) };
+}
+
+/** The newest daily install test run Boss Man has read on main for this company, across its projects, or null if none yet (BOS-4139). */
+export async function latestDailyInstall(db: Db, companyId: string): Promise<DailyInstallResult | null> {
+  return (await readDailyInstallWatch(db, companyId)).result;
+}
+
+/** The stored newest result and, when there is none, when the workflow was first seen (BOS-4225). */
+export async function dailyInstallWatch(db: Db, companyId: string): Promise<DailyInstallWatch> {
+  return readDailyInstallWatch(db, companyId);
 }
 
 /** The newest failed Publish images run on main for this company (or one project), or null if green/unknown (BOS-4159). */
@@ -933,7 +957,7 @@ export function mainCiService(
 
   async function watchProject(p: { id: string; companyId: string; name: string; repoUrl: string | null; gitHost: string | null; gitApiBase: string | null; defaultBranch: string }) {
     const prev: ProjectState = (await readState(p.id)) ?? { status: { state: "green" as const, detail: "", at: "" }, open: {} };
-    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.commentMark !== undefined ? { commentMark: prev.commentMark } : {}), ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}), ...(prev.latestPublish ? { latestPublish: prev.latestPublish } : {}), ...(prev.latestDailyInstall ? { latestDailyInstall: prev.latestDailyInstall } : {}), ...(prev.cancelledReleaseTicketId ? { cancelledReleaseTicketId: prev.cancelledReleaseTicketId } : {}) };
+    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.commentMark !== undefined ? { commentMark: prev.commentMark } : {}), ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}), ...(prev.latestPublish ? { latestPublish: prev.latestPublish } : {}), ...(prev.latestDailyInstall ? { latestDailyInstall: prev.latestDailyInstall } : {}), ...(prev.dailyInstallSeenAt ? { dailyInstallSeenAt: prev.dailyInstallSeenAt } : {}), ...(prev.cancelledReleaseTicketId ? { cancelledReleaseTicketId: prev.cancelledReleaseTicketId } : {}) };
     const stamp = now().toISOString();
     const setStatus = (s: MainCiStatus) => (state.status = { ...s, at: stamp });
     const addr = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
@@ -996,6 +1020,8 @@ export function mainCiService(
       setStatus({ state: "no_ci", detail: "No CI runs on main were found." });
       return writeState(p.id, state);
     }
+    // BOS-4225: remember when the Daily install test workflow was first seen, even if its runs never reached the install step.
+    if (!state.dailyInstallSeenAt && runs.some((r) => r.name === DAILY_INSTALL_WORKFLOW)) state.dailyInstallSeenAt = stamp;
     if (oldSeen.length) {
       // What the old mark had judged: each workflow's marked run and every run of it listed below.
       for (const s of oldSeen) for (const r of runs) if (r.name === s.workflow && r.id <= s.id && r.status === "completed") judged[r.id] = r.attempt;

@@ -132,7 +132,7 @@ import { mergeQueueService, runningCheckJobs, endedMergePlaces } from "./service
 import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
-import { latestDailyInstall, mainCiService } from "./services/main-ci.js";
+import { dailyInstallWatch, latestDailyInstall, mainCiService } from "./services/main-ci.js";
 import { githubWriteLimiter, projectCapReader, type GithubWriteLimiter } from "./services/github-write-limiter.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
 import { releaseResultWatchService } from "./services/release-result-watch.js";
@@ -1510,6 +1510,8 @@ export async function buildApp(opts: AppOptions) {
     freeSlots: (companyId) => scheduler.freeSlots(companyId),
     slotsBusy: (companyId, infinite) => scheduler.liveSlotsBusy(companyId, infinite),
     wake: (agentId, input) => scheduler.notify(agentId, input),
+    // BOS-4225: the daily install test's stored newest result and first-seen time (dailyInstallWatch), for the daily-install-stale fault.
+    dailyInstallWatch: (companyId) => dailyInstallWatch(db, companyId),
     log: (m) => app.log.warn(m),
     now: opts.now,
   });
