@@ -1814,7 +1814,7 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
             <>
               <h3 style={{ fontSize: 16, fontWeight: 600, margin: "8px 0 0" }}>Checks and chasers on tickets, last 14 days</h3>
               <p className="muted" style={{ fontSize: 14, margin: 0 }}>
-                These runs belong to a ticket, so they are not in the total above. They are listed because they are checks too. They can&apos;t be turned down here yet.
+                These runs belong to a ticket, so they are not in the total above. A check looks again at work or a card. Chaser: {ownerTerm("chaser")?.meaning} They can&apos;t be turned down here yet.
               </p>
               <KindTable id="work-kinds-checks" v={view(w.checksOnTickets, sel)} base={base} firstHead="Started by" totalLabel="Checks on tickets" showNotItemised={false} />
             </>
