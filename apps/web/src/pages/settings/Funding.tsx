@@ -47,7 +47,7 @@ export function FundingKeyField({
   const what =
     provider === "ollama" ? "Ollama's own balance and usage" : provider === "openrouter" ? "OpenRouter's own usage" : "Synthetic's own quota";
   return (
-    <div className="field">
+    <div className="field funding-key-field">
       <label htmlFor="fs-provider-key">
         {provider === "ollama" ? "Ollama account key" : provider === "openrouter" ? "OpenRouter account key" : "Synthetic account key"}
       </label>

@@ -11,15 +11,16 @@ import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHori
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessProviders, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
-import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, usesGithubCi } from "@boss-man/shared";
+import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
+import { fittingSubscriptionForCompany, usableFundingSources } from "./services/company-funding.js";
 import { planShareAccuracy } from "./services/plan-share.js";
 import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
-import { AGENT_APPROVALS, AgentError, agentsService } from "./services/agents.js";
+import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, linkUnpaidDefaultAgents } from "./services/agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
 import { modelProbeService } from "./services/model-probe.js";
@@ -85,7 +86,6 @@ import { isMainRerun } from "./services/main-rerun.js";
 import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
-import { recheckDeadlines } from "./services/stale-requests.js";
 import { closeInvalidCards } from "./services/card-validity.js";
 import { WatchdogError, watchdogService } from "./services/watchdog.js";
 import { alertLadder, GOT_IT } from "./services/alert-ladder.js";
@@ -95,12 +95,12 @@ import { acceptanceCriteriaSchema, isTaskSize, SIZE_SCALE } from "@boss-man/shar
 import { deploysService } from "./services/deploys.js";
 import { runsService } from "./services/runs.js";
 import { recoveryService } from "./services/recovery.js";
-import { holdView } from "./services/review-holds.js";
+import { holdView, openMergeFixRefs } from "./services/review-holds.js";
 import type { HoldStamp } from "./services/overlap-hold.js";
 import { cleanVerdictOf, oneAtATime, returnHeldToReview, type CleanVerdict } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
-import { ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
+import { activeDeferredFor, ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
 import { preflightContext } from "./services/ci-preflight-context.js";
 import { checkPolicy as checkPolicyIn, effectivePolicy } from "./services/review-policy.js";
 import { listReviews } from "./services/review-kinds.js";
@@ -135,6 +135,7 @@ import { checkHoldService } from "./services/check-hold.js";
 import { latestDailyInstall, mainCiService } from "./services/main-ci.js";
 import { githubWriteLimiter, projectCapReader, type GithubWriteLimiter } from "./services/github-write-limiter.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
+import { releaseResultWatchService } from "./services/release-result-watch.js";
 import { secretScanService } from "./services/secret-scan.js";
 import { CEO_EVERY_MS, PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
 import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus, stallStanding } from "./services/merge-stall.js";
@@ -469,7 +470,7 @@ export async function buildApp(opts: AppOptions) {
   let checkWake: ((agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>) | undefined;
   let checkHold: ReturnType<typeof checkHoldService> | undefined;
   // BOS-2284: set where the GitHub-CI pre-flight is built (below); the check that ended starts or drops the run that waited for it.
-  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState>; isRunning: (ticketId: string) => boolean } | undefined;
+  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState>; retryDeferred: () => Promise<{ started: number }>; isRunning: (ticketId: string) => boolean } | undefined;
   // BOS-1093: a set private-details list that can't be read says so once, in the log and to the owner, and the scan runs its secret rules only.
   const scanListWarning: ScanListWarning = {
     log: (m) => app.log.warn(m),
@@ -1268,13 +1269,13 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2653: it also reads when that row was saved, the real time the 30-minute grace is measured from.
     wakeStatus: async (wakeId) => ((await db.select({ status: wakes.status, createdAt: wakes.createdAt }).from(wakes).where(eq(wakes.id, wakeId)))[0] ?? null),
     now: opts.now,
-    // BOS-2627, BOS-2633: tellOnce logs a wake that doesn't start (BOS-2160: into the error buffer, which raises an owner card if it keeps failing) and never counts it as delivered.
+    // BOS-2627, BOS-2633: tellOnce logs a wake that doesn't start (BOS-2160: into the error buffer, which raises an alert if it keeps failing) and never counts it as delivered.
     log: (message) => app.log.error(message),
   });
   const sweeps = sweepService(db, {
     // BOS-4470: the trial merge that decides a same-files hold (no-reviewer cards) and the go-live re-test of today's holds.
     trialRunners: runners,
-    // BOS-2160: a background step that throws is logged (the error buffer reads app.log.error) and, if it keeps failing, raises one owner card.
+    // BOS-2160: a background step that throws is logged (the error buffer reads app.log.error) and, if it keeps failing, raises one alert (sweep-step-guard.ts).
     log: (message) => app.log.error(message),
     // BOS-2555: the owner's feed flag when a card answer's result never reached them.
     notify: (n) => notes.notify(n),
@@ -1295,6 +1296,7 @@ export async function buildApp(opts: AppOptions) {
     },
     checkHold: async () => {
       await checkHold?.sweepProgress().catch(() => undefined); // BOS-2114
+      await ciPreflightLate?.retryDeferred().catch(() => undefined); // BOS-4231: GitHub's run held for a refused push or an open merge-check fix
       return checkHold?.sweep();
     },
     priorityWatch: () => priorityWatch.run(),
@@ -1321,11 +1323,8 @@ export async function buildApp(opts: AppOptions) {
     },
     clearAlerts: async () => {
       let closed = await clearing.check();
-      // BOS-1193: the validity table runs over every open agent card (a dead one closes by itself, which also
-      // clears the leftovers older flagging left behind). BOS-3682: no card is flagged for a re-check any more, and
-      // one still in a re-check from before goes back on the owner's list at its deadline, with no wake.
+      // BOS-1193: the validity table runs over every open agent card: a dead one closes by itself.
       closed += await closeInvalidCards(db, { release: (ticketId) => decisionsSvc.release(ticketId), now: opts.now, notify: (n) => notes.notify(n) }).catch((err) => { app.log.error({ err }, "closing dead cards failed"); return 0; });
-      await recheckDeadlines(db, { now: opts.now?.() }).catch((err) => app.log.error({ err }, "returning cards left in a re-check failed"));
       return closed;
     },
     // A feature the roadmap commits to but nothing is working on (BOS-595): the sweep raises one CEO
@@ -1401,7 +1400,7 @@ export async function buildApp(opts: AppOptions) {
   const work = workService(db, {
     // A blocked ticket wakes its assignee when it is freed, not when it is assigned.
     onAssigned: async (t) => (t.systemState === "blocked" ? null : scheduler.notify(t.assigneeAgentId!, { ticketId: t.id, reason: "assigned" })),
-    onDone: (t) => Promise.all([scheduler.onTicketDone(t.id), decisionsSvc.withdrawMergeCardsForTicket(t.id)]),
+    onDone: (t, o) => Promise.all([scheduler.onTicketDone(t.id, undefined, o), decisionsSvc.withdrawMergeCardsForTicket(t.id)]),
     // Back in review on code its last round already passed: that round stands, no new one (BOS-1173).
     onReview: async (t) => {
       // BOS-2179: the overlap warning records the branch's files on every move to review; advisory, not awaited.
@@ -1649,13 +1648,16 @@ export async function buildApp(opts: AppOptions) {
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
     gitCiToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_CI_TOKEN,
     notes,
-    onMerged: async (ticketId) => {
-      // BOS-3211: a merge that changed CHANGELOG.md may be the docs-check record: read main now, not at the next 2-minute pass,
-      // so a workflow-file merge right behind it is already held.
+    // BOS-3211: a merge that changed CHANGELOG.md may be the docs-check record: read main now, before the ticket moves on
+    // and its held tickets are released, so a workflow-file merge right behind it is already held.
+    releaseWindow: async (ticketId) => {
       const [m] = await db.select({ projectId: tickets.projectId, files: tickets.diffFiles }).from(tickets).where(eq(tickets.id, ticketId)).catch(() => []);
       if (m && (!m.files.length || m.files.includes(CHANGELOG_PATH))) await releaseWindow.run(m.projectId).catch(() => undefined);
-      return scheduler.onTicketMerged(ticketId);
     },
+    // BOS-4612: the quick one-off merge steps (clash clear, until-done wake) run before any held ticket is released.
+    onMerged: async (ticketId) => scheduler.onTicketMerged(ticketId, undefined, { deferReleases: true }),
+    // BOS-4612: the releases run last, each guarded, so a failed release never fails the landing.
+    releaseAfterMerge: (ticketId, causedByRunId) => scheduler.releaseDependents(ticketId, causedByRunId),
     scanList: () => privateDetails.forRunner(),
     scanListWarning,
     isLeader: () => leader.isLeader(),
@@ -1693,6 +1695,15 @@ export async function buildApp(opts: AppOptions) {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
     onClosed: () => review.releaseHolds(),
+    now: opts.now,
+    log: (m) => app.log.warn(m),
+  });
+  // BOS-4228: a release's install-result.json appearing on the public releases list wakes the Release Manager once, so the website is republished within the hour with no deploy near it.
+  const releaseResultWatch = releaseResultWatchService(db, {
+    gitHosts,
+    gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
+    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    notify: (agentId, input) => scheduler.notify(agentId, input),
     now: opts.now,
     log: (m) => app.log.warn(m),
   });
@@ -1994,6 +2005,15 @@ export async function buildApp(opts: AppOptions) {
     settleHold: async (ticketId) => (await checkHold?.settle(ticketId)) ?? "none",
     // BOS-3118: an approval that came while the run went was held; the run's end starts that merge.
     releaseHolds: (ticketId) => review.releaseHolds(ticketId),
+    // BOS-4231: no GitHub run while a merge-check fix is open; the run starts by itself once it is merged and live.
+    fixes: (ticketId) => openMergeFixRefs(db, ticketId),
+    // BOS-4231: a refused push still holding a ticket after two hours wakes the CEO once, with the host's own words.
+    wakeCeo: async (t, note) => {
+      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))).limit(1);
+      if (!ceo) return false;
+      await scheduler.notify(ceo.id, { reason: "decision", ticketId: t.id, priority: 3, note });
+      return true;
+    },
     // BOS-4243: the context (and the project's GitHub CI setting it reads first) lives in ci-preflight-context.ts, where a test drives it.
     // BOS-4245: it also counts each push and branch delete per hour and per token name.
     // BOS-4319: and waits while GitHub's rate-limit refusal for the repository is active.
@@ -2055,7 +2075,7 @@ export async function buildApp(opts: AppOptions) {
   ciSweepEvery.unref();
   app.addHook("onClose", async () => { clearTimeout(ciSweepFirst); clearInterval(ciSweepEvery); });
   // BOS-2627: the roadmap tool lists each milestone's status and CEO plan as the page shows them, so it gets the roadmap's own service.
-  await mcpRoutes(app, db, { decisions: decisionsSvc, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, review, notes, chapters, work, planning: planningService(db, { release: (ticketId) => decisionsSvc.release(ticketId) }), feedback, ticketChat, wiki, skills: skillsSvc, skillProposals, agents: agentsSvc, pa, images, watchdog, alerts, retro, serverStatus, hostFacts, deviceProfiles, addons: addonFacts, selfDeployCards: () => selfDeploy.cardFacts(), afterHoldRelease: (h) => selfDeploy.afterHoldRelease(h), checkRequests, githubWatch, ownerAnswerEmbedder: (companyId) => semantic.ownerAnswerEmbedder(companyId), ticketEmbedder: (companyId) => semantic.ticketEmbedder(companyId), gitTokenProbe }, { onTicketDone: (ticketId, runId) => Promise.all([scheduler.onTicketDone(ticketId, runId), decisionsSvc.withdrawMergeCardsForTicket(ticketId)]), onTicketReview: async (ticketId, agentId, runId) => ((await review.keptRound(ticketId).catch(() => false)) ? undefined : scheduler.onTicketReview(ticketId, agentId, runId)), nudge: (i) => scheduler.nudge(i), wake: (agentId, i) => scheduler.notify(agentId, i), onRunTicket: (ticketId, runId) => work.attachRun(ticketId, runId) });
+  await mcpRoutes(app, db, { decisions: decisionsSvc, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, review, notes, chapters, work, planning: planningService(db, { release: (ticketId) => decisionsSvc.release(ticketId) }), feedback, ticketChat, wiki, skills: skillsSvc, skillProposals, agents: agentsSvc, pa, images, watchdog, alerts, retro, serverStatus, funding, now: opts.now, hostFacts, deviceProfiles, addons: addonFacts, selfDeployCards: () => selfDeploy.cardFacts(), afterHoldRelease: (h) => selfDeploy.afterHoldRelease(h), checkRequests, githubWatch, ownerAnswerEmbedder: (companyId) => semantic.ownerAnswerEmbedder(companyId), ticketEmbedder: (companyId) => semantic.ticketEmbedder(companyId), gitTokenProbe }, { onTicketDone: (ticketId, runId) => Promise.all([scheduler.onTicketDone(ticketId, runId), decisionsSvc.withdrawMergeCardsForTicket(ticketId)]), onTicketReview: async (ticketId, agentId, runId) => ((await review.keptRound(ticketId).catch(() => false)) ? undefined : scheduler.onTicketReview(ticketId, agentId, runId)), nudge: (i) => scheduler.nudge(i), wake: (agentId, i) => scheduler.notify(agentId, i), onRunTicket: (ticketId, runId) => work.attachRun(ticketId, runId) });
   // The feedback portal's public API, on this listener too, so the owner can try it here.
   await portalRoutes(app, { feedback, secureCookies: opts.secureCookies ?? true, limits: opts.portalLimits, now: opts.now ? () => opts.now!().getTime() : undefined, mailer, portalUrl: opts.portalUrl });
 
@@ -2314,15 +2334,20 @@ export async function buildApp(opts: AppOptions) {
         // BOS-3666: a new company starts with a run time limit, so its first runaway run has a stop. The owner can
         // change or clear it on the setup step or in Settings; existing companies keep whatever they had (null = none).
         const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name), maxRunMinutes: DEFAULT_MAX_RUN_MINUTES, ...(body.purpose && purposePicked ? { purpose: body.purpose, purposeToggles: purposePicked.purposeToggles } : {}) }).returning();
+        const fundingRows = await tx.select().from(fundingSources);
+        // BOS-3586 review: only an account this company can use is linked, never another company's.
+        const usable = await usableFundingSources(tx, company!.id, fundingRows);
         // BOS-4646: with only one funding source the CEO starts on it, but only if its provider can run the CEO's harness.
-        const sources = await tx.select({ id: fundingSources.id, provider: fundingSources.provider }).from(fundingSources);
-        const singleSourceId = sources.length === 1 && harnessProviders(body.ceo.agentKind).includes(sources[0]!.provider) ? sources[0]!.id : null;
+        const singleSourceId = usable.length === 1 && harnessProviders(body.ceo.agentKind).includes(usable[0]!.provider) ? usable[0]!.id : null;
         const [ceo] = await tx
           .insert(agents)
           .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, fundingSourceId: singleSourceId, instructions: CEO_TEMPLATE.instructions })
           .returning();
-        // The wiki maintainer starts paused: the owner gives it a model and starts it (R73).
-        await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: "claude", paused: true, duty: "wiki" });
+        // The wiki maintainer starts paused: the owner gives it a model and starts it (R73). It has no model (a blank
+        // model is the harness's default), so link it now to a plan that can run it, when one is already connected
+        // (BOS-3586 Criterion 4). Without one it stays unpaid until the owner connects a plan, which links it then.
+        const wikiFunding = (await fittingSubscriptionForCompany(tx, company!.id, WIKI_MAINTAINER_HARNESS, "", fundingRows))?.id ?? null;
+        await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: WIKI_MAINTAINER_HARNESS, paused: true, duty: "wiki", fundingSourceId: wikiFunding });
         return { company: company!, ceo: ceo! };
       });
       // BOS-3864: a purpose given on create leaves the same activity record as one picked later.
@@ -2515,7 +2540,7 @@ export async function buildApp(opts: AppOptions) {
         throw err;
       }
     });
-    settingsLimitsRoutes(owner, { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers: checkWorkersSvc, dockerDf: () => hostFacts.dockerDf(), backupsReport: () => hostFacts.backupsReport(), githubWrites, now: opts.now, screenSpeed: () => ownerTiming.summary().lastDay });
+    settingsLimitsRoutes(owner, { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers: checkWorkersSvc, dockerDf: () => hostFacts.dockerDf(), containers: () => hostFacts.containers(), imageInstall: () => process.env.BOSSMAN_IMAGE_INSTALL === "1", backupsReport: () => hostFacts.backupsReport(), githubWrites, now: opts.now, screenSpeed: () => ownerTiming.summary().lastDay });
 
     // BOS-419: Settings → This host. The facts the host reported (with source and any conflict) and the ones only the owner can give.
     owner.get("/api/host-facts", async () => {
@@ -2714,14 +2739,23 @@ export async function buildApp(opts: AppOptions) {
         quotaOverage: b.quotaOverage ?? defaultQuotaOverage(b.kind, b.provider) ?? "pause",
         quotaDisabledWindows: b.quotaDisabledWindows ?? [],
       };
-      if (b.provider !== "google") return reply.code(201).send(await funding.create(input));
+      if (b.provider !== "google") {
+        const row = await funding.create(input);
+        // BOS-3586: a plan connected after a company exists links its unpaid default-model agents (the built-in Wiki
+        // Maintainer) straight away, without waiting for a restart. Only a subscription is linked; a key never is.
+        if (row.kind === "subscription") await linkUnpaidDefaultAgents(db, undefined, (m) => app.log.info(m));
+        return reply.code(201).send(row);
+      }
       // Two saves at once: saveGoogle re-checks under one lock, so the second is refused here, not saved.
       const saved = await funding.saveGoogle({ create: input });
       if ("other" in saved) return reply.code(409).send({ error: "already_exists", message: googleTaken(saved.other) });
+      if (saved.row.kind === "subscription") await linkUnpaidDefaultAgents(db, undefined, (m) => app.log.info(m));
       return reply.code(201).send(saved.row);
     });
 
     owner.get("/api/funding-sources", async () => funding.list());
+    // BOS-3586 review: the funding sources a company can actually use, for the Agents page's Paid from forms.
+    owner.get("/api/companies/:id/funding-sources", async (req) => usableFundingSources(db, IdParam.parse(req.params).id, await funding.list()));
 
     /**
      * BOS-3609: a read-only view of the run-source repair, so the owner and Data & Analytics can read which runs were
@@ -3055,7 +3089,7 @@ export async function buildApp(opts: AppOptions) {
       const liveNote = row.t.systemState !== "done" && row.t.goLiveWait ? goLiveNote(row.t.goLiveWait as GoLiveWait, await openUpdateCards(db, row.t.companyId)) : null;
       const workingHoursNote = needsAgent || row.t.systemState === "backlog" ? ((await workingHoursNotes(db, [{ id: row.t.id, assigneeAgentId: row.t.assigneeAgentId }], opts.now?.() ?? new Date())).get(row.t.id) ?? null) : null;
       // BOS-3953: the CEO's plan is shown read against the live cards and tickets it names ("Out of date: card … closed …").
-      return { ...row.t, ceoPlan: await planShown(db, row.t.companyId, row.t.ceoPlan), workingHoursNote, goLiveNote: liveNote, ref: ticketRef(row.prefix, row.t.number), project: row.project, repoUrl: row.repoUrl, defaultBranch: row.defaultBranch, landing: row.landing, verifyCommand: row.verifyCommand, ownerSignoff: ruleFor(await effectivePolicy(db, row.t), row.t.risk).ownerSignoff, assignee: row.assignee, quotaHeldUntil: held?.until?.toISOString() ?? null, quotaHeldReason: held?.reason ?? null, quotaHeldAgent: heldByAgent, quotaHeldSource: heldSource, quotaHeldOther: heldOther, signoffWaiting: signoff, signoff: signoffNow === "none" ? null : signoffNow, hold: row.t.systemState === "review" ? await holdView(db, id) : null, branchOverlaps: await branchOverlapView(db, row.t).catch(() => []) };
+      return { ...row.t, ceoPlan: await planShown(db, row.t.companyId, row.t.ceoPlan), workingHoursNote, goLiveNote: liveNote, ref: ticketRef(row.prefix, row.t.number), project: row.project, repoUrl: row.repoUrl, defaultBranch: row.defaultBranch, landing: row.landing, verifyCommand: row.verifyCommand, ownerSignoff: ruleFor(await effectivePolicy(db, row.t), row.t.risk).ownerSignoff, assignee: row.assignee, quotaHeldUntil: held?.until?.toISOString() ?? null, quotaHeldReason: held?.reason ?? null, quotaHeldAgent: heldByAgent, quotaHeldSource: heldSource, quotaHeldOther: heldOther, signoffWaiting: signoff, signoff: signoffNow === "none" ? null : signoffNow, hold: row.t.systemState === "review" ? await holdView(db, id) : null, checkDeferred: row.t.systemState === "review" && row.t.checkHoldAt ? ((await activeDeferredFor(db, [id])).get(id) ?? null) : null, branchOverlaps: await branchOverlapView(db, row.t).catch(() => []) };
     });
 
     // Images attached to a ticket (screenshots), oldest first; the bytes are served one at a time.
@@ -3864,5 +3898,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

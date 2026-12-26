@@ -13,6 +13,7 @@ import type { OwnerRoutesLastDay } from "./owner-route-timing.js";
 import { SCRATCH_TICKET_CEILING_BYTES } from "@boss-man/shared";
 import { DEFAULT_GITHUB_WRITES_PER_HOUR, readGithubWriteHealth, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
 import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
+import type { ContainerPart } from "./host-facts.js";
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05, backupsMaxBytes: 35 * 1024 ** 3, backupsGrowthWarn: 0.2 };
 const DAY_MS = 86_400_000;
@@ -82,6 +83,20 @@ function backupsLimit(bk: BackupsReport | null): number | null {
 /** One Docker category with its today and 7-day-ago size, for the panel and the warning. */
 export type DockerCategory = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null };
 
+/** BOS-4108: one container's reading for the Server health memory-by-part list. `part` is set by the host facts from
+ * this install's own project/stack labels, so another project's containers stay "other". A null memoryBytes is a
+ * container whose memory Docker could not read, never 0. */
+export type ContainerReading = { name: string; memoryBytes: number | null; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null; part: ContainerPart };
+/** BOS-4108: memory in use by part (server, database, each runner, other containers) with the total, and the containers
+ * whose log has data but no size limit (they can grow until the disk is full). `missingMemory` names containers whose
+ * memory was not read; the total leaves them out and is partial (or null when none could be read). */
+export type MemoryByPart = {
+  totalBytes: number | null;
+  parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[];
+  noLogLimit: string[];
+  missingMemory: string[];
+};
+
 export type DataHealth = {
   disk: { freeBytes: number; totalBytes: number; freePercent: number; reservedBytes: number } | null;
   database: { bytes: number | null; dayAgoBytes: number | null; weekAgoBytes: number | null; growthPercent7d: number | null };
@@ -98,6 +113,12 @@ export type DataHealth = {
   breakdown: DiskBreakdown | null;
   /** BOS-3455: the database's biggest tables today, so a growing database says what grew. Empty when they could not be read. */
   biggestTables: { name: string; bytes: number; /** BOS-3476: its size 7 days ago; null when no week-old reading names it. */ weekAgoBytes: number | null }[];
+  /** BOS-4108: memory in use by container part with the total, and the containers whose log has no size limit. Null when
+   * the host reported no per-container readings (an older reporter, or Docker absent). */
+  memory: MemoryByPart | null;
+  /** BOS-4108: why `memory` is null: an image install has no host report yet, or the host deployer has not reported
+   * the per-container readings. Null when memory was measured. */
+  memoryMissing: "image-install" | "host-report" | null;
   /** BOS-4051: tickets whose kept scratch is over the per-ticket ceiling, biggest first, with their titles, so the Server health
    * runner-folder list names them. Empty when every ticket is under the ceiling or nothing was measured. */
   scratch: { ticketId: string; title: string; bytes: number }[];
@@ -137,6 +158,11 @@ export function dataHealthService(
     runnerFolders?: () => Promise<RunnerFolders[]>;
     /** BOS-3455: what the daily database backups take together, from the backup service's status row (null when it has none). Default: the settings table. */
     backupsBytes?: () => Promise<number | null>;
+    /** BOS-4108: each container's memory in use, memory limit, log size and log limit, as the host last reported them
+     * (empty when none). Null when no per-container reading was reported. */
+    containers?: () => Promise<ContainerReading[] | null>;
+    /** BOS-4108: true on an install from ready-made images (BOSSMAN_IMAGE_INSTALL=1), which has no host report yet. */
+    imageInstall?: () => boolean;
     /** BOS-3623: each owner screen's typical and slowest load over the last day (owner-route-timing.ts). Absent: not shown. */
     screenSpeed?: () => OwnerRoutesLastDay;
     /** BOS-4053: all database backup folder sizes as the host last reported them (null when none was reported). */
@@ -211,6 +237,52 @@ export function dataHealthService(
     } catch {
       return [];
     }
+  }
+
+  /** BOS-4108: the containers' memory grouped into the parts the owner knows (server, database, each runner, other), the
+   * total, and the containers whose log has no size limit. Null when nothing per container was reported. */
+  function memoryByPart(readings: ContainerReading[] | null): MemoryByPart | null {
+    if (!readings || !readings.length) return null;
+    // The part comes from the host report's labels for this install's own project, stack and install label, so another
+    // project's containers (Penpot, staging, an unrelated app) land in "Other" rather than being counted as ours.
+    const partOf = (name: string, kind: ContainerPart): { key: string; label: string; kind: MemoryByPart["parts"][number]["kind"] } => {
+      if (kind === "runner") return { key: `runner:${name}`, label: `Runner ${name}`, kind: "runner" };
+      if (kind === "database") return { key: "db", label: "Database", kind: "database" };
+      if (kind === "server") return { key: "server", label: "Server", kind: "server" };
+      return { key: "other", label: "Other containers", kind: "other" };
+    };
+    const parts = new Map<string, MemoryByPart["parts"][number]>();
+    const unlimited = new Set<string>();
+    let totalBytes = 0;
+    let known = 0;
+    const noLogLimit: string[] = [];
+    const missingMemory: string[] = [];
+    for (const c of readings) {
+      const p = partOf(c.name, c.part);
+      if (c.memoryBytes === null) {
+        // Docker could not read this container's memory: leave it out of the total (never add 0) and say it was not read.
+        missingMemory.push(c.name);
+        const cur = parts.get(p.key);
+        if (cur) {
+          unlimited.add(p.key);
+          cur.memoryLimitBytes = null;
+        }
+      } else {
+        const cur = parts.get(p.key) ?? { key: p.key, label: p.label, kind: p.kind, memoryBytes: 0, memoryLimitBytes: null };
+        cur.memoryBytes += c.memoryBytes;
+        // A limit is only summed when every container in the part has one; one without a limit means the part has none,
+        // whichever order the containers are read in.
+        if (c.memoryLimitBytes === null) {
+          unlimited.add(p.key);
+          cur.memoryLimitBytes = null;
+        } else if (!unlimited.has(p.key)) cur.memoryLimitBytes = (cur.memoryLimitBytes ?? 0) + c.memoryLimitBytes;
+        parts.set(p.key, cur);
+        totalBytes += c.memoryBytes;
+        known++;
+      }
+      if (c.logBytes !== null && c.logLimitBytes === null) noLogLimit.push(c.name);
+    }
+    return { totalBytes: known ? totalBytes : null, parts: [...parts.values()], noLogLimit, missingMemory };
   }
 
   /** BOS-4051: the kept scratch folders the runner last measured over the per-folder ceiling, biggest first, named so the
@@ -485,6 +557,7 @@ export function dataHealthService(
       const tables = await biggestTables();
       const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, bkReport, backupsWeekAgo, weekAgoTables } = await recordAndRead(bytes, d, tables);
       const trend = diskTrend(d, diskWeekAgoUsed);
+      const memory = memoryByPart(deps.containers ? await deps.containers().catch(() => null) : null);
       return {
         diskHistory,
         diskTrend: trend ? { perDayBytes: Math.round(trend.perDayBytes), growthPercent7d: Math.round(trend.growthOfDisk7d * 1000) / 10, daysToFull: trend.daysToFull === null ? null : Math.floor(trend.daysToFull) } : null,
@@ -495,6 +568,8 @@ export function dataHealthService(
         workspaces,
         breakdown,
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
+        memory,
+        memoryMissing: memory ? null : deps.imageInstall?.() ? "image-install" : "host-report",
         scratch: await overCeilingScratch(),
         backups: bkReport ? { ...bkReport, weekAgoBytes: backupsWeekAgo, ceilingBytes: backupsLimit(bkReport) } : null,
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },

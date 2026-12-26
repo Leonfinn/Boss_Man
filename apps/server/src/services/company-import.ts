@@ -10,12 +10,14 @@ import type { Db } from "../db/client.js";
 import { endpointProblem } from "./deploys.js";
 import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
 import { EXPORT_FORMAT } from "./company-export.js";
+import { unchosenGithubCi } from "./github-ci-setting.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
 import { COMPANY_LESSONS_SLUG, MAX_BODY, LESSON_MAX, LESSONS_CAP, companyLessonsWriteProblem, normalizeLesson, slugify } from "./wiki.js";
 import { cleanPath, LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, pointerUrl, skillName, SkillError, skillPointer, type SkillFile, type SkillPointer, type skillsService } from "./skills.js";
 import { sha256 } from "./skill-files.js";
 import { allowsPrivate, gitHostAddress, reachesStack, sendableAddress } from "./launcher.js";
 import { normalizeStandingRules, standingRulesError } from "./standing-rules.js";
+import { fittingSubscriptionForCompany } from "./company-funding.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { applySettings, PackageSettings, screenSettings } from "./company-settings-package.js";
 import { AGENT_NOTES_FILE, applyNotes, notesLine, screenNotes, screenWatchdog } from "./company-way-of-working.js";
@@ -729,10 +731,16 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     if (!c) throw new ImportError(500, "The import could not create the company: the database returned no row for it, so nothing was saved. Try the import again.");
     const companyId = c.id;
 
+    // BOS-3586: when the owner names no account for the import, each imported agent is saved paid from a
+    // subscription that can run it when one is connected, so none starts unpaid. A named account is kept as given;
+    // a pay-as-you-go account is never linked automatically. BOS-3586 review: only an account the imported company
+    // can use is linked (the import grants no secrets, so a source with another company's secret is not usable).
+    const fundingRows = opts.fundingSourceId ? [] : await tx.select().from(fundingSources);
     for (const { a, templateId } of plans) {
+      const fundingSourceId = opts.fundingSourceId ?? (await fittingSubscriptionForCompany(tx, companyId, a.agentKind, a.model ?? "", fundingRows))?.id ?? null;
       const [row] = await tx
         .insert(agents)
-        .values({ companyId, name: a.name, role: a.role, title: a.title ?? null, template: templateId ?? a.template ?? null, duty: a.duty ?? null, agentKind: a.agentKind, model: a.model ?? null, thinking: a.thinking ?? null, instructions: (templateId && templateInstructions(templateId)) || (a.instructions ?? null), fundingSourceId: opts.fundingSourceId ?? null, paused: true, avatarAt: a.avatar ? new Date() : null })
+        .values({ companyId, name: a.name, role: a.role, title: a.title ?? null, template: templateId ?? a.template ?? null, duty: a.duty ?? null, agentKind: a.agentKind, model: a.model ?? null, thinking: a.thinking ?? null, instructions: (templateId && templateInstructions(templateId)) || (a.instructions ?? null), fundingSourceId, paused: true, avatarAt: a.avatar ? new Date() : null })
         .returning();
       agentId.set(a.slug, row!.id);
       if (a.ref) agentRef.set(a.ref, row!.id);
@@ -758,11 +766,12 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       if (holders.length) await tx.insert(agentSkills).values(holders.map((id) => ({ agentId: id, skillId: row!.id })));
     }
 
+    const githubCi = await unchosenGithubCi(tx as unknown as Db, companyId);
     for (const [pi, p] of pkg.projects.entries()) {
       const { slug, columns, reviewPolicy, ...fields } = p;
       const [row] = await tx
         .insert(projects)
-        .values({ companyId, ...fields, allowPrivate: gitTrust[pi] === true, reviewPolicy: reviewPolicy === undefined || reviewPolicy === null ? null : floored(remapPolicy(reviewPolicy, agentRef, marks), { name: fields.name, floor: companyPolicy }) })
+        .values({ companyId, githubCi, ...fields,allowPrivate: gitTrust[pi] === true, reviewPolicy: reviewPolicy === undefined || reviewPolicy === null ? null : floored(remapPolicy(reviewPolicy, agentRef, marks), { name: fields.name, floor: companyPolicy }) })
         .returning();
       projectId.set(slug, row!.id);
       columnsOf.set(row!.id, await tx.insert(workflowColumns).values(columns.map((col, i) => ({ projectId: row!.id, name: col.name, systemState: col.systemState, wipLimit: col.wipLimit ?? null, position: i }))).returning({ id: workflowColumns.id, systemState: workflowColumns.systemState }));

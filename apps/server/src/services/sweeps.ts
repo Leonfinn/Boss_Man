@@ -44,6 +44,7 @@ import { progressSweep } from "./progress.js";
 import { noProgressSweep } from "./no-progress.js";
 import { runTimeLimitSweep } from "./run-time-limit.js";
 import { stepAlone, sweepStepGuard } from "./sweep-step-guard.js";
+import { closeOldReportCards } from "./chat-report-back.js";
 import { spendRateSweep } from "./spend-rate.js";
 import { CHECK_SCRIPT, runRepeatWatch } from "./run-repeat-watch.js";
 import { reconcileSweep } from "./spend-reconcile.js";
@@ -2714,7 +2715,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     run: async (_noProgressRun: (t: Date) => Promise<{ raised: number }> = (t) => noProgress.run(t)): Promise<Pass> => {
       const t = now();
       // BOS-2160: each caught step below goes through `step`, which logs the failure, names it in `failedSteps` and,
-      // after three failing passes in a row, raises one owner card that closes itself after the step's next success.
+      // after three failing passes in a row, raises one alert that closes itself after the step's next success.
       const guard = await sweepStepGuard(db, { log: opts.log, alert: opts.alert, homeCompany: opts.homeCompany });
       const step = guard.step;
       // While the update hold is on nothing can start, so an idle ticket is not forgotten work. A hold that can't be
@@ -2758,6 +2759,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // Cards whose cause has gone close themselves here (DR-016, BOS-470), on any tier: a limit that
       // has reset, an agent that has run cleanly since, a ticket that has finished.
       const closedCards = opts.clearAlerts ? await step("close cards", () => opts.clearAlerts!(), undefined) : undefined;
+      await step("old report cards", () => closeOldReportCards(db, { now: () => t, notify: opts.notify }), 0);
       const urgentIdleResult = held ? { woken: 0 } : await step("urgent idle", () => urgentIdle(t), { woken: 0 });
       // BOS-3263: regular jobs whose next time has come are reopened and their assignee woken; no agent books it.
       // Before the release passes below, so a parked job whose own date has also passed is reopened by its schedule, with its reason.
