@@ -22,7 +22,7 @@ import { openLineFaults } from "./line-faults.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { CI_WAIT_OVER_MIN } from "./stuck-line-rules.js";
 import { goLiveWaitWords } from "@boss-man/shared";
-import { landingEtas, lineClearAt, turnOverdue, usualMergeCheck } from "./landing-turn-eta.js";
+import { landingEtas, lineClearAt, turnOverdue, usualFullMergeCheck } from "./landing-turn-eta.js";
 import { companyReleaseWindows } from "./release-window.js";
 import { ciBudgetWaitWords } from "./github-write-limiter.js";
 
@@ -127,7 +127,7 @@ async function heldBehindFixOf(
   const all = [...new Set([...heldWaits.values()].flatMap((h) => h.ids))];
   if (!all.length) return null;
   const fixes = await db
-    .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, touchesRunner: tickets.touchesRunner, liveMarkedAt: tickets.liveMarkedAt, assignee: tickets.assigneeAgentId })
+    .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, touchesRunner: tickets.touchesRunner, liveMarkedAt: tickets.liveMarkedAt, assignee: tickets.assigneeAgentId, blockedUntil: tickets.blockedUntil })
     .from(tickets)
     .where(and(inArray(tickets.id, all), anyTicket ? undefined : eq(tickets.fixesMergeCheck, true)));
   if (!fixes.length) return null;
@@ -163,6 +163,16 @@ async function heldBehindFixOf(
       // BOS-2609: "being fixed" only while its assignee has a run going on it; otherwise say who is assigned, or nobody.
       stateText = sentBack ? "sent back for changes" : await fixPickupWords(db, f.id, f.assignee);
       if (sentBack) stalled = { reason: "it was sent back from review, so it is not landing yet" };
+    } else if (f.state === "backlog" && f.blockedUntil && f.blockedUntil.getTime() > Date.now()) {
+      stateText = `parked until ${f.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+      stalled = { reason: `it is ${stateText}, so nobody will start it before then` };
+    } else if ((f.state === "ready" || f.state === "backlog") && f.assignee) {
+      // BOS-4386: marking a ticket as the fix moves it to Ready and wakes its assignee, so the banner names who has it and does not
+      // say nobody is working on it; the line goes on being stalled only until that agent's run starts (then the in_progress branch speaks).
+      const [a] = await db.select({ name: agents.name, paused: agents.paused }).from(agents).where(eq(agents.id, f.assignee));
+      const name = a?.name ?? "its assignee";
+      stateText = `assigned to ${name}, ${a?.paused ? "who is paused" : "not started yet"}`;
+      stalled = { reason: a?.paused ? `${name} has it but is paused, so nobody will start it` : `${name} has it but has not started a run on it yet` };
     } else {
       stateText = f.state === "blocked" ? "blocked" : f.state === "ready" || f.state === "backlog" ? "not started" : f.state;
       stalled = { reason: `it is ${stateText}, so nobody is working on it` };
@@ -883,7 +893,7 @@ export function mergeQueueService(
       // BOS-4671: each machine's own usual full check; a slow machine is not late by a faster one's times.
       const typical = new Map<string | null, number | null>(); // not state: local to this call
       for (const { workerId } of checkJobOf.values()) {
-        if (!typical.has(workerId)) typical.set(workerId, (await usualMergeCheck(db, companyId, t, { workerId }).catch(() => null))?.ms ?? null);
+        if (!typical.has(workerId)) typical.set(workerId, (await usualFullMergeCheck(db, companyId, t, { workerId }).catch(() => null))?.ms ?? null);
       }
       // Nothing could be heard while this server was not up, so no silence or empty slot is counted from before then.
       const upSince = listeningSince.getTime() <= t.getTime() ? listeningSince.getTime() : null;
@@ -1088,7 +1098,8 @@ export function mergeQueueService(
         // BOS-3211: the release window holds a workflow-file change (Boss Man's own hold, or none placed yet).
         const window = holds.find((h): h is Extract<typeof h, { kind: "release_window" }> => h.kind === "release_window");
         if (window && (!hold || (hold.system && !waitIds.length))) {
-          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${window.label}`, stuck: false, next: "It changes workflow files, so it merges by itself when the release window closes. Nobody needs to review it again.", actor: "system", decisionId: null });
+          const what = window.because === "docs_record" ? 'the "Docs checked up to" line in CHANGELOG.md' : "workflow files";
+          waiting.push({ ...base, state: "held", label: `approved, held by Boss Man: ${window.label}`, stuck: false, next: `It changes ${what}, so it merges by itself when the release window closes. Nobody needs to review it again.`, actor: "system", decisionId: null });
           continue;
         }
         if (hold) {

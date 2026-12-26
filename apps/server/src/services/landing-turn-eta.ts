@@ -47,14 +47,37 @@ export async function usualCiWait(db: Db, companyId: string, now: Date): Promise
 
 /**
  * The usual length of a passed merge check: the median of recent passed merge jobs' run time; null with too few.
- * BOS-4671: with `fullOn`, only checks that really ran in full on that machine (workerId null is the company runner).
+ * Counts every passed merge job, quick-only ones included, because the merge line's estimate is mostly quick checks.
  */
-export async function usualMergeCheck(db: Db, companyId: string, now: Date, fullOn?: { workerId: string | null }): Promise<{ ms: number; samples: number } | null> {
-  const machine = fullOn && (fullOn.workerId ? eq(checkJobs.workerId, fullOn.workerId) : isNull(checkJobs.workerId));
+export async function usualMergeCheck(db: Db, companyId: string, now: Date): Promise<{ ms: number; samples: number } | null> {
+  return passedMergeCheckTime(db, companyId, now, false);
+}
+
+/**
+ * BOS-4499: the usual length of a really-full passed merge check: the median over jobs with ranFull true only; null
+ * with too few. Every merge job is recorded with scope "full", so quick-only passes would otherwise drag the median down
+ * to the quick-check time and a slow full check would look late.
+ * BOS-4671: with `on`, only the checks that ran on that machine (workerId null is the company runner).
+ */
+export async function usualFullMergeCheck(db: Db, companyId: string, now: Date, on?: { workerId: string | null }): Promise<{ ms: number; samples: number } | null> {
+  return passedMergeCheckTime(db, companyId, now, true, on);
+}
+
+async function passedMergeCheckTime(db: Db, companyId: string, now: Date, fullOnly: boolean, on?: { workerId: string | null }): Promise<{ ms: number; samples: number } | null> {
+  const machine = on && (on.workerId ? eq(checkJobs.workerId, on.workerId) : isNull(checkJobs.workerId));
   const rows = await db
     .select({ started: checkJobs.startedAt, ended: checkJobs.endedAt })
     .from(checkJobs)
-    .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS)), fullOn ? eq(checkJobs.ranFull, true) : undefined, machine))
+    .where(
+      and(
+        eq(checkJobs.companyId, companyId),
+        eq(checkJobs.kind, "merge"),
+        eq(checkJobs.state, "passed"),
+        ...(fullOnly ? [eq(checkJobs.ranFull, true)] : []),
+        gte(checkJobs.endedAt, new Date(now.getTime() - CI_WAIT_WINDOW_MS)),
+        machine,
+      ),
+    )
     .orderBy(desc(checkJobs.endedAt))
     .limit(CI_WAIT_SAMPLES);
   const runs = rows.flatMap((r) => (r.started && r.ended ? [r.ended.getTime() - r.started.getTime()] : [])).filter((n) => n > 0);

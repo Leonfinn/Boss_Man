@@ -2,7 +2,7 @@
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
 import { useRef, useState, type FormEvent } from "react";
-import { CONNECT_OPTIONS, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, defaultEndsOn, providerLabel, type ConnectOption } from "@boss-man/shared";
+import { CONNECT_OPTIONS, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, providerLabel, type ConnectOption } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
 import { LoadError } from "../components/LoadError";
@@ -37,7 +37,8 @@ export async function existingConnection(company: Company): Promise<ConnectOptio
  * new or rotated key actually takes effect (not a second secret, and never a silent reuse of the old value).
  */
 export async function runConnect(o: ConnectOption & { secret: NonNullable<ConnectOption["secret"]> }, company: Company, value: string, made: Made, known: SourceBySecret): Promise<string> {
-  const grantBody = { companyId: company.id, envName: o.secret.envName };
+  // BOS-4444: the model login goes to every agent on purpose, so every agent can start in this one pass (and any agent hired later too); the step says so, and Settings → Secrets can narrow it afterwards.
+  const grantBody = { companyId: company.id, envName: o.secret.envName, everyAgent: true };
   // An already save grants this option's key: that secret is used again, and its value replaced with the new one,
   // so changing a revoked key works and no second secret is made. The `replaced` flag stops a retry rotating twice.
   if (!made.secretId) made.secretId = known[`env:${o.secret.envName}`];
@@ -49,9 +50,8 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
       made.replaced = true;
     }
   } else {
-    // A token that expires on a date (the Claude setup-token, about a year) is filled in, so its card can warn in time (BOS-2825).
-    const endsOn = defaultEndsOn(o.secret.kind);
-    made.secretId = (await api<{ secret: { id: string } }>("/api/secrets", { method: "POST", body: { name: `${company.name} ${o.name}`, kind: o.secret.kind, value: value.trim(), ...(endsOn ? { endsOn } : {}) } })).secret.id;
+    // No end date is filled in here (BOS-4012): this step never asks for one, so the secret saves with none.
+    made.secretId = (await api<{ secret: { id: string } }>("/api/secrets", { method: "POST", body: { name: `${company.name} ${o.name}`, kind: o.secret.kind, value: value.trim() } })).secret.id;
   }
   if (!made.granted) {
     await api(`/api/secrets/${made.secretId}/grants`, { method: "POST", body: grantBody });
@@ -291,6 +291,9 @@ function ConnectDetail({ o, company, onSaved, known }: { o: ConnectOption; compa
         <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={act.busy || !value.trim()}>
           {act.busy ? "Saving…" : "Save and connect"}
         </button>
+        <small className="muted" style={{ fontSize: 13 }}>
+          This login goes to every agent in {company.name}, so each one can start. You can limit it to named agents later under Settings → Secrets.
+        </small>
       </form>
       {act.view}
     </div>
