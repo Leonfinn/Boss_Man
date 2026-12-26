@@ -102,6 +102,8 @@ describe("wake classes: the table", () => {
     "nothing is recorded yet about which version the server runs",
     // The status reason on a wake the maintenance hold stopped holding (BOS-1414), not a wake reason.
     "released: the runner update waited past its deadline and is waiting for the owner's answer; new runs are not held for it",
+    // The setup start-block reason shown to people (services/setup.ts, BOS-4794), not a wake reason.
+    "the company has no working account to run on yet",
   ]);
 
   it("classifies every reason the server uses to wake an agent", () => {
