@@ -7,7 +7,7 @@ import { ImagePreviews, useImageAttach, withAttachments } from "../components/Im
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
 import { art } from "../brand";
-import { watchingWords } from "../ticket-wait-line";
+import { checkDeferredReason, checkDeferredStarts, watchingWords } from "../ticket-wait-line";
 import { dayWords } from "../dates";
 import { RiskHelp, useRiskTiers, type RiskTiers } from "../components/RiskHelp";
 import { State } from "../components/State";
@@ -757,7 +757,13 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         )}
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
-        {t.reviewStage === "checking" && <span className="tag" title={reviewStageWords("checking")}>Being checked</span>}
+        {t.reviewStage === "checking" && (t.checkDeferred ? (
+          <span className="tag" title={`${checkDeferredReason(t.checkDeferred)}. ${checkDeferredStarts(t.checkDeferred)}`}>
+            {t.checkDeferred.why === "fix" ? `Held · waits on ${t.checkDeferred.fixes.length ? t.checkDeferred.fixes.join(", ") : "a fix"}` : "Held · GitHub CI"}
+          </span>
+        ) : (
+          <span className="tag" title={reviewStageWords("checking")}>Being checked</span>
+        ))}
         {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
           <span className="tag amber wraps" title={heldTitle(t.heldBeforeReview)}>
             Held · {heldWords(t.heldBeforeReview)}
@@ -792,7 +798,6 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       </h3>
       {mine && <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>{noteText}</span>}
       {mine && sameAs && sameAs.length > 0 && <SameQuestionLine text={sameQuestionText(sameAs, (n) => ticketRef(prefix, n) ?? `#${n}`)} />}
-      {t.recheckingBy && !mine && <span className="note" data-testid="board-rechecking">Card being re-checked by {t.recheckingBy}</span>}
       {mine && (
         <a className="btn primary small" href={t.ownerQuestion ? (t.ownerQuestionId ? `#/decisions/${t.ownerQuestionId}` : "#/decisions") : `#/tickets/${t.id}`} style={{ justifyContent: "center" }}>
           {t.ownerQuestion ? "Answer in Decisions" : "Review and approve"}
@@ -883,7 +888,11 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       {t.reviewStage === "checking" && (
         <span className="state-line" data-testid="board-being-checked-note">
           <span className="ico" aria-hidden="true">⧗</span>
-          <span>Quick check: {t.checkLine ?? "waiting"}. Reviewers are woken when it passes.</span>
+          {t.checkDeferred ? (
+            <span>Quick check passed, held for GitHub CI: {checkDeferredReason(t.checkDeferred)}. {checkDeferredStarts(t.checkDeferred)}</span>
+          ) : (
+            <span>Quick check: {t.checkLine ?? "waiting"}. Reviewers are woken when it passes.</span>
+          )}
         </span>
       )}
       {mergeLine && <span className="note" data-testid="board-merge-line">{statusLineText(mergeLine)}</span>}
@@ -1329,6 +1338,16 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const agents = new Map(companies.flatMap((c) => c.agents.map((a) => [a.id, a] as const)));
   const tiers = useRiskTiers(current?.companyId);
   const [setupLeft, setSetupLeft] = useState<string | null>(null);
+  const [firstScreenId, setFirstScreenId] = useState<string | null>(null);
+  // BOS-3864: a company made from the company list lands here before any project exists. This is the company's first
+  // screen, so it offers the purpose (when skipped) and then the starter team here rather than asking for a project
+  // name first (and rather than burying the purpose in Settings).
+  // BOS-4646: hooks stay above the empty-company early return; companies load as [] then [company], so a hook after
+  // the return would throw "Rendered more hooks than during the previous render".
+  const neededFirstScreen = needsFirstScreen(companies, !!current, setupLeft);
+  useEffect(() => {
+    if (neededFirstScreen) setFirstScreenId(neededFirstScreen.id);
+  }, [neededFirstScreen?.id]);
 
   if (companies.length === 0) {
     return (
@@ -1345,12 +1364,12 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       </State>
     );
   }
-  // BOS-3864: a company made from the company list lands here before any project exists. This is the company's first
-  // screen, so it offers the purpose (when skipped) and then the starter team here rather than asking for a project
-  // name first (and rather than burying the purpose in Settings).
-  const firstScreen = needsFirstScreen(companies, !!current, setupLeft);
+  // BOS-4646: hiring the starter team makes the company "already hired", so needsFirstScreen would drop the screen at
+  // once (and show "No projects yet") before the owner saw who was hired. Hold it until the owner moves on.
+  const heldFirstScreen = !current && !setupLeft && companies.length === 1 && firstScreenId === companies[0]!.id ? companies[0]! : null;
+  const firstScreen = neededFirstScreen ?? heldFirstScreen;
   if (projects.data && firstScreen) {
-    return <FirstScreenSetup key={firstScreen.id} company={firstScreen} onChanged={onCompaniesChanged} onDone={() => setSetupLeft(firstScreen.id)} />;
+    return <FirstScreenSetup key={firstScreen.id} company={firstScreen} onChanged={onCompaniesChanged} onDone={() => { setSetupLeft(firstScreen.id); setFirstScreenId(null); }} />;
   }
   if (projects.data && !current) {
     return (
@@ -1712,7 +1731,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <h2 id="lane-being-checked" tabIndex={-1}>Being checked</h2>
                       <span className="mono">{shown.length}</span>
                     </div>
-                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.</span>
+                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.{shown.some((t) => t.checkDeferred) ? " A task held for GitHub CI has passed its quick check and starts by itself once the hold clears." : ""}</span>
                   </header>
                 ) : liveCheck ? (
                   <WatchLaneHead tickets={shown} />

@@ -73,6 +73,27 @@ describe("setup wizard checks", () => {
     expect(screen.getByText(/pull request/, { selector: "strong" })).toBeTruthy();
   });
 
+  it("says who gets the git token, and sends that choice with it (BOS-4444)", async () => {
+    const writes: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === "POST") writes.push({ url, body: JSON.parse(String(init.body)) });
+        const body =
+          url === "/api/setup-progress" ? { dismissed: false, step: 4, companyId: "c1" }
+          : url.endsWith("/projects") ? [project]
+          : url === "/api/secrets" && init?.method === "POST" ? { secret: { id: "s1" }, warnings: [] }
+          : [];
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+    render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.change(await screen.findByLabelText("Git token"), { target: { value: "fake-git-token" } });
+    expect(screen.getByText(/No agent is handed this token/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save the token" }));
+    await vi.waitFor(() => expect(writes.find((w) => w.url === "/api/secrets/s1/grants")?.body).toEqual({ companyId: "c1", envName: "GIT_TOKEN", everyAgent: true }));
+  });
+
   it("with a saved token, Check fills in the repo's default branch (BOS-2823)", async () => {
     const calls: string[] = [];
     vi.stubGlobal(
@@ -192,7 +213,9 @@ describe("setup wizard: connect and runner steps (BOS-1495, BOS-2815)", () => {
     const mine = calls.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
     expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/secrets", "POST /api/secrets/s1/grants", "POST /api/funding-sources", "PATCH /api/agents/a1"]);
     expect(mine[0]!.body).toMatchObject({ kind: "claude_oauth_token" });
-    expect(mine[1]!.body).toMatchObject({ envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    // BOS-4444: the model login goes to every agent as an explicit choice, so a new company's agents can all start in this pass; the step says so.
+    expect(mine[1]!.body).toEqual({ companyId: "c1", envName: "CLAUDE_CODE_OAUTH_TOKEN", everyAgent: true });
+    expect(screen.getByText(/This login goes to every agent in .*, so each one can start/)).toBeTruthy();
     expect(mine[2]!.body).toMatchObject({ kind: "subscription", provider: "anthropic", secretId: "s1" });
     expect(mine[3]!.body).toEqual({ fundingSourceId: "f1" });
   });
@@ -383,6 +406,22 @@ describe("setup wizard: a new company's run time limit (BOS-3666)", () => {
 });
 
 describe("setup wizard refresh", () => {
+  it("BOS-3586 review: the Setup CEO picker lists only accounts this company can use", async () => {
+    const own = { id: "own", name: "Our Claude", kind: "subscription", provider: "anthropic" };
+    stubFetchByUrl({
+      "/api/setup-progress": { dismissed: false, step: 6, companyId: "c1" },
+      "/api/companies/c1/funding-sources": [own],
+      "/api/funding-sources": [own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }],
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [project],
+    });
+    const withCeo: Company = { ...company, agents: [{ id: "a1", name: "CEO", role: "ceo", fundingSourceId: null } as Company["agents"][number]] };
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect([...select.options].map((o) => o.textContent)).toEqual(["Not set", "Our Claude"]));
+    expect([...select.options].some((o) => o.textContent?.includes("Other Co"))).toBe(false);
+  });
+
   it("shows Next right after the CEO's funding is saved, without waiting for a poll", async () => {
     let saved = false;
     vi.stubGlobal(
@@ -392,7 +431,7 @@ describe("setup wizard refresh", () => {
         const body =
           url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
           : url.endsWith("/setup-checklist") ? [{ id: "funding", label: "Funding", done: saved }]
-          : url === "/api/funding-sources" ? [{ id: "f1", name: "Max", kind: "subscription", provider: "anthropic" }]
+          : url === "/api/funding-sources" || url === "/api/companies/c1/funding-sources" ? [{ id: "f1", name: "Max", kind: "subscription", provider: "anthropic" }]
           : url.endsWith("/projects") ? [project]
           : {};
         return new Response(JSON.stringify(body), { status: 200 });
@@ -653,7 +692,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
           JSON.stringify(
             url === "/api/setup-progress" ? { dismissed: false, step: 6, companyId: "c1" }
             : url.endsWith("/setup-checklist") ? []
-            : url === "/api/funding-sources" ? []
+            : url === "/api/funding-sources" || url === "/api/companies/c1/funding-sources" ? []
             : url.endsWith("/projects") ? [project]
             : url.includes("check-presets") ? { standard: [], none: { id: "none", label: "Nothing", command: "", needs: [] }, detected: [], tools: null, error: null }
             : [],

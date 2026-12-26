@@ -76,7 +76,8 @@ describe("the owner's card", () => {
       const steps = (card!.context as { steps: string[] }).steps.join("\n");
       expect(steps).toContain("Settings → Secrets");
       // Switching GitHub CI off is the other way out; it sits in the question, not in the steps that send the owner to GitHub.
-      expect(card!.question).toContain('turn off "Wait for GitHub CI" in Settings → Server and runner → Limits and checks');
+      expect(card!.question).toContain('set "GitHub CI" to "Only before review of CI and image changes", "Before a release only" or "Off"');
+      expect(card!.question).not.toContain("Wait for GitHub CI");
       expect(JSON.stringify(card)).not.toMatch(/ghp_|github_pat_/);
     });
   });
@@ -107,6 +108,8 @@ describe("the owner's card", () => {
       const t0 = new Date();
       await refusedAt(db, id, t0);
       await markDone(db, id);
+      // Older than the usual day's quiet: this card is once per pause, not once per day (BOS-4788).
+      await db.update(decisions).set({ answeredAt: new Date(t0.getTime() - 30 * 86_400_000) }).where(eq(decisions.companyId, id));
       await refusedAt(db, id, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS - 1));
       expect(await statuses(db, id)).toEqual(["answered"]);
     });

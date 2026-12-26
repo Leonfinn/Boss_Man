@@ -805,18 +805,20 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
           {message.text}
         </span>
       )}
-      {/* Security round 1 (B2): agy must read its own sign-in, so an agent on a Gemini model can too. Scopes read from
+      {/* Security round 1 (B2): agy must read its own sign-in. BOS-4549: with the agent fence on, the runner keeps an agent's
+          commands and file tools from it, but for a swapped link at the right moment; with it off, commands can read it. The
+          card says both, since each runner may differ. Scopes read from
           agy 1.5.23's own sign-in link on 4 Dec 2026: cloud-platform and offline access, among others. BOS-4144: the
           warning stays one line with the "!" mark; the rest of it and Google's terms fold under "About this sign-in",
           which opens by itself until Google is signed in (design BOS-4131 section 4.1). */}
       <span className="card-warning">
         <span>
-          <strong>Agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
+          <strong>With the agent fence off, agents on Google models can read this sign-in.</strong> Use a Google Account you keep only for this.
         </span>
       </span>
       <Fold stateKey={fundingFoldKey(source.id, "about-signin")} label="About this sign-in" meta="why, and Google's terms" forceOpen={state !== "signed_in" || !!link}>
         <span style={{ fontSize: 12 }}>
-          Google's tool needs it on the runner, so an agent running there can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
+          Google's tool needs it on the runner. With the agent fence on (Settings → Permissions), Boss Man keeps an agent's commands and file tools away from it, though an agent that tried on purpose might still find a way. With the fence off, an agent can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
         </span>
         <span className="muted" style={{ fontSize: 12 }}>
           Agents on this subscription run through Google's own Antigravity tool on your runner, as Google's terms allow; the sign-in stays there and never reaches Boss Man's server. Use a personal Google Account (not Workspace), for your own subscription only. Google uses these conversations to improve its products unless you turn that off in Antigravity's settings (where exactly: not yet confirmed). Boss Man's own model calls stay on your other funding sources.
@@ -1402,6 +1404,136 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   );
 }
 
+/**
+ * The daily readback (BOS-3545): what Boss Man compares this source's use with each day, and the newest result with both
+ * figures; or, for a provider that publishes nothing, that there is no outside figure, so it is never silently unchecked.
+ */
+function ReadbackLine({ s }: { s: FundingStatus }) {
+  const r = s.readback;
+  if (!r) return null;
+  if (r.none) {
+    return (
+      <span className="muted" style={{ fontSize: 12 }} data-testid="readback-line">
+        {r.none}
+      </span>
+    );
+  }
+  return (
+    <span className="muted" style={{ fontSize: 12, ...(r.last?.verdict === "gap" ? { color: "var(--amber-ink)" } : {}) }} data-testid="readback-line">
+      Checked daily against {r.against}. {r.last ? `Last check: ${r.last.words}` : "No check has run yet."}
+    </span>
+  );
+}
+
+/** Boss Man's own credit balance for an API-credit source (one month's grant). */
+function CreditHeadline({ credit }: { credit: NonNullable<FundingStatus["credit"]> }) {
+  return (
+    <>
+      <span className="big">
+        {usd(credit.remainingMicros)} <small>of {usd(credit.grantMicros)} left</small>
+      </span>
+      <div className={`bar${credit.fractionUsed >= 0.9 ? " warn" : ""}`} aria-hidden="true">
+        <span style={{ width: pct(Math.min(1, credit.fractionUsed)) }} />
+      </div>
+      <span className="muted" style={{ fontSize: 13 }}>
+        Resets {when(credit.cycleEnd)} · {usd(credit.spentMicros)} spent this cycle
+      </span>
+    </>
+  );
+}
+
+/**
+ * Ollama Cloud's own figure as the headline (BOS-4260): of the plan's included allowance, what is left and what
+ * is spent this period, read from ollama.com with the same key the runs use (BOS-3540 makes clear why Boss Man's
+ * per-run estimate reads low: OpenCode 1.x counts only the last model call). Boss Man's own estimate becomes the
+ * secondary line; with no reading the card shows the estimate alone and says it can't compare. An API-credit
+ * source with no reading and no OpenCode 1.x runs keeps its own credit figure (BOS-4260 review).
+ */
+function OllamaAccount({ s }: { s: FundingStatus }) {
+  const a = s.providerAccount;
+  const lowReads = !!s.incompleteSince;
+  const weekMicros = s.daily.reduce((n, d) => n + d.costMicros, 0);
+  const usageLink = (
+    <a href="https://ollama.com/settings/usage" target="_blank" rel="noreferrer">
+      ollama.com
+    </a>
+  );
+  const unreadable = (
+    <span className="muted" style={{ fontSize: 12 }}>
+      Ollama's own figure can't be read here: this card needs an Ollama API key it can use. Add{" "}
+      <code>OLLAMA_API_KEY</code> in Settings → Secrets, or attach a key to this funding source in Settings → Funding
+      (if companies hold different <code>OLLAMA_API_KEY</code> keys, attach the one this source uses); the "Ollama
+      Cloud plan" preset signs in on the runner and stores no key. If a key is already set, ollama.com may be
+      unreachable right now.
+      {lowReads ? " Boss Man counts low while OpenCode 1.x is in use, so the estimate above is a lower bound." : ""} See Ollama's
+      usage page at {usageLink}.
+    </span>
+  );
+  if (!a) {
+    if (!lowReads && s.credit) {
+      return (
+        <>
+          <CreditHeadline credit={s.credit} />
+          {unreadable}
+        </>
+      );
+    }
+    return (
+      <>
+        {lowReads ? (
+          <span className="big">
+            at least {usd(s.totalSpentMicros)} <small>spent (Boss Man counts low)</small>
+          </span>
+        ) : (
+          <span className="big">
+            {usd(s.totalSpentMicros)} <small>spent through Boss Man on Ollama Cloud</small>
+          </span>
+        )}
+        {unreadable}
+      </>
+    );
+  }
+  const left =
+    a.remainingMicros !== null && a.allowanceMicros !== null ? (
+      <span className="big">
+        {usd(a.remainingMicros)} <small>of {usd(a.allowanceMicros)} left</small>
+      </span>
+    ) : a.windowSpentMicros !== null ? (
+      <span className="big">
+        {usd(a.windowSpentMicros)} <small>spent this week at Ollama, per Ollama</small>
+      </span>
+    ) : a.spentMicros !== null ? (
+      <span className="big">
+        {usd(a.spentMicros)} <small>spent this period at Ollama, per Ollama</small>
+      </span>
+    ) : null;
+  const estimate = (
+    <span className="muted" style={{ fontSize: 12 }} data-testid="ollama-estimate">
+      Boss Man counts its own runs at {usd(weekMicros)} in the last 7 days, a list-price estimate
+      {lowReads ? `; it reads low while OpenCode 1.x is in use (see the note below), so the real spend is at least ${usd(weekMicros)}` : ""}.
+      {left ? " The figure above is Ollama's own." : ""}
+    </span>
+  );
+  return (
+    <>
+      {left}
+      <div className="muted" style={{ fontSize: 13 }} data-testid="ollama-account-line">
+        {a.spentMicros !== null && a.allowanceMicros !== null ? `${usd(a.spentMicros)} spent this period` : null}
+        {a.periodEnd ? `${a.spentMicros !== null && a.allowanceMicros !== null ? " · " : ""}resets ${when(a.periodEnd)}` : null}
+        {a.purchasedMicros !== null && a.purchasedMicros > 0 ? ` · ${usd(a.purchasedMicros)} in purchased credit` : null}
+        {` · read from Ollama ${ago(a.ageSeconds) || "now"}`}
+      </div>
+      {a.windowSpentMicros !== null && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Ollama says the account spent {usd(a.windowSpentMicros)} in these 7 days{a.windowRequests !== null ? ` over ${a.windowRequests.toLocaleString()} requests` : ""}, from{" "}
+          {usageLink}.
+        </span>
+      )}
+      {estimate}
+    </>
+  );
+}
+
 export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundingChanged?: () => void }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
@@ -1421,18 +1553,12 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
       {allowanceUnknown(s) ? (
         // BOS-3379: with no current reading the allowance is unknown; an old figure or $0.00 would mislead.
         <span className="muted">Allowance unknown{s.source.signinCheckedAt ? ` since ${when(s.source.signinCheckedAt)}` : ""}: it shows here once the runner reads it while signed in.</span>
+      ) : s.source.provider === "ollama" ? (
+        // BOS-4260: Ollama's own figure is the headline for every Ollama source kind (subscription, API credit,
+        // pay as you go), ahead of Boss Man's own undercounted credit figure.
+        <OllamaAccount s={s} />
       ) : s.credit ? (
-        <>
-          <span className="big">
-            {usd(s.credit.remainingMicros)} <small>of {usd(s.credit.grantMicros)} left</small>
-          </span>
-          <div className={`bar${s.credit.fractionUsed >= 0.9 ? " warn" : ""}`} aria-hidden="true">
-            <span style={{ width: pct(Math.min(1, s.credit.fractionUsed)) }} />
-          </div>
-          <span className="muted" style={{ fontSize: 13 }}>
-            Resets {when(s.credit.cycleEnd)} · {usd(s.credit.spentMicros)} spent this cycle
-          </span>
-        </>
+        <CreditHeadline credit={s.credit} />
       ) : s.providerQuota ? (
         <ProviderQuotaBlock q={s.providerQuota} />
       ) : s.quota.length ? (
@@ -1484,21 +1610,16 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
           );
         })
       ) : s.source.kind === "subscription" ? (
-        // A subscription isn't paid per run. Ollama Cloud's plan includes a dollar allowance of usage credits, so its
-        // spend through Boss Man is real money; any other plan's figure is its own (tokens below, quota when it reports).
-        s.source.provider === "ollama" ? (
-          <span className="big">
-            {usd(s.totalSpentMicros)} <small>spent through Boss Man on Ollama Cloud</small>
-          </span>
-        ) : (
-          <span className="muted">No quota reported yet. It shows here after the first run on this subscription.</span>
-        )
+        // A subscription isn't paid per run, so a plan without a reported quota has no dollar figure of its own
+        // (tokens below, quota when it reports). Ollama's plan was handled above.
+        <span className="muted">No quota reported yet. It shows here after the first run on this subscription.</span>
       ) : (
         <span className="big">
           {usd(s.totalSpentMicros)} <small>spent through Boss Man</small>
         </span>
       )}
       <ProviderUsageLine s={s} />
+      <ReadbackLine s={s} />
       <SharesBlock s={s} onSaved={onFundingChanged} />
       {s.source.kind === "subscription" && <QuotaSettings s={s} />}
       <UnpricedRuns s={s} />
