@@ -287,7 +287,7 @@ From: [Updating and backups](/guides/updates-and-backups).
 
 ### An update damaged my data.
 
-On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are not written yet, so do not delete any volume; keep a copy of the backups as [Backups made before each update](/guides/updates-and-backups#backups-made-before-each-update) shows.
+On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), under "Daily database backup, copy-off and restore"; they were confirmed on a Debian 12 machine with Docker on 20 December 2026. A restore loses everything Boss Man recorded after the backup, and the backup holds only the database, not agents' working files or work not yet merged or pushed to your git host. To go back to an earlier version, see [Go back to an earlier version](/guides/updates-and-backups#go-back-to-an-earlier-version); going back to an older release that way is not yet confirmed.
 
 On a build-from-source install: if only the code is wrong, run `scripts/deploy.sh --rollback`, which keeps your data. If the data itself is damaged, follow "Restore the live database" in [Updating and backups](/guides/updates-and-backups#restore-the-live-database). Test the backup first with `scripts/restore-test.sh <backup file>`. The last line must start with `OK:`.
 

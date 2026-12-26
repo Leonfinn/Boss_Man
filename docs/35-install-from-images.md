@@ -226,6 +226,31 @@ Nothing installs by itself: Boss Man tells you about a new release (docs/23, "Ho
 
 You do not run `docker compose pull` or `up -d` for a release any more, and you must not put an older `images.env` back over a running install: compose would start the older updater, which then moves itself forward to the release it recorded (it takes the release it last finished as the truth), but it is cleaner to leave the files alone. You do not need `setup` again; it is only for the first install, or to print a lost setup code before the owner account exists (running it again is harmless, it keeps what exists).
 
+**Going back after an update.** For 15 minutes after the switch, the updater watches the new version. If it stops answering for about a minute, the updater switches back to the previous version by itself. After those 15 minutes there is no switch back in the app: the previous version stays on the machine, stopped, until the next update removes it.
+
+To return to an earlier version after that, restore a backup into a fresh install of that version. **You lose everything Boss Man recorded after that backup. The backup holds the database only. Agents' working files and any work not yet merged or pushed to your git host are not in it, whatever their age, so merge or push what you want to keep first. Clearing this machine deletes them for good; using a new machine keeps the old copy until you are happy.**
+
+1. Copy the two key volumes and the database backups off the machine, as "Daily database backup, copy-off and restore" below shows. Do this first: "Start again from nothing" deletes the backups too.
+2. If you are using a new machine, stop the old install before starting the new one, so only one Boss Man is live. Stop the updater first, because its watch starts a stopped server again, then the launcher, then everything else with the install label. `docker compose down` is not enough: Compose does not own the server or the launcher. These commands use the default project name `boss-man`; if you set `COMPOSE_PROJECT_NAME`, use your name in place of `boss-man`. An install first made with 0.1.0-beta.1 or 0.1.0-beta.3 may name the updater and launcher containers `updater` and `launcher` instead of `boss-man-updater` and `boss-man-launcher`: use those names in the first two commands, stopping the updater first. **Not yet confirmed on a real Docker host.**
+
+   ```
+   docker stop boss-man-updater
+   ```
+
+   ```
+   docker stop boss-man-launcher
+   ```
+
+   ```
+   docker ps -q --filter label=com.bossman.install=boss-man | xargs -r docker stop -t 60
+   ```
+
+3. Use the new machine, or clear this one with "Start again from nothing".
+4. Follow section 1 by hand, not the one command, which would start Boss Man before the restore. In place of the line that starts `V=$(curl`, type `V=` and the earlier release's tag, for example `V=v0.1.0-beta.6`. Then do section 2, and section 3, step 2 if you need it.
+5. Follow "Restore onto a fresh install" below. At its step 4, load the `bossman-` file made just before the update (its name holds the date and time in UTC), not the newest `daily-` file. The updater keeps the last 3.
+
+The restore steps were confirmed on a Debian 12 machine with Docker 29.1.2 (x86) on 20 December 2026, with a 0.1.0-beta.5 backup restored into the newer 0.1.0-beta.6. Going back to an older release this way is not yet confirmed.
+
 **The updater updates itself last, and repairs its own network connection.** The new updater checks that its container is on the updater's own Docker network, under the right names, as soon as it has taken over from the old one, at every later start, and every 5 minutes while it runs. If it is not, it reconnects itself; you do nothing. If a reconnect fails, the updater records one notice: "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." The notice never replaces a different problem already recorded, and it clears by itself once the connection is back. The Updates screen shows the notice too, even after the updater has updated itself and is idle, until the connection is back or you press **Got it**. The updater's log stays useful for diagnosis: `ensuring self-network failed` is a failed try, and `re-attached` means it is connected again.
 
 The **Build and update runners** button in Settings builds images from source on the machine. It does not apply to this install, because there is no source here.
@@ -302,7 +327,7 @@ Boss Man builds this image only for a release (not for every change), on both am
 
 Compose runs a small `backup` service (the database's own image). Every 15 minutes it checks the newest `daily-*.sql.gz` file in the `backups` volume and, when that is over 24 hours old, makes a new one. It keeps the newest 14 (`BOSSMAN_BACKUP_KEEP` in `images.env` changes that), writes the time to Settings → Server, and so the "backup overdue" card closes by itself once the first backup exists (within about 15 minutes of the first start). The updater's own pre-update dumps (`bossman-*.sql.gz`, the last 3) live in the same volume and are never deleted by it. The files stay on this machine, so a disk that fails takes them too: copy them off.
 
-An install made before this service existed gets it by downloading the new `docker-compose.images.yml` from the release page and running the start command again (section 3, step 2). Nothing else changes.
+An install made before this service existed gets it by downloading the new `docker-compose.images.yml` from the release page and running the start command again (section 3, step 3). Nothing else changes.
 
 These commands use the default project name `boss-man`, so the volumes are `boss-man_config`, `boss-man_db-secret` and `boss-man_backups`. If you set `COMPOSE_PROJECT_NAME`, use that name instead. Run them in the folder with the two files. The key copy, the backup copy and all five restore steps below were confirmed on a real host: a Debian 12 machine with Docker 29.1.2 (x86), on 20 December 2026. A backup the install made by itself, from release 0.1.0-beta.5 with a company, two tickets and a wiki page in it, was restored into a clean install on release 0.1.0-beta.6. The server came up healthy and the company, both tickets and the wiki page were in the database afterwards. Signing in through the browser with the old owner account was not tried in that test.
 
@@ -320,7 +345,7 @@ docker compose --env-file images.env -f docker-compose.images.yml cp backup:/bac
 
 Move `boss-man-keys.tgz` and the `boss-man-backups` folder to another machine or an external disk. `boss-man-keys.tgz` holds the master key and the database password, so keep it as private as a password manager export. Keep the keys file together with the database backups from the same time.
 
-**Restore onto a fresh install.** Install as in sections 1 and 2 on the new machine, but do not run step 5 (start) yet, and put your two copies in the folder. Then, one at a time:
+**Restore onto a fresh install.** Install as in sections 1 and 2 on the new machine, but do not start Boss Man yet (section 3, step 3), and put your two copies in the folder. Then, one at a time:
 
 1. Make the volumes with a new key (the next step replaces it):
 
@@ -340,7 +365,7 @@ Move `boss-man-keys.tgz` and the `boss-man-backups` folder to another machine or
    docker compose --env-file images.env -f docker-compose.images.yml up -d db
    ```
 
-4. Load the newest database file (replace the file name with yours from `boss-man-backups`):
+4. Load the database file you chose (replace the file name with yours from `boss-man-backups`; for a backup from before an update, see "Going back after an update" above):
 
    ```
    gunzip -c boss-man-backups/daily-2026-01-01-0300.sql.gz | docker compose --env-file images.env -f docker-compose.images.yml exec -T db psql -U bossman -d bossman
@@ -668,7 +693,7 @@ What the others dial does not change: the launcher still answers to `launcher` o
 
 ## Blue/green updates (the only way this install runs, since BOS-1227)
 
-Compose holds the database, the daily `backup` service, a small Caddy `proxy` that owns the host ports and the name `server`, the `updater` and the one-shot `setup`. The updater makes `server-blue` (and later `server-green`) and the `launcher` itself, from the release `images.env` pins, and takes over from there. The updater swaps the server's two colours through the Docker API: it checks the signed release, backs up the database (the last 3 dumps stay in the `backups` volume), migrates while the old colour serves, starts the idle colour, hands over, moves the `server-live` alias on the private `front` network (the proxy dials it, so no file or reload is involved), watches for 15 minutes and switches back by itself if the new colour fails, then stops the old colour and keeps it as the standby. Going back to the standby's release needs no download; any other older release is refused. The updater replaces itself last, through a hand-over (`updater-next` must report in within 60 seconds, else it is removed and "Updater update failed" is recorded). Migrations must be expand-only so the old release runs on the new schema (docs/10-migrations.md). The first server and the launcher are made at the updater's first start with no backup and no soak. This has been tested against a fake Docker API only; **not yet confirmed on a real host** (the real-Docker proof runs in staging). The launcher is replaced one at a time: the new one is created, the old one stopped, the new one started and waited for; if it never becomes healthy it is removed and the old one starts again. Never delete the `backups` or `updater-state` volumes or remove the standby colour. Because compose no longer owns a server or launcher, `docker compose up -d` cannot bring an older one back; the updater, if compose starts it from an older digest than the release it recorded, moves itself forward again. Removing the install (section "Start again from nothing") still deletes the volumes, and with them the updater's records.
+Compose holds the database, the daily `backup` service, a small Caddy `proxy` that owns the host ports and the name `server`, the `updater` and the one-shot `setup`. The updater makes `server-blue` (and later `server-green`) and the `launcher` itself, from the release `images.env` pins, and takes over from there. The updater swaps the server's two colours through the Docker API: it checks the signed release, backs up the database (the last 3 dumps stay in the `backups` volume), migrates while the old colour serves, starts the idle colour, hands over, moves the `server-live` alias on the private `front` network (the proxy dials it, so no file or reload is involved), watches for 15 minutes and switches back by itself if the new colour fails, then stops the old colour and keeps it as the standby. The automatic switch back needs no download. Once the 15-minute watch is over there is no switch back in the app, because the Updates page offers only newer releases (see "Going back after an update" above). The updater replaces itself last, through a hand-over (`updater-next` must report in within 60 seconds, else it is removed and "Updater update failed" is recorded). Migrations must be expand-only so the old release runs on the new schema (docs/10-migrations.md). The first server and the launcher are made at the updater's first start with no backup and no soak. This has been tested against a fake Docker API only; **not yet confirmed on a real host** (the real-Docker proof runs in staging). The launcher is replaced one at a time: the new one is created, the old one stopped, the new one started and waited for; if it never becomes healthy it is removed and the old one starts again. Never delete the `backups` or `updater-state` volumes or remove the standby colour. Because compose no longer owns a server or launcher, `docker compose up -d` cannot bring an older one back; the updater, if compose starts it from an older digest than the release it recorded, moves itself forward again. Removing the install (section "Start again from nothing") still deletes the volumes, and with them the updater's records.
 
 ## How the install is tested
 
