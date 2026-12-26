@@ -487,15 +487,15 @@ describe("the merge gate while the release window is open (BOS-3211)", () => {
     expect(await c.openHolds(t.id)).toEqual([expect.objectContaining({ reviewerAgentId: null, reviewRequestId: null })]);
     expect((await c.ticketRow(t.id)).systemState).toBe("review");
     expect(c.state.prepares).toBe(0);
-    expect(await c.lineRows(t.id, "hold_started")).toEqual([expect.objectContaining({ hold: "release_window", note: expect.stringContaining("release window (closes when the next Release run ends") })]);
+    expect(await c.lineRows(t.id, "hold_started")).toEqual([expect.objectContaining({ hold: "release_window", note: expect.stringContaining("release window (closes when a Release run releases or is refused") })]);
     // Approvals kept.
     const reviews = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
     expect(reviews.every((x) => x.status === "approved")).toBe(true);
 
     // The Merges tab and server_status show the window, why, and the held row.
     const queue = (await c.req("GET", `/api/companies/${c.company.id}/merge-queue`)).json() as { waiting: Array<{ ticketId: string; state: string; label: string; stuck: boolean }>; releaseWindows?: Array<{ why: string; closes: string }> };
-    expect(queue.waiting.find((w) => w.ticketId === t.id)).toMatchObject({ state: "held", stuck: false, label: expect.stringContaining("release window (closes when the next Release run ends") });
-    expect(queue.releaseWindows).toEqual([expect.objectContaining({ why: expect.stringContaining(`docs check up to ${SHA_B.slice(0, 12)}`), closes: expect.stringContaining("next Release run ends") })]);
+    expect(queue.waiting.find((w) => w.ticketId === t.id)).toMatchObject({ state: "held", stuck: false, label: expect.stringContaining("release window (closes when a Release run releases or is refused") });
+    expect(queue.releaseWindows).toEqual([expect.objectContaining({ why: expect.stringContaining(`docs check up to ${SHA_B.slice(0, 12)}`), closes: expect.stringContaining("releases or is refused") })]);
     const status = (await c.built.serverStatus.status(c.company.id)) as { releaseWindows: Array<{ record: string; why: string }> | null };
     expect(status.releaseWindows).toEqual([expect.objectContaining({ record: SHA_B, why: expect.stringContaining(".github/workflows/") })]);
 
@@ -998,6 +998,63 @@ describe("half-made release, docs-record hold, CEO override and repos without Re
     await c.passGate(wf.id);
     expect(await c.waitFor(async () => (await c.landing(wf.id))?.state === "finished")).toBe(true);
     expect(c.state.finishes).toBe(1);
+  });
+
+  it("BOS-3955 / BOS-4737: a server restart mid-wait keeps an ordinary window open after a skipped green run and its holds in the database", async () => {
+    const c = await setup();
+    const now = new Date();
+    const mins = (m: number) => new Date(now.getTime() + m * 60_000);
+    const runAt = (id: number, createdMin: number, status: "completed" | "in_progress", conclusion: string | null, updatedMin = createdMin + 5): WorkflowRun => ({
+      ...run(id, 0, status, conclusion),
+      createdAt: mins(createdMin).toISOString(),
+      updatedAt: mins(updatedMin).toISOString(),
+    });
+    const host = { text: versionedChangelog(SHA_A, "0.1.0-beta.4"), runs: [] as WorkflowRun[], jobs: new Map<number, WorkflowJob[]>() };
+    let clock = mins(-60);
+    const gitHosts = {
+      fileText: async () => host.text,
+      runsOfWorkflow: async () => host.runs,
+      runJobs: async (_cfg: unknown, _token: unknown, runId: number) => host.jobs.get(runId) ?? [],
+    };
+    const svc = releaseWindowService(c.db, { gitHosts, gitToken: async () => "token-for-test", onClosed: () => c.built.review.releaseHolds(), now: () => clock });
+    await svc.run(c.project.id);
+    host.text = versionedChangelog(SHA_B, "0.1.0-beta.5");
+    clock = mins(-30);
+    expect(await svc.run(c.project.id)).toMatchObject({ opened: 1 });
+
+    // Scheduled run #13 ends green with its release job skipped: the ordinary window stays open.
+    host.runs = [runAt(13, -20, "completed", "success", -15)];
+    host.jobs.set(13, releaseSkippedJobs);
+    clock = mins(-10);
+    expect(await svc.run(c.project.id)).toMatchObject({ closed: 0 });
+    expect((await readWindowState(c.db, c.project.id))?.open).toMatchObject({ record: SHA_B });
+    expect((await readWindowState(c.db, c.project.id))?.open?.halfMade).toBeUndefined();
+
+    const wf = await c.newTicket("Restart workflow fix after skipped run", [".github/workflows/ci.yml"]);
+    const docs = await c.newTicket("Restart docs record after skipped run", ["CHANGELOG.md"], docsRecordPatch(SHA_B, "d".repeat(40)));
+    expect((await c.req("POST", `/api/tickets/${wf.id}/review`, { verdict: "approved" })).json()).toMatchObject({ outcome: "held" });
+    expect((await c.req("POST", `/api/tickets/${docs.id}/review`, { verdict: "approved" })).json()).toMatchObject({ outcome: "held" });
+    expect(await c.openHolds(wf.id)).toHaveLength(1);
+    expect(await c.openHolds(docs.id)).toHaveLength(1);
+
+    // Restart: a fresh service and fresh database reads carry no in-memory state.
+    const svcAfterRestart = releaseWindowService(c.db, { gitHosts, gitToken: async () => "token-for-test", onClosed: () => c.built.review.releaseHolds(), now: () => clock });
+    expect(await svcAfterRestart.run(c.project.id)).toMatchObject({ closed: 0 });
+    expect((await readWindowState(c.db, c.project.id))?.open).toMatchObject({ record: SHA_B });
+    expect((await readWindowState(c.db, c.project.id))?.open?.halfMade).toBeUndefined();
+    expect(await c.openHolds(wf.id)).toHaveLength(1);
+    expect(await c.openHolds(docs.id)).toHaveLength(1);
+    expect((await mergeHolds(c.db, wf.id)).map((h) => h.kind)).toContain("release_window");
+    expect((await mergeHolds(c.db, docs.id)).map((h) => h.kind)).toContain("release_window");
+
+    // A later real release closes the window and lets both held tickets merge.
+    host.runs = [...host.runs, runAt(14, -5, "completed", "success", -2)];
+    host.jobs.set(14, releaseRanJobs);
+    clock = mins(0);
+    expect(await svcAfterRestart.run(c.project.id)).toMatchObject({ closed: 1 });
+    expect((await readWindowState(c.db, c.project.id))?.open).toBeNull();
+    expect(await c.openHolds(wf.id)).toEqual([]);
+    expect(await c.openHolds(docs.id)).toEqual([]);
   });
 
   // BOS-3955: the same earlier hold rules at 1, 3 and 5 check slots, for both held surfaces (workflow files and the

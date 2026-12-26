@@ -161,7 +161,7 @@ const bg = createBackground(
     { name: "stuck ledger", everyMs: Number(env.BOSSMAN_STUCK_LEDGER_MS ?? 60_000), run: async () => { await ledger.pass(); } },
     // Main's GitHub CI (BOS-1072): one ticket per distinct failing step, later runs added to it, a note when green again. Quiet where there is no GitHub CI. // leader-only
     { name: "main CI watch", everyMs: Number(env.BOSSMAN_MAIN_CI_MS ?? 10 * 60_000), run: async () => { await mainCi.run(); } },
-    // The release window (BOS-3211): opens when main's docs-check record changes, closes when the next Release run ends (or 36 h); workflow-file merges wait in it. // leader-only
+    // The release window (BOS-3211): opens when main's docs-check record changes, closes when a Release run releases or is refused (or 36 h); skipped green runs leave it open; workflow-file merges wait in it. // leader-only
     { name: "release window", everyMs: Number(env.BOSSMAN_RELEASE_WINDOW_MS ?? 2 * 60_000), run: async () => { await releaseWindow.run(); } },
     // The whole-repo secrets pass (BOS-1932): each project's main once a day (the pass itself skips a project scanned in the last 20 h, so restarts don't repeat it); the first tick soon after start is the one-off pass after an update. Tickets go to the security reviewer. // leader-only
     { name: "secret scan", everyMs: Number(env.BOSSMAN_SECRET_SCAN_MS ?? 60 * 60_000), firstAfterMs: Number(env.BOSSMAN_SECRET_SCAN_FIRST_MS ?? 10 * 60_000), run: async () => { await secretScan.run(); } },
