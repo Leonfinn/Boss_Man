@@ -11,19 +11,25 @@
 // Nothing here changes what a caller is allowed to do: each entry is a refusal the handlers already gave.
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-/** Who is calling: the agent's role and the template it was hired from; null when the call is not from an agent (owner chat). */
-export type ToolCaller = { role: string; template: string | null } | null;
+/**
+ * Who is calling: the agent's role, the template it was hired from, and whether it holds an unfinished ticket with a branch;
+ * null when the call is not from an agent (owner chat).
+ */
+export type ToolCaller = { role: string; template: string | null; holdsBranchTicket?: boolean } | null;
 
 /** Who may use a tool: any caller whose role is listed, or whose template is listed. `refusal` is what everyone else is told. */
 export type Audience = {
   roles: readonly string[];
   templates?: readonly string[];
+  /** Also a caller of any role that holds an unfinished ticket with a branch. */
+  branchHolders?: true;
   refusal: string;
   /** A tool whose refusal depends on the action asked for (runs, security_alert) words it here; `refusal` is the fallback. */
   refusalFor?: (input: { action?: unknown }) => string | undefined;
   /**
    * The table only leaves the tool out of the list; a direct call still reaches the handler, which gives this same refusal in its
-   * own order (assign_ticket: a tree-stopped run is told "outside the tree" first, which tests and agents rely on).
+   * own order (assign_ticket: a tree-stopped run is told "outside the tree" first, which tests and agents rely on), or makes a
+   * finer check than the table can (figures_reading: which files the branch changes).
    */
   listOnly?: true;
 };
@@ -36,6 +42,8 @@ const RUNS_HISTORY = "Only your company's CEO or its Data & Analytics agent can 
 const RUNS_COST = "Only your company's CEO or its Data & Analytics agent can read a run's cost records.";
 const ALERT_READ = "Only the security reviewer and the CEO can read GitHub security alerts.";
 const ALERT_CLOSE = "Only the security reviewer and the CEO can close GitHub security alerts.";
+export const FIGURES_READING_DENIED =
+  "Only your company's CEO, its Data & Analytics agent, or the assignee of a ticket whose branch changes that figures card's files can read it.";
 
 /** Every tool that is refused, for every action, to the callers not named. A tool not listed here is offered to all. */
 export const TOOL_AUDIENCE: Readonly<Record<string, Audience>> = {
@@ -66,13 +74,14 @@ export const TOOL_AUDIENCE: Readonly<Record<string, Audience>> = {
   },
   security_alert: { roles: CEO, templates: ["security-reviewer"], refusal: ALERT_READ, refusalFor: ({ action }) => (action === "close" ? ALERT_CLOSE : ALERT_READ) },
   github_reply: { roles: CEO, templates: ["support"], refusal: "Only the Support agent and the CEO can answer on GitHub." },
+  figures_reading: { roles: CEO, templates: ["data-analytics"], branchHolders: true, refusal: FIGURES_READING_DENIED, listOnly: true },
 };
 
 /** Whether this caller is offered the tool, and may call it. Tools not in the table are for everyone. */
 export function mayUseTool(tool: string, who: ToolCaller): boolean {
   const a = TOOL_AUDIENCE[tool];
   if (!a) return true;
-  return !!who && (a.roles.includes(who.role) || (!!who.template && !!a.templates?.includes(who.template)));
+  return !!who && (a.roles.includes(who.role) || (!!who.template && !!a.templates?.includes(who.template)) || (!!a.branchHolders && !!who.holdsBranchTicket));
 }
 
 /** The refusal for a caller who may not use the tool, or null when they may. */

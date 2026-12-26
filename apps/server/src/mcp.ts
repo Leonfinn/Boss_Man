@@ -101,7 +101,7 @@ import { registerSecurityAlert } from "./mcp-security-alert.js";
 import { registerGithubReply } from "./mcp-github-reply.js";
 import type { githubWatchService } from "./services/github-watch.js";
 import type { fundingService } from "./services/funding.js";
-import { registerFiguresReading } from "./mcp-figures.js";
+import { holdsBranchTicket, registerFiguresReading } from "./mcp-figures.js";
 import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
 import { registerAgentSetup } from "./mcp-agent-setup.js";
@@ -2077,7 +2077,7 @@ export async function mcpRoutes(app: FastifyInstance, db: Db, services: Services
     // A PA gets its read-only server whatever woke it (R87).
     const [me] = scope.agentId ? await db.select({ duty: agents.duty, role: agents.role, template: agents.template, companyId: agents.companyId }).from(agents).where(eq(agents.id, scope.agentId)) : [];
     // BOS-3722: who is calling, for the tool table (an agent id from another company is no CEO here).
-    const who: ToolCaller = me && me.companyId === scope.companyId ? { role: me.role, template: me.template ?? null } : null;
+    const who: ToolCaller = me && me.companyId === scope.companyId ? { role: me.role, template: me.template ?? null, holdsBranchTicket: await holdsBranchTicket(db, scope.companyId, scope.agentId!) } : null;
     // The Scrum Master gets its restricted server for its own runs (BOS-58); the owner's chat with it keeps the chat tools.
     const retroAgent = !!scope.agentId && run?.purpose !== "chat" && me?.duty !== "assistant" && (await services.retro.isRetroAgent(scope.companyId, scope.agentId));
     // The server view is the CEO's alone (BOS-224). In chat, only the CEO also gets its run tools:

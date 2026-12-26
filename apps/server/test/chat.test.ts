@@ -468,13 +468,13 @@ describe("owner chat", () => {
     const client = await c.mcp(start.runId, c.worker.id);
     // BOS-3722: the tools every call to which a non-CEO is refused (agent_instructions, model_options, notes, propose_*, rename_agent,
     // roadmap, set_agent_picture, update_instructions) are no longer in this list; they used to be offered and then refused.
+    // figures_reading is out too: this agent holds no ticket with a branch.
     expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([
       "agent_setup",
       "board",
       "create_feature",
       "create_ticket",
       "features",
-      "figures_reading",
       "link_tickets",
       "list_my_work",
       "log_feedback",
