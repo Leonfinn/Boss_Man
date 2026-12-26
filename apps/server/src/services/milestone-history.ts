@@ -53,6 +53,7 @@ type MemberRow = { id: string; milestoneId: string; ref: string; title: string; 
  * feature's. Cancelled tickets are left out, as they are from the roadmap's counts and points.
  */
 export async function currentMilestoneMembers(db: Db, milestoneIds: string[]): Promise<Map<string, MemberRow[]>> {
+  // not state: a per-call local, lives for one query
   const out = new Map<string, MemberRow[]>();
   if (!milestoneIds.length) return out;
   const rows = await db
@@ -91,6 +92,7 @@ export async function currentMilestoneMembers(db: Db, milestoneIds: string[]): P
 
 /** Milestones a ticket counts under now: its own, else its feature's. */
 export async function milestoneIdsOfTicket(db: Db, ticket: { milestoneId: string | null; featureId: string | null }): Promise<string[]> {
+  // not state: a per-call local, lives for one call
   const ids = new Set<string>();
   if (ticket.milestoneId) ids.add(ticket.milestoneId);
   if (ticket.featureId) {
@@ -115,6 +117,7 @@ export async function syncMilestoneMembership(db: Db, milestoneIds: string[], at
   if (!ids.length) return;
   const current = await currentMilestoneMembers(db, ids);
   const storedRows = await db.select().from(milestoneMembers).where(inArray(milestoneMembers.milestoneId, ids));
+  // not state: a per-call local, built from the rows just read
   const stored = new Map<string, Map<string, (typeof storedRows)[number]>>();
   for (const r of storedRows) {
     const m = stored.get(r.milestoneId) ?? new Map();
@@ -209,6 +212,7 @@ export async function recordMilestoneDateChange(
 
 /** The history and the "added since" figures for the milestones given, read in a few queries. */
 export async function roadmapMilestoneHistory(db: Db, ms: Array<{ id: string; targetDate: string | null }>): Promise<Map<string, MilestoneHistoryView>> {
+  // not state: a per-call local, lives for one call
   const out = new Map<string, MilestoneHistoryView>();
   const ids = ms.map((m) => m.id);
   if (!ids.length) return out;
@@ -217,6 +221,7 @@ export async function roadmapMilestoneHistory(db: Db, ms: Array<{ id: string; ta
   const agentIds = [...new Set(events.map((e) => e.agentId).filter((id): id is string => !!id))];
   const agentNames = new Map((agentIds.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, agentIds)) : []).map((a) => [a.id, a.name]));
   const memberRows = await ticketsOfMilestones(db, ids);
+  // not state: a per-call local, built from the rows just read
   const members = new Map<string, typeof memberRows>();
   for (const t of memberRows) members.set(t.milestoneId, [...(members.get(t.milestoneId) ?? []), t]);
   for (const m of ms) {
