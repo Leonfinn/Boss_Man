@@ -14,7 +14,7 @@
 // belong to the install), other companies, and history with no link (permission decisions, the secret access log).
 import { and, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, budgetPolicies, checkJobs, checkWorkers, companies, engagements, notifications, projects, runs, settings } from "../db/schema.js";
+import { agents, budgetPolicies, checkJobs, checkWorkers, companies, engagements, notifications, projects, runs, secretGrants, settings } from "../db/schema.js";
 
 export const DELETE_MARK = "company-delete:";
 const SLUG_KEY = "runner-slug:";
@@ -52,6 +52,8 @@ export function companyDeleteService(
     cancelRun: (runId: string, companyId: string) => Promise<unknown>;
     /** Stops one queued or running check job. */
     cancelCheck: (jobId: string, reason: string) => Promise<unknown>;
+    /** Tells funding which secret grants the delete cascaded away, so a no-key source forgets the old account's readings. */
+    grantsRemoved?: (companyId: string, grants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId: string | null }>) => Promise<unknown> | void;
     log: (msg: string) => void;
     /** Tells the owner once when a delete stays stuck past DELETE_STUCK_NOTIFY_MS. */
     notify?: (n: { companyId: string; title: string; body: string; link: string }) => Promise<unknown>;
@@ -180,12 +182,17 @@ export function companyDeleteService(
       await save({});
       const agentIds = db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
       const projectIds = db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId));
+      let removedGrants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId: string | null }> = [];
       await withTx(() =>
         db.transaction(async (tx) => {
           // Lock every company row and repeat every check here, so two deletes at once can never remove the last company.
           const lockedRows = (await tx.execute(sql`select id, name from companies order by id for update`)) as unknown as { rows: Array<{ id: string; name: string }> };
           const no = await refusalWith(tx as unknown as Db, companyId, m.name, lockedRows.rows);
           if (no) throw no;
+          removedGrants = await tx
+            .select({ secretId: secretGrants.secretId, companyId: secretGrants.companyId, envName: secretGrants.envName, deployTargetId: secretGrants.deployTargetId })
+            .from(secretGrants)
+            .where(eq(secretGrants.companyId, companyId));
           await tx
             .delete(budgetPolicies)
             .where(
@@ -206,6 +213,9 @@ export function companyDeleteService(
           await tx.delete(settings).where(and(like(settings.key, `%${companyId}%`), keep));
         }),
       );
+      if (removedGrants.length && deps.grantsRemoved) {
+        await Promise.resolve(deps.grantsRemoved(companyId, removedGrants)).catch((err: unknown) => deps.log(`deleting company ${companyId} could not clear funding readings for its removed grants: ${String((err as Error)?.message ?? err)}`));
+      }
       deps.log(`company ${companyId} ("${m.name}") deleted by the owner; ${purged.slug ? `runner ${purged.slug} removed, ${purged.freedBytes} bytes freed${purged.folderRemoved ? "" : ", folder left for an older launcher"}` : purged.launcher ? "no launcher runner" : "no launcher; hand-registered runner and folder left on the host"}`);
       return { name: m.name, freedBytes: purged.freedBytes, folderLeft: !purged.folderRemoved, leftOnHost: !purged.launcher };
     } catch (err) {

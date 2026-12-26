@@ -412,6 +412,34 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     return "secretId" in found ? deps.reveal(found.secretId) : null;
   }
 
+  /** BOS-3869: the env names holding a provider key, for comparing which account a no-key source reads. */
+  const PROVIDER_KEY_ENV: Record<string, string> = { ...PROVIDER_USAGE_ENV, synthetic: "SYNTHETIC_API_KEY" };
+  type ProviderGrant = { secretId: string; companyId: string; envName: string; deployTargetId: string | null };
+
+  async function grantsForEnv(envName: string): Promise<ProviderGrant[]> {
+    return db
+      .select({ secretId: secretGrants.secretId, companyId: secretGrants.companyId, envName: secretGrants.envName, deployTargetId: secretGrants.deployTargetId })
+      .from(secretGrants)
+      .where(eq(secretGrants.envName, envName));
+  }
+
+  /** Every company that ever used this source, skipping kept cost rows whose company has gone. */
+  async function companiesThatUsed(sourceId: string): Promise<Set<string>> {
+    const booked = await db.selectDistinct({ id: costEvents.companyId }).from(costEvents).where(eq(costEvents.fundingSourceId, sourceId));
+    const ran = await db.selectDistinct({ id: runs.companyId }).from(runs).where(eq(runs.fundingSourceId, sourceId));
+    return new Set([...booked, ...ran].map((r) => r.id).filter((id): id is string => id !== null));
+  }
+
+  /** The distinct company-wide keys a no-key source can read, used to tell whether deleting a company changes its account. */
+  function resolvedKeyIds(source: FundingRow, grants: ProviderGrant[], users?: Set<string>): Set<string> {
+    if (source.secretId) return new Set([source.secretId]);
+    const envName = PROVIDER_KEY_ENV[source.provider];
+    if (!envName) return new Set();
+    return new Set(grants.filter((g) => g.envName === envName && !g.deployTargetId && (users === undefined || users.has(g.companyId))).map((g) => g.secretId));
+  }
+
+  const sameKeyIds = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every((id) => b.has(id));
+
   /**
    * Synthetic's key: the one attached to the source, else the company-wide grant (Settings → Secrets), used only when
    * every grant under that name points to the same secret; with two companies on different keys it would be a guess
@@ -621,6 +649,26 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
 
   /** A source's failure entry for the provider-account path, kept apart from the other two. */
   const accountFailedKey = (id: string) => `account:${id}`;
+
+  /** Forgets cached readings, holds and failure backoffs saved from a source's old account. */
+  async function clearSourceAccountReadings(id: string) {
+    await db.transaction(async (tx) => {
+      await tx
+        .update(fundingSources)
+        .set({ usedUpUntil: null, usedUpSince: null, usedUpResetKnown: false, usedUpWindow: null, quotaHeldNotified: false, quotaOverageNotified: false })
+        .where(eq(fundingSources.id, id));
+      await tx.delete(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, id));
+      await tx.delete(providerQuotaReadings).where(eq(providerQuotaReadings.fundingSourceId, id));
+      await tx.delete(providerQuotaWarnings).where(eq(providerQuotaWarnings.fundingSourceId, id));
+      await tx.delete(quotaSamples).where(eq(quotaSamples.fundingSourceId, id));
+      await tx.delete(fundingWindowSummaries).where(eq(fundingWindowSummaries.fundingSourceId, id));
+      await tx.delete(fundingQuotaHolds).where(eq(fundingQuotaHolds.fundingSourceId, id));
+    });
+    refreshing.delete(id);
+    lastFailed.delete(id);
+    lastFailed.delete(usageFailedKey(id));
+    lastFailed.delete(accountFailedKey(id));
+  }
 
   /**
    * The provider's own figure for this cycle, cached like the others, or null for a provider with no
@@ -1063,6 +1111,39 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const [agentsOn] = await db.select({ n: count() }).from(agents).where(eq(agents.fundingSourceId, id));
       await db.delete(fundingSources).where(eq(fundingSources.id, id));
       return { agentsUnlinked: agentsOn!.n };
+    },
+
+    /**
+     * BOS-3869: a deleted company's secret grants went with it (cascade), and its runs and cost rows too. A no-key
+     * source that read its provider key from those grants must forget the old account's readings and hold whenever
+     * the set of keys it can read changes. The deleted company is counted as a user before the delete, even though its
+     * usage rows are gone by now, and kept cost rows with no company are ignored.
+     */
+    async companyGrantsRemoved(change: {
+      companyId: string;
+      grants: Array<{ secretId: string; companyId: string; envName: string; deployTargetId?: string | null }>;
+    }) {
+      const removed = change.grants.filter((g) => g.companyId === change.companyId && !g.deployTargetId);
+      const envNames = new Set(removed.map((g) => g.envName));
+      const providers = Object.entries(PROVIDER_KEY_ENV)
+        .filter(([, env]) => envNames.has(env))
+        .map(([provider]) => provider) as FundingRow["provider"][];
+      const changed: string[] = [];
+      for (const provider of providers) {
+        const envName = PROVIDER_KEY_ENV[provider]!;
+        const current = await grantsForEnv(envName);
+        const gone: ProviderGrant[] = removed.filter((g) => g.envName === envName).map((g) => ({ secretId: g.secretId, companyId: g.companyId, envName, deployTargetId: null }));
+        const before = [...current, ...gone];
+        const rows = await db.select().from(fundingSources).where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
+        for (const source of rows) {
+          const afterUsers = source.provider === "synthetic" ? undefined : await companiesThatUsed(source.id);
+          const beforeUsers = afterUsers ? new Set([...afterUsers, change.companyId]) : undefined;
+          if (sameKeyIds(resolvedKeyIds(source, before, beforeUsers), resolvedKeyIds(source, current, afterUsers))) continue;
+          changed.push(source.id);
+          await clearSourceAccountReadings(source.id);
+        }
+      }
+      return changed;
     },
 
     async list() {

@@ -7,7 +7,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, budgetPolicies, checkJobs, checkWorkers, companies, costEvents, engagements, fundingSources, notifications, projects, runs, secretGrants, secrets, settings, tickets, wikiPages } from "../src/db/schema.js";
+import { agents, budgetPolicies, checkJobs, checkWorkers, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, notifications, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, secrets, settings, tickets, wikiPages } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { companyDeleteService } from "../src/services/company-delete.js";
 
@@ -165,6 +165,60 @@ describe("deleting a company (BOS-3869)", () => {
     // The cascade indexes on the tables linked through tickets are present (migration 0274).
     const idx = (await c.db.execute(sql`select indexname from pg_indexes where indexname in ('activity_ticket', 'runs_run_ticket', 'wakes_ticket') order by 1`)) as unknown as { rows: Array<{ indexname: string }> };
     expect(idx.rows.map((r) => r.indexname)).toEqual(["activity_ticket", "runs_run_ticket", "wakes_ticket"]);
+  });
+
+  it("forgets a no-key source's readings and hold when the deleted company's grant was its only key", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    await c.seed("Main Co");
+    const [source] = await c.db.insert(fundingSources).values({ name: "Synthetic plan", kind: "subscription", provider: "synthetic" }).returning();
+    const [key] = await c.db.insert(secrets).values({ name: "Synthetic account key", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
+    await c.db.insert(secretGrants).values({ secretId: key!.id, companyId: a.company.id, envName: "SYNTHETIC_API_KEY" });
+    await c.db.insert(providerQuotaReadings).values({ fundingSourceId: source!.id, used: 10, limit: 100 });
+    await c.db.insert(providerQuotaWarnings).values({ fundingSourceId: source!.id, period: "p", threshold: 80 });
+    await c.db.insert(quotaSamples).values({ fundingSourceId: source!.id, window: "five_hour", utilization: 0.5 });
+    await c.db.insert(fundingWindowSummaries).values({ fundingSourceId: source!.id, window: "five_hour", resetsAt: new Date(), peakUtilization: 0.5 });
+    await c.db.insert(fundingQuotaHolds).values({ fundingSourceId: source!.id, window: "five_hour" });
+    await c.db.insert(providerUsageReadings).values({ fundingSourceId: source!.id, scope: "key", usedMicros: 123 });
+    await c.db
+      .update(fundingSources)
+      .set({ usedUpUntil: new Date(), usedUpSince: new Date(), usedUpResetKnown: true, usedUpWindow: "monthly", quotaHeldNotified: true, quotaOverageNotified: true })
+      .where(eq(fundingSources.id, source!.id));
+
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(200);
+
+    // The source itself stays, but nothing read from the gone account's key does.
+    const [after] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, source!.id));
+    expect(after).toMatchObject({ usedUpUntil: null, usedUpSince: null, usedUpResetKnown: false, usedUpWindow: null, quotaHeldNotified: false, quotaOverageNotified: false });
+    expect(await c.db.select().from(providerQuotaReadings).where(eq(providerQuotaReadings.fundingSourceId, source!.id))).toEqual([]);
+    expect(await c.db.select().from(providerQuotaWarnings).where(eq(providerQuotaWarnings.fundingSourceId, source!.id))).toEqual([]);
+    expect(await c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source!.id))).toEqual([]);
+    expect(await c.db.select().from(fundingWindowSummaries).where(eq(fundingWindowSummaries.fundingSourceId, source!.id))).toEqual([]);
+    expect(await c.db.select().from(fundingQuotaHolds).where(eq(fundingQuotaHolds.fundingSourceId, source!.id))).toEqual([]);
+    expect(await c.db.select().from(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, source!.id))).toEqual([]);
+  });
+
+  it("keeps a no-key source's readings when another company still reads the same key after the delete", async () => {
+    const c = (ctx = await setup());
+    const a = await c.seed("Trial Co");
+    const b = await c.seed("Main Co");
+    const [source] = await c.db.insert(fundingSources).values({ name: "Ollama plan", kind: "api_payg", provider: "ollama" }).returning();
+    const [key] = await c.db.insert(secrets).values({ name: "Ollama key", kind: "token", ciphertext: "x", wrappedKey: "x", hint: "…xx" }).returning();
+    await c.db.insert(secretGrants).values([
+      { secretId: key!.id, companyId: a.company.id, envName: "OLLAMA_API_KEY" },
+      { secretId: key!.id, companyId: b.company.id, envName: "OLLAMA_API_KEY" },
+    ]);
+    await c.db.update(runs).set({ fundingSourceId: source!.id }).where(eq(runs.id, a.runId));
+    await c.db.update(runs).set({ fundingSourceId: source!.id }).where(eq(runs.id, b.runId));
+    await c.db.insert(providerUsageReadings).values({ fundingSourceId: source!.id, scope: "account", usedMicros: 456 });
+    await c.db.update(fundingSources).set({ usedUpUntil: new Date(), usedUpWindow: "monthly" }).where(eq(fundingSources.id, source!.id));
+
+    expect((await c.req("DELETE", `/api/companies/${a.company.id}`, { name: "Trial Co" })).statusCode).toBe(200);
+
+    expect(await c.db.select().from(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, source!.id))).toHaveLength(1);
+    const [after] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, source!.id));
+    expect(after).toMatchObject({ usedUpWindow: "monthly" });
+    expect(after?.usedUpUntil).not.toBeNull();
   });
 
   it("refuses a wrong name, the last company and a company with open work with another company, and changes nothing", async () => {
