@@ -136,10 +136,13 @@ function isDay(v: unknown): v is UpdateImpactDay {
 /**
  * BOS-4868: whether this ticket's merge check was running at the takeover and had to be run again before the next
  * takeover. Only merge-line events matter: check_started means a check was running; check_queued, attempt, restacked,
- * an ended attempt or a finished check ends that state. After the takeover, only a check_queued/check_started for a
- * different job than the one running at the takeover means it had to run again; a reused row or one carrying that same
- * jobId is the check carrying on. `rerun` is written after the re-run has ended (merge-rounds.ts), so it is ignored in
- * both loops: the re-run's own check_queued, check_started and check_ended rows already give the state.
+ * an ended attempt or a finished check ends that state. A check_queued/check_started carrying the job already running
+ * (reused: true or the same jobId) is the check carrying on, not ending it, and its check_started is backdated to the
+ * job's original start (merge-rounds.ts, started(job)), so it may sort before the reused row. After the takeover, only
+ * a check_queued/check_started for a different job than the one running at the takeover means it had to run again; a
+ * reused or same-job row means it carried on, so the switch is not to blame for anything that happens later either.
+ * `rerun` is written after the re-run has ended (merge-rounds.ts), so it is ignored in both loops: the re-run's own
+ * check_queued, check_started and check_ended rows already give the state.
  */
 export function mergeCheckRestarted(events: LineRow[], takeoverAt: number, nextTakeoverAt: number | null): boolean {
   const at = (r: LineRow) => r.at.getTime();
@@ -151,7 +154,13 @@ export function mergeCheckRestarted(events: LineRow[], takeoverAt: number, nextT
     if (event === "check_started") {
       running = true;
       runningJobId = typeof r.detail.jobId === "string" ? r.detail.jobId : null;
-    } else if (event === "check_queued" || event === "check_ended" || event === "merged" || event === "left" || event === "attempt_failed" || event === "restacked" || event === "attempt") {
+    } else if (event === "check_queued") {
+      const carriedOn = r.detail.reused === true || (runningJobId !== null && r.detail.jobId === runningJobId);
+      if (!carriedOn) {
+        running = false;
+        runningJobId = null;
+      }
+    } else if (event === "check_ended" || event === "merged" || event === "left" || event === "attempt_failed" || event === "restacked" || event === "attempt") {
       running = false;
       runningJobId = null;
     }
@@ -163,8 +172,8 @@ export function mergeCheckRestarted(events: LineRow[], takeoverAt: number, nextT
     if (nextTakeoverAt !== null && t >= nextTakeoverAt) break;
     const event = r.detail.event;
     if (event === "check_queued" || event === "check_started") {
-      if (r.detail.reused === true) continue;
-      if (runningJobId !== null && r.detail.jobId === runningJobId) continue;
+      if (r.detail.reused === true) return false;
+      if (runningJobId !== null && r.detail.jobId === runningJobId) return false;
       return true;
     }
     if (event === "check_ended") {

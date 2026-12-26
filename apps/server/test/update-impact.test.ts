@@ -157,6 +157,33 @@ describe("update impact per day (BOS-3729)", () => {
     expect(days[0]).toMatchObject({ serverUpdates: 1, restartedMerges: 0 });
   });
 
+  it("counts a check carried through one switch that is lost at a second switch (backdated start)", async () => {
+    const t = await ticket("Carried then lost at second switch");
+    await line("2026-12-25T09:51:00Z", "check_started", { ticketId: t, jobId: "job-a" });
+    await line("2026-12-25T10:00:00Z", "takeover");
+    // The new server adopts the running job: check_queued (reused, dated now) and a check_started dated at the job's original start.
+    await line("2026-12-25T10:00:30Z", "check_queued", { ticketId: t, jobId: "job-a", reused: true });
+    await line("2026-12-25T09:51:00Z", "check_started", { ticketId: t, jobId: "job-a" });
+    await line("2026-12-25T10:20:00Z", "takeover");
+    await line("2026-12-25T10:22:00Z", "check_queued", { ticketId: t, jobId: "job-b" });
+    await line("2026-12-25T10:22:01Z", "check_started", { ticketId: t, jobId: "job-b" });
+    const days = await svc().sourceDays(companyId, "2026-12-25", "2026-12-25");
+    expect(days[0]).toMatchObject({ serverUpdates: 2, restartedMerges: 1 });
+  });
+
+  it("does not count a check that carried on through a switch and stopped later for an ordinary restack", async () => {
+    const t = await ticket("Carried on then restacked");
+    await line("2026-12-25T20:50:00Z", "check_started", { ticketId: t, jobId: "job-a" });
+    await line("2026-12-25T20:59:56Z", "takeover");
+    await line("2026-12-25T21:00:30Z", "check_queued", { ticketId: t, jobId: "job-a", reused: true });
+    await line("2026-12-25T21:00:31Z", "check_started", { ticketId: t, jobId: "job-a" });
+    await line("2026-12-25T21:40:00Z", "check_ended", { ticketId: t, passed: null, jobId: "job-a" });
+    await line("2026-12-25T21:45:00Z", "check_queued", { ticketId: t, jobId: "job-b" });
+    await line("2026-12-25T21:45:01Z", "check_started", { ticketId: t, jobId: "job-b" });
+    const days = await svc().sourceDays(companyId, "2026-12-25", "2026-12-25");
+    expect(days[0]).toMatchObject({ serverUpdates: 1, restartedMerges: 0 });
+  });
+
   it("recounts days stored under the old rule instead of comparing them with new days", async () => {
     await line("2026-12-25T20:59:56Z", "takeover");
     const t = await ticket("Mid-check at switch");
