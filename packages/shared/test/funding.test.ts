@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectValueProblem, connectSetsUpElsewhere, connectSaves, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
+import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectAvailable, connectValueProblem, connectSetsUpElsewhere, connectSaves, harnessProviders, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
 
 describe("the connect step's list of ways to pay (BOS-2815)", () => {
   it("covers every provider an agent can run on, with a plan and a key by each other where both exist", () => {
@@ -30,6 +30,22 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
     }
     // Every option is either savable here, set up in its own tool, or (only "other") set in Settings → Secrets.
     for (const o of CONNECT_OPTIONS) expect(connectSaves(o) || connectSetsUpElsewhere(o) || o.id === "other", o.id).toBe(true);
+  });
+
+  it("names a model the account serves for every row, and marks the sign-ins that can't reach an agent yet", () => {
+    // BOS-4794: each row's program, account and model is a valid set; rows whose sign-in can't reach an agent say why and
+    // cannot be picked, while keeping their place in the list.
+    for (const o of CONNECT_OPTIONS) {
+      expect(o.model, o.id).toBeTruthy();
+      expect(harnessProviders(o.harness), o.id).toContain(o.provider);
+      expect(modelFitProblem(o.harness, o.provider, o.model), o.id).toBeNull();
+      const owner = modelProvider(o.model);
+      expect(owner === null || owner === o.provider, o.id).toBe(true);
+    }
+    expect(CONNECT_OPTIONS.filter((o) => !connectAvailable(o)).map((o) => o.id)).toEqual(["chatgpt-plan", "ollama-plan"]);
+    for (const id of ["chatgpt-plan", "ollama-plan"]) {
+      expect(CONNECT_OPTIONS.find((o) => o.id === id)!.notAvailable, id).toMatch(/doesn't reach an agent/);
+    }
   });
 
   it("tells an owner what to do with a key that doesn't look like the provider's", () => {

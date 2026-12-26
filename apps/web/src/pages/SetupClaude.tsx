@@ -2,7 +2,7 @@
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
 import { useRef, useState, type FormEvent } from "react";
-import { CONNECT_OPTIONS, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, providerLabel, type ConnectOption } from "@boss-man/shared";
+import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, providerLabel, type ConnectOption } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
 import { LoadError } from "../components/LoadError";
@@ -66,7 +66,7 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
   if (!ceo) return `${stored} This company has no CEO yet, so choose what pays for it on the "What pays for the CEO" step.`;
   const kept = await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`);
   if (kept) return `${stored} ${kept}`;
-  await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId } });
+  await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
   return `${stored} It also pays for the CEO, so the "What pays for the CEO" step is done.`;
 }
 
@@ -112,6 +112,7 @@ export function theCeoAccountInUse(
  * pasted here, so this is the one pick step 7 offers for a plan row instead of the full funding form.
  */
 export async function runPlan(o: ConnectOption, company: Company, made: Made): Promise<string> {
+  if (!connectAvailable(o)) return `${o.name} isn't available yet: ${o.notAvailable}`;
   if (!made.sourceId) {
     const all = await api<Array<{ id: string; kind: string; provider: string }>>("/api/funding-sources");
     const found = Array.isArray(all) ? all.find((s) => s.kind === o.kind && s.provider === o.provider)?.id : undefined;
@@ -120,7 +121,7 @@ export async function runPlan(o: ConnectOption, company: Company, made: Made): P
   const ceo = company.agents.find((a) => a.role === "ceo");
   const kept = ceo ? await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`) : null;
   if (kept) return kept;
-  if (ceo) await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId } });
+  if (ceo) await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
   return ceo
     ? `${o.name} now pays for the CEO. Sign in to it on the computer the runner runs on, as the steps above say.`
     : "This company has no CEO yet, so there is nothing to point at it. The funding source is ready for when there is.";
@@ -214,6 +215,7 @@ function ConnectDetail({ o, company, onSaved, known }: { o: ConnectOption; compa
   const boxId = `setup-connect-value-${o.id}`;
   const errorId = `${boxId}-error`;
   const hint = connectValueHint(o);
+  if (!connectAvailable(o)) return <p style={{ margin: 0 }}>Not available yet: {o.notAvailable}</p>;
   if (!connectSaves(o)) {
     // A plan set up in its own tool says how to install and sign in; "Other" (several values) says where it is set.
     if (connectSetsUpElsewhere(o)) {
@@ -304,13 +306,31 @@ export function ConnectList({ options, open, company, known, onPick, onSaved }: 
   return (
     <div role="list" aria-label="Ways to connect an agent" className="connect-list">
       {options.map((o) => {
-        const isOpen = open === o.id;
+        const available = connectAvailable(o);
+        const isOpen = open === o.id && available;
         return (
           <div key={o.id} role="listitem" className="connect-row" data-testid={`setup-connect-row-${o.id}`}>
-            <button type="button" className="connect-pick" aria-expanded={isOpen} onClick={() => onPick(o.id)}>
+            <button
+              type="button"
+              className="connect-pick"
+              aria-expanded={isOpen}
+              disabled={!available}
+              title={o.notAvailable}
+              onClick={() => {
+                if (available) onPick(o.id);
+              }}
+            >
               <span className="connect-name">{o.name}</span>
               <span className="connect-meta">
-                {o.cost} · {o.needs === "browser" ? "Browser only" : "One command on a computer"}
+                {available ? (
+                  <>
+                    {o.cost} · {o.needs === "browser" ? "Browser only" : "One command on a computer"}
+                  </>
+                ) : (
+                  <>
+                    {"Not available yet"} · {o.cost}
+                  </>
+                )}
               </span>
             </button>
             {isOpen && (

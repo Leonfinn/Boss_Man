@@ -61,7 +61,7 @@ export const OWNER_CONTROLS = {
     // The connect, git-token and runner steps (BOS-1495, BOS-2815: one row per way to pay, then its Save; the connect
     // step's "How this works" links go in a new tab, so they are links, not buttons, and are not listed here), then
     // the credentials, funding and project panels Setup shares with Settings and Projects.
-    "Browser only", "One command on a computer", "Save and connect", "Go back to the connect step",
+    "Browser only", "One command on a computer", "Not available yet", "Save and connect", "Go back to the connect step",
     // The git-token step's box and Check button (BOS-2823).
     "Save the token",
     "Start the runner",

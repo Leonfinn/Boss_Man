@@ -51,9 +51,12 @@ export const harnessProviders = (harness: string): readonly string[] => HARNESS_
 /** Why this harness can't run on this provider, in words for the Agents page; null when it can (or either is unset). */
 export function harnessProviderProblem(harness: string, provider: string): string | null {
   if (!harness || !provider) return null;
-  if (harness === "antigravity" && provider !== "google") return `Antigravity (Google) runs only on a Google subscription, so it can't be paid from ${providerLabel(provider)}.`;
+  if (harness === "antigravity" && provider !== "google") return `Antigravity (Google) runs only on a Google subscription, so it can't be paid from ${providerLabel(provider)}. Pick a Google subscription.`;
   if (provider === "google" && harness !== "antigravity") return `A Google subscription runs only through Google's own Antigravity tool (Google's terms), so ${harnessLabel(harness)} can't use it. Pick the Antigravity (Google) harness.`;
-  if (!harnessProviders(harness).includes(provider)) return `${harnessLabel(harness)} can't run on ${providerLabel(provider)}.`;
+  if (!harnessProviders(harness).includes(provider)) {
+    const allowed = harnessProviders(harness).map(providerLabel);
+    return `${harnessLabel(harness)} can't run on ${providerLabel(provider)}.${allowed.length ? ` Use ${allowed.join(", ")}, or choose OpenCode for this provider.` : ""}`;
+  }
   return null;
 }
 
@@ -179,6 +182,10 @@ export type ConnectOption = {
   secret: { kind: SecretKind; envName: string } | null;
   /** The harness its agents run on, so the runner reports the right models. */
   harness: Harness;
+  /** The model the setup wizard sets on the CEO for this account, one the account serves. */
+  model: string;
+  /** Why this row can't be picked yet, in plain words; absent when it can be. */
+  notAvailable?: string;
   /** The value's expected start, for the plain error under the box; null when Boss Man can't tell. */
   valueStarts: string | null;
   /** Who makes it on the web (shown with "confirmed on <date>" or "not yet confirmed" as the site changes it). */
@@ -203,6 +210,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "anthropic",
     secret: { kind: "claude_oauth_token", envName: "CLAUDE_CODE_OAUTH_TOKEN" },
     harness: "claude",
+    model: "claude-sonnet-4-5",
     valueStarts: "sk-ant-oat01-",
     steps: null,
     command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "27 November 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
@@ -218,6 +226,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "anthropic",
     secret: { kind: "anthropic_api_key", envName: "ANTHROPIC_API_KEY" },
     harness: "claude",
+    model: "claude-sonnet-4-5",
     valueStarts: "sk-ant-api",
     steps: { site: "platform.claude.com: Billing (buy credit), then Spend limits (set a monthly cap), then API keys → Create key", url: "https://platform.claude.com/settings/keys", checked: "27 November 2026", note: "Anthropic's help pages; not yet walked through in a signed-in Console." },
     command: null,
@@ -233,6 +242,8 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "openai",
     secret: null,
     harness: "codex",
+    model: "gpt-5",
+    notAvailable: "Signing in to Codex on the runner's computer doesn't reach an agent running inside its container yet.",
     valueStarts: null,
     steps: null,
     command: null,
@@ -255,6 +266,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "openai",
     secret: { kind: "openai_api_key", envName: "OPENAI_API_KEY" },
     harness: "codex",
+    model: "gpt-5",
     valueStarts: "sk-",
     steps: { site: "platform.openai.com: Billing (add credit and a monthly limit), then API keys → Create new secret key", url: "https://platform.openai.com/api-keys", checked: "not yet confirmed", note: "OpenAI changes this console often; check the page before following it." },
     command: null,
@@ -270,6 +282,8 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "ollama",
     secret: null,
     harness: "opencode",
+    model: "ollama-cloud/kimi-k3.1-pro",
+    notAvailable: "Signing in to Ollama on the runner's computer doesn't reach an agent running inside its container yet.",
     valueStarts: null,
     steps: null,
     command: null,
@@ -292,6 +306,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "ollama",
     secret: { kind: "generic", envName: "OLLAMA_API_KEY" },
     harness: "opencode",
+    model: "ollama-cloud/kimi-k3.1-pro",
     valueStarts: null,
     steps: { site: "ollama.com: Settings → Keys → Create key", url: "https://ollama.com/settings/keys", checked: "not yet confirmed", note: "Ollama's own pages; not yet walked through in a signed-in account." },
     command: null,
@@ -307,6 +322,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "synthetic",
     secret: { kind: "generic", envName: "SYNTHETIC_API_KEY" },
     harness: "opencode",
+    model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
     valueStarts: null,
     steps: { site: "synthetic.new: API keys → Create key", url: "https://synthetic.new/", checked: "not yet confirmed", note: "Synthetic's own pages; not yet walked through in a signed-in account." },
     command: null,
@@ -321,7 +337,10 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     kind: "api_payg",
     provider: "openrouter",
     secret: { kind: "generic", envName: "OPENROUTER_API_KEY" },
+    // OpenCode is the right harness here: its key is OPENROUTER_API_KEY, which only OpenCode reads (the runner's
+    // model-login list and the server's probe list); Claude Code has no OpenRouter login in the runner.
     harness: "opencode",
+    model: "openrouter/anthropic/claude-sonnet-4",
     valueStarts: null,
     steps: { site: "openrouter.ai: Credits (buy credit and set a limit), then Keys → Create key", url: "https://openrouter.ai/keys", checked: "not yet confirmed", note: "OpenRouter's own pages; not yet walked through in a signed-in account." },
     command: null,
@@ -340,6 +359,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "google",
     secret: null,
     harness: "antigravity",
+    model: "gemini-3-pro",
     valueStarts: null,
     steps: null,
     command: null,
@@ -362,6 +382,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "gateway",
     secret: null,
     harness: "claude",
+    model: "claude-sonnet-4-5",
     valueStarts: null,
     steps: null,
     command: null,
@@ -369,6 +390,9 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     guide: "agents-and-models",
   },
 ];
+
+/** Whether a connect row can be picked and saved in the wizard; false while its sign-in can't reach an agent yet. */
+export const connectAvailable = (o: ConnectOption): boolean => !o.notAvailable;
 
 /** The env variables the connect step can save: a plan's or key's own, and the others (each harness has a key it starts on). */
 export const CONNECT_ENV_NAMES: readonly string[] = CONNECT_OPTIONS.flatMap((o) => (o.secret ? [o.secret.envName] : []));

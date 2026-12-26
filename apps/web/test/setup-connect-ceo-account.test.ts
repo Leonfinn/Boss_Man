@@ -13,7 +13,7 @@ vi.mock("../src/api", () => ({
     return {};
   },
 }));
-const { runConnect } = await import("../src/pages/SetupClaude");
+const { runConnect, runPlan } = await import("../src/pages/SetupClaude");
 const { theCeoAccountInUse } = await import("../src/pages/SetupClaude");
 
 const ollama = CONNECT_OPTIONS.find((o) => o.provider === "ollama" && o.secret)!;
@@ -44,6 +44,12 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
       expect(created, `${option.id} posts its secret`).toBeTruthy();
       expect(created!.body, `${option.id} sends no endsOn`).not.toHaveProperty("endsOn");
     }
+  });
+  it("leaves the CEO on its old account when a sign-in plan row is picked", async () => {
+    const google = CONNECT_OPTIONS.find((o) => o.id === "google-plan")!;
+    const msg = await runPlan(google, company("old"), { sourceId: "new" });
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    expect(msg).toContain("still paid from App Co Claude plan");
   });
 });
 
