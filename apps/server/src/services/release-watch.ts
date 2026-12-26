@@ -15,7 +15,7 @@ const UPDATER_WATCH_INCIDENT_SEEN_KEY = "updater_watch_incident_seen";
 const UPDATER_LOG_CAP_NOTICE_SEEN_KEY = "updater_log_cap_notice_seen";
 export const COMPOSE_LOG_CAP_COMMAND = "docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy";
 const VALID_COMPOSE_LOG_CAP_SERVICES = new Set(["db", "backup", "proxy", "setup"]);
-const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
+export const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DAY_MS = 24 * 3_600_000;
 /** After a failed check, try again this soon, and say nothing. */

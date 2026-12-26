@@ -85,6 +85,16 @@ export async function findReleaseManager(db: Db, companyId: string) {
   return team.find((a) => a.template === "release-manager") ?? team.find((a) => a.title === "Release Manager") ?? team.find((a) => /^release manager$/i.test(a.name.split(" - ")[0]!.trim())) ?? null;
 }
 
+/** Where a release ticket goes: a project called Releases, else the company's newest open project (BOS-4228: shared with the install-result watch). */
+export async function releasesProjectIdOf(db: Db, companyId: string) {
+  const open = await db
+    .select({ id: projects.id, name: projects.name })
+    .from(projects)
+    .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt)))
+    .orderBy(desc(projects.createdAt));
+  return (open.find((p) => p.name.trim().toLowerCase() === RELEASES_PROJECT.toLowerCase()) ?? open[0])?.id ?? null;
+}
+
 export const releaseLogService = (
   db: Db,
   deps: {
@@ -113,14 +123,7 @@ export const releaseLogService = (
   const releaseManagerOf = (companyId: string) => findReleaseManager(db, companyId);
 
   /** Where the ticket goes: a project called Releases, else the company's newest open project. */
-  async function releasesProjectId(companyId: string) {
-    const open = await db
-      .select({ id: projects.id, name: projects.name })
-      .from(projects)
-      .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt)))
-      .orderBy(desc(projects.createdAt));
-    return (open.find((p) => p.name.trim().toLowerCase() === RELEASES_PROJECT.toLowerCase()) ?? open[0])?.id ?? null;
-  }
+  const releasesProjectId = (companyId: string) => releasesProjectIdOf(db, companyId);
 
   async function seenOf(companyId: string): Promise<Seen> {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, `${SEEN_PREFIX}${companyId}`));

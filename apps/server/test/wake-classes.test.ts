@@ -380,6 +380,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/github-watch.ts": NEVER_DROPPED + " (github feedback and github security are scheduled)",
     "services/review.ts": DROP_RECORDED + " (ci passed is scheduled and never dropped)",
     "services/release-log.ts": CHECKS_OUTCOME + " (a dropped release wake is logged and retried next pass)",
+    "services/release-result-watch.ts": CHECKS_OUTCOME + " (a dropped install-result wake is logged, the release is not marked seen, and the next pass wakes again)",
     "services/review-kinds.ts": NEVER_DROPPED,
     "services/runs.ts": NEVER_DROPPED,
     "services/scheduler.ts": CHECKS_OUTCOME + " (check due retries next tick; nudge reports the drop)",
