@@ -46,6 +46,15 @@ describe("the red bar", () => {
     expect(screen.getByRole("link", { name: "Agents" }).getAttribute("href")).toBe("#/agents");
   });
 
+  it("keeps Finish setting up when the runner is also missing, since Agents can't connect it (BOS-4794 review)", () => {
+    render(<StartBlockBar block={{ items: [item("claude"), item("runner")], noFunding: ["w1"], blockedNames: ["Fern"], ceoBlocked: false, someCanStart: true }} />);
+    const bar = screen.getByTestId("start-block-bar");
+    expect(bar.textContent).toContain("Fern can't start yet.");
+    expect(bar.textContent).toContain("an account to run on and a connected runner");
+    expect(screen.getByRole("link", { name: "Finish setting up" }).getAttribute("href")).toBe("#/setup");
+    expect(screen.queryByRole("link", { name: "Agents" })).toBeNull();
+  });
+
   it("is gone when nothing is missing, or the read hasn't come", () => {
     const { container, rerender } = render(<StartBlockBar block={block()} />);
     expect(container.textContent).toBe("");
@@ -84,14 +93,15 @@ describe("the calm lines", () => {
     expect(screen.getByText("No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.")).toBeTruthy();
   });
 
-  it("the usage line doesn't say every agent can start when none can", () => {
-    const usage = (cantStart: boolean) => healthLines({ health: { usage: { agents: 0, accounts: [], firstResetAt: null } }, merges: null, stuck: null, running: 0, companyId: "c1", cantStart }).find((l) => l.key === "usage")!;
-    expect(usage(false).text).toBe("Every agent can start when it has work.");
+  it("the usage line doesn't say every agent can start when none, or only some, can start", () => {
+    const usage = (cantStart: boolean, startBlocked = cantStart) => healthLines({ health: { usage: { agents: 0, accounts: [], firstResetAt: null } }, merges: null, stuck: null, running: 0, companyId: "c1", cantStart, startBlocked }).find((l) => l.key === "usage")!;
+    expect(usage(false, false).text).toBe("Every agent can start when it has work.");
+    expect(usage(false, true).text).not.toMatch(/Every agent can start/);
     expect(usage(true).text).not.toMatch(/Every agent can start/);
     expect(usage(true).href).toBe("#/setup");
   });
 
-  it("the Dashboard health line stays quiet about 'no agent can start' when one agent is blocked and another can start (BOS-4794 review)", async () => {
+  it("the Dashboard health line doesn't claim every agent can start when one agent is blocked and another can start (BOS-4794 review)", async () => {
     stubFetchByUrl({
       "/api/companies/c1/dashboard": {
         agents: [],
@@ -108,7 +118,8 @@ describe("the calm lines", () => {
     const company = { id: "c1", name: "App Co", mission: null, paused: false, ticketPrefix: "BOS", agents: [] } as unknown as Company;
     render(<Dashboard company={company} />);
     expect(await screen.findByText("The CEO can't start yet.")).toBeTruthy();
-    expect(await screen.findByText("Every agent can start when it has work.")).toBeTruthy();
+    expect(await screen.findByText("No usage limit holds.")).toBeTruthy();
+    expect(screen.queryByText("Every agent can start when it has work.")).toBeNull();
     expect(screen.queryByText("No usage limit holds, but no agent can start yet")).toBeNull();
   });
 });

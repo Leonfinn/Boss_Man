@@ -250,7 +250,8 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   // The Merges line and the banner share one read of the Merge queue; a failed read leaves the line "couldn't check".
   const merges = usePoll((signal) => (company ? api<MergeHealthView>(`/api/companies/${company.id}/merge-queue`, { signal }).catch(() => null) : Promise.resolve(null)), 20_000, `dash-merges-${company?.id ?? "none"}`);
   const startBlock = useStartBlock(company?.id);
-  const cantStart = !!startBlock && startBlock.items.length > 0 && !startBlock.someCanStart;
+  const startBlocked = !!startBlock && startBlock.items.length > 0;
+  const cantStart = startBlocked && !startBlock.someCanStart;
   const hasCode = useHasCode();
   if (!company) return <NoCompany />;
   if (data.error && !away(data.error)) return <LoadError what="the dashboard" message={data.error.message} onRetry={data.reload} />;
@@ -265,7 +266,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   const stuck = merges.data && !company.paused ? stuckSummary(merges.data) : null;
   const slow = merges.data && !company.paused ? slowSummary(merges.data) : null;
   const paused = merges.data && !company.paused ? pausedSummary(merges.data) : null;
-  const lines = healthLines({ health: d.health ?? {}, merges: merges.data, stuck, slow, running: s.running, companyId: company.id, hasCode, cantStart });
+  const lines = healthLines({ health: d.health ?? {}, merges: merges.data, stuck, slow, running: s.running, companyId: company.id, hasCode, cantStart, startBlocked });
   return (
     <>
       <header className="page-head">

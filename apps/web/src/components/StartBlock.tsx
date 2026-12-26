@@ -28,7 +28,8 @@ export function StartBlockBar({ block }: { block: StartBlock | null }) {
   const who = names.length === 1 ? names[0]! : names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : "";
   const heading = partial ? `${who.charAt(0).toUpperCase()}${who.slice(1)} can't start yet.` : "Your agents can't start yet.";
   // The wizard only sets the CEO's account; another agent's account is changed on the Agents page (BOS-4794 review).
-  const fixAgents = names.length > 0 && block.ceoBlocked === false;
+  // Agents can't connect the runner, so only link there when the account is the one thing missing.
+  const fixAgents = names.length > 0 && block.ceoBlocked === false && block.items.every((i) => i.id === "claude");
   return (
     <div className="banner start-block" role="alert" data-testid="start-block-bar">
       <span>

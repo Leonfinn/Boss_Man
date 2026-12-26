@@ -52,6 +52,9 @@ const partialHtml = pageHtml(
 const workerHtml = pageHtml(
   <StartBlockBar block={{ items: [{ id: "claude", label: "an account to run on" }], noFunding: ["w1"], blockedNames: ["Fern"], ceoBlocked: false, someCanStart: true }} />,
 );
+const workerRunnerHtml = pageHtml(
+  <StartBlockBar block={{ items: [{ id: "claude", label: "an account to run on" }, { id: "runner", label: "a connected runner" }], noFunding: ["w1"], blockedNames: ["Fern"], ceoBlocked: false, someCanStart: true }} />,
+);
 
 const read = () => {
   const bar = document.querySelector<HTMLElement>("[data-testid=start-block-bar]")!;
@@ -127,6 +130,25 @@ describe.skipIf(!browser)("the start-block bar in a real browser (BOS-2814)", ()
         expect(got.overflow).toBeLessThanOrEqual(1);
         expect(got.pageOverflow).toBeLessThanOrEqual(1);
         if (scratch) await page.screenshot({ path: `${scratch}/start-block-worker-${d.name}.png`, fullPage: true });
+      } finally {
+        await page.close();
+      }
+    });
+    it(`${d.name} (BOS-4794 review): a blocked worker with the runner missing goes to Finish setting up`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(workerRunnerHtml, { waitUntil: "load" });
+        const got = await page.evaluate(read);
+        expect(got.text).toContain("Fern can't start yet.");
+        expect(got.text).not.toContain("Your agents can't start yet.");
+        expect(got.text).toContain("Missing: an account to run on and a connected runner");
+        expect(got.text).toContain("Finish setting up");
+        expect(got.text).not.toContain("Agents");
+        expect(got.buttonVisible).toBe(true);
+        expect(got.buttonInside).toBe(true);
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        expect(got.pageOverflow).toBeLessThanOrEqual(1);
+        if (scratch) await page.screenshot({ path: `${scratch}/start-block-worker-runner-${d.name}.png`, fullPage: true });
       } finally {
         await page.close();
       }
