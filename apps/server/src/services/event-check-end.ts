@@ -22,7 +22,7 @@
 // own and whose assignee reports. Since a criterion that only now gets an end may be weeks past its 7 days, nothing
 // closes with less than a day's notice: a criterion not yet warned about with less than a day left gets a day from the
 // warning (warnOnce).
-import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import {
   DURATION_WATCH_NOT_OBSERVED,
   WATCH_DEFAULT_DAYS,
@@ -196,7 +196,7 @@ export type EventCheckDeps = {
   /** Wakes the check ticket's assignee (never dropped: the reason is in the waiting class). */
   notify: (agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>;
   /** Closes a ticket (the done hook writes the result on the parent); cancelled when a watch ends with no result. */
-  close: (ticketId: string, outcome?: "completed" | "cancelled") => Promise<unknown>;
+  close: (ticketId: string, outcome?: "completed" | "cancelled", detail?: Record<string, unknown>) => Promise<unknown>;
   /** BOS-4626: logs a ticket whose sweep step threw, so one bad row does not stop the rest of the pass. */
   log?: (line: string) => void;
 };
@@ -220,9 +220,6 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     const n = check.checksCriterion!;
     const criterion = readCriteria(parent.acceptanceCriteria)[n - 1];
     if (!criterion || !isAfterMerge(criterion)) continue;
-    // BOS-4626: a check ticket with an open owner card (the owner's answer is its reading) is left to its assignee,
-    // as buildWatchSweep does, so a card is never left open for a ticket Boss Man just closed.
-    if ((await openCardIds(db, check.id)).length) continue;
     // BOS-2962: every criterion but a duration watch ends; an old one the runner could never observe has its own line.
     // DR-080: a duration watch ends too, at its own length (durationWatchEndsAt), with its own line.
     const kind = watchKind(criterionText(criterion), check.createdAt);
@@ -269,6 +266,10 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     const due = new Date(Math.max(...ends.map((d) => d.getTime())));
     // Outside the warning window neither warnOnce nor the end path reads any card, so keep the 60-second sweep off them.
     if (due.getTime() - now.getTime() > EVENT_WATCH_WARN_HOURS * HOUR) continue;
+    // BOS-4626: a check ticket with an open owner card (the owner's answer is its reading) is left to its assignee,
+    // as buildWatchSweep does, so a card is never left open for a ticket Boss Man just closed. Whoever raised the card
+    // (the assignee, or the CEO if it has none) chases an answer; Boss Man does not close it under the card.
+    if ((await openCardIds(db, check.id)).length) continue;
     if (allReported) {
       if (due.getTime() > now.getTime()) continue;
       await deps.close(check.id);
@@ -312,7 +313,7 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     if (w.ends.getTime() > now.getTime()) continue;
     if (stopped) {
       const numbers = [...new Set([...readingNumbers, ...unresolvedNumbers])].sort((a, b) => a - b);
-      const alertAt = await wakeNeedsReading(db, deps, check, ref, numbers, failed, now, { unresolved: unresolvedNumbers });
+      const alertAt = await wakeNeedsReading(db, deps, check, ref, numbers, failed, now, { due, unresolved: unresolvedNumbers });
       // BOS-4626: one alert, then a short grace to report counted from the alert itself (not the end date, so a server
       // off past the end still gives 12 hours); after that the watch closes as not observed with the criterion left
       // unreported, so it never sits in Watching for ever or writes a false pass.
@@ -327,7 +328,7 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
         key: `event-check-closed-unobserved:${check.id}:${numbers.join(",")}`,
         summary: `Watch ended and closed as not observed: ${which} left not reported.`,
       });
-      await deps.close(check.id, "cancelled");
+      await deps.close(check.id, "cancelled", { watchEndClosed: true });
       closed++;
       continue;
     }
@@ -479,7 +480,7 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
       }
       if (readings.length) {
         const numbers = readings.map((x) => x.n);
-        const alertAt = await wakeNeedsReading(db, deps, t, ref, numbers, failed, now);
+        const alertAt = await wakeNeedsReading(db, deps, t, ref, numbers, failed, now, { due });
         // BOS-4626: one alert, then a short grace counted from the alert itself. After it the watch closes as not
         // observed with the reading criteria left unreported, so a watch nobody answers never sits in Watching for ever.
         // A merged, live build closes as completed (never cancelled: it shipped), and only from Watching with nothing
@@ -532,10 +533,34 @@ export const WATCHED_CHECK_FAILED_REASON = "watched check failed";
  * "not reported": Boss Man records why and wakes the assignee to take the reading and report it, or the CEO when the
  * ticket is already done. Keyed so a later pass over the same ticket does not wake anyone again.
  */
-async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, numbers: number[], failed: Map<number, string>, now: Date, opts: { unresolved?: readonly number[] } = {}): Promise<Date> {
-  const key = `watch-needs-reading:${t.id}:${numbers.join(",")}`;
-  const [told] = await db.select({ id: activity.id, at: activity.at }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "after_merge_check"), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
+async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, numbers: number[], failed: Map<number, string>, now: Date, opts: { due: Date; unresolved?: readonly number[] }): Promise<Date> {
+  // BOS-4626: the alert belongs to this end date and carries its grace, so an alert for an older end (or a legacy
+  // row from before this change) never starts the 12 hours at a moved date. One key per end; the criteria are in
+  // the detail so a part report reuses the same alert and its grace.
+  const key = `watch-needs-reading:${t.id}:${opts.due.getTime()}`;
+  const end = opts.due.toISOString();
+  const rows = await db
+    .select({ at: activity.at, detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, t.id), eq(activity.kind, "after_merge_check"), sql`${activity.detail}->>'key' = ${key}`))
+    .orderBy(asc(activity.at));
+  const valid = rows.filter((r) => {
+    const d = r.detail as { end?: unknown; graceHours?: unknown } | null;
+    return d?.end === end && d?.graceHours === WATCH_READING_GRACE_HOURS;
+  });
+  const told = valid.find((r) => {
+    const d = r.detail as { criteria?: unknown } | null;
+    const named = Array.isArray(d?.criteria) ? d.criteria.map(Number) : [];
+    return numbers.every((n) => named.includes(n));
+  });
   if (told) return told.at;
+  // not state: locals built from this end's own alert rows on every call.
+  const already = new Set<number>();
+  for (const r of valid) {
+    const d = r.detail as { criteria?: unknown } | null;
+    for (const n of Array.isArray(d?.criteria) ? d.criteria : []) already.add(Number(n));
+  }
+  const criteria = [...new Set([...already, ...numbers])].sort((a, b) => a - b);
   const which = numbers.length > 1 ? `criteria ${numbers.join(" and ")}` : `criterion ${numbers[0]}`;
   const failedNumbers = numbers.filter((n) => failed.has(n));
   const unresolved = new Set(opts.unresolved ?? []);
@@ -544,7 +569,7 @@ async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.
   const whyNotLive = notLiveNumbers.length ? ` ${notLiveNumbers.length > 1 ? "These criteria check" : "This criterion checks"} work that has not merged or gone live yet, so it could not be observed.` : "";
   const needReading = numbers.some((n) => failed.has(n)) || numbers.some((n) => !unresolved.has(n));
   const line = `The watch on ${ref} ended with ${which} not reported.${whyFailed}${whyNotLive} Boss Man did not mark ${numbers.length > 1 ? "them" : "it"} as passed, because ${needReading ? `${numbers.length > 1 ? "they need" : "it needs"} a real reading (a paste, a screenshot, a measured figure)` : "the work it checks is not live"}. Report it: "${numbers[0]} pass: <what you saw>" or "${numbers[0]} fail: <why>". If nothing is reported within ${WATCH_READING_GRACE_HOURS} hours of this alert, Boss Man closes the watch as not observed and records no result.`;
-  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended on ${which}, which ${numbers.length > 1 ? "were" : "was"} left not reported${failedNumbers.length ? " and whose owner card said it did not work" : ""}${notLiveNumbers.length ? " because the work had not merged or gone live" : ""}: not a pass.`, detail: { key, criteria: numbers }, at: now });
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended on ${which}, which ${numbers.length > 1 ? "were" : "was"} left not reported${failedNumbers.length ? " and whose owner card said it did not work" : ""}${notLiveNumbers.length ? " because the work had not merged or gone live" : ""}: not a pass.`, detail: { key, criteria, end, graceHours: WATCH_READING_GRACE_HOURS }, at: now });
   if (t.assigneeAgentId) {
     await deps.notify(t.assigneeAgentId, { ticketId: t.id, reason: WATCH_NEEDS_READING_REASON, priority: 2, note: line }).catch(() => null);
     return now;

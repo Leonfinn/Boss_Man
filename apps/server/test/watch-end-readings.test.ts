@@ -40,7 +40,7 @@ async function setup() {
   const merged = (v: Partial<typeof tickets.$inferInsert> = {}) =>
     ticket({ systemState: "watching", mergeCommit: "a".repeat(40), mergedAt: new Date(Date.now() - 20 * DAY), liveAt: new Date(Date.now() - 20 * DAY), acceptanceCriteria: [READING] as never, stateNote: null, ...v });
   const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
-  const endSweep = (at = new Date()) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome) => built.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true }) });
+  const endSweep = (at = new Date()) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome, detail) => built.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }) });
   // The first pass over a long-past, un-warned watch gives it a day's notice (BOS-2962); the second, an hour past that
   // due date, acts (within BOS-4626's grace before a stopped watch closes as not observed).
   const runOut = async () => {

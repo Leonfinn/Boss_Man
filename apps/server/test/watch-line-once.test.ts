@@ -70,7 +70,7 @@ async function setup() {
   // One database serves every test in this file, and a sweep reads all of it. A sweep at the real clock reaches the
   // tickets earlier tests left at 1 Dec (their 7-day end is 8 Dec 12:00, so from 7 Dec 12:00 they are "ending" and
   // wake their own Dev). Keep only the wakes this company's agents get, so another test's rows can't change this one's result.
-  const sweep = (at: Date) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void (agentId === dev.id || agentId === co.ceo.id ? woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }) : null), close: (id, outcome) => work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true }) });
+  const sweep = (at: Date) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void (agentId === dev.id || agentId === co.ceo.id ? woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }) : null), close: (id, outcome, detail) => work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }) });
   const card = async (id: string) => {
     const cards = (await work.board(project.id)).columns.flatMap((c) => c.tickets);
     return cards.find((t) => t.id === id)!;

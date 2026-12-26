@@ -7,7 +7,7 @@ import { eq } from "drizzle-orm";
 import { readVerdicts } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkTicketLinks, decisions, tickets } from "../src/db/schema.js";
+import { activity, checkTicketLinks, decisions, tickets } from "../src/db/schema.js";
 import { WATCH_NEEDS_READING_REASON, watchEndSweeps } from "../src/services/event-check-end.js";
 import { watchingRule } from "../src/services/watching-state.js";
 
@@ -35,7 +35,7 @@ async function setup() {
   const ticket = async (v: Partial<typeof tickets.$inferInsert>) => (await db.insert(tickets).values({ companyId: company.id, projectId: project.id, title: `Work ${randomUUID().slice(0, 4)}`, assigneeAgentId: dev.id, ...v }).returning())[0]!;
   const card = async (id: string) => (await built.work.board(project.id)).columns.flatMap((col) => col.tickets).find((t) => t.id === id);
   const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
-  const endSweep = (at = new Date()) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome) => built.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true }) });
+  const endSweep = (at = new Date()) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome, detail) => built.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }) });
   return { db, work: built.work, company, dev, project, row, ticket, card, get, woken, endSweep };
 }
 
@@ -248,11 +248,11 @@ describe("BOS-4626: Board and ticket page show the same watch end", () => {
 describe("BOS-4626: the grace counts from the alert, never cancels shipped work, and cannot repeat a note", () => {
   const READING = "On the live server the owner's paste of the readout is quoted on the ticket";
   const EVENT = "On the next real server update, the update card closes by itself";
-  const sweepAt = (c: Awaited<ReturnType<typeof setup>>, at: Date, close?: (id: string, outcome?: "completed" | "cancelled") => Promise<unknown>) =>
+  const sweepAt = (c: Awaited<ReturnType<typeof setup>>, at: Date, close?: (id: string, outcome?: "completed" | "cancelled", detail?: Record<string, unknown>) => Promise<unknown>) =>
     watchEndSweeps(c.db, {
       now: () => at,
       notify: async (agentId, i) => void c.woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }),
-      close: close ?? ((id, outcome) => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true })),
+      close: close ?? ((id, outcome, detail) => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) })),
     });
 
   it("keeps a merged build Watching through the alert and closes it completed 12 hours after the alert, never cancelled", async () => {
@@ -345,12 +345,12 @@ describe("BOS-4626: the grace counts from the alert, never cancels shipped work,
     await sweepAt(c, new Date(live.getTime() + 7 * DAY + HOUR));
     const closeAt = new Date(live.getTime() + 7 * DAY + 14 * HOUR);
     let failures = 0;
-    const flaky = async (id: string, outcome?: "completed" | "cancelled") => {
+    const flaky = async (id: string, outcome?: "completed" | "cancelled", detail?: Record<string, unknown>) => {
       if (id === first.id && failures < 4) {
         failures++;
         throw new Error("refused");
       }
-      return c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true });
+      return c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) });
     };
     for (let i = 0; i < 4; i++) await sweepAt(c, closeAt, flaky);
     expect(failures).toBe(4);
@@ -385,5 +385,176 @@ describe("BOS-4626: the grace counts from the alert, never cancels shipped work,
     const foldedRow = await c.row(folded.id);
     expect(readVerdicts(foldedRow.acceptanceCriteria as never, foldedRow.stateNote).map((r) => r.verdict)).toEqual([null]);
     expect(foldedRow.stateNote ?? "").not.toMatch(/\bpass\b/i);
+  });
+});
+
+describe("BOS-4626 round 3: hand-cancelled checks, moved ends, and part reports", () => {
+  const READING = "On the live server the owner's paste of the readout is quoted on the ticket";
+  const EVENT = "On the next real server update, the update card closes by itself";
+  const sweepAt = (c: Awaited<ReturnType<typeof setup>>, at: Date) =>
+    watchEndSweeps(c.db, {
+      now: () => at,
+      notify: async (agentId, i) => void c.woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }),
+      close: (id, outcome, detail) => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }),
+    });
+
+  it("a check cancelled by hand with a pass on its note records nothing on its main build", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    for (const note of ["1 pass: saw it on the old build", "Criterion 1 passed on the test copy, not on the live server. Cancelled as a duplicate."]) {
+      const parent = await c.ticket({ systemState: "watching", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: EVENT, after: "merge" }], stateNote: null });
+      const check = await c.ticket({ systemState: "watching", checksTicketId: parent.id, checksCriterion: 1, acceptanceCriteria: [EVENT], stateNote: note, createdAt: new Date() });
+      await c.work.updateTicket(check.id, { state: "done", outcome: "cancelled", overLimit: true });
+      const after = await c.row(parent.id);
+      expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null]);
+      expect(after.stateNote ?? "").not.toMatch(/\bpass\b/i);
+      expect(after.systemState).toBe("watching");
+    }
+  });
+
+  it("a check cancelled by hand with passes on its note records nothing on a folded build either", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const parent = await c.ticket({ systemState: "watching", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: EVENT, after: "merge" }], stateNote: null });
+    const folded = await c.ticket({ systemState: "watching", mergeCommit: "c".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: READING, after: "merge" }], stateNote: null });
+    const check = await c.ticket({
+      systemState: "watching",
+      checksTicketId: parent.id,
+      checksCriterion: 1,
+      acceptanceCriteria: [EVENT, `For HOL-2 criterion 1, once HOL-2 is live: ${READING}`],
+      stateNote: "1 pass: saw main; 2 pass: saw folded",
+      createdAt: new Date(),
+    });
+    await c.db.insert(checkTicketLinks).values({ checkTicketId: check.id, ownCriterion: 2, ticketId: folded.id, criterion: 1, appended: true });
+    await c.work.updateTicket(check.id, { state: "done", outcome: "cancelled", overLimit: true });
+    for (const id of [parent.id, folded.id]) {
+      const after = await c.row(id);
+      expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null]);
+      expect(after.stateNote ?? "").not.toMatch(/\bpass\b/i);
+      expect(after.systemState).toBe("watching");
+    }
+  });
+
+  it("a check reopened after a watch-end close and then cancelled by hand still records nothing", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const parent = await c.ticket({ systemState: "watching", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: READING, after: "merge" }], stateNote: null });
+    const check = await c.ticket({ systemState: "watching", checksTicketId: parent.id, checksCriterion: 1, acceptanceCriteria: [READING], createdAt: new Date() });
+    await sweepAt(c, new Date(live.getTime() + 6 * DAY));
+    await sweepAt(c, new Date(live.getTime() + 7 * DAY + HOUR));
+    await sweepAt(c, new Date(live.getTime() + 7 * DAY + 14 * HOUR));
+    expect([(await c.row(check.id)).systemState, (await c.row(check.id)).outcome]).toEqual(["done", "cancelled"]);
+    await c.work.updateTicket(check.id, { state: "watching", stateNote: "1 pass: saw it on the old build", overLimit: true });
+    await c.work.updateTicket(check.id, { state: "done", outcome: "cancelled", overLimit: true });
+    const after = await c.row(parent.id);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null]);
+    expect(after.stateNote ?? "").not.toMatch(/\bpass\b/i);
+  });
+
+  it("a check whose end moves after its alert gets a new alert for the new end and restarts the 12 hours", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 30 * DAY);
+    const firstEnd = new Date(live.getTime() + 7 * DAY);
+    const movedEnd = new Date(live.getTime() + 20 * DAY);
+    const parent = await c.ticket({ systemState: "done", outcome: "completed", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: READING, after: "merge" }], stateNote: null });
+    const check = await c.ticket({ systemState: "watching", checksTicketId: parent.id, checksCriterion: 1, acceptanceCriteria: [READING], watchUntil: firstEnd, createdAt: new Date() });
+    await sweepAt(c, new Date(firstEnd.getTime() - DAY));
+    expect(c.woken.map((w) => w.reason)).toEqual(["event check ending"]);
+    c.woken.length = 0;
+    await sweepAt(c, new Date(firstEnd.getTime() + HOUR));
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: check.id }]);
+    c.woken.length = 0;
+    await c.db.update(tickets).set({ watchUntil: movedEnd }).where(eq(tickets.id, check.id));
+    await sweepAt(c, new Date(movedEnd.getTime() + HOUR));
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: check.id }]);
+    expect((await c.row(check.id)).systemState).toBe("watching");
+    c.woken.length = 0;
+    await sweepAt(c, new Date(movedEnd.getTime() + 2 * HOUR));
+    expect(c.woken).toEqual([]);
+    await sweepAt(c, new Date(movedEnd.getTime() + 11 * HOUR));
+    expect((await c.row(check.id)).systemState).toBe("watching");
+    await sweepAt(c, new Date(movedEnd.getTime() + 13 * HOUR));
+    const after = await c.row(check.id);
+    expect([after.systemState, after.outcome]).toEqual(["done", "cancelled"]);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null]);
+  });
+
+  it("a build whose end moves after its alert gets a new alert for the new end and restarts the 12 hours", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 30 * DAY);
+    const firstEnd = new Date(live.getTime() + 7 * DAY);
+    const movedEnd = new Date(live.getTime() + 20 * DAY);
+    const t = await c.ticket({ systemState: "watching", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, watchUntil: firstEnd, acceptanceCriteria: [{ text: READING, after: "merge" }], stateNote: null });
+    await sweepAt(c, new Date(firstEnd.getTime() - DAY));
+    c.woken.length = 0;
+    await sweepAt(c, new Date(firstEnd.getTime() + HOUR));
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: t.id }]);
+    c.woken.length = 0;
+    await c.db.update(tickets).set({ watchUntil: movedEnd }).where(eq(tickets.id, t.id));
+    await sweepAt(c, new Date(movedEnd.getTime() + HOUR));
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: t.id }]);
+    expect((await c.row(t.id)).systemState).toBe("watching");
+    c.woken.length = 0;
+    await sweepAt(c, new Date(movedEnd.getTime() + 2 * HOUR));
+    expect(c.woken).toEqual([]);
+    await sweepAt(c, new Date(movedEnd.getTime() + 11 * HOUR));
+    expect((await c.row(t.id)).systemState).toBe("watching");
+    await sweepAt(c, new Date(movedEnd.getTime() + 13 * HOUR));
+    const after = await c.row(t.id);
+    expect([after.systemState, after.outcome]).toEqual(["done", "completed"]);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null]);
+  });
+
+  it("an old alert row without an end or grace never closes a watch without a new alert", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const end = new Date(live.getTime() + 7 * DAY);
+    const t = await c.ticket({ systemState: "watching", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, watchUntil: end, acceptanceCriteria: [{ text: READING, after: "merge" }], stateNote: null });
+    await sweepAt(c, new Date(end.getTime() - DAY));
+    c.woken.length = 0;
+    const oldKey = `watch-needs-reading:${t.id}:1`;
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: "after_merge_check", summary: "old alert", detail: { key: oldKey, criteria: [1] }, at: new Date(end.getTime() - 2 * HOUR) });
+    await sweepAt(c, new Date(end.getTime() + 14 * HOUR));
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: t.id }]);
+    expect((await c.row(t.id)).systemState).toBe("watching");
+    c.woken.length = 0;
+    await sweepAt(c, new Date(end.getTime() + 27 * HOUR));
+    const after = await c.row(t.id);
+    expect([after.systemState, after.outcome]).toEqual(["done", "completed"]);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null]);
+  });
+
+  it("a part report after the alert reuses the alert and does not restart the 12 hours", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const end = new Date(live.getTime() + 7 * DAY);
+    const second = "The owner's figures for the month are quoted on the ticket";
+    const t = await c.ticket({ systemState: "watching", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, watchUntil: end, acceptanceCriteria: [{ text: READING, after: "merge" }, { text: second, after: "merge" }], stateNote: null });
+    await sweepAt(c, new Date(end.getTime() - DAY));
+    c.woken.length = 0;
+    const alertAtDate = new Date(end.getTime() + HOUR);
+    await sweepAt(c, alertAtDate);
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: t.id }]);
+    c.woken.length = 0;
+    await c.db.update(tickets).set({ stateNote: "1 pass: saw it" }).where(eq(tickets.id, t.id));
+    await sweepAt(c, new Date(alertAtDate.getTime() + HOUR));
+    expect(c.woken).toEqual([]);
+    await sweepAt(c, new Date(alertAtDate.getTime() + 11 * HOUR));
+    expect((await c.row(t.id)).systemState).toBe("watching");
+    await sweepAt(c, new Date(alertAtDate.getTime() + 13 * HOUR));
+    const after = await c.row(t.id);
+    expect([after.systemState, after.outcome]).toEqual(["done", "completed"]);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual(["pass", null]);
+  });
+
+  it("closes a landed no-code build whose only unreported criterion is tied to an open check", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const build = await c.ticket({ systemState: "watching", noCode: true, mergeCommit: null, mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: EVENT, after: "merge" }], stateNote: null });
+    const check = await c.ticket({ systemState: "watching", checksTicketId: build.id, checksCriterion: 1, acceptanceCriteria: [EVENT], watchUntil: new Date(Date.now() + 30 * DAY), createdAt: new Date() });
+    await c.endSweep(new Date());
+    const after = await c.row(build.id);
+    expect([after.systemState, after.outcome]).toEqual(["done", "completed"]);
+    expect((await c.row(check.id)).systemState).toBe("watching");
   });
 });

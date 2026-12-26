@@ -980,8 +980,8 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // Every criterion is held there, after-merge ones included; see holdableUnreported.
       let holdAll = false;
       if (state === "done" && !sameState && (outcome ?? "completed") === "completed" && !(await managerIn(db, scope))) {
-        const [own] = await db.select({ mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
-        holdAll = await holdableUnreported(db, { id: ticketId, mergeCommit: own?.mergeCommit ?? null, criteria: withCriteria.criteria, note: withCriteria.current }, await review.needsChanges(ticketId, scope.companyId).catch(() => false));
+        const [own] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, ticketId));
+        holdAll = await holdableUnreported(db, { id: ticketId, mergeCommit: own?.mergeCommit ?? null, noCode: own?.noCode ?? null, mergedAt: own?.mergedAt ?? null, criteria: withCriteria.criteria, note: withCriteria.current }, await review.needsChanges(ticketId, scope.companyId).catch(() => false));
       }
       // G1: a done that hands a failed or not-reported criterion on closes the ticket and carries that criterion to the
       // follow-up, so closing is the way to finish a ticket whose outcome can't be settled now (a receipt, an owner step).

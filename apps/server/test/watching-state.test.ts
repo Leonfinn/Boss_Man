@@ -56,7 +56,7 @@ async function setup() {
   /** The Board's card count in the columns for one state. */
   const boardCount = async (state: string) => (await built.work.board(project.id)).columns.filter((col) => col.systemState === state).reduce((n, col) => n + col.tickets.length, 0);
   const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
-  const endSweep = (at = new Date()) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome) => built.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true }) });
+  const endSweep = (at = new Date()) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome, detail) => built.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }) });
   return { db, work: built.work, company, dev, project, row, ticket, merged, mcp, call, toolCount, boardCount, woken, endSweep, req, patch };
 }
 

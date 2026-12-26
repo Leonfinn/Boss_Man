@@ -157,7 +157,7 @@ const landedSql = sql`(${tickets.mergeCommit} is not null or (${tickets.noCode} 
 
 /** BOS-3707: set_ticket_state's refusal of a watch that names neither the event that wakes it nor an outside reason. */
 export const WATCH_NAMES_NOTHING =
-  "A watch names what wakes it. Give watching_for (one line) with watch_trigger (an event Boss Man records: gate_ci_failed, github_main_failed, host_script_live, server_update or runner_update) or watch_outside (one line on what Boss Man cannot see, such as a panel only the owner can open). Words in watching_for never wake you, and a time alone is not a reason. If nothing Boss Man can record or cannot see settles it, report the criteria and finish the watch instead.";
+  "A watch names what wakes it. Give watching_for (one line) with watch_trigger (an event Boss Man records: gate_ci_failed, github_main_failed, host_script_live, server_update or runner_update) or with watch_outside (one line on what Boss Man cannot see, such as a panel only the owner can open). Words in watching_for never wake you, and a time alone is not a reason. If nothing Boss Man can record or cannot see settles it, report the criteria and finish the watch instead.";
 
 const buildMerged = (checksTicketId: unknown) => sql`exists (select 1 from ${tickets} b where b.id = ${checksTicketId} and (b.merge_commit is not null or (b.no_code = true and b.merged_at is not null)) and b.outcome is distinct from 'cancelled')`;
 

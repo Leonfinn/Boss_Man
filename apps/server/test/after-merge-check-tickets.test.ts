@@ -38,14 +38,19 @@ describe("check ticket results: the rules", () => {
     expect(readVerdicts([BEFORE, LIVE], checkTicketLine("BOS-12", 2, "pass", LIVE.text, "Health check returns 200 fail")).map((r) => r.verdict)).toEqual([null, "pass"]);
   });
 
-  it("the check ticket's verdict: any fail fails, all pass passes, unreported says nothing; cancelled still reports a written verdict", () => {
+  it("the check ticket's verdict: any fail fails, all pass passes, unreported says nothing; cancelled says nothing unless the watch end closed it", () => {
     const crit = ["Banner waits", "Wording matches"];
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: crit, stateNote: "1 pass; 2 pass" })).toBe("pass");
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: crit, stateNote: "1 pass; 2 fail: old text" })).toBe("fail");
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: crit, stateNote: "1 pass" })).toBeNull();
-    // BOS-4626: a watch-ended check closed cancelled keeps the verdicts already reported, so a fail is not lost.
-    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass; 2 pass" })).toBe("pass");
-    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: null })).toBeNull();
+    // BOS-1794: a check cancelled by hand records nothing, even with a pass or fail written on its note.
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass; 2 pass" })).toBeNull();
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass: saw it on the old build" })).toBeNull();
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 fail: old text" })).toBeNull();
+    // BOS-4626: a check closed cancelled by the watch end keeps verdicts already reported, so a fail is not lost.
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass; 2 pass", watchEndClosed: true })).toBe("pass");
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass; 2 fail: old text", watchEndClosed: true })).toBe("fail");
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: null, watchEndClosed: true })).toBeNull();
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: [], stateNote: "all pass" })).toBeNull();
   });
 
@@ -690,7 +695,7 @@ describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own che
       return { made, liveAt };
     }
     const sweep = (c: Awaited<ReturnType<typeof setup>>, at: Date, woken: Array<{ agentId: string; reason: string; ticketId: string }>) =>
-      eventCheckEndSweep(c.db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome) => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true }) });
+      eventCheckEndSweep(c.db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome, detail) => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }) });
 
     it("the watch note says the check ends 7 days after go-live", async () => {
       const c = await setup();
@@ -821,7 +826,7 @@ describe("BOS-2643 / BOS-4460: a watch of a day or more is opened as its own che
 // merged build is marked no-code for its live checks), so BOS-2925 and BOS-2884 sat Blocked holding their features.
 describe("BOS-3016: a watch set after merge gets its own check, and builds left stuck get one once", () => {
   const WATCH = { text: "Over 3 days live, no main CI run is cancelled for a higher priority waiting request", after: "merge" as const };
-  const sweepDeps = (c: Awaited<ReturnType<typeof setup>>) => ({ notify: async () => undefined, close: (id: string, outcome?: "completed" | "cancelled") => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true }) });
+  const sweepDeps = (c: Awaited<ReturnType<typeof setup>>) => ({ notify: async () => undefined, close: (id: string, outcome?: "completed" | "cancelled", detail?: Record<string, unknown>) => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }) });
 
   it("update_ticket on a merged build opens the check, which waits for the build's close; the sweep closes the live build and frees it", async () => {
     const c = await setup();
