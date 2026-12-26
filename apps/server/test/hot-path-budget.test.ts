@@ -179,10 +179,11 @@ const SETTLE_MS = 5;
 // BOS-4800: Linux can also book a SLEEP as queuing. Since kernel 6.12 a thread that goes to sleep just after using more than
 // its share may stay on the CPU's queue, and if the kernel then moves it to another CPU, the rest of its sleep is booked as
 // queuing: 250 ms sleeps read 63 and 27 ms in two merge checks, and 3 ms on a dev machine. CPU work is never booked that way.
-// So a stall has at most MAX_QUEUE_MS taken off for each turn on the CPU (the file's third figure): a sleep is one or two
-// turns however long it is, while work that queues takes a new turn each time. With 18 busy loops on 4 CPUs real queuing
-// averaged under 20 ms a turn over 208 stalls (the most was 52, in a stall of 1 to 3 turns). Still under-read: a sleep in the same stall as a lot of CPU work on a busy machine.
-const MAX_QUEUE_MS = 50;
+// So a stall has at most QUEUE_PER_CPU_MS taken off for each millisecond of CPU it used (the file's first figure): a sleep
+// uses next to none, while work that queues is queuing to use some. Beside 13 and 18 busy loops on 4 CPUs, stalls with 20 ms
+// or more of CPU queued 3.7 times their CPU time on average and 9 at most. (A limit per turn on the CPU, the third figure,
+// did not hold: each move adds a turn.) Still under-read: a sleep in the same stall as a lot of CPU work.
+const QUEUE_PER_CPU_MS = 10;
 const schedstat = (() => {
   try {
     return openSync("/proc/thread-self/schedstat", "r");
@@ -191,13 +192,13 @@ const schedstat = (() => {
   }
 })();
 const schedstatText = Buffer.alloc(128);
-/** Since this thread started: milliseconds spent ready to run but waiting for a CPU (the file's second figure, in ns), and its turns on a CPU (the third). */
-function queuing(): { queued: number; turns: number } {
-  if (schedstat === undefined) return { queued: 0, turns: 0 };
+/** Milliseconds this thread has spent, since it started, on a CPU and ready to run but waiting for one (the file's first two figures, in ns). */
+function queuing(): { cpu: number; queued: number } {
+  if (schedstat === undefined) return { cpu: 0, queued: 0 };
   const figures = schedstatText.toString("latin1", 0, readSync(schedstat, schedstatText, 0, schedstatText.length, 0)).split(" ");
-  return { queued: Number(figures[1]) / 1e6, turns: Number(figures[2]) };
+  return { cpu: Number(figures[0]) / 1e6, queued: Number(figures[1]) / 1e6 };
 }
-type Reading = { now: number; queued: number; turns: number };
+type Reading = { now: number; cpu: number; queued: number };
 /** The clock and the queuing figures at one moment. Read again if this thread lost the CPU between the two. */
 function reading(): Reading {
   for (;;) {
@@ -206,8 +207,8 @@ function reading(): Reading {
     if (queuing().queued === q.queued) return { now, ...q };
   }
 }
-/** Milliseconds from one reading to the next with the queuing taken off, at most MAX_QUEUE_MS for each turn. */
-const stallMs = (from: Reading, to: Reading) => to.now - from.now - Math.min(to.queued - from.queued, (to.turns - from.turns) * MAX_QUEUE_MS);
+/** Milliseconds from one reading to the next with the queuing taken off, at most QUEUE_PER_CPU_MS for each millisecond of CPU used. */
+const stallMs = (from: Reading, to: Reading) => to.now - from.now - Math.min(to.queued - from.queued, (to.cpu - from.cpu) * QUEUE_PER_CPU_MS);
 /** The clock with the queuing time taken off, for CPU work only (a sleep can be booked as queuing). */
 function ownClock(): number {
   const r = reading();
@@ -427,10 +428,10 @@ describe("hot-path budget (BOS-653)", () => {
   });
 
   // BOS-4800, on readings taken beside busy loops: a sleep booked as queuing still reads as a block, real queuing comes off whole.
-  it("the meter takes off no more queuing than the turns on the CPU allow", () => {
-    const stall = (wall: number, queued: number, turns: number) => stallMs({ now: 0, queued: 0, turns: 0 }, { now: wall, queued, turns });
-    expect(stall(251.4, 248.3, 1)).toBeCloseTo(201.4);
-    expect(stall(256.6, 213.3, 11)).toBeCloseTo(43.3);
+  it("the meter takes off no more queuing than the CPU time used allows", () => {
+    const stall = (wall: number, queued: number, cpu: number) => stallMs({ now: 0, cpu: 0, queued: 0 }, { now: wall, cpu, queued });
+    expect(stall(251.4, 248.3, 0.7)).toBeCloseTo(244.4);
+    expect(stall(256.6, 213.3, 42.7)).toBeCloseTo(43.3);
   });
 
   // BOS-4698: a loop held asleep uses no CPU but is still a block, so it must read as one. BOS-4800: judged on the median, like
