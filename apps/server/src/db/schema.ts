@@ -574,6 +574,8 @@ export const tickets = pgTable(
     monitorMax: integer("monitor_max").notNull().default(5),
     /** When a runner restart happened while this check was waiting (BOS-352, BOS-1075); the wake at its booked time says so, then this is cleared. */
     monitorRestartAt: timestamp("monitor_restart_at", { withTimezone: true }),
+    /** BOS-4173: the one-line `outside` reason given to a time-only `schedule_check`; carried onto the wake when `monitorDue` fires, null for event waits and Boss Man's own timers. */
+    monitorOutside: text("monitor_outside"),
     customFields: jsonb("custom_fields").notNull().default({}),
     /** The ticket's acceptance criteria (1 to 10 non-empty ones); a plain string is checked at review, `{ text, after: "merge" }` once the work is live. Empty means none. */
     acceptanceCriteria: jsonb("acceptance_criteria").$type<Criterion[]>().notNull().default([]),
@@ -904,6 +906,10 @@ export const wakes = pgTable(
     launchedAt: timestamp("launched_at", { withTimezone: true }),
     /** BOS-3703: the notes a "ceo batch" wake gathers (ceo-batch.ts BatchItem), oldest first; null on every other wake. Its size is the batch size shown in runs history. */
     batchItems: jsonb("batch_items").$type<Array<{ reason: string; ticketId: string | null; ticketRef: string | null; ticketTitle: string | null; fromAgent: string | null; note: string; at: string }>>(),
+    /** BOS-4173: for a schedule_check / monitor wake, whether it was "time-only" ("check due") or "event" ("event arrived"); null for other wakes and rows written before this. */
+    waitKind: text("wait_kind").$type<"time-only" | "event">(),
+    /** BOS-4173: for a time-only schedule_check wake, the one-line `outside` reason given when booked; null when none was given or on any other wake. */
+    waitOutside: text("wait_outside"),
   },
   (t) => [index("wakes_status_priority").on(t.status, t.priority), index("wakes_run_id").on(t.runId)],
 );
@@ -1239,6 +1245,30 @@ export const providerUsageReadings = pgTable(
     takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("provider_usage_readings_source_time").on(t.fundingSourceId, t.takenAt)],
+);
+
+/**
+ * The daily readback's result per funding source and UTC day (BOS-3545): Boss Man's own figure beside the provider's for
+ * the same day, and whether they agree. The Funding card shows the newest; the mismatch card's closer reads it, so the
+ * provider is called once a day, not on every sweep. `verdict` is "agree", "gap" or "unread" (no figure could be read
+ * that day: no key, the call failed, the day not yet published). Removed with its source.
+ *
+ * Size: one row a day per source, 365 rows a year each, under 1 KB a row, so under 400 KB a year per source. Never pruned:
+ * ten sources reach 40 MB only after ten years.
+ */
+export const fundingReadbacks = pgTable(
+  "funding_readbacks",
+  {
+    id: id(),
+    fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    /** The UTC day compared, YYYY-MM-DD. */
+    day: text("day").notNull(),
+    verdict: text("verdict").notNull(),
+    /** The two figures in plain words, as the card and the fault show them. */
+    words: text("words").notNull(),
+    checkedAt: timestamp("checked_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("funding_readbacks_source_day").on(t.fundingSourceId, t.day)],
 );
 
 /** A warning the owner already had about a provider's quota, so the same one isn't repeated (BOS-239). */
@@ -2582,6 +2612,8 @@ export const activity = pgTable(
     index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
     // BOS-4548: the run repeat watch asks whether a live run was already marked, by the run id inside the detail.
     index("activity_repeat_watch").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_repeat_watch'`),
+    // BOS-4289: undelivered nudges and chain-cut wakes, read by every sweep pass (alertUndeliveredQuestions) and per-run prompts.
+    index("activity_undelivered_message").on(t.companyId, t.at).where(sql`${t.kind} = 'undelivered_message'`),
   ],
 );
 

@@ -224,7 +224,7 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
   it("overlapHold closes pre-hold event waits and scheduled checks so holding before review fires neither 'event arrived' nor 'check due'", async () => {
     const a = await mk("Approved A", { diffFiles: FILES, assigneeAgentId: ctx.other.id });
     await approve(a.id);
-    const b = await mk("Has pre-hold wait", { diffFiles: FILES, monitorAt: new Date(T0 - 60_000), monitorNote: "Check review progress" });
+    const b = await mk("Has pre-hold wait", { diffFiles: FILES, monitorAt: new Date(T0 - 60_000), monitorNote: "Check review progress", monitorOutside: "the search engine sitemap" });
     await ctx.db.insert(eventWaits).values({
       companyId: ctx.co.company.id,
       ticketId: b.id,
@@ -247,6 +247,8 @@ describe("wake paths that previously bypassed holds (BOS-4177)", () => {
     const [wait] = await ctx.db.select().from(eventWaits).where(eq(eventWaits.ticketId, b.id));
     expect(wait!.closedAt).toBeInstanceOf(Date);
     expect((await row(b.id)).monitorAt).toBeNull();
+    // BOS-4173: the cleared check's outside line goes with it, so a later check can't carry it.
+    expect((await row(b.id)).monitorOutside).toBeNull();
   });
 
   it("scheduler drops stale system wakes queued for a ticket now held before review (an old card re-check too, BOS-3682), while keeping a nudge", async () => {

@@ -192,8 +192,12 @@ describe("unpriced runs on a funding card", () => {
     const res = await get(`/api/funding-sources/${ollama.id}/status`);
     const status = res.json();
     expect(status.unpricedRuns).toEqual({ runs: 0, models: [], tokens: 0 });
-    // No credential is ever in the card's data (criterion: no API key in any log, record or response).
-    expect(res.body).not.toMatch(/sk-[A-Za-z0-9]|api[_-]?key|bearer /i);
+    // No credential is ever in the card's data (criterion: no API key in any log, record or response). The one thing
+    // allowed is the readback line telling the owner which secret to add: its name, never a value (BOS-3545). Only that
+    // exact phrase is left out, so any other mention still fails.
+    const secretToAdd = "(add it as OLLAMA_API_KEY in Settings → Secrets)";
+    expect(status.readback.none).toContain(secretToAdd);
+    expect(res.body.replace(secretToAdd, "")).not.toMatch(/sk-[A-Za-z0-9]|api[_-]?key|bearer /i);
   });
 });
 
