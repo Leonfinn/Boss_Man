@@ -72,10 +72,19 @@ export function harnessReadsAccount(provider: string, kind: string | null | unde
 }
 
 /** Why this harness can't run on this provider, in words for the Agents page; null when it can (or either is unset). */
-export function harnessProviderProblem(harness: string, provider: string): string | null {
+export function harnessProviderProblem(harness: string, provider: string, kind?: string | null): string | null {
   if (!harness || !provider) return null;
   if (harness === "antigravity" && provider !== "google") return `Antigravity (Google) runs only on a Google subscription, so it can't be paid from ${providerLabel(provider)}. Pick a Google subscription.`;
   if (provider === "google" && harness !== "antigravity") return `A Google subscription runs only through Google's own Antigravity tool (Google's terms), so ${harnessLabel(harness)} can't use it. Pick the Antigravity (Google) harness.`;
+  // BOS-4794: a Claude or ChatGPT plan's sign-in belongs to its own program, so never suggest OpenCode for it.
+  if (kind === "subscription" && (provider === "anthropic" || provider === "openai")) {
+    const planOwner = provider === "anthropic" ? "claude" : "codex";
+    if (harness !== planOwner) {
+      const plan = provider === "anthropic" ? "Claude" : "ChatGPT";
+      const alt = harnessProviders(harness).includes(provider as FundingProvider) ? `, or use an ${providerLabel(provider)} API key with ${harnessLabel(harness)}` : "";
+      return `${harnessLabel(harness)} can't use a ${plan} plan: its sign-in only works in ${harnessLabel(planOwner)}. Pick ${harnessLabel(planOwner)}${alt}.`;
+    }
+  }
   if (!harnessProviders(harness).includes(provider)) {
     const allowed = harnessProviders(harness).map(providerLabel);
     return `${harnessLabel(harness)} can't run on ${providerLabel(provider)}.${allowed.length ? ` Use ${allowed.join(", ")}, or choose OpenCode for this provider.` : ""}`;
@@ -530,11 +539,10 @@ export type FundingFit = {
  * then the rest by name. Empty means no source can pay for this model.
  */
 export function fitsFundingSources(harness: string, model: string, sources: readonly FundingFit[], currentId?: string | null): FundingFit[] {
-  const allowed = harnessProviders(harness);
   // A blank model is the harness's own default: the agent runs on whichever model its harness picks, so any
   // account that can run the harness can pay for it (BOS-3586). This is why a Default hire is never left unpaid.
   if (!model.trim()) {
-    const blankFits = sources.filter((s) => allowed.includes(s.provider));
+    const blankFits = sources.filter((s) => !harnessProviderProblem(harness, s.provider, s.kind));
     const order = (s: FundingFit) => (s.id === currentId ? 0 : s.accountsForModels ? 1 : s.kind === "subscription" ? 2 : 3);
     return [...blankFits].sort((a, b) => order(a) - order(b) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name));
   }
@@ -543,7 +551,8 @@ export function fitsFundingSources(harness: string, model: string, sources: read
   const owner = modelProvider(model);
   const fits = (s: FundingFit) => {
     // A source whose provider the harness can't run on never pays for it, whatever model it lists (BOS-3586).
-    if (!allowed.includes(s.provider)) return false;
+    // BOS-4794: a plan the program can't use is skipped too, so an auto-pick never saves a mismatch.
+    if (harnessProviderProblem(harness, s.provider, s.kind)) return false;
     if (owner) return s.provider === owner && modelFitProblem(harness, s.provider, model) === null;
     const listed = s.models ?? [];
     // A known model list judges it: the model must be on it (Infinite mode is offered on top, BOS-279).

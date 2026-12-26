@@ -182,6 +182,13 @@ describe("starter team at setup (BOS-3258)", () => {
     expect(res.json().message).toContain("Claude Code can't run on OpenAI");
     expect((await c.live(co.id)).length).toBe(before);
     expect((await c.live(co.id)).some((a) => a.template === "scrum-master" || a.template === "product-manager")).toBe(false);
+    // The same for an OpenCode CEO on a Claude plan: its provider fits, but the plan's sign-in is Claude Code's.
+    const plan = (await c.req("POST", "/api/funding-sources", { name: "Claude plan only", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    await c.db.update(agents).set({ agentKind: "opencode", fundingSourceId: plan.id }).where(eq(agents.id, co.ceoId));
+    const planRes = await c.hirePost(co.id, ["scrum-master"]);
+    expect(planRes.statusCode).toBe(409);
+    expect(planRes.json().message).toContain("OpenCode can't use a Claude plan");
+    expect((await c.live(co.id)).length).toBe(before);
   });
 
   it("refuses to hire before what pays for the CEO is set, so no role runs on an unknown account", async () => {

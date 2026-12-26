@@ -5,11 +5,11 @@ import { api } from "../api";
 import { usePoll } from "../hooks";
 
 export type StartBlockItem = { id: "claude" | "funding" | "runner"; label: string };
-export type StartBlock = { items: StartBlockItem[]; noFunding: string[] };
+export type StartBlock = { items: StartBlockItem[]; noFunding: string[]; /** BOS-4794: blocked agents' display names, and whether another agent can still start. */ blockedNames?: string[]; someCanStart?: boolean };
 
 /** The missing must-haves for a company, read every 15 s; null until the first read (or if it fails: no bar then). */
 export function useStartBlock(companyId: string | undefined): StartBlock | null {
-  const read = usePoll((signal) => (companyId ? api<StartBlock>(`/api/companies/${companyId}/start-block`, { signal }).then((b) => (Array.isArray(b?.items) ? { items: b.items, noFunding: Array.isArray(b.noFunding) ? b.noFunding : [] } : null), () => null) : Promise.resolve(null)), 15_000, `start-block-${companyId ?? "none"}`);
+  const read = usePoll((signal) => (companyId ? api<StartBlock>(`/api/companies/${companyId}/start-block`, { signal }).then((b) => (Array.isArray(b?.items) ? { items: b.items, noFunding: Array.isArray(b.noFunding) ? b.noFunding : [], blockedNames: Array.isArray(b.blockedNames) ? b.blockedNames : [], someCanStart: b.someCanStart === true } : null), () => null) : Promise.resolve(null)), 15_000, `start-block-${companyId ?? "none"}`);
   return read.data ?? null;
 }
 
@@ -23,10 +23,14 @@ export function missingText(items: StartBlockItem[]): string {
 /** The red bar. It has no dismiss button and renders nothing once nothing is missing. */
 export function StartBlockBar({ block }: { block: StartBlock | null }) {
   if (!block || block.items.length === 0) return null;
+  const names = block.blockedNames ?? [];
+  const partial = block.someCanStart === true && names.length > 0;
+  const who = names.length === 1 ? names[0]! : names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : "";
+  const heading = partial ? `${who.charAt(0).toUpperCase()}${who.slice(1)} can't start yet.` : "Your agents can't start yet.";
   return (
     <div className="banner start-block" role="alert" data-testid="start-block-bar">
       <span>
-        <strong>Your agents can't start yet.</strong> Missing: {missingText(block.items)}.
+        <strong>{heading}</strong> Missing: {missingText(block.items)}.
       </span>
       <a className="btn primary" href="#/setup">Finish setting up</a>
     </div>
@@ -37,8 +41,7 @@ export function StartBlockBar({ block }: { block: StartBlock | null }) {
 export function notStartedReason(block: StartBlock | null, agentId: string | null | undefined, agentName: string | null | undefined, companyId: string): { text: string; link: string; linkText: string } | null {
   if (!block || !agentId) return null;
   const who = agentName ?? "The assignee";
-  const noAccount = block.items.some((i) => i.id === "claude") || block.noFunding.includes(agentId);
-  if (noAccount) return { text: `Not started: ${who} has no working account to run on yet.`, link: "#/setup", linkText: "Connect one" };
+  if (block.noFunding.includes(agentId)) return { text: `Not started: ${who} has no working account to run on yet.`, link: "#/setup", linkText: "Connect one" };
   if (block.items.some((i) => i.id === "runner")) return { text: `Not started: the runner isn't connected.`, link: `#/settings/${companyId}/runner`, linkText: "Start it" };
   return null;
 }

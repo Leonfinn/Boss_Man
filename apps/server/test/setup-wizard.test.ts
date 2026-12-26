@@ -225,6 +225,31 @@ describe("the setup wizard (R56)", () => {
     const hired = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Wrong Program", agentKind: "claude", fundingSourceId: openai.id });
     expect(hired.statusCode).toBe(422);
     expect(hired.json().message).toContain("Claude Code can't run on OpenAI");
+    // A Claude or ChatGPT plan is refused on a program that can't read its sign-in, and the message doesn't suggest OpenCode.
+    const plan = (await c.req("POST", "/api/funding-sources", { name: "Claude Plan", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const planHire = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Wrong Plan", agentKind: "opencode", fundingSourceId: plan.id });
+    expect(planHire.statusCode).toBe(422);
+    expect(planHire.json().message).toContain("OpenCode can't use a Claude plan");
+    expect(planHire.json().message).not.toContain("choose OpenCode");
+    const chatgpt = (await c.req("POST", "/api/funding-sources", { name: "ChatGPT Plan", kind: "subscription", provider: "openai" })).json() as { id: string };
+    for (const agentKind of ["claude", "opencode"]) {
+      const res = await c.req("PATCH", `/api/agents/${ceo.id}`, { agentKind, fundingSourceId: chatgpt.id, model: null });
+      expect(res.statusCode, agentKind).toBe(422);
+      expect(res.json().message).toContain("can't use a ChatGPT plan");
+      expect(res.json().message, agentKind).not.toContain("choose OpenCode");
+    }
+  });
+
+  it("BOS-4794: the hire auto-pick skips a plan the program can't read and saves no mismatch", async () => {
+    const c = (ctx = await setup());
+    const plan = (await c.req("POST", "/api/funding-sources", { name: "Claude Plan", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const { company } = (await c.req("POST", "/api/companies", { name: "Auto Pick Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
+    const skipped = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "OpenCode Hire", agentKind: "opencode" });
+    expect(skipped.statusCode).toBe(201);
+    expect((skipped.json() as { fundingSourceId: string | null }).fundingSourceId).toBeNull();
+    const fitted = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Claude Hire", agentKind: "claude" });
+    expect(fitted.statusCode).toBe(201);
+    expect((fitted.json() as { fundingSourceId: string | null }).fundingSourceId).toBe(plan.id);
   });
 
   it("BOS-4794: a Google account counts only while its runner sign-in is good, and the start block says where to sign in", async () => {
@@ -262,6 +287,34 @@ describe("the setup wizard (R56)", () => {
     expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(false);
     item = (await block()).items.find((i) => i.id === "claude")!;
     expect(item.reason).toContain("agy can't start on this runner");
+  });
+
+  it("BOS-4794 review: the start block judges each agent's account, so a working worker isn't blocked by the CEO", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Mixed Team Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Fern Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const claude = (await c.req("POST", "/api/funding-sources", { name: "Fern Claude plan", kind: "subscription", provider: "anthropic", secretId: secret.id })).json() as { id: string };
+    const google = (await c.req("POST", "/api/funding-sources", { name: "CEO Google plan", kind: "subscription", provider: "google" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: google.id, agentKind: "antigravity", model: null })).statusCode).toBe(200);
+    const fern = (await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Fern", agentKind: "claude", fundingSourceId: claude.id, model: "claude-opus-4-5" })).json() as { id: string };
+    const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+    c.runners.connect(reg.runnerId, () => true, ["antigravity"]);
+    const block = async () =>
+      (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string; label: string; reason: string }>; noFunding: string[]; blockedNames: string[]; someCanStart: boolean };
+    // Google is signed out: the CEO is blocked, Fern on a working Claude plan is not.
+    const out = await block();
+    expect(out.items.some((i) => i.id === "claude")).toBe(true);
+    expect(out.noFunding).toContain(ceo.id);
+    expect(out.noFunding).not.toContain(fern.id);
+    expect(out.blockedNames).toEqual(["the CEO"]);
+    expect(out.someCanStart).toBe(true);
+    // Once Google is signed in, nobody is blocked.
+    const [runnerRow] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
+    c.runners.ingest(runnerRow!, { seq: 1, at: new Date(Date.now() + 1000).toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: [], readAt: new Date().toISOString() } });
+    const clear = await block();
+    expect(clear.items).toEqual([]);
+    expect(clear.noFunding).toEqual([]);
   });
 
   it("BOS-4794: counts a shared ranked Claude subscription from another company as a working account", async () => {
@@ -326,10 +379,14 @@ describe("the setup wizard (R56)", () => {
     const { secret: planToken } = (await c.req("POST", "/api/secrets", { name: "Plan token", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
     await c.req("POST", `/api/secrets/${planToken.id}/grants`, { companyId: planCo.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
     const planSource = (await c.req("POST", "/api/funding-sources", { name: "Plan account", kind: "subscription", provider: "anthropic", secretId: planToken.id })).json() as { id: string };
-    expect((await c.req("PATCH", `/api/agents/${planCo.ceo.id}`, { fundingSourceId: planSource.id })).statusCode).toBe(200);
+    const refusedPlan = await c.req("PATCH", `/api/agents/${planCo.ceo.id}`, { fundingSourceId: planSource.id });
+    expect(refusedPlan.statusCode).toBe(422);
+    expect(refusedPlan.json().message).toContain("OpenCode can't use a Claude plan");
+    expect(refusedPlan.json().message).not.toContain("choose OpenCode");
+    expect((await c.db.select().from(agents).where(eq(agents.id, planCo.ceo.id)))[0]).toMatchObject({ agentKind: "opencode", fundingSourceId: null });
     expect(await done(planCo.company.id)).toBe(false);
     expect(await blocked(planCo.company.id)).toBe(true);
-    expect((await c.req("PATCH", `/api/agents/${planCo.ceo.id}`, { agentKind: "claude" })).statusCode).toBe(200);
+    expect((await c.req("PATCH", `/api/agents/${planCo.ceo.id}`, { agentKind: "claude", fundingSourceId: planSource.id })).statusCode).toBe(200);
     expect(await done(planCo.company.id)).toBe(true);
     expect(await blocked(planCo.company.id)).toBe(false);
 

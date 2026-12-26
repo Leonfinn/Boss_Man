@@ -52,7 +52,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
    * granted credential the agent can use. A keyless Google account counts only while Google's agy on this company's
    * runner is signed in and not stopped, the same readiness facts the scheduler uses before starting a run.
    */
-  async function workingAccount(companyId: string, ceo: { agentKind: string; fundingSourceId: string | null } | undefined, grants: GrantRow[]): Promise<{ ok: boolean; label?: string; reason?: string }> {
+  async function workingAccount(companyId: string, agent: { agentKind: string; fundingSourceId: string | null } | undefined, grants: GrantRow[]): Promise<{ ok: boolean; label?: string; reason?: string }> {
     const usable = await usableFundingSources(db, companyId);
     const loginFits = (harness: string | undefined, envName: string, provider?: string) => {
       const loginProvider = ENV_PROVIDERS[envName];
@@ -61,25 +61,28 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       return harnessProviders(harness).includes(provider ?? loginProvider) && (HARNESS_LOGINS[harness] ?? []).includes(envName);
     };
     const envs = grants.map((g) => g.envName);
-    if (ceo?.fundingSourceId) {
-      const source = usable.find((s) => s.id === ceo.fundingSourceId);
-      if (source && harnessProviders(ceo.agentKind).includes(source.provider)) {
-        if (source.provider === "google") {
-          const [r] = await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId));
-          if (r?.state === "signed_in" && !r.stop) return { ok: true };
-          if (r?.stop) return { ok: false, label: "Google's Antigravity tool on this company's runner", reason: `Google's Antigravity tool isn't running on this company's runner: ${r.stop}` };
-          const state = r?.state === "signed_out" ? "signed out" : r?.state === "unknown" ? "not readable" : "not signed in";
-          return { ok: false, label: "a Google sign-in under Settings → Funding", reason: `Google sign-in needed: ${source.name} is ${state} on this company's runner (press Sign in to Google under Settings → Funding → Funding sources)` };
-        }
-        // A ranked Claude subscription can be shared from another company (the run token choice swaps it in), so it
-        // counts for Claude Code even when its token is granted to the company that owns it.
-        if (source.kind === "subscription" && source.provider === "anthropic" && source.fallbackRank != null && ceo.agentKind === "claude") return { ok: true };
-        // Otherwise the account counts only if its own secret is granted under a login this program reads (a Claude
-        // plan's setup-token is not read by OpenCode; OPENROUTER_API_KEY is not read by Claude Code).
-        if (source.secretId && grants.some((g) => g.secretId === source.secretId && loginFits(ceo.agentKind, g.envName, source.provider))) return { ok: true };
+    if (agent?.fundingSourceId) {
+      const source = usable.find((s) => s.id === agent.fundingSourceId);
+      if (!source || harnessProviderProblem(agent.agentKind, source.provider, source.kind)) return { ok: false };
+      if (source.provider === "google") {
+        const [r] = await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId));
+        if (r?.state === "signed_in" && !r.stop) return { ok: true };
+        if (r?.stop) return { ok: false, label: "Google's Antigravity tool on this company's runner", reason: `Google's Antigravity tool isn't running on this company's runner: ${r.stop}` };
+        const state = r?.state === "signed_out" ? "signed out" : r?.state === "unknown" ? "not readable" : "not signed in";
+        return { ok: false, label: "a Google sign-in under Settings → Funding", reason: `Google sign-in needed: ${source.name} is ${state} on this company's runner (press Sign in to Google under Settings → Funding → Funding sources)` };
       }
+      // A ranked Claude subscription can be shared from another company (the run token choice swaps it in), so it
+      // counts for Claude Code even when its token is granted to the company that owns it.
+      if (source.kind === "subscription" && source.provider === "anthropic" && source.fallbackRank != null && agent.agentKind === "claude") return { ok: true };
+      // An account with its own stored secret counts only when that secret is granted to this company under a login
+      // this program reads; another granted login never stands in for the CEO's own account (BOS-4794 review).
+      if (source.secretId) return { ok: grants.some((g) => g.secretId === source.secretId && loginFits(agent.agentKind, g.envName, source.provider)) };
+      // A plan signed in to in its own tool (no pasted secret) counts while a granted login for its provider is readable.
+      if (envs.some((e) => RUN_CREDENTIALS.includes(e) && ENV_PROVIDERS[e] === source.provider && loginFits(agent.agentKind, e, source.provider))) return { ok: true };
+      return { ok: false };
     }
-    if (envs.some((e) => RUN_CREDENTIALS.includes(e) && loginFits(ceo?.agentKind, e))) return { ok: true };
+    // No account linked yet: the checklist counts any granted login this agent's program reads.
+    if (envs.some((e) => RUN_CREDENTIALS.includes(e) && loginFits(agent?.agentKind, e))) return { ok: true };
     return { ok: false };
   }
   return {
@@ -123,18 +126,30 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       if (!c) return null;
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
       const grants = await db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId)));
-      const team = await db.select({ id: agents.id, role: agents.role, name: agents.name, agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const team = await db.select({ id: agents.id, role: agents.role, name: agents.name, agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
       const ceo = team.find((a) => a.role === "ceo");
       const items: Array<{ id: "claude" | "funding" | "runner"; label: string; reason: string }> = [];
-      const account = await workingAccount(companyId, ceo, grants);
-      if (!account.ok) items.push({ id: "claude", label: account.label ?? "an account to run on", reason: account.reason ?? "the company has no working account to run on yet" });
+      const displayName = (a: { name: string }) => (a.name === "CEO" ? "the CEO" : a.name);
+      // BOS-4794 review: work out the account for each agent, not from the CEO alone, so a working worker isn't
+      // told it has no account when only the CEO's sign-in is bad. Paused agents aren't expected to start.
+      const active = team.filter((a) => !a.paused);
+      const accounts = await Promise.all(active.map(async (a) => ({ agent: a, account: await workingAccount(companyId, a, grants) })));
+      const blocked = accounts.filter(({ account }) => !account.ok);
+      const runnerMissing = !runner || !deps.isConnected(runner.id);
+      const someCanStart = !runnerMissing && accounts.some(({ account }) => account.ok);
+      const shown = blocked.find(({ agent }) => agent.id === ceo?.id) ?? blocked[0];
+      if (shown) items.push({ id: "claude", label: shown.account.label ?? "an account to run on", reason: shown.account.reason ?? "the company has no working account to run on yet" });
       if (ceo && !ceo.fundingSourceId) {
         // What an agent's "Not started" line says, and its button: the CEO's account is the one the wizard's step 7 sets.
-        const who = ceo.name === "CEO" ? "the CEO" : ceo.name;
-        items.push({ id: "funding", label: "what pays for the CEO", reason: `${who} has no account to run on yet` });
+        items.push({ id: "funding", label: "what pays for the CEO", reason: `${displayName(ceo)} has no account to run on yet` });
       }
-      if (!runner || !deps.isConnected(runner.id)) items.push({ id: "runner", label: "a connected runner", reason: "the runner isn't connected" });
-      return { items, noFunding: team.filter((a) => !a.fundingSourceId).map((a) => a.id) };
+      if (runnerMissing) items.push({ id: "runner", label: "a connected runner", reason: "the runner isn't connected" });
+      return {
+        items,
+        noFunding: blocked.map(({ agent }) => agent.id),
+        blockedNames: blocked.map(({ agent }) => displayName(agent)),
+        someCanStart,
+      };
     },
 
     /**
@@ -255,8 +270,8 @@ async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (
   const [ceo] = await db.select({ agentKind: agents.agentKind, model: agents.model, thinking: agents.thinking, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
   if (!ceo?.fundingSourceId) return { error: "no_model" };
   // BOS-4794: refuse before hiring anyone when the CEO's stored account and program don't fit, so no half-made team is left.
-  const [source] = await db.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
-  const pairProblem = source ? harnessProviderProblem(ceo.agentKind, source.provider) : null;
+  const [source] = await db.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
+  const pairProblem = source ? harnessProviderProblem(ceo.agentKind, source.provider, source.kind) : null;
   if (pairProblem) return { error: "ceo_mismatch", message: `The starter team can't be hired on the CEO's setup: ${pairProblem} Fix the CEO on the Agents page, then try again.` };
 
   const hired: string[] = [];

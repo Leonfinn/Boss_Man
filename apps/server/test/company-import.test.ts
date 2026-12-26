@@ -150,6 +150,16 @@ describe("company import (docs/11, step 2)", () => {
     expect(res.json().message).toContain("Celebrimbor");
     expect(res.json().message).toContain("Claude Code can't run on OpenAI");
     expect((await db.select().from(companies).where(eq(companies.name, "Mismatch Copy"))).length).toBe(0);
+    // A Claude plan can't run an OpenCode agent, though the plan's provider is allowed for OpenCode's program.
+    const planSrc = (await req("POST", "/api/funding-sources", { name: "Plan source", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const second = (await req("POST", "/api/companies", { name: "OpenCode Source" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${second.company.id}/agents`, { name: "Fern", agentKind: "opencode" });
+    const planZip = Buffer.from((await req("GET", `/api/companies/${second.company.id}/export`)).rawPayload).toString("base64");
+    const planRes = await req("POST", "/api/companies/import", { zip: planZip, name: "Plan Mismatch Copy", fundingSourceId: planSrc.id });
+    expect(planRes.statusCode).toBe(400);
+    expect(planRes.json().message).toContain("Fern");
+    expect(planRes.json().message).toContain("OpenCode can't use a Claude plan");
+    expect((await db.select().from(companies).where(eq(companies.name, "Plan Mismatch Copy"))).length).toBe(0);
   });
 
   // BOS-763: standing rules travel as plain text and the checklist lists them.

@@ -635,13 +635,13 @@ function remapPolicy(policy: unknown, ids: Map<string, string>, marks: Partial<R
 export async function checkImportPreconditions(db: Db, pkg: Package, opts: { name?: string; fundingSourceId?: string | null } = {}) {
   const name = opts.name?.trim() || pkg.company.name;
   if (opts.fundingSourceId) {
-    const [source] = await db.select({ name: fundingSources.name, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, opts.fundingSourceId));
+    const [source] = await db.select({ name: fundingSources.name, provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, opts.fundingSourceId));
     if (!source) throw new ImportError(400, "No such funding source.");
     // BOS-4794: the chosen account must fit every imported agent's program, the same rule the agent form saves with.
-    const misfits = pkg.agents.filter((a) => harnessProviderProblem(a.agentKind, source.provider));
+    const misfits = pkg.agents.filter((a) => harnessProviderProblem(a.agentKind, source.provider, source.kind));
     if (misfits.length) {
       const names = misfits.map((a) => `${a.name} (${harnessLabel(a.agentKind)})`).join(", ");
-      const first = harnessProviderProblem(misfits[0]!.agentKind, source.provider);
+      const first = harnessProviderProblem(misfits[0]!.agentKind, source.provider, source.kind);
       throw new ImportError(400, `The account ${source.name} (${providerLabel(source.provider)}) can't run these agents: ${names}. ${first} Pick an account that fits them, or import without an account and set each agent's account afterwards.`);
     }
   }

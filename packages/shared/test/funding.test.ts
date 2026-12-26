@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectAvailable, connectValueProblem, connectSetsUpElsewhere, connectSaves, harnessForProvider, harnessProviders, harnessReadsAccount, modelForProvider, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
+import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectAvailable, connectValueProblem, connectSetsUpElsewhere, connectSaves, fitsFundingSources, harnessForProvider, harnessProviderProblem, harnessProviders, harnessReadsAccount, modelForProvider, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
 
 describe("the connect step's list of ways to pay (BOS-2815)", () => {
   it("covers every provider an agent can run on, with a plan and a key by each other where both exist", () => {
@@ -88,6 +88,26 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
     expect(harnessReadsAccount("gateway", "api_payg", "opencode")).toBe(false);
     expect(harnessReadsAccount("google", "subscription", "antigravity")).toBe(true);
     expect(harnessReadsAccount("google", "subscription", "claude")).toBe(false);
+    // BOS-4794 review: a Claude or ChatGPT plan can't be suggested on OpenCode, and the message doesn't point there.
+    for (const [harness, provider, plan, owner] of [
+      ["opencode", "anthropic", "Claude", "Claude Code"],
+      ["opencode", "openai", "ChatGPT", "Codex"],
+      ["claude", "openai", "ChatGPT", "Codex"],
+      ["codex", "anthropic", "Claude", "Claude Code"],
+    ] as const) {
+      const problem = harnessProviderProblem(harness, provider, "subscription");
+      expect(problem, `${harness} on ${provider} plan`).toContain(`${plan} plan`);
+      expect(problem, `${harness} on ${provider} plan`).toContain(owner);
+      expect(problem, `${harness} on ${provider} plan`).not.toContain("choose OpenCode");
+    }
+    expect(harnessProviderProblem("opencode", "anthropic", "api_payg")).toBeNull();
+    expect(harnessProviderProblem("opencode", "openai", "api_payg")).toBeNull();
+    expect(harnessProviderProblem("opencode", "synthetic", "subscription")).toBeNull();
+    expect(harnessProviderProblem("opencode", "ollama", "subscription")).toBeNull();
+    // The auto-pick skips a plan the program can't read instead of saving it.
+    const planSource = [{ id: "p1", name: "Claude Max", kind: "subscription", provider: "anthropic" }];
+    expect(fitsFundingSources("opencode", "", planSource)).toEqual([]);
+    expect(fitsFundingSources("claude", "", planSource).map((s) => s.id)).toEqual(["p1"]);
   });
 
   it("tells an owner what to do with a key that doesn't look like the provider's", () => {

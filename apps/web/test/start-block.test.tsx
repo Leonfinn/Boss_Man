@@ -25,6 +25,14 @@ describe("the red bar", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
+  it("names the blocked agent when another agent can still start (BOS-4794 review)", () => {
+    render(<StartBlockBar block={{ items: [item("claude")], noFunding: ["ceo1"], blockedNames: ["the CEO"], someCanStart: true }} />);
+    const bar = screen.getByTestId("start-block-bar");
+    expect(bar.textContent).toContain("The CEO can't start yet.");
+    expect(bar.textContent).not.toContain("Your agents can't start yet.");
+    expect(bar.textContent).toContain("an account to run on");
+  });
+
   it("is gone when nothing is missing, or the read hasn't come", () => {
     const { container, rerender } = render(<StartBlockBar block={block()} />);
     expect(container.textContent).toBe("");
@@ -39,16 +47,18 @@ describe("the red bar", () => {
 
 describe("a task's 'Not started' reason", () => {
   it("is the missing account for the CEO, then the runner, each with its own fix link", () => {
-    expect(notStartedReason(block("claude"), "ceo1", "the CEO", "c1")).toEqual({ text: "Not started: the CEO has no working account to run on yet.", link: "#/setup", linkText: "Connect one" });
+    expect(notStartedReason({ items: [item("claude")], noFunding: ["ceo1"] }, "ceo1", "the CEO", "c1")).toEqual({ text: "Not started: the CEO has no working account to run on yet.", link: "#/setup", linkText: "Connect one" });
     expect(notStartedReason(block("runner"), "ceo1", "the CEO", "c1")).toEqual({ text: "Not started: the runner isn't connected.", link: "#/settings/c1/runner", linkText: "Start it" });
     // An agent that nothing pays for can't run even when the company has a working account.
     expect(notStartedReason({ items: [], noFunding: ["w1"] }, "w1", "Fern", "c1")?.linkText).toBe("Connect one");
+    // BOS-4794 review: a worker on a working account gets no line when only the CEO's account is bad.
+    expect(notStartedReason({ items: [item("claude")], noFunding: ["ceo1"], blockedNames: ["the CEO"], someCanStart: true }, "w1", "Fern", "c1")).toBeNull();
   });
 
   it("is nothing when the assignee can run", () => {
     expect(notStartedReason(block(), "ceo1", "the CEO", "c1")).toBeNull();
     expect(notStartedReason(null, "ceo1", "the CEO", "c1")).toBeNull();
-    expect(notStartedReason(block("claude"), null, null, "c1")).toBeNull();
+    expect(notStartedReason({ items: [item("claude")], noFunding: [] }, null, null, "c1")).toBeNull();
   });
 });
 
