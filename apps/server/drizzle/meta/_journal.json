@@ -1762,8 +1762,36 @@
     {
       "idx": 270,
       "version": "7",
-      "when": 1798214304317,
-      "tag": "0270_github_account_checks",
+      "when": 1798196305629,
+      "tag": "0270_tidy_cobalt_man",
+      "breakpoints": true
+    },
+    {
+      "idx": 271,
+      "version": "7",
+      "when": 1798196305630,
+      "tag": "0271_decision_recommended_why",
+      "breakpoints": true
+    },
+    {
+      "idx": 272,
+      "version": "7",
+      "when": 1798196305631,
+      "tag": "0272_clear_card_rechecks",
+      "breakpoints": true
+    },
+    {
+      "idx": 273,
+      "version": "7",
+      "when": 1798196305632,
+      "tag": "0273_fold_wait_for_ci_into_project",
+      "breakpoints": true
+    },
+    {
+      "idx": 274,
+      "version": "7",
+      "when": 1798252008209,
+      "tag": "0274_github_account_checks",
       "breakpoints": true
     }
   ]

@@ -46,6 +46,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "github-account-hidden": "an alert card's group key per company, not a setting (BOS-4316)",
   merge_slow_note: "an alert marker",
   live_unplaced: "a marker about this server's merges",
+  release_result_watch: "the releases this server has already seen in a repository (BOS-4228); a new server records them afresh",
   "no-progress": "an alert marker",
   platform: "an alert marker",
   runner_need_unknown: "an alert marker",
