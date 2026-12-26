@@ -97,6 +97,8 @@ export type ReviewDeps = {
     preflightActive?: (ticketId: string) => boolean;
     /** Clock override for tests (used by the CI branch sweep and batcher). */
     now?: () => Date;
+    /** BOS-4575: opens a review round the move-to-review hook missed (a restart or a failed open in between). */
+    openReviewRound?: (ticketId: string) => Promise<unknown>;
 };
 
 /**
@@ -426,7 +428,9 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     await db
       .update(tickets)
       // mergedAt and touchesRunner (BOS-1021) place the merge and say whether the runners need a rebuild for it.
-      .set({ mergeCommit: commit, pullRequestNote: null, ...(commit ? { mergedAt, ...mergeFacts(files) } : {}), ...(carry ? { acceptanceCriteria: carry.criteria, stateNote: carry.note, stateNoteAt: new Date() } : {}) })
+      // BOS-4626: a no-code ticket whose approved work landed has no commit, but still records mergedAt so its watch
+      // has a start and an end date.
+      .set({ mergeCommit: commit, pullRequestNote: null, mergedAt, ...(commit ? { ...mergeFacts(files) } : {}), ...(carry ? { acceptanceCriteria: carry.criteria, stateNote: carry.note, stateNoteAt: new Date() } : {}) })
       .where(eq(tickets.id, t.id));
     // BOS-2653: kept beside every earlier merge of this ticket, which the line above overwrites on a second merge.
     if (commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: t.id, commit, at: mergedAt, files });

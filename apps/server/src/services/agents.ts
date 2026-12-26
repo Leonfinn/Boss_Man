@@ -1,7 +1,7 @@
 // The Agents tab (R62): who works for each company, what they cost this month, and every change
 // to them, with what it was before so it can be undone.
 import { and, desc, eq, gte, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, harnessProviderProblem, harnessProviders, modelFitProblem, modelProvider, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, fittingSubscriptionFor, formatDate, type FundingFit } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, harnessProviderProblem, modelFitProblem, modelProvider, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, fittingSubscriptionFor, formatDate, type FundingFit } from "@boss-man/shared";
 import { builtinSkillsForTemplate } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { SCRUM_MASTER } from "./run-capabilities.js";
@@ -340,12 +340,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     if (!source) throw new AgentError(422, "No funding source with that ID. Call model_options to see them.");
     await assertUsableFundingSource(companyId, source.id);
     if (source.provider !== provider) throw new AgentError(422, `${source.name} pays with ${providerLabel(source.provider)}, not ${providerLabel(provider)}. Pick a funding source whose provider matches.`);
-    // The pairs are shared (BOS-3379): a Google subscription runs only on Antigravity, and Antigravity only on it.
-    const allowed = harnessProviders(harness);
-    if (harness === "antigravity" || provider === "google") {
-      const problem = harnessProviderProblem(harness, provider);
-      if (problem) throw new AgentError(422, problem);
-    } else if (!allowed.includes(provider)) throw new AgentError(422, `${harnessLabel(harness)} can't run on ${providerLabel(provider)}. Use ${allowed.map(providerLabel).join(", ")}, or choose OpenCode for this provider.`);
+    // The pairs are shared (BOS-3379, BOS-4794): a Google subscription runs only on Antigravity, Antigravity only on
+    // it, and a Claude or ChatGPT plan only on the program that can read its sign-in.
+    const problem = harnessProviderProblem(harness, provider, source.kind);
+    if (problem) throw new AgentError(422, problem);
     // A blank model is the harness's own default (BOS-3586): it is stored blank and runs on whatever model the
     // harness picks, so any source whose provider can run the harness pays for it. The checks below still judge
     // the provider/harness pair, which is the only thing a blank model can get wrong.
@@ -996,6 +994,12 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           fundingSourceId = pick?.id ?? null;
         }
       }
+      // BOS-4794: a new hire is never saved on an account its program can't run on, model or no model.
+      if (fundingSourceId) {
+        const [source] = await db.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
+        const pairProblem = source ? harnessProviderProblem(agentKind, source.provider, source.kind) : null;
+        if (pairProblem) throw new AgentError(422, pairProblem);
+      }
       const [a] = await db
         .insert(agents)
         .values({
@@ -1068,18 +1072,23 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       }
       // One shared check, the same the CEO's tools use (BOS-3526): a save never stores a model or harness its
       // account can't serve, whichever path it takes (before this, the owner's save skipped validateModelConfig
-      // and let ollama-cloud/… sit on OpenRouter). Judged only when the model, harness or source changes, so a
-      // stale stored setup is never blocked from an unrelated edit.
+      // and let ollama-cloud/… sit on OpenRouter). The harness and account pair is checked even without a model, so a
+      // chosen account is never left on a program that can't use it (BOS-4794). Judged only when the model, harness
+      // or source changes, so a stale stored setup is never blocked from an unrelated edit.
       if (patch.model !== undefined || patch.agentKind !== undefined || patch.fundingSourceId !== undefined) {
         const harness = patch.agentKind ?? before.agentKind;
         const model = patch.model !== undefined ? patch.model : before.model;
         const sourceId = patch.fundingSourceId !== undefined ? patch.fundingSourceId : before.fundingSourceId;
-        if (model && sourceId) {
+        if (sourceId) {
           const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, sourceId));
           if (source) {
-            const owner = modelProvider(model);
-            const misfit = modelFitProblem(harness, source.provider, model) ?? (owner && owner !== source.provider ? `${providerLabel(source.provider)} can't run ${model}: it is ${providerLabel(owner)}'s model. Pick a ${providerLabel(owner)} source, or a model ${providerLabel(source.provider)} serves.` : null);
-            if (misfit) throw new AgentError(422, misfit);
+            const pairProblem = harnessProviderProblem(harness, source.provider, source.kind);
+            if (pairProblem) throw new AgentError(422, pairProblem);
+            if (model) {
+              const owner = modelProvider(model);
+              const misfit = modelFitProblem(harness, source.provider, model) ?? (owner && owner !== source.provider ? `${providerLabel(source.provider)} can't run ${model}: it is ${providerLabel(owner)}'s model. Pick a ${providerLabel(owner)} source, or a model ${providerLabel(source.provider)} serves.` : null);
+              if (misfit) throw new AgentError(422, misfit);
+            }
           }
         }
       }
