@@ -945,6 +945,13 @@ export const runs = pgTable("runs", {
   peakAgentMemoryBytes: bigint("peak_agent_memory_bytes", { mode: "number" }),
   peakChildrenMemoryBytes: bigint("peak_children_memory_bytes", { mode: "number" }),
   /**
+   * BOS-4618: per-run OpenCode store-counted mark from run.ended. True when every token figure came from OpenCode's
+   * own session store (complete except the one title call), false when a turn fell back to the reply's last-call figure
+   * (store read failed or a reopened session had no starting reading), or the run was cut off before its last turn was
+   * counted (agent died, memory stop, restart, or the server ended it), null when the runner sent none (older runner).
+   */
+  opencodeStoreCounted: boolean("opencode_store_counted"),
+  /**
    * The cost sanity check made when the run ended (BOS-1866): its recorded cost against its own tokens at list price.
    * "ok", "out_of_band", or "skipped:<reason>" (no list price for the model, no cost recorded, ...); null = not checked.
    */
@@ -995,6 +1002,23 @@ export const runs = pgTable("runs", {
    */
   firstCallInputTokens: integer("first_call_input_tokens"),
   model: text("model"),
+  /**
+   * BOS-3726: this run was queued on a cheaper model chosen for its wake kind (wake-models.ts) instead of the agent's own
+   * model. If such a run then does work beyond look-and-route on a ticket, the next run on that ticket uses the agent's own
+   * model again. False for an ordinary run (the default: nothing changes until a wake model is set).
+   */
+  steppedDown: boolean("stepped_down").notNull().default(false),
+  /**
+   * BOS-3726 round 4: the chosen step model this run was launched on. `model` is overwritten by the runner's report (for
+   * example OpenCode Infinite ids are rewritten), so failure pauses match this column to the saved choice's model.
+   */
+  stepModel: text("step_model"),
+  /**
+   * BOS-3726 round 3: the ticket branch head when this stepped-down run was launched, so a commit is credited only when
+   * it moved during the run. Null when not recorded (ordinary runs); "?" when the head was unreadable; "" when the ticket
+   * had no branch yet (or the runner said so); "-" when no commit was possible (no repo, or a chat, reply-lane or watch run).
+   */
+  startHead: text("start_head"),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true }),
   /** When the runner last reported anything for this run; a long silence is a stall (R32). */
@@ -1245,6 +1269,30 @@ export const providerUsageReadings = pgTable(
     takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("provider_usage_readings_source_time").on(t.fundingSourceId, t.takenAt)],
+);
+
+/**
+ * The daily readback's result per funding source and UTC day (BOS-3545): Boss Man's own figure beside the provider's for
+ * the same day, and whether they agree. The Funding card shows the newest; the mismatch card's closer reads it, so the
+ * provider is called once a day, not on every sweep. `verdict` is "agree", "gap" or "unread" (no figure could be read
+ * that day: no key, the call failed, the day not yet published). Removed with its source.
+ *
+ * Size: one row a day per source, 365 rows a year each, under 1 KB a row, so under 400 KB a year per source. Never pruned:
+ * ten sources reach 40 MB only after ten years.
+ */
+export const fundingReadbacks = pgTable(
+  "funding_readbacks",
+  {
+    id: id(),
+    fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    /** The UTC day compared, YYYY-MM-DD. */
+    day: text("day").notNull(),
+    verdict: text("verdict").notNull(),
+    /** The two figures in plain words, as the card and the fault show them. */
+    words: text("words").notNull(),
+    checkedAt: timestamp("checked_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("funding_readbacks_source_day").on(t.fundingSourceId, t.day)],
 );
 
 /** A warning the owner already had about a provider's quota, so the same one isn't repeated (BOS-239). */

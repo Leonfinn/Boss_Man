@@ -452,11 +452,12 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // review: one already back in review gets a new landing, which reuses this job on the same tree (enqueue's "live")
           // and keeps its place, so cancelling it here would fail that landing with "job stuck".
           if ((cur.state === "queued" || cur.state === "running") && (await (o.leftReview ?? leftReview)())) {
-            // BOS-4223: a stopped attempt (cancel_merge) keeps the ticket in review, but no new landing reuses its job, so it is
-            // cancelled too. This covers a stop that came while the landing was still preparing, before the job was queued.
-            if (await stopped()) await deps.cancelCheck?.(cur.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => undefined);
+            // BOS-4110 / BOS-4223: a stopped attempt (cancel_merge) keeps the ticket in review, but no new landing reuses its job,
+            // so it is cancelled too. This covers a stop that came while the landing was still preparing, before the job was queued.
+            const wasStopped = await stopped();
+            if (wasStopped) await deps.cancelCheck?.(cur.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => undefined);
             else if (!(await inReview())) await deps.cancelCheck?.(cur.id, "The ticket left review, so its merge check was stopped.").catch(() => undefined);
-            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the ticket left review" });
+            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: wasStopped ? "the merge attempt was stopped" : "the ticket left review" });
             return { status: "left_review" };
           }
           // BOS-1833: a hold set after the attempt began (a merge-check fix hold, a card, a waits-on link) still applies to a
@@ -542,6 +543,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // A merge card left by an earlier attempt no longer applies once the check has passed.
           await clearMergeCards(db, ticketId, { by: "system", note: "The merge check has now passed, so this retry card is no longer needed.", at: new Date().toISOString() });
         }
+        if (cur.state === "cancelled" && (await (o.leftReview ?? leftReview)())) return { status: "left_review" };
         if (cur.state === "cancelled" && cur.reason === SUPERSEDED_TEXT) return { status: "job_superseded" };
         // BOS-4223: the CEO or the owner stopped this merge attempt and cancelMerge stopped its check with it: the attempt ends
         // as stopped (the same as the left-review end above), not as a stuck check with a merge card.

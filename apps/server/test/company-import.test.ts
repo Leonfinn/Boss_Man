@@ -138,6 +138,30 @@ describe("company import (docs/11, step 2)", () => {
     }
   });
 
+  // BOS-4794: a named account must fit every imported agent's program, the same rule the agent form saves with.
+  it("refuses a named account that can't run the imported agents' programs (BOS-4794)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Mismatch Source" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    const openai = (await req("POST", "/api/funding-sources", { name: "OpenAI key", kind: "api_payg", provider: "openai" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Mismatch Copy", fundingSourceId: openai.id });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().message).toContain("Celebrimbor");
+    expect(res.json().message).toContain("Claude Code can't run on OpenAI");
+    expect((await db.select().from(companies).where(eq(companies.name, "Mismatch Copy"))).length).toBe(0);
+    // A Claude plan can't run an OpenCode agent, though the plan's provider is allowed for OpenCode's program.
+    const planSrc = (await req("POST", "/api/funding-sources", { name: "Plan source", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const second = (await req("POST", "/api/companies", { name: "OpenCode Source" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${second.company.id}/agents`, { name: "Fern", agentKind: "opencode" });
+    const planZip = Buffer.from((await req("GET", `/api/companies/${second.company.id}/export`)).rawPayload).toString("base64");
+    const planRes = await req("POST", "/api/companies/import", { zip: planZip, name: "Plan Mismatch Copy", fundingSourceId: planSrc.id });
+    expect(planRes.statusCode).toBe(400);
+    expect(planRes.json().message).toContain("Fern");
+    expect(planRes.json().message).toContain("OpenCode can't use a Claude plan");
+    expect((await db.select().from(companies).where(eq(companies.name, "Plan Mismatch Copy"))).length).toBe(0);
+  });
+
   // BOS-763: standing rules travel as plain text and the checklist lists them.
   it("carries standing rules through export and import as plain text", async () => {
     const { req } = await setup();
@@ -833,7 +857,7 @@ describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
     expect(await step("secrets")).toBe(true);
 
     // (2) Give each imported agent a funding source.
-    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    const funding = (await req("POST", "/api/funding-sources", { name: "Anthropic Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     const team = ((await req("GET", "/api/companies")).json() as Array<{ id: string; agents: Array<{ id: string; name: string }> }>).find((c) => c.id === companyId)!.agents;
     for (const a of team) expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id })).statusCode).toBe(200);
     expect(await step("funding")).toBe(true);
@@ -898,7 +922,7 @@ describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
   it("still ticks the unpause and funding steps after an imported agent is renamed", async () => {
     const { req } = await setup();
     const { companyId, step, agentsOf } = await importMoving(req);
-    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    const funding = (await req("POST", "/api/funding-sources", { name: "Anthropic Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     for (const a of await agentsOf()) {
       expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id, paused: false })).statusCode).toBe(200);
     }

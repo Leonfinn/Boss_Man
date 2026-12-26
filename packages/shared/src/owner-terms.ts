@@ -268,6 +268,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "How many times a new server had to start a merge attempt again after it took charge, because that attempt was in the middle of landing.",
     pattern: /\bmerges restarted\b/i,
   },
+  {
+    // BOS-3726: the "A cheaper model for look-only wakes" section on Settings → Team and CEO.
+    id: "look-only-wake",
+    term: "Look-only wake",
+    meaning: "A run Boss Man starts by itself, such as a scheduled re-check or a nudge, that only reads what is going on and posts a reply or chat answer. A run that nudges, moves a ticket, raises a card, requests a check, writes the wiki or commits counts as real work, not look-only.",
+    pattern: /\blook-only wake/i,
+  },
 ];
 
 /**
@@ -328,7 +335,10 @@ export const OWNER_FAMILIES: readonly OwnerFamily[] = [
     word: "Merge check",
     meaning: "The code check. A quick check runs before reviewers are asked; the merge check is the full test run on approved work just before it merges; the after-merge check runs once the change is live.",
     refused: [/\bpre-merge check\b/i, /\blive check\b/i],
-    allowed: [],
+    allowed: [
+      // The internal wake reason key; the owner sees its label, "An after-merge check finished".
+      { file: "apps/web/src/pages/settings/WakeModels.tsx", text: "live check result", why: "A stored wake reason key, not owner-facing wording: the label beside it says after-merge check." },
+    ],
     saysInstead: "Say \"merge check\" for the full test run before a ticket merges, and \"after-merge check\" for the check once it is live.",
   },
   {
