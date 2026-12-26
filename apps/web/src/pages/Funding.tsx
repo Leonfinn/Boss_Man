@@ -622,7 +622,8 @@ function holdSummary(
   disabledWindows: string[],
   fallbackRank: number | null,
 ): string {
-  const held = `Held at ${holdAtPct}%`;
+  // BOS-4715: with no key to read the quota with, the hold can't act, so the closed line must not say it does.
+  const held = s.providerQuota?.noKey ? `Off until a key is picked, then held at ${holdAtPct}%` : `Held at ${holdAtPct}%`;
   // A Google subscription always holds, so it has no extra-usage choice (BOS-3379).
   if (google) return `${held} · everything held at the limit`;
   const extra = overage === "pause" ? "everything held at the limit" : overage === "urgent" ? (s.source.provider === "synthetic" ? "urgent work keeps running on top-up credit" : "urgent work keeps running") : s.source.provider === "synthetic" ? "all work keeps running on top-up credit" : "all work keeps running";
@@ -640,7 +641,24 @@ function holdSummary(
  * BOS-4144 (design BOS-4131 4.3): the figure, bar, renewal and checked warning stay in view; the
  * explanations, trend and top-up note live in the card's one bottom "How these figures are counted" fold.
  */
-function ProviderQuotaBlock({ q }: { q: NonNullable<FundingStatus["providerQuota"]> }) {
+function ProviderQuotaBlock({ q, source }: { q: NonNullable<FundingStatus["providerQuota"]>; source: FundingSource }) {
+  // BOS-4715: with no single key to read it with, nobody asked Synthetic. The missing hold is what the owner needs to know.
+  if (q.noKey) {
+    const holds = source.kind === "subscription" && source.quotaOverage !== "all";
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 4 }} data-testid="quota-no-key">
+        <span className="card-warning" role="status">
+          <span>
+            {holds ? `The ${Math.round((source.quotaHoldAt ?? 0.95) * 100)}% hold and the usage warnings are off until you pick a key.` : "The usage warnings are off until you pick a key."}
+          </span>
+        </span>
+        <span className="muted">Quota unknown: {q.noKey}.</span>
+        <span className="muted">
+          To pick one: Settings → Funding → Funding sources, press Edit beside {source.name}, choose its Synthetic account key and save.
+        </span>
+      </div>
+    );
+  }
   if (q.used === null || q.limit === null)
     return <span className="muted">Quota unknown: Synthetic's quota service couldn't be reached and there's no earlier reading yet.</span>;
   const fraction = q.limit > 0 ? q.used / q.limit : 0;
@@ -1560,7 +1578,7 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
       ) : s.credit ? (
         <CreditHeadline credit={s.credit} />
       ) : s.providerQuota ? (
-        <ProviderQuotaBlock q={s.providerQuota} />
+        <ProviderQuotaBlock q={s.providerQuota} source={s.source} />
       ) : s.quota.length ? (
         s.quota.map((q, _i, all) => {
           const asReading = (x: { observedAt: string; resetsAt?: string | null }) => ({ observedAt: new Date(x.observedAt), resetsAt: x.resetsAt ? new Date(x.resetsAt) : null });

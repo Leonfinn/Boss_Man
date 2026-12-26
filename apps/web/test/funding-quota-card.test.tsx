@@ -169,6 +169,22 @@ describe("Synthetic quota", () => {
     expect(screen.queryByText(/0 of 500/)).toBeNull();
   });
 
+  it("says the hold and warnings are off and a key must be picked when no single key can be chosen, not that Synthetic is down (BOS-4715)", async () => {
+    synthetic({ used: null, limit: null, renewsAt: null, measure: "weekly", noKey: "the companies using this source have different Synthetic API keys, so no one account's usage covers it" });
+    expect(await screen.findByText("The 95% hold and the usage warnings are off until you pick a key.")).toBeTruthy();
+    expect(screen.getByText(/Quota unknown: the companies using this source have different Synthetic API keys/)).toBeTruthy();
+    expect(screen.getByText(/press Edit beside Synthetic, choose its Synthetic account key and save/)).toBeTruthy();
+    expect(screen.queryByText(/couldn't be reached/)).toBeNull();
+    expect(screen.queryByText(/Held at 95%/)).toBeNull();
+    expect(screen.getByText(/Off until a key is picked, then held at 95%/)).toBeTruthy();
+  });
+
+  it("still says Synthetic couldn't be reached when a key was used and nothing came back (BOS-4715)", async () => {
+    synthetic({ used: null, limit: null, renewsAt: null, measure: "weekly", ageSeconds: null });
+    expect(await screen.findByText(/Synthetic's quota service couldn't be reached/)).toBeTruthy();
+    expect(screen.queryByTestId("quota-no-key")).toBeNull();
+  });
+
   // BOS-3424 criterion 1: a Synthetic source is shown by weekly allowance % (used/left), with no $ figure,
   // even though its runs are recorded at $0: the $0 must never appear as "spent through Boss Man".
   it("shows the weekly % and no dollar figure for any company's Synthetic source (BOS-3424)", async () => {

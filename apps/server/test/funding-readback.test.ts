@@ -491,6 +491,29 @@ describe("the daily readback, OpenRouter day on day", () => {
   });
 });
 
+describe("the daily readback, Synthetic (BOS-4715)", () => {
+  it("a source with no single key to read is not compared, and raises no card for the reading nobody took", async () => {
+    const other = await ctx.company("Other Co");
+    await ctx.grant(await ctx.secret("Synthetic A", "test-key-a"), ctx.companyId, "SYNTHETIC_API_KEY");
+    await ctx.grant(await ctx.secret("Synthetic B", "test-key-b"), other, "SYNTHETIC_API_KEY");
+    const s = await ctx.source("Synthetic", "synthetic", "subscription", null);
+    await ctx.run(s.id, "2026-12-01T10:00:00", 10, 30_000_000);
+    await ctx.run(s.id, "2026-12-01T11:00:00", 10, 30_000_000, other);
+    await ctx.built.ledger.pass();
+    expect(await ctx.cards()).toHaveLength(0);
+    expect(await ctx.kept(s.id)).toMatchObject({ verdict: "unread", words: expect.stringContaining("different Synthetic API keys") });
+    expect((await ctx.status(s.id)).readback).toEqual({ against: null, none: "No outside figure to check against: there is no key to read the plan with.", last: null });
+  });
+
+  it("a source with a key and no reading is still a mismatch", async () => {
+    const s = await ctx.source("Synthetic", "synthetic", "subscription");
+    await ctx.run(s.id, "2026-12-01T10:00:00", 10, 30_000_000);
+    await ctx.built.ledger.pass();
+    expect(await ctx.kept(s.id)).toMatchObject({ verdict: "gap", words: expect.stringContaining("no quota reading was stored") });
+    expect(await ctx.cards()).toHaveLength(1);
+  });
+});
+
 describe("a source with no outside figure", () => {
   it("is not compared, and its card says so in plain words", async () => {
     const b = await ctx.source("Bedrock", "bedrock", "api_payg");
