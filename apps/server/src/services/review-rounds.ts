@@ -3,11 +3,11 @@
 // checks, the stalled-review card's actions and the "already passed this code" helpers. Each is a review service method
 // moved out whole: it takes the service as `this` (so calls to other methods go through the assembled object, where tests
 // spy on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
-import { agents, decisions, reviewDiffPins, reviewRequests, runners, ticketMessages, tickets } from "../db/schema.js";
+import { activity, agents, companies, decisions, reviewDiffPins, reviewRequests, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
@@ -27,6 +27,7 @@ import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
 import { notifyStaleHoldWording } from "./hold-wording.js";
 import { sendBackDetail } from "./boss-man-moves.js";
+import { OVERLAP_RETURN_KIND, RETEST_RELEASED_KIND } from "./overlap-return.js";
 
 export type DiffPin = { runId: string; baseCommit: string; head: string; diffHash: string; staleBase: string | null };
 
@@ -363,11 +364,23 @@ export async function submit(
   return this.settle(t, { verdict: input.verdict, reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId!, background: input.background, causedByRunId: input.causedByRunId, before: active });
 }
 
+/** BOS-4575: a review has asked for changes and no agent holds an active review that could finish the round. */
+function changesRequestedWithNoAgentPending(rows: ReviewRow[]): boolean {
+  return rows.some((r) => r.status === "changes_requested") && !activeRows(rows).some((r) => !!r.reviewerAgentId);
+}
+
 /** After a verdict, an overrule or a new order: wake who is next, send the work back, or approve it. */
 export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets.$inferSelect, o: { verdict: "approved" | "changes_requested"; reviewer: string; reviewerAgentId: string; background?: boolean; causedByRunId?: string | null; before: ReviewRow[] }) {
   const { db, state: reviewState } = ctx;
-  const rows = await latestRows(db, t.id);
-  const state = evaluate(rows);
+  let rows = await latestRows(db, t.id);
+  let state = evaluate(rows);
+  // BOS-4575: a changes-requested verdict is not waiting for reviews no agent can give (they wait on the owner):
+  // skip those and send the work back, as for any failed round.
+  if (state === "waiting" && changesRequestedWithNoAgentPending(rows)) {
+    await skipPending(db, rows);
+    rows = await latestRows(db, t.id);
+    state = evaluate(rows);
+  }
   if (state === "waiting") {
     const was = new Set(o.before.map((r) => r.id));
     if (reviewState.wake) await wakeReviewers(db, t, activeRows(rows).filter((r) => !was.has(r.id)), (id, i) => reviewState.wake!(id, i), [], o.causedByRunId);
@@ -405,6 +418,80 @@ export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets
   const text = failed.map((r) => r.notes).join("\n\n");
   const sent = await this.sendBackRound(t, { reviewer: failed.map((r) => (r.kind === "code" ? "the reviewer" : `the ${r.kind} reviewer`)).join(" and "), comments: failed.flatMap((r) => r.comments as ReviewComment[]), text, parts: failed.map((r) => ({ notes: r.notes ?? "", comments: r.comments as ReviewComment[] })), causedByRunId: o.causedByRunId });
   return sent;
+}
+
+/**
+ * BOS-4575: a changes-requested verdict is written before settle() moves the ticket, so a restart or a failed
+ * send-back can leave it in review for good, with no card and no send-back. Past a short grace, send it back the
+ * same way settle() would; a ticket held by an open card (a review-loop escalation) is left to that card.
+ * A resubmitted ticket whose new round has not opened yet (Being checked, held before review, or moved to review
+ * since the verdict) still shows the old failed round: past the grace (from the move or from when its reviews were
+ * free to open, if later), open the missed round the same way the move-to-review hook does (BOS-1958).
+ */
+export async function sweepStuckChangesRequested(this: ReviewSelf, ctx: ReviewCtx, now: Date, graceMs = 10 * 60_000): Promise<number> {
+  const { db, deps } = ctx;
+  const candidates = await db
+    .select({ t: tickets })
+    .from(tickets)
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .where(and(eq(tickets.systemState, "review"), eq(companies.paused, false)));
+  let handled = 0;
+  for (const { t } of candidates) {
+    // BOS-1906 / BOS-3884: Being checked or held before review keeps the old round until the reviews reopen.
+    if (t.checkHoldAt || t.reviewHeldAt) continue;
+    const rows = await latestRows(db, t.id);
+    const failed = rows.filter((r) => r.status === "changes_requested");
+    if (!failed.length) continue;
+    // A review an agent still holds can finish the round itself, and its settle() will send the work back.
+    if (activeRows(rows).some((r) => !!r.reviewerAgentId)) continue;
+    const since = Math.max(...failed.map((r) => (r.decidedAt ?? r.createdAt).getTime()));
+    // BOS-1958 / BOS-4575: moved back to review after the verdict, so a fresh round should open.
+    const resubmitted = t.stateChangedAt.getTime() > since;
+    let from = since;
+    if (resubmitted) {
+      from = t.stateChangedAt.getTime();
+      // BOS-3875: a long quick check (or a released same-files hold) frees the reviews later; run the grace from then.
+      const [opened] = await db
+        .select({ at: activity.at })
+        .from(activity)
+        .where(and(eq(activity.ticketId, t.id), inArray(activity.kind, ["check_passed_review_opened", OVERLAP_RETURN_KIND, RETEST_RELEASED_KIND])))
+        .orderBy(desc(activity.at))
+        .limit(1);
+      if (opened && opened.at.getTime() > from) from = opened.at.getTime();
+    }
+    if (now.getTime() - from < graceMs) continue;
+    // Any open card the ticket waits on holds it, whatever its tier (a CEO-tier review-loop card too).
+    const [held] = await db
+      .select({ id: decisions.id })
+      .from(ticketDependencies)
+      .innerJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
+      .where(and(eq(ticketDependencies.blockedTicketId, t.id), eq(decisions.status, "open")))
+      .limit(1);
+    if (held) continue;
+    if (await openSignoffCard(db, t.id)) continue;
+    if (resubmitted) {
+      // BOS-4575: the resubmitted ticket's new round never opened (a restart, or opening the reviews failed). Open it the
+      // same way the hook does; never send the ticket back on its old verdict.
+      if (await this.keptRound(t.id).catch(() => false)) continue;
+      if (deps.openReviewRound) await deps.openReviewRound(t.id).catch(() => undefined);
+      const opened = await latestRows(db, t.id);
+      if (!opened.some((r) => r.status === "pending")) continue;
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_reopened", summary: "The ticket was moved back to review but its new review round never opened (a restart or a failed open), so Boss Man opened it." });
+      handled++;
+      continue;
+    }
+    await skipPending(db, rows);
+    const result = await this.sendBackRound(t, {
+      reviewer: failed.map((r) => (r.kind === "code" ? "the reviewer" : `the ${r.kind} reviewer`)).join(" and "),
+      comments: failed.flatMap((r) => r.comments as ReviewComment[]),
+      text: failed.map((r) => r.notes).join("\n\n"),
+      parts: failed.map((r) => ({ notes: r.notes ?? "", comments: r.comments as ReviewComment[] })),
+    });
+    if (result.outcome === "escalated") continue;
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_sent_back", summary: "A review asked for changes but the ticket was still in review, so Boss Man sent it back to the assignee." });
+    handled++;
+  }
+  return handled;
 }
 
 /** Approval is final unless the owner signs off (R48); then it asks them. The CEO cannot stand in for that. */
@@ -605,7 +692,7 @@ export async function withdrawStaleSignoff(this: ReviewSelf, ctx: ReviewCtx, tic
 
 /** Moves the ticket back to in progress and gives the agent the review. */
 export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, text: string, reviewer: string, causedByRunId?: string | null) {
-  const { deps, ticketWithRepo, tellAgent } = ctx;
+  const { db, deps, ticketWithRepo, tellAgent } = ctx;
   const { t } = await ticketWithRepo(ticketId);
   // BOS-4636: Boss Man's own sign-off/merge send-backs are marked structurally, so the stuck-work ledger skips them;
   // a reviewer's changes-requested send-back is met by the review record, and an owner's or agent's move still raises it.
@@ -616,6 +703,8 @@ export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     internal: true,
     ...(bossMan ? { moveReason: "Boss Man sent this back: a new review round is needed", moveDetail: sendBackDetail("new review round needed") } : {}),
   });
+  // BOS-4575: a card for this ticket (owner sign-off or "no agent can review") is stale the moment it leaves review.
+  await supersedeSignoffs(db, ticketId, { by: "system", note: "The ticket went back to its assignee for changes.", at: new Date().toISOString() });
   return tellAgent({ ...t, systemState: "in_progress" }, text, "review", causedByRunId);
 }
 

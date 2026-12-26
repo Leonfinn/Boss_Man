@@ -1399,6 +1399,7 @@ export async function buildApp(opts: AppOptions) {
     branchClash: (ticketId) => review.branchClash(ticketId),
     signoffCovers: (ticketId, signed, head) => review.signoffCovers(ticketId, signed, head),
     signoffWithdraw: (ticketId, cardHead, head, why) => review.withdrawStaleSignoff(ticketId, cardHead, head, why),
+    stuckChangesRequested: (t) => review.sweepStuckChangesRequested(t),
     expireSkills: () => skillProposals.expireOld(),
     // Stalled runs go to the Scrum Master first (BOS-119); `alerts` is built below.
     alert: (input) => alerts.raise(input),
@@ -1698,6 +1699,8 @@ export async function buildApp(opts: AppOptions) {
     githubRateLimit,
     alert: (input) => alerts.raise(input),
     preflightActive: (ticketId) => ciPreflightLate?.isRunning(ticketId) ?? false,
+    // BOS-4575: the move-to-review hook may have died (a restart or a failed open) before a resubmitted ticket's round opened.
+    openReviewRound: (ticketId) => scheduler.onTicketReview(ticketId, null),
     now: opts.now,
     log: (m) => app.log.warn(m),
   });
