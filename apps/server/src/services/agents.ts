@@ -400,7 +400,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     const rows = await db.select({ a: agents, funding: fundingSources.name }).from(agents).leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
     const current = rows.map(({ a, funding }) => {
       const source = sources.find((s) => s.id === a.fundingSourceId);
-      return { id: a.id, name: a.name, role: a.role, harness: a.agentKind, harnessLabel: harnessLabel(a.agentKind), provider: source?.provider ?? null, providerLabel: source?.provider ? providerLabel(source.provider) : "not set", model: a.model, fundingSourceId: a.fundingSourceId, fundingSourceName: funding ?? null };
+      return { id: a.id, name: a.name, role: a.role, harness: a.agentKind, harnessLabel: harnessLabel(a.agentKind), provider: source?.provider ?? null, providerLabel: source?.provider ? providerLabel(source.provider) : "not set", model: a.model, thinking: a.thinking || "default", fundingSourceId: a.fundingSourceId, fundingSourceName: funding ?? null };
     }).sort((x, y) => (x.role === "ceo" ? -1 : y.role === "ceo" ? 1 : x.name.localeCompare(y.name)));
     const apiIds = new Set(catalog.api.map((a) => a.fundingSourceId));
     // A source with no API model list still serves the models its provider owns by name (BOS-3526): an Ollama
@@ -424,7 +424,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         // Infinite mode (BOS-279) runs on OpenCode paid from a Synthetic plan, whatever that source's own model list says.
         infinite: sources.filter((s) => s.provider === "synthetic" && s.kind === "subscription").map((s) => ({ fundingSourceId: s.id, name: s.name, model: INFINITE_MODEL_CHOICE })),
       },
-      note: "Pick a harness, a provider, a model and a funding source whose provider is the same, and a model the funding source serves (Claude models on a Claude account, OpenAI models on OpenAI, and so on). If a model list is empty, the runner or provider hasn't reported one; a valid model ID can still be used. models.infinite lists Synthetic's Infinite mode for OpenCode (free, slow, background slots; never waits for the quota). `current` lists what every live agent runs on now. Every hire and model change waits for the owner's approval.",
+      note: "Pick a harness, a provider, a model and a funding source whose provider is the same, and a model the funding source serves (Claude models on a Claude account, OpenAI models on OpenAI, and so on). If a model list is empty, the runner or provider hasn't reported one; a valid model ID can still be used. models.infinite lists Synthetic's Infinite mode for OpenCode (free, slow, background slots; never waits for the quota). `current` lists what every live agent runs on now, including their thinking level (\"default\" when none is set). This is the level that is set. If a model doesn't offer it, the run uses the model's default. Every hire and model change waits for the owner's approval.",
     };
   }
 
@@ -539,7 +539,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           raisedByAgentId: ceoId,
           kind: "approval",
           tier: "owner",
-          question: [`The CEO wants to change ${a.name}'s model setup.`, `Current: ${labelConfig(before)}`, `Proposed: ${labelConfig(config)}`, p.reason ? `Why: ${p.reason}` : null, when].filter(Boolean).join("\n\n"),
+          question: [`The CEO wants to change ${a.name}'s model setup.`, `Current: ${labelConfig(before)}`, `Proposed: ${labelConfig(config)}`, `Thinking stays at ${a.thinking || "default"}.`, p.reason ? `Why: ${p.reason}` : null, when].filter(Boolean).join("\n\n"),
           options: [MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT],
           recommendedOption: MODEL_APPROVE,
           context: { type: "model_change", agentId, before, proposed: config, derivedSource: !p.fundingSourceId || p.fundingSourceId !== config.fundingSourceId, runningRunId: running?.id ?? null, byAgentId: ceoId },

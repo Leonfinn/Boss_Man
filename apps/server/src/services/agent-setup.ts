@@ -6,7 +6,7 @@
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { harnessLabel, providerLabel } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, fundingSources, runs } from "../db/schema.js";
+import { agentChanges, agents, fundingSources, runs } from "../db/schema.js";
 import { runOriginQuery } from "./runs.js";
 
 /** How many of an agent's latest runs come back by default, and the most a caller may ask for. */
@@ -36,6 +36,12 @@ export type AgentSetup = {
   provider: string | null;
   providerLabel: string | null;
   model: string;
+  /** The thinking level the agent is set to ("default" when none is set). If the model doesn't offer it, the run uses the model's default. */
+  thinking: string;
+  /** When the level was last changed (ISO time), from the saved history; null when it has never been changed or when no single agent was asked for. */
+  thinkingChangedAt: string | null;
+  /** Who last changed the level: the agent's name, or "owner"; null when it has never been changed or when no single agent was asked for. */
+  thinkingChangedBy: string | null;
   /** The funding source the agent is paid from now: its name and kind, nothing else of it. */
   paidFrom: { name: string; kind: string } | null;
   /** Newest first. */
@@ -51,7 +57,7 @@ export const shortAgentName = (name: string) => name.split(" - ")[0]!.trim();
  */
 export async function agentSetups(db: Db, companyId: string, opts: { only?: string; runCount?: number } = {}): Promise<AgentSetup[]> {
   const rows = await db
-    .select({ id: agents.id, name: agents.name, role: agents.role, harness: agents.agentKind, model: agents.model, sourceName: fundingSources.name, sourceKind: fundingSources.kind, provider: fundingSources.provider })
+    .select({ id: agents.id, name: agents.name, role: agents.role, harness: agents.agentKind, model: agents.model, thinking: agents.thinking, sourceName: fundingSources.name, sourceKind: fundingSources.kind, provider: fundingSources.provider })
     .from(agents)
     .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
     .where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
@@ -60,6 +66,15 @@ export async function agentSetups(db: Db, companyId: string, opts: { only?: stri
   const count = Math.min(Math.max(opts.runCount ?? 0, 0), AGENT_SETUP_RUNS_MAX);
   const out: AgentSetup[] = [];
   for (const r of chosen.sort((a, b) => (a.role === "ceo" ? -1 : b.role === "ceo" ? 1 : a.name.localeCompare(b.name)))) {
+    const [lastThinking] = want
+      ? await db
+          .select({ at: agentChanges.createdAt, by: agents.name })
+          .from(agentChanges)
+          .leftJoin(agents, eq(agents.id, agentChanges.byAgentId))
+          .where(and(eq(agentChanges.agentId, r.id), eq(agentChanges.field, "thinking")))
+          .orderBy(desc(agentChanges.createdAt))
+          .limit(1)
+      : [];
     const latest = count
       ? await db
           .select({ startedAt: runs.startedAt, endedAt: runs.endedAt, outcome: runs.outcome, model: runs.model, bookedTo: runOriginQuery("runs").account, inputTokens: runs.inputTokens, outputTokens: runs.outputTokens, cachedReadTokens: runs.cachedReadTokens, cachedWriteTokens: runs.cachedWriteTokens })
@@ -76,6 +91,9 @@ export async function agentSetups(db: Db, companyId: string, opts: { only?: stri
       provider: r.provider ?? null,
       providerLabel: r.provider ? providerLabel(r.provider) : null,
       model: r.model || "default", // an agent with no model of its own runs its harness's default, as the Agents page says
+      thinking: r.thinking || "default",
+      thinkingChangedAt: lastThinking ? lastThinking.at.toISOString() : null,
+      thinkingChangedBy: lastThinking ? (lastThinking.by ?? "owner") : null,
       paidFrom: r.sourceName && r.sourceKind ? { name: r.sourceName, kind: r.sourceKind } : null,
       runs: latest.map((x) => ({
         startedAt: x.startedAt.toISOString(),

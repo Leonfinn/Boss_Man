@@ -11,7 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, costEvents, decisions, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
+import { agentChanges, agents, costEvents, decisions, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { answerFromRecord, type AskRecord } from "../src/services/owner-record.js";
 import type { AgentSetup } from "../src/services/agent-setup.js";
@@ -124,6 +124,38 @@ describe("agent_setup: every agent reads a colleague's setup and latest runs", (
     const theirs = await ctx.mcp(outsider.id, other);
     expect((await theirs.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } })).isError).toBe(true);
   });
+
+  it("shows the thinking level, default when none is set, and for one agent when it was last changed and by whom (BOS-4871)", async () => {
+    const c = await ctx.mcp(ctx.dev.id);
+    const before = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
+    expect(before).toMatchObject({ thinking: "default", thinkingChangedAt: null, thinkingChangedBy: null });
+
+    await ctx.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, ctx.freddy.id));
+    await ctx.db.insert(agentChanges).values([
+      { companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: null, field: "thinking", before: null, after: "high", createdAt: new Date("2026-12-20T10:00:00Z") },
+      { companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: ctx.dev.id, field: "thinking", before: "high", after: "max", createdAt: new Date("2026-12-21T11:30:00Z") },
+    ]);
+    const after = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
+    expect(after).toMatchObject({ thinking: "max", thinkingChangedAt: "2026-12-21T11:30:00.000Z", thinkingChangedBy: "Developer" });
+
+    // An owner's change is named as the owner.
+    await ctx.db.insert(agentChanges).values({ companyId: ctx.companyId, agentId: ctx.freddy.id, byAgentId: null, field: "thinking", before: "max", after: "max", createdAt: new Date("2026-12-22T09:00:00Z") });
+    const owner = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: { agent: "Freddy" } }))) as AgentSetup;
+    expect(owner).toMatchObject({ thinkingChangedAt: "2026-12-22T09:00:00.000Z", thinkingChangedBy: "owner" });
+
+    // Listing everyone carries the level but not the history.
+    const all = JSON.parse(textOf(await c.callTool({ name: "agent_setup", arguments: {} }))) as AgentSetup[];
+    expect(all.find((a) => a.name === "Freddy - Reviewer")).toMatchObject({ thinking: "max", thinkingChangedAt: null, thinkingChangedBy: null });
+    expect(all.find((a) => a.name === "Developer")).toMatchObject({ thinking: "default", thinkingChangedAt: null, thinkingChangedBy: null });
+  });
+
+  it("states in the tool text that the level is the set level and a model that doesn't offer it uses the model's default (BOS-4871)", async () => {
+    const c = await ctx.mcp(ctx.dev.id);
+    const tools = (await c.listTools()).tools;
+    const setup = tools.find((t) => t.name === "agent_setup")!;
+    expect(setup.description).toMatch(/this is the level that is set/i);
+    expect(setup.description).toMatch(/If a model doesn't offer it, the run uses the model's default/i);
+  });
 });
 
 describe("the record check knows what an agent runs on and which account paid for a run", () => {
@@ -154,6 +186,15 @@ describe("the record check knows what an agent runs on and which account paid fo
     expect(textOf(r)).toContain("ollama-cloud/glm-5.4");
   });
 
+  it("refuses a card asking what thinking level Freddy is set to, with the level as the record line (BOS-4871)", async () => {
+    await ctx.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, ctx.freddy.id));
+    const r = await raise("What thinking level is Freddy set to?");
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toMatch(/Boss Man already knows/);
+    expect(textOf(r)).toContain("thinking max");
+    expect(await openCards()).toHaveLength(0);
+  });
+
   it("a card asking the owner to choose a model for Freddy still reaches them", async () => {
     const r = await raise("Which model should Freddy move to: Mistral Large or GLM 5.4?", ["Mistral Large", "GLM 5.4"]);
     expect(r.isError).not.toBe(true);
@@ -170,6 +211,7 @@ describe("the record check knows what an agent runs on and which account paid fo
 describe("the ask rows (pure)", () => {
   const freddy: AgentSetup = {
     name: "Freddy - Reviewer", role: "worker", harness: "opencode", harnessLabel: "OpenCode", provider: "ollama", providerLabel: "Ollama", model: "ollama-cloud/glm-5.4",
+    thinking: "default", thinkingChangedAt: null, thinkingChangedBy: null,
     paidFrom: { name: "Ollama account", kind: "subscription" },
     runs: [{ startedAt: "2026-12-06T23:16:00.000Z", endedAt: "2026-12-06T23:26:00.000Z", outcome: "end_turn", model: "ollama-cloud/glm-5.4", bookedTo: "OpenRouter", inputTokens: 118_432, outputTokens: 6_017, cachedReadTokens: 0, cachedWriteTokens: 0 }],
   };
