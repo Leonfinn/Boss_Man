@@ -48,6 +48,29 @@ export const HARNESS_PROVIDERS: Record<Harness, readonly FundingProvider[]> = {
 };
 export const harnessProviders = (harness: string): readonly string[] => HARNESS_PROVIDERS[harness as Harness] ?? [];
 
+/** The env variables each program reads as its model login (BOS-4794), matching the runner's command-env lists. */
+export const HARNESS_LOGINS: Record<string, readonly string[]> = {
+  claude: ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY"],
+  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+  opencode: ["OPENROUTER_API_KEY", "OLLAMA_API_KEY", "SYNTHETIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"],
+  antigravity: [],
+};
+
+/**
+ * BOS-4794: whether this program reads the login a funding account gives, judged by the account's provider and
+ * kind (a plan signs in to its own login; an API key gives a key), never by provider alone: Claude Code does not
+ * read OPENROUTER_API_KEY, and OpenCode does not read a Claude plan's setup-token.
+ */
+export function harnessReadsAccount(provider: string, kind: string | null | undefined, harness: string): boolean {
+  if (!harness || !harnessProviders(harness).includes(provider as FundingProvider)) return false;
+  if (provider === "anthropic") return kind && kind !== "subscription" ? harness === "claude" || harness === "opencode" : harness === "claude";
+  if (provider === "openai") return kind && kind !== "subscription" ? harness === "codex" || harness === "opencode" : harness === "codex";
+  if (provider === "openrouter" || provider === "ollama" || provider === "synthetic") return harness === "opencode";
+  if (provider === "google") return harness === "antigravity";
+  // Bedrock, Foundry and a gateway (Anthropic format) are Claude Code's.
+  return harness === "claude";
+}
+
 /** Why this harness can't run on this provider, in words for the Agents page; null when it can (or either is unset). */
 export function harnessProviderProblem(harness: string, provider: string): string | null {
   if (!harness || !provider) return null;
@@ -391,12 +414,18 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
   },
 ];
 
-/** BOS-4794: the program to save with an account chosen outside the connect rows: keep the current program when it
- * can run on this provider, else the one the connect rows use for it. */
-export function harnessForProvider(provider: string, currentHarness?: string | null): Harness {
-  if (currentHarness && harnessProviders(currentHarness).includes(provider as FundingProvider)) return currentHarness as Harness;
-  const row = CONNECT_OPTIONS.find((o) => o.provider === provider && !o.notAvailable && o.id !== "other") ?? CONNECT_OPTIONS.find((o) => o.provider === provider && o.id !== "other");
-  return row?.harness ?? "opencode";
+/** BOS-4794: the program to save with an account chosen outside the connect rows: keep the current program only
+ * when it reads the login this account gives, else the one the connect rows use for it. `kind` is the funding
+ * source's kind (a subscription plan or an API key); when it is unknown, only the connect row's program is used. */
+export function harnessForProvider(provider: string, currentHarness?: string | null, kind?: string | null): Harness {
+  if (currentHarness && harnessReadsAccount(provider, kind, currentHarness)) return currentHarness as Harness;
+  const row =
+    CONNECT_OPTIONS.find((o) => o.provider === provider && !o.notAvailable && o.id !== "other") ??
+    CONNECT_OPTIONS.find((o) => o.provider === provider && o.id !== "other") ??
+    CONNECT_OPTIONS.find((o) => o.provider === provider);
+  if (row) return row.harness;
+  if (provider === "bedrock" || provider === "foundry" || provider === "gateway") return "claude";
+  return "opencode";
 }
 
 /** BOS-4794: the model to save with an account chosen outside the connect rows: keep the current model when the

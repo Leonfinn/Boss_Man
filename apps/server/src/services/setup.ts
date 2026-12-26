@@ -1,7 +1,7 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
 import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, CONNECT_OPTIONS, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, harnessProviderProblem, harnessProviders, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, CONNECT_OPTIONS, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, HARNESS_LOGINS, harnessProviderProblem, harnessProviders, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, fundingSources, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -29,16 +29,20 @@ export function formatSetupDuration(minutes: number): string {
  * credential. The keys the connect step saves (CONNECT_ENV_NAMES, BOS-2815) are added too, so OpenRouter,
  * Ollama Cloud and Synthetic keys count as well.
  */
-const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_AUTH_TOKEN", ...CONNECT_ENV_NAMES];
+const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENCODE_CONFIG_CONTENT", ...CONNECT_ENV_NAMES];
 const ENV_PROVIDERS: Record<string, string> = {
   CLAUDE_CODE_OAUTH_TOKEN: "anthropic",
   ANTHROPIC_API_KEY: "anthropic",
   OPENAI_API_KEY: "openai",
+  CODEX_API_KEY: "openai",
   AWS_BEARER_TOKEN_BEDROCK: "bedrock",
   ANTHROPIC_FOUNDRY_API_KEY: "foundry",
   ANTHROPIC_AUTH_TOKEN: "gateway",
+  // An OpenAI-compatible service set up in OpenCode's own config (local Ollama, another gateway).
+  OPENCODE_CONFIG_CONTENT: "gateway",
   ...Object.fromEntries(CONNECT_OPTIONS.filter((o) => o.secret).map((o) => [o.secret!.envName, o.provider])),
 };
+type GrantRow = { secretId: string; envName: string };
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
@@ -48,8 +52,15 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
    * granted credential the agent can use. A keyless Google account counts only while Google's agy on this company's
    * runner is signed in and not stopped, the same readiness facts the scheduler uses before starting a run.
    */
-  async function workingAccount(companyId: string, ceo: { agentKind: string; fundingSourceId: string | null } | undefined, envs: string[]): Promise<{ ok: boolean; label?: string; reason?: string }> {
+  async function workingAccount(companyId: string, ceo: { agentKind: string; fundingSourceId: string | null } | undefined, grants: GrantRow[]): Promise<{ ok: boolean; label?: string; reason?: string }> {
     const usable = await usableFundingSources(db, companyId);
+    const loginFits = (harness: string | undefined, envName: string, provider?: string) => {
+      const loginProvider = ENV_PROVIDERS[envName];
+      if (!loginProvider) return false;
+      if (!harness) return true;
+      return harnessProviders(harness).includes(provider ?? loginProvider) && (HARNESS_LOGINS[harness] ?? []).includes(envName);
+    };
+    const envs = grants.map((g) => g.envName);
     if (ceo?.fundingSourceId) {
       const source = usable.find((s) => s.id === ceo.fundingSourceId);
       if (source && harnessProviders(ceo.agentKind).includes(source.provider)) {
@@ -60,14 +71,15 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
           const state = r?.state === "signed_out" ? "signed out" : r?.state === "unknown" ? "not readable" : "not signed in";
           return { ok: false, label: "a Google sign-in under Settings → Funding", reason: `Google sign-in needed: ${source.name} is ${state} on this company's runner (press Sign in to Google under Settings → Funding → Funding sources)` };
         }
-        if (source.secretId) return { ok: true };
+        // A ranked Claude subscription can be shared from another company (the run token choice swaps it in), so it
+        // counts for Claude Code even when its token is granted to the company that owns it.
+        if (source.kind === "subscription" && source.provider === "anthropic" && source.fallbackRank != null && ceo.agentKind === "claude") return { ok: true };
+        // Otherwise the account counts only if its own secret is granted under a login this program reads (a Claude
+        // plan's setup-token is not read by OpenCode; OPENROUTER_API_KEY is not read by Claude Code).
+        if (source.secretId && grants.some((g) => g.secretId === source.secretId && loginFits(ceo.agentKind, g.envName, source.provider))) return { ok: true };
       }
     }
-    const fits = (env: string) => {
-      const provider = ENV_PROVIDERS[env];
-      return !!provider && (!ceo || harnessProviders(ceo.agentKind).includes(provider));
-    };
-    if (envs.some((e) => RUN_CREDENTIALS.includes(e) && fits(e))) return { ok: true };
+    if (envs.some((e) => RUN_CREDENTIALS.includes(e) && loginFits(ceo?.agentKind, e))) return { ok: true };
     return { ok: false };
   }
   return {
@@ -110,11 +122,11 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const [c] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
       if (!c) return null;
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
-      const envs = (await db.select({ env: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId)))).map((g) => g.env);
+      const grants = await db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId)));
       const team = await db.select({ id: agents.id, role: agents.role, name: agents.name, agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
       const ceo = team.find((a) => a.role === "ceo");
       const items: Array<{ id: "claude" | "funding" | "runner"; label: string; reason: string }> = [];
-      const account = await workingAccount(companyId, ceo, envs);
+      const account = await workingAccount(companyId, ceo, grants);
       if (!account.ok) items.push({ id: "claude", label: account.label ?? "an account to run on", reason: account.reason ?? "the company has no working account to run on yet" });
       if (ceo && !ceo.fundingSourceId) {
         // What an agent's "Not started" line says, and its button: the CEO's account is the one the wizard's step 7 sets.
@@ -141,7 +153,8 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       if (!c) return null;
       const withRepo = await db.select({ id: projects.id, verify: projects.verifyCommand }).from(projects).where(and(eq(projects.companyId, companyId), isNotNull(projects.repoUrl)));
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
-      const envs = (await db.select({ env: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, [...RUN_CREDENTIALS, "GIT_TOKEN"]), isNull(secretGrants.deployTargetId)))).map((g) => g.env);
+      const grants = await db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, [...RUN_CREDENTIALS, "GIT_TOKEN"]), isNull(secretGrants.deployTargetId)));
+      const envs = grants.map((g) => g.envName);
       const [ceo] = await db.select({ agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
       // BOS-4646: the regular jobs Boss Man starts are not a first ticket the owner wrote.
       const jobTicketIds = (await db.select({ value: settings.value }).from(settings).where(sql`${settings.key} like ${`starter-job:${companyId}:%`}`))
@@ -153,7 +166,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const base = [
         { id: "company", label: "Say what the company is for", done: !!(c.mission?.trim() || c.purpose) },
         { id: "runner", label: "Start the runner", done: !!runner && deps.isConnected(runner.id) },
-        { id: "credential", label: "Connect an account to run on", done: (await workingAccount(companyId, ceo, envs)).ok },
+        { id: "credential", label: "Connect an account to run on", done: (await workingAccount(companyId, ceo, grants)).ok },
         { id: "funding", label: "Choose what pays for the CEO", done: !!ceo?.fundingSourceId },
         { id: "ticket", label: "Write a first ticket", done: (ticketCount?.n ?? 0) > 0 },
       ];

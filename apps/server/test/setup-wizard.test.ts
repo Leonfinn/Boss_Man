@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, harnessProviders, modelFitProblem, type RunnerCommand } from "@boss-man/shared";
+import { CONNECT_OPTIONS, harnessForProvider, harnessProviders, harnessReadsAccount, modelFitProblem, modelForProvider, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
@@ -96,16 +96,19 @@ describe("the setup wizard (R56)", () => {
     const item = async () => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
     expect(await item()).toBe(false);
 
-    // An OpenRouter key, which agents could already run on but the checklist ignored.
+    // An OpenRouter key, which agents could already run on but the checklist ignored: it counts for an OpenCode CEO.
+    const openCode = (await c.req("POST", "/api/companies", { name: "Router Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string } };
     const { secret } = (await c.req("POST", "/api/secrets", { name: "App Co OpenRouter", kind: "generic", value: "sk-or-example-key" })).json();
-    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "OPENROUTER_API_KEY" });
-    expect(await item()).toBe(true);
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: openCode.company.id, envName: "OPENROUTER_API_KEY" });
+    const itemOf = async (id: string) => ((await c.req("GET", `/api/companies/${id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
+    expect(await itemOf(openCode.company.id)).toBe(true);
 
     // An existing company keeps its setup-token source and the CEO on it, whatever else is saved.
     const { secret: token } = (await c.req("POST", "/api/secrets", { name: "Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
     await c.req("POST", `/api/secrets/${token.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
     const source = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic", secretId: token.id })).json() as { id: string };
     await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
+    expect(await item()).toBe(true);
     const before = (await c.req("GET", "/api/funding-sources")).json() as Array<{ id: string; secretId: string | null }>;
     const ceoRow = (await c.req("GET", "/api/companies")).json() as Array<{ agents: Array<{ id: string; fundingSourceId: string | null }> }>;
     expect(before.find((s) => s.id === source.id)!.secretId).toBe(token.id);
@@ -139,6 +142,18 @@ describe("the setup wizard (R56)", () => {
     expect(claudeCeo.ceo.fundingSourceId).toBeNull();
     const codexCeo = (await c.req("POST", "/api/companies", { name: "Matching Co", ceo: { name: "CEO", agentKind: "codex" } })).json() as { ceo: { id: string; fundingSourceId: string | null } };
     expect(codexCeo.ceo.fundingSourceId).toBe(source.id);
+    // BOS-4794: an OpenRouter key is read only by OpenCode, so it isn't attached to a new Claude Code CEO either.
+    const c2 = await setup();
+    try {
+      const router = (await c2.req("POST", "/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+      const openRouterClaude = (await c2.req("POST", "/api/companies", { name: "Router Claude Co" })).json() as { ceo: { fundingSourceId: string | null } };
+      expect(openRouterClaude.ceo.fundingSourceId).toBeNull();
+      const openRouterOpenCode = (await c2.req("POST", "/api/companies", { name: "Router OpenCode Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { ceo: { fundingSourceId: string | null } };
+      expect(openRouterOpenCode.ceo.fundingSourceId).toBe(router.id);
+    } finally {
+      await c2.app.close();
+      await c2.close();
+    }
   });
 
   it("BOS-4646: the company item ticks from the purpose, and Boss Man's regular jobs do not tick the first ticket item", async () => {
@@ -286,6 +301,91 @@ describe("the setup wizard (R56)", () => {
     await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "OPENAI_API_KEY" });
     const checklist = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
     expect(checklist.find((i) => i.id === "credential")!.done).toBe(false);
+  });
+
+  it("BOS-4794: the checklist and start block check the login the CEO's program reads, not just the provider", async () => {
+    const c = (ctx = await setup());
+    const done = async (companyId: string) => ((await c.req("GET", `/api/companies/${companyId}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
+    const blocked = async (companyId: string) => ((await c.req("GET", `/api/companies/${companyId}/start-block`)).json() as { items: Array<{ id: string }> }).items.some((i) => i.id === "claude");
+
+    // Claude Code on an OpenRouter account that grants only OPENROUTER_API_KEY: Claude Code reads no OpenRouter login.
+    const routerCo = (await c.req("POST", "/api/companies", { name: "Claude On Router Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: routerKey } = (await c.req("POST", "/api/secrets", { name: "Router key", kind: "generic", value: "sk-or-example-key" })).json();
+    await c.req("POST", `/api/secrets/${routerKey.id}/grants`, { companyId: routerCo.company.id, envName: "OPENROUTER_API_KEY" });
+    const routerSource = (await c.req("POST", "/api/funding-sources", { name: "Router account", kind: "api_payg", provider: "openrouter", secretId: routerKey.id })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${routerCo.ceo.id}`, { fundingSourceId: routerSource.id })).statusCode).toBe(200);
+    expect(await done(routerCo.company.id)).toBe(false);
+    expect(await blocked(routerCo.company.id)).toBe(true);
+    // OpenCode reads OPENROUTER_API_KEY, so the same account counts once the CEO is OpenCode.
+    expect((await c.req("PATCH", `/api/agents/${routerCo.ceo.id}`, { agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4" })).statusCode).toBe(200);
+    expect(await done(routerCo.company.id)).toBe(true);
+    expect(await blocked(routerCo.company.id)).toBe(false);
+
+    // OpenCode on a Claude plan that grants CLAUDE_CODE_OAUTH_TOKEN: OpenCode reads no setup-token.
+    const planCo = (await c.req("POST", "/api/companies", { name: "OpenCode On Plan Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: planToken } = (await c.req("POST", "/api/secrets", { name: "Plan token", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    await c.req("POST", `/api/secrets/${planToken.id}/grants`, { companyId: planCo.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const planSource = (await c.req("POST", "/api/funding-sources", { name: "Plan account", kind: "subscription", provider: "anthropic", secretId: planToken.id })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${planCo.ceo.id}`, { fundingSourceId: planSource.id })).statusCode).toBe(200);
+    expect(await done(planCo.company.id)).toBe(false);
+    expect(await blocked(planCo.company.id)).toBe(true);
+    expect((await c.req("PATCH", `/api/agents/${planCo.ceo.id}`, { agentKind: "claude" })).statusCode).toBe(200);
+    expect(await done(planCo.company.id)).toBe(true);
+    expect(await blocked(planCo.company.id)).toBe(false);
+
+    // Claude Code on OpenRouter through the documented gateway credential (ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN) counts.
+    const gatewayCo = (await c.req("POST", "/api/companies", { name: "Gateway Router Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: gatewayKey } = (await c.req("POST", "/api/secrets", { name: "Gateway key", kind: "generic", value: "sk-or-example-key" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${gatewayKey.id}/grants`, { companyId: gatewayCo.company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
+    await c.req("POST", `/api/secrets/${gatewayKey.id}/grants`, { companyId: gatewayCo.company.id, envName: "ANTHROPIC_BASE_URL" });
+    const gatewaySource = (await c.req("POST", "/api/funding-sources", { name: "Gateway router account", kind: "api_payg", provider: "openrouter", secretId: gatewayKey.id })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${gatewayCo.ceo.id}`, { fundingSourceId: gatewaySource.id })).statusCode).toBe(200);
+    expect(await done(gatewayCo.company.id)).toBe(true);
+    expect(await blocked(gatewayCo.company.id)).toBe(false);
+
+    // A documented local Ollama (OPENCODE_CONFIG_CONTENT) counts for OpenCode, and CODEX_API_KEY counts for Codex.
+    const localCo = (await c.req("POST", "/api/companies", { name: "Local Ollama Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string } };
+    const { secret: config } = (await c.req("POST", "/api/secrets", { name: "Local Ollama config", kind: "generic", value: "{}" })).json();
+    await c.req("POST", `/api/secrets/${config.id}/grants`, { companyId: localCo.company.id, envName: "OPENCODE_CONFIG_CONTENT" });
+    expect(await done(localCo.company.id)).toBe(true);
+    const codexCo = (await c.req("POST", "/api/companies", { name: "Codex Key Co", ceo: { name: "CEO", agentKind: "codex" } })).json() as { company: { id: string } };
+    const { secret: codexKey } = (await c.req("POST", "/api/secrets", { name: "Codex key", kind: "generic", value: "sk-example-codex-key" })).json();
+    await c.req("POST", `/api/secrets/${codexKey.id}/grants`, { companyId: codexCo.company.id, envName: "CODEX_API_KEY" });
+    expect(await done(codexCo.company.id)).toBe(true);
+    // A Claude Code CEO can't use CODEX_API_KEY.
+    const codexOnClaude = (await c.req("POST", "/api/companies", { name: "Codex Key Claude Co" })).json() as { company: { id: string } };
+    const { secret: codexKey2 } = (await c.req("POST", "/api/secrets", { name: "Codex key 2", kind: "generic", value: "sk-example-codex-key" })).json();
+    await c.req("POST", `/api/secrets/${codexKey2.id}/grants`, { companyId: codexOnClaude.company.id, envName: "CODEX_API_KEY" });
+    expect(await done(codexOnClaude.company.id)).toBe(false);
+  });
+
+  it("BOS-4794: the picker's saved OpenRouter and Claude-plan sets start a run with a login the program reads", async () => {
+    const c = (ctx = await setup());
+    const pick = async (o: { provider: string; kind: string; harness: string }, current: { companyId: string; ceoId: string }, grantEnv: string, secretKind: string) => {
+      const value = secretKind === "claude_oauth_token" ? "sk-ant-oat01-example-token-value" : "sk-or-example-key";
+      const { secret } = (await c.req("POST", "/api/secrets", { name: `Picker ${o.provider}`, kind: secretKind, value })).json() as { secret: { id: string } };
+      await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: current.companyId, envName: grantEnv });
+      const source = (await c.req("POST", "/api/funding-sources", { name: `Picker source ${o.provider}`, kind: o.kind, provider: o.provider, secretId: secret.id })).json() as { id: string };
+      const harness = harnessForProvider(o.provider, o.harness, o.kind);
+      const model = modelForProvider(o.provider, harness, null, o.harness);
+      expect(harnessReadsAccount(o.provider, o.kind, harness)).toBe(true);
+      expect((await c.req("PATCH", `/api/agents/${current.ceoId}`, { fundingSourceId: source.id, agentKind: harness, model })).statusCode).toBe(200);
+      const reg = (await c.req("POST", `/api/companies/${current.companyId}/runner`)).json() as { runnerId: string };
+      const sent: RunnerCommand[] = [];
+      c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true));
+      await c.req("POST", `/api/agents/${current.ceoId}/wake`, { note: "Say hello." });
+      await c.scheduler.tick();
+      const start = sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === current.ceoId);
+      expect(start).toMatchObject({ agentKind: harness, fundingSourceId: source.id, model });
+      const checklist = (await c.req("GET", `/api/companies/${current.companyId}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+      expect(checklist.find((i) => i.id === "credential")!.done).toBe(true);
+    };
+    // A new Claude Code CEO picks an OpenRouter key: it moves to OpenCode with the row's model and starts.
+    const first = (await c.req("POST", "/api/companies", { name: "Picker Router Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    await pick({ provider: "openrouter", kind: "api_payg", harness: "claude" }, { companyId: first.company.id, ceoId: first.ceo.id }, "OPENROUTER_API_KEY", "generic");
+    // An OpenCode CEO picks a Claude plan: it moves to Claude Code with its own default model and starts.
+    const second = (await c.req("POST", "/api/companies", { name: "Picker Plan Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
+    await pick({ provider: "anthropic", kind: "subscription", harness: "opencode" }, { companyId: second.company.id, ceoId: second.ceo.id }, "CLAUDE_CODE_OAUTH_TOKEN", "claude_oauth_token");
   });
 
   it("gives a company with no repo a list that can finish: no git token or checks, first task finished", async () => {

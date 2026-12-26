@@ -431,6 +431,7 @@ describe("the What pays for the CEO picker sets a fitting program and model (BOS
     { id: "s-openrouter", name: "OpenRouter key", kind: "api_payg", provider: "openrouter" },
     { id: "s-google", name: "Google AI", kind: "subscription", provider: "google" },
     { id: "s-anthropic", name: "Claude Max", kind: "subscription", provider: "anthropic" },
+    { id: "s-anthropic-key", name: "Anthropic API key", kind: "api_payg", provider: "anthropic" },
   ];
   const ceoWith = (over: Record<string, unknown>) =>
     ({
@@ -465,7 +466,7 @@ describe("the What pays for the CEO picker sets a fitting program and model (BOS
       "s-openai": { agentKind: "codex", model: null },
       "s-ollama": { agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro" },
       "s-synthetic": { agentKind: "opencode", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" },
-      "s-openrouter": { agentKind: "claude", model: "claude-opus-4-5" },
+      "s-openrouter": { agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4" },
       "s-google": { agentKind: "antigravity", model: null },
     };
     for (const [sourceId, want] of Object.entries(expected)) {
@@ -486,6 +487,36 @@ describe("the What pays for the CEO picker sets a fitting program and model (BOS
     fireEvent.change(select, { target: { value: "s-anthropic" } });
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0]).toEqual({ fundingSourceId: "s-anthropic", agentKind: "claude", model: null });
+    cleanup();
+  });
+  it("moves an OpenCode CEO off a Claude plan to Claude Code, keeps it on an Anthropic key, and repairs a stored OpenRouter mismatch", async () => {
+    // A Claude plan's setup-token is read only by Claude Code, so an OpenCode CEO on it has no login to use.
+    const planWrites: Array<Record<string, unknown>> = [];
+    renderPicker(ceoWith({ agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4", fundingSourceId: "s-openrouter" }), planWrites);
+    const planSelect = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(planSelect.options.length).toBe(sources.length + 1));
+    fireEvent.change(planSelect, { target: { value: "s-anthropic" } });
+    await waitFor(() => expect(planWrites).toHaveLength(1));
+    expect(planWrites[0]).toEqual({ fundingSourceId: "s-anthropic", agentKind: "claude", model: null });
+    cleanup();
+    // An Anthropic API key is read by OpenCode too, so the same program and model stay.
+    const keyWrites: Array<Record<string, unknown>> = [];
+    renderPicker(ceoWith({ agentKind: "opencode", model: "claude-opus-4-5", fundingSourceId: "s-ollama" }), keyWrites);
+    const keySelect = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(keySelect.options.length).toBe(sources.length + 1));
+    fireEvent.change(keySelect, { target: { value: "s-anthropic-key" } });
+    await waitFor(() => expect(keyWrites).toHaveLength(1));
+    expect(keyWrites[0]).toEqual({ fundingSourceId: "s-anthropic-key", agentKind: "opencode", model: "claude-opus-4-5" });
+    cleanup();
+    // Re-picking the same OpenRouter account while the CEO is on Claude Code repairs the pair instead of keeping it.
+    const repairWrites: Array<Record<string, unknown>> = [];
+    renderPicker(ceoWith({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: "s-openrouter" }), repairWrites);
+    const repairSelect = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(repairSelect.options.length).toBe(sources.length + 1));
+    fireEvent.change(repairSelect, { target: { value: "s-openrouter" } });
+    await waitFor(() => expect(repairWrites).toHaveLength(1));
+    expect(repairWrites[0]).toEqual({ fundingSourceId: "s-openrouter", agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4" });
+    cleanup();
   });
 });
 

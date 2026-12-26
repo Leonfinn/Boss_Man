@@ -2,7 +2,7 @@
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
 import { useRef, useState, type FormEvent } from "react";
-import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessProviders, providerLabel, type ConnectOption } from "@boss-man/shared";
+import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
 import { LoadError } from "../components/LoadError";
@@ -67,8 +67,8 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
   const kept = await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`);
   if (kept) return `${stored} ${kept}`;
   // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
-  // as that program can run on this account.
-  if (!(ceo.fundingSourceId === made.sourceId && harnessProviders(ceo.agentKind).includes(o.provider))) {
+  // as that program reads this account's login.
+  if (!(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
     await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
   }
   return `${stored} It also pays for the CEO, so the "What pays for the CEO" step is done.`;
@@ -126,8 +126,8 @@ export async function runPlan(o: ConnectOption, company: Company, made: Made): P
   const kept = ceo ? await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`) : null;
   if (kept) return kept;
   // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
-  // as that program can run on this account.
-  if (ceo && !(ceo.fundingSourceId === made.sourceId && harnessProviders(ceo.agentKind).includes(o.provider))) {
+  // as that program reads this account's login.
+  if (ceo && !(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
     await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
   }
   return ceo

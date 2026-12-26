@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessProviders, modelForProvider, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -676,14 +676,14 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
               const fundingSourceId = e.target.value;
               const picked = (sources.data ?? []).find((s) => s.id === fundingSourceId);
               // BOS-4794: a chosen account may need another program (and a model it serves); keep the CEO's own
-              // program and model when it already runs on the account, and otherwise save a fitting set together.
+              // program and model only when that program reads this account's login, and otherwise save a fitting set together.
               const body =
                 !picked || fundingSourceId === ""
                   ? { fundingSourceId: fundingSourceId || null }
-                  : ceo.fundingSourceId === picked.id && harnessProviders(ceo.agentKind).includes(picked.provider)
+                  : ceo.fundingSourceId === picked.id && harnessReadsAccount(picked.provider, picked.kind, ceo.agentKind)
                     ? { fundingSourceId: picked.id }
                     : (() => {
-                        const agentKind = harnessForProvider(picked.provider, ceo.agentKind);
+                        const agentKind = harnessForProvider(picked.provider, ceo.agentKind, picked.kind);
                         return { fundingSourceId: picked.id, agentKind, model: modelForProvider(picked.provider, agentKind, ceo.model, ceo.agentKind) };
                       })();
               void api(`/api/agents/${ceo.id}`, { method: "PATCH", body }).then(

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectAvailable, connectValueProblem, connectSetsUpElsewhere, connectSaves, harnessForProvider, harnessProviders, modelForProvider, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
+import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectAvailable, connectValueProblem, connectSetsUpElsewhere, connectSaves, harnessForProvider, harnessProviders, harnessReadsAccount, modelForProvider, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
 
 describe("the connect step's list of ways to pay (BOS-2815)", () => {
   it("covers every provider an agent can run on, with a plan and a key by each other where both exist", () => {
@@ -50,20 +50,44 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
     }
   });
 
-  it("picks a fitting program and model outside the connect rows, keeping the current program when it can run on the account", () => {
-    // BOS-4794: the "What pays for the CEO" picker sends this set with the account.
-    expect(harnessForProvider("openrouter", "claude")).toBe("claude");
+  it("picks a fitting program and model outside the connect rows, keeping the current program only when it reads the account's login", () => {
+    // BOS-4794: the "What pays for the CEO" picker sends this set with the account. An OpenRouter key moves a Claude
+    // CEO to OpenCode, and a Claude plan (no kind, or subscription) moves an OpenCode CEO to Claude Code.
+    expect(harnessForProvider("openrouter", "claude")).toBe("opencode");
+    expect(harnessForProvider("openrouter", "claude", "api_payg")).toBe("opencode");
+    expect(harnessForProvider("openrouter", "opencode", "api_payg")).toBe("opencode");
     expect(harnessForProvider("openai", "claude")).toBe("codex");
+    expect(harnessForProvider("openai", "opencode", "api_payg")).toBe("opencode");
+    expect(harnessForProvider("openai", "opencode", "subscription")).toBe("codex");
     expect(harnessForProvider("ollama", "claude")).toBe("opencode");
     expect(harnessForProvider("synthetic", "claude")).toBe("opencode");
     expect(harnessForProvider("google", "claude")).toBe("antigravity");
-    expect(harnessForProvider("anthropic", "opencode")).toBe("opencode");
+    expect(harnessForProvider("anthropic", "opencode")).toBe("claude");
+    expect(harnessForProvider("anthropic", "opencode", "subscription")).toBe("claude");
+    expect(harnessForProvider("anthropic", "opencode", "api_payg")).toBe("opencode");
+    expect(harnessForProvider("anthropic", "claude", "subscription")).toBe("claude");
     expect(harnessForProvider("anthropic", "antigravity")).toBe("claude");
+    expect(harnessForProvider("gateway", "opencode")).toBe("claude");
+    expect(harnessForProvider("bedrock", "codex")).toBe("claude");
     expect(modelForProvider("ollama", "opencode", "claude-sonnet-4-5", "claude")).toBe("ollama-cloud/kimi-k3.1-pro");
     expect(modelForProvider("synthetic", "opencode", null, "claude")).toBe("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017");
-    expect(modelForProvider("openrouter", "claude", "claude-sonnet-4-5", "claude")).toBe("claude-sonnet-4-5");
+    expect(modelForProvider("openrouter", "opencode", "claude-sonnet-4-5", "claude")).toBe("openrouter/anthropic/claude-sonnet-4");
     expect(modelForProvider("google", "antigravity", "claude-sonnet-4-5", "claude")).toBeNull();
     expect(modelForProvider("anthropic", "claude", "gpt-5", "claude")).toBeNull();
+    // The same rule the picker uses: which program reads the login this account gives.
+    expect(harnessReadsAccount("openrouter", "api_payg", "opencode")).toBe(true);
+    expect(harnessReadsAccount("openrouter", "api_payg", "claude")).toBe(false);
+    expect(harnessReadsAccount("anthropic", "subscription", "claude")).toBe(true);
+    expect(harnessReadsAccount("anthropic", "subscription", "opencode")).toBe(false);
+    expect(harnessReadsAccount("anthropic", "api_payg", "opencode")).toBe(true);
+    expect(harnessReadsAccount("anthropic", "api_payg", "claude")).toBe(true);
+    expect(harnessReadsAccount("anthropic", "api_payg", "codex")).toBe(false);
+    expect(harnessReadsAccount("openai", "api_payg", "opencode")).toBe(true);
+    expect(harnessReadsAccount("openai", "subscription", "opencode")).toBe(false);
+    expect(harnessReadsAccount("gateway", "api_payg", "claude")).toBe(true);
+    expect(harnessReadsAccount("gateway", "api_payg", "opencode")).toBe(false);
+    expect(harnessReadsAccount("google", "subscription", "antigravity")).toBe(true);
+    expect(harnessReadsAccount("google", "subscription", "claude")).toBe(false);
   });
 
   it("tells an owner what to do with a key that doesn't look like the provider's", () => {
