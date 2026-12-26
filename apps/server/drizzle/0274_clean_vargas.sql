@@ -1,0 +1,1 @@
+CREATE INDEX "activity_undelivered_message" ON "activity" USING btree ("company_id","at") WHERE "activity"."kind" = 'undelivered_message';

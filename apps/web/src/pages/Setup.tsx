@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -587,7 +587,8 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
     e.preventDefault();
     void act.run(async () => {
       if (!made.current.secretId) made.current.secretId = (await api<{ secret: { id: string } }>("/api/secrets", { method: "POST", body: { name: `${company.name} git token`, kind: "generic", value: value.trim() } })).secret.id;
-      await api(`/api/secrets/${made.current.secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: "GIT_TOKEN" } });
+      // BOS-4444: not asked who gets it, because no agent does: the runner strips the git login from every agent's environment.
+      await api(`/api/secrets/${made.current.secretId}/grants`, { method: "POST", body: { companyId: company.id, envName: "GIT_TOKEN", everyAgent: true } });
       made.current = {};
       setValue("");
       grants.reload();
@@ -625,6 +626,9 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
           <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={act.busy || !value.trim()}>
             Save the token
           </button>
+          <small className="muted" style={{ fontSize: 13 }}>
+            It is saved for {company.name}. No agent is handed this token: Boss Man keeps it and uses it to save their work.
+          </small>
         </form>
       )}
       {projects.data && <TokenHelp projects={withRepo} />}
@@ -674,7 +678,19 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
             value={ceo.fundingSourceId ?? ""}
             onChange={(e) => {
               const fundingSourceId = e.target.value;
-              void api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: fundingSourceId || null } }).then(
+              const picked = (sources.data ?? []).find((s) => s.id === fundingSourceId);
+              // BOS-4794: a chosen account may need another program (and a model it serves); keep the CEO's own
+              // program and model only when that program reads this account's login, and otherwise save a fitting set together.
+              const body =
+                !picked || fundingSourceId === ""
+                  ? { fundingSourceId: fundingSourceId || null }
+                  : ceo.fundingSourceId === picked.id && harnessReadsAccount(picked.provider, picked.kind, ceo.agentKind)
+                    ? { fundingSourceId: picked.id }
+                    : (() => {
+                        const agentKind = harnessForProvider(picked.provider, ceo.agentKind, picked.kind);
+                        return { fundingSourceId: picked.id, agentKind, model: modelForProvider(picked.provider, agentKind, ceo.model, ceo.agentKind) };
+                      })();
+              void api(`/api/agents/${ceo.id}`, { method: "PATCH", body }).then(
                 () => {
                   setError(null);
                   onChanged();
@@ -709,7 +725,7 @@ function FundingStep({ company, onChanged, goTo, saved }: { company: Company; on
 function TicketStep({ company }: { company: Company }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `setup-ticket-${company.id}`);
   const ceo = company.agents.find((a) => a.role === "ceo");
-  // BOS-2814: "starts straight away" only when Claude, what pays for the CEO and the runner are all in place.
+  // BOS-2814: "starts straight away" only when an account, what pays for the CEO and the runner are all in place.
   const block = useStartBlock(company.id);
   const ready = block !== null && block.items.length === 0;
   const [form, setForm] = useState({ title: "", body: "", toCeo: false });
@@ -746,7 +762,7 @@ function TicketStep({ company }: { company: Company }) {
       {ceo && (
         <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
           <input type="checkbox" checked={form.toCeo} onChange={(e) => setForm({ ...form, toCeo: e.target.checked })} />
-          {ready ? `Give it to ${ceo.name} now (it starts straight away)` : `Give it to ${ceo.name}. It starts once Claude is connected and the runner is running.`}
+          {ready ? `Give it to ${ceo.name} now (it starts straight away)` : `Give it to ${ceo.name}. It starts once an account is connected and the runner is running.`}
         </label>
       )}
       <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={!form.title.trim()}>

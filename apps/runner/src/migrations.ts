@@ -74,8 +74,21 @@ export async function checkMigrations(git: GitCode, repo: string, ref: { branch:
     }
     return null;
   };
+  const revParse = async (refname: string) => {
+    const r = await git(["rev-parse", "--verify", "--quiet", `${refname}^{commit}`]);
+    return r.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+  };
+  // The ticket's own branch: prefer the fresh local head over an older copy pushed to origin
+  // earlier (for example when a same-files hold lifted, BOS-3327); use origin only when it is
+  // ahead of the local head (BOS-4705).
+  const ticketTip = async (name: string) => {
+    const [originSha, localSha] = await Promise.all([revParse(`refs/remotes/origin/${name}`), revParse(`refs/heads/${name}`)]);
+    if (!originSha || !localSha || originSha === localSha) return originSha ?? localSha;
+    const ancestor = await git(["merge-base", "--is-ancestor", localSha, originSha]);
+    return ancestor.code === 0 ? originSha : localSha;
+  };
   const base = await tip(ref.target);
-  const head = await tip(ref.branch);
+  const head = await ticketTip(ref.branch);
   if (!base || !head) return { needed: null, reason: `I couldn't find ${!head ? "this ticket's branch" : `the ${ref.target} branch`} in the repository, so there was nothing to compare.` };
 
   // Diff each branch against the default branch's current tip, not the merge base: a migration the

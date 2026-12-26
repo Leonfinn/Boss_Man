@@ -500,9 +500,10 @@ fi
     failed=$((tl_before | failed))
   fi
   # BOS-4539: the test-clock guard (scripts/check-test-clock.mjs, BOS-3564) was only in check-guards.sh and the full check, so a
-  # new test with a literal date within 60 days of today passed here and bounced at the merge check (BOS-4342; BOS-4381 the same
-  # on main). It scans every test file in about 0.3 s with plain node. Only a hit in a file THIS branch changed fails the step: a
-  # date already on main that has just come into the window is main's fault (the full check and CI report it), not a branch's.
+  # new test with a literal date near today passed here and bounced at the merge check (BOS-4342; BOS-4381 the same on main). It
+  # scans every test file in about 0.3 s with plain node. Only a hit in a file THIS branch changed fails the step: one already on
+  # main is main's fault (the full check and CI report it), not a branch's. A passing day adds no hit (BOS-4896), so what passes
+  # here can't fail the same scan on main later.
   # shellcheck disable=SC2317  # called through step below
   test_clock_changed() {
     local hits mine f
@@ -514,14 +515,14 @@ fi
       grep -qxF -- "${f%%:*}" <<<"$changed" && mine="$mine$f"$'\n'
     done <<<"$hits"
     if [ -n "$mine" ]; then
-      printf '%s' "$mine" | sed 's/^/the literal date is within 60 days of today and the test reads the real clock: /'
-      echo "Make the date relative to now (a server test imports daysFromToday from apps/server/test/helpers/today.ts) or pin the clock (vi.useFakeTimers + vi.setSystemTime); if the date cannot reach the clock, put test-clock-ok: <why> on its line or above it. Run it alone: scripts/check-guards.sh test-clock"
+      printf '%s' "$mine" | sed 's/^/the literal date is today or still to come and the test reads the real clock: /'
+      echo "Make the date relative to now (a server test imports daysFromToday from apps/server/test/helpers/today.ts) or pin the clock (vi.useFakeTimers + vi.setSystemTime); for a date that means never, use 2099-01-01; if the date cannot reach the clock, put test-clock-ok: <why> on its line or above it. Run it alone: scripts/check-guards.sh test-clock"
       return 1
     fi
     return 0 # (a step hides the output of a pass, so main's own hits are not printed here; check-guards.sh test-clock lists them)
   }
   if has '(^|/)test/|\.(test|spec)\.(ts|tsx|mjs|js)$|^scripts/check-test-clock' && [ -z "${BOSSMAN_FULL_CHECK_NEXT:-}" ] && [ -f scripts/check-test-clock.mjs ]; then
-    step "guard: test clock (no new literal date near today in a test)" test_clock_changed
+    step "guard: test clock (no new literal date still to come in a test)" test_clock_changed
   fi
 if has '^scripts/.*\.mjs$'; then step "script tests" node --test scripts/*.test.mjs; fi
   # Compose files and CI workflows (BOS-1036): validated by the Docker CLI's compose plugin (no daemon, no socket) and actionlint.
