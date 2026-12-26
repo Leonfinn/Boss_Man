@@ -38,6 +38,7 @@ import { RecurringTag } from "../components/RecurringTag";
 import { RegularJob } from "../components/RegularJob";
 import { TicketDownloadButton } from "../components/TicketDownloadButton";
 import { holdWords } from "../hold-words";
+import { uncommittedNotice } from "../uncommitted-notice";
 import { ReviewHeldNote, ReviewHoldBanner } from "../components/ReviewHold";
 
 /** The mark for one verdict on a "Done when" checklist row. */
@@ -49,9 +50,15 @@ const MAX_DIFF_LINES = 4000;
 function DiffView({ diff }: { diff: WorkspaceDiff }) {
   const lines = diff.diff.split("\n");
   const shown = lines.slice(0, MAX_DIFF_LINES);
+  const notice = uncommittedNotice(diff.uncommitted);
   const cls = (l: string) => (l.startsWith("diff --git") ? "file" : l.startsWith("@@") ? "hunk" : l.startsWith("+") && !l.startsWith("+++") ? "add" : l.startsWith("-") && !l.startsWith("---") ? "del" : "");
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      {notice && (
+        <p className="banner" role="alert" data-testid="diff-uncommitted" style={{ margin: 0, alignItems: "flex-start", overflowWrap: "anywhere" }}>
+          <span>{notice}</span>
+        </p>
+      )}
       <p className="muted" style={{ fontSize: 14 }}>
         {diff.turn ? "" : <>{diff.commits.length} commit{diff.commits.length === 1 ? "" : "s"} on top of <span className="mono">{diff.baseCommit.slice(0, 7)}</span>; </>}
         {diff.files.length} file{diff.files.length === 1 ? "" : "s"} changed.

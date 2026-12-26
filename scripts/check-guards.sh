@@ -7,8 +7,8 @@
 # and the "someone is on it" wording lint (R60). `all` runs every guard (under a minute), so an author runs it before review.
 # BOS-3243 adds settled-facts: one guard per owner ruling on wording in packages/shared/src/settled-facts.ts.
 # BOS-3390 adds served-account: no run-usage query reads the agent's set account (it must read the run's own, services/served-account.ts).
-# BOS-3564 adds test-clock: no test holds a literal date within 60 days of today it compares with the real clock, which passes
-# today and fails on the day the date passes (scripts/check-test-clock.mjs).
+# BOS-3564 adds test-clock: no test holds a literal date, today or still to come, that it compares with the real clock, which
+# passes today and fails on the day the date passes (scripts/check-test-clock.mjs).
 # BOS-3472 adds totals-cards: a page showing a total and its parts draws them through <Breakdown> or is in TOTALS_CARDS.
 # BOS-3534 (DR-089) adds live-signal: every pulsing or green "working now" mark in apps/web renders through LiveWorkMark, and every CSS pulse/.working selector is listed with its live record.
 # BOS-3711 adds stage-words: one shared function turns a ticket's state into the owner's words; a second state-to-words
@@ -115,7 +115,7 @@ case "$guard" in
     echo "       The failure above prints the line to add to TOTALS_CARDS in packages/shared/src/totals-cards.ts, or, for figures" >&2
     echo "       shown side by side, to NOT_A_TOTALS_CARD in apps/web/test/totals-cards-guard.test.ts with why." >&2 ;;
   test-clock)
-    echo "guard: a test holds a literal date within 60 days of today that it compares with the real clock (BOS-3564): it passes today" >&2
+    echo "guard: a test holds a literal date still to come that it compares with the real clock (BOS-3564): it passes today" >&2
     echo "       and fails on the day the date passes, for every branch at once. Make it relative to now (a server test imports" >&2
     echo "       daysFromToday from apps/server/test/helpers/today.ts) or pin the clock (vi.useFakeTimers + vi.setSystemTime, or the" >&2
     echo "       test's own now/setNow). If the date cannot reach the clock, put \`test-clock-ok: <why>\` on its line or above it." >&2 ;;

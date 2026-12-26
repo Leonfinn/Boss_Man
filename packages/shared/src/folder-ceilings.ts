@@ -40,8 +40,11 @@ export const FOLDER_CEILINGS: Record<FolderCeilingKey, FolderCeiling> = {
   // BOS-3475 + BOS-4049: runner's own OpenCode folder (opencode.db capped at 10 GB + WAL, snapshots, logs, tool-output).
   // At 3 days keep-for and 10 GB DB cap plus non-DB headroom, the whole folder stays under 15 GB.
   opencode: { cleanUp: "apps/runner/src/opencode-prune.ts", ceilingBytes: gigabytes(15), note: "3-day keep-for and 10 GB DB cap with hourly incremental vacuum and per-agent one-off VACUUM; whole folder under 15 GB (BOS-3475)" },
-  // Transcripts of Claude runs: nothing removes them.
-  claude: { cleanUp: null, ceilingBytes: null, note: "nothing cleans up Claude's run history yet, so no ceiling" },
+  // BOS-4102: the runner's own Claude folder. Only runs with no fence write their transcripts here (a fenced agent's are in its home,
+  // under runnerData), so where the fence is on it holds only leftovers from before (5.7 GB on 9 Dec 2026, the same two days later).
+  // With the fence off every agent writes here: one busy agent made about 0.4 GB in 14 days, so 3 GB is room for about seven of
+  // those. A busier company with no fence passes it and gets the fault, which is the point of it.
+  claude: { cleanUp: "apps/runner/src/agent-history.ts (pruneSharedHistory)", ceilingBytes: gigabytes(3), note: "Claude transcripts of runs with no fence, removed after 14 days untouched; whole folder under 3 GB (BOS-4102)" },
 };
 
 /**

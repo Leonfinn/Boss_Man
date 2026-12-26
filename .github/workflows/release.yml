@@ -179,6 +179,7 @@ jobs:
       contents: write # the GitHub release that carries release.json
       packages: write
       id-token: write
+      actions: read # BOS-4846: main's CI runs and their jobs (release-candidate.sh ci)
     env:
       # BOS-4148: 1 = a rehearsal (the writes below are off), 0 = a real release. Anything but the two real ways of starting
       # one (a weekly line, or Run workflow without the tick) is a rehearsal. The same expression is in run-name and concurrency.
@@ -269,8 +270,9 @@ jobs:
           # BOS-2666: green commits but no recorded docs check is a refusal, not a quiet skip: the run fails, so Boss Man's
           # main-CI watcher tells the CEO. Nothing has been tagged or released at this point.
           refuse="$(printf '%s\n' "$out" | sed -n 's/^refuse=//p' | head -n 1)"
+          # 3000 (GitHub shows about 4,000): the reason names every failed CI job and says last what to do (BOS-4846).
           if [ -n "$refuse" ] && [ "$REHEARSAL" != 1 ]; then
-            echo "::error title=Release refused::$(printf '%s' "$refuse" | tr '\n' ' ' | cut -c1-400)"
+            echo "::error title=Release refused::$(printf '%s' "$refuse" | tr '\n' ' ' | cut -c1-3000)"
             exit 1
           fi
           skip="$(printf '%s\n' "$out" | sed -n 's/^skip=//p')"
@@ -286,7 +288,7 @@ jobs:
             # BOS-4148: with nothing to rehearse (a workflow change just pushed has no images yet) the run ends green and
             # says so: not a pass, as there is no PASSED line, and not a fault. The watcher takes it as neither.
             if [ "$REHEARSAL" = 1 ]; then
-              echo "::warning title=Release rehearsal not run: nothing can be released yet::$(printf '%s' "$skip" | tr '\n' ' ' | cut -c1-400)"
+              echo "::warning title=Release rehearsal not run: nothing can be released yet::$(printf '%s' "$skip" | tr '\n' ' ' | cut -c1-3000)"
             else
               echo "::notice title=Weekly release skipped::$skip"
             fi
@@ -339,6 +341,11 @@ jobs:
           # main's, which left 0.1.0-beta.2 half-made on c94ebeb3 (runs #3 and #4).
           if ! scripts/publish-images.sh workflows-match "$SHA" 2> "$RUNNER_TEMP/err"; then
             echo "::error title=Commit can't be released by this workflow::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600)"; exit 1
+          fi
+          # BOS-4846: GitHub calls a CI run that skipped its test jobs a success, so each job's newest real run on this commit
+          # or before it on main must have passed: the rule the weekly run uses. Also when GitHub can't be read: refuse.
+          if ! scripts/release-candidate.sh ci "$SHA" 2> "$RUNNER_TEMP/err"; then
+            echo "::error title=Release blocked by main's test results::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-3000)"; exit 1
           fi
           echo "Releasing commit $SHA"
           {

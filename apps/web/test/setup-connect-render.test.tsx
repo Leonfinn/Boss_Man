@@ -66,7 +66,7 @@ function draw(openId: string | null): string {
 const states = [
   { name: "nothing-chosen", open: null as string | null },
   { name: "plan-open", open: "claude-plan" },
-  { name: "signin-plan-open", open: "chatgpt-plan" },
+  { name: "signin-plan-open", open: "google-plan" },
   { name: "key-open", open: "anthropic-key" },
   { name: "other-open", open: "other" },
 ];
@@ -104,6 +104,8 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
               const doc = document.documentElement;
               return {
                 count: rows.length,
+                unavailable: rows.filter((r) => r.querySelector<HTMLButtonElement>(".connect-pick")!.disabled).map((r) => r.dataset.testid),
+                unavailableText: rows.filter((r) => r.querySelector<HTMLButtonElement>(".connect-pick")!.disabled).map((r) => r.querySelector(".connect-meta")?.textContent ?? ""),
                 heights: [...new Set(picks.map((b) => Math.round(b.height)))],
                 widths: [...new Set(picks.map((b) => Math.round(b.width)))],
                 minTap: Math.min(...allPicks.map((b) => Math.round(b.height))),
@@ -118,6 +120,9 @@ describe.skipIf(!browser)("the setup wizard's connect step, drawn (BOS-2815)", (
           );
           // Every option is drawn, and the rows are one size: equal height and width, so none stands out.
           expect(m.count).toBe(m.expectCount);
+          // BOS-4794: the two sign-ins that don't reach an agent stay in the list, say so, and can't be picked.
+          expect(m.unavailable).toEqual(["setup-connect-row-chatgpt-plan", "setup-connect-row-ollama-plan"]);
+          expect(m.unavailableText.every((t) => t.startsWith("Not available yet"))).toBe(true);
           expect(m.heights.length, `rows differ in height at ${d.width} (${state.name})`).toBe(1);
           expect(m.widths.length, `rows differ in width at ${d.width} (${state.name})`).toBe(1);
           // A row is a 44 px tap target on a touch screen.
