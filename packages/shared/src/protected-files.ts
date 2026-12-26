@@ -114,6 +114,7 @@ function isOwnClaudeMemorySubpath(afterClaude: string[]): boolean {
  *  - Shell start-up files: `.bashrc`, `.bash_profile`, `.bash_login`, `.bash_logout`, `.profile`,
  *    `.zshenv`, `.zshrc`, `.zprofile`, `.zlogin`, `.zlogout`, `.shinit`, `.kshrc`, `/etc/profile`, `/etc/bash.bashrc`, `/etc/profile.d/*`
  *  - Antigravity / Gemini: `.gemini/settings*.json`, `.gemini/hooks/*`
+ *  - Codex and Antigravity both: `.agents/{plugins/*,hooks.json,mcp_config.json}` (its `skills` are ordinary project files)
  */
 export function isProtectedPath(rawPath: string): boolean {
   const norm = normalizeProtectedCandidate(rawPath);
@@ -162,6 +163,7 @@ export function isProtectedPath(rawPath: string): boolean {
       const next = lower[i + 1];
       if (!next || next === "hooks" || /^settings(?:\..+)?\.json$/i.test(next) || next.startsWith("settings")) return true;
     }
+    if (lower[i] === ".agents" && [undefined, "plugins", "hooks.json", "mcp_config.json"].includes(lower[i + 1])) return true;
   }
 
   // Claude: ~/.claude.json, .mcp.json, and .claude(/...) EXCEPT projects/<slug>/memory(/...).
@@ -230,6 +232,7 @@ const GLOB_TARGETS: Array<{ names: string[]; last: boolean }> = [
   { names: [".config", "opencode"], last: false },
   { names: [".gemini", "hooks"], last: false },
   { names: [".gemini", "settings.json"], last: false },
+  ...["plugins", "hooks.json", "mcp_config.json"].map((n) => ({ names: [".agents", n], last: false })),
 ];
 
 /** Whether a shell pattern can match `name`. A `[…]` counts as any one character. As in bash, a name's first dot must be written out. */
@@ -268,7 +271,7 @@ function globNamesProtected(candidate: string): boolean {
 
 /**
  * Which kind of folder holding Protected files right below it `candidate` is: a `home`, the `inner` ones (`~/.config`, `.git`,
- * `.gemini`), or a ticket's `copy` (also "." while the folder isn't known). Null for any other.
+ * `.gemini`, `.agents`), or a ticket's `copy` (also "." while the folder isn't known). Null for any other.
  */
 function holdsProtectedFiles(candidate: string, at: At): "home" | "inner" | "copy" | null {
   if (!candidate || !spend(at.budget, candidate.length + (at.dir?.length ?? 0))) return null;
@@ -279,7 +282,7 @@ function holdsProtectedFiles(candidate: string, at: At): "home" | "inner" | "cop
   if (segs.length === 0) return norm.isAbs ? "home" : "copy";
   const parent = segs[segs.length - 2];
   const last = segs[segs.length - 1]!;
-  if (last === ".config" || last === ".gemini" || last === ".git") return "inner";
+  if (last === ".config" || last === ".gemini" || last === ".agents" || last === ".git") return "inner";
   if (!norm.isAbs) return null;
   if (segs.length === 1 && (first === "__home__" || first === "home" || first === "root")) return "home";
   if ((segs.length === 2 && first === "home") || parent === "agents") return "home";
@@ -1164,6 +1167,7 @@ const PROTECTED_HINTS = [
   ".shinit",
   ".kshrc",
   ".gemini",
+  ".agents",
   ".mcp.json",
   "/etc",
   "claude_config_dir",

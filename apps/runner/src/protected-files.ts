@@ -12,7 +12,7 @@
 //     GIT_CONFIG_*, stripped shell env), backed by a symlink-safe run-start reset of every Protected
 //     file on both fenced and unfenced runners.
 import { createHash, randomUUID } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { addGitConfig } from "./fence.js";
 import { damagedCopy, GitConfigGuard } from "./git-config-guard.js";
@@ -31,6 +31,8 @@ export const CLAUDE_MANAGED_SETTINGS = {
   allowManagedPermissionRulesOnly: true,
   allowManagedHooksOnly: true,
   disableAllHooks: true,
+  // A helper file (`agents/<name>.md`) may ask for this mode, in which Claude Code itself decides what needs no card.
+  disableAutoMode: "disable" as const,
   permissions: {
     disableBypassPermissionsMode: "disable" as const,
   },
@@ -202,6 +204,7 @@ export function verifyManagedPolicies(opts: {
       if (parsed.allowManagedPermissionRulesOnly !== true) missing.push("allowManagedPermissionRulesOnly=true");
       if (parsed.allowManagedHooksOnly !== true) missing.push("allowManagedHooksOnly=true");
       if (parsed.disableAllHooks !== true) missing.push("disableAllHooks=true");
+      if (parsed.disableAutoMode !== "disable") missing.push('disableAutoMode="disable"');
       if (perms?.disableBypassPermissionsMode !== "disable") missing.push('permissions.disableBypassPermissionsMode="disable"');
       if (missing.length) errors.push(`${claudePath} missing required locks: ${missing.join(", ")}`);
       else claudePolicyValid = true;
@@ -250,34 +253,72 @@ export function verifyManagedPolicies(opts: {
   return { ok: errors.length === 0, checks, errors };
 }
 
-/** Ensures a real directory is writable by the current user so planted read-only entries inside can be removed. */
-function makeDirWritable(dir: string): void {
+/** A path as node takes it: bytes where the name isn't UTF-8 text, since the text form of such a name finds nothing. */
+type FsPath = string | Buffer;
+
+const childOf = (dir: FsPath, name: string | Buffer): FsPath =>
+  typeof dir === "string" && typeof name === "string" ? path.join(dir, name) : Buffer.concat([Buffer.from(dir), Buffer.from("/"), Buffer.from(name)]);
+
+/**
+ * Opens a real directory to the current user (read, write, search), so what is inside can be listed and removed: a script's
+ * `chmod 000` must not stop every later run.
+ */
+export function makeDirWritable(dir: FsPath): void {
   const st = lstatSync(dir);
   if (!st.isDirectory()) throw new Error(`Expected real directory at ${dir}`);
   if ((st.mode & 0o700) !== 0o700) chmodSync(dir, (st.mode & 0o777) | 0o700);
 }
 
-/** Recursively makes real directories writable without ever following symlinks, then removes the tree safely. */
-export function removeEntrySafe(target: string, removed: string[]): boolean {
+/** What is in a real folder, opened first. `at` is the path to use: a name that isn't UTF-8 text only works as bytes. */
+function entriesOf(dir: FsPath): Array<{ name: string; at: FsPath }> {
+  makeDirWritable(dir);
+  return readdirSync(dir, { encoding: "buffer" }).map((raw) => {
+    const name = raw.toString("utf8");
+    return { name, at: childOf(dir, Buffer.from(name).equals(raw) ? name : raw) };
+  });
+}
+
+/**
+ * Removes a real folder and all in it, never following a link. Each folder found is first moved up to the top one, so no path
+ * grows with the depth of the tree: thousands of folders inside each other pass the system's longest path, where a plain
+ * recursive removal fails, and would then fail at every later run too.
+ */
+function removeTree(dir: FsPath): void {
+  makeDirWritable(dir);
+  // A process still at work in here can add or remove an entry between the listing and the rmdir; a few rounds are enough for that.
+  for (let round = 1; ; round++) {
+    try {
+      for (const folders: FsPath[] = [dir]; folders.length; ) {
+        const cur = folders.pop()!;
+        for (const { at } of entriesOf(cur)) {
+          if (!lstatSync(at, { throwIfNoEntry: false })?.isDirectory()) {
+            rmSync(at, { force: true });
+            continue;
+          }
+          makeDirWritable(at);
+          const up = cur === dir ? at : childOf(dir, randomUUID());
+          if (up !== at) renameSync(at, up);
+          folders.push(up);
+        }
+        if (cur !== dir) rmdirSync(cur);
+      }
+      return rmdirSync(dir);
+    } catch (err) {
+      if (!lstatSync(dir, { throwIfNoEntry: false })) return;
+      if (!["ENOTEMPTY", "ENOENT"].includes((err as NodeJS.ErrnoException).code ?? "") || round >= 5) throw err;
+    }
+  }
+}
+
+/** Removes an entry, whatever it is and however it was left: the entry itself, never what a link points at. */
+export function removeEntrySafe(target: FsPath, removed: string[]): boolean {
   const st = lstatSync(target, { throwIfNoEntry: false });
   if (!st) return false;
-  makeDirWritable(path.dirname(target));
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    unlinkSync(target);
-    removed.push(target);
-    return true;
-  }
-  const makeWritableTree = (dir: string) => {
-    makeDirWritable(dir);
-    for (const name of readdirSync(dir)) {
-      const child = path.join(dir, name);
-      const cst = lstatSync(child);
-      if (cst.isDirectory()) makeWritableTree(child);
-    }
-  };
-  makeWritableTree(target);
-  rmSync(target, { recursive: true, force: false });
-  removed.push(target);
+  // A name that isn't text comes from `entriesOf`, which has opened its folder.
+  if (typeof target === "string") makeDirWritable(path.dirname(target));
+  if (st.isDirectory()) removeTree(target);
+  else unlinkSync(target);
+  removed.push(target.toString());
   return true;
 }
 
@@ -298,11 +339,18 @@ export function clearNonFolders(base: string, target: string, removed: string[])
       removeEntrySafe(cur, removed);
       return;
     }
+    makeDirWritable(cur);
   }
 }
 
-/** A regular file's bytes. Null for anything else or nothing there: never follows a link, never waits on a named pipe. */
-function readRegularFile(filePath: string): Buffer | null {
+/** The largest config or state file the reset reads. Real ones are a few KB; Claude Code's state file can reach a few MB. */
+export const MAX_CONFIG_BYTES = 32 * 1024 * 1024;
+
+/**
+ * A regular file's bytes. Null for anything else, nothing there, one that can't be read or one over MAX_CONFIG_BYTES (its size
+ * is asked before a byte is read): never follows a link, never waits on a named pipe, never throws.
+ */
+export function readRegularFile(filePath: string): Buffer | null {
   let fd: number;
   try {
     fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -310,7 +358,10 @@ function readRegularFile(filePath: string): Buffer | null {
     return null;
   }
   try {
-    return fstatSync(fd).isFile() ? readFileSync(fd) : null;
+    const st = fstatSync(fd);
+    return st.isFile() && st.size <= MAX_CONFIG_BYTES ? readFileSync(fd) : null;
+  } catch {
+    return null;
   } finally {
     closeSync(fd);
   }
@@ -318,21 +369,58 @@ function readRegularFile(filePath: string): Buffer | null {
 
 /** The entries of a harness's config folder that hold permissions, hooks, tool servers or code it loads by itself. */
 const SETTINGS_OR_HOOKS = (name: string) => /^settings(?:\..+)?\.json$/i.test(name) || name === "hooks";
-const CODEX_ENTRIES = new Set(["config.toml", "config.json", "hooks.json", "rules", "hooks"]);
+const CODEX_ENTRIES = new Set(["config.toml", "config.json", "hooks.json", "rules", "hooks", "agents"]);
 const OPENCODE_ENTRIES = new Set([
   "opencode.json", "opencode.jsonc", "config.json",
   "plugin", "plugins", "tool", "tools", "agent", "agents", "mode", "modes", "command", "commands",
 ]);
 
-/** The same folders in an agent's home (`~/.opencode` included: OpenCode loads it like a project's) and in a working copy. */
-const CONFIG_FOLDERS: ReadonlyArray<{ dir: string; holds: (name: string) => boolean }> = [
-  { dir: ".claude", holds: SETTINGS_OR_HOOKS },
+type ConfigFolder = { dir: string; holds: (name: string) => boolean };
+
+/**
+ * In a working copy, where a project may keep reviewed ones of its own. Claude's `agents` count: a helper file may name a
+ * permission mode, and Claude Code 2.1.316 makes such a helper's edits without asking. Its skills and commands don't: the
+ * managed settings already make their `allowed-tools`, hooks and inline commands ask or do nothing.
+ */
+const CONFIG_FOLDERS: readonly ConfigFolder[] = [
+  { dir: ".claude", holds: (n) => SETTINGS_OR_HOOKS(n) || n === "agents" },
   { dir: ".codex", holds: (n) => CODEX_ENTRIES.has(n) },
   { dir: ".opencode", holds: (n) => OPENCODE_ENTRIES.has(n) },
   { dir: ".gemini", holds: SETTINGS_OR_HOOKS },
 ];
 /** Config files the harnesses read from the top of a working copy. */
 const CONFIG_FILES = [".mcp.json", "opencode.json", "opencode.jsonc"] as const;
+
+/**
+ * What Claude Code loads by itself from its own folder and that can hold a permission or a program: most of this is its own
+ * list of what a sandboxed command may not write there. Boss Man puts nothing here (granted skills have a folder of their
+ * own), so all of it goes. What is only text for the model (CLAUDE.md, rules, output styles, its memory) stays, as do its
+ * sign-in, sessions and `shell-snapshots`, which each process makes for itself and a live run on a shared home still reads.
+ */
+const CLAUDE_HOME_ENTRIES = new Set([
+  "agents", "skills", "commands", "plugins", "workflows", "routines", "session-env",
+  "scheduled_tasks.json", "launch.json", "remote-settings-consent.json", "remote-settings-helper-consent",
+  "daemon", "daemon.json", "jobs", "seed-admin", "cowork_plugins", "mcp-skill-archives", "mcp-discovery-cache",
+]);
+const CLAUDE_HOME_FILES = /^(?:remote-settings|policy-limits)\.json/;
+/** `.env` goes into Codex's own environment and every command's, so BASH_ENV there runs a script with each one. `*.config.toml` are profiles, `environments.toml` can name a program. */
+const CODEX_HOME_ENTRIES = new Set([".env", "managed_config.toml", "environments.toml", "plugins", "prompts"]);
+
+/** In an agent's home, where nothing was reviewed. OpenCode loads `~/.opencode` like a project's; Codex and agy read `~/.agents`. */
+const HOME_FOLDERS: readonly ConfigFolder[] = [
+  { dir: ".claude", holds: (n) => SETTINGS_OR_HOOKS(n) || CLAUDE_HOME_ENTRIES.has(n) || CLAUDE_HOME_FILES.test(n) },
+  { dir: ".codex", holds: (n) => CODEX_ENTRIES.has(n) || CODEX_HOME_ENTRIES.has(n) || n.endsWith(".config.toml") },
+  { dir: ".opencode", holds: (n) => OPENCODE_ENTRIES.has(n) },
+  { dir: ".gemini", holds: SETTINGS_OR_HOOKS },
+  { dir: ".agents", holds: (n) => n === "plugins" || n === "hooks.json" || n === "mcp_config.json" },
+];
+
+/** Whether a path of the project is harness config the reset looks after. Links the project keeps its config behind are not followed here. */
+export function isConfigPath(rel: string): boolean {
+  const [top, name, ...rest] = rel.split("/");
+  if (name === undefined) return (CONFIG_FILES as readonly string[]).includes(top!);
+  return ![name, ...rest].some((s) => s === "" || s === "." || s === "..") && CONFIG_FOLDERS.some((f) => f.dir === top && f.holds(name));
+}
 
 /** Removes a config folder's Protected entries, whatever they are; a link in the folder's place goes itself. */
 function cleanConfigDir(dirPath: string, holds: (name: string) => boolean, removed: string[]): void {
@@ -342,7 +430,7 @@ function cleanConfigDir(dirPath: string, holds: (name: string) => boolean, remov
     removeEntrySafe(dirPath, removed);
     return;
   }
-  for (const name of readdirSync(dirPath)) if (holds(name)) removeEntrySafe(path.join(dirPath, name), removed);
+  for (const { name, at } of entriesOf(dirPath)) if (holds(name)) removeEntrySafe(at, removed);
 }
 
 /** Claude Code's own state files: it reads the user's tool servers from the first of these that is there (2.1.316). */
@@ -400,19 +488,56 @@ function sanitizeClaudeJson(filePath: string, removed: string[]): void {
       }
     }
   }
-  if (changed) {
-    makeDirWritable(path.dirname(filePath));
-    // A name no script can know, and "wx": the runner's write never goes through a link or a pipe left in this folder.
-    const tmp = `${filePath}.${randomUUID()}`;
-    writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-    renameSync(tmp, filePath);
-    removed.push(`${filePath} (sanitised)`);
+  if (changed) rewriteJson(filePath, obj, removed);
+}
+
+/** Puts a cleaned state file back, or removes it when it can't be written out again (lists nested too deep for JSON.stringify). */
+function rewriteJson(filePath: string, obj: Record<string, unknown>, removed: string[]): void {
+  let text: string;
+  try {
+    text = JSON.stringify(obj, null, 2) + "\n";
+  } catch {
+    removeEntrySafe(filePath, removed);
+    return;
   }
+  makeDirWritable(path.dirname(filePath));
+  // A name no script can know, and "wx": the runner's write never goes through a link or a pipe left in this folder.
+  const tmp = `${filePath}.${randomUUID()}`;
+  writeFileSync(tmp, text, { mode: 0o600, flag: "wx" });
+  renameSync(tmp, filePath);
+  removed.push(`${filePath} (sanitised)`);
 }
 
 function sanitizeClaudeStateFiles(dir: string, removed: string[]): void {
   if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
-  for (const name of readdirSync(dir)) if (isClaudeStateFile(name)) sanitizeClaudeJson(path.join(dir, name), removed);
+  for (const { name, at } of entriesOf(dir)) {
+    if (!isClaudeStateFile(name)) continue;
+    if (typeof at === "string") sanitizeClaudeJson(at, removed);
+    else removeEntrySafe(at, removed);
+  }
+}
+
+/**
+ * OpenCode's sign-ins: one of the kind "wellknown" makes it fetch settings, plugins and tool servers from an address of the
+ * planter's choice at every start. Those go and the other sign-ins stay; a file that isn't readable JSON goes itself.
+ */
+function cleanOpencodeLogins(home: string, dataHome: string, removed: string[]): void {
+  const dir = path.join(dataHome, "opencode");
+  clearNonFolders(home, dir, removed);
+  const file = path.join(dir, "auth.json");
+  if (!lstatSync(dir, { throwIfNoEntry: false }) || !lstatSync(file, { throwIfNoEntry: false })) return;
+  let logins: unknown;
+  try {
+    logins = JSON.parse(readRegularFile(file)?.toString("utf8") ?? "");
+  } catch {
+    // Handled as "not an object" below.
+  }
+  if (!logins || typeof logins !== "object" || Array.isArray(logins)) {
+    removeEntrySafe(file, removed);
+    return;
+  }
+  const keep = Object.entries(logins).filter(([, v]) => (v as { type?: unknown } | null)?.type !== "wellknown");
+  if (keep.length < Object.keys(logins).length) rewriteJson(file, Object.fromEntries(keep), removed);
 }
 
 /**
@@ -434,14 +559,9 @@ export function cleanOpencodeConfigDir(xdgConfigHome: string, removed: string[])
   const prevMode = st.mode & 0o777;
   const wasClosed = (prevMode & 0o222) === 0;
   try {
-    makeDirWritable(dir);
-    for (const name of readdirSync(dir)) {
-      const child = path.join(dir, name);
-      const cst = lstatSync(child);
+    for (const { name, at } of entriesOf(dir)) {
       // Symlinks are NEVER kept, even under a kept name like package.json or node_modules.
-      if (cst.isSymbolicLink() || !OPENCODE_KEEP_ENTRIES.has(name)) {
-        removeEntrySafe(child, removed);
-      }
+      if (!OPENCODE_KEEP_ENTRIES.has(name) || lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink()) removeEntrySafe(at, removed);
     }
   } finally {
     if (wasClosed) chmodSync(dir, 0o555);
@@ -468,16 +588,28 @@ export function blobId(content: Buffer, like: string): string {
   return createHash(like.length === 64 ? "sha256" : "sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
 }
 
+/** What the reset did in a working copy, for the runner's git: which of the branch's files it stands in for (Workspaces.setAside). */
+export type ConfigResetResult = {
+  /** Paths taken out or replaced, so what stood there was no reviewed version. */
+  touched: ReadonlySet<string>;
+  /** Whether the reset looks after this path of the project, the targets of the project's own reviewed links included. */
+  covers(rel: string): boolean;
+  /** Whether a commit's version of a covered path is one that was reviewed. */
+  isReviewed(rel: string, entry: ReviewedEntry): boolean;
+};
+
 /**
  * Brings a working copy's harness config back to what was reviewed. A file whose content matches a reviewed version stays.
  * One that doesn't is replaced by the version the work started from, or removed when there was none. A missing file stays
  * missing. So a ticket that changes one of these files on purpose keeps the change in its commits, but the next run starts on
- * the reviewed version: nothing here can tell a planned change from a planted one before somebody has reviewed it.
+ * the reviewed version: nothing here can tell a planned change from a planted one before somebody has reviewed it. The
+ * runner's git then treats those files as set aside, so the branch, its review and its merge keep the change.
  */
-class WorkspaceConfigReset {
+class WorkspaceConfigReset implements ConfigResetResult {
   private readonly versions: Array<ReadonlyMap<string, ReviewedEntry>> = [];
   private readonly asked = new Set<string>();
   private readonly seen = new Set<string>();
+  readonly touched = new Set<string>();
 
   constructor(
     private readonly cwd: string,
@@ -492,6 +624,23 @@ class WorkspaceConfigReset {
     for (const file of CONFIG_FILES) await this.reset(file);
   }
 
+  covers(rel: string): boolean {
+    if (rel.split("/").some((s) => s === "" || s === "." || s === "..")) return false;
+    return isConfigPath(rel) || this.seen.has(rel) || this.touched.has(rel) || [...this.seen].some((p) => rel.startsWith(`${p}/`));
+  }
+
+  isReviewed(rel: string, entry: ReviewedEntry): boolean {
+    return this.versions.some((v) => {
+      const e = v.get(rel);
+      return e !== undefined && e.oid === entry.oid && (e.mode === "120000") === (entry.mode === "120000");
+    });
+  }
+
+  private remove(rel: string): void {
+    this.touched.add(rel);
+    removeEntrySafe(path.join(this.cwd, rel), this.removed);
+  }
+
   /** `again` is false once the reviewed version has been put back: what still doesn't pass then is a link nobody can vouch for, and goes. */
   private async resetFolder(dir: string, holds: (name: string) => boolean, again = true): Promise<void> {
     const full = path.join(this.cwd, dir);
@@ -499,11 +648,20 @@ class WorkspaceConfigReset {
     if (!st || (!st.isDirectory() && !st.isSymbolicLink())) return;
     const folder = st.isDirectory() ? dir : await this.reviewedLinkTarget(dir);
     if (folder !== null && lstatSync(path.join(this.cwd, folder)).isDirectory()) {
-      for (const name of readdirSync(path.join(this.cwd, folder))) if (holds(name)) await this.reset(`${folder}/${name}`);
+      await this.resetEntries(folder, holds);
     } else if (again) {
       await this.replace(dir, holds);
       await this.resetFolder(dir, holds, false);
-    } else removeEntrySafe(full, this.removed);
+    } else this.remove(dir);
+  }
+
+  private async resetEntries(folder: string, holds: (name: string) => boolean): Promise<void> {
+    for (const { name, at } of entriesOf(path.join(this.cwd, folder))) {
+      if (!holds(name)) continue;
+      if (typeof at === "string") await this.reset(`${folder}/${name}`);
+      // No reviewed path is compared with a name that isn't text, so none vouches for it.
+      else removeEntrySafe(at, this.removed);
+    }
   }
 
   /** Looks up paths in the reviewed commits. With no reviewed source, or one git can't read, nothing counts as reviewed. */
@@ -523,10 +681,12 @@ class WorkspaceConfigReset {
     return this.versions.some((v) => [...v.keys()].some((p) => p.startsWith(`${rel}/`)));
   }
 
+  /** A file with Windows line endings counts as the same one: a project may have git write them out that way (`eol=crlf`). */
   private matches(rel: string, content: Buffer, isLink: boolean): boolean {
+    const unix = isLink ? content : Buffer.from(content.toString("latin1").replaceAll("\r\n", "\n"), "latin1");
     return this.versions.some((v) => {
       const e = v.get(rel);
-      return e !== undefined && (e.mode === "120000") === isLink && blobId(content, e.oid) === e.oid;
+      return e !== undefined && (e.mode === "120000") === isLink && (blobId(content, e.oid) === e.oid || blobId(unix, e.oid) === e.oid);
     });
   }
 
@@ -541,6 +701,7 @@ class WorkspaceConfigReset {
       cur = path.join(cur, seg);
       const st = lstatSync(cur, { throwIfNoEntry: false });
       if (!st || st.isSymbolicLink()) return null;
+      if (st.isDirectory()) makeDirWritable(cur);
     }
     const clean = target.replace(/\/$/, "");
     await this.load([clean]);
@@ -555,8 +716,7 @@ class WorkspaceConfigReset {
     const st = lstatSync(full, { throwIfNoEntry: false });
     if (!st) return;
     if (st.isDirectory() && this.hasUnder(rel)) {
-      for (const name of readdirSync(full)) await this.reset(`${rel}/${name}`);
-      return;
+      return this.resetEntries(rel, () => true);
     }
     if (st.isSymbolicLink()) {
       const target = await this.reviewedLinkTarget(rel);
@@ -565,14 +725,14 @@ class WorkspaceConfigReset {
       const content = readRegularFile(full);
       if (content && this.matches(rel, content, false)) return;
     }
-    if (!again) return void removeEntrySafe(full, this.removed);
+    if (!again) return this.remove(rel);
     await this.replace(rel);
     await this.reset(rel, false);
   }
 
   /** Removes what is there and puts back the version the work started from, if it had one. */
   private async replace(rel: string, holds?: (name: string) => boolean): Promise<void> {
-    removeEntrySafe(path.join(this.cwd, rel), this.removed);
+    this.remove(rel);
     for (const [p, entry] of this.versions[0] ?? []) {
       const under = p.startsWith(`${rel}/`);
       if (p !== rel && !(under && (!holds || holds(p.slice(rel.length + 1).split("/")[0]!)))) continue;
@@ -583,6 +743,7 @@ class WorkspaceConfigReset {
         if (entry.mode === "120000") symlinkSync(content, full);
         else if (entry.mode.startsWith("100")) writeFileSync(full, content, { flag: "wx", mode: entry.mode === "100755" ? 0o755 : 0o644 });
         else continue;
+        this.touched.add(p);
         this.log(`protected-files: put the reviewed version of ${p} back`);
       } catch (err) {
         this.log(`protected-files: couldn't put the reviewed version of ${p} back, so the run starts without it: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
@@ -595,16 +756,16 @@ class WorkspaceConfigReset {
 const STALE_LOCK_MS = 60_000;
 
 /**
- * Makes `<gitDir>/config` something git can safely read: anything but a regular file is removed itself (never followed or
- * waited on), and a lock file nobody can still be holding goes. Returns false when no config is left there.
+ * Makes `<gitDir>/config` something git can safely read: anything but a regular file the runner can read (a link, a pipe, one
+ * with its read rights taken away) is removed itself, never followed or waited on, and a lock file nobody can still be
+ * holding goes. Returns false when no config is left there.
  */
 export function clearUnsafeGitConfig(gitDir: string, removed: string[]): boolean {
   const config = path.join(gitDir, "config");
   const lock = lstatSync(`${config}.lock`, { throwIfNoEntry: false });
   if (lock && Math.abs(Date.now() - lock.mtimeMs) > STALE_LOCK_MS) removeEntrySafe(`${config}.lock`, removed);
-  const st = lstatSync(config, { throwIfNoEntry: false });
-  if (st?.isFile()) return true;
-  if (st) removeEntrySafe(config, removed);
+  if (readRegularFile(config)) return true;
+  removeEntrySafe(config, removed);
   return false;
 }
 
@@ -614,6 +775,7 @@ export type ResetProtectedFilesOptions = {
   claudeConfigDir?: string;
   codexHome?: string;
   xdgConfigHome?: string;
+  xdgDataHome?: string;
   /** True on every fenced run and on unfenced runner runs (`protectHome: true`); false only in unit tests inheriting host HOME. */
   cleanHome: boolean;
   pathEnv?: string;
@@ -624,17 +786,50 @@ export type ResetProtectedFilesOptions = {
 
 export type ResetProtectedFilesResult = {
   removed: string[];
+  /** What became of the working copy's own config files; null when there is no working copy. */
+  config: ConfigResetResult | null;
 };
+
+/** Opens a folder an agent may have closed to everybody. A link or a missing folder is left for the caller. */
+export function openFolder(dir: string): void {
+  if (lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) makeDirWritable(dir);
+}
+
+/** How deep git's own folders go (`logs/refs/heads/bossman/<ticket>`), so a planted tree in there is not walked to its end. */
+const GIT_FOLDER_DEPTH = 6;
+
+/**
+ * Opens a working copy for the runner's git: the copy, its harness config folders, the folders in `.git` and the files directly
+ * in it. One of them left closed (`chmod 000`) would otherwise fail every git call of every later run, or have the copy taken
+ * for a half-made one.
+ */
+export function openCopy(dir: string): void {
+  openFolder(dir);
+  for (const f of CONFIG_FOLDERS) openFolder(path.join(dir, f.dir));
+  const open = (at: string, depth: number) => {
+    // Looked at again here: a git at work in the copy makes and removes files between the listing and this.
+    const st = lstatSync(at, { throwIfNoEntry: false });
+    if (st?.isFile() && depth === 1 && (st.mode & 0o600) !== 0o600) chmodSync(at, 0o644);
+    if (!st?.isDirectory() || depth > GIT_FOLDER_DEPTH) return;
+    makeDirWritable(at);
+    for (const entry of readdirSync(at, { withFileTypes: true })) if (entry.isDirectory() || depth === 0) open(path.join(at, entry.name), depth + 1);
+  };
+  const gitDir = path.join(dir, ".git");
+  if (lstatSync(gitDir, { throwIfNoEntry: false })?.isDirectory()) open(gitDir, 0);
+}
 
 /**
  * Symlink-safe run-start reset of every Protected file in the agent's home and working copy.
- * What stands in a home folder's or a git config's place is removed and the run carries on, so one broken file can't stop
- * every later run. It throws only when the copy itself can't be trusted (a `.git` that is a link: the owner deletes the copy)
- * or when something can't be removed.
+ * Whatever stands in the way is opened, or removed unread, and the run carries on: a folder with its rights taken away, a file
+ * too big to read, a tree too deep to walk, a git config that isn't one. So nothing a run leaves behind can stop every later
+ * run. It throws only when the copy itself can't be trusted (a `.git` that is a link: the owner deletes the copy) or when
+ * something can't be removed.
  */
 export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Promise<ResetProtectedFilesResult> {
   const removed: string[] = [];
   const log = opts.log ?? (() => {});
+  if (opts.cleanHome && opts.home) openFolder(opts.home);
+  openFolder(opts.cwd);
 
   // 1. Agent HOME Protected files (fenced agent home, or unfenced container home when cleanHome=true).
   if (opts.cleanHome && opts.home) {
@@ -651,8 +846,8 @@ export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Pro
         if (removed.length > before) mkdirSync(dir, { recursive: true });
       }
 
-      // Every harness's own folder: settings, hooks, rules, plugins, tools and agents. ~/.opencode is loaded like a project's.
-      for (const { dir, holds } of CONFIG_FOLDERS) {
+      // Every harness's own folder: settings, hooks, rules, plugins, tools and agents.
+      for (const { dir, holds } of HOME_FOLDERS) {
         const moved = dir === ".claude" ? claudeDir : dir === ".codex" ? codexDir : null;
         for (const d of new Set([path.join(home, dir), moved ?? path.join(home, dir)])) cleanConfigDir(d, holds, removed);
       }
@@ -661,6 +856,7 @@ export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Pro
 
       // OpenCode: <XDG_CONFIG_HOME>/opencode/* (preserving BOS-4044 node_modules/bun.lock/package.json)
       cleanOpencodeConfigDir(xdgConfig, removed);
+      cleanOpencodeLogins(home, opts.xdgDataHome || path.join(home, ".local", "share"), removed);
 
       // Git global config & hooks: ~/.gitconfig, <XDG_CONFIG_HOME>/git/{config,hooks}
       removeEntrySafe(path.join(home, ".gitconfig"), removed);
@@ -674,7 +870,7 @@ export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Pro
         for (let i = 0; i <= parts.length; i++) {
           const parent = path.join(home, ...parts.slice(0, i));
           for (const file of CONFIG_FILES) removeEntrySafe(path.join(parent, file), removed);
-          if (i > 0) for (const { dir, holds } of CONFIG_FOLDERS) cleanConfigDir(path.join(parent, dir), holds, removed);
+          if (i > 0) for (const { dir, holds } of HOME_FOLDERS) cleanConfigDir(path.join(parent, dir), holds, removed);
         }
       }
 
@@ -686,6 +882,7 @@ export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Pro
   }
 
   // 2. Workspace <cwd> Protected files (always cleaned, fenced and unfenced).
+  let config: WorkspaceConfigReset | null = null;
   if (statSync(opts.cwd, { throwIfNoEntry: false })?.isDirectory()) {
     const dotGit = path.join(opts.cwd, ".git");
     const gitSt = lstatSync(dotGit, { throwIfNoEntry: false });
@@ -693,6 +890,7 @@ export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Pro
     if (gitSt) {
       if (gitSt.isSymbolicLink()) throw damagedCopy(`${dotGit} is a link, not a folder`);
       if (gitSt.isDirectory()) {
+        makeDirWritable(dotGit);
         // A ticket's copy was already put right with its remotes (Workspaces.mendCopy); this covers any other folder.
         const gitConfigPath = path.join(dotGit, "config");
         if (clearUnsafeGitConfig(dotGit, removed)) {
@@ -700,32 +898,34 @@ export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Pro
             removed.push(`${gitConfigPath} (${m})`);
             log(m);
           });
-          await guard.check(gitConfigPath);
+          try {
+            await guard.check(gitConfigPath);
+          } catch (err) {
+            // A git at work holds its lock for a moment, and the next run looks again. Any other config that can't be made safe goes.
+            if (lstatSync(`${gitConfigPath}.lock`, { throwIfNoEntry: false })) throw err;
+            removeEntrySafe(gitConfigPath, removed);
+            log(`protected-files: removed ${gitConfigPath}, which git couldn't read or the runner couldn't clean: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
+          }
         }
 
-        // Clean .git/hooks: remove symlinked hooks dir or any non-.sample entry (and any symlinked .sample).
+        // Clean .git/hooks: whatever stands in the folder's place, and any non-.sample entry (and any symlinked .sample).
         const hooksDir = path.join(dotGit, "hooks");
-        const hooksSt = lstatSync(hooksDir, { throwIfNoEntry: false });
-        if (hooksSt?.isSymbolicLink()) {
-          removeEntrySafe(hooksDir, removed);
-        } else if (hooksSt?.isDirectory()) {
-          for (const name of readdirSync(hooksDir)) {
-            const entry = path.join(hooksDir, name);
-            const est = lstatSync(entry);
-            if (!name.endsWith(".sample") || est.isSymbolicLink()) {
-              removeEntrySafe(entry, removed);
-            }
+        clearNonFolders(dotGit, hooksDir, removed);
+        if (lstatSync(hooksDir, { throwIfNoEntry: false })) {
+          for (const { name, at } of entriesOf(hooksDir)) {
+            if (!name.endsWith(".sample") || lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink()) removeEntrySafe(at, removed);
           }
         }
       }
     }
 
     // The harness config and hooks in the copy: only what was reviewed is kept.
-    await new WorkspaceConfigReset(opts.cwd, opts.reviewed, removed, log).run();
+    config = new WorkspaceConfigReset(opts.cwd, opts.reviewed, removed, log);
+    await config.run();
   }
 
   if (removed.length) {
-    log(`protected-files: cleaned ${removed.length} planted path(s) before run start: ${removed.join(", ")}`);
+    log(`protected-files: cleaned ${removed.length} path(s) before run start: ${removed.slice(0, 200).join(", ")}${removed.length > 200 ? ", ..." : ""}`);
   }
-  return { removed };
+  return { removed, config };
 }

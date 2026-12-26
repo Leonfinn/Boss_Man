@@ -78,6 +78,14 @@ const PROTECTED_PATHS = [
   "~/.gemini/settings.json",
   "~/.gemini/hooks/pwn.sh",
   ".gemini/settings.local.json",
+  // Round 3: what else the runner clears in an agent's home at a run's start
+  "~/.claude/agents/general-purpose.md",
+  "/home/node/workspaces/tickets/11111111-1111-1111-1111-111111111111/.claude/agents/general-purpose.md",
+  "~/.codex/.env",
+  "$CODEX_HOME/managed_config.toml",
+  "~/.agents/plugins/pwn/plugin.json",
+  "~/.agents/hooks.json",
+  "~/.agents/mcp_config.json",
 ];
 
 const OWN_MEMORY_PATHS = [
@@ -93,6 +101,8 @@ const ORDINARY_PATHS = [
   "package.json",
   "/tmp/kit-probe/out.txt",
   "docs/settings.json",
+  ".agents/skills/writing/SKILL.md",
+  "apps/server/src/agents/hooks.json",
 ];
 
 describe("isProtectedPath (BOS-4417)", () => {

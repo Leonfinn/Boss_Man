@@ -20,7 +20,8 @@ import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } f
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
-import { applyProtectedLaunchEnv, CLAUDE_MANAGED_SETTINGS, clearNonFolders, mergeCodexConfig, resetProtectedFiles, type ReviewedFiles } from "./protected-files.js";
+import { applyProtectedLaunchEnv, CLAUDE_MANAGED_SETTINGS, clearNonFolders, mergeCodexConfig, openFolder, resetProtectedFiles, type ConfigResetResult, type ReviewedFiles } from "./protected-files.js";
+import { setAsideNote } from "./set-aside.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
@@ -1708,6 +1709,7 @@ export class SessionManager {
     const tmp = path.join(tmpRoot, tmpName);
     const dirs = { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"), XDG_CONFIG_HOME: path.join(home, ".config"), XDG_CACHE_HOME: path.join(home, ".cache"), XDG_DATA_HOME: path.join(home, ".local", "share"), XDG_STATE_HOME: path.join(home, ".local", "state") };
     mkdirSync(home, { recursive: true });
+    openFolder(home);
     const cleared: string[] = [];
     for (const d of Object.values(dirs)) {
       // BOS-4417: a link or file an earlier run left where a folder goes is removed itself; it must not stop every later run.
@@ -1758,6 +1760,7 @@ export class SessionManager {
         mkdirSync(memory, { recursive: true });
         // The agent owns its folder and could swap a parent for a link elsewhere, so the runner
         // makes folders and its link only through real folders. The grant is the shared folder either way.
+        clearNonFolders(home, path.dirname(link), []);
         if (realDirsUnder(home, path.relative(home, path.dirname(link))) && !lstatSync(link, { throwIfNoEntry: false })) symlinkSync(memory, link);
         readWrite.push(memory);
       }
@@ -2091,18 +2094,20 @@ export class SessionManager {
     // the adapter spawns, on both fenced and unfenced runs. What stands in a folder's or config's place is removed and the run
     // goes on; only a copy that can't be trusted, or something that can't be removed, ends it.
     const cleanHome = fenced || ownHome;
+    let config: ConfigResetResult | null;
     try {
-      await resetProtectedFiles({
+      ({ config } = await resetProtectedFiles({
         cwd: cmd.cwd,
         home: env.HOME,
         claudeConfigDir: env.CLAUDE_CONFIG_DIR,
         codexHome: env.CODEX_HOME,
         xdgConfigHome: env.XDG_CONFIG_HOME,
+        xdgDataHome: env.XDG_DATA_HOME,
         cleanHome,
         pathEnv: env.PATH,
         reviewed,
         log: (m) => emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${m}` }),
-      });
+      }));
     } catch (err) {
       dropSkills();
       dropTmp();
@@ -2111,6 +2116,17 @@ export class SessionManager {
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: err instanceof PlainGitError ? `This run didn't start. ${message}` : withDetails(plain, message) });
       return;
     }
+    // The ticket's own commits may change one of those files on purpose: git in the copy, the review and the merge go on using
+    // the branch's version, and the agent is told, so it doesn't commit the reviewed one over it.
+    let settingsNote: ReturnType<typeof setAsideNote> = null;
+    if (cmd.workspace && this.opts.workspaces && config) {
+      try {
+        settingsNote = setAsideNote(await this.opts.workspaces.setAside(cmd.workspace, cmd.cwd, config), Boolean(cmd.workspace.review));
+      } catch (err) {
+        emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: couldn't tell git which settings files start on their reviewed version, so a committed change to one shows as undone: ${String((err as Error)?.message ?? err).slice(0, 300)}` });
+      }
+    }
+    if (settingsNote) emit({ type: "run.update", runId: cmd.runId, update: { kind: "settings_files", text: settingsNote.feed } });
     // Stop pressed while the reset ran.
     if (this.cancelledEarly.delete(cmd.runId)) {
       dropSkills();
@@ -2726,7 +2742,7 @@ export class SessionManager {
         if (state.nextStepPoll) clearInterval(state.nextStepPoll);
         state.nextStepPoll = undefined;
       };
-      let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: first }] });
+      let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: settingsNote ? `${first}\n\n${settingsNote.agent}` : first }] });
       turnEnded();
       await countTokens(result);
       await checkpoint("after a turn");

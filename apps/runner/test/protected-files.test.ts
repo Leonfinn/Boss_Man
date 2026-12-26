@@ -369,6 +369,12 @@ describe("mid-run runtime overrides and managed policy locks (BOS-4417)", () => 
     // Fails when missing or weakened
     const missing = verifyManagedPolicies({ claudePath: path.join(root, "nope.json"), codexPath: codexFile, requireRootOwner: false, checkNotWritable: false });
     expect(missing.ok).toBe(false);
+    for (const lock of ["allowManagedPermissionRulesOnly", "allowManagedHooksOnly", "disableAllHooks", "disableAutoMode"]) {
+      const weakClaude = path.join(root, `without-${lock}.json`);
+      writeFileSync(weakClaude, JSON.stringify({ ...CLAUDE_MANAGED_SETTINGS, [lock]: undefined }));
+      const found = verifyManagedPolicies({ claudePath: weakClaude, codexPath: codexFile, requireRootOwner: false, checkNotWritable: false });
+      expect(found.errors.join("; ")).toContain(lock);
+    }
 
     const weakCodex = path.join(root, "weak.toml");
     writeFileSync(weakCodex, 'allowed_approval_policies = ["never", "on-request"]\n');
