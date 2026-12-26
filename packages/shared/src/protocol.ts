@@ -342,6 +342,8 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     boardToolsOnly: z.boolean().optional(),
     /** Start in plan mode (R40): the agent plans and asks for approval before changing anything. */
     mode: z.enum(["plan"]).optional(),
+    /** BOS-4818: the ticket's plan is approved, so a reopened session still in plan mode leaves it. An older runner ignores this. */
+    leavePlanMode: z.boolean().optional(),
     /** Git workspace (R38): the run works in the ticket's worktree instead of cwd. */
     workspace: z.object({ projectId: Uuid, ticketId: Uuid, repoUrl: z.string(), baseRef: z.string(), review: z.boolean().optional() }).optional(),
     /**

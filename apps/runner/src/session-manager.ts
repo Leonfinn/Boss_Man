@@ -743,6 +743,13 @@ function runTmpRoot(fence: { agentsRoot: string; runTmpRoot?: string }): string 
   return fence.runTmpRoot ?? path.join(path.dirname(fence.agentsRoot), "run-tmp");
 }
 
+/** "lapsed": nobody answered a plan in time, or its turn ended first. That is not a refusal, and the card stays open. */
+type Verdict = "allow" | "deny" | "lapsed";
+
+const PLAN_WAIT_ENDED = "The plan is still waiting for an answer on its card, so the agent stops waiting here. It is woken when the plan is answered.";
+const PLAN_STILL_WAITING = "Boss Man: your plan is still waiting for an answer on its card, so don't send the same plan again. Deal with what follows without building anything, then end your run: you'll be woken when the plan is answered. Present a new plan only if what follows changes it.";
+const PLAN_NOW_APPROVED = "Your plan was approved: start building it now.";
+
 type RunState = {
   child: ChildProcess;
   /** BOS-4084: the mark in this run's environment, which every program it starts inherits (run-procs.ts). */
@@ -758,7 +765,19 @@ type RunState = {
   end?: (error: string) => void;
   /** BOS-4404: ends the run as cancelled and kills its agent; what a stop does before the session is open. */
   abort?: () => void;
-  pendingPermissions: Map<string, (verdict: "allow" | "deny") => void>;
+  pendingPermissions: Map<string, (verdict: Verdict) => void>;
+  /** BOS-4818: the pending requests that are plan approvals. */
+  planWaits: Set<string>;
+  /** Plan requests this run stopped waiting for, whose cards are still unanswered. */
+  lapsedPlans: Set<string>;
+  /** Messages kept from steering during a plan wait, so a cancel of that turn can't lose them. */
+  planHeld: string[];
+  /** The running turn stopped waiting for a plan. */
+  planCut?: boolean;
+  /** A lapsed plan was approved while the run was still going, so the next turn leaves plan mode. */
+  leavePlan?: boolean;
+  /** A stop was asked for, so the run ends as cancelled whatever its plan did. */
+  stopped?: boolean;
   /** Owner or CEO messages waiting to be sent as the next prompt (R37). */
   queued: string[];
   /**
@@ -1198,6 +1217,8 @@ export class SessionManager {
         }
         // A stop means stop: queued messages don't start another turn.
         run.queued.length = 0;
+        run.planHeld.length = 0;
+        run.stopped = true;
         // BOS-4404: no session yet (the agent is still starting, checking tools or opening it): end the run here.
         if (!run.sessionId && run.abort) run.abort();
         else run.cancel();
@@ -1205,9 +1226,16 @@ export class SessionManager {
       }
       case "permission.decide":
         // A verdict for a request that is no longer waiting (the run was cancelled or ended, or the runner restarted) reaches nothing: say so, so a card that was answered but never ran can be traced.
-        const settle = this.runs.get(command.runId)?.pendingPermissions.get(command.requestId);
+        const asked = this.runs.get(command.runId);
+        const settle = asked?.pendingPermissions.get(command.requestId);
         if (settle) settle(command.verdict);
-        else this.opts.emit({ type: "runner.log", level: "warn", message: `A "${command.verdict}" verdict for permission request ${command.requestId} of run ${command.runId} arrived, but nothing is waiting for it.` });
+        else if (asked?.lapsedPlans.delete(command.requestId)) {
+          // Answered while this run is still going: no wake follows, so it is told here. A refusal's feedback arrives as its own message.
+          if (command.verdict === "allow") {
+            asked.leavePlan = true;
+            asked.queued.push(PLAN_NOW_APPROVED);
+          }
+        } else this.opts.emit({ type: "runner.log", level: "warn", message: `A "${command.verdict}" verdict for permission request ${command.requestId} of run ${command.runId} arrived, but nothing is waiting for it.` });
         return;
       case "workspace.release":
         void this.opts.workspaces
@@ -1507,30 +1535,33 @@ export class SessionManager {
           this.opts.emit({ type: "runner.log", level: "warn", message: `A message for run ${command.runId} arrived after it ended.` });
           return;
         }
-        const steer = run.steer;
-        if (command.steer && steer && !command.interrupt) {
-          // Not awaited, so handle stays synchronous. Queue only when the steer didn't inject, so the
-          // message is never delivered twice; a run that ended meanwhile gets nothing.
-          const runId = command.runId;
-          const text = command.text;
-          const runEmit = run.emit ?? this.opts.emit;
-          void steer(text).then((outcome) => {
-            if (outcome === "injected") {
-              runEmit({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length, steered: true } });
-            } else if (this.runs.get(runId) === run) {
-              run.queued.push(text);
-            } else {
-              this.opts.emit({ type: "runner.log", level: "warn", message: `A message for run ${runId} arrived after it ended.` });
-            }
-          });
+        if (command.steer && run.steer && !command.interrupt) {
+          if (run.planWaits.size) run.planHeld.push(command.text);
+          else if (run.planCut) run.queued.push(command.text);
+          else this.steerInto(command.runId, run, command.text);
           return;
         }
         run.queued.push(command.text);
         if (command.interrupt) run.cancel();
-        else if (command.atNextStep && !steer) this.cancelAtNextStep(command.runId, run);
+        else if (command.atNextStep && !run.steer) this.cancelAtNextStep(command.runId, run);
         return;
       }
     }
+  }
+
+  private steerInto(runId: string, run: RunState, text: string) {
+    // Not awaited, so handle stays synchronous. Queue only when the steer didn't inject, so the
+    // message is never delivered twice; a run that ended meanwhile gets nothing.
+    const runEmit = run.emit ?? this.opts.emit;
+    void run.steer!(text).then((outcome) => {
+      if (outcome === "injected") {
+        runEmit({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length, steered: true } });
+      } else if (this.runs.get(runId) === run) {
+        run.queued.push(text);
+      } else {
+        this.opts.emit({ type: "runner.log", level: "warn", message: `A message for run ${runId} arrived after it ended.` });
+      }
+    });
   }
 
   /**
@@ -2112,7 +2143,7 @@ export class SessionManager {
       gateText = gateText.slice(gateText.lastIndexOf("\n") + 1).slice(-200);
     });
 
-    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, resumeSessionId: cmd.resumeSessionId ?? null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
+    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, resumeSessionId: cmd.resumeSessionId ?? null, cancel: () => {}, pendingPermissions: new Map(), planWaits: new Set(), lapsedPlans: new Set(), planHeld: [], queued: [], openCalls: new Set(), emit };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();
@@ -2145,9 +2176,19 @@ export class SessionManager {
       }
       // Register for the verdict before announcing the request, so a fast verdict can't be lost.
       const verdict = new Promise<RequestPermissionResponse>((resolve) => {
-        const settle = (v: "allow" | "deny") => {
+        const settle = (v: Verdict) => {
           clearTimeout(timer);
           state.pendingPermissions.delete(requestId);
+          if (state.planWaits.delete(requestId)) {
+            const held = state.planHeld.splice(0);
+            if (v !== "lapsed") for (const text of held) this.steerInto(cmd.runId, state, text);
+            else {
+              state.planCut = true;
+              state.lapsedPlans.add(requestId);
+              state.queued.push(...held);
+            }
+          }
+          if (v === "lapsed") return resolve({ outcome: { outcome: "cancelled" } });
           const option = v === "allow" ? pick("allow_once") ?? pick("allow_always") : pick("reject_once") ?? pick("reject_always");
           // A cancel is the safe answer when no known kind fits (never guess which unknown option means allow),
           // but say so: a harness update that renamed its kinds would otherwise turn every approval into a refusal with no clue (BOS-895).
@@ -2157,8 +2198,16 @@ export class SessionManager {
           }
           resolve(option ? { outcome: { outcome: "selected", optionId: option.optionId } } : { outcome: { outcome: "cancelled" } });
         };
-        const timer = setTimeout(() => settle("deny"), this.opts.permissionTimeoutMs ?? 10 * 60_000);
+        const timer = setTimeout(() => {
+          if (!state.planWaits.has(requestId)) return settle("deny");
+          // BOS-4818: an unanswered plan answered "deny" is sent again by the agent, a new card each time. End the turn
+          // instead, cancel first so the agent never reads the answer as a refusal.
+          emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: PLAN_WAIT_ENDED } });
+          state.cancel();
+          settle("lapsed");
+        }, this.opts.permissionTimeoutMs ?? 10 * 60_000);
         state.pendingPermissions.set(requestId, settle);
+        if (req.toolCall.kind === "switch_mode") state.planWaits.add(requestId);
       });
       emit({
         type: "run.permission_request",
@@ -2389,6 +2438,7 @@ export class SessionManager {
       this.saveState();
       if (state.nextStepPoll) clearInterval(state.nextStepPoll);
       state.nextStepPoll = undefined;
+      state.planHeld.length = 0;
       for (const settle of state.pendingPermissions.values()) settle("deny");
       const reply = message.update();
       if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
@@ -2544,13 +2594,14 @@ export class SessionManager {
       const extraDirs = skillsDir ? { additionalDirectories: [skillsDir] } : {};
       // Recovery (R42): reopen the interrupted session if the agent can, else start fresh.
       // A crash before Claude Code flushes its transcript leaves nothing to load (spike S4).
-      const openSession = async (): Promise<{ sessionId: string; configOptions?: unknown[] | null; resumed: boolean }> => {
+      const openSession = async (): Promise<{ sessionId: string; configOptions?: unknown[] | null; resumed: boolean; mode?: string }> => {
         if (cmd.resumeSessionId && (init.agentCapabilities as { loadSession?: boolean } | undefined)?.loadSession) {
           try {
             replaying = true;
             const loaded = await agent.request(methods.agent.session.load, { sessionId: cmd.resumeSessionId, cwd: cmd.cwd, mcpServers: sentServers, ...extraDirs, ...sessionMeta }).finally(() => (replaying = false));
             emit({ type: "run.update", runId: cmd.runId, update: { kind: "resumed", mode: "load" } });
-            return { sessionId: cmd.resumeSessionId, configOptions: (loaded as { configOptions?: unknown[] | null } | null)?.configOptions ?? null, resumed: true };
+            const held = loaded as { configOptions?: unknown[] | null; modes?: { currentModeId?: string } | null } | null;
+            return { sessionId: cmd.resumeSessionId, configOptions: held?.configOptions ?? null, resumed: true, mode: held?.modes?.currentModeId };
           } catch (err) {
             this.opts.log?.(`couldn't reopen session ${cmd.resumeSessionId}: ${String((err as Error)?.message ?? err)}; starting fresh`);
           }
@@ -2625,11 +2676,12 @@ export class SessionManager {
         const set = t && (await setOption(t.configId, t.value).then(() => true, () => false));
         if (!set) emit({ type: "runner.log", level: "warn", message: `${cmd.agentKind} doesn't offer the "${cmd.thinking}" thinking level for this model, so run ${cmd.runId} uses its default.` });
       }
+      const setMode = (modeId: string) => this.setupStep(cmd.runId, "options", () => agent.request(methods.agent.session.setMode, { sessionId: session.sessionId, modeId }));
       // Plan-first tickets (R40) start in plan mode; a reopened session keeps the mode it had.
       // shortcut: OpenCode's plan mode has no approval step Boss Man understands, so plan-first tickets run in build mode for it; add one if wanted.
-      if (cmd.mode === "plan" && !session.resumed && cmd.agentKind === "claude") {
-        await this.setupStep(cmd.runId, "options", () => agent.request(methods.agent.session.setMode, { sessionId: session.sessionId, modeId: "plan" }));
-      }
+      if (cmd.mode === "plan" && !session.resumed && cmd.agentKind === "claude") await setMode("plan");
+      // BOS-4818: a run woken by its plan's approval reopens a session that ended in plan mode.
+      if (cmd.leavePlanMode && session.mode === "plan" && cmd.agentKind === "claude") await setMode("default");
       if (!model) {
         const opt = (session.configOptions ?? []).find((o) => (o as { category?: string }).category === "model") as { currentValue?: string } | undefined;
         model = opt?.currentValue ?? null;
@@ -2661,6 +2713,8 @@ export class SessionManager {
       // BOS-3731: when a turn ends, no call of it is open and a cancel still waiting for it has nothing left to cancel
       // (it would otherwise land on the next turn, the one that carries the queued message).
       const turnEnded = () => {
+        // A turn can end around a plan wait (an interrupt): its card stays open, and its timer must not cancel a later turn.
+        for (const id of [...state.planWaits]) state.pendingPermissions.get(id)?.("lapsed");
         state.openCalls.clear();
         if (state.nextStepPoll) clearInterval(state.nextStepPoll);
         state.nextStepPoll = undefined;
@@ -2674,7 +2728,10 @@ export class SessionManager {
       // Messages that arrived during the turn continue the same session (R37).
       while (state.queued.length && this.runs.has(cmd.runId)) {
         const held = state.queued.splice(0);
-        const text = held.join("\n\n");
+        const text = [...(state.planCut && state.lapsedPlans.size ? [PLAN_STILL_WAITING] : []), ...held].join("\n\n");
+        state.planCut = false;
+        if (state.leavePlan && cmd.agentKind === "claude") await setMode("default");
+        state.leavePlan = false;
         // The step shown on the ticket's feed is short (the full text is in the conversation anyway),
         // but a long owner message should still be recognisable rather than cut after a couple of lines.
         // One report per message (BOS-3656): a joined one is cut, and the chat would answer a message past the cut again.
@@ -2687,7 +2744,8 @@ export class SessionManager {
         await countTokens(result);
         await checkpoint("after a turn");
       }
-      finish(result.stopReason, null);
+      // A run that stopped waiting for its plan finished what it could: nobody stopped it.
+      finish(state.planCut && !state.stopped ? "end_turn" : result.stopReason, null);
     } catch (err) {
       // A dying agent shows first as "ACP connection closed"; wait briefly so its exit message (with stderr) is reported instead.
       if (child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 2000));

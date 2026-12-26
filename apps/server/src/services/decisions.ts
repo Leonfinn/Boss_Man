@@ -126,7 +126,7 @@ import { openReviewProposal } from "./skill-proposals.js";
 import { lineEvent } from "./merge-line.js";
 import { mergeContext } from "./decision-context.js";
 import { planCostRange, type PlanCostRange } from "./plan-cost-range.js";
-import { cardInvalidReason, closeCardBySystem, isCheckableCard, holdsLiveRun } from "./card-validity.js";
+import { cardInvalidReason, closeCardBySystem, isCheckableCard, holdsLiveRun, replacedPlanReason } from "./card-validity.js";
 import { runFolder } from "./run-folder.js";
 import { ensureFaultHold, heldTicketIds } from "./review-holds.js";
 import { notifyStaleHoldWording } from "./hold-wording.js";
@@ -595,7 +595,8 @@ export async function supersedeSignoffs(db: Db, ticketId: string, withdrawal: Wi
 /**
  * One open plan card per ticket (BOS-1161): a new plan for the ticket closes the older open plan cards for it, recorded
  * as "superseded by <new card>". Until now only the owner could clear them, so a revised plan left duplicates (BOS-373, BOS-382).
- * A plan card whose run is still alive stays: that run is waiting on its answer, and closing it would leave the run hanging.
+ * BOS-4818: also when its run is still going, since the newer plan is the one to answer. A run still waiting on the
+ * closed card stops waiting by itself.
  * Both shapes count: the plan an agent submits (a question card with plan) and ExitPlanMode's (a permission card with plan).
  */
 export async function supersedePlanCards(db: Db, input: { companyId: string; ticketId: string; newCardId: string; now?: Date; release?: (ticketId: string) => Promise<unknown>; /** Who wrote the new plan, named in the closed card's note (BOS-1219). */ author?: string | null; /** The owner's feed, told when they had the old card open (BOS-1691). */ notify?: (n: NotifyInput) => Promise<unknown>; /** Called for each closed card the owner had asked the CEO about (BOS-1219): moves that request to the new card. */ carryAdvice?: (from: { id: string; advice: Advice }) => Promise<unknown> }) {
@@ -609,7 +610,6 @@ export async function supersedePlanCards(db: Db, input: { companyId: string; tic
   let cleared = 0;
   for (const r of rows) {
     // BOS-1193: the shared close path, so the old card's approve links are revoked and its ticket is released too.
-    if (await holdsLiveRun(db, r.context)) continue;
     if (await closeCardBySystem(db, r, note, { markRead: (id, when) => markDecisionNotificationRead(db, id, when), release: input.release, now: () => at, newer: { id: input.newCardId, author: input.author ?? null, at: at.toISOString() }, ...(input.notify ? { notify: input.notify } : {}) })) {
       cleared++;
       // BOS-1219: the owner's open "Ask the CEO" request moves to the new card. Only a request that was still open is moved.
@@ -2025,6 +2025,24 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     return { id: d.id, answer: LET_CEO_DECIDE, delivered: null as boolean | null, endedHere: false };
   }
 
+  /** BOS-4818: the open card already holding exactly this plan, so a plan sent again never becomes a second card. */
+  async function samePlanCard(companyId: string, ticketId: string, agentId: string, type: "permission" | "question", planText: string) {
+    const [row] = await db
+      .select()
+      .from(decisions)
+      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), eq(decisions.raisedByAgentId, agentId), sql`${decisions.context}->>'ticketId' = ${ticketId}`, sql`${decisions.context}->>'plan' = 'true'`, sql`${decisions.context}->>'type' = ${type}`, sql`${decisions.context}->>'planText' = ${planText}`))
+      .orderBy(desc(decisions.createdAt))
+      .limit(1);
+    return row;
+  }
+
+  /** The ticket waits on that card again: the run that sent the plan again had it in progress. */
+  async function holdForSamePlan(companyId: string, ticketId: string, agentId: string, cardId: string) {
+    await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerDecisionId, cardId)));
+    await addTicketDependency(db, { companyId, blockedTicketId: ticketId, blockerDecisionId: cardId, actor: { type: "agent", agentId }, hold: true, now }).catch((err) => log(`holding ${ticketId} on plan card ${cardId} again failed: ${(err as Error).message}`));
+    await record(db, { companyId, ticketId, agentId, kind: "plan_resent", summary: "The same plan was sent again, so the open plan card stands and no new one was raised.", at: now() });
+  }
+
   /** A plan from a plan-first ticket, put to the CEO, or to the owner for high-risk work (R40, R48). */
   async function planRequest(runner: { id: string; companyId: string }, event: PermissionEvent) {
     const [run] = await db.select({ agentId: runs.agentId, ticketId: runs.ticketId, origin: runs.origin }).from(runs).where(eq(runs.id, event.runId));
@@ -2085,6 +2103,19 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     }
     // An approved plan stays: a later plan from someone else never replaces it.
     if (t && plan && !t.planApprovedAt) await db.update(tickets).set({ plan, lastActivityAt: now() }).where(eq(tickets.id, t.id));
+    const same = t && plan && run?.agentId ? await samePlanCard(runner.companyId, t.id, run.agentId, "permission", plan) : undefined;
+    if (t && run?.agentId && same) {
+      // The card's answer goes to the request that waits now.
+      const [moved] = await db
+        .update(decisions)
+        .set({ dedupeKey: `permission:${event.requestId}`, context: mergeContext({ runnerId: runner.id, runId: event.runId, requestId: event.requestId }) })
+        .where(and(eq(decisions.id, same.id), eq(decisions.status, "open")))
+        .returning({ id: decisions.id });
+      if (moved) {
+        await holdForSamePlan(runner.companyId, t.id, run.agentId, same.id);
+        return { outcome: same.tier === "ceo" ? ("ceo" as const) : ("owner" as const), rule: "Plans are approved before work starts", decisionId: same.id };
+      }
+    }
     // The review policy says who approves a plan: the owner, the CEO, or an agent. A CEO's own plan always goes to the owner.
     let tier: "owner" | "ceo" = "owner";
     let forAgentId: string | null = null;
@@ -2685,6 +2716,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const [ceo] = await db.select({ id: agents.id, paused: agents.paused, companyPaused: companies.paused }).from(agents).innerJoin(companies, eq(companies.id, agents.companyId)).where(and(eq(agents.companyId, input.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
         route = routeAgentCard({ ownerOnly: input.ownerOnly, ownerMustDo: input.ownerMustDo, steps: input.steps, setsUp: input.setsUp, criterionIndexes: input.criterionIndexes, raiserRole: me?.role ?? null, ceoAvailable: !!ceo && !ceo.paused && !ceo.companyPaused && !!wake, recordSays: input.recordSays });
         if (route.tier === "ceo") ceoRow = ceo;
+      }
+      if (input.plan && input.blocksTicketId && input.agentId) {
+        const same = await samePlanCard(input.companyId, input.blocksTicketId, input.agentId, "question", input.plan);
+        if (same) {
+          await holdForSamePlan(input.companyId, input.blocksTicketId, input.agentId, same.id);
+          return { ...same, droppedLinks: [], withCeo: false };
+        }
       }
       // A card this one replaces (BOS-1193): checked before anything is written, so a wrong id changes nothing.
       // BOS-3183: one id or a list; every card is checked before any is closed, so one wrong id changes nothing.
@@ -4171,13 +4209,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       }
       // DR-061 Q4: a card Boss Man can see is dead (a newer plan, a ticket already in review, a withdrawn engagement) is closed here
       // rather than answered, so a press before the next sweep can't set planApprovedAt or start work nobody asked for.
-      if (isCheckableCard(d)) {
-        const dead = await cardInvalidReason(db, d);
-        if (dead) {
-          // BOS-3050 (F1): released with the "unblocked" wake, which its "Starts when …" note promises.
-          await closeCardBySystem(db, d, dead, { markRead: (cid, when) => markDecisionNotificationRead(db, cid, when), release: (tid) => releaseIfFree(tid), now, notify: feed });
-          throw new AnswerError(`This card is no longer valid (${dead}), so Boss Man closed it instead of taking the answer.`);
-        }
+      // BOS-4818: a plan card on the CEO's ladder isn't checkable, but a replaced plan is dead there too.
+      const dead = isCheckableCard(d) ? await cardInvalidReason(db, d) : await replacedPlanReason(db, d);
+      if (dead) {
+        // BOS-3050 (F1): released with the "unblocked" wake, which its "Starts when …" note promises.
+        await closeCardBySystem(db, d, dead, { markRead: (cid, when) => markDecisionNotificationRead(db, cid, when), release: (tid) => releaseIfFree(tid), now, notify: feed });
+        throw new AnswerError(`This card is no longer valid (${dead}), so Boss Man closed it instead of taking the answer.`);
       }
       // The server's own guard (BOS-149): a CEO answer may never settle an owner-only card, whatever the tool text says.
       // The permission judge (BOS-339) is not the CEO, so it is checked here too, on the card as it is now when the

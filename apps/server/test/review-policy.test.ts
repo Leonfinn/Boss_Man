@@ -83,10 +83,10 @@ async function setup(opts: { pr?: boolean } = {}) {
     return req("PUT", `/api/companies/${company.id}/review-policy`, p);
   };
   /** A plan from the worker's run on the ticket. */
-  const plan = async (ticketId: string, requestId = "p1") => {
+  const plan = async (ticketId: string, requestId = "p1", text = PLAN) => {
     const runId = randomUUID();
     await db.insert(runs).values({ id: runId, companyId: company.id, agentId: worker.id, ticketId });
-    await emit({ type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: PLAN });
+    await emit({ type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once"], detail: text });
     return (await db.select().from(decisions).where(eq(decisions.dedupeKey, `permission:${requestId}`)))[0]!;
   };
   return { ...built, db, req, company, ceo, worker, other, senior: senior!, project, ticket, row, mcp, setPolicy, plan, sent, faults };
@@ -360,15 +360,16 @@ describe("plan approval", () => {
     expect((await c.db.select().from(wakes)).map((w) => w.agentId)).toEqual([c.ceo.id]);
     // Owner.
     await c.setPolicy((p) => (p.medium.planApprover = "owner"));
-    expect(await c.plan(a.id, "p2")).toMatchObject({ tier: "owner", forAgentId: null });
+    // Each send is a changed plan: the same text again would keep the open card (BOS-4818).
+    expect(await c.plan(a.id, "p2", `${PLAN}\nSecond.`)).toMatchObject({ tier: "owner", forAgentId: null });
     // An agent: the senior developer, by symbol.
     await c.setPolicy((p) => (p.medium.planApprover = "senior-dev"));
     await c.db.delete(wakes);
-    expect(await c.plan(a.id, "p3")).toMatchObject({ tier: "ceo", forAgentId: c.senior.id });
+    expect(await c.plan(a.id, "p3", `${PLAN}\nThird.`)).toMatchObject({ tier: "ceo", forAgentId: c.senior.id });
     expect((await c.db.select().from(wakes)).map((w) => w.agentId)).toEqual([c.senior.id]);
     // An unavailable agent: the CEO, with a note.
     await c.db.update(agents).set({ paused: true }).where(eq(agents.id, c.senior.id));
-    expect(await c.plan(a.id, "p4")).toMatchObject({ tier: "ceo", forAgentId: null });
+    expect(await c.plan(a.id, "p4", `${PLAN}\nFourth.`)).toMatchObject({ tier: "ceo", forAgentId: null });
     expect((await c.db.select().from(activity).where(eq(activity.ticketId, a.id))).map((x) => x.summary)).toContain("Sam is unavailable, so the CEO reviews it");
   });
 
