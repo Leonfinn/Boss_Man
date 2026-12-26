@@ -1,11 +1,13 @@
 // BOS-1757: a merge check whose ticket left review (sent back, GitHub bounce, cancelled) is stopped on its machine and its
 // slot goes to the next check at once; a ticket still in review keeps its check.
 import { afterAll, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { checkJobs, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js";
 import { checkDispatcher } from "../src/services/check-dispatcher.js";
+import { lineEvent, recordCancelled, type MergeLineEvent } from "../src/services/merge-line.js";
+import { runnerBusy, runnerChecks } from "../src/services/runner-busy.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -25,17 +27,20 @@ async function setup() {
     return t!.id;
   };
   const sent: Array<{ runnerId: string; command: any }> = [];
-  const d = checkDispatcher(db, {
-    drainPending: async () => false,
-    send: (runnerId, command) => (sent.push({ runnerId, command }), true),
-    isConnected: () => true,
-    can: () => true,
-    wake: async () => undefined,
-  });
+  /** A dispatcher with nothing in memory, as after a restart. */
+  const fresh = () =>
+    checkDispatcher(db, {
+      drainPending: async () => false,
+      send: (runnerId, command) => (sent.push({ runnerId, command }), true),
+      isConnected: () => true,
+      can: () => true,
+      wake: async () => undefined,
+    });
+  const d = fresh();
   const q = checkQueue(db);
   const merge = async (ticketId: string, tree: string) =>
     (await q.enqueue({ companyId: co!.id, projectId: p!.id, ticketId, kind: "merge", scope: "full", commit: `c-${tree}`, tree } as never)).job;
-  return { db, d, merge, ticket, sent, runner: r! };
+  return { db, d, fresh, merge, ticket, sent, runner: r! };
 }
 
 describe("merge check of a ticket that left review (BOS-1757)", () => {
@@ -136,5 +141,85 @@ describe("merge check of a ticket that left review (BOS-1757)", () => {
     await s.d.sweep();
     const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, queued.id));
     expect(row!.state).toBe("cancelled");
+  });
+
+  // BOS-4110: a stopped merge leaves the ticket in review, with a merge_line "left" (to: cancelled) row. The orphan sweep
+  // stops its running check, frees the slot for the next waiting check, and clears it from the runner drain.
+  it("stops a running merge check whose merge attempt was cancelled even though the ticket stayed in review", async () => {
+    const s = await setup();
+    const cancelled = await s.ticket("review");
+    const waiting = await s.ticket("review");
+    const [tk] = await s.db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, cancelled));
+    await lineEvent(s.db, tk!, { event: "attempt", by: "the CEO" });
+    const first = await s.merge(cancelled, "c1");
+    await s.merge(waiting, "c2");
+    await s.d.pump();
+    expect(s.sent[0]!.command.jobId).toBe(first.id);
+    expect((await runnerBusy(s.db, true)).checksTotal).toBe(1);
+
+    await recordCancelled(s.db, tk!, "the CEO (Ada)");
+    // Even if an exiting landing wrote its teardown rows (the check's end, its landing turn's end) after "left", the sweep
+    // still sees it left the line.
+    await lineEvent(s.db, tk!, { event: "check_ended", check: "pnpm test", way: "queue", jobId: first.id, passed: null, why: "the merge attempt was stopped" });
+    await lineEvent(s.db, tk!, { event: "landing_turn", action: "ended" });
+    s.sent.length = 0;
+    await s.d.sweep();
+
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, first.id));
+    expect(row!.state).toBe("cancelled");
+    expect(row!.reason).toMatch(/merge attempt was stopped/);
+    expect(s.sent.some((m) => m.command.type === "check.cancel" && m.command.jobId === first.id)).toBe(true);
+    expect(s.sent.some((m) => m.command.type === "check.run" && m.command.jobId !== first.id)).toBe(true);
+    expect((await runnerChecks(s.db, new Date())).some((c) => c.id === first.id)).toBe(false);
+  });
+
+  // BOS-1769 + BOS-4110: a ticket that went out of review and straight back with a new "attempt" row keeps its running check.
+  it("leaves a running merge check alone when a new attempt followed an earlier left row (BOS-1769)", async () => {
+    const s = await setup();
+    const t = await s.ticket("review");
+    const [tk] = await s.db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, t));
+    const t0 = new Date(Date.now() - 5_000);
+    await lineEvent(s.db, tk!, { event: "attempt", by: "first" }, t0);
+    await lineEvent(s.db, tk!, { event: "left", to: "in_progress" }, new Date(t0.getTime() + 1_000));
+    await lineEvent(s.db, tk!, { event: "attempt", by: "retry" }, new Date(t0.getTime() + 2_000));
+    const kept = await s.merge(t, "k2");
+    await s.d.pump();
+    await s.d.sweep();
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, kept.id));
+    expect(row!.state).toBe("running");
+  });
+
+  // BOS-4110 review: Boss Man restarts while a merge check runs. The new process has no landing in memory yet, only the job
+  // row and the ticket's merge-line rows, and its first sweep must keep a check whose merge goes on.
+  const CHECK = "pnpm test";
+  const underWay = (jobId: string): MergeLineEvent[] => [
+    { event: "approved", by: "Rae" } as MergeLineEvent,
+    { event: "attempt", by: "Rae" },
+    { event: "check_queued", check: CHECK, way: "queue", jobId } as MergeLineEvent,
+    { event: "check_started", check: CHECK, way: "queue", jobId } as MergeLineEvent,
+  ];
+  const left = { event: "left", to: "cancelled", by: "the CEO (Ada)" } as MergeLineEvent;
+  it.each<[string, (jobId: string) => MergeLineEvent[], "running" | "cancelled"]>([
+    ["a merge under way", underWay, "running"],
+    ["a merge under way that waits for its landing turn", (id) => [...underWay(id), { event: "landing_turn", action: "queued" } as MergeLineEvent, { event: "hold_started", hold: "turn" } as MergeLineEvent], "running"],
+    // BOS-1371: the server in charge after a restart takes over the live job and writes no "attempt" of its own.
+    ["a merge stopped once, started again, then adopted after an earlier restart", (id) => [...underWay("earlier"), left, { event: "attempt", by: "Rae" }, ...underWay(id).slice(2), { event: "check_started", check: CHECK, way: "queue", jobId: id } as MergeLineEvent], "running"],
+    ["a merge stopped before the restart", (id) => [...underWay(id), left, { event: "check_ended", check: CHECK, way: "queue", jobId: id, passed: null } as MergeLineEvent, { event: "landing_turn", action: "ended" } as MergeLineEvent], "cancelled"],
+    ["a merge stopped just before the landing noted its check's start", (id) => [...underWay(id).slice(0, 3), left, ...underWay(id).slice(3)], "cancelled"],
+  ])("a restart partway: %s", async (_what, rows, state) => {
+    const s = await setup();
+    const t = await s.ticket("review");
+    const [tk] = await s.db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, t));
+    const job = await s.merge(t, "r");
+    await s.d.pump();
+    const events = rows(job.id);
+    const t0 = Date.now() - events.length * 1000;
+    for (const [i, e] of events.entries()) await lineEvent(s.db, tk!, e, new Date(t0 + i * 1000));
+    const written = await s.db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, t), eq(activity.kind, "merge_line"))).orderBy(activity.at);
+    expect(written.map((r) => (r.detail as { event: string }).event)).toEqual(events.map((e) => e.event));
+
+    await s.fresh().sweep();
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, job.id));
+    expect(row!.state).toBe(state);
   });
 });

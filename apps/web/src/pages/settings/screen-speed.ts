@@ -133,6 +133,7 @@ const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/secrets/:id/access-log": "A secret's access log",
   "/api/secrets/:id/grants": "A secret's grants",
   "/api/funding-sources": "Funding",
+  "/api/companies/:id/funding-sources": "Funding an agent can use",
   "/api/funding-sources/:id/status": "A funding source's status",
   "/api/funding-sources/:id/shares": "A funding source's company shares",
   "/api/run-source-repair": "Run source repair",

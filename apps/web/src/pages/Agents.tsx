@@ -422,7 +422,9 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
   const fits = fundingFits(sources, lists);
   const nowFits = fitsFundingSources(form.agentKind, form.model, fits, form.fundingSourceId || null);
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
-  // No source can pay: only when the company has sources to judge by. Without any, a hire is left as it was (BOS-3335).
+  // No source can pay for a named model: only when the company has sources to judge by. Without any, a hire is left
+  // as it was (BOS-3335). A blank model is the harness's default (BOS-3586): with no account that can run the
+  // harness the agent still saves on the company's own login, so only a named model is blocked here.
   const noSource = fits.length > 0 && !!form.model.trim() && !picked;
   // The instructions box is kept in this browser as it is typed (DR-045); it goes once the hire goes
   // through, and Cancel/the sheet closing keeps it on purpose.
@@ -447,7 +449,7 @@ function Hire({ companyId, templates, rolesFirst, sources, lists, refresh, onDon
           instructions: form.instructions.trim() || null,
           model: form.model.trim() || null,
           thinking: form.thinking || null,
-          fundingSourceId: form.fundingSourceId || null,
+          fundingSourceId: picked?.id ?? (fits.length ? null : form.fundingSourceId || null),
           agentKind: form.agentKind,
         },
       });
@@ -643,7 +645,7 @@ export function WorkingHoursField({ id, name, value, onChange }: { id: string; n
   );
 }
 
-function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: AgentRow; sources: FundingSource[]; lists: ModelLists | null; refresh: () => Promise<string>; onSaved: () => void; template?: { title: string; instructions: string }; policy?: { rules: ReviewPolicy; companyId: string } | null }) {
+function Edit({ a, sources, currentSource, lists, refresh, onSaved, template, policy }: { a: AgentRow; sources: FundingSource[]; currentSource?: FundingSource | null; lists: ModelLists | null; refresh: () => Promise<string>; onSaved: () => void; template?: { title: string; instructions: string }; policy?: { rules: ReviewPolicy; companyId: string } | null }) {
   const [form, setForm] = useState({ name: a.name, title: a.title ?? "", instructions: a.instructions ?? "", model: a.model ?? "", thinking: a.thinking ?? "", fundingSourceId: a.fundingSourceId ?? "", agentKind: a.agentKind, hours: hoursForm(a.workingHours) });
   // The instructions box is kept in this browser as it is typed (DR-045); it goes once saved.
   const instructionsKey = `agent-instructions/${a.id}`;
@@ -655,13 +657,21 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
   const [undoing, setUndoing] = useState(false);
   // A move from a plan to pay as you go asks for one more press before it saves (BOS-3335).
   const [confirmPayg, setConfirmPayg] = useState(false);
-  const fits = fundingFits(sources, lists);
+  // Keep an agent's stored account visible and untouched on an unrelated edit even when its company can't use it
+  // (BOS-3586 review); the company's usable list still decides any real re-pick.
+  const editSources = currentSource && !sources.some((s) => s.id === currentSource.id) ? [...sources, currentSource] : sources;
+  const fits = fundingFits(editSources, lists);
   // The current source first, so a source that can't pay for the chosen model is re-picked (BOS-3335).
   const nowFits = fitsFundingSources(form.agentKind, form.model, fits, form.fundingSourceId || a.fundingSourceId || null);
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
   const beforeFit = a.fundingSourceId ? (fits.find((s) => s.id === a.fundingSourceId) ?? null) : null;
   const needsPayg = movesToPayAsYouGo(beforeFit, picked);
-  // No source can pay: only when the company has sources to judge by (BOS-3335).
+  // The shown account can differ from the stored one (e.g. "Choose one" opened an unpaid agent's Paid from), so
+  // saving it is a real change even when the form fields match what loaded.
+  const fundingDirty = (picked?.id ?? null) !== (a.fundingSourceId ?? null);
+  // No source can pay for a named model: only when the company has sources to judge by (BOS-3335). A blank model
+  // is the harness's default (BOS-3586): with no account that can run the harness the agent still saves on the
+  // company's own login, so only a named model is blocked here.
   const noSource = fits.length > 0 && !!form.model.trim() && !picked;
   const run = async (fn: () => Promise<unknown>, done: string) => {
     try {
@@ -680,7 +690,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
     // The model's fitting source is sent, so changing the model re-picks "paid from" on the same rule (BOS-3335).
     // A routine save on an agent stored with none still sets the one the model fits, so "paid from" follows the
     // model without a second step; an agent whose source still fits keeps the one it has.
-    const nextSource = picked?.id ?? (form.fundingSourceId || null);
+    const nextSource = picked?.id ?? (fits.length ? null : form.fundingSourceId || null);
     const body = { name: form.name.trim(), title: form.title.trim() || null, instructions: form.instructions.trim() || null, model: form.model.trim() || null, thinking: form.thinking || null, ...(nextSource !== (a.fundingSourceId ?? null) ? { fundingSourceId: nextSource } : {}), agentKind: form.agentKind, workingHours: form.hours.on ? { days: [...form.hours.days].sort(), start: form.hours.start, end: form.hours.end, timeZone: form.hours.timeZone.trim() } : null };
     if (form.hours.on && !form.hours.days.length) {
       setNote({ ok: false, text: "Choose at least one day for the working hours." });
@@ -737,7 +747,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
           <UnpricedNote kind={picked?.kind} provider={picked?.provider} model={form.model} />
             </div>
             <ThinkingField id={`thinking-${a.id}`} value={form.thinking} onChange={(thinking) => setForm({ ...form, thinking })} />
-            <FundingField id={`funding-${a.id}`} model={form.model} agentKind={form.agentKind} value={form.fundingSourceId} onChange={(fundingSourceId) => { setForm({ ...form, fundingSourceId }); setConfirmPayg(false); }} sources={sources} lists={lists} before={a.fundingSourceId} />
+            <FundingField id={`funding-${a.id}`} model={form.model} agentKind={form.agentKind} value={form.fundingSourceId} onChange={(fundingSourceId) => { setForm({ ...form, fundingSourceId }); setConfirmPayg(false); }} sources={editSources} lists={lists} before={a.fundingSourceId} />
           </div>
           <WorkingHoursField id={`hours-${a.id}`} name={a.name} value={form.hours} onChange={(hours) => setForm({ ...form, hours })} />
           <div className="field">
@@ -754,7 +764,7 @@ function Edit({ a, sources, lists, refresh, onSaved, template, policy }: { a: Ag
               </button>
             )}
           </div>
-          <SaveButton {...sv} busy={busy} disabled={noSource} style={{ alignSelf: "flex-start" }} />
+          <SaveButton {...sv} dirty={sv.dirty || fundingDirty} busy={busy} disabled={noSource} style={{ alignSelf: "flex-start" }} />
         </form>
       )}
       {!retired && <Picture a={a} run={run} />}
@@ -1046,6 +1056,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
   const list = usePoll((signal) => (company ? api<AgentRow[]>(`/api/companies/${company.id}/agents`, { signal }) : Promise.resolve([])), 15_000, `agents-${company?.id ?? "none"}`);
   const templates = usePoll((signal) => api<{ templates: Template[]; ceo?: Omit<Template, "role"> }>("/api/agent-templates", { signal }), 3_600_000, "agent-templates");
   const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 60_000, "sources");
+  const usableSources = usePoll((signal) => (company ? api<FundingSource[]>(`/api/companies/${company.id}/funding-sources`, { signal }) : Promise.resolve([])), 60_000, `usable-sources-${company?.id ?? "none"}`);
   const models = usePoll((signal) => (company ? api<ModelLists>(`/api/companies/${company.id}/models`, { signal }) : Promise.resolve(null)), 300_000, `models-${company?.id ?? "none"}`);
   const reviewPolicy = usePoll((signal) => (company ? api<ReviewPolicy>(`/api/companies/${company.id}/review-policy`, { signal }) : Promise.resolve(null)), 60_000, `agent-reviews-${company?.id ?? "none"}`);
   const [hiring, setHiring] = useState(false);
@@ -1093,6 +1104,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
   const active = rows.filter((a) => !a.retiredAt);
   const retired = rows.filter((a) => a.retiredAt);
   const srcs = sources.data ?? [];
+  const usable = usableSources.data ?? [];
   const row = (a: AgentRow) => {
     const [label, tone] = STATUS[a.status];
     // A subscription shows tokens; otherwise the month's money with its coverage (BOS-3381), so an unpriced model's
@@ -1192,7 +1204,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
               )}
             </div>
             <div className="muted agent-stats">
-              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ?? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
+              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ?? (usable.length > 0 ? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <button type="button" className="linkish" onClick={() => setOpen(a.id)}>Choose one</button></span> : <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>)} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
             </div>
             {a.offUntil && !a.retiredAt && (
               <div className="muted agent-stats" data-testid={`off-until-${a.id}`}>
@@ -1210,7 +1222,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
         {a.role === "ceo" && !a.retiredAt && <CeoNotes agentId={a.id} />}
         {open === a.id && (
           <div id={`agent-panel-${a.id}`}>
-            <Edit a={a} sources={srcs} lists={models.data} refresh={refreshModels} onSaved={() => changed()} template={a.role === "ceo" ? templates.data?.ceo : templates.data?.templates.find((t) => t.id === a.template)} policy={reviewPolicy.data && company ? { rules: reviewPolicy.data, companyId: company.id } : null} />
+            <Edit a={a} sources={usable} currentSource={a.fundingSourceId ? (srcs.find((s) => s.id === a.fundingSourceId) ?? null) : null} lists={models.data} refresh={refreshModels} onSaved={() => changed()} template={a.role === "ceo" ? templates.data?.ceo : templates.data?.templates.find((t) => t.id === a.template)} policy={reviewPolicy.data && company ? { rules: reviewPolicy.data, companyId: company.id } : null} />
           </div>
         )}
       </li>
@@ -1257,7 +1269,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
           companyId={company.id}
           templates={templates.data.templates}
           rolesFirst={rolesFirstOf(company)}
-          sources={srcs}
+          sources={usable}
           lists={models.data}
           refresh={refreshModels}
           onDone={(name) => {

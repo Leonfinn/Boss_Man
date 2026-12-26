@@ -1,6 +1,6 @@
 {
-  "id": "c3e7a0f5-8d4b-4f6e-9a21-7b1d2e8f4a63",
-  "prevId": "b69649d4-f037-492b-83a2-3611fa18545a",
+  "id": "d8c1b2a4-6f3e-4b9a-9c7d-2e5a1f0b3c84",
+  "prevId": "c22f8c98-5054-4849-b790-31642ab2f964",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -190,6 +190,28 @@
           "method": "btree",
           "where": "\"activity\".\"kind\" = 'run_repeat_watch'",
           "concurrently": false
+        },
+        "activity_undelivered_message": {
+          "name": "activity_undelivered_message",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" = 'undelivered_message'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -13984,6 +14006,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "monitor_outside": {
+          "name": "monitor_outside",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "custom_fields": {
           "name": "custom_fields",
           "type": "jsonb",
@@ -14740,6 +14768,18 @@
         "batch_items": {
           "name": "batch_items",
           "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "wait_kind": {
+          "name": "wait_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "wait_outside": {
+          "name": "wait_outside",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }
@@ -16152,6 +16192,93 @@
           ],
           "onUpdate": "no action",
           "onDelete": "cascade"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.funding_readbacks": {
+      "name": "funding_readbacks",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "funding_source_id": {
+          "name": "funding_source_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "day": {
+          "name": "day",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "verdict": {
+          "name": "verdict",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "words": {
+          "name": "words",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "checked_at": {
+          "name": "checked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "funding_readbacks_source_day": {
+          "name": "funding_readbacks_source_day",
+          "columns": [
+            {
+              "expression": "funding_source_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "day",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "funding_readbacks_funding_source_id_funding_sources_id_fk": {
+          "name": "funding_readbacks_funding_source_id_funding_sources_id_fk",
+          "tableFrom": "funding_readbacks",
+          "tableTo": "funding_sources",
+          "columnsFrom": [
+            "funding_source_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},

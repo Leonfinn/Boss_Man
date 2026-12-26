@@ -13,6 +13,7 @@ export const HARNESSES = [
   { value: "antigravity", label: "Antigravity (Google)" },
 ] as const;
 export type Harness = (typeof HARNESSES)[number]["value"];
+
 /** The harnesses that load an agent's skills: Claude Code and OpenCode (BOS-2264). Codex doesn't, so a skill given to a Codex agent does nothing. */
 export const SKILL_HARNESSES: readonly string[] = ["claude", "opencode"];
 export const harnessLoadsSkills = (value: string) => SKILL_HARNESSES.includes(value);
@@ -31,6 +32,48 @@ export const PROVIDER_LABELS: Record<FundingProvider, string> = {
   google: "Google",
 };
 export const providerLabel = (value: string) => PROVIDER_LABELS[value as FundingProvider] ?? value;
+
+/**
+ * The daily readback (BOS-3545, generalising BOS-3392): what outside figure Boss Man compares each provider's use with once a
+ * day. Every provider has a mark, so a new provider fails the typecheck (and `funding-readback.test.ts`) until someone says
+ * whether its provider publishes a figure. A source whose mark has no figure is named on its Funding card as having "no
+ * outside figure to check against", never silently passed.
+ *
+ * - `quota-moved`: the account's own stored quota reading (rounded percentages), so the test is "moved at all" (BOS-3392).
+ * - `daily-usage`: the provider's own usage for a complete UTC day, in tokens and dollars (Ollama's `/api/usage`).
+ * - `total-delta`: the provider's all-time total, read once a day; the day's use is the difference (OpenRouter's key figure).
+ *
+ * `kinds` limits a figure to some kinds of source (a Claude plan has a quota reading, a Claude API key has none).
+ */
+export type ReadbackFigure = "quota-moved" | "daily-usage" | "total-delta";
+export type ReadbackMark = { figure: ReadbackFigure; kinds: readonly string[] | "all"; what: string; otherwise: string } | { figure: null; why: string };
+export const PROVIDER_READBACK: Record<FundingProvider, ReadbackMark> = {
+  anthropic: { figure: "quota-moved", kinds: ["subscription"], what: "the account's own quota reading", otherwise: "Anthropic reports API-key usage only to an organisation admin key" },
+  openai: { figure: null, why: "OpenAI reports usage only to an organisation admin key" },
+  bedrock: { figure: null, why: "Amazon Bedrock reports use in the AWS console, not to the key the runs use" },
+  foundry: { figure: null, why: "Microsoft Foundry reports use in the Azure portal, not to the key the runs use" },
+  gateway: { figure: null, why: "a gateway passes calls on to other providers and publishes no figure of its own" },
+  openrouter: { figure: "total-delta", kinds: "all", what: "OpenRouter's own all-time total, day on day", otherwise: "" },
+  ollama: { figure: "daily-usage", kinds: "all", what: "Ollama's own daily usage (tokens and dollars)", otherwise: "" },
+  synthetic: { figure: "quota-moved", kinds: ["subscription"], what: "the plan's own weekly credit reading", otherwise: "Synthetic publishes a reading only for a monthly plan" },
+  // The runner reads `agy usage` every 10 minutes into the same quota samples, one window per model group (BOS-3379).
+  google: { figure: "quota-moved", kinds: ["subscription"], what: "the plan's own allowance reading in Antigravity", otherwise: "Google can only be added as a subscription" },
+};
+
+/** The words every source with no figure shows on its Funding card (BOS-3545). */
+export const NO_OUTSIDE_FIGURE = "No outside figure to check against";
+
+/** The figure one source is checked against, or why there is none. Unknown providers have none. */
+export function readbackFor(provider: string, kind: string): { figure: ReadbackFigure; what: string } | { figure: null; why: string } {
+  const mark = PROVIDER_READBACK[provider as FundingProvider] as ReadbackMark | undefined;
+  if (!mark) return { figure: null, why: "Boss Man doesn't know this provider's usage figure" };
+  if (mark.figure === null) return mark;
+  if (mark.kinds !== "all" && !mark.kinds.includes(kind)) return { figure: null, why: mark.otherwise };
+  return { figure: mark.figure, what: mark.what };
+}
+
+/** Exact figures (dollars, tokens) agree when they are within this share of the larger one. A first value, stated on the card. */
+export const READBACK_TOLERANCE = 0.15;
 
 /**
  * Which funding providers can run on each harness; a mismatch would launch an agent that can't work.
@@ -459,11 +502,20 @@ export type FundingFit = {
  * then the rest by name. Empty means no source can pay for this model.
  */
 export function fitsFundingSources(harness: string, model: string, sources: readonly FundingFit[], currentId?: string | null): FundingFit[] {
-  if (!model.trim()) return [];
+  const allowed = harnessProviders(harness);
+  // A blank model is the harness's own default: the agent runs on whichever model its harness picks, so any
+  // account that can run the harness can pay for it (BOS-3586). This is why a Default hire is never left unpaid.
+  if (!model.trim()) {
+    const blankFits = sources.filter((s) => allowed.includes(s.provider));
+    const order = (s: FundingFit) => (s.id === currentId ? 0 : s.accountsForModels ? 1 : s.kind === "subscription" ? 2 : 3);
+    return [...blankFits].sort((a, b) => order(a) - order(b) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name));
+  }
   // A model an "ollama-cloud/" prefix names is Ollama Cloud's: only an Ollama account can pay for it, never
   // another source whose list happens to match or a fallback (BOS-3526). The same rule modelFitProblem uses.
   const owner = modelProvider(model);
   const fits = (s: FundingFit) => {
+    // A source whose provider the harness can't run on never pays for it, whatever model it lists (BOS-3586).
+    if (!allowed.includes(s.provider)) return false;
     if (owner) return s.provider === owner && modelFitProblem(harness, s.provider, model) === null;
     const listed = s.models ?? [];
     // A known model list judges it: the model must be on it (Infinite mode is offered on top, BOS-279).
@@ -477,16 +529,42 @@ export function fitsFundingSources(harness: string, model: string, sources: read
 }
 
 /**
+ * Harnesses whose blank model is a fixed default that one provider's plan pays for. OpenCode's default model
+ * follows its own config and logged-in provider rather than a single plan, so a blank-model OpenCode agent is
+ * never linked automatically (BOS-3586 review); its owner picks the account.
+ */
+const AUTO_LINK_DEFAULT_HARNESSES: readonly string[] = ["claude", "codex", "antigravity"];
+
+/**
+ * The subscription that pays for an agent on `harness` (a blank model is its default), in the owner's pick
+ * order, or null when no subscription can run it (BOS-3586). Deliberately narrow: only a subscription is
+ * picked automatically, never a pay-as-you-go account nobody chose (BOS-3335's confirm).
+ */
+export function fittingSubscriptionFor<T extends { id: string; name: string; kind: string; provider: string; fallbackRank?: number | null }>(
+  harness: string,
+  rows: readonly T[],
+  model = "",
+): T | null {
+  if (!model.trim() && !AUTO_LINK_DEFAULT_HARNESSES.includes(harness)) return null;
+  const fits: FundingFit[] = rows
+    .filter((s) => s.kind === "subscription")
+    .map((s) => ({ id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank, accountsForModels: true }));
+  const pick = fitsFundingSources(harness, model, fits, null)[0];
+  return pick ? rows.find((s) => s.id === pick.id) ?? null : null;
+}
+
+/**
  * The line under "Paid from" on a form (BOS-3335): the only source, the changed one, or that none fits.
  * Plain words, no company names; `picked` is the source it would use now, `before` the source already set.
  */
 export function fundingPickLine(fits: readonly FundingFit[], picked: FundingFit | null, before: FundingFit | null, model: string): string {
-  if (!model.trim()) return "";
-  if (!fits.length) return "No funding source can pay for this model. Add one in Settings → Funding, or pick another model.";
+  // A blank model is the harness's default, not "no model": say which account pays for it, or that none can.
+  const forWhat = model.trim() ? "this model" : "this agent's default model";
+  if (!fits.length) return `No funding source can pay for ${forWhat}. Add one in Settings → Funding, or pick another model.`;
   if (!picked) return "";
-  if (before && before.id === picked.id) return fits.length === 1 ? `Paid from: ${picked.name}, the only source for this model.` : `Paid from: ${picked.name}.`;
+  if (before && before.id === picked.id) return fits.length === 1 ? `Paid from: ${picked.name}, the only source for ${forWhat}.` : `Paid from: ${picked.name}.`;
   if (before) return `Paid from changed: ${before.name} → ${picked.name}.`;
-  return fits.length === 1 ? `Paid from: ${picked.name}, the only source for this model.` : `Paid from: ${picked.name}.`;
+  return fits.length === 1 ? `Paid from: ${picked.name}, the only source for ${forWhat}.` : `Paid from: ${picked.name}.`;
 }
 
 /** Whether moving to this source goes from a subscription (a plan) to a pay-as-you-go one (API credit), which the owner must confirm (BOS-3335). */

@@ -282,6 +282,8 @@ describe("check tickets: split out, then report back", () => {
     const check = await c.row(made.id!);
     expect([check.watchingFor, check.watchOutside]).toEqual(["the owner's own panel", "a panel only the owner can open"]);
     expect(check.monitorNote).toBe("Daily re-read of your watch: the owner's own panel");
+    // BOS-4173: the booked re-read carries the reason too, so its wake is not listed as one with no outside line.
+    expect(check.monitorOutside).toBe("a panel only the owner can open");
     expect(check.monitorAt).not.toBeNull();
     expect(check.monitorMax).toBe(WATCH_DAILY_CHECKS);
     // The file shares one database, and later tests count what the watch-end sweep closes.
