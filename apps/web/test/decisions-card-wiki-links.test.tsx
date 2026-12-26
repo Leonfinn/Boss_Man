@@ -207,23 +207,35 @@ describe("the ticket page's open-card box keeps the card's links (BOS-4167)", ()
   it("links [[slug]] and #/wiki/... on the card's first line, without turning the slug's number into a ticket", async () => {
     const waitsOn = [
       { dependencyId: "d1", kind: "decision", id: "c1", title: `The plan is on [[${SLUG}]]; see also #/wiki/${COMPANY}/${ARCH}.`, state: "open", open: true, link: "#/decisions/c1" },
-      { dependencyId: "d2", kind: "decision", id: "c2", title: `The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}).`, state: "open", open: true, link: "#/decisions/c2" },
+      {
+        dependencyId: "d2",
+        kind: "decision",
+        id: "c2",
+        title: `BOS-3455 "Where the 253 GB goes" is done. The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}).`,
+        state: "open",
+        open: true,
+        link: "#/decisions/c2",
+        refs: { "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB goes" } },
+      },
+      { dependencyId: "d3", kind: "decision", id: "c3", title: `The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}).`, state: "open", open: true, link: "#/decisions/c3" },
     ];
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ waitsOn, blocks: [] }), { status: 200 })));
     const { container } = render(<TicketOpenCards ticketId="t4167" companyId={COMPANY} prefix="BOS" />);
     const pages = await screen.findAllByRole("link", { name: SLUG });
     expect(pages.map((a) => a.getAttribute("href"))).toEqual([`#/wiki/${COMPANY}/${SLUG}`]);
-    const titled = screen.getByRole("link", { name: "Where the 253 GB goes" });
-    expect(titled.getAttribute("href")).toBe(`#/wiki/${COMPANY}/${SLUG}`);
+    const titled = screen.getAllByRole("link", { name: "Where the 253 GB goes" });
+    expect(titled.map((a) => a.getAttribute("href"))).toEqual([`#/wiki/${COMPANY}/${SLUG}`, `#/wiki/${COMPANY}/${SLUG}`]);
     expect(screen.getByRole("link", { name: `wiki/${COMPANY}/${ARCH}` }).getAttribute("href")).toBe(`#/wiki/${COMPANY}/${ARCH}`);
-    expect(screen.queryAllByRole("link", { name: /^BOS-\d+$/ })).toEqual([]);
+    // Standalone BOS-3455 links its own ticket, and no ticket link comes from inside the slug.
+    expect(screen.getAllByRole("link", { name: "BOS-3455" }).map((a) => a.getAttribute("href"))).toEqual(["#/tickets/t3455"]);
     expect(container.querySelectorAll("a a")).toHaveLength(0);
   });
 });
 
 describe("a card's page link reads as its title in every plain-text form (BOS-4167)", () => {
   const linkedQuestion = `BOS-3455 "Where the 253 GB goes" is done. The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}).`;
-  const summary = { id: "d-done", companyId: COMPANY, question: linkedQuestion, status: "answered" as const, answer: "Got it", by: "owner" as const, byName: null, companyName: "App Co", note: null, at: "2026-12-11T17:00:00.000Z", askedAt: "2026-12-11T16:30:00.000Z", ticket: null };
+  const now = Date.now();
+  const summary = { id: "d-done", companyId: COMPANY, question: linkedQuestion, status: "answered" as const, answer: "Got it", by: "owner" as const, byName: null, companyName: "App Co", note: null, at: new Date(now - 30 * 60_000).toISOString(), askedAt: new Date(now - 60 * 60_000).toISOString(), ticket: null };
   const noMarkup = (text: string | null | undefined) => {
     expect(text ?? "").not.toContain("](#/wiki/");
     expect(text ?? "").not.toContain(COMPANY);

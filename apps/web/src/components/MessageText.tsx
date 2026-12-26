@@ -51,8 +51,8 @@ export function MessageText({ text, wikiCompanyId, ctx = {}, mark = (w) => w }: 
 /** What a message shows as words (plain text, link text and command text), for the find box: never the markup or an image. */
 export const visibleParts = (text: string) => piecesOf(text).flatMap((p) => linkPieces(p.text, {}).flatMap((x) => (x.kind === "text" || x.kind === "link" ? [x.text] : [])));
 
-/** One line for a thread list's preview: a fenced block reads as its command, never its ``` or language tag. */
-export const previewText = (text: string) => piecesOf(text).map((p) => p.text).join(" ").replace(/\s+/g, " ").trim();
+/** One line for a thread list's preview: a fenced block reads as its command, never its ``` or language tag, and links show their words. */
+export const previewText = (text: string) => linkWords(piecesOf(text).map((p) => p.text).join(" ")).replace(/\s+/g, " ").trim();
 
 /** The same text for a feed preview, keeping its lines: fences become their command, and links show their words, never raw Markdown. */
 export const plainText = (text: string) =>

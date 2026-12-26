@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createPermissionLog, type PermissionLog } from "./permission-log.js";
 import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
+import { CARD_REF_PATTERN, resolveRefs } from "./card-refs.js";
 import type { NotifyInput } from "./notifications.js";
 import { answerWakeTarget } from "./answer-wake-target.js";
 import { heldTicketForAnswer } from "./answer-held-ticket.js";
@@ -25,6 +26,7 @@ import {
   ruleFor,
   rankDecision,
   orderOwnerCards,
+  linkWords,
   ticketRef,
   recommendedVerdict,
   isJudgeable,
@@ -164,45 +166,8 @@ function cardText(d: typeof decisions.$inferSelect): string {
   return [d.question, typeof c.triedFirst === "string" ? c.triedFirst : "", ...(Array.isArray(c.steps) ? c.steps.filter((x): x is string => typeof x === "string") : [])].join("\n");
 }
 
-/**
- * Ticket references (BOS-70) written in each card's text, resolved to tickets in the card's own company only.
- * A reference that matches nothing there is left out, so it stays plain text.
- * BOS-4167: the same whole-word rule as the web linker (links.ts): a number inside a page name or address
- * ("engineering/bos-3455-…", "#/wiki/<company>/bos-3455-…", "BOS-12-3") is part of that path, not a ticket, so the
- * card is never given the wrong ticket for it. A slash-separated list ("BOS-12/BOS-13") is read as both, and the
- * number is capped at 9 digits like the old pattern so a long number elsewhere in a card can never reach the int4
- * ticket-number query.
- */
-export const CARD_REF_PATTERN = /(?<![\w/\-])(?<!\[\[)(?:[A-Za-z][A-Za-z0-9]*-\d{1,9})(?:\/(?:[A-Za-z][A-Za-z0-9]*-\d{1,9}))*(?![\w-]|\/[A-Za-z])/g;
-
-const refsIn = (text: string) => [...text.matchAll(CARD_REF_PATTERN)].flatMap((m) => m[0].split("/").map((r) => r.toUpperCase()));
-
-async function resolveRefs(db: Db, cards: Array<{ id: string; companyId: string; text: string }>) {
-  const wanted = cards.map((c) => ({ ...c, found: [...new Set(refsIn(c.text))] }));
-  const numbers = [...new Set(wanted.flatMap((w) => w.found.map((r) => Number(r.slice(r.lastIndexOf("-") + 1)))))];
-  // lost on restart, harmless because it only lives for this one call
-  const byCompany = new Map<string, Map<string, { ticketId: string; title: string; ref: string }>>();
-  if (numbers.length) {
-    const rows = await db
-      .select({ id: tickets.id, title: tickets.title, number: tickets.number, companyId: tickets.companyId, prefix: companies.ticketPrefix })
-      .from(tickets)
-      .innerJoin(companies, eq(companies.id, tickets.companyId))
-      .where(and(inArray(tickets.number, numbers), inArray(tickets.companyId, [...new Set(cards.map((c) => c.companyId))])));
-    for (const r of rows) {
-      const ref = ticketRef(r.prefix, r.number);
-      if (!ref) continue;
-      const m = byCompany.get(r.companyId) ?? new Map();
-      m.set(ref.toUpperCase(), { ticketId: r.id, title: r.title, ref });
-      byCompany.set(r.companyId, m);
-    }
-  }
-  return new Map(
-    wanted.map((w) => [
-      w.id,
-      Object.fromEntries(w.found.flatMap((r) => { const t = byCompany.get(w.companyId)?.get(r); return t ? [[r, t]] : []; })) as Record<string, { ticketId: string; title: string; ref: string }>,
-    ]),
-  );
-}
+// BOS-4167: kept exported here for the card-ref pattern tests; the resolver is shared with the ticket links route.
+export { CARD_REF_PATTERN };
 
 /** A do-this-next link the raiser asked for but that wasn't stored (BOS-625), and why. */
 export type DroppedOrderLink = { decisionId: string; link: "doAfter" | "doBefore"; reason: "another company" | "not open" | "unknown" };
@@ -3679,7 +3644,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const label = (id: string) => {
         const r = byId.get(id);
         if (!r) return "";
-        return r.question.split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 80);
+        return linkWords(r.question).split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 80);
       };
       const contextOf = (r: (typeof sorted)[number]) => r.context as DecisionContext;
       const linksOf = (c: DecisionContext): { doAfter: OrderLink[]; doBefore: OrderLink[] } =>

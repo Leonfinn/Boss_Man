@@ -7,7 +7,7 @@
 //  - the report card's page opens by its stored, folder-qualified address;
 //  - an agent's [[slug]] page and its #/wiki/... link both open the page;
 //  - a ticket number inside a page address is never a ticket link, while a standalone one still is;
-//  - the line stays one line tall and nothing runs off the card, at every width.
+//  - every link stays visible and nothing runs off the card, at every width.
 //
 // Skipped, not failed, where no browser is installed (CI's web-browser job fails on a skip).
 

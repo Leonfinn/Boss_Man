@@ -6,7 +6,7 @@ import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocke
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
-import { linked } from "../components/MessageText";
+import { linked, plainText } from "../components/MessageText";
 import type { LinkContext } from "../links";
 import { art } from "../brand";
 import { checkDeferredReason, checkDeferredStarts, watchingWords } from "../ticket-wait-line";
@@ -806,7 +806,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           click, a ticket reference opens its ticket); the line stays plain text, never wrapped in the card's own link,
           because a link inside a link is invalid and the button below still opens the card. */}
       {mine && t.ownerQuestion ? (
-        <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>
+        <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, plainText(noteText))}>
           {linked(noteText, companyId, { prefix, tickets })}
         </span>
       ) : mine ? (

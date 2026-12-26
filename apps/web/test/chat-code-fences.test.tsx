@@ -47,6 +47,11 @@ describe("a chat message with fenced commands", () => {
     expect(screen.getByRole("link", { name: "board" }).getAttribute("href")).toBe("#/board");
   });
 
+  it("BOS-4167: a thread preview shows a wiki page by its title, not raw Markdown", () => {
+    const text = "I wrote the report: [Where the 253 GB goes](#/wiki/c1/engineering/bos-3455-where-the-253-gb-goes).";
+    expect(previewText(text)).toBe("I wrote the report: Where the 253 GB goes.");
+  });
+
   it("preview and find text read the command, never the fence lines", () => {
     const preview = previewText(REPLY);
     expect(preview).toContain(SHORT);

@@ -6,7 +6,7 @@ import { contentEdgeProblems } from "./content-edge";
 // ticket page's open-card box. This drives the real app (Vite + Chromium) with live states seeded on both screens:
 //  - Your review: the "is done" report card (page written as [[slug]]) and an agent's question naming a page both
 //    ways ([[slug]] and a written #/wiki/... address), plus the real BOS-3455 reference.
-//  - Ticket page: the open-card box on a ticket waiting on those two decision cards.
+//  - Ticket page: the open-card box on a ticket waiting on those two decision cards, including a standalone BOS-3455.
 // It checks each page link opens the page, no ticket link comes from inside a slug, and the Board card has no link
 // nested inside another link. Screenshots at laptop (1550) and phone (380) widths land in BOSSMAN_SCRATCH.
 // Skipped, not failed, where no browser or Vite is installed (the runner and CI have both).
@@ -23,8 +23,8 @@ const SLUG = "engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes";
 const ARCH = "engineering/architecture/cock-ups-answer-3-dec-2026";
 const now = Date.now();
 
-const reportQuestion = `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}).`;
-const agentQuestion = `The plan is on [[${SLUG}]] and the notes are at #/wiki/${COMPANY}/${ARCH}. Shall I go ahead?`;
+const reportQuestion = `BOS-3455 "Where the 253 GB on the data disk goes" is done. The report: [Where the 253 GB goes](#/wiki/${COMPANY}/${SLUG}). Please read both pages before you answer so the whole plan and the notes are in front of you while you decide, and check the disk figures against the report.`;
+const agentQuestion = `The plan is on [[${SLUG}]] and the notes are at #/wiki/${COMPANY}/${ARCH}. Shall I go ahead? Please read them both and check the figures against the latest report before you answer this card.`;
 
 const boardTicket = (id: string, number: number, title: string, over: Record<string, unknown> = {}) => ({
   id,
@@ -128,7 +128,16 @@ const ticketApi = {
   "/api/tickets/t-page/reviews": [],
   "/api/tickets/t-page/links": {
     waitsOn: [
-      { dependencyId: "d1", kind: "decision", id: "d-done", title: reportQuestion, state: "open", open: true, link: "#/decisions/d-done" },
+      {
+        dependencyId: "d1",
+        kind: "decision",
+        id: "d-done",
+        title: reportQuestion,
+        state: "open",
+        open: true,
+        link: "#/decisions/d-done",
+        refs: { "BOS-3455": { ticketId: "t3455", ref: "BOS-3455", title: "Where the 253 GB on the data disk goes" } },
+      },
       { dependencyId: "d2", kind: "decision", id: "d-agent", title: agentQuestion, state: "open", open: true, link: "#/decisions/d-agent" },
     ],
     blocks: [],
@@ -177,6 +186,17 @@ describe.skipIf(!browser || !server)("BOS-4167 page links on the Board's Your re
       });
       try {
         await page.waitForSelector("a[href^='#/wiki/']", { timeout: 30_000 });
+        // A clamped card's hover tooltip shows the card's words, never raw Markdown or a page address (BOS-4167).
+        const tooltips = (await page.evaluate(() =>
+          [...document.querySelectorAll("article.ticket.mine .note")].map((el) => el.getAttribute("title")),
+        )) as Array<string | null>;
+        expect(tooltips.every((t) => typeof t === "string" && t.length > 0), JSON.stringify(tooltips)).toBe(true);
+        expect(tooltips[0]).toContain("Where the 253 GB");
+        for (const tip of tooltips) {
+          expect(tip).not.toContain("](#/wiki/");
+          expect(tip).not.toContain("[[");
+          expect(tip).not.toContain("]]");
+        }
         // The cards start clamped when their note is long; open them so a screenshot shows the whole note and its links.
         for (const label of ["Show all of BOS-4167", "Show all of BOS-4168"]) {
           const button = page.getByRole("button", { name: label }).first();
@@ -211,7 +231,8 @@ describe.skipIf(!browser || !server)("BOS-4167 page links on the Board's Your re
         const hrefs = got.links.map((l) => l.href);
         expect(hrefs).toContain(`#/wiki/${COMPANY}/${SLUG}`);
         expect(hrefs, JSON.stringify(got.links)).toContain(`#/wiki/${COMPANY}/${ARCH}`);
-        expect(hrefs.filter((h) => h.startsWith("#/tickets/"))).toEqual([]);
+        // A standalone BOS-3455 links its ticket; the "bos-3455" inside the page address never becomes another ticket link.
+        expect(new Set(hrefs.filter((h) => h.startsWith("#/tickets/")))).toEqual(new Set(["#/tickets/t3455"]));
         expect(got.nested).toBe(0);
         for (const l of got.links.filter((x) => x.href.startsWith("#/wiki/"))) expect(l.visible, l.href).toBe(true);
         expect(got.overflow).toBeLessThanOrEqual(1);
