@@ -47,26 +47,28 @@ const CALLBACK_PATH = "/auth/callback";
 /** The client id OpenAI gives Boss Man; it goes into requests and the saved file, so only a plain word is taken. */
 const CLIENT_ID = /^[A-Za-z0-9_-]{3,200}$/;
 
-const Saved = z
-  .object({
-    v: z.literal(1),
-    /** A made-up id for this Boss Man, made once; OpenAI asks for one that stays the same. */
-    hostId: z.string().regex(/^urn:uuid:[0-9a-f-]{36}$/),
-    clientId: z.string().regex(CLIENT_ID).nullable(),
-    subject: z.string().nullable(),
-    email: z.string().nullable(),
-    consentAt: z.number().nullable(),
-    access: z.object({ token: z.string(), expiresAt: z.number() }).nullable(),
-    refresh: z.string().nullable(),
-    earliestRefreshAt: z.number().nullable(),
-    refreshedAt: z.number().nullable(),
-    /** Set before a renewal is sent and cleared with its answer: found set, an earlier renewal's answer was lost. */
-    refreshStartedAt: z.number().nullable(),
-    state: z.enum(CHATGPT_STATES),
-    reason: z.enum(CHATGPT_REASONS).nullable(),
-    ownerSignedOut: z.boolean(),
-  })
-  .strict();
+/**
+ * A field this version doesn't know (the runner went back to an older version) is dropped, so the login still works. It isn't
+ * carried along: it could hold a token that Disconnect wouldn't know to remove, and the next save writes the file without it.
+ */
+const Saved = z.object({
+  v: z.literal(1),
+  /** A made-up id for this Boss Man, made once; OpenAI asks for one that stays the same. */
+  hostId: z.string().regex(/^urn:uuid:[0-9a-f-]{36}$/),
+  clientId: z.string().regex(CLIENT_ID).nullable(),
+  subject: z.string().nullable(),
+  email: z.string().nullable(),
+  consentAt: z.number().nullable(),
+  access: z.object({ token: z.string(), expiresAt: z.number() }).nullable(),
+  refresh: z.string().nullable(),
+  earliestRefreshAt: z.number().nullable(),
+  refreshedAt: z.number().nullable(),
+  /** Set before a renewal is sent and cleared with its answer: found set, an earlier renewal's answer was lost. */
+  refreshStartedAt: z.number().nullable(),
+  state: z.enum(CHATGPT_STATES),
+  reason: z.enum(CHATGPT_REASONS).nullable(),
+  ownerSignedOut: z.boolean(),
+});
 type Saved = z.infer<typeof Saved>;
 
 const blank = (): Saved => ({ v: 1, hostId: `urn:uuid:${randomUUID()}`, clientId: null, subject: null, email: null, state: "signed_out", reason: null, ownerSignedOut: false, ...NO_LOGIN });

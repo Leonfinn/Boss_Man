@@ -281,6 +281,16 @@ describe("where the login is kept", () => {
     expect((await c.finish(openai.approve((await c.start()).url))).state).toBe("signed_in");
   });
 
+  it("a login saved by a newer version still works after going back, and nothing that version added outlives a Disconnect", async () => {
+    await signedIn();
+    writeFileSync(path.join(root, "login.json"), JSON.stringify({ ...(JSON.parse(file()) as object), addedLater: "kept-by-the-newer-version" }));
+    const c = runner();
+    expect(c.reading()).toMatchObject({ state: "signed_in", reason: null });
+    expect(await c.accessToken()).toMatchObject({ ok: true });
+    await c.signOut();
+    expect(inFolder()).not.toContain("kept-by-the-newer-version");
+  });
+
   it("clears away a half-written copy a crash left behind", async () => {
     await signedIn();
     writeFileSync(path.join(root, "login.json.0011.tmp"), file().slice(0, 300));
@@ -497,15 +507,15 @@ describe("Disconnect", () => {
   it("the login is off the disk before OpenAI is even asked, so stopping half-way leaves nothing", async () => {
     const c = await signedIn();
     let release!: () => void;
-    openai.gate = new Promise((r) => (release = r));
-    openai.revokeDown = true;
-    const seen: boolean[] = [];
-    const watch = setInterval(() => openai.revocations().length && seen.push(holdsToken(inFolder())), 1);
-    await c.signOut();
-    clearInterval(watch);
-    release();
-    expect(seen.every((s) => !s)).toBe(true);
+    openai.revokeGate = new Promise((r) => (release = r));
+    let over = false;
+    const out = c.signOut().finally(() => (over = true));
+    // OpenAI has been asked and hasn't answered: this is half-way.
+    await expect.poll(() => openai.revocations().length).toBe(1);
+    expect(over).toBe(false);
     expect(holdsToken(inFolder())).toBe(false);
+    release();
+    expect(await out).toMatchObject({ told: true });
   });
 
   it("works on a full disk by deleting the file, and says so when even that fails", async () => {

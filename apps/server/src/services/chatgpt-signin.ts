@@ -149,8 +149,9 @@ export function chatgptSigninService(
       return rows.map(({ runner: r, name, fenceMode, account }) => {
         const s = r.chatgptSignin;
         const other = hasLogin(s) && r.chatgptFundingSourceId !== null && r.chatgptFundingSourceId !== id ? account : null;
-        // What another account's sign-in says belongs on that account's card.
-        const mine = other === null ? s : null;
+        // What another account's sign-in says belongs on that account's card. One that belongs to no account shows on none: its account
+        // was deleted, or the database was restored from before the sign-in. The runner removes it when it next connects (onConnect).
+        const mine = r.chatgptFundingSourceId === id ? s : null;
         return {
           companyId: r.companyId,
           companyName: name,

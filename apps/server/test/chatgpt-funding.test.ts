@@ -56,7 +56,8 @@ async function setup() {
     const self = {
       id: c.id,
       runnerId,
-      sent,
+      /** What this runner was asked about ChatGPT; other commands are none of this file's business. */
+      asked: () => sent.filter((s) => s.type.startsWith("chatgpt.")),
       events,
       login: path.join(root, "login.json"),
       row,
@@ -188,7 +189,7 @@ describe("signing in with ChatGPT", () => {
       expect(r.statusCode).toBe(400);
       expect(r.json().message).toMatch(/tick the box/);
     }
-    expect(c.app.sent.filter((s) => s.type.startsWith("chatgpt."))).toEqual([]);
+    expect(c.app.asked()).toEqual([]);
     expect(existsSync(c.app.login)).toBe(false);
   });
 
@@ -219,7 +220,7 @@ describe("signing in with ChatGPT", () => {
       expect((await c.req("GET", c.at(id))).json()).toEqual({ runners: [] });
       expect((await c.start(id)).statusCode).toBe(400);
     }
-    expect(c.app.sent).toEqual([]);
+    expect(c.app.asked()).toEqual([]);
   });
 });
 
@@ -247,11 +248,11 @@ describe("a runner that can't keep a sign-in safe, or can't sign in", () => {
     const c = (ctx = await setup());
     const id = await c.account();
     const refused = async (why: keyof typeof CHATGPT_BLOCKED_WORDS) => {
-      const before = c.app.sent.length;
+      const before = c.app.asked().length;
       const r = await c.start(id);
       expect([r.statusCode, r.json().message]).toEqual([409, CHATGPT_BLOCKED_WORDS[why]]);
       expect((await c.card(id)).blocked).toBe(why);
-      expect(c.app.sent).toHaveLength(before);
+      expect(c.app.asked()).toHaveLength(before);
     };
     await c.db.update(runners).set({ sandbox: { landlockAbi: 0, errno: "ENOSYS", level: "unavailable", missing: [], userns: false, probe: null } }).where(eq(runners.id, c.app.runnerId));
     await refused("no_fence");
@@ -391,6 +392,20 @@ describe("deleting the account", () => {
     await vi.waitFor(() => expect(c.openai.liveLogins()).toEqual([]), { timeout: 20_000, interval: 50 });
     await vi.waitFor(async () => expect((await c.app.row()).chatgptSignin).toMatchObject({ state: "signed_out" }), { timeout: 20_000, interval: 50 });
     expect(await c.app.cards()).toEqual([]);
+
+    // A database restored from before the first sign-in knows neither the sign-in nor its account; the runner still holds the login.
+    const third = await c.account("Third");
+    await c.signIn(third);
+    c.app.away();
+    await c.db.update(runners).set({ chatgptSignin: null, chatgptFundingSourceId: null }).where(eq(runners.id, c.app.runnerId));
+    await c.app.boot();
+    await c.app.settled();
+    expect((await c.app.row()).chatgptSignin).toMatchObject({ state: "signed_in" });
+    // No card claims it, and the next connection ends it.
+    expect(await c.card(third)).toMatchObject({ state: "signed_out", email: null });
+    await c.app.boot();
+    await vi.waitFor(() => expect(c.openai.liveLogins()).toEqual([]), { timeout: 20_000, interval: 50 });
+    await vi.waitFor(async () => expect((await c.app.row()).chatgptSignin).toMatchObject({ state: "signed_out" }), { timeout: 20_000, interval: 50 });
 
     const second = await c.account("Second");
     await c.signIn(second);

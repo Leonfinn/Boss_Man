@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, SECOND_OPINION_PRESETS } from "@boss-man/shared";
+import { CHAT_OUTSIDE_FENCE, CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, SECOND_OPINION_PRESETS } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
@@ -23,7 +23,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
     : !sb
       ? "This host hasn't reported its fence level yet. It reports each time the runner starts."
       : sb.level === "unavailable"
-        ? `This host can't fence agents (its kernel doesn't offer Landlock, or the container blocks it). ${held ? "Agent work is held until the host can fence, or you choose Off. Chat with the CEO still works." : "Agents run unfenced, as you chose."}`
+        ? `This host can't fence agents (its kernel doesn't offer Landlock, or the container blocks it). ${held ? `Agent work is held until the host can fence, or you choose Off. ${CHAT_OUTSIDE_FENCE}` : "Agents run unfenced, as you chose."}`
         : `This host fences agents ${sb.level === "full" ? "fully" : "partly"}${sb.missing.length ? ` (not covered: ${sb.missing.join(", ")})` : ""}.${sb.probe === false ? " Its self-test did not see a write outside the agent's folders refused." : ""} Last checked ${status.data?.sandboxCheckedAt ? when(status.data.sandboxCheckedAt) : "never"}.`;
   // What the fence means for runs reading each other (BOS-555): said plainly, so Off never looks safe.
   const isolationLine =

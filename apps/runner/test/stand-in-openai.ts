@@ -38,6 +38,8 @@ export async function standInOpenAi(o: { now?: () => number } = {}) {
     earliestRefreshIn: 3000 as number | null,
     /** Held until released, so a test can look while a renewal is under way. */
     gate: null as Promise<void> | null,
+    /** The same, for the request that ends a login. */
+    revokeGate: null as Promise<void> | null,
     requests,
     /** Every token, code and PKCE secret there ever was: none may turn up anywhere but in the login file. */
     secrets,
@@ -103,6 +105,7 @@ export async function standInOpenAi(o: { now?: () => number } = {}) {
     const refuse = (code: string, status = 400) => send(status, { error: { code, message: `refused ${form.refresh_token ?? form.code ?? ""}` } });
     if (path === "/jwks") return server.jwksDown ? send(503, null) : send(200, { keys: [{ ...pair.publicKey.export({ format: "jwk" }), kid, alg: "RS256", use: "sig" }] });
     if (path === "/revoke") {
+      if (server.revokeGate) await server.revokeGate;
       if (server.revokeDown) return send(503, null);
       live.delete(form.token!);
       return send(200, null);

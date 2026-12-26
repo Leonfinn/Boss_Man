@@ -1102,7 +1102,16 @@ export class SessionManager {
     if (moved.length) this.opts.emit({ type: "runner.log", level: "info", message: `Moved ${moved.length} leftover file(s) of ticket ${ticketId} from /tmp into its kept scratch.` });
   }
 
-  /** BOS-4885: runs started outside the fence, with file and shell tools; ended ones are dropped when it is read. */
+  /** Whether this runner can fence an agent at all. */
+  private canFence(): boolean {
+    return (this.opts.fence?.level ?? "unavailable") !== "unavailable";
+  }
+  /** Whether this run will really work inside the fence: it was asked for, and this runner can do it. */
+  private willFence(cmd: StartCommand): boolean {
+    return !!cmd.fence && this.canFence();
+  }
+
+  /** BOS-4885: every run started outside the fence, whatever tools it was given; ended ones are dropped when it is read. */
   private readonly unfencedRuns = new Set<string>();
   /** An agent is working outside the fence right now, where it could read anything the runner keeps. */
   unfencedRunLive(): boolean {
@@ -1829,14 +1838,16 @@ export class SessionManager {
 
     // Fail closed (BOS-373, DR-047): a run asked to be fenced never starts unfenced on its own. Unfenced, it runs as the
     // runner's own user and can read the runner's key and the git login of a daemon fetch. Only the owner's choice (fence
-    // Off, so no fence is asked for) runs agents unfenced. Board-tools-only runs (owner chat) have no file or shell tools.
-    if (cmd.fence && !cmd.boardToolsOnly && (this.opts.fence?.level ?? "unavailable") === "unavailable") {
+    // Off, so no fence is asked for) runs agents unfenced. A run limited to Boss Man's own tools (owner chat) may start
+    // unfenced on a runner that can't fence, so the owner can still talk to the CEO there.
+    if (cmd.fence && !cmd.boardToolsOnly && !this.canFence()) {
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: FENCE_UNAVAILABLE_ERROR });
       return;
     }
     // BOS-4885: an agent outside the fence could read the owner's ChatGPT login, so it goes first, and no new one is saved
-    // while this run lives. When it can't be removed, the run doesn't start.
-    if (!cmd.fence && !cmd.boardToolsOnly) {
+    // while this run lives. When it can't be removed, the run doesn't start. A run limited to Boss Man's own tools counts too:
+    // Codex, OpenCode and Google agents keep a way to read files, and Claude Code still runs the hooks a project's settings name.
+    if (!this.willFence(cmd)) {
       this.unfencedRuns.add(runId);
       try {
         await this.opts.chatgpt?.removeForUnfenced();
@@ -1946,8 +1957,7 @@ export class SessionManager {
         return;
       }
       // A fenced run links it in the agent's own home instead (fenceRun).
-      const fencing = cmd.fence && (this.opts.fence?.level ?? "unavailable") !== "unavailable";
-      if (cmd.agentKind === "claude" && isClone(cmd.cwd) && !fencing) {
+      if (cmd.agentKind === "claude" && isClone(cmd.cwd) && !this.willFence(cmd)) {
         const configDir = env.CLAUDE_CONFIG_DIR ?? path.join(env.HOME ?? "", ".claude");
         try {
           linkSharedMemory(configDir, cmd.cwd, this.opts.workspaces.repoDir(spec.projectId));
@@ -2047,7 +2057,7 @@ export class SessionManager {
       let outer: FenceRules | null = null;
       if (cmd.fence) {
         fenced = false;
-        if ((this.opts.fence?.level ?? "unavailable") === "unavailable") {
+        if (!this.willFence(cmd)) {
           emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
         } else {
           const set = this.fenceRun(cmd, env, bin, launch.args, skillsDir, agyGrant);

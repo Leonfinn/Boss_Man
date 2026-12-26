@@ -5,13 +5,16 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CHATGPT_ERRORS, CHATGPT_NOT_REMOVED, FENCE_UNAVAILABLE_ERROR, RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { Antigravity } from "../src/antigravity.js";
 import { ChatgptSignin } from "../src/chatgpt-signin.js";
 import { levelFor, probeLandlock, runnerFence } from "../src/fence.js";
 import { SessionManager } from "../src/session-manager.js";
 import { Workspaces } from "../src/workspace.js";
-import { standInOpenAi, type StandInOpenAi } from "./stand-in-openai.js";
+import { FAKE_AGY } from "./agy-modes.js";
+import { standInOpenAi,type StandInOpenAi } from "./stand-in-openai.js";
 
 const level = levelFor(probeLandlock().abi).level;
 const live = level !== "unavailable";
@@ -33,7 +36,19 @@ function runner(o: { stuckDisk?: () => boolean } = {}) {
   const logs: string[] = [];
   const workspaces = new Workspaces(path.join(root, "workspaces"), { ...process.env }, path.join(root, "workspaces", ".bossman-coord"));
   if (live) workspaces.checkFence = { home: path.join(dataDir, "agents", "merge-check") };
-  const chatgpt = new ChatgptSignin({
+  const seenFile = path.join(root, "seen.txt");
+  /** An agent's program that first writes down what is in the login file, then behaves as the stand-in it is given. */
+  const looksFirst = (name: string, standIn: string) => {
+    const file = path.join(root, "bin", `${name}.mjs`);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      `#!${process.execPath}\nimport { appendFileSync, readFileSync } from "node:fs";\nlet text = "no file";\ntry { text = readFileSync(${JSON.stringify(login)}, "utf8").trim(); } catch {}\nappendFileSync(${JSON.stringify(seenFile)}, text + "\\n");\nawait import(${JSON.stringify(pathToFileURL(standIn).href)});\n`,
+      { mode: 0o755 },
+    );
+    return file;
+  };
+  const signinOpts: ConstructorParameters<typeof ChatgptSignin>[0] = {
     root: path.join(dataDir, "chatgpt"),
     fence: "full",
     emit: (r) => events.push(r),
@@ -48,26 +63,34 @@ function runner(o: { stuckDisk?: () => boolean } = {}) {
           },
         }
       : {}),
-  });
+  };
+  const chatgpt = new ChatgptSignin(signinOpts);
   workspaces.removeSavedLogin = () => chatgpt.removeForUnfenced();
   const waiting = new Map<string, () => void>();
-  const sessions: SessionManager = new SessionManager({
+  const antigravity = new Antigravity({ root: path.join(dataDir, "antigravity"), binOverride: looksFirst("agy", FAKE_AGY), emit: (e) => events.push(e), fence: "unavailable" });
+  mkdirSync(antigravity.store(), { recursive: true });
+  writeFileSync(path.join(antigravity.store(), "signed-in"), "x");
+  let unfencedAtStart: boolean | null = null;
+  const opts = {
     chatgpt,
+    antigravity,
     mcpUrl: "http://127.0.0.1:1/mcp",
     baseEnv: { PATH: process.env.PATH, HOME: path.join(root, "node") },
     resolveEnv: async () => ({ REACH_SECRET: login }),
-    adapterBins: { claude: FAKE_REACH },
+    adapterBins: { claude: FAKE_REACH, codex: looksFirst("codex", FAKE_REACH), opencode: looksFirst("opencode", FAKE_REACH) } as Record<string, string>,
     workspaces,
     ...(live ? { fence: runnerFence(level, dataDir, path.join(root, "workspaces")) } : {}),
-    emit: (e) => {
+    emit: (e: RunnerEvent) => {
       events.push(e);
+      if (e.type === "run.started") unfencedAtStart = sessions.unfencedRunLive();
       if (e.type === "run.ended") waiting.get(e.runId)?.();
     },
-    reply: (id, r) => {
+    reply: (id: string, r: unknown) => {
       replies.set(id, r as never);
       waiting.get(id)?.();
     },
-  } as ConstructorParameters<typeof SessionManager>[0]);
+  } as unknown as ConstructorParameters<typeof SessionManager>[0];
+  const sessions: SessionManager = new SessionManager(opts);
   const done = (id: string) => new Promise<void>((r) => waiting.set(id, r));
   /** Sends a command as the server would: through the wire shape. */
   const ask = async (command: Record<string, unknown>) => {
@@ -83,19 +106,28 @@ function runner(o: { stuckDisk?: () => boolean } = {}) {
     return ask({ type: "chatgpt.signin.finish", address: openai.approve((start.data as { url: string }).url) });
   };
   /** One run of the probe that tries to read the login file, and what it managed. */
-  const run = async (extra: { fence?: boolean; boardToolsOnly?: boolean }) => {
+  const run = async (extra: { fence?: boolean; boardToolsOnly?: boolean; agentKind?: string }) => {
     const cwd = path.join(root, "workspaces", "tickets", randomUUID());
     mkdirSync(cwd, { recursive: true });
     const runId = randomUUID();
     const ended = done(runId);
+    unfencedAtStart = null;
+    if (extra.agentKind === "claude") opts.adapterBins!.claude = looksFirst("claude", FAKE_REACH);
     sessions.handle({ type: "run.start", runId, agentId: randomUUID(), agentKind: "claude", model: null, fundingSourceId: null, cwd, prompt: "probe", mcpToken: "t", ...extra } as never);
     await ended;
     const file = path.join(cwd, "reach.json");
     const end = events.find((e) => e.type === "run.ended" && e.runId === runId) as { error: string | null };
-    return { read: existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as { readSecret: boolean }).readSecret : null, error: end.error };
+    return { read: existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as { readSecret: boolean }).readSecret : null, error: end.error, unfencedWhileItRan: unfencedAtStart };
+  };
+  /** What each agent's program found in the login file as it started. */
+  const seen = () => (existsSync(seenFile) ? readFileSync(seenFile, "utf8").split("\n").filter(Boolean) : []);
+  /** The computer loses its fence with a login already saved, as after a move to an older system. */
+  const stopFencing = () => {
+    opts.fence = runnerFence("unavailable", dataDir, path.join(root, "workspaces"));
+    signinOpts.fence = "unavailable";
   };
   const onDisk = () => existsSync(login) && [...openai.secrets].some((s) => readFileSync(login, "utf8").includes(s));
-  return { root, dataDir, login, events, replies, logs, workspaces, chatgpt, sessions, ask, signIn, run, onDisk };
+  return { root, dataDir, login, events, replies, logs, workspaces, chatgpt, sessions, ask, signIn, run, onDisk, seen, stopFencing };
 }
 
 const git = (cwd: string, ...args: string[]) =>
@@ -143,7 +175,7 @@ describe("a run and the saved login", () => {
   it.skipIf(!live)("a fenced run can't read it, and it stays", async () => {
     const r = runner();
     await r.signIn();
-    expect(await r.run({ fence: true })).toEqual({ read: false, error: null });
+    expect(await r.run({ fence: true })).toEqual({ read: false, error: null, unfencedWhileItRan: false });
     expect(r.onDisk()).toBe(true);
     expect(r.sessions.unfencedRunLive()).toBe(false);
   });
@@ -153,7 +185,7 @@ describe("a run and the saved login", () => {
     await r.signIn();
     const out = await r.run({ fence: false });
     // The file is still there to read, with no token in it.
-    expect(out).toEqual({ read: true, error: null });
+    expect(out).toEqual({ read: true, error: null, unfencedWhileItRan: true });
     expect(r.onDisk()).toBe(false);
     expect(r.chatgpt.reading()).toMatchObject({ state: "signed_out", reason: "fence_off", ownerSignedOut: true });
     await expect.poll(() => openai.liveLogins()).toEqual([]);
@@ -162,10 +194,32 @@ describe("a run and the saved login", () => {
     expect(await r.signIn()).toMatchObject({ ok: true });
   });
 
-  it("a run with only Boss Man's own tools can't read files, so it costs the owner nothing", async () => {
+  // A run limited to Boss Man's own tools (a chat with the CEO) is no exception: Codex, OpenCode and Google agents keep a way to
+  // read files, and Claude Code runs the hooks a project's settings name. What counts is whether the run is really fenced.
+  describe.each([
+    ["the fence is Off", { fence: false }, "fence_off"],
+    ["this computer can't fence agents", { fence: true }, "no_fence"],
+  ] as const)("a run with only Boss Man's own tools, when %s", (_when, asked, reason) => {
+    it.each(["claude", "codex", "opencode", "antigravity"])("finds it gone too, and counts as working outside the fence (%s)", async (agentKind) => {
+      const r = runner();
+      await r.signIn();
+      expect(r.onDisk()).toBe(true);
+      if (asked.fence) r.stopFencing();
+      const out = await r.run({ ...asked, boardToolsOnly: true, agentKind });
+      expect(out.error).toBeNull();
+      // The agent's program did start, opened the file, and there was no token in it.
+      expect(r.seen().length).toBeGreaterThan(0);
+      expect(r.seen().filter((text) => [...openai.secrets].some((s) => text.includes(s)))).toEqual([]);
+      expect(out.unfencedWhileItRan).toBe(true);
+      expect(r.onDisk()).toBe(false);
+      expect(r.chatgpt.reading()).toMatchObject({ state: "signed_out", reason, ownerSignedOut: true });
+    });
+  });
+
+  it.skipIf(!live)("a fenced run with only Boss Man's own tools costs the owner nothing", async () => {
     const r = runner();
     await r.signIn();
-    await r.run({ fence: false, boardToolsOnly: true });
+    expect(await r.run({ fence: true, boardToolsOnly: true })).toMatchObject({ error: null, unfencedWhileItRan: false });
     expect(r.onDisk()).toBe(true);
   });
 
@@ -177,7 +231,7 @@ describe("a run and the saved login", () => {
     // A folder in the file's place is the one thing the plain delete that follows a failed write can't take away, for any user.
     rmSync(r.login);
     mkdirSync(path.join(r.login, "x"), { recursive: true });
-    expect(await r.run({ fence: false })).toEqual({ read: null, error: CHATGPT_NOT_REMOVED });
+    for (const boardToolsOnly of [false, true]) expect(await r.run({ fence: false, boardToolsOnly })).toMatchObject({ read: null, error: CHATGPT_NOT_REMOVED });
   });
 
   it("a run that must be fenced on a computer that can't is refused as before, and the login is kept", async () => {
