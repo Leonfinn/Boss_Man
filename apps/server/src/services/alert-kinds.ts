@@ -171,6 +171,10 @@ export const ALERT_KINDS = {
   github_calls_table_size: {
     topRung: "ceo",
   },
+  // github-account-watch.ts (BOS-4316): GitHub's public page for the CI account answered 404 or sent the reader away.
+  github_account_hidden: {
+    topRung: "ceo",
+  },
   // branch-clashes.ts (BOS-4470): branch_clashes passed its 10 MB ceiling after the daily 90-day prune.
   branch_clashes_table_size: {
     topRung: "ceo",

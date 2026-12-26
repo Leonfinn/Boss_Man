@@ -52,7 +52,8 @@ const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
   { file: "services/github-calls.ts", kind: "github_calls_refused", why: "more than 5 GitHub calls refused in one hour (BOS-4245)" },
   { file: "services/github-calls.ts", kind: "github_calls_table_size", why: "github_call_counts over its 20 MB ceiling after daily prune (BOS-4245)" },
   { file: "services/housekeeping.ts", kind: "runner_events_table_size", why: "runner_events over its 8 GB ceiling after daily age/size prune (BOS-4755)" },
-  { file: "services/github-rate-limit.ts", kind: "github_rate_limited", why: "GitHub answered a call with a rate-limit refusal (BOS-4319)" },
+  { file: "services/github-account-watch.ts", kind: "github_account_hidden", why: "GitHub's public page for the CI account gone (404) or redirected (BOS-4316)" },
+  { file: "services/github-rate-limit.ts", kind: "github_rate_limited",why: "GitHub answered a call with a rate-limit refusal (BOS-4319)" },
   { file: "services/merge-status.ts", kind: "ci_branch_sweep", why: "CI branch sweep saw > 25 live branches or > 5 consecutive delete failures (BOS-4308)" },
 ];
 
