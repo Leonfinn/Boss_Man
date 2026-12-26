@@ -111,4 +111,4 @@ To check your own machine, look at **Settings → Permissions → Agent fence** 
 
 ## What the locks don't cover
 
-The locks limit where an agent can go. They don't judge what it does there. An agent with a git token can still push to that repository, and an agent with an API key can still spend on it. Those are covered by reviews, permission cards and spending limits. See [Permissions: who is asked first](/guides/permissions), [Reviews and the merge queue](/guides/reviews-and-merge-queue) and [What agents cost](/guides/what-agents-cost). For a wider look at the risks, see [What can go wrong with AI agent teams](/what-can-go-wrong).
+The locks limit where an agent can go. They don't judge what it does there. An agent with an API key can still spend on it, an agent can still ask to publish something, and its work can still be wrong. Those are covered by spending limits, permission cards and reviews. See [Permissions: who is asked first](/guides/permissions), [Reviews and the merge queue](/guides/reviews-and-merge-queue) and [What agents cost](/guides/what-agents-cost). For a wider look at the risks, see [What can go wrong with AI agent teams](/what-can-go-wrong).
