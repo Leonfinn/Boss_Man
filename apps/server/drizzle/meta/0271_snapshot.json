@@ -1,5 +1,5 @@
 {
-  "id": "a9dbebaf-f7b9-4aa5-9497-576e78a88228",
+  "id": "37a1b8a9-9c62-47bc-87f2-9282a92d788b",
   "prevId": "f69c9bae-131a-47d9-a1ae-34ff8ebc29c9",
   "version": "7",
   "dialect": "postgresql",
@@ -3215,6 +3215,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "recommended_why": {
+          "name": "recommended_why",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "raised_by_agent_id": {
           "name": "raised_by_agent_id",
           "type": "uuid",
@@ -5003,12 +5009,6 @@
         },
         "released_at": {
           "name": "released_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "status_set_at": {
-          "name": "status_set_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false

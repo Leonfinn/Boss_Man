@@ -62,6 +62,7 @@ import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
+import { recordUndeliveredMessage, undeliveredPromptLines, UNDELIVERED_MESSAGE_KIND } from "./undelivered-messages.js";
 import { FEEDBACK_NOTE_REASON, mergeFeedbackNoteWakeText } from "./feedback-wake.js";
 export { WAKE_CLASS, wakeClass, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 
@@ -294,10 +295,16 @@ export type WakeInput = {
   replyLane?: boolean;
   /** BOS-3703: a "decision" wake for the CEO that can wait in the CEO's batch (a lesson card). Other reasons are placed by wake-classes.ts. Not stored. */
   batch?: boolean;
+  /** BOS-4289: the plain message text stored if the chain guard drops this wake (avoids storing a wrapper note). Not stored on the wake. */
+  undeliveredText?: string | null;
   /** BOS-4261: the CEO fallback wording for a merged feedback-note wake (no Support agent). Not stored. */
   feedbackForCeo?: boolean;
   /** BOS-4261: the company's Support agent is paused, for the CEO fallback wording. Not stored. */
   feedbackPausedSupport?: boolean;
+  /** BOS-4173: for a schedule_check / monitor wake, whether it was "time-only" ("check due") or "event" ("event arrived"). */
+  waitKind?: "time-only" | "event" | null;
+  /** BOS-4173: for a time-only schedule_check wake, the one-line `outside` reason given when booked. */
+  waitOutside?: string | null;
 };
 
 /**
@@ -305,7 +312,7 @@ export type WakeInput = {
  * needs the wake to have happened must check for "dropped" (only agent-started wakes are ever
  * dropped, plus the loop limits for those); "merged" means it joined a wake already waiting.
  */
-export type WakeResult = typeof wakes.$inferSelect & { outcome: WakeOutcome };
+export type WakeResult = typeof wakes.$inferSelect & { outcome: WakeOutcome; undeliveredKept?: boolean };
 const outcomeOf = (row: typeof wakes.$inferSelect, merged = false): WakeResult => ({ ...row, outcome: row.status === "dropped" ? "dropped" : row.status === "steered" ? "steered" : merged ? "merged" : row.status === "deferred" ? "deferred" : "queued" });
 /** What a wake steered into a run says until that run ends and the wake is settled (BOS-4583). */
 const steeredInto = (runId: string) => `delivered into run ${runId}`;
@@ -924,7 +931,7 @@ export function schedulerService(
     const paused = new Set((await db.select({ id: companies.id }).from(companies).where(eq(companies.paused, true))).map((c) => c.id));
     for (const x of due) {
       if (paused.has(x.companyId)) continue;
-      const claimed = await db.update(tickets).set({ monitorAt: null, monitorRestartAt: null }).where(and(eq(tickets.id, x.id), eq(tickets.monitorAt, x.monitorAt!))).returning({ id: tickets.id });
+      const claimed = await db.update(tickets).set({ monitorAt: null, monitorRestartAt: null, monitorOutside: null }).where(and(eq(tickets.id, x.id), eq(tickets.monitorAt, x.monitorAt!))).returning({ id: tickets.id });
       if (!claimed.length) continue;
       const log = (summary: string) => record(db, { companyId: x.companyId, agentId: x.assigneeAgentId, ticketId: x.id, kind: "monitor", summary, at: now() });
       // DR-080: a watch's daily re-read fires in Watching too.
@@ -952,17 +959,17 @@ export function schedulerService(
       }
       const n = x.monitorAttempts + 1;
       await db.update(tickets).set({ monitorAttempts: n }).where(eq(tickets.id, x.id));
-      const w = await self.notify(x.assigneeAgentId, { ticketId: x.id, reason: "check due", note: `Check due (${n} of ${x.monitorMax}): ${x.monitorNote}. Re-check it now. If you still need to wait, call schedule_check again; otherwise carry on or finish.${x.monitorRestartAt ? ` The runner restarted at ${x.monitorRestartAt.toISOString()}; any background check you started is gone. Check its log and rerun only what you need.` : ""}` });
+      const w = await self.notify(x.assigneeAgentId, { ticketId: x.id, reason: "check due", waitKind: "time-only", waitOutside: x.monitorOutside ?? null, note: `Check due (${n} of ${x.monitorMax}): ${x.monitorNote}. Re-check it now. If you still need to wait, call schedule_check again; otherwise carry on or finish.${x.monitorRestartAt ? ` The runner restarted at ${x.monitorRestartAt.toISOString()}; any background check you started is gone. Check its log and rerun only what you need.` : ""}` });
       if (w.status === "dropped") {
         // Retry next tick.
-        await db.update(tickets).set({ monitorAt: x.monitorAt, monitorAttempts: x.monitorAttempts, monitorRestartAt: x.monitorRestartAt }).where(eq(tickets.id, x.id));
+        await db.update(tickets).set({ monitorAt: x.monitorAt, monitorAttempts: x.monitorAttempts, monitorRestartAt: x.monitorRestartAt, monitorOutside: x.monitorOutside }).where(eq(tickets.id, x.id));
         continue;
       }
       await log(`Check ${n} of ${x.monitorMax} fired: ${x.monitorNote}`);
       // BOS-3049: a watch's daily re-read books the next day itself while the watch is open and the count isn't used up.
       // Only if nothing re-booked meanwhile (monitorAt still null).
       if (x.monitorNote?.startsWith(DAILY_WATCH_NOTE) && x.watchingFor && x.watchOutside && n < x.monitorMax) {
-        await db.update(tickets).set({ monitorAt: new Date(now().getTime() + 24 * 60 * 60 * 1000) }).where(and(eq(tickets.id, x.id), isNull(tickets.monitorAt)));
+        await db.update(tickets).set({ monitorAt: new Date(now().getTime() + 24 * 60 * 60 * 1000), monitorOutside: x.watchOutside }).where(and(eq(tickets.id, x.id), isNull(tickets.monitorAt)));
       }
     }
   }
@@ -1106,6 +1113,9 @@ export function schedulerService(
     const settledView = await settledCardView(db, w);
     if (settledView.lines.length) lines.push("", ...settledView.lines);
     if (settledView.note) lines.push("", settledView.note);
+    // BOS-4289: nudges refused by the hourly cap or wakes dropped by the chain guard ride on the recipient's next run.
+    const undelivered = await undeliveredPromptLines(db, { companyId: agent.companyId, agentId: agent.id, since: agent.briefSeenAt, now: briefAt });
+    if (undelivered.length) lines.push("", ...undelivered);
     lines.push(
       "",
       "Look things up before saying you can't: tickets finds and reads any ticket in your company (what it produced, and files from its branch), and wiki reads the company's pages. If you can resolve something with your tools, do it rather than leaving a follow-up note.",
@@ -1284,7 +1294,7 @@ export function schedulerService(
     if (!t) return null;
     // BOS-4177 / BOS-3884: a stale system wake queued before (or while) the ticket was held before review by a same-files
     // overlap hold (in Review with reviewHeldAt, or still in Blocked before migration) must not launch a "still held" run.
-    // BOS-3682: no card re-check wake is booked any more (a card left in a re-check returns to the owner at its deadline), so none is kept.
+    // BOS-3682: no card re-check wake is booked any more, so none is kept.
     if ((t.state === "blocked" || (t.state === "review" && !!t.reviewHeldAt)) && t.assignee === w.agentId && HELD_BEFORE_REVIEW_DROP_REASONS.has(w.reason) && (await isHeldBeforeReview(db, w.ticketId))) {
       return "the ticket is held before review behind another ticket's merge, so there was nothing to do";
     }
@@ -1959,7 +1969,7 @@ export function schedulerService(
       const held = hold && hold.until > due ? hold : null;
       const [row] = await db
         .insert(wakes)
-        .values({ ...base, reason: CEO_BATCH_REASON, ticketId: null, note: renderBatch([item], minutes), batchItems: [item], status: "deferred", statusReason: held?.why ?? CEO_BATCH_WAIT_WHY, notBefore: held?.until ?? due })
+        .values({ ...base, reason: CEO_BATCH_REASON, ticketId: null, waitKind: null, waitOutside: null, note: renderBatch([item], minutes), batchItems: [item], status: "deferred", statusReason: held?.why ?? CEO_BATCH_WAIT_WHY, notBefore: held?.until ?? due })
         .returning();
       return outcomeOf(row!);
     },
@@ -1999,6 +2009,8 @@ export function schedulerService(
         causedByAgentId,
         deployId: input.deployId ?? null,
         resumeRunId: input.resumeRunId ?? null,
+        waitKind: input.waitKind ?? null,
+        waitOutside: input.waitOutside ?? null,
       };
 
       // Someone waiting on this wake is never dropped for looking like a loop (DR-002): the loop
@@ -2016,9 +2028,50 @@ export function schedulerService(
             rewake: { agentId: agent.id, ticketId: base.ticketId, reason: input.reason },
           });
         if (!keep) {
-          const [row] = await db.insert(wakes).values({ ...base, status: "dropped", statusReason: `chain of ${depth} wake-ups exceeds ${limits.maxDepth}` }).returning();
+          const statusReason = `chain of ${depth} wake-ups exceeds ${limits.maxDepth}`;
+          const [row] = await db.insert(wakes).values({ ...base, status: "dropped", statusReason }).returning();
+          // BOS-4289: keep the dropped wake's text for the recipient's next run and brief, without queuing a new wake (no loop).
+          const [sender] = causedByAgentId
+            ? await db.select({ name: agents.name, companyId: agents.companyId }).from(agents).where(eq(agents.id, causedByAgentId))
+            : [];
+          // Never store or show another company's agent as a colleague: label the sender by company name only.
+          const crossCompany = !!sender && sender.companyId !== agent.companyId;
+          let fromCompanyName: string | null = null;
+          if (crossCompany && sender) {
+            const [senderCompany] = await db.select({ name: companies.name }).from(companies).where(eq(companies.id, sender.companyId));
+            fromCompanyName = senderCompany?.name ?? "another company";
+          }
+          const kept = await recordUndeliveredMessage(db, {
+            companyId: agent.companyId,
+            toAgentId: agent.id,
+            toName: agent.name,
+            fromAgentId: crossCompany ? null : causedByAgentId,
+            fromName: crossCompany ? null : (sender?.name ?? null),
+            fromCompanyName,
+            ticketId: base.ticketId,
+            dropKind: "chain_guard",
+            dropReason: statusReason,
+            reason: input.reason,
+            text: input.undeliveredText ?? input.note ?? "",
+            wakeId: row?.id,
+            at: now(),
+          });
+          // Tell a non-nudge sender at once if their run is still live (nudge() returns the error directly).
+          // Steers into the live run only — never queues a new wake, so it cannot defeat the chain guard.
+          if (causedByAgentId && causedByAgentId !== agent.id && input.reason !== "nudge" && input.reason !== NUDGE_DROPPED_REASON && input.causedByRunId) {
+            const senderCompanyId = crossCompany && sender ? sender.companyId : agent.companyId;
+            const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, senderCompanyId));
+            if (runner) {
+              const convo = input.ticketId ? "for this ticket" : "for this conversation";
+              const keptNote = kept
+                ? ` Your message was left for ${agent.name} to read on their next run.`
+                : ` The list of earlier undelivered messages from you to ${agent.name} ${convo} is full, so this message was not kept.`;
+              const steerText = `Message from Boss Man (wake dropped): Your "${input.reason}" wake for ${agent.name} did not arrive (${statusReason}).${keptNote}`;
+              deps.runners.send(runner.id, { type: "run.message", runId: input.causedByRunId, text: steerText, interrupt: false });
+            }
+          }
           await loopAlert();
-          return outcomeOf(row!);
+          return { ...outcomeOf(row!), undeliveredKept: kept };
         }
         await loopAlert();
       }
@@ -2214,7 +2267,14 @@ export function schedulerService(
               : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n");
       const [row] = await db
         .update(wakes)
-        .set({ ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}), note: mergedNote, priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : forcedDefer && waiting.status !== "deferred" ? { status: "deferred" as const, statusReason: forcedDefer.why } : {}) })
+        .set({
+          ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}),
+          note: mergedNote,
+          priority: Math.max(waiting.priority, priority),
+          notBefore,
+          ...(release ? { status: "queued" as const, statusReason: null } : forcedDefer && waiting.status !== "deferred" ? { status: "deferred" as const, statusReason: forcedDefer.why } : {}),
+          ...(replaces && input.waitKind !== undefined ? { waitKind: input.waitKind ?? null, waitOutside: input.waitOutside ?? null } : {}),
+        })
         .where(eq(wakes.id, waiting.id))
         .returning();
       if (release && deps.tickOnWake !== false) void this.tick().catch((err) => deps.log?.(`scheduler pass after a wake failed: ${(err as Error).message}`));
@@ -2281,7 +2341,7 @@ export function schedulerService(
       const [did] = await db
         .select({ id: activity.id })
         .from(activity)
-        .where(and(eq(activity.ticketId, t.id), eq(activity.agentId, run.agentId), gt(activity.at, since), sql`${activity.kind} not in ('run_started', 'run_ended', 'monitor')`))
+        .where(and(eq(activity.ticketId, t.id), eq(activity.agentId, run.agentId), gt(activity.at, since), sql`${activity.kind} not in ('run_started', 'run_ended', 'monitor', ${UNDELIVERED_MESSAGE_KIND})`))
         .limit(1);
       const progressed = !!made || !!did || (!!t.stateNoteAt && t.stateNoteAt > since);
       // BOS-3634: a run that was cut off (cancelled: the Stop button, a wrap-up deadline, a runner stop) did not choose to
@@ -2305,7 +2365,7 @@ export function schedulerService(
         return;
       }
       const at = new Date(now().getTime() + CARRY_ON_MS);
-      await db.update(tickets).set({ monitorAt: at, monitorNote: CARRY_ON_NOTE, ...(progressed ? { monitorAttempts: 0 } : {}) }).where(and(eq(tickets.id, t.id), isNull(tickets.monitorAt)));
+      await db.update(tickets).set({ monitorAt: at, monitorNote: CARRY_ON_NOTE, monitorOutside: null, ...(progressed ? { monitorAttempts: 0 } : {}) }).where(and(eq(tickets.id, t.id), isNull(tickets.monitorAt)));
       await record(db, { companyId: t.companyId, agentId: run.agentId, ticketId: t.id, kind: "monitor", summary: `${name} ${cutOff ? "was stopped before finishing" : "stopped"} with this still in progress and no check set, so Boss Man will wake ${name} at ${at.toISOString().slice(11, 16)} UTC to carry on.`, at: now() });
     },
 
@@ -2331,6 +2391,11 @@ export function schedulerService(
         const refusal = await reviewTicketWriteRefusal(db, tk.companyId, ticketId, from.id);
         if (refusal) return { ok: false, error: `${refusal} Don't nudge the reviewer about the verdict.` };
       }
+      // Check the 10-minute per-pair cooldown before the company hourly cap so a sender who already
+      // hit the pair limit gets the pair-limit error directly and never writes cap-refused records.
+      const since = new Date(now().getTime() - 10 * 60_000);
+      const [sent] = await db.select({ n: sql<number>`count(*)::int` }).from(nudges).where(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id), eq(nudges.dropped, false), gt(nudges.createdAt, since)));
+      if ((sent?.n ?? 0) >= limits.nudgesPerPairPer10Min) return { ok: false, error: `You've nudged ${to.name} ${limits.nudgesPerPairPer10Min} times in 10 minutes. Wait for them, or put it on the ticket.` };
       // A company-wide hourly cap (BOS-73), counted from the table so it holds across restarts. The Scrum
       // Master's nudges come only from the watchdog, which has its own hourly cap, so they neither count nor are refused:
       // a chatty team can't silence the watchdog.
@@ -2342,11 +2407,30 @@ export function schedulerService(
           .select({ n: sql<number>`count(*)::int` })
           .from(nudges)
           .where(and(eq(nudges.companyId, from.companyId), eq(nudges.dropped, false), gt(nudges.createdAt, sinceHours(now())), sm.length ? notInArray(nudges.fromAgentId, sm) : undefined));
-        if ((hour?.n ?? 0) >= cap) return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so this one wasn't sent. ${ticketId ? "Write it on the ticket with ticket_reply" : "Write it on a ticket with ticket_reply (create one if needed)"}; ${to.name} reads it there.` };
+        if ((hour?.n ?? 0) >= cap) {
+          // BOS-4289: leave the nudge text for the recipient's next run and brief (grouped per sender/recipient/ticket);
+          // no wake is queued so nothing can loop.
+          const kept = await recordUndeliveredMessage(db, {
+            companyId: from.companyId,
+            toAgentId: to.id,
+            toName: to.name,
+            fromAgentId: from.id,
+            fromName: from.name,
+            ticketId,
+            dropKind: "nudge_cap",
+            dropReason: `hourly nudge cap (${cap}/h)`,
+            reason: "nudge",
+            text: input.why,
+            at: now(),
+          });
+          const onTicket = ticketId ? "You can also write it on the ticket with ticket_reply." : "You can also write it on a ticket with ticket_reply (create one if needed).";
+          const convo = ticketId ? "for this ticket" : "for this conversation";
+          if (!kept) {
+            return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so ${to.name} was not woken now. The list of earlier undelivered messages from you to ${to.name} ${convo} is full, so this message was not kept. ${onTicket}` };
+          }
+          return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so ${to.name} was not woken now. Your message was still left for ${to.name} to read on their next run. ${onTicket}` };
+        }
       }
-      const since = new Date(now().getTime() - 10 * 60_000);
-      const [sent] = await db.select({ n: sql<number>`count(*)::int` }).from(nudges).where(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id), eq(nudges.dropped, false), gt(nudges.createdAt, since)));
-      if ((sent?.n ?? 0) >= limits.nudgesPerPairPer10Min) return { ok: false, error: `You've nudged ${to.name} ${limits.nudgesPerPairPer10Min} times in 10 minutes. Wait for them, or put it on the ticket.` };
       const about = ticketId ? eq(nudges.ticketId, ticketId) : isNull(nudges.ticketId);
       const [back] = await db
         .select({ id: nudges.id, why: nudges.why })
@@ -2361,10 +2445,11 @@ export function schedulerService(
         .where(and(eq(nudges.dropped, false), gt(nudges.createdAt, since), about, or(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id)), and(eq(nudges.fromAgentId, to.id), eq(nudges.toAgentId, from.id)))));
       const row = { companyId: from.companyId, fromAgentId: from.id, toAgentId: to.id, ticketId, why: input.why };
       if (back && (exchanged?.n ?? 0) >= LOOP_EXCHANGES) {
+        // Only a ping-pong drop (no wakeId) counts as already told; a chain-guard drop has a wakeId and must not mask this alert.
         const [told] = await db
           .select({ id: nudges.id })
           .from(nudges)
-          .where(and(eq(nudges.dropped, true), gt(nudges.createdAt, since), or(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id)), and(eq(nudges.fromAgentId, to.id), eq(nudges.toAgentId, from.id)))))
+          .where(and(eq(nudges.dropped, true), isNull(nudges.wakeId), gt(nudges.createdAt, since), or(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id)), and(eq(nudges.fromAgentId, to.id), eq(nudges.toAgentId, from.id)))))
           .limit(1);
         await db.insert(nudges).values({ ...row, dropped: true });
         if (!told) {
@@ -2387,10 +2472,21 @@ export function schedulerService(
       const [sentNudge] = await db.insert(nudges).values(row).returning({ id: nudges.id });
       // On the ticket's timeline (or the company's log without one). The watchdog logs its own nudges.
       if (from.duty !== SCRUM_MASTER_DUTY) await record(db, { companyId: from.companyId, agentId: from.id, ticketId, kind: "nudge", summary: `${from.name} nudged ${to.name}: ${input.why.trim()}`, at: now() });
-      const w = await this.notify(to.id, { ticketId, reason: "nudge", causedByRunId: input.runId, note: `${from.name}, a colleague, nudged you.\n${untrusted(`agent ${from.name}`, `${from.name} says: ${input.why}`)}` });
+      const w = await this.notify(to.id, { ticketId, reason: "nudge", causedByRunId: input.runId, note: `${from.name}, a colleague, nudged you.\n${untrusted(`agent ${from.name}`, `${from.name} says: ${input.why}`)}`, undeliveredText: input.why });
       // The run this starts can say who nudged and why in plain words (BOS-118).
-      if (sentNudge) await db.update(nudges).set({ wakeId: w.id }).where(eq(nudges.id, sentNudge.id));
-      return w.status === "dropped" ? { ok: false, error: w.statusReason ?? "The nudge was dropped." } : { ok: true, delivered: w.status === "steered" ? "straight into their running work" : "they will be woken with it", wakeId: w.id };
+      if (sentNudge) await db.update(nudges).set({ wakeId: w.id, ...(w.status === "dropped" ? { dropped: true } : {}) }).where(eq(nudges.id, sentNudge.id));
+      if (w.status === "dropped") {
+        const whyDrop = w.statusReason ?? "The nudge was dropped.";
+        const convo = ticketId ? "for this ticket" : "for this conversation";
+        const onTicket = ticketId ? "Write it on the ticket with ticket_reply." : "Write it on a ticket with ticket_reply (create one if needed).";
+        const leftNote = w.statusReason?.startsWith("chain of ")
+          ? w.undeliveredKept === false
+            ? ` The list of earlier undelivered messages from you to ${to.name} ${convo} is full, so this message was not kept. ${onTicket}`
+            : ` Your message was still left for ${to.name} to read on their next run.`
+          : "";
+        return { ok: false, error: `Your nudge to ${to.name} did not arrive (${whyDrop}).${leftNote}` };
+      }
+      return { ok: true, delivered: w.status === "steered" ? "straight into their running work" : "they will be woken with it", wakeId: w.id };
     },
 
     /**
@@ -3275,11 +3371,13 @@ export function schedulerService(
       for (const s of stamped) {
         const [w] = await db.select({ id: tickets.id, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, s.blockedId));
         if (!w?.assigneeAgentId || w.state === "done") continue;
+        // BOS-4612: a ticket already done released its until-done links in onTicketDone; don't wake them a second time.
+        if (blocker?.state === "done") continue;
         await this.notify(w.assigneeAgentId, {
           ticketId: w.id,
           reason: "unblocked",
           causedByRunId,
-          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is ${blocker?.state === "done" ? "done" : "not done yet"}, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
+          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is not done yet, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
         });
         woken++;
       }
@@ -3287,19 +3385,43 @@ export function schedulerService(
     },
 
     /**
+     * BOS-4612: frees the tickets waiting on `ticketId`. A merged ticket that is not done yet frees only its "until
+     * merged" links; a done ticket frees every link. Each release is guarded on its own, so one failure never undoes the
+     * merge or stops the others; the regular sweeps catch a failed one later.
+     */
+    async releaseDependents(ticketId: string, causedByRunId?: string | null): Promise<number> {
+      const [blocker] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
+      const dependents = await db
+        .select({ id: ticketDependencies.blockedTicketId })
+        .from(ticketDependencies)
+        .where(blocker?.state === "done" ? eq(ticketDependencies.blockerTicketId, ticketId) : and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
+      for (const { id } of dependents) {
+        try {
+          // BOS-3663: a same-files hold that lifts says whether the ticket is free or what still holds it, once.
+          // BOS-4612: a merged ticket now moves to done before its releases run, so the lift line is posted from here too.
+          if (blocker?.mergeCommit) await noteOverlapBlockerMerged(db, id, ticketId, now());
+          await this.releaseIfUnblocked(id, causedByRunId);
+        } catch (err) {
+          // BOS-4612: a failed release must not fail the landing or stop the other releases; the log says why it stayed held.
+          console.warn(`releasing ticket ${id} after ${ticketId} failed; the sweep tries again: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
+      // ledger's own pass writes the same row (a no-op twice), so a failure here only delays it by a minute.
+      if (dependents.length) await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);
+      return dependents.length;
+    },
+
+    /**
      * After a ticket's branch merges (BOS-989): dependents that wait on it "until merged" are released the same
      * way as when it is done, so their assignee is woken (BOS-603/742). A dependent waiting until done is left alone
-     * by releaseIfUnblocked, which still sees the blocker unfinished.
+     * by releaseIfUnblocked, which still sees the blocker unfinished. BOS-4612: `deferReleases` runs only the quick
+     * one-off steps now, so the caller can record every merged ticket before any release.
      */
-    async onTicketMerged(ticketId: string, causedByRunId?: string | null) {
+    async onTicketMerged(ticketId: string, causedByRunId?: string | null, opts?: { deferReleases?: boolean }) {
       // BOS-4470: every open clash record this ticket is part of ends with its merge.
       await clearClashesOf(db, ticketId, now());
-      const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
-      for (const { id } of dependents) {
-        // BOS-3663: a same-files hold that lifts says whether the ticket is free or what still holds it, once.
-        await noteOverlapBlockerMerged(db, id, ticketId, now());
-        await this.releaseIfUnblocked(id, causedByRunId);
-      }
+      if (!opts?.deferReleases) await this.releaseDependents(ticketId, causedByRunId);
       await this.confirmDoneLinks(ticketId, causedByRunId);
       // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
       // ledger's own pass writes the same row (a no-op twice), so a failure here only delays it by a minute.
@@ -3378,6 +3500,8 @@ export function schedulerService(
             priority: w.priority,
             causedByRunId: w.causedByRunId,
             deployId: w.deployId,
+            waitKind: w.waitKind,
+            waitOutside: w.waitOutside,
           })).id);
         } catch (err) {
           deps.log?.(`queuing a "${w.reason}" wake again after run ${runId} failed: ${(err as Error).message}`, w.companyId);
@@ -3421,8 +3545,10 @@ export function schedulerService(
     /**
      * After a ticket is done: dependents whose blockers are all resolved move to ready,
      * and their assignees are woken. Wakes caused by an agent's run carry the chain depth.
+     * BOS-4612: `deferDependents` skips those releases now, so a merge can close every ticket it carried before
+     * releasing the tickets held behind any of them.
      */
-    async onTicketDone(ticketId: string, causedByRunId?: string | null) {
+    async onTicketDone(ticketId: string, causedByRunId?: string | null, opts?: { deferDependents?: boolean }) {
       await this.releaseWorkspace(ticketId);
       // BOS-2309: a run still working this ticket (another agent's, or the old assignee's) is asked to wrap up and free its slot (a request, not a forced end).
       // The runner is found by company, as the steer path does: the runs table records no runner, and a company has one.
@@ -3449,10 +3575,8 @@ export function schedulerService(
       // BOS-3690: the owner watches the Decisions queue for finished reports, so a marked report that closes also gets a
       // plain "Got it" card naming the ticket and the page it wrote. Independent of the chat wake above.
       await raiseReportCard(db, ticketId, now()).catch(() => []);
-      const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, ticketId));
-      for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
-      // DR-085 (BOS-3245): as in onTicketMerged, from the stored done time.
-      if (dependents.length) await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);
+      // BOS-4612: a merged ticket moving to done releases its waiting tickets through the same guarded loop as a merge.
+      if (!opts?.deferDependents) await this.releaseDependents(ticketId, causedByRunId);
       // BOS-3249 (design 4G): a done ticket may be the last of its feature; the ledger books its "not released" deadline.
       const [doneFeature] = await db.select({ featureId: tickets.featureId }).from(tickets).where(eq(tickets.id, ticketId));
       if (doneFeature?.featureId) await startForFeatures(db, { featureIds: [doneFeature.featureId] }).catch(() => 0);

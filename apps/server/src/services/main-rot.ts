@@ -19,6 +19,7 @@ import { record } from "./activity.js";
 import { checkQueue, type CheckJob } from "./check-queue.js";
 import { knownDiffFiles } from "./review-holds.js";
 import { allWithin, CHECK_MAIN_FAULT_KIND, failingTestFiles, isMainRerun, MAIN_RED_KIND, MAIN_RERUN_MARK, MAIN_RERUN_QUEUED_KIND, mainRerunCommand, mainRerunFiles, sameFile, SUSPECT_WINDOW_MS } from "./main-rerun.js";
+import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS } from "./runners.js";
 
 /** The activity kind check-failure-key.ts records every failed check under (kept here as a literal so this file imports nothing from it). */
 const CHECK_FAILURE_KIND = "check_failure_key";
@@ -40,7 +41,7 @@ export async function mainGainedFilesSince(runners: MainLogCaller, runnerId: str
   if (!runners.can(runnerId, "main-log")) return null;
   try {
     const ask = (filesFor?: string[]) =>
-      runners.request<MainLogResult>(runnerId, (requestId) => ({ type: "workspace.mainLog", requestId, projectId, target, max: 200, ...(filesFor?.length ? { filesFor } : {}) }), 15_000);
+      runners.request<MainLogResult>(runnerId, (requestId) => ({ type: "workspace.mainLog", requestId, projectId, target, max: 200, ...(filesFor?.length ? { filesFor } : {}) }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS);
     const log = await ask();
     const commits = log?.commits ?? [];
     if (!commits.length) return null;
