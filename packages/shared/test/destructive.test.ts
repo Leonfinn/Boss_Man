@@ -2948,8 +2948,20 @@ describe("tsx and ts-node flag spellings and package-runner forms (BOS-4568)", (
 });
 
 describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
+  // CPU time, not vitest's 5 s of wall clock: on one busy CPU even a linear row ran past that (BOS-4560). The slowest takes
+  // about 1 s of CPU, so a GitHub machine 5 times slower still passes; the quadratic reads these rows were written for took
+  // over 10 s on a fast one. The wall limit only stops a read that never ends.
+  const LIMIT_MS = 8_000;
+  const WALL_MS = 60_000;
+  const staysWithinCpuLimit = (read: () => void): void => {
+    const start = process.cpuUsage();
+    read();
+    const used = process.cpuUsage(start);
+    expect((used.user + used.system) / 1000, "ms of CPU").toBeLessThan(LIMIT_MS);
+  };
+
   // No wall-clock ratio assertions (which flake on busy runners): if any quadratic regex or scan
-  // returns, these 100,000-character commands blow past vitest's timeout.
+  // returns, these 100,000-character commands blow past the CPU limit.
   it.each([
     // BOS-4525: a write call that never closes has an unknown path, so it goes to the owner. The commented twins are not
     // calls to the parsing check, so they still run the whole literal check that BOS-4567 made linear.
@@ -3005,10 +3017,12 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["rm flag -fff…_ after rm -rf", "rm -rf /tmp/a; echo rm -" + "f".repeat(100_000) + "_", "owner", 1],
   ] as const)("stays linear on 100k-char input (%s)", (_label, cmd, expectedOutcome, expectedRisks) => {
     expect(cmd.length).toBeGreaterThanOrEqual(20_000);
-    expect(commandRisks(cmd).length).toBe(expectedRisks);
-    expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
-    expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
-  });
+    staysWithinCpuLimit(() => {
+      expect(commandRisks(cmd).length).toBe(expectedRisks);
+      expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
+      expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
+    });
+  }, WALL_MS);
 
   // A container's program, or what find hands to xargs, is first read only to see whether it prints the environment
   // (BOS-4614). That trial must not count as having read it: the -c script and the "too deeply" limit were lost (BOS-4568).
@@ -3042,7 +3056,7 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     // 11 links have 21 places to start reading from, so far fewer readings than the limit allows for a short command.
     expect(charactersReread(c)).toBeLessThanOrEqual(40 * c.length);
     expect(evaluatePermission(exec(c), []).outcome).toBe("owner");
-  });
+  }, WALL_MS);
 
   it("asks when one word is too long to read again (BOS-4568)", () => {
     const c = `npx --cache x eslint '${"a".repeat(MAX_REREAD_CHARS)}'`;
@@ -3060,12 +3074,14 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
 
   it("still refuses what the first reading refuses once the limit on re-read characters is used up (BOS-4568)", () => {
     const filler = "npx --cache npx ".repeat(6_300) + "true; ";
-    for (const c of ["bunx --cache env", "npx -p x env", "bun x --cache env"]) {
-      expect(evaluatePermission(exec(filler + c), []).outcome, c).toBe("deny");
-    }
-    // One long command is read every way without meeting the limit, so it gets no card.
-    expect(evaluatePermission(exec("npx --cache x eslint " + "a.ts ".repeat(20_000)), []).outcome).toBe("allow");
-  });
+    staysWithinCpuLimit(() => {
+      for (const c of ["bunx --cache env", "npx -p x env", "bun x --cache env"]) {
+        expect(evaluatePermission(exec(filler + c), []).outcome, c).toBe("deny");
+      }
+      // One long command is read every way without meeting the limit, so it gets no card.
+      expect(evaluatePermission(exec("npx --cache x eslint " + "a.ts ".repeat(20_000)), []).outcome).toBe("allow");
+    });
+  }, WALL_MS);
 
   it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {
     // A backward newline search per `-delete` match took 11.7 s here; a linear scan takes milliseconds,
