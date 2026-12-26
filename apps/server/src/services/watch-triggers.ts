@@ -92,7 +92,7 @@ export async function askUnnamedWatches(db: Db, notify: WatchNotify | undefined,
     }).catch(() => null)) as { status?: string } | null;
     if (!w || w.status === "dropped") continue;
     const dailyRead = r.monitorNote?.startsWith(DAILY_WATCH_NOTE);
-    await db.update(tickets).set({ watchAskedAt: now(), ...(dailyRead ? { monitorAt: null, monitorAttempts: 0 } : {}) }).where(eq(tickets.id, r.id));
+    await db.update(tickets).set({ watchAskedAt: now(), ...(dailyRead ? { monitorAt: null, monitorOutside: null, monitorAttempts: 0 } : {}) }).where(eq(tickets.id, r.id));
     asked++;
   }
   return asked;

@@ -243,7 +243,7 @@ export async function overlapHold(db: Db, ticketId: string, o: { recordFiles?: (
       // BOS-4177: also clear any pre-hold scheduled check and close pre-hold event waits so holding does not fire them while held.
       await tx
         .update(tickets)
-        .set({ reviewHeldAt: cur.reviewHeldAt ?? at, stateNote: heldStateNote(first.ref, first.file), stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at, monitorAt: null, monitorNote: null, monitorRestartAt: null })
+        .set({ reviewHeldAt: cur.reviewHeldAt ?? at, stateNote: heldStateNote(first.ref, first.file), stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at, monitorAt: null, monitorNote: null, monitorOutside: null, monitorRestartAt: null })
         .where(eq(tickets.id, t.id));
       if (!cur.reviewHeldAt) await record(tx, { companyId: t.companyId, ticketId: t.id, kind: "review_held", summary: `Boss Man: held before review: its changes clash with ${behind}. It stays in Review; its reviews open after that merges.`, at });
       await closeWaits(tx, t.id, "held before review behind another ticket's merge", at);

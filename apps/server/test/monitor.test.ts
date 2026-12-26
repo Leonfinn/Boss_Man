@@ -400,6 +400,20 @@ describe("daily watch re-read (BOS-3049)", () => {
     expect(last.monitorAt).toBeNull();
   });
 
+  it("carries the watch's outside reason onto every day's wake, not just the first (BOS-4173)", async () => {
+    const outside = "a panel only the owner can open";
+    const t = await working();
+    await ctx.db.update(tickets).set({ watchingFor: "a quiet week", watchOutside: outside, monitorOutside: outside, monitorNote: `${DAILY_WATCH_NOTE}a quiet week`, monitorMax: 5, monitorAttempts: 0 }).where(eq(tickets.id, t.id));
+    for (const day of [1, 2]) {
+      await due(t.id);
+      await ctx.scheduler.slow();
+      const fired = await checkWakes(t.id);
+      expect(fired, `day ${day}`).toEqual([expect.objectContaining({ waitKind: "time-only", waitOutside: outside })]);
+      // A wake still waiting would be joined by the next one, so each day starts with none.
+      await ctx.db.delete(wakes).where(eq(wakes.ticketId, t.id));
+    }
+  });
+
   it("books nothing for a watch with no outside reason", async () => {
     const t = await working();
     await ctx.db.update(tickets).set({ watchingFor: "a quiet week", monitorNote: `${DAILY_WATCH_NOTE}a quiet week`, monitorMax: 5 }).where(eq(tickets.id, t.id));

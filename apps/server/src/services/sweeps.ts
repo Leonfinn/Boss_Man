@@ -770,7 +770,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     }
     const note = (w.note ?? "").replace(RETRY_MARK, "");
     const mark = `[Boss Man started this again: the earlier start never began (retry ${tries + 1} of ${limits.neverStartedRetries})]`;
-    await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, note: note ? `${note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: w.resumeRunId, causedByRunId: null });
+    await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, waitKind: w.waitKind, waitOutside: w.waitOutside, note: note ? `${note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: w.resumeRunId, causedByRunId: null });
     return true;
   }
 
@@ -1005,7 +1005,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (w && ticketOpen && !retried && !w.deployId && opts.requeue) {
         const mark = `[Boss Man started this again: the earlier run sent nothing for ${ago(idle)} and was stopped as hung]`;
         // Queued, never launched past an update hold: the scheduler holds it like any work wake until the swap.
-        await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, note: w.note ? `${w.note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: null, causedByRunId: null });
+        await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, waitKind: w.waitKind, waitOutside: w.waitOutside, note: w.note ? `${w.note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: null, causedByRunId: null });
         again = true;
       }
       const who = r.agentName ?? "An agent";
@@ -2666,7 +2666,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // Waiting on a queued or running check: its result wakes the agent (BOS-1479), so a resume now only finds a check still in line.
       const [liveCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticket.id), eq(checkJobs.kind, "pre_review"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
       if (liveCheck) continue;
-      if (ticket.monitorAt) await db.update(tickets).set({ monitorAt: null, monitorNote: null }).where(and(eq(tickets.id, ticket.id), eq(tickets.monitorNote, CARRY_ON_NOTE)));
+      if (ticket.monitorAt) await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null }).where(and(eq(tickets.id, ticket.id), eq(tickets.monitorNote, CARRY_ON_NOTE)));
       await opts.wake({
         agentId: run.agentId!,
         ticketId: ticket.id,

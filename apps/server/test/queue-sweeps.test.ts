@@ -1169,6 +1169,23 @@ describe("stalled runs (R32)", () => {
     expect(again).toEqual([expect.objectContaining({ reason: "resume", priority: 3, resumeRunId: old!.id, note: "Picks up.\n\n[Boss Man started this again: the earlier start never began (retry 1 of 2)]" })]);
   });
 
+  it.each([
+    { reason: "check due", waitKind: "time-only" as const, waitOutside: "The registry's review queue" },
+    { reason: "event arrived", waitKind: "event" as const, waitOutside: null },
+  ])("keeps a $waitKind wake's wait kind and outside reason through the retry (BOS-4173)", async (wait) => {
+    await settled();
+    const t = await ctx.ticket({ title: "Checkout error states", state: "in_progress", assigneeAgentId: ctx.worker.id });
+    // Only the timer wake is left, so it is the one that starts the run.
+    await ctx.db.delete(wakes);
+    await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, note: "Look again.", ...wait });
+    await ctx.scheduler.tick();
+    const first = starts().at(-1)!;
+    ctx.advance(3 * 60_000);
+    expect((await ctx.sweep()).neverStartedRuns).toBe(1);
+    const again = (await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.worker.id))).filter((w) => w.runId !== first.runId && w.note?.includes("the earlier start never began"));
+    expect(again).toEqual([expect.objectContaining(wait)]);
+  });
+
   it("leaves alone a run the runner says is waiting for the repo lock", async () => {
     await settled();
     await ctx.ticket({ title: "Checkout error states", assigneeAgentId: ctx.ceo.id });
