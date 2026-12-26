@@ -484,6 +484,16 @@ describe("test 9: a restart in the middle of a move resumes or cleans up", () =>
     expect(inCharge(s)).toEqual(["server-green"]);
   });
 
+  test("soaking, after a machine restart where the served copy boots slowly: it is waited for and the trial carries on", async () => {
+    const { s } = await rebootedInTrial();
+    const answersFrom = s.daemon.time + (s.deps.cfg.swap!.handoverSeconds + 10) * 1000;
+    const { probe } = s.deps;
+    s.deps.probe = async (host) => (host === "server-green-front" && s.daemon.time < answersFrom ? null : probe(host));
+    await (await recover(s.deps));
+    expect(s.state.get().stage).toBe("done");
+    expect(inCharge(s)).toEqual(["server-green"]);
+  });
+
   test("soaking, after a machine restart that leaves the new version unable to answer: gone back, one copy in charge, and the owner is told", async () => {
     const { s, g } = await rebootedInTrial();
     g.healthy = false;

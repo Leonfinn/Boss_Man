@@ -149,18 +149,24 @@ export async function flipAlias(d: SwapDeps, to: Colour, from: Colour): Promise<
 /**
  * Says who does what until it holds (BOS-4810): `other` stands down, then `served` takes charge, resent until it answers as
  * leader, since after a reboot Docker may still be starting either copy. Only a copy that answers is told: a server listens
- * for the two signals before it listens on its port, and one sent earlier is lost.
+ * for the two signals before it listens on its port, and one sent earlier is lost. It has the boot time to answer, then the
+ * ordinary hand-over time to take charge, and every telling is followed by another look.
  */
 export async function ensureLeader(d: SwapDeps, served: Colour, other: Colour, commit: string | null = null): Promise<boolean> {
   const clock = clockOf(d);
   const cols = await findColours(d.docker);
-  const end = clock.now() + sw(d).handoverSeconds * 1000;
+  let end = clock.now() + sw(d).readySeconds * 1000;
+  let answered = false;
   for (;;) {
     if (await probeOf(d)(frontAlias(other))) await d.docker.signal(colourRef(d.cfg, cols, other), "SIGUSR1").catch(() => undefined);
     const r = await probeOf(d)(frontAlias(served));
     if (r?.ok && r.role === "leader" && (commit === null || r.commit === commit)) return true;
-    if (r) await d.docker.signal(colourRef(d.cfg, cols, served), "SIGUSR2").catch(() => undefined);
+    if (r && !answered) {
+      answered = true;
+      end = clock.now() + sw(d).handoverSeconds * 1000;
+    }
     if (clock.now() >= end) return false;
+    if (r) await d.docker.signal(colourRef(d.cfg, cols, served), "SIGUSR2").catch(() => undefined);
     await clock.sleep(sw(d).pollSeconds * 1000);
   }
 }

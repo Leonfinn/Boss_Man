@@ -1541,7 +1541,7 @@ case "$a" in
   "logs --no-color --tail 20 server-"*) echo "boot line one"; echo "boot line two" ;; # BOS-3773: the last lines of a copy's own log
   "up -d --no-deps server-"*) c=${a##*server-}; touch "$W/running.$c"; echo standby >"$W/role.$c" ;;
   "exec -T server-"*" sh -c kill -USR1 1") c=${a#exec -T server-}; c=${c%% *}; echo "signal USR1 $c" >>"$DL"; [[ -n ${FAKE_NO_DEMOTE:-} ]] || echo standby >"$W/role.$c" ;;
-  "exec -T server-"*" sh -c kill -USR2 1") c=${a#exec -T server-}; c=${c%% *}; echo "signal USR2 $c" >>"$DL"; echo leader >"$W/role.$c" ;;
+  "exec -T server-"*" sh -c kill -USR2 1") c=${a#exec -T server-}; c=${c%% *}; echo "signal USR2 $c" >>"$DL"; [[ ${FAKE_NO_PROMOTE:-} == "$c" ]] || echo leader >"$W/role.$c" ;;
   "start server-"*) c=${a##*server-}; echo "start $c" >>"$DL"; [[ -e $W/commit.$c ]] || exit 1; touch "$W/running.$c" ;; # a stopped copy comes back with what it was last told (BOS-4810)
   "restart -t "*" server-"*) echo "restart ${a##*server-}" >>"$DL" ;;
   "stop server-"*) echo "plain stop without a grace: $a" >>"$DL"; exit 98 ;; # BOS-794: every planned stop names its grace
@@ -1790,11 +1790,11 @@ order "$DL" "signal USR1 blue" "signal USR2 green" "reload now green" "signal US
 live_is blue; [[ ! -e $D/state/soak ]] || fail "soak recorded for a failed swap"
 has "$T/hook.out" '"result": "rolled_back"'
 
-# 18b. The old colour died and the new one then fails its checks: the switch-back has nothing to go back to, so the new colour is NOT stopped; the alert carries the recovery commands.
+# 18b. The old colour died, will not start, and the new one then fails its checks: the switch-back has nothing to go back to, so the new colour is NOT stopped; the alert carries the recovery commands.
 reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"
 b3b="$(push apps/server/bg3b)"; bgreq "$b3b"; bg
 [[ $(status result) == deployed ]] || fail "setup swap 18b: $(cat "$D/outbox/status.json")"
-: >"$DL"; rm -f "$W/running.blue"
+: >"$DL"; rm -f "$W/running.blue" "$W/commit.blue"
 FAKE_VERIFY_FAIL=green bg
 [[ $(status result) == failed ]] || fail "no old colour: $(cat "$D/outbox/status.json")"
 hasnt "$DL" "stopped green"; [[ -e $W/running.green ]] || fail "the new colour was stopped with nothing to go back to"
@@ -2357,8 +2357,13 @@ swap; echo leader >"$W/role.blue"; sed -i 's/deadline=[0-9]*/deadline=1/' "$D/st
 [[ $(hget phase) == end && $(hget stack) == healthy ]] || fail "two leaders at the deadline: $(cat "$D/outbox/health.json")"
 [[ $(status result) != partial ]] || fail "empty page after a healthy end check: $(cat "$D/outbox/status.json")"
 [[ ! -s $T/hook.out ]] || ! grep -q '"result": "partial"' "$T/hook.out" || fail "paged on a healthy end check"
-# 31d. No leader at all: the live check fails first, so it is switched back; the record still says why.
-swap; echo standby >"$W/role.green"; bg
+# 31d. No leader at all: the served copy is told to take charge (BOS-4810) and the trial carries on.
+swap; echo standby >"$W/role.green"; : >"$DL"; bg
+order "$DL" "signal USR2 green"
+[[ $(status result) == deployed && -e $D/state/soak && $(cat "$W/role.green") == leader ]] || fail "no leader, told: $(cat "$D/outbox/status.json")"
+# 31d2. It cannot take charge: the live check fails first, so it is switched back; the record still says why.
+swap; echo standby >"$W/role.green"
+FAKE_NO_PROMOTE=green bg
 [[ $(status result) == rolled_back ]] || fail "no leader: $(cat "$D/outbox/status.json")"
 [[ $(hget check_leader) == fail ]] || fail "no-leader record: $(cat "$D/outbox/health.json")"; word "$D/outbox/health.json" "0 copies of the server are in charge where exactly one is needed" "S3 none in charge"
 # 31e. The database was recreated or its process restarted: degraded (a failure, never a pass).

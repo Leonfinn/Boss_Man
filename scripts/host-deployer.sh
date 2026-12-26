@@ -2272,12 +2272,15 @@ take_charge() { # served other
       # It has the boot time to answer, then the ordinary hand-over time to take charge.
       if ((!answered)); then
         answered=1
-        ((end <= SECONDS + BG_HANDOVER_SECONDS)) || end=$((SECONDS + BG_HANDOVER_SECONDS))
+        end=$((SECONDS + BG_HANDOVER_SECONDS))
       fi
+    fi
+    # Checked before telling, so every telling is followed by another look.
+    ((SECONDS < end)) || return 1
+    if [[ -n $role ]]; then
       [[ -z $(colour_role "$2") ]] || tell_server "$2" USR1 || true
       tell_server "$1" USR2 || true
     fi
-    ((SECONDS < end)) || return 1
     sleep "$BG_POLL_SECONDS"
   done
 }
