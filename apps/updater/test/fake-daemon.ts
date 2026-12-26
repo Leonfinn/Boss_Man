@@ -14,6 +14,8 @@ export type Fc = {
   running: boolean;
   exitCode: number;
   role: "leader" | "standby";
+  /** Set on a moved-away copy (BOS-4041): it stays on standby on purpose. */
+  standbyReason?: string | null;
   commit: string;
   healthy: boolean;
   networks: Record<string, string[]>;
@@ -159,7 +161,7 @@ export class FakeDaemon {
     const c = this.holder(host);
     if (!c) return null;
     if (!c.healthy) return { ok: false, role: c.role, commit: c.commit };
-    return { ok: true, role: c.role, commit: c.commit };
+    return { ok: true, role: c.role, commit: c.commit, standbyReason: c.standbyReason };
   };
 
   clock: Clock = { now: () => this.time, sleep: async (ms) => void (this.time += ms) };

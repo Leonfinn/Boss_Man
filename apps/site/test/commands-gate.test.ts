@@ -15,15 +15,16 @@ import { checkCommandPlaceholders, checkCommitsWithoutNewPlaceholders, checkComm
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 // A fetch that answers from a map (anything not in it is a 404) and records what was asked. A `tags` map answers the
-// GitHub release list an install command reads, so the "newest release" lookup resolves to a tag.
+// GitHub releases feed an install command reads, so the "newest release" lookup resolves to a tag.
+const feedOf = (tag: string) => ({ status: 200, ok: true, text: async () => `<link href="https://github.com/o/r/releases/tag/${tag}"/>` });
 function network({ statuses = {}, tags = {}, throws = new Set<string>() }: { statuses?: Record<string, number>; tags?: Record<string, string>; throws?: Set<string> } = {}) {
   const asked: string[] = [];
   const fetchImpl = (async (url: string) => {
     asked.push(url);
     if (throws.has(url)) throw new Error("offline");
-    const apiKey = url.replace(/\?.*$/, "");
-    if (apiKey in tags) return { status: 200, ok: true, json: async () => [{ tag_name: tags[apiKey] }] };
-    const status = statuses[url] ?? statuses[apiKey] ?? 404;
+    const bare = url.replace(/\?.*$/, "");
+    if (bare in tags) return feedOf(tags[bare]);
+    const status = statuses[url] ?? statuses[bare] ?? 404;
     return { status, ok: status === 200 };
   }) as unknown as typeof fetch;
   return { fetchImpl, asked };
@@ -50,9 +51,12 @@ const pageWith = (label: string, code: string) =>
   `<!doctype html><html><body><div class="g-code"><p class="g-code-label">${label}</p><pre tabindex="0" role="region" aria-label="x"><code>${code}</code></pre><button type="button" data-copy aria-label="Copy">Copy</button></div></body></html>`;
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-const RELEASE = "https://api.github.com/repos/o/r/releases";
+const RELEASE = "https://github.com/o/r/releases.atom";
 const BASE = "https://github.com/o/r/releases/download";
-const INSTALL = `curl -fsSL "${BASE}/$(curl -fsS ${RELEASE} | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash`;
+// The website's pasted command, with any extra options for the script after the release it found.
+const installWith = (options = "") =>
+  `V=$(curl -fsSL ${RELEASE} | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ]; then curl -fsSL "${BASE}/$V/install-images.sh" | bash -s -- --version "$V"${options}; else echo "Nothing was downloaded."; false; fi`;
+const INSTALL = installWith();
 
 beforeAll(() => { tmp = mkdtempSync(path.join(tmpdir(), "commands-gate-")); });
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -100,7 +104,7 @@ describe("the publish gate over a built site", () => {
     // The two shapes that broke the site: the newest release has no install-images.sh (the file was a 404), and the command
     // carries a literal <host-ip>. One page carries both, and the gate names both problems. There is no sanctioned <...>:
     // a worked example the guide wants to show goes in prose or as a value the command reads, never in the command.
-    const oneCommand = `${INSTALL} -s -- --host <host-ip>`;
+    const oneCommand = installWith(" --host <host-ip>");
     const { dist, repo } = fixture({ page: pageWith("Run on the machine", esc(oneCommand)) });
     const { fetchImpl } = network({ tags: { [RELEASE]: "v1.2.3" } }); // the release lacks install-images.sh: 404
     const problems = await checkCommands({ dist, repoRoot: repo, fetchImpl });
@@ -119,7 +123,7 @@ describe("the publish gate over a built site", () => {
 
   it("says so when the newest release cannot be found, rather than passing a file it could not resolve", async () => {
     const { dist, repo } = fixture({ page: pageWith("Run on the machine", esc(INSTALL)) });
-    const { fetchImpl } = network(); // the release list answers 404: no tag
+    const { fetchImpl } = network(); // the releases feed answers 404: no tag
     const problems = await checkCommands({ dist, repoRoot: repo, fetchImpl });
     expect(problems).toHaveLength(1);
     expect(problems[0]).toContain("no release to come from");
@@ -143,7 +147,7 @@ describe("the publish gate over the real site, README and install docs", () => {
     build({ outDir: dist, siteUrl: "", portalUrl: "" });
     // Build a fetch that answers 200 for everything the checker asks, and a tag for the release list.
     const fetchImpl = (async (url: string) => {
-      if (/\/releases(\?|$)/.test(url)) return { status: 200, ok: true, json: async () => [{ tag_name: "v9.9.9" }] };
+      if (url.endsWith("/releases.atom")) return feedOf("v9.9.9");
       return { status: 200, ok: true };
     }) as unknown as typeof fetch;
     const problems = await checkCommands({ dist, repoRoot: root, fetchImpl });
@@ -178,7 +182,7 @@ describe("the publish gate over the real site, README and install docs", () => {
     const original = readFileSync(page, "utf8");
     try {
       // The 11 Dec command as its own block on the exempt page: not the recorded ssh line, so it must be refused.
-      const smuggled = `${original.replace("</body>", `<div class="g-code"><p class="g-code-label">Run on the machine</p><pre tabindex="0" role="region" aria-label="x"><code>${esc(INSTALL)} -s -- --host &lt;host-ip&gt;</code></pre><button type="button" data-copy aria-label="Copy">Copy</button></div></body>`)}`;
+      const smuggled = `${original.replace("</body>", `<div class="g-code"><p class="g-code-label">Run on the machine</p><pre tabindex="0" role="region" aria-label="x"><code>${esc(installWith(" --host <host-ip>"))}</code></pre><button type="button" data-copy aria-label="Copy">Copy</button></div></body>`)}`;
       writeFileSync(page, smuggled);
       const problems = checkCommandPlaceholders({ dist, repoRoot: root });
       expect(problems, problems.join("\n")).toEqual(expect.arrayContaining([expect.stringMatching(/^\/guides\/install-on-linux.*<host-ip>/)]));
@@ -190,7 +194,7 @@ describe("the publish gate over the real site, README and install docs", () => {
   it("the offline placeholder check bites on real-shaped input (failure case)", async () => {
     // A built page carrying the shape the guides use, with one unsanctioned placeholder: the offline part must fail it, so
     // a command like the one that broke the shell can never reach a publish merely because the network was fine.
-    const { dist, repo } = fixture({ page: pageWith("Run on the machine", esc(`${INSTALL} -s -- --dir /data/<volume-id>`)) });
+    const { dist, repo } = fixture({ page: pageWith("Run on the machine", esc(installWith(" --dir /data/<volume-id>"))) });
     const problems = checkCommandPlaceholders({ dist, repoRoot: repo });
     expect(problems).toHaveLength(1);
     expect(problems[0]).toContain("<volume-id>");

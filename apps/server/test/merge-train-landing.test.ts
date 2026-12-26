@@ -181,13 +181,13 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
     const res = await req("POST", `/api/tickets/${id}/review`, { verdict: "approved" });
     expect(res.statusCode).toBe(202);
   };
-  const outcome = async (id: string) => {
+  const outcome = async (id: string, ms = 15000) => {
     let out: string | undefined;
     await waitFor(async () => {
       const { landing } = (await req("GET", `/api/tickets/${id}/landing`)).json() as { landing?: { state: string; outcome: string } };
       if (landing?.state === "finished") out = landing.outcome;
       return !!out;
-    }, 15000);
+    }, ms);
     return out;
   };
   /** Plays the check runner: queued jobs pass, except while `fails(tickets in tree, ticket name, run number)` says so. */
@@ -1008,7 +1008,8 @@ describe("merge train: a check that failed to compile gets no second try on the 
       }
       releaseAhead = true;
       const outcomes: Array<string | undefined> = [];
-      for (const id of ids) outcomes.push(await c.outcome(id));
+      // A member that looks between two failure reports is rebuilt twice for real and then backs off 15 s: wait past that.
+      for (const id of ids) outcomes.push(await c.outcome(id, 40_000));
       stop();
       expect(outcomes).toEqual(["merged", "merged", "verify_failed", "merged", "merged", "merged"]);
       expect(await mergeJobs(c, failed)).toHaveLength(1);
