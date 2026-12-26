@@ -13,7 +13,6 @@
 // - Items that block over the limit today are listed in KNOWN_SLOW with the follow-up ticket and skipped.
 //
 // Set BOSSMAN_HOT_PATH_REPORT=1 to print each item's median block and median wall time.
-import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { openSync, readSync } from "node:fs";
 import { sql } from "drizzle-orm";
@@ -174,9 +173,17 @@ const SETTLE_MS = 5;
 // BOS-4698: a stall used to be timed by the wall clock, so on a full check machine (14 tasks on 4 cores) it also counted the
 // time this thread was ready to run and another task had the CPU. The two longest items then read 106 to 122% of their limit
 // on every attempt, with their code unchanged. Linux keeps that queuing time per thread, exact to the nanosecond, so it is
-// taken off each stall. What still counts: all the work the item does, and any time it holds the loop asleep (a synchronous
-// file read or child process), because a sleeping thread is not queuing for a CPU. Where the figure can't be read (macOS),
-// nothing is taken off.
+// taken off each stall. What still counts: all the work the item does, and time it holds the loop asleep (a synchronous
+// file read or child process). Where the figure can't be read (macOS), nothing is taken off.
+//
+// BOS-4800: Linux can also book a SLEEP as queuing. Since kernel 6.12 a thread that goes to sleep just after using more than
+// its share may stay on the CPU's queue, and if the kernel then moves it to another CPU, the rest of its sleep is booked as
+// queuing: 250 ms sleeps read 63 and 27 ms in two merge checks, and 3 ms on a dev machine. CPU work is never booked that way.
+// So a stall has at most QUEUE_PER_CPU_MS taken off for each millisecond of CPU it used (the file's first figure): a sleep
+// uses next to none, while work that queues is queuing to use some. Beside 13 and 18 busy loops on 4 CPUs, stalls with 20 ms
+// or more of CPU queued 3.7 times their CPU time on average and 9 at most. (A limit per turn on the CPU, the third figure,
+// did not hold: each move adds a turn.) Still under-read: a sleep in the same stall as a lot of CPU work.
+const QUEUE_PER_CPU_MS = 10;
 const schedstat = (() => {
   try {
     return openSync("/proc/thread-self/schedstat", "r");
@@ -185,18 +192,27 @@ const schedstat = (() => {
   }
 })();
 const schedstatText = Buffer.alloc(128);
-/** Milliseconds this thread has spent, since it started, ready to run but waiting for a CPU (the file's second figure, in ns). */
-function queuedMs(): number {
-  if (schedstat === undefined) return 0;
-  return Number(schedstatText.toString("latin1", 0, readSync(schedstat, schedstatText, 0, schedstatText.length, 0)).split(" ")[1]) / 1e6;
+/** Milliseconds this thread has spent, since it started, on a CPU and ready to run but waiting for one (the file's first two figures, in ns). */
+function queuing(): { cpu: number; queued: number } {
+  if (schedstat === undefined) return { cpu: 0, queued: 0 };
+  const figures = schedstatText.toString("latin1", 0, readSync(schedstat, schedstatText, 0, schedstatText.length, 0)).split(" ");
+  return { cpu: Number(figures[0]) / 1e6, queued: Number(figures[1]) / 1e6 };
 }
-/** The clock with the queuing time taken off. Read again if this thread lost the CPU between the two readings. */
-function ownClock(): number {
+type Reading = { now: number; cpu: number; queued: number };
+/** The clock and the queuing figures at one moment. Read again if this thread lost the CPU between the two. */
+function reading(): Reading {
   for (;;) {
-    const queued = queuedMs();
+    const q = queuing();
     const now = performance.now();
-    if (queuedMs() === queued) return now - queued;
+    if (queuing().queued === q.queued) return { now, ...q };
   }
+}
+/** Milliseconds from one reading to the next with the queuing taken off, at most QUEUE_PER_CPU_MS for each millisecond of CPU used. */
+const stallMs = (from: Reading, to: Reading) => to.now - from.now - Math.min(to.queued - from.queued, (to.cpu - from.cpu) * QUEUE_PER_CPU_MS);
+/** The clock with the queuing time taken off, for CPU work only (a sleep can be booked as queuing). */
+function ownClock(): number {
+  const r = reading();
+  return r.now - r.queued;
 }
 
 /** Fake work: keeps the CPU busy for `ms` by the meter's own clock. By the wall clock a busy machine would cut it short. */
@@ -207,10 +223,10 @@ function spin(ms: number) {
 
 async function blockOf(fn: () => Promise<unknown>): Promise<{ block: number; wall: number }> {
   let block = 0;
-  let last = ownClock();
+  let last = reading();
   const tick = () => {
-    const now = ownClock();
-    block = Math.max(block, now - last);
+    const now = reading();
+    block = Math.max(block, stallMs(last, now));
     last = now;
   };
   const timer = setInterval(tick, 1);
@@ -409,9 +425,21 @@ describe("hot-path budget (BOS-653)", () => {
       }
     });
     expect(yielding.block).toBeLessThan(LIMIT_MS);
-    // BOS-4698: a loop held asleep (a synchronous child process) uses no CPU but is still a block, so it must read as one.
-    const asleep = await blockOf(async () => execFileSync("sleep", [String((LIMIT_MS * 2.5) / 1000)]));
-    expect(asleep.block).toBeGreaterThan(LIMIT_MS * 2);
+  });
+
+  // BOS-4800, on readings taken beside busy loops: a sleep booked as queuing still reads as a block, real queuing comes off whole.
+  it("the meter takes off no more queuing than the CPU time used allows", () => {
+    const stall = (wall: number, queued: number, cpu: number) => stallMs({ now: 0, cpu: 0, queued: 0 }, { now: wall, cpu, queued });
+    expect(stall(251.4, 248.3, 0.7)).toBeCloseTo(244.4);
+    expect(stall(256.6, 213.3, 42.7)).toBeCloseTo(43.3);
+  });
+
+  // BOS-4698: a loop held asleep uses no CPU but is still a block, so it must read as one. BOS-4800: judged on the median, like
+  // every item. The thread sleeps by itself: a child's `sleep` runs on while this thread really queues.
+  it("the meter catches a loop held asleep", async () => {
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    const asleep = await measure(async () => Atomics.wait(cell, 0, 0, LIMIT_MS * 2.5));
+    expect(asleep.block, `readings: ${asleep.blocks.map((b) => b.toFixed(0)).join(", ")} ms`).toBeGreaterThan(LIMIT_MS * 2);
   });
 
   // BOS-1801: proves the re-measure on fake items. The limit here is a fifth of LIMIT_MS so the spins stay short; the
