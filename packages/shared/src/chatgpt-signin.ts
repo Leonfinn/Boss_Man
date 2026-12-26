@@ -100,7 +100,7 @@ export type ChatgptError = keyof typeof CHATGPT_ERRORS;
 export const CHATGPT_FENCE_OFF_WARNING = "If you signed in with ChatGPT, this also signs you out: the runner removes the sign-in before an agent works outside the fence.";
 /** Where the owner reads that agent work is held because the runner can't fence: chat still runs there, outside the fence. */
 export const CHAT_OUTSIDE_FENCE = "Chat with the CEO still works, but outside the fence: if you signed in with ChatGPT, your next chat signs you out.";
-/** A run outside the fence that ended before it began,because the sign-in is still on the disk. */
+/** A run outside the fence that ended before it began, because the sign-in is still on the disk. */
 export const CHATGPT_NOT_REMOVED =
   "This run didn't start: it works outside the agent fence, where an agent could read your ChatGPT sign-in, and the runner couldn't remove the sign-in from its disk first. Check the runner's disk, then press Disconnect in Settings → Funding.";
 export const CHATGPT_BLOCKED_WORDS: Record<ChatgptBlocked, string> = {
