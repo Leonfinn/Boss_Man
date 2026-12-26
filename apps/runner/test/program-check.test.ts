@@ -180,6 +180,12 @@ describe("adapters start through the private execute-only Node (BOS-4449)", () =
     expect(adapterCommand("antigravity", "/x/agy", ["a"], launch())).toEqual({ bin: "/x/agy", args: ["a"] });
   });
 
+  it("the options the adapter's Node needs (the hook Codex's adapter starts behind, BOS-4629) go before the script on either launch, after the switch", () => {
+    const hook = ["--import", "file:///app/hook.mjs"];
+    expect(adapterCommand("codex", FAKE, ["x"], launch(), hook)).toEqual({ bin: privateNode, args: [NO_SIGNAL_DEBUGGER, ...hook, FAKE, "x"], env: { CODEX_PATH: sleepXo } });
+    expect(adapterCommand("codex", FAKE, ["x"], null, hook)).toEqual({ bin: process.execPath, args: [...hook, FAKE, "x"] });
+  });
+
   it("a missing private Node or program is refused, never a fallback to the readable Node or a name on PATH", () => {
     expect(() => adapterCommand("codex", FAKE, [], { privateNode: path.join(dir, "missing"), opencode: sleepXo })).toThrow(HARDENED_MISSING);
     expect(() => adapterCommand("opencode", "opencode", ["acp"], { privateNode, opencode: path.join(dir, "missing") })).toThrow(HARDENED_MISSING);

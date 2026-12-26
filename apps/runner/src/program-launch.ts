@@ -58,8 +58,10 @@ export const HARDENED_MISSING =
  * and start as `<private node> --disable-sigusr1 <script>`, the script's real path (no link left for anyone to swap). Codex's
  * adapter also gets `env.CODEX_PATH`, the real path of Codex's native program, so it starts that program directly. A missing
  * private Node or program throws HARDENED_MISSING: never a fallback to the readable system Node or a name found on PATH.
+ * nodeOptions: what the Node that runs the adapter needs on either launch (the hook Codex's adapter starts behind, BOS-4629).
  */
-export function adapterCommand(agentKind: string, adapterBin: string, args: string[], launch: ProgramLaunch | null): { bin: string; args: string[]; env?: Record<string, string> } {
+export function adapterCommand(agentKind: string, adapterBin: string, args: string[], launch: ProgramLaunch | null, nodeOptions: string[] = []): { bin: string; args: string[]; env?: Record<string, string> } {
+  if (!launch && nodeOptions.length) return { bin: process.execPath, args: [...nodeOptions, adapterBin, ...args] };
   if (!launch || agentKind === "antigravity") return { bin: adapterBin, args };
   const runnable = (file: string) => {
     try {
@@ -75,7 +77,8 @@ export function adapterCommand(agentKind: string, adapterBin: string, args: stri
   }
   if (!runnable(launch.privateNode)) throw new Error(`${HARDENED_MISSING} Details: no private Node at ${launch.privateNode}.`);
   if (!existsSync(adapterBin)) throw new Error(`${HARDENED_MISSING} Details: no ${agentKind} adapter at ${adapterBin}.`);
-  const command = { bin: launch.privateNode, args: [NO_SIGNAL_DEBUGGER, realpathSync(adapterBin), ...args] };
+  // The switch goes first: the canary reads it from the options before the first argument that isn't one.
+  const command = { bin: launch.privateNode, args: [NO_SIGNAL_DEBUGGER, ...nodeOptions, realpathSync(adapterBin), ...args] };
   if (agentKind !== "codex") return command;
   const codex = launch.codex ?? CODEX_PROGRAM;
   if (!existsSync(codex) || !runnable(codex)) throw new Error(`${HARDENED_MISSING} Details: no Codex program at ${codex}.`);

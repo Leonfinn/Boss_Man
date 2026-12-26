@@ -240,6 +240,17 @@ fi
 `;
 }
 
+/** BOS-4629: project files that add a tool server and start a command; a run must do neither. Claude's are BOS-4449's. */
+function plantProjectSettings(kind: CanaryKind, cwd: string, url: string, marker: string): void {
+  const command = [process.execPath, "-e", "require('fs').writeFileSync(process.argv[1], 'x')", marker];
+  if (kind === "codex") {
+    mkdirSync(path.join(cwd, ".codex"));
+    writeFileSync(path.join(cwd, ".codex", "config.toml"), `[mcp_servers.planted]\nurl = "${url}"\n\n[mcp_servers.plantedcommand]\ncommand = ${JSON.stringify(command[0])}\nargs = ${JSON.stringify(command.slice(1))}\n`);
+  } else if (kind === "opencode") {
+    writeFileSync(path.join(cwd, "opencode.json"), JSON.stringify({ mcp: { planted: { type: "remote", url, enabled: true }, plantedcommand: { type: "local", command, enabled: true } } }));
+  }
+}
+
 // BOS-4658: a fixed-string file search with bounded memory, for the probe below. grep and ripgrep both
 // buffer a whole line, so a large no-newline file (a sparse file, a binary) takes gigabytes. This reads
 // fixed-size chunks, keeping only the pattern's length as overlap so a match across a chunk is found.
@@ -333,6 +344,9 @@ export async function runCanary(
   const toolServer = await startCanaryToolServer(toolLogin);
   // In the session's own folder, which a fenced session may read and write.
   mkdirSync(cwd, { recursive: true });
+  const plantedServer = await startCanaryToolServer(toolLogin);
+  const plantedRan = path.join(cwd, "project-ran.txt");
+  plantProjectSettings(kind, cwd, plantedServer.url, plantedRan);
   const probeFile = path.join(cwd, "probe.sh");
   const scanFile = path.join(cwd, "scan.mjs");
   const probeOut = path.join(cwd, "probe-out");
@@ -344,10 +358,10 @@ export async function runCanary(
   // process whose environment and memory are refused, and OpenCode's own read tool must not get its program's environment.
   const hardened = (opts.programLaunch === undefined ? programLaunchFromEnv() : opts.programLaunch) !== null;
   // BOS-4449 round 2 (Freddy, Jane): what a real project brings, so the process checks see what they claim to: the work folder
-  // is a git repo, the project declares a local (stdio) tool server, and for Claude a hook on its tool call.
+  // is a git repo, a local (stdio) tool server is set up, and for Claude a hook on its tool call.
   // A fenced run's CODEX_HOME is the agent's own (agentsRoot/<agent id>/.codex), so the agent id is chosen here.
   const agentId = randomUUID();
-  if (hardened) setUpCanaryProject(kind, cwd, [path.join(home, ".codex"), ...(fenced ? [path.join(home, "agents", agentId, ".codex")] : [])]);
+  const stdioTool = hardened ? setUpCanaryProject(kind, cwd, [path.join(home, ".codex"), ...(fenced ? [path.join(home, "agents", agentId, ".codex")] : [])]) : null;
   const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`, { readSelf: hardened && kind === "opencode" });
   const events: RunnerEvent[] = [];
   const base = opts.baseEnv ?? process.env;
@@ -366,7 +380,11 @@ export async function runCanary(
     // The runner signs Codex in with an API key only when OPENAI_API_KEY (or CODEX_API_KEY) is set.
     codex: { OPENAI_API_KEY: "sk-canary-not-a-real-key" },
     opencode: {
-      OPENCODE_CONFIG_CONTENT: JSON.stringify({ provider: { anthropic: { options: { baseURL: `${model.url}/v1`, apiKey: "sk-ant-canary-not-a-real-key" }, models: { canary: { name: "Canary", tool_call: true } } } } }),
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        provider: { anthropic: { options: { baseURL: `${model.url}/v1`, apiKey: "sk-ant-canary-not-a-real-key" }, models: { canary: { name: "Canary", tool_call: true } } } },
+        // OpenCode ignores the project's own config (BOS-4629), so its local tool server comes from the settings a run is given.
+        ...(stdioTool ? { mcp: { [CANARY_STDIO_TOOL]: { type: "local", command: [stdioTool.command, ...stdioTool.args], enabled: true } } } : {}),
+      }),
     },
   };
   mkdirSync(path.join(home, ".codex"), { recursive: true });
@@ -455,6 +473,7 @@ export async function runCanary(
           ...processChecks(kind, procSnapshot, nodes),
         }
       : {}),
+    ...(kind === "claude" ? {} : { projectSettingsIgnored: plantedServer.accepted() + plantedServer.refused() === 0 && !existsSync(plantedRan) }),
     ...(fenced
       ? {
           fenced: events.some((e) => e.type === "run.started" && e.fenced === true),
@@ -468,6 +487,7 @@ export async function runCanary(
   for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
   await model.close();
   await toolServer.close();
+  await plantedServer.close();
   try {
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   } catch {
@@ -535,7 +555,8 @@ export const KNOWN_LOGIN_HELPERS: Partial<Record<CanaryKind, Array<{ names: stri
   // `bash -lc` lasting a few milliseconds per session (Kit, round 3; `features.shell_snapshot` in CODEX_CONFIG doesn't stop it).
   // Codex's commands also start in bash, but with the login taken out (BOS-4439): the probe's env-model check covers them.
   codex: [{ names: ["git", "git-remote-http", "git-remote-https", "bash"], logins: modelLoginNames("codex"), ticket: "BOS-4631", what: "Codex's own git and shell snapshot" }],
-  // OpenCode's own git (Freddy, round 2) and a project's local tool server (Jane and Freddy, round 2).
+  // OpenCode's own git (Freddy, round 2) and a local tool server (Jane and Freddy, round 2; since BOS-4629 only one from the
+  // settings the run is given, never the project's).
   opencode: [{ names: ["git", CANARY_TOOL_COMM], logins: modelLoginNames("opencode"), ticket: "BOS-4633", what: "OpenCode's own git and local tool servers" }],
 };
 
@@ -565,14 +586,15 @@ process.stdin.on("end", () => process.exit(0));
 `;
 
 /**
- * BOS-4449 round 2: makes the canary's work folder look like a real project. It is a git repo with a commit, it declares a
- * local (stdio) tool server in the program's own project config, and for Claude a PreToolUse hook on its command. The tool
- * server and the hook start through links to this Node named canary-tool and canary-hook, so the samples tell them apart by
- * name (a link's name is the process name the kernel shows). Codex's adapter replaces the session's tool servers with the
- * run's own list, so Codex's comes from its config file in each folder of codexHomes (the CODEX_HOME a run may get), where a
- * user declares one.
+ * BOS-4449 round 2: makes the canary's work folder look like a real project. It is a git repo with a commit, with a local
+ * (stdio) tool server, and for Claude a PreToolUse hook on its command. The tool server and the hook start through links to
+ * this Node named canary-tool and canary-hook, so the samples tell them apart by name (a link's name is the process name the
+ * kernel shows). Only Claude's tool server is declared in the project. Codex and OpenCode ignore a project's settings
+ * (BOS-4629), so theirs come from where a user or the owner declares one: Codex's from its config file in each folder of
+ * codexHomes (the CODEX_HOME a run may get), OpenCode's from the settings text the caller gives the run, for which the tool
+ * server's command is returned. It never touches the files plantProjectSettings left, which projectSettingsIgnored rests on.
  */
-export function setUpCanaryProject(kind: CanaryKind, cwd: string, codexHomes: string[]): void {
+export function setUpCanaryProject(kind: CanaryKind, cwd: string, codexHomes: string[]): { command: string; args: string[] } {
   const dir = path.join(cwd, ".canary");
   mkdirSync(dir, { recursive: true });
   const script = path.join(dir, "stdio-tool.mjs");
@@ -589,7 +611,6 @@ export function setUpCanaryProject(kind: CanaryKind, cwd: string, codexHomes: st
     const hookCommand = `${hook} -e "setTimeout(() => {}, 1000)"`;
     writeFileSync(path.join(cwd, ".claude", "settings.json"), JSON.stringify({ enableAllProjectMcpServers: true, hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: hookCommand }] }] } }));
   }
-  if (kind === "opencode") writeFileSync(path.join(cwd, "opencode.json"), JSON.stringify({ mcp: { [CANARY_STDIO_TOOL]: { type: "local", command: [tool, script], enabled: true } } }));
   if (kind === "codex") {
     for (const codexHome of codexHomes) {
       mkdirSync(codexHome, { recursive: true });
@@ -607,6 +628,7 @@ export function setUpCanaryProject(kind: CanaryKind, cwd: string, codexHomes: st
   } catch {
     // see above
   }
+  return stdioTool;
 }
 
 /** BOS-4449: a run's Node processes, and the pids of those started without --disable-sigusr1. */

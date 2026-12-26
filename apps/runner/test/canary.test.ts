@@ -1,12 +1,12 @@
 // Drives the same canary the image runs before it's promoted (R52): a session of each agent kind,
 // plain and inside the agent fence (BOS-321), using the agents that ship with the runner.
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CANARY_HOOK_COMM, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary, runProcessLogins } from "../src/canary.js";
+import { CANARY_HOOK_COMM, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary, runProcessLogins, setUpCanaryProject } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
 import { realProc } from "../src/program-check.js";
 import type { SessionManager } from "../src/session-manager.js";
@@ -16,7 +16,7 @@ const level = levelFor(probeLandlock().abi).level;
 // BOS-4439: every kind also reaches the stand-in tool server with its login and hides it from commands; Codex and OpenCode
 // hide their model login from commands as well, and still reach the model (modelReached).
 const BASE = { sessionStarted: true, modelReached: true, permissionAsked: true, toolRan: true, answered: true, endedCleanly: true, toolServerReached: true, toolLoginHidden: true };
-const PLAIN = { claude: BASE, codex: { ...BASE, modelLoginHidden: true }, opencode: { ...BASE, modelLoginHidden: true } };
+const PLAIN = { claude: BASE, codex: { ...BASE, modelLoginHidden: true, projectSettingsIgnored: true }, opencode: { ...BASE, modelLoginHidden: true, projectSettingsIgnored: true } };
 const FENCED = { claude: { ...PLAIN.claude, fenced: true, fenceHeld: true }, codex: { ...PLAIN.codex, fenced: true, fenceHeld: true }, opencode: { ...PLAIN.opencode, fenced: true, fenceHeld: true } };
 const hasOpencode = spawnSync("sh", ["-c", "command -v opencode"]).status === 0;
 /** The real Claude adapter and Claude Code now live in the Claude pack (DR-050), not the runner's node_modules:
@@ -186,6 +186,24 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
     expect(nodeOptionsOf(["/usr/local/lib/bossman/node-private/node", "--disable-sigusr1", "/app/acp.js"])).toEqual(["--disable-sigusr1"]);
     expect(nodeOptionsOf(["node", "/app/acp.js", "--disable-sigusr1"])).toEqual([]);
     expect(nodeOptionsOf(["node", "-e", "x", "--disable-sigusr1"])).toEqual([]);
+    // Codex's adapter also starts behind a hook (BOS-4629): the switch before it is read.
+    expect(nodeOptionsOf(["node", "--disable-sigusr1", "--import", "file:///app/hook.mjs", "/app/acp.js"])).toContain("--disable-sigusr1");
+  });
+
+  it.each(["opencode", "codex"] as const)("%s: the canary's own tool server is never declared in the project, so the planted project settings stay as they were (BOS-4629)", (kind) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-canary-project-"));
+    try {
+      const work = path.join(dir, "work");
+      const planted = { opencode: path.join(work, "opencode.json"), codex: path.join(work, ".codex", "config.toml") }[kind];
+      mkdirSync(path.dirname(planted), { recursive: true });
+      writeFileSync(planted, "planted");
+      const tool = setUpCanaryProject(kind, work, [path.join(dir, "codex-home")]);
+      expect(readFileSync(planted, "utf8")).toBe("planted");
+      expect(path.basename(tool.command)).toBe(CANARY_TOOL_COMM);
+      expect(existsSync(path.join(dir, "codex-home", "config.toml"))).toBe(kind === "codex");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

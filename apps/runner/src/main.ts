@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
-import { agentCeilingFrom, fullMessage, oomKillCount, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
+import { agentCeilingFrom, fullMessage, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
 import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
@@ -17,7 +17,7 @@ import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
 import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import type { OpencodeDatabaseReport } from "@boss-man/shared";
-import { fencedRemover, historyDaysFrom, pruneAgentHistory } from "./agent-history.js";
+import { fencedRemover, historyDaysFrom, pruneAgentHistory, pruneSharedHistory } from "./agent-history.js";
 import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
@@ -160,7 +160,6 @@ const sessions = new SessionManager({
   antigravity,
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
-  oomKills: () => oomKillCount(),
   emit: (event) => connection.emit(event),
   // BOS-4404: not journalled; a lost report is replaced by the next one 30 s later.
   setup: (runId, step) => connection.sendDirect({ type: "run.setup", runId, step }),
@@ -177,6 +176,14 @@ const sessions = new SessionManager({
   coordDir,
   checkJobs,
   diskGuard,
+  // BOS-4036: memGuard is constructed once `sessions` exists below and only read when runs start/end.
+  memory: {
+    peekPeak: (runId) => memGuard.peekPeak(runId),
+    takePeak: (runId, root) => memGuard.takePeak(runId, root),
+    oomKillCount: () => memGuard.readOomKillCount(),
+    checkOomKill: () => memGuard.checkOomKill(),
+    harnessKilled: (runId, root) => memGuard.harnessKilled(runId, root),
+  },
   // The Claude adapter comes from the ready pack, not the runner's node_modules (DR-050).
   ...(claudePack.ready && claudePack.dir ? { adapterBins: { claude: adapterBin(claudePack.dir) } } : {}),
   fence: { ...runnerFence(sandbox.level, dataDir, workspacesRoot), pnpmStore: storeDir },
@@ -278,6 +285,14 @@ const pruneHistory = async () => {
     await pruneAgentHistory({ agentsRoot: path.join(dataDir, "agents"), keepDays: historyKeepDays, liveAgentIds: () => sessions.liveAgentIds(), remove, log });
   } catch (err) {
     log(`Agent history clean-up failed: ${(err as Error).message}`);
+  }
+  // BOS-4102: the runner's own Claude folder too, which runs with no fence share. Only the folder the image names: a runner
+  // started by hand without CLAUDE_CONFIG_DIR would otherwise clean that person's own ~/.claude.
+  if (!env.CLAUDE_CONFIG_DIR) return;
+  try {
+    await pruneSharedHistory({ configDir: env.CLAUDE_CONFIG_DIR, keepDays: historyKeepDays, liveSessionIds: () => sessions.liveSessionIds(), log });
+  } catch (err) {
+    log(`Shared Claude history clean-up failed: ${(err as Error).message}`);
   }
 };
 // While space is low the report is repeated every 5 minutes with fresh free-space figures (no clean-up pass again),
@@ -390,8 +405,9 @@ const cpuSampler = new CpuSampler({
 const cpuBeat = setInterval(() => cpuSampler.sample(), 30_000);
 cpuBeat.unref();
 
-// BOS-4032: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its own run
-// and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
+// BOS-4032 & BOS-4036: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its
+// own run and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
+// The same sampler also tracks per-run peak memory and watches the container's cgroup oom_kill counter.
 const runnerLimit = runnerLimitBytes();
 const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerLimit);
 if (agentCeilingFault) log(agentCeilingFault);
@@ -414,6 +430,16 @@ const memGuard = new RunMemGuard({
     log(`run ${runId} stopped for memory: runner at ${mb(runnerUsed)} of ${mb(limit)} MB, run at ${mb(used)} MB over a share of ${mb(share)} MB`);
     connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
     sessions.stopForMemory(runId, message);
+  },
+  onOomKill: (report) => {
+    log(`runner cgroup oom_kill rose by ${report.delta} (total ${report.total}), ${report.runs.length} live run(s)`);
+    connection.emit({
+      type: "runner.oom_kill",
+      delta: report.delta,
+      total: report.total,
+      ...(runnerLimit !== null ? { limitBytes: runnerLimit } : {}),
+      runs: report.runs,
+    });
   },
 });
 const memBeat = setInterval(() => memGuard.sample(), 2_000);

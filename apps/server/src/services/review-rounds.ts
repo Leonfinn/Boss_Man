@@ -10,7 +10,7 @@ import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type Migr
 import { agents, decisions, reviewDiffPins, reviewRequests, runners, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { RunnerGone } from "./runners.js";
+import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
@@ -25,6 +25,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
+import { notifyStaleHoldWording } from "./hold-wording.js";
 import { sendBackDetail } from "./boss-man-moves.js";
 
 export type DiffPin = { runId: string; baseCommit: string; head: string; diffHash: string; staleBase: string | null };
@@ -57,13 +58,17 @@ export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, c
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
   if (!runner) throw new ReviewError(409, "The company has no runner.");
   try {
-    return await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({
-      type: "workspace.diff",
-      requestId,
-      projectId: t.projectId,
-      ticketId,
-      ...(range === "last_turn" ? { range } : { baseRef: defaultBranch, ...(pin ? { pinnedBase: pin.baseCommit, pinnedHead: pin.head } : {}) }),
-    }));
+    return await deps.runners.request<WorkspaceDiff>(
+      runner.id,
+      (requestId) => ({
+        type: "workspace.diff",
+        requestId,
+        projectId: t.projectId,
+        ticketId,
+        ...(range === "last_turn" ? { range } : { baseRef: defaultBranch, ...(pin ? { pinnedBase: pin.baseCommit, pinnedHead: pin.head } : {}) }),
+      }),
+      RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS,
+    );
   } catch (err) {
     throw new ReviewError(409, (err as Error).message);
   }
@@ -136,7 +141,11 @@ export async function migrations(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
   if (!runner) return { needed: null, reason: "The company has no runner, so there was nothing to compare." };
   try {
-    return await deps.runners.request<MigrationsResult>(runner.id, (requestId) => ({ type: "workspace.migrations", requestId, projectId: t.projectId, ticketId, target: defaultBranch, others }));
+    return await deps.runners.request<MigrationsResult>(
+      runner.id,
+      (requestId) => ({ type: "workspace.migrations", requestId, projectId: t.projectId, ticketId, target: defaultBranch, others }),
+      RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS,
+    );
   } catch (err) {
     return { needed: null, reason: `I couldn't check the migration numbers: ${(err as Error).message}` };
   }
@@ -400,7 +409,7 @@ export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets
 
 /** Approval is final unless the owner signs off (R48); then it asks them. The CEO cannot stand in for that. */
 export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets.$inferSelect, o: { reviewer: string; reviewerAgentId?: string | null; background?: boolean; causedByRunId?: string | null }) {
-  const { db, deps } = ctx;
+  const { db, deps, state: reviewState } = ctx;
   const ticketId = t.id;
   // A reviewer's hold (BOS-808): the pass stands but nothing lands, asks the owner or starts a check until it is released.
   if (await openHold(db, ticketId)) return { verdict: "approved" as const, outcome: "held" as const, delivered: "passed; the merge is held by a reviewer and goes on once the hold is released" };
@@ -457,6 +466,16 @@ export async function approve(this: ReviewSelf, ctx: ReviewCtx, t: typeof ticket
     const id = await raiseSignoffCard(db, t, { reviewer: o.reviewer, reviewerAgentId: o.reviewerAgentId!, head, earlier: prior.earlier, files, ...(conflictsBecause ? { conflictsBecause } : {}) });
     await lineEvent(db, t, { event: "hold_started", hold: "sign_off", decisionId: id ?? null });
     return { verdict: "approved" as const, outcome: "owner_review" as const, delivered: `the owner reviews ${riskOf(t.risk)}-risk work; decision ${id}` };
+  }
+  // BOS-4290: the owner's own approval may end a named hold; look for old hold wording still in the company.
+  if (!o.reviewerAgentId) {
+    await notifyStaleHoldWording(db, {
+      companyId: t.companyId,
+      trigger: { action: "approval", ticketId: t.id, cardTitle: t.title },
+      texts: [t.title, t.body, t.stateNote, t.plan, t.ceoPlan],
+      wake: reviewState.wake ? (w) => reviewState.wake!(w.agentId, { reason: w.reason, note: w.note, priority: w.priority }) : undefined,
+      now: new Date(),
+    }).catch((err) => console.warn(`checking stale hold wording after the owner's approval failed: ${(err as Error).message}`));
   }
   return this.landApproved(ticketId, o);
 }

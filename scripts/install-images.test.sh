@@ -369,6 +369,15 @@ if ! inst > "$T/inst1.log" 2>&1; then
 fi
 ok "install-images.sh installed and the server answers /api/health"
 grep -q 'made the keys' "$T/inst1.log" && ok "the script made the keys" || bad "the script did not say it made the keys: $(tr '\n' ';' < "$T/inst1.log" | cut -c1-500)"
+grep -Eq 'One-time setup code: [23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}(-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}){3}' "$T/inst1.log" && ok "the script printed the one-time setup code" || bad "the script did not print the one-time setup code: $(tr '\n' ';' < "$T/inst1.log" | cut -c1-500)"
+# BOS-4208: the really started server refuses a sign-up without the code (no account is made), and the guides' "print it again"
+# command, exactly as pasted, prints the same code. Its output is shown with the code masked.
+setup_refused="$(curl -sS -o "$T/setup-403.log" -w '%{http_code}' -H 'content-type: application/json' -d '{"username":"ci","password":"correct horse battery"}' "http://127.0.0.1:${INSTALL_HOST_PORT:-31100}/api/setup" 2>&1)"
+[ "$setup_refused" = 403 ] && ok "the server refuses a sign-up without the setup code" || bad "a sign-up without the setup code gave '$setup_refused', wanted 403"
+(cd "$T/install" && COMPOSE_PROJECT_NAME="$P" && export COMPOSE_PROJECT_NAME && docker compose --env-file images.env -f docker-compose.images.yml run --rm setup) > "$T/setup-again.log" 2>&1 || bad "running setup again"
+echo "--- setup run again (code masked):"; sed -E 's/(One-time setup code: ).*/\1XXXX-XXXX-XXXX-XXXX/' "$T/setup-again.log"
+code_line() { grep -oE 'One-time setup code: [A-Z0-9-]+' "$1" | tail -n 1; }
+[ -n "$(code_line "$T/setup-again.log")" ] && [ "$(code_line "$T/setup-again.log")" = "$(code_line "$T/inst1.log")" ] && ok "setup run again prints the same setup code" || bad "setup run again did not print the same setup code"
 grep -qxF 'BOSSMAN_BIND=127.0.0.1' "$T/install/images.env" && ok "the script wrote the address into images.env" || bad "images.env lacks BOSSMAN_BIND"
 # Read the files as uid 1000, the server's user (root without capabilities cannot read them), and compare only a hash.
 limg="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-launcher@$(grep '^BOSSMAN_LAUNCHER_DIGEST=' "$T/run.env" | cut -d= -f2)"

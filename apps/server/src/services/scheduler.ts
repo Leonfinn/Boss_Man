@@ -62,6 +62,7 @@ import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
+import { FEEDBACK_NOTE_REASON, mergeFeedbackNoteWakeText } from "./feedback-wake.js";
 export { WAKE_CLASS, wakeClass, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 
 export type Limits = {
@@ -293,6 +294,10 @@ export type WakeInput = {
   replyLane?: boolean;
   /** BOS-3703: a "decision" wake for the CEO that can wait in the CEO's batch (a lesson card). Other reasons are placed by wake-classes.ts. Not stored. */
   batch?: boolean;
+  /** BOS-4261: the CEO fallback wording for a merged feedback-note wake (no Support agent). Not stored. */
+  feedbackForCeo?: boolean;
+  /** BOS-4261: the company's Support agent is paused, for the CEO fallback wording. Not stored. */
+  feedbackPausedSupport?: boolean;
 };
 
 /**
@@ -1279,7 +1284,7 @@ export function schedulerService(
     if (!t) return null;
     // BOS-4177 / BOS-3884: a stale system wake queued before (or while) the ticket was held before review by a same-files
     // overlap hold (in Review with reviewHeldAt, or still in Blocked before migration) must not launch a "still held" run.
-    // BOS-3682: no card re-check wake is booked any more (a card left in a re-check returns to the owner at its deadline), so none is kept.
+    // BOS-3682: no card re-check wake is booked any more, so none is kept.
     if ((t.state === "blocked" || (t.state === "review" && !!t.reviewHeldAt)) && t.assignee === w.agentId && HELD_BEFORE_REVIEW_DROP_REASONS.has(w.reason) && (await isHeldBeforeReview(db, w.ticketId))) {
       return "the ticket is held before review behind another ticket's merge, so there was nothing to do";
     }
@@ -2133,14 +2138,15 @@ export function schedulerService(
      * waiting for the same agent, ticket and reason, held for that reason's batch window; and
      * otherwise a new wake is queued, through every guard in wake().
      */
-    async notify(agentId: string, input: Omit<WakeInput, "agentId" | "defer" | "steerRunId">): Promise<WakeResult> {
+    async notify(agentId: string, input: Omit<WakeInput, "agentId" | "steerRunId">): Promise<WakeResult> {
       const ticketId = input.ticketId ?? null;
       const note = input.note ?? null;
       const urgent = await isUrgentTicket(ticketId);
       const priority = input.priority ?? 2;
       const t = now();
       // Chat runs have their own tools, and a watch report, a tree-stopped brief or a retro (its duty lines go in the prompt) is built from its wake, so none takes a steer.
-      if (note && input.reason !== CHAT_REASON && !isReplyLane(input.reason) && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && input.reason !== RETRO_REASON) {
+      // BOS-4261 review: a feedback note never steers into a live run, so notes always join the one waiting wake (a public portal cannot feed a running agent).
+      if (note && !input.defer && input.reason !== CHAT_REASON && !isReplyLane(input.reason) && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && input.reason !== RETRO_REASON && input.reason !== FEEDBACK_NOTE_REASON) {
         // BOS-3305: a run started by a wake with no ticket of its own (a chased or nudged run whose note names one ticket) is recorded
         // on that ticket but opens in the agent's own folder. A notice for the ticket (a review send-back) steered into it would be
         // read there and could not be acted on, and nothing would start a run in the checkout. Only a review run is the exception
@@ -2159,7 +2165,7 @@ export function schedulerService(
       }
       // How long a reason waits for more of itself; 0 still joins a wake that is already waiting.
       // An urgent ticket's note takes no wait at all (BOS-253): no batch window and no quiet hours.
-      const window = ({ [ANSWER_REASON]: limits.answerBatchMs, [REVIEW_REASON]: limits.reviewBatchMs, unblocked: limits.quickBatchMs, assigned: limits.quickBatchMs, [WIKI_REASON]: limits.wikiBatchMs } as Record<string, number>)[input.reason] ?? 0;
+      const window = ({ [ANSWER_REASON]: limits.answerBatchMs, [REVIEW_REASON]: limits.reviewBatchMs, unblocked: limits.quickBatchMs, assigned: limits.quickBatchMs, [WIKI_REASON]: limits.wikiBatchMs, [FEEDBACK_NOTE_REASON]: limits.quickBatchMs } as Record<string, number>)[input.reason] ?? 0;
       // BOS-2172: a note sent after its ticket was finished never joins a wake queued before that: the scheduler drops
       // those by their creation time, and the new note (the owner or a colleague writing on a done ticket) must still wake.
       const [closed] = ticketId ? await db.select({ at: tickets.stateChangedAt }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "done"))) : [];
@@ -2178,10 +2184,14 @@ export function schedulerService(
         const swapped = ag ? await this.replyLane(ag, input) : undefined;
         if (swapped) return swapped;
       }
-      if (!waiting) return this.wake({ ...input, agentId, ...(window > 0 && !urgent ? { defer: { until: new Date(t.getTime() + window), why: `waiting briefly for more "${input.reason}"` } } : {}) });
+      const batchDefer = window > 0 && !urgent ? { until: new Date(t.getTime() + window), why: `waiting briefly for more "${input.reason}"` } : null;
+      const initialDefer = !urgent && input.defer && (!batchDefer || input.defer.until > batchDefer.until) ? input.defer : batchDefer;
+      if (!waiting) return this.wake({ ...input, agentId, ...(initialDefer ? { defer: initialDefer } : {}) });
       // Each note waits the window again, up to answerBatchMaxMs after the first.
       const latest = Math.min(waiting.createdAt.getTime() + limits.answerBatchMaxMs, t.getTime() + window);
       let notBefore = waiting.status === "deferred" && waiting.notBefore ? new Date(Math.max(waiting.notBefore.getTime(), latest)) : waiting.notBefore;
+      const forcedDefer = !urgent && input.defer && (!notBefore || input.defer.until > notBefore) ? input.defer : null;
+      if (forcedDefer) notBefore = forcedDefer.until;
       // A high-priority note ends a quiet-hours or quota-held wait (BOS-227), and so does any note
       // on an urgent ticket (BOS-253): the wait may have been set by the routine work it joined.
       const holds = waiting.statusReason === "quiet hours" || waiting.statusReason === WORKING_HOURS_REASON || waiting.statusReason?.startsWith("subscription ");
@@ -2193,10 +2203,18 @@ export function schedulerService(
       const listed = !note || !!waiting.note?.includes(input.reason === REVIEW_REASON ? (note.split(" ")[1] ?? "\0") : note);
       // A newer scheduled wake replaces the unstarted one (DR-002), since it says what is true now;
       // the watch and tree wakes list tickets, so theirs add to the list instead.
-      const replaces = wakeClassOf(input) === "scheduled" && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && !!note;
+      const replaces = wakeClassOf(input) === "scheduled" && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && input.reason !== FEEDBACK_NOTE_REASON && !!note;
+      const mergedNote =
+        input.reason === FEEDBACK_NOTE_REASON && note
+          ? mergeFeedbackNoteWakeText(waiting.note, note, { forCeo: !!input.feedbackForCeo, pausedSupport: !!input.feedbackPausedSupport })
+          : replaces
+            ? note
+            : listed
+              ? waiting.note
+              : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n");
       const [row] = await db
         .update(wakes)
-        .set({ ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}), note: replaces ? note : listed ? waiting.note : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n"), priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : {}) })
+        .set({ ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}), note: mergedNote, priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : forcedDefer && waiting.status !== "deferred" ? { status: "deferred" as const, statusReason: forcedDefer.why } : {}) })
         .where(eq(wakes.id, waiting.id))
         .returning();
       if (release && deps.tickOnWake !== false) void this.tick().catch((err) => deps.log?.(`scheduler pass after a wake failed: ${(err as Error).message}`));
@@ -3257,11 +3275,13 @@ export function schedulerService(
       for (const s of stamped) {
         const [w] = await db.select({ id: tickets.id, title: tickets.title, state: tickets.systemState, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, s.blockedId));
         if (!w?.assigneeAgentId || w.state === "done") continue;
+        // BOS-4612: a ticket already done released its until-done links in onTicketDone; don't wake them a second time.
+        if (blocker?.state === "done") continue;
         await this.notify(w.assigneeAgentId, {
           ticketId: w.id,
           reason: "unblocked",
           causedByRunId,
-          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is ${blocker?.state === "done" ? "done" : "not done yet"}, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
+          note: `"${blocker?.title ?? "A ticket"}", which "${w.title}" waits on until done, has merged. It is not done yet, and a merged ticket can stay open a long time (for example an after-merge watch). ${s.reason ? `The reason given for waiting until done: ${s.reason}. ` : ""}This is the only time you are asked: if "${w.title}" only needed the merge, change the link to merged (update_ticket waitsOn add with until "merged") and it is released; if it needs done, leave it. Boss Man does not ask again.`,
         });
         woken++;
       }
@@ -3269,19 +3289,43 @@ export function schedulerService(
     },
 
     /**
+     * BOS-4612: frees the tickets waiting on `ticketId`. A merged ticket that is not done yet frees only its "until
+     * merged" links; a done ticket frees every link. Each release is guarded on its own, so one failure never undoes the
+     * merge or stops the others; the regular sweeps catch a failed one later.
+     */
+    async releaseDependents(ticketId: string, causedByRunId?: string | null): Promise<number> {
+      const [blocker] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
+      const dependents = await db
+        .select({ id: ticketDependencies.blockedTicketId })
+        .from(ticketDependencies)
+        .where(blocker?.state === "done" ? eq(ticketDependencies.blockerTicketId, ticketId) : and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
+      for (const { id } of dependents) {
+        try {
+          // BOS-3663: a same-files hold that lifts says whether the ticket is free or what still holds it, once.
+          // BOS-4612: a merged ticket now moves to done before its releases run, so the lift line is posted from here too.
+          if (blocker?.mergeCommit) await noteOverlapBlockerMerged(db, id, ticketId, now());
+          await this.releaseIfUnblocked(id, causedByRunId);
+        } catch (err) {
+          // BOS-4612: a failed release must not fail the landing or stop the other releases; the log says why it stayed held.
+          console.warn(`releasing ticket ${id} after ${ticketId} failed; the sweep tries again: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
+      // ledger's own pass writes the same row (a no-op twice), so a failure here only delays it by a minute.
+      if (dependents.length) await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);
+      return dependents.length;
+    },
+
+    /**
      * After a ticket's branch merges (BOS-989): dependents that wait on it "until merged" are released the same
      * way as when it is done, so their assignee is woken (BOS-603/742). A dependent waiting until done is left alone
-     * by releaseIfUnblocked, which still sees the blocker unfinished.
+     * by releaseIfUnblocked, which still sees the blocker unfinished. BOS-4612: `deferReleases` runs only the quick
+     * one-off steps now, so the caller can record every merged ticket before any release.
      */
-    async onTicketMerged(ticketId: string, causedByRunId?: string | null) {
+    async onTicketMerged(ticketId: string, causedByRunId?: string | null, opts?: { deferReleases?: boolean }) {
       // BOS-4470: every open clash record this ticket is part of ends with its merge.
       await clearClashesOf(db, ticketId, now());
-      const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
-      for (const { id } of dependents) {
-        // BOS-3663: a same-files hold that lifts says whether the ticket is free or what still holds it, once.
-        await noteOverlapBlockerMerged(db, id, ticketId, now());
-        await this.releaseIfUnblocked(id, causedByRunId);
-      }
+      if (!opts?.deferReleases) await this.releaseDependents(ticketId, causedByRunId);
       await this.confirmDoneLinks(ticketId, causedByRunId);
       // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
       // ledger's own pass writes the same row (a no-op twice), so a failure here only delays it by a minute.
@@ -3403,8 +3447,10 @@ export function schedulerService(
     /**
      * After a ticket is done: dependents whose blockers are all resolved move to ready,
      * and their assignees are woken. Wakes caused by an agent's run carry the chain depth.
+     * BOS-4612: `deferDependents` skips those releases now, so a merge can close every ticket it carried before
+     * releasing the tickets held behind any of them.
      */
-    async onTicketDone(ticketId: string, causedByRunId?: string | null) {
+    async onTicketDone(ticketId: string, causedByRunId?: string | null, opts?: { deferDependents?: boolean }) {
       await this.releaseWorkspace(ticketId);
       // BOS-2309: a run still working this ticket (another agent's, or the old assignee's) is asked to wrap up and free its slot (a request, not a forced end).
       // The runner is found by company, as the steer path does: the runs table records no runner, and a company has one.
@@ -3431,10 +3477,8 @@ export function schedulerService(
       // BOS-3690: the owner watches the Decisions queue for finished reports, so a marked report that closes also gets a
       // plain "Got it" card naming the ticket and the page it wrote. Independent of the chat wake above.
       await raiseReportCard(db, ticketId, now()).catch(() => []);
-      const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, ticketId));
-      for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
-      // DR-085 (BOS-3245): as in onTicketMerged, from the stored done time.
-      if (dependents.length) await startForBlockers(db, { blockerIds: [ticketId] }).catch(() => 0);
+      // BOS-4612: a merged ticket moving to done releases its waiting tickets through the same guarded loop as a merge.
+      if (!opts?.deferDependents) await this.releaseDependents(ticketId, causedByRunId);
       // BOS-3249 (design 4G): a done ticket may be the last of its feature; the ledger books its "not released" deadline.
       const [doneFeature] = await db.select({ featureId: tickets.featureId }).from(tickets).where(eq(tickets.id, ticketId));
       if (doneFeature?.featureId) await startForFeatures(db, { featureIds: [doneFeature.featureId] }).catch(() => 0);
