@@ -71,12 +71,28 @@ export async function preCompressDir(dir: string): Promise<{ file: string; bytes
 
 /** The Vite plugin: after the build finishes writing `dist`, add the sidecars. Reported in the build log. */
 export function preCompress(): Plugin {
+  let buildFailed = false;
+  let outDir = path.resolve("dist");
   return {
     name: "boss-man:pre-compress",
     apply: "build",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    buildStart() {
+      buildFailed = false;
+    },
+    buildEnd(error) {
+      if (error) buildFailed = true;
+    },
+    renderError(error) {
+      if (error) buildFailed = true;
+    },
     async closeBundle() {
-      const dir = path.resolve("dist");
-      const files = await preCompressDir(dir);
+      // BOS-4713: Vite still calls closeBundle after a failed build. On a fresh checkout there is no dist/ yet,
+      // so readdir would throw ENOENT and hide the bundler's real error.
+      if (buildFailed) return;
+      const files = await preCompressDir(outDir);
       if (files.length === 0) return;
       const saved = files.reduce((n, f) => n + (f.saved.br ?? 0), 0);
       const total = files.reduce((n, f) => n + f.bytes, 0);

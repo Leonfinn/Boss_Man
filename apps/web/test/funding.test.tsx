@@ -6,6 +6,7 @@ import { Funding, Settings } from "../src/pages/Settings";
 import { ProjectBudgets } from "../src/pages/settings/Funding";
 import { FundingCards } from "../src/pages/Funding";
 import { OLLAMA_PRICE_SOURCE } from "@boss-man/shared";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -27,6 +28,18 @@ describe("funding source provider", () => {
     fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "subscription" } });
     expect(provider.value).toBe("anthropic");
     expect(screen.getByText("What the provider controls")).toBeTruthy();
+  });
+
+  it("gives a local Ollama an address a runner can reach and says how to allow it (BOS-4797)", async () => {
+    stubFetchByUrl({ "/api/funding-sources": [] });
+    render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: [] } as Company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("What the provider controls"));
+    const text = (screen.getByText("What the provider controls").closest("details") as HTMLDetailsElement).textContent ?? "";
+    expect(text).toContain('"baseURL":"http://192.168.1.50:11434/v1"');
+    expect(text).not.toMatch(/"baseURL":"http:\/\/host\.docker\.internal/);
+    expect(text).toContain("OLLAMA_HOST=0.0.0.0:11434");
+    expect(text).toContain("Settings → Server and runner → This server → Network guard → Extra addresses for a company");
+    expect(text).toContain("192.168.1.50:11434");
   });
 });
 

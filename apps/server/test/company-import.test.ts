@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { companies, mcpServers } from "../src/db/schema.js";
+import { agents, companies, fundingSources, mcpServers } from "../src/db/schema.js";
 import { screenExtras, type Package } from "../src/services/company-import.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
@@ -96,6 +96,70 @@ describe("company import (docs/11, step 2)", () => {
     const decisions = JSON.stringify((await req("GET", "/api/decisions")).json());
     expect(decisions).not.toContain("Holiday Hours Copy was imported");
     expect((await req("GET", `/api/companies/${companyId}/import-checklist`)).statusCode).toBe(200);
+  });
+
+  // BOS-3586: imported agents with no account named are paid from a connected plan, so none starts unpaid.
+  it("links imported agents with no account named to a connected subscription plan (BOS-3586)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Plan Co" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    const plan = (await req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Plan Co Copy" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const [claude] = await db.select().from(fundingSources).where(eq(fundingSources.id, plan.id));
+    expect(claude).toBeTruthy();
+    const imported = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(imported.length).toBeGreaterThan(0);
+    for (const a of imported) expect(a.fundingSourceId).toBe(plan.id);
+  });
+
+  // BOS-3586 review: an import links only an account the new company can use, never another company's.
+  it("does not link imported agents to another company's account, only to a shared plan (BOS-3586 review)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Source Co" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    // Source Co's own plan: its secret is granted to Source Co only.
+    const { secret } = (await req("POST", "/api/secrets", { name: "Source Co Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-source-co-token" })).json();
+    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const own = (await db.insert(fundingSources).values({ name: "A Source Co Claude", kind: "subscription", provider: "anthropic", secretId: secret.id }).returning())[0]!;
+    // A plan with no stored secret can pay for any company, including the imported one.
+    const shared = (await req("POST", "/api/funding-sources", { name: "Z Shared Claude", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Imported Co" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    const imported = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(imported.length).toBeGreaterThan(0);
+    for (const a of imported) {
+      expect(a.fundingSourceId).toBe(shared.id);
+      expect(a.fundingSourceId).not.toBe(own.id);
+    }
+  });
+
+  // BOS-4794: a named account must fit every imported agent's program, the same rule the agent form saves with.
+  it("refuses a named account that can't run the imported agents' programs (BOS-4794)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Mismatch Source" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    const openai = (await req("POST", "/api/funding-sources", { name: "OpenAI key", kind: "api_payg", provider: "openai" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Mismatch Copy", fundingSourceId: openai.id });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().message).toContain("Celebrimbor");
+    expect(res.json().message).toContain("Claude Code can't run on OpenAI");
+    expect((await db.select().from(companies).where(eq(companies.name, "Mismatch Copy"))).length).toBe(0);
+    // A Claude plan can't run an OpenCode agent, though the plan's provider is allowed for OpenCode's program.
+    const planSrc = (await req("POST", "/api/funding-sources", { name: "Plan source", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const second = (await req("POST", "/api/companies", { name: "OpenCode Source" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${second.company.id}/agents`, { name: "Fern", agentKind: "opencode" });
+    const planZip = Buffer.from((await req("GET", `/api/companies/${second.company.id}/export`)).rawPayload).toString("base64");
+    const planRes = await req("POST", "/api/companies/import", { zip: planZip, name: "Plan Mismatch Copy", fundingSourceId: planSrc.id });
+    expect(planRes.statusCode).toBe(400);
+    expect(planRes.json().message).toContain("Fern");
+    expect(planRes.json().message).toContain("OpenCode can't use a Claude plan");
+    expect((await db.select().from(companies).where(eq(companies.name, "Plan Mismatch Copy"))).length).toBe(0);
   });
 
   // BOS-763: standing rules travel as plain text and the checklist lists them.
@@ -793,7 +857,7 @@ describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
     expect(await step("secrets")).toBe(true);
 
     // (2) Give each imported agent a funding source.
-    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    const funding = (await req("POST", "/api/funding-sources", { name: "Anthropic Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     const team = ((await req("GET", "/api/companies")).json() as Array<{ id: string; agents: Array<{ id: string; name: string }> }>).find((c) => c.id === companyId)!.agents;
     for (const a of team) expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id })).statusCode).toBe(200);
     expect(await step("funding")).toBe(true);
@@ -858,7 +922,7 @@ describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
   it("still ticks the unpause and funding steps after an imported agent is renamed", async () => {
     const { req } = await setup();
     const { companyId, step, agentsOf } = await importMoving(req);
-    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    const funding = (await req("POST", "/api/funding-sources", { name: "Anthropic Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     for (const a of await agentsOf()) {
       expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id, paused: false })).statusCode).toBe(200);
     }
