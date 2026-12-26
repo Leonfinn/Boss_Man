@@ -1,0 +1,371 @@
+// BOS-4925: a milestone's history and the scope it had when its date was set.
+// Every date set or change records the old and new date, who, when and why, and snapshots the tickets and points
+// in the milestone that day. From then on each ticket that joins or leaves is recorded as it happens. The day the
+// last ticket finishes, the day it was marked done is recorded. Existing milestones are filled in once from the
+// milestone review log and ticket creation times, and every such figure is marked estimated.
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import type { Db } from "../db/client.js";
+import { agents, companies, features, milestoneHistory, milestoneMembers, milestoneScopes, milestones, objectives, settings, tickets, wikiPages } from "../db/schema.js";
+import { ticketsOfMilestones } from "./milestone-tickets.js";
+
+export type MilestoneActor = { kind: "owner" | "agent" | "system"; agentId?: string | null };
+
+export type MilestoneChange = {
+  at: string;
+  oldDate: string | null;
+  newDate: string | null;
+  who: string | null;
+  reason: string | null;
+  estimated: boolean;
+};
+
+export type MilestoneScopeAtDate = { at: string; ticketCount: number; points: number; estimated: boolean };
+
+export type AddedSinceDateSet = {
+  count: number;
+  points: number;
+  tickets: Array<{ id: string; ref: string; title: string; points: number }>;
+};
+
+export type MilestoneHistoryView = {
+  /** The day its date was set, its first target date, every later date change, and the day it was marked done. */
+  dateSetAt: string | null;
+  firstTargetDate: string | null;
+  dateSetEstimated: boolean;
+  dateChanges: MilestoneChange[];
+  doneAt: string | null;
+  doneEstimated: boolean;
+  /** The latest scope recorded, the day its date was set or last changed. */
+  scope: MilestoneScopeAtDate | null;
+  /** Tickets and points added since that scope; null when no date has been set yet. */
+  addedSince: AddedSinceDateSet | null;
+};
+
+export const MILESTONE_HISTORY_BACKFILL_DONE = "milestone_history_backfill:bos-4925";
+
+/** Points of a sized ticket; a missing size, or one that reads as zero, adds nothing. Same rule as planning's forecast. */
+export const milestonePoints = (size: number | null | undefined): number => (typeof size === "number" && Number.isFinite(size) && size >= 1 ? Math.round(size) : 0);
+
+type MemberRow = { id: string; milestoneId: string; ref: string; title: string; size: number | null; createdAt: Date; state: string; changedAt: Date };
+
+/**
+ * The tickets in the given milestones now, under the roadmap's one rule: a ticket's own milestone wins, else its
+ * feature's. Cancelled tickets are left out, as they are from the roadmap's counts and points.
+ */
+export async function currentMilestoneMembers(db: Db, milestoneIds: string[]): Promise<Map<string, MemberRow[]>> {
+  const out = new Map<string, MemberRow[]>();
+  if (!milestoneIds.length) return out;
+  const rows = await db
+    .select({
+      id: tickets.id,
+      milestoneId: tickets.milestoneId,
+      featureMilestoneId: features.milestoneId,
+      title: tickets.title,
+      size: tickets.size,
+      createdAt: tickets.createdAt,
+      state: tickets.systemState,
+      changedAt: tickets.stateChangedAt,
+      number: tickets.number,
+      prefix: companies.ticketPrefix,
+    })
+    .from(tickets)
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .leftJoin(features, eq(features.id, tickets.featureId))
+    .where(
+      and(
+        sql`${tickets.outcome} is distinct from 'cancelled'`,
+        or(inArray(tickets.milestoneId, milestoneIds), and(isNull(tickets.milestoneId), inArray(features.milestoneId, milestoneIds))),
+      ),
+    )
+    .orderBy(asc(tickets.createdAt));
+  for (const r of rows) {
+    const msId = r.milestoneId ?? r.featureMilestoneId;
+    if (!msId || !milestoneIds.includes(msId)) continue;
+    const row: MemberRow = { id: r.id, milestoneId: msId, ref: `${r.prefix}-${r.number}`, title: r.title, size: r.size, createdAt: r.createdAt, state: r.state, changedAt: r.changedAt };
+    const list = out.get(msId) ?? [];
+    list.push(row);
+    out.set(msId, list);
+  }
+  return out;
+}
+
+/** Milestones a ticket counts under now: its own, else its feature's. */
+export async function milestoneIdsOfTicket(db: Db, ticket: { milestoneId: string | null; featureId: string | null }): Promise<string[]> {
+  const ids = new Set<string>();
+  if (ticket.milestoneId) ids.add(ticket.milestoneId);
+  if (ticket.featureId) {
+    const [f] = await db.select({ milestoneId: features.milestoneId }).from(features).where(eq(features.id, ticket.featureId));
+    if (f?.milestoneId) ids.add(f.milestoneId);
+  }
+  return [...ids];
+}
+
+async function hasMilestoneHistory(db: Db, milestoneId: string): Promise<boolean> {
+  const [row] = await db.select({ id: milestoneHistory.id }).from(milestoneHistory).where(eq(milestoneHistory.milestoneId, milestoneId)).limit(1);
+  return !!row;
+}
+
+/**
+ * Reconciles the recorded membership of each milestone with its tickets now, recording a join or a leave with who and
+ * when. A milestone with no history yet (one that existed before BOS-4925 and has not been backfilled) starts with
+ * estimated joins from each ticket's creation time, so nothing it cannot know is shown as fact.
+ */
+export async function syncMilestoneMembership(db: Db, milestoneIds: string[], at: Date, actor: MilestoneActor = { kind: "system" }): Promise<void> {
+  const ids = [...new Set(milestoneIds.filter(Boolean))];
+  if (!ids.length) return;
+  const current = await currentMilestoneMembers(db, ids);
+  const storedRows = await db.select().from(milestoneMembers).where(inArray(milestoneMembers.milestoneId, ids));
+  const stored = new Map<string, Map<string, (typeof storedRows)[number]>>();
+  for (const r of storedRows) {
+    const m = stored.get(r.milestoneId) ?? new Map();
+    m.set(r.ticketId, r);
+    stored.set(r.milestoneId, m);
+  }
+  for (const id of ids) {
+    const nowRows = current.get(id) ?? [];
+    const mine = stored.get(id) ?? new Map();
+    if (!mine.size && nowRows.length && !(await hasMilestoneHistory(db, id))) {
+      for (const t of nowRows) {
+        await db.insert(milestoneMembers).values({ milestoneId: id, ticketId: t.id, joinedAt: t.createdAt, estimated: true }).onConflictDoNothing();
+        await db.insert(milestoneHistory).values({ milestoneId: id, kind: "joined", ticketId: t.id, at: t.createdAt, actorKind: "system", estimated: true, reason: "Estimated from when the ticket was created" });
+      }
+      continue;
+    }
+    const currentIds = new Set(nowRows.map((t) => t.id));
+    for (const t of nowRows) {
+      if (mine.has(t.id)) continue;
+      await db.insert(milestoneMembers).values({ milestoneId: id, ticketId: t.id, joinedAt: at, estimated: false }).onConflictDoNothing();
+      await db.insert(milestoneHistory).values({ milestoneId: id, kind: "joined", ticketId: t.id, at, actorKind: actor.kind, agentId: actor.agentId ?? null, estimated: false });
+    }
+    for (const [ticketId] of mine) {
+      if (currentIds.has(ticketId)) continue;
+      await db.delete(milestoneMembers).where(and(eq(milestoneMembers.milestoneId, id), eq(milestoneMembers.ticketId, ticketId)));
+      await db.insert(milestoneHistory).values({ milestoneId: id, kind: "left", ticketId, at, actorKind: actor.kind, agentId: actor.agentId ?? null, estimated: false });
+    }
+  }
+}
+
+/** Records the day a milestone was marked done (all its tickets done), at the time its last ticket finished. */
+export async function syncMilestoneDone(db: Db, milestoneIds: string[], at?: Date): Promise<void> {
+  const ids = [...new Set(milestoneIds.filter(Boolean))];
+  if (!ids.length) return;
+  const current = await currentMilestoneMembers(db, ids);
+  for (const id of ids) {
+    const rows = current.get(id) ?? [];
+    if (!rows.length || !rows.every((t) => t.state === "done")) continue;
+    const finishedAt = new Date(Math.max(...rows.map((t) => t.changedAt.getTime())));
+    const [latest] = await db.select({ at: milestoneHistory.at }).from(milestoneHistory).where(and(eq(milestoneHistory.milestoneId, id), eq(milestoneHistory.kind, "done"))).orderBy(desc(milestoneHistory.at)).limit(1);
+    if (latest && latest.at.getTime() >= finishedAt.getTime()) continue;
+    await db.insert(milestoneHistory).values({ milestoneId: id, kind: "done", at: finishedAt ?? at ?? new Date(), actorKind: "system", estimated: false });
+  }
+}
+
+/** The scope (tickets and points) a milestone has now, saved as the snapshot for the date just set or changed. */
+export async function recordMilestoneScope(db: Db, milestoneId: string, at: Date, kind: string, estimated = false): Promise<void> {
+  const rows = (await currentMilestoneMembers(db, [milestoneId])).get(milestoneId) ?? [];
+  const snapshot = rows.map((t) => ({ id: t.id, ref: t.ref, size: t.size }));
+  await db.insert(milestoneScopes).values({
+    milestoneId,
+    at,
+    kind,
+    tickets: snapshot,
+    ticketCount: snapshot.length,
+    totalPoints: snapshot.reduce((n, t) => n + milestonePoints(t.size), 0),
+    estimated,
+  });
+}
+
+/** Records a milestone being made, so later membership changes are never mistaken for an unbackfilled one. */
+export async function recordMilestoneCreated(db: Db, milestoneId: string, at: Date, actor: MilestoneActor = { kind: "system" }): Promise<void> {
+  await db.insert(milestoneHistory).values({ milestoneId, kind: "created", at, actorKind: actor.kind, agentId: actor.agentId ?? null, estimated: false });
+}
+
+/**
+ * Records the day a milestone's date was set (the first date it ever had) or changed, with the old and new date, who,
+ * when and why, and snapshots its scope that day. Later ticket joins and leaves are recorded by syncMilestoneMembership.
+ */
+export async function recordMilestoneDateChange(
+  db: Db,
+  input: { milestoneId: string; oldDate: string | null; newDate: string | null; at: Date; actor: MilestoneActor; reason?: string | null; estimated?: boolean },
+): Promise<void> {
+  if (input.oldDate === input.newDate) return;
+  const [prior] = await db.select({ id: milestoneHistory.id }).from(milestoneHistory).where(and(eq(milestoneHistory.milestoneId, input.milestoneId), eq(milestoneHistory.kind, "date_set"))).limit(1);
+  const kind = !prior && input.newDate !== null ? "date_set" : "date_change";
+  const estimated = input.estimated ?? false;
+  await db.insert(milestoneHistory).values({
+    milestoneId: input.milestoneId,
+    kind,
+    at: input.at,
+    oldDate: kind === "date_set" ? null : input.oldDate,
+    newDate: input.newDate,
+    actorKind: input.actor.kind,
+    agentId: input.actor.agentId ?? null,
+    reason: input.reason?.trim() || null,
+    estimated,
+  });
+  await syncMilestoneMembership(db, [input.milestoneId], input.at, input.actor);
+  await recordMilestoneScope(db, input.milestoneId, input.at, kind, estimated);
+}
+
+/** The history and the "added since" figures for the milestones given, read in a few queries. */
+export async function roadmapMilestoneHistory(db: Db, ms: Array<{ id: string; targetDate: string | null }>): Promise<Map<string, MilestoneHistoryView>> {
+  const out = new Map<string, MilestoneHistoryView>();
+  const ids = ms.map((m) => m.id);
+  if (!ids.length) return out;
+  const events = await db.select().from(milestoneHistory).where(inArray(milestoneHistory.milestoneId, ids)).orderBy(asc(milestoneHistory.at));
+  const scopes = await db.select().from(milestoneScopes).where(inArray(milestoneScopes.milestoneId, ids)).orderBy(asc(milestoneScopes.at));
+  const agentIds = [...new Set(events.map((e) => e.agentId).filter((id): id is string => !!id))];
+  const agentNames = new Map((agentIds.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, agentIds)) : []).map((a) => [a.id, a.name]));
+  const memberRows = await ticketsOfMilestones(db, ids);
+  const members = new Map<string, typeof memberRows>();
+  for (const t of memberRows) members.set(t.milestoneId, [...(members.get(t.milestoneId) ?? []), t]);
+  for (const m of ms) {
+    const mine = events.filter((e) => e.milestoneId === m.id);
+    const setEvent = mine.find((e) => e.kind === "date_set");
+    const doneEvent = mine.filter((e) => e.kind === "done").at(-1);
+    const dateChanges: MilestoneChange[] = mine
+      .filter((e) => e.kind === "date_change")
+      .map((e) => ({
+        at: e.at.toISOString(),
+        oldDate: e.oldDate,
+        newDate: e.newDate,
+        who: e.actorKind === "owner" ? "Owner" : e.actorKind === "agent" ? (e.agentId ? (agentNames.get(e.agentId) ?? "An agent") : "An agent") : null,
+        reason: e.reason,
+        estimated: e.estimated,
+      }));
+    const latestScope = scopes.filter((s) => s.milestoneId === m.id).at(-1);
+    const current = members.get(m.id) ?? [];
+    let addedSince: AddedSinceDateSet | null = null;
+    if (latestScope) {
+      const before = new Set((latestScope.tickets ?? []).map((t) => t.id));
+      const added = current.filter((t) => !before.has(t.id));
+      addedSince = {
+        count: added.length,
+        points: added.reduce((n, t) => n + milestonePoints(t.size), 0),
+        tickets: added.map((t) => ({ id: t.id, ref: t.ref, title: t.title, points: milestonePoints(t.size) })),
+      };
+    }
+    out.set(m.id, {
+      dateSetAt: setEvent?.at.toISOString() ?? null,
+      firstTargetDate: setEvent?.newDate ?? null,
+      dateSetEstimated: setEvent?.estimated ?? false,
+      dateChanges,
+      doneAt: doneEvent?.at.toISOString() ?? null,
+      doneEstimated: doneEvent?.estimated ?? false,
+      scope: latestScope ? { at: latestScope.at.toISOString(), ticketCount: latestScope.ticketCount, points: latestScope.totalPoints, estimated: latestScope.estimated } : null,
+      addedSince,
+    });
+  }
+  return out;
+}
+
+const MONTHS: Record<string, number> = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+
+/** The dated review sections of a milestone review log, oldest first. Pure, so the estimate can be tested on its own. */
+export function parseMilestoneReviewEntries(body: string): Array<{ at: Date; text: string }> {
+  const entries: Array<{ at: Date; text: string }> = [];
+  let current: { at: Date; text: string } | null = null;
+  for (const line of body.split(/\r?\n/)) {
+    const heading = /^#{2,6}\s+(.*)$/.exec(line);
+    if (heading) {
+      const m = /\bReview\b[^\n]*?:\s*(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})(?:,\s*(\d{1,2}):(\d{2}))?/i.exec(heading[1]!);
+      const month = m ? MONTHS[m[2]!.slice(0, 3).toLowerCase()] : undefined;
+      if (m && month !== undefined) {
+        const at = new Date(Date.UTC(Number(m[3]), month, Number(m[1]), Number(m[4] ?? 0), Number(m[5] ?? 0)));
+        if (!Number.isNaN(at.getTime())) {
+          if (current) entries.push(current);
+          current = { at, text: line };
+          continue;
+        }
+      }
+    }
+    if (current) current.text += `\n${line}`;
+  }
+  if (current) entries.push(current);
+  return entries.sort((a, b) => a.at.getTime() - b.at.getTime());
+}
+
+const titleMatches = (text: string, title: string) => {
+  const lower = text.toLowerCase();
+  const full = title.trim().toLowerCase();
+  if (full && lower.includes(full)) return true;
+  const base = full.replace(/\s*\([^)]*\)\s*$/, "").trim();
+  return base.length >= 4 && lower.includes(base);
+};
+
+/**
+ * BOS-4925: fills the history of milestones that predate it, once. The day the date was set comes from the first
+ * dated entry of the company's milestone review log that names the milestone, else from its earliest ticket; its
+ * scope is the tickets created by that day; joins and its done day come from ticket times. Every figure is marked
+ * estimated. Guarded by a setting so it runs once; a failure leaves the guard unset and it is tried again.
+ */
+export async function backfillMilestoneHistory(db: Db, log: (message: string) => void = () => undefined): Promise<{ applied: boolean; milestones: number }> {
+  try {
+    const [guard] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, MILESTONE_HISTORY_BACKFILL_DONE));
+    if (guard) return { applied: false, milestones: 0 };
+    const all = await db
+      .select({ id: milestones.id, title: milestones.title, targetDate: milestones.targetDate, companyId: objectives.companyId })
+      .from(milestones)
+      .innerJoin(objectives, eq(objectives.id, milestones.objectiveId));
+    const companyIds = [...new Set(all.map((m) => m.companyId))];
+    const pages = companyIds.length
+      ? await db
+          .select({ companyId: wikiPages.companyId, slug: wikiPages.slug, body: wikiPages.body })
+          .from(wikiPages)
+          .where(and(inArray(wikiPages.companyId, companyIds), isNull(wikiPages.deletedAt), sql`${wikiPages.slug} like '%milestone-review-log%'`))
+      : [];
+    const reviewsByCompany = new Map<string, Array<{ at: Date; text: string }>>();
+    for (const p of pages) reviewsByCompany.set(p.companyId, parseMilestoneReviewEntries(p.body));
+    let filled = 0;
+    for (const m of all) {
+      const [set] = await db.select({ id: milestoneHistory.id }).from(milestoneHistory).where(and(eq(milestoneHistory.milestoneId, m.id), eq(milestoneHistory.kind, "date_set"))).limit(1);
+      if (set) continue;
+      const members = (await currentMilestoneMembers(db, [m.id])).get(m.id) ?? [];
+      const reviews = reviewsByCompany.get(m.companyId) ?? [];
+      const match = reviews.find((r) => titleMatches(r.text, m.title));
+      const earliestTicket = members.map((t) => t.createdAt).sort((a, b) => a.getTime() - b.getTime())[0] ?? null;
+      const dateSetAt = match?.at ?? earliestTicket;
+      if (dateSetAt) {
+        await db.insert(milestoneHistory).values({
+          milestoneId: m.id,
+          kind: "date_set",
+          at: dateSetAt,
+          newDate: m.targetDate,
+          actorKind: "system",
+          estimated: true,
+          reason: match ? "Estimated from the first milestone review that names it" : "Estimated from its earliest ticket",
+        });
+        const atSet = members.filter((t) => t.createdAt.getTime() <= dateSetAt.getTime()).map((t) => ({ id: t.id, ref: t.ref, size: t.size }));
+        const [alreadyScope] = await db.select({ id: milestoneScopes.id }).from(milestoneScopes).where(eq(milestoneScopes.milestoneId, m.id)).limit(1);
+        if (!alreadyScope) {
+          await db.insert(milestoneScopes).values({
+            milestoneId: m.id,
+            at: dateSetAt,
+            kind: "date_set",
+            tickets: atSet,
+            ticketCount: atSet.length,
+            totalPoints: atSet.reduce((n, t) => n + milestonePoints(t.size), 0),
+            estimated: true,
+          });
+        }
+      }
+      for (const t of members) {
+        await db.insert(milestoneMembers).values({ milestoneId: m.id, ticketId: t.id, joinedAt: t.createdAt, estimated: true }).onConflictDoNothing();
+        const [same] = await db.select({ id: milestoneHistory.id }).from(milestoneHistory).where(and(eq(milestoneHistory.milestoneId, m.id), eq(milestoneHistory.kind, "joined"), eq(milestoneHistory.ticketId, t.id))).limit(1);
+        if (!same) await db.insert(milestoneHistory).values({ milestoneId: m.id, kind: "joined", ticketId: t.id, at: t.createdAt, actorKind: "system", estimated: true, reason: "Estimated from when the ticket was created" });
+      }
+      if (members.length && members.every((t) => t.state === "done")) {
+        const finishedAt = new Date(Math.max(...members.map((t) => t.changedAt.getTime())));
+        const [done] = await db.select({ id: milestoneHistory.id }).from(milestoneHistory).where(and(eq(milestoneHistory.milestoneId, m.id), eq(milestoneHistory.kind, "done"))).limit(1);
+        if (!done) await db.insert(milestoneHistory).values({ milestoneId: m.id, kind: "done", at: finishedAt, actorKind: "system", estimated: true, reason: "Estimated from when its last ticket finished" });
+      }
+      filled++;
+    }
+    await db.insert(settings).values({ key: MILESTONE_HISTORY_BACKFILL_DONE, value: { at: new Date().toISOString(), milestones: filled } }).onConflictDoNothing();
+    if (filled) log(`milestone history backfill (BOS-4925): filled ${filled} existing milestone${filled === 1 ? "" : "s"}, marked estimated.`);
+    return { applied: true, milestones: filled };
+  } catch (err) {
+    log(`milestone history backfill (BOS-4925) failed, will try again on the next start: ${err instanceof Error ? err.message : String(err)}`);
+    return { applied: false, milestones: 0 };
+  }
+}

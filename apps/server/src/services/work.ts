@@ -45,6 +45,7 @@ import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixT
 import { workingHoursNotes } from "./working-hours-note.js";
 import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
+import { milestoneIdsOfTicket, recordMilestoneCreated, recordMilestoneDateChange, syncMilestoneDone, syncMilestoneMembership, type MilestoneActor } from "./milestone-history.js";
 
 export { WorkError };
 
@@ -791,6 +792,13 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         if (!t!.noCode) await bookCeoCheckWatch(db, { companyId: p.companyId, ticketId: t!.id, trigger: "fixesLive" }, now());
       }
       await record(db, { companyId: p.companyId, ticketId: t!.id, kind: "ticket_created", summary: `Created "${t!.title}" in ${t!.systemState}${t!.assigneeAgentId ? ", assigned" : ""}`, at: now() });
+      // BOS-4925: a ticket created inside a milestone (or a feature in one) joins it that day.
+      const createdMs = await milestoneIdsOfTicket(db, t!);
+      if (createdMs.length) {
+        const actor: MilestoneActor = { kind: input.createdByAgentId ? "agent" : "owner", agentId: input.createdByAgentId ?? null };
+        await syncMilestoneMembership(db, createdMs, now(), actor);
+        await syncMilestoneDone(db, createdMs, now());
+      }
       // BOS-2682: joining a released (baselined) feature is only for an exception, and the reason is kept on the ticket.
       if (featureExceptionReason && featureId) await record(db, { companyId: p.companyId, ticketId: t!.id, agentId: input.createdByAgentId ?? null, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, featureId)))[0]?.title ?? featureId}" as an exception: ${featureExceptionReason}`, at: now() });
       if (parent) await this.waitOnSubtask(parent, t!.id, input.createdByAgentId ?? null);
@@ -1112,6 +1120,17 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         }
       }
       if (updated!.assigneeAgentId && updated!.assigneeAgentId !== t.assigneeAgentId && updated!.systemState !== "done") await hooks.onAssigned?.(updated!);
+      // BOS-4925: record a ticket joining or leaving a milestone (directly or through its feature), and a milestone
+      // marked done once its last ticket finishes. A state-only move to or from done is already handled by moveTicket.
+      const msTouched = patch.milestoneId !== undefined || patch.featureId !== undefined || fields.featureId !== undefined;
+      if (msTouched || (updated!.systemState === "done") !== (t.systemState === "done")) {
+        const ids = [...new Set([...(await milestoneIdsOfTicket(db, t)), ...(await milestoneIdsOfTicket(db, updated!))])];
+        if (ids.length) {
+          const milestoneActor: MilestoneActor = { kind: patch.byAgentId ? "agent" : "owner", agentId: patch.byAgentId ?? null };
+          await syncMilestoneMembership(db, ids, at, milestoneActor);
+          await syncMilestoneDone(db, ids, at);
+        }
+      }
       if ((updated!.ownerSetup ?? null) !== (t.ownerSetup ?? null))
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "reorganised", agentId: patch.byAgentId ?? undefined, summary: `${patch.byAgentId ? ((await db.select({ name: agents.name }).from(agents).where(eq(agents.id, patch.byAgentId)))[0]?.name ?? "An agent") : "The owner"} changed the owner's setup steps`, at: now() });
       return updated;
@@ -1233,8 +1252,13 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       return k!;
     },
 
-    async addMilestone(objectiveId: string, input: { title: string; targetDate?: string; horizon?: "now" | "next" | "later" }) {
+    async addMilestone(objectiveId: string, input: { title: string; targetDate?: string; horizon?: "now" | "next" | "later" }, meta?: { by?: MilestoneActor; reason?: string | null }) {
       const [m] = await db.insert(milestones).values({ objectiveId, title: input.title, targetDate: input.targetDate ?? null, horizon: input.horizon ?? null }).returning();
+      const at = now();
+      const actor: MilestoneActor = meta?.by ?? { kind: "owner" };
+      // BOS-4925: the day its date is set, its first target date, and its scope that day.
+      await recordMilestoneCreated(db, m!.id, at, actor);
+      if (input.targetDate) await recordMilestoneDateChange(db, { milestoneId: m!.id, oldDate: null, newDate: input.targetDate, at, actor, reason: meta?.reason ?? "Date set when the milestone was added" });
       return m!;
     },
 

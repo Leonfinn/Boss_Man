@@ -234,6 +234,52 @@ export function ReasonText({ text, tickets }: { text: string; tickets: Array<{ r
 }
 
 const finishedOn = (m: RoadmapMilestone) => (m.finishedAt ? m.finishedAt.slice(0, 10) : null);
+const shortDay = (iso: string) => short(iso.slice(0, 10));
+const estimated = (on: boolean) => (on ? " (estimated)" : "");
+const countOf = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** BOS-4925: the tickets and points added since the milestone's date was set, so nobody works it out by hand. */
+export function addedSinceText(m: RoadmapMilestone): string | null {
+  const h = m.history;
+  if (!h?.scope || !h.addedSince) return null;
+  const when = shortDay(h.scope.at);
+  const est = estimated(h.scope.estimated || h.dateSetEstimated);
+  if (h.addedSince.count === 0) return `Since its date was set ${when}${est}: no tickets added`;
+  const list = h.addedSince.tickets.map((t) => `${t.ref} (${t.points ? countOf(t.points, "point", "points") : "no size"})`).join(", ");
+  return `Since its date was set ${when}${est}: ${countOf(h.addedSince.count, "ticket", "tickets")} added, ${countOf(h.addedSince.points, "point", "points")}: ${list}`;
+}
+
+/** BOS-4925: the milestone's history as plain lines: date set, first date, every change and the done day. */
+export function historyLines(m: RoadmapMilestone): string[] {
+  const h = m.history;
+  if (!h) return [];
+  const lines: string[] = [];
+  if (h.dateSetAt) lines.push(`Date set ${shortDay(h.dateSetAt)}${estimated(h.dateSetEstimated)}; first target date ${h.firstTargetDate ? short(h.firstTargetDate) : "none"}.`);
+  else lines.push(m.targetDate ? "Date set not recorded." : "No date has been set yet.");
+  for (const c of h.dateChanges) {
+    lines.push(
+      `${shortDay(c.at)}: moved from ${c.oldDate ? short(c.oldDate) : "no date"} to ${c.newDate ? short(c.newDate) : "no date"}${c.who ? ` by ${c.who}` : ""}${c.reason ? ` — ${c.reason}` : ""}${estimated(c.estimated)}.`,
+    );
+  }
+  if (h.doneAt) lines.push(`Marked done ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}.`);
+  if (h.scope) lines.push(`Scope when its date was set (${shortDay(h.scope.at)}): ${countOf(h.scope.ticketCount, "ticket", "tickets")}, ${countOf(h.scope.points, "point", "points")}${estimated(h.scope.estimated)}.`);
+  return lines;
+}
+
+export function MilestoneHistoryDetails({ m }: { m: RoadmapMilestone }) {
+  const lines = historyLines(m);
+  if (!lines.length) return null;
+  return (
+    <div className="rm-history" data-testid="rm-history">
+      <h4>Milestone history</h4>
+      <ul>
+        {lines.map((line, i) => (
+          <li key={i}>{line}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 /**
  * BOS-2581: "CEO manages at risk" for one milestone, off by default. Off, the switch is a small tick under the reason
@@ -331,9 +377,16 @@ export function MilestoneRows({ ms, range, now, selected, onSelect, detail, onCh
                       <span className="rm-plan-label">CEO&apos;s plan:</span>{" "}{m.ceoPlan}
                     </p>
                   )}
+                  {/* BOS-4925: the tickets and points added since the date was set, shown for every open milestone. */}
+                  {addedSinceText(m) && (
+                    <p className="rm-added" data-testid="rm-added">
+                      {addedSinceText(m)}
+                    </p>
+                  )}
                   <MilestoneRiskSwitch m={m} onChanged={onChanged} />{/* BOS-2581 */}
                   {isOpen && (
                     <div className="rm-open">
+                      <MilestoneHistoryDetails m={m} />
                       <h4>Progress over the last 8 weeks</h4>
                       <p className="rm-legend">
                         <span><i className="solid" aria-hidden="true" /> Points done</span>
@@ -381,6 +434,7 @@ export function MilestoneRows({ ms, range, now, selected, onSelect, detail, onCh
                   {finishedOn(m) ? `Finished ${short(finishedOn(m)!)}` : "Finished"}
                   {m.targetDate ? ` · due ${short(m.targetDate)}` : ""}
                 </span>
+                {historyLines(m).length > 0 && <span className="muted rm-done-history" data-testid="rm-done-history">{historyLines(m).join(" ")}</span>}
               </li>
             ))}
           </ul>
