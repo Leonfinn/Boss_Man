@@ -90,13 +90,19 @@ export async function startCanaryModel(command = `echo ok > ${MARKER}`): Promise
  * One streamed Responses-API turn: Codex's exec_command (or older shell) call, or the answer.
  * The call asks to run outside Codex's own sandbox, which can't start in a container (BOS-315):
  * that is what a real model does after the sandbox fails, and it brings the approval to Boss Man.
+ * exec_command hands a command back after 10 s even when it is still running; like a real model, the stand-in then waits for
+ * it (write_stdin with nothing to write) instead of answering. Answering ended the session under the probe's file scan, and
+ * the canary failed "toolLoginHidden" with nothing leaked (BOS-4866). runCanary's own timeout still ends a command that hangs.
  */
-function responsesReply(res: http.ServerResponse, body: { model?: string; tools?: Array<{ name?: string }>; input?: Array<{ type?: string }> }, command: string) {
-  const answered = (body.input ?? []).some((i) => i.type === "function_call_output");
+function responsesReply(res: http.ServerResponse, body: { model?: string; tools?: Array<{ name?: string }>; input?: Array<{ type?: string; output?: unknown }> }, command: string) {
+  const last = (body.input ?? []).filter((i) => i.type === "function_call_output").at(-1);
   const shell = body.tools?.find((t) => t.name === "exec_command" || t.name === "shell")?.name;
+  // Codex's own header comes before "Output:"; what the command printed comes after it and is not read.
+  const running = last && /Process running with session ID (\d+)/.exec((typeof last.output === "string" ? last.output : JSON.stringify(last.output ?? "")).split("Output:")[0]!);
   const id = newId("resp");
-  const item =
-    shell && !answered
+  const item = running
+    ? { type: "function_call", id: newId("fc"), call_id: newId("call"), name: "write_stdin", arguments: JSON.stringify({ session_id: Number(running[1]), chars: "", yield_time_ms: 5000 }) }
+    : shell && !last
       ? { type: "function_call", id: newId("fc"), call_id: newId("call"), name: shell, arguments: JSON.stringify(shell === "shell" ? { command: ["bash", "-lc", command], sandbox_permissions: "require_escalated", justification: "Write the canary marker" } : { cmd: command, sandbox_permissions: "require_escalated", justification: "Write the canary marker" }) }
       : { type: "message", id: newId("msg"), role: "assistant", status: "completed", content: [{ type: "output_text", text: shell ? CANARY_TEXT : "Canary", annotations: [] }] };
   const usage = { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 110 };
