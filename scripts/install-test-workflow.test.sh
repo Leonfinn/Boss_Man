@@ -188,6 +188,42 @@ EOF
     || fail "built-guide-command step failed on workflow_dispatch"
   grep -q '^EXPECT_VERSION= ' "$t/guide-wd.out" \
     || fail "workflow_dispatch must leave EXPECT_VERSION empty (got: $(cat "$t/guide-wd.out"))"
+
+  # BOS-4805: a release made before the Update fix (no scripts/updater-press.sh at its tag) is only noted, not failed, by the updater
+  # check, and Update is not pressed on it. Any other answer keeps the strict rule, so a GitHub fault can't hide a broken updater.
+  a_step() { printf '%s\n' "$install" | awk -v n="      - name: $1" 'index($0, n) == 1 {on=1; next} on && /^      (- |# )/ {exit} on {print}'; }
+  a_step 'Was this release made before the Update fix?' | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}' > "$t/fix.sh"
+  [ -s "$t/fix.sh" ] || fail "install-test.yml lacks the step that tells whether the release was made before the Update fix"
+  mkdir -p "$t/fixbin"
+  cat > "$t/fixbin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+[ -n "$FAKE_ERROR" ] || { echo scripts/updater-press.sh; exit 0; }
+echo "gh: $FAKE_ERROR" >&2
+exit 1
+EOF
+  chmod +x "$t/fixbin/gh"
+  run_fix() { # <what gh answers, empty when the file is there> -> prints what the step passes on
+    : > "$t/log"; : > "$t/genv"
+    env -i PATH="$t/fixbin:$PATH" FAKE_LOG="$t/log" FAKE_ERROR="$1" FIX_RETRY_SLEEP=0 RUNNER_TEMP="$t" GITHUB_ENV="$t/genv" \
+      GITHUB_REPOSITORY=example/boss-man VERSION=0.1.0-beta.7 bash "$t/fix.sh" > "$t/stdout" || fail "the Update-fix step failed on: $1"
+    cat "$t/genv"
+  }
+  [ "$(run_fix 'Not Found (HTTP 404)')" = BEFORE_UPDATER_FIX=yes ] || fail "a release without scripts/updater-press.sh was made before the fix"
+  grep -q '^::notice::v0.1.0-beta.7 was made before the Update fix' "$t/stdout" || fail "a release made before the fix must say so in a notice"
+  grep -qF 'contents/scripts/updater-press.sh?ref=v0.1.0-beta.7' "$t/log" || fail "the step must look at the release's own tag"
+  [ "$(run_fix '')" = BEFORE_UPDATER_FIX=no ] || fail "a release with scripts/updater-press.sh has the fix"
+  ! grep -q '^::' "$t/stdout" || fail "a release with the fix needs no notice"
+  for err in 'Server Error (HTTP 502)' 'API rate limit exceeded (HTTP 403)' 'No commit found for the ref v0.1.0-beta.7 (HTTP 404)'; do
+    [ "$(run_fix "$err")" = BEFORE_UPDATER_FIX=no ] || fail "an unclear answer must keep the strict rule: $err"
+    [ "$(grep -c . "$t/log")" = 3 ] || fail "an unclear answer must be tried 3 times: $err"
+    grep -q '^::warning::' "$t/stdout" || fail "an unclear answer must warn: $err"
+  done
+  # shellcheck disable=SC2016 # the text searched for holds a literal ${{ }}
+  a_step 'Install from the images' | grep -qF 'INSTALL_BEFORE_UPDATER_FIX: ${{ env.BEFORE_UPDATER_FIX == '"'yes' && '1' || ''"' }}' \
+    || fail "the install step must tell the test when the release was made before the fix"
+  a_step 'Press Update from the release before this one' | grep '^        if: ' | grep -qF "env.BEFORE_UPDATER_FIX != 'yes'" \
+    || fail "Update must not be pressed on a release made before the fix"
 fi
 
 # 7. BOS-4350: the install job (one run per architecture, from the matrix) routes Docker Hub pulls through the mirror before

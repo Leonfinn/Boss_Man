@@ -25,7 +25,9 @@ Take a new release from **Settings → Server and runner → Updates**: choose *
 
 ### Updating when the Install button fails
 
-**Did you install 0.1.0-beta.5, beta.6 or beta.7 from the ready-made images?** Then the **Install** button can't work until you do this once. In those releases the updater, the helper that installs new versions, has no way out to the internet (beta.5 and beta.6) or nowhere to write a temporary file (all three). A newer version fixes it, and from then on the button works for every update.
+**Did you install from the ready-made images, with 0.1.0-beta.5 or any later release made before this was fixed?** Then the **Install** button can't work until you do this once. In those releases the updater, the helper that installs new versions, has nowhere to write a temporary file, and in beta.5 and beta.6 it has no way out to the internet either. A newer version fixes both.
+
+**To see which you have,** run `grep -c '/tmp:size=16m' docker-compose.images.yml` in the folder with `images.env`. If it prints 0, your install files are from before the fix. If it prints 1 or more, they have it.
 
 You are in the right place if **Install** stopped with one of these, and your server stayed on the version it had:
 
@@ -46,6 +48,7 @@ You are in the right place if **Install** stopped with one of these, and your se
 ```sh Run in the folder with images.env
 (
 set -e
+umask 077
 V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3)
 [ -n "$V" ] || { echo "Nothing was changed: the newest release could not be found. Wait a few minutes and paste this again."; exit 1; }
 P=$(docker compose --env-file images.env -f docker-compose.images.yml config | sed -n 's/^name: //p')
@@ -57,8 +60,8 @@ grep -q '/tmp:size=16m' new-files/docker-compose.images.yml || { echo "Nothing w
 awk -F= 'NR==FNR { if (/^[A-Za-z_]/) new[$1]=1; next } /^[A-Za-z_]/ && !($1 in new)' new-files/images.env images.env > new-files/own-settings
 cat new-files/own-settings >> new-files/images.env
 docker compose --env-file new-files/images.env -f new-files/docker-compose.images.yml pull
-[ -d files-before-update ] || { mkdir files-before-update; cp images.env docker-compose.images.yml files-before-update/; }
-cp new-files/images.env new-files/docker-compose.images.yml .
+[ -d files-before-update ] || { rm -rf files-before-update.part; mkdir files-before-update.part; cp images.env docker-compose.images.yml files-before-update.part/; mv files-before-update.part files-before-update; }
+mv -f new-files/images.env new-files/docker-compose.images.yml .
 docker rm -f "$P-updater"
 docker compose --env-file images.env -f docker-compose.images.yml up -d
 echo "The new files are in place. The updater now installs $V by itself."
@@ -67,7 +70,7 @@ echo "The new files are in place. The updater now installs $V by itself."
 
 **Success:** the last line starts "The new files are in place." Within a few minutes **Settings → Server and runner → Updates** shows the update's steps, and then that the server is on the new version. If the last line is anything else, it says what stopped. You can then paste the block again: it changes nothing until everything has been downloaded.
 
-- **Your own settings.** Lines you added to `images.env`, such as the address or port, are carried over. If you changed something inside `docker-compose.images.yml` itself, make that change again in the new file: your old one is in the folder `files-before-update`.
+- **Your own settings.** Lines you added to `images.env`, such as the address or port, are carried over. A value you changed on a line the new release also has, such as `BOSSMAN_REGISTRY`, is not: the release's value replaces yours. Changes inside `docker-compose.images.yml` itself are replaced too. Your old files are in the folder `files-before-update`: compare them with the new ones, and make those changes again.
 - **The line that removes the updater** (`docker rm -f`) is there because an updater that has already updated itself blocks the start command. It removes only that helper, no data. This is a stopgap until that fault is fixed.
 - **You used the earlier fix** (a file called `update-fix.yml`)? Paste the same block. You don't need that file any more.
 - **"does not have the fix yet":** the fixed release isn't out. To update before it is, use the steps under "Until a release with the fix is out" in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md).
@@ -75,7 +78,7 @@ echo "The new files are in place. The updater now installs $V by itself."
 
 Never run `docker compose down -v`: `-v` deletes the volumes that hold your database and keys.
 
-**Where this has been run:** plain Linux (Debian 12, x86_64, Docker 29.1.2) on 26 December 2026, on new test installs of 0.1.0-beta.5 and 0.1.0-beta.6. Both moved to 0.1.0-beta.7, with the fixed updater added for the test because no release had it yet, and kept their owner account. Not yet confirmed: starting from 0.1.0-beta.7, ARM machines, TrueNAS and Proxmox.
+**Where this has been run:** plain Linux (Debian 12, x86_64, Docker 29.1.2) on 26 December 2026, on new test installs of 0.1.0-beta.5 and 0.1.0-beta.6. Both moved to 0.1.0-beta.7, with the fixed updater added for the test because no release had it yet, and kept their owner account. That was an earlier version of the block, which copied your old files less carefully; the block above is not yet confirmed. Also not yet confirmed: pressing **Install** for the release after this step, starting from 0.1.0-beta.7 or later, ARM machines, TrueNAS and Proxmox.
 
 If your install is from before 0.1.0-beta.5 and the Updates page says "This server was made before the Install button existed", follow [Install a release by hand](/guides/install-a-release-by-hand) instead.
 

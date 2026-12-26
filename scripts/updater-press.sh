@@ -14,6 +14,8 @@
 #   --by-hand        update the way the guide tells the owner of an install whose button cannot work: install the older release exactly
 #                    as published, then paste the guide's own block (taken from the guide, unchanged). The new updater then moves the
 #                    server by itself. Only what the block downloads is supplied here: --to's files, with --compose and --updater.
+#                    The block is pasted twice: the first time the copy of the old files fails halfway, as on a full disk.
+#   --print-block    print the guide's block and stop (scripts/update-by-hand-guide.test.sh runs it without Docker)
 # Without --compose and --updater, a release whose own updater has no temporary folder (0.1.0-beta.7 and older: its button cannot
 # work) is started with the newer release's install file and updater, and the output says so.
 #
@@ -28,6 +30,11 @@ set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 die() { echo "updater-press: $*" >&2; exit 2; }
+GUIDE=apps/site/src/guides/updates-and-backups.md
+guide_block() { # the one command block under "Updating when the Install button fails"
+  awk '/^### /{ in_part = ($0 == "### Updating when the Install button fails") } in_part && /^```/{ if (inside) exit; inside = 1; next } inside' "$GUIDE"
+}
+[ "${1:-}" != --print-block ] || { guide_block; exit 0; }
 from="" to="" compose="" updater="" soak=900 wait_s=1800 by_hand=0
 while [ "$#" -gt 0 ]; do
   if [ "$1" = --by-hand ]; then by_hand=1; shift; continue; fi
@@ -137,10 +144,6 @@ settings() { # <folder of a release's files>: its images.env with this test's ow
   # The guide's block is run without -p, so it reads the project's name here, as on an install with a name of its own.
   [ "$by_hand" = 0 ] || echo "COMPOSE_PROJECT_NAME=$P"
 }
-GUIDE=apps/site/src/guides/updates-and-backups.md
-guide_block() { # the one command block under "Updating when the Install button fails"
-  awk '/^### /{ in_part = ($0 == "### Updating when the Install button fails") } in_part && /^```/{ if (inside) exit; inside = 1; next } inside' "$GUIDE"
-}
 settings "$T/from" >"$T/images.env"
 
 # Which install file and which updater does it start with?
@@ -248,12 +251,33 @@ case "\$url" in
 esac
 EOF
   chmod +x "$T/bin/curl"
+  # First a paste whose copy of the old files fails halfway: one file is copied, then the disk is "full". It must stop there with
+  # nothing changed, and must not leave a half copy that the next paste takes for a whole one (it would then replace the only originals).
+  mkdir -p "$T/full-disk"
+  cat >"$T/full-disk/cp" <<EOF
+#!/usr/bin/env bash
+case "\${*: -1}" in
+  files-before-update*) "$(command -v cp)" "\$1" "\${*: -1}"; echo "cp: No space left on device (made up by this test)" >&2; exit 1 ;;
+esac
+exec "$(command -v cp)" "\$@"
+EOF
+  chmod +x "$T/full-disk/cp"
+  cp "$T/images.env" "$T/images.env.first"
+  updater_before="$(docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$UP")"
+  if (cd "$T" && PATH="$T/full-disk:$T/bin:$PATH" bash block.sh </dev/null) >"$T/block.log" 2>&1; then bad "the guide's block went on after the copy of the old files failed"; exit 1; fi
+  grep -q 'made up by this test' "$T/block.log" || { tail -n 20 "$T/block.log" | cut -c1-300; bad "the guide's block failed before it copied the old files"; exit 1; }
+  [ ! -e "$T/files-before-update" ] && cmp -s "$T/images.env.first" "$T/images.env" && cmp -s "$T/from/docker-compose.images.yml" "$T/docker-compose.images.yml" \
+    && [ "$(docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$UP")" = "$updater_before" ] \
+    && ok "when the copy of the old files fails halfway, the block stops, and the files and the updater are as they were" \
+    || { bad "a failed copy of the old files left a half copy, or changed the files or the updater"; exit 1; }
+  # Then the same paste again, with nothing in its way.
   (cd "$T" && PATH="$T/bin:$PATH" bash block.sh </dev/null) >"$T/block.log" 2>&1 || { tail -n 20 "$T/block.log" | cut -c1-300; bad "the guide's block failed"; exit 1; }
   say "it ended with: $(tail -n 1 "$T/block.log" | cut -c1-300)"
   files=(-f "$T/docker-compose.images.yml")
   grep -qxF "BOSSMAN_HOST_PORT=$port" "$T/images.env" && grep -qxF "BOSSMAN_VERSION=$to" "$T/images.env" && ok "the guide's block works, and it carried the owner's own settings across" \
     || { bad "the guide's block lost the owner's settings or did not bring the new release's"; exit 1; }
-  cmp -s "$T/from/docker-compose.images.yml" "$T/files-before-update/docker-compose.images.yml" && ok "it kept a copy of the old files" || bad "it kept no copy of the old files"
+  cmp -s "$T/from/docker-compose.images.yml" "$T/files-before-update/docker-compose.images.yml" && cmp -s "$T/images.env.first" "$T/files-before-update/images.env" \
+    && ok "it kept a whole copy of both old files" || bad "it kept no whole copy of the old files"
   first_updater="$(docker inspect -f '{{.Id}}' "$UP")"
   began_with="$(updater_digest)"
 else

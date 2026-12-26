@@ -258,7 +258,7 @@ From: [Phone notifications](/guides/phone-notifications).
 
 The line at the top of **Settings → Server and runner → Updates** says what happened: updated, or went back and why. A failed update goes back to the version you had by itself, and your data stays as it was.
 
-If **Install** stops within a minute or so, before anything changed, and your install was made from 0.1.0-beta.5, beta.6 or beta.7, its updater needs one step by hand first. The line then says "no answer in time", that the updater can't reach GitHub, that its list of trusted signers is out of date, or that it couldn't write a temporary file. Follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails). You do it once.
+If **Install** stops within a minute or so, before anything changed, and your install was made from 0.1.0-beta.5 or any later release made before the updater was fixed, its updater needs one step by hand first. The line then says "no answer in time", that the updater can't reach GitHub, that its list of trusted signers is out of date, or that it couldn't write a temporary file. Follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails). You do it once.
 
 The entries below that name `scripts/` or the host deployer are for a build-from-source install. See [How updates work](/guides/how-updates-work#if-an-update-fails).
 

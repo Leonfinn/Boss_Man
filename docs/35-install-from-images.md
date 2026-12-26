@@ -230,11 +230,13 @@ You do not run `docker compose pull` or `up -d` for a release any more, and you 
 
 The **Build and update runners** button in Settings builds images from source on the machine. It does not apply to this install, because there is no source here.
 
-#### Updating when the Install button fails (installs made from 0.1.0-beta.5, beta.6 or beta.7)
+#### Updating when the Install button fails (installs made from 0.1.0-beta.5, or any later release without the fix)
 
-On these installs the button cannot work until the owner does one step by hand (BOS-4805). The updater of beta.5 and beta.6 has no network with a way out, so it cannot download a release. The updater of all three has a read-only disk and no temporary folder, so it cannot check a release's signature. An updater made by one of them has the same faults, so a repair on the machine holds only until the next update, unless that update is to a release with the fix.
+On these installs the button cannot work until the owner does one step by hand (BOS-4805). To see which an install is, run `grep -c '/tmp:size=16m' docker-compose.images.yml` in the folder with `images.env`: 0 means it was made before the fix and needs the step, 1 or more means it has the fix. An updater from before the fix has a read-only disk and no temporary folder, so it cannot check a release's signature. In beta.5 and beta.6 it also has no network with a way out, so it cannot download a release either. An updater made by such a release has the same faults, so a repair on the machine holds only until the next update, unless that update is to a release with the fix.
 
-From the first release with the fix, the way out is one paste: it puts the new release's two files in place and the new updater moves the server by itself. The block is in the website guide [Updating and backups](../apps/site/src/guides/updates-and-backups.md), under "Updating when the Install button fails". `scripts/updater-press.sh --by-hand` runs that same block, taken from the guide, against a real older install. It passed on one x86 Debian 12 host (Docker 29.1.2), 26 Dec 2026, from beta.5 and from beta.6 to beta.7, with the fixed install file and updater supplied by the test because no release had them yet. Not yet confirmed: starting from beta.7, ARM, TrueNAS and Proxmox. After it, an updater that lacks its network or temporary folder repairs both when it starts, so nobody repeats this.
+From the first release with the fix, the way out is one paste: it puts the new release's two files in place and the new updater moves the server by itself. The block is in the website guide [Updating and backups](../apps/site/src/guides/updates-and-backups.md), under "Updating when the Install button fails". `scripts/updater-press.sh --by-hand` runs that same block, taken from the guide, against a real older install. It passed on one x86 Debian 12 host (Docker 29.1.2), 26 Dec 2026, from beta.5 and from beta.6 to beta.7, with the fixed install file and updater supplied by the test because no release had them yet. That was an earlier version of the block, which kept the old files less safely; the block as it is now is not yet confirmed. Also not yet confirmed: the Install button after this step, starting from beta.7 or later, ARM, TrueNAS and Proxmox.
+
+Nobody should have to repeat the step: an updater with the fix gives the next one its temporary folder, and one that finds itself without its network joins it when it starts. The joining part is covered by unit tests only and is not yet confirmed on a real install: in every real run so far the updater already had its network when it started.
 
 **Until a release with the fix is out**, these steps give the updater what it lacks. Confirmed exactly as written on one x86 Debian 12 host (Docker 29.1.2, Compose 5.0.0), 25 Dec 2026, on installs of beta.6 and beta.7. Not tested: beta.5 (its install file is the same as beta.6's), ARM, TrueNAS and Proxmox. Back up first, run them in the folder with `images.env`, and not during an update or its 15-minute watch. If you changed the project name, use yours in place of `boss-man`.
 
@@ -274,7 +276,7 @@ From the first release with the fix, the way out is one paste: it puts the new r
    docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
    ```
 
-3. **On an install made from beta.7**, paste only this:
+3. **On an install made from beta.7** (or from a later release without the fix, which is not tested), paste only this:
 
    ```
    cat > update-fix.yml <<'EOF'

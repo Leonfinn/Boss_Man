@@ -16,9 +16,9 @@ Follow this guide only if both are true:
 - You installed Boss Man from the ready-made images (`docker-compose.images.yml` and `images.env`), for example 0.1.0-beta.3.
 - **Settings → Server and runner → Updates** names a new version and says "This server was made before the Install button existed".
 
-The release you install must be newer than 0.1.0-beta.7. In beta.7 and earlier, the updater can't download or check a release by itself, so nothing would happen after step 3.
+The release you install must have the fixed updater. In 0.1.0-beta.7 and earlier, and in any later release made before the fix, the updater can't download or check a release by itself, so nothing would happen after step 3. Step 2 has a check that tells you.
 
-If the Updates page shows an **Install** button instead, use it: see [How updates work](/guides/how-updates-work#on-an-image-install). If that button fails on an install made from 0.1.0-beta.5, beta.6 or beta.7, follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails). If you built Boss Man from the source code, see [Updating and backups](/guides/updates-and-backups).
+If the Updates page shows an **Install** button instead, use it: see [How updates work](/guides/how-updates-work#on-an-image-install). If that button stops within a minute or so, on an install made from 0.1.0-beta.5 or any later release made before the fix, follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails). If you built Boss Man from the source code, see [Updating and backups](/guides/updates-and-backups).
 
 ## How it works now
 
@@ -50,6 +50,8 @@ Open the [releases page](@repo/releases), find the new version (for example `v0.
 
 - `docker-compose.images.yml`
 - `images.env`
+
+**Check that this release has the fixed updater:** `grep -c '/tmp:size=16m' docker-compose.images.yml` must print 1 or more. If it prints 0, stop here: copy your two `.old` files back over the new ones, and wait for a newer release.
 
 Do not edit the fingerprints in the new `images.env` (the lines ending `_DIGEST`). To check the files' signatures first, follow the signature check in section "1. Get the files" of [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), which is the same on every machine.
 

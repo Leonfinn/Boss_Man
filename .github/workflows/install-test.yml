@@ -185,8 +185,30 @@ jobs:
           EXPECT_VERSION="$expect_version" \
             INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" \
             scripts/release-install-script.sh run-guide-command "$RUNNER_TEMP/site/guides/install-on-linux.html"
+      # BOS-4805: a release made before the Update fix (0.1.0-beta.7 and older, and any later one made without it) installs, but its
+      # Update button cannot work. Tested by hand it must not be recorded as "install test FAILED", and there is no working Update to
+      # press on it. Decided by the release's own commit, which has scripts/updater-press.sh since the fix, and not by its install
+      # file: a later release that lost the fix again must still fail. When GitHub gives no clear answer the strict rule stays.
+      - name: Was this release made before the Update fix?
+        if: ${{ env.INSTALLABLE == 'yes' }}
+        run: |
+          set -euo pipefail
+          before=no
+          for attempt in 1 2 3; do
+            if gh api "repos/$GITHUB_REPOSITORY/contents/scripts/updater-press.sh?ref=v$VERSION" --jq .path 2>"$RUNNER_TEMP/fix.err"; then break; fi
+            cat "$RUNNER_TEMP/fix.err"
+            if grep -qF 'Not Found (HTTP 404)' "$RUNNER_TEMP/fix.err"; then before=yes; break; fi
+            [ "$attempt" != 3 ] || echo "::warning::Could not tell whether v$VERSION was made before the Update fix (BOS-4805); testing it as a release that has it."
+            sleep "${FIX_RETRY_SLEEP:-5}"
+          done
+          if [ "$before" = yes ]; then
+            echo "::notice::v$VERSION was made before the Update fix (BOS-4805): it installs, but its Update button cannot work. That is only noted here, and the Update press is left out."
+          fi
+          echo "BEFORE_UPDATER_FIX=$before" >> "$GITHUB_ENV"
       - name: Install from the images (real Docker, ${{ matrix.arch }})
         if: ${{ env.INSTALLABLE == 'yes' }}
+        env:
+          INSTALL_BEFORE_UPDATER_FIX: ${{ env.BEFORE_UPDATER_FIX == 'yes' && '1' || '' }}
         run: |
           set -euo pipefail
           # The test reads the signed compose file from the release, not the one in this checkout, so it tests what people download.
@@ -239,7 +261,7 @@ jobs:
       # before it can't update to it", so the run is red (and reported like any failed run) without the release being marked as
       # not installable. The new version is watched for 60 seconds instead of 15 minutes, to fit this job.
       - name: Press Update from the release before this one (real Docker, ${{ matrix.arch }})
-        if: ${{ env.INSTALLABLE == 'yes' && env.LEGACY_PRE_SCRIPT != 'yes' }}
+        if: ${{ env.INSTALLABLE == 'yes' && env.LEGACY_PRE_SCRIPT != 'yes' && env.BEFORE_UPDATER_FIX != 'yes' }}
         run: |
           set -euo pipefail
           # The newest published release older than this one. Releases before 0.1.0-beta.5 (no install-images.sh) have no updater to press.

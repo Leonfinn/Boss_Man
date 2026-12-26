@@ -75,12 +75,24 @@ updater_problems() {
       (if ($u.tmpfs // []) | length <= 1 then empty else "more than one writable folder in memory" end),
       (if $u.read_only == true then empty else "its disk is not read-only" end)'
 }
+# Always a failure, with one exception: a release made before the fix does install, only its Update button cannot work, so a hand-started
+# Install test of it must not mark it "install test FAILED". .github/workflows/install-test.yml sets INSTALL_BEFORE_UPDATER_FIX=1 for
+# exactly those (it looks at the release's own commit); nothing else sets it, so this branch's own file is always held to the rule.
+updater_verdict() { # <problems> <1 when the release was made before the fix>: ok, note or fail
+  if [ -z "$1" ]; then echo ok; elif [ "$2" = 1 ]; then echo note; else echo fail; fi
+}
 probs="$(echo "$cfg" | updater_problems)"
-[ -z "$probs" ] && ok "the updater has a way out, one temporary folder with a size limit and a read-only disk" || bad "the updater: $probs"
+case "$(updater_verdict "$probs" "${INSTALL_BEFORE_UPDATER_FIX:-}")" in
+  ok) ok "the updater has a way out, one temporary folder with a size limit and a read-only disk" ;;
+  note) echo "NOTE the updater: $(echo "$probs" | tr '\n' ';' | sed 's/;$//; s/;/; /g'). This release was made before the fix (BOS-4805): it installs, but its Update button cannot work" ;;
+  *) bad "the updater: $probs" ;;
+esac
 for f in "beta6|no way out to the internet
 no temporary folder with a size limit" "beta7|no temporary folder with a size limit"; do
   old="$(docker compose --env-file "$T/images.env" -f "scripts/fixtures/images-updater-${f%%|*}.yml" config --format json 2>&1 | updater_problems 2>&1)"
   [ "$old" = "${f#*|}" ] && ok "that check fails on the ${f%%|*} updater ($(echo "$old" | tr '\n' ';' | sed 's/;$//; s/;/; /g'))" || bad "the updater check on ${f%%|*} says: $old"
+  [ "$(updater_verdict "$old" "") $(updater_verdict "$old" 1)" = "fail note" ] && ok "the ${f%%|*} updater is a failure, and only a note when the Install test says the release was made before the fix" \
+    || bad "the ${f%%|*} updater is judged '$(updater_verdict "$old" "")', and '$(updater_verdict "$old" 1)' for a release made before the fix"
 done
 # BOS-1227 (941c): compose owns the database, the proxy, the updater and setup, and nothing else. A server or launcher service here
 # would let `docker compose up` bring an old one back beside the updater's, which is the fight the design rules out.
