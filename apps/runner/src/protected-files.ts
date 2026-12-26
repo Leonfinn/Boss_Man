@@ -47,6 +47,8 @@ export const CODEX_LOCKED_CONFIG = {
   allow_login_shell: false,
   features: {
     codex_hooks: false,
+    // BOS-4629: a skill in the project can't have Codex add a tool server.
+    skill_mcp_dependency_install: false,
   },
 } as const;
 
@@ -92,7 +94,7 @@ export function mergeCodexConfig(existing: Record<string, unknown>, model: strin
     approval_policy: CODEX_LOCKED_CONFIG.approval_policy,
     sandbox_mode: CODEX_LOCKED_CONFIG.sandbox_mode,
     allow_login_shell: CODEX_LOCKED_CONFIG.allow_login_shell,
-    features: { ...existingFeatures, codex_hooks: false },
+    features: { ...existingFeatures, ...CODEX_LOCKED_CONFIG.features },
   };
 }
 
@@ -462,7 +464,7 @@ export type ReviewedFiles = {
 };
 
 /** git's object id for a file with this content, in the hash the id it is compared with uses (SHA-1 or SHA-256). */
-function blobId(content: Buffer, like: string): string {
+export function blobId(content: Buffer, like: string): string {
   return createHash(like.length === 64 ? "sha256" : "sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
 }
 

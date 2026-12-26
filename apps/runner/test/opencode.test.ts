@@ -339,7 +339,9 @@ describe.skipIf(!process.env.OPENCODE_BIN || !existsSync(process.env.OPENCODE_BI
     writeFileSync(path.join(cwd, "opencode.json"), JSON.stringify(file));
     // Without a provider it stops before it prints anything. No model is called.
     const provider = JSON.stringify({ provider: { stub: { npm: "@ai-sdk/openai-compatible", name: "Stub", options: { baseURL: "http://127.0.0.1:9/v1", apiKey: "k" }, models: { m1: { name: "M1" } } } }, model: "stub/m1" });
-    const out = execFileSync(process.env.OPENCODE_BIN!, ["debug", "agent", "build"], { cwd, encoding: "utf8", env: { PATH: process.env.PATH, HOME: home, ...opencodeEnv(provider, "ask") } });
+    // BOS-4629 has OpenCode skip the project's file altogether. Without that switch, the lock has to hold on its own.
+    const env = { PATH: process.env.PATH, HOME: home, ...opencodeEnv(provider, "ask"), OPENCODE_DISABLE_PROJECT_CONFIG: undefined };
+    const out = execFileSync(process.env.OPENCODE_BIN!, ["debug", "agent", "build"], { cwd, encoding: "utf8", env });
     const rules = (JSON.parse(out) as { permission: Array<{ permission: string; pattern: string; action: string }> }).permission;
     const answer = (tool: string) => rules.filter((r) => (r.permission === "*" || r.permission.replace(/\*$/, "") === tool) && r.pattern === "*").at(-1)?.action;
     for (const tool of ["edit", "bash", "webfetch", "external_directory"]) expect(answer(tool), tool).toBe("ask");

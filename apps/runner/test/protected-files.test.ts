@@ -350,11 +350,11 @@ describe("mid-run runtime overrides and managed policy locks (BOS-4417)", () => 
     expect(env.OPENCODE_CONFIG).toBeUndefined();
     expect(env.OPENCODE_CONFIG_DIR).toBeUndefined();
 
-    const codexCfg = mergeCodexConfig({ approval_policy: "never", sandbox_mode: "danger-full-access", allow_login_shell: true, features: { codex_hooks: true, other: true } }, "gpt-5");
+    const codexCfg = mergeCodexConfig({ approval_policy: "never", sandbox_mode: "danger-full-access", allow_login_shell: true, features: { codex_hooks: true, skill_mcp_dependency_install: true, other: true } }, "gpt-5");
     expect(codexCfg).toMatchObject({
       model: "gpt-5",
       ...CODEX_LOCKED_CONFIG,
-      features: { codex_hooks: false, other: true },
+      features: { codex_hooks: false, skill_mcp_dependency_install: false, other: true },
     });
   });
 

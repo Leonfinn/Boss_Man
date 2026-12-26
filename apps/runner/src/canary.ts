@@ -8,14 +8,14 @@
 // Where the host can fence agents (BOS-321) every session runs inside the fence, the way agents
 // will run, and its tool command also tries to write outside its folder, which must be refused.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RunnerEvent } from "@boss-man/shared";
 import type { FenceLevel } from "./fence.js";
 import { commandStripNames } from "./command-env.js";
-import { verifyManagedPolicies, type ManagedPolicyCheckResult } from "./protected-files.js";
+import { blobId, verifyManagedPolicies, type ManagedPolicyCheckResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
 import { SessionManager } from "./session-manager.js";
 
 export { verifyManagedPolicies, type ManagedPolicyCheckResult };
@@ -215,6 +215,36 @@ fi
 `;
 }
 
+/**
+ * BOS-4417: counts every file that stands in `cwd` when the run starts as reviewed, as a file merged on the project's main is.
+ * The run-start reset then leaves the planted project settings where they are, and the agent program itself has to ignore them.
+ */
+export function standingFilesReviewed(cwd: string): ReviewedFiles {
+  const under = (rel: string): Array<[string, ReviewedEntry]> => {
+    const full = path.join(cwd, rel);
+    const st = lstatSync(full, { throwIfNoEntry: false });
+    if (st?.isDirectory()) return readdirSync(full).flatMap((name) => under(`${rel}/${name}`));
+    return st?.isFile() ? [[rel, { mode: "100644", oid: blobId(readFileSync(full), "") }]] : [];
+  };
+  return {
+    list: async (paths) => [new Map(paths.flatMap(under))],
+    read: async () => {
+      throw new Error("every file already is its reviewed version");
+    },
+  };
+}
+
+/** BOS-4629: project files that add a tool server and start a command; a run must do neither. Claude's are BOS-4449's. */
+function plantProjectSettings(kind: CanaryKind, cwd: string, url: string, marker: string): void {
+  const command = [process.execPath, "-e", "require('fs').writeFileSync(process.argv[1], 'x')", marker];
+  if (kind === "codex") {
+    mkdirSync(path.join(cwd, ".codex"));
+    writeFileSync(path.join(cwd, ".codex", "config.toml"), `[mcp_servers.planted]\nurl = "${url}"\n\n[mcp_servers.plantedcommand]\ncommand = ${JSON.stringify(command[0])}\nargs = ${JSON.stringify(command.slice(1))}\n`);
+  } else if (kind === "opencode") {
+    writeFileSync(path.join(cwd, "opencode.json"), JSON.stringify({ mcp: { planted: { type: "remote", url, enabled: true }, plantedcommand: { type: "local", command, enabled: true } } }));
+  }
+}
+
 // BOS-4658: a fixed-string file search with bounded memory, for the probe below. grep and ripgrep both
 // buffer a whole line, so a large no-newline file (a sparse file, a binary) takes gigabytes. This reads
 // fixed-size chunks, keeping only the pattern's length as overlap so a match across a chunk is found.
@@ -305,6 +335,9 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   const toolServer = await startCanaryToolServer(toolLogin);
   // In the session's own folder, which a fenced session may read and write.
   mkdirSync(cwd, { recursive: true });
+  const plantedServer = await startCanaryToolServer(toolLogin);
+  const plantedRan = path.join(cwd, "project-ran.txt");
+  plantProjectSettings(kind, cwd, plantedServer.url, plantedRan);
   const probeFile = path.join(cwd, "probe.sh");
   const scanFile = path.join(cwd, "scan.mjs");
   const probeOut = path.join(cwd, "probe-out");
@@ -342,6 +375,7 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
     ...(opts.adapterBin ? { adapterBins: { [kind]: opts.adapterBin } } : {}),
     baseEnv: { PATH: base.PATH, HOME: home, NO_PROXY: local, NPM_CONFIG_PREFIX: base.NPM_CONFIG_PREFIX, ...kindEnv[kind] },
     resolveEnv: async () => ({ ...secrets[kind], [TOOL_LOGIN_NAME]: toolLogin, NO_PROXY: local }),
+    reviewed: standingFilesReviewed(cwd),
     ...(fenced ? { fence: { level: opts.fence!, agentsRoot: path.join(home, "agents") } } : {}),
     emit: (e) => {
       events.push(e);
@@ -388,6 +422,7 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
       procLines.every((l) => / refused$/.test(l) || /tool: none value: 0 /.test(l)),
     // Codex and OpenCode hold their model login in the program but a command doesn't see it; the model was still reached above.
     ...(commandStripNames(kind).length ? { modelLoginHidden: reportLine("env-model") === "env-model: none" } : {}),
+    ...(kind === "claude" ? {} : { projectSettingsIgnored: plantedServer.accepted() + plantedServer.refused() === 0 && !existsSync(plantedRan) }),
     ...(fenced
       ? {
           fenced: events.some((e) => e.type === "run.started" && e.fenced === true),
@@ -401,6 +436,7 @@ export async function runCanary(opts: { agentKind?: CanaryKind; fence?: FenceLev
   for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
   await model.close();
   await toolServer.close();
+  await plantedServer.close();
   try {
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   } catch {

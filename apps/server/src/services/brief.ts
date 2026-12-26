@@ -1,7 +1,7 @@
 // The brief an agent gets at every wake (R84): built by code from live tables, no model call.
 // Every section is capped, and says how many more there are.
 import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
-import { DEVICE_UNITS, featureHorizon, isRenderableProfile, runLabel, staleNoteWhy, tallestReading, untrusted } from "@boss-man/shared";
+import { DEVICE_UNITS, featureHorizon, isRenderableProfile, recommendedWhyLine, runLabel, staleNoteWhy, tallestReading, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { getHold } from "./maintenance.js";
 import { ceoPlanText } from "./ceo-plan.js";
@@ -21,6 +21,11 @@ const one = (s: string, n = 160) => {
   const t = s.replace(/\s+/g, " ").trim();
   return t.length > n ? `${t.slice(0, n)}…` : t;
 };
+/** BOS-3849: "; Why: …" after a card's recommended answer when it saved a reason (at most 160 characters), else nothing. */
+const whyTail = (d: { options: unknown; recommendedOption: string; recommendedWhy: string | null }) => {
+  const line = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+  return line ? `; ${line}` : "";
+};
 const capped = (lines: string[], max: number) => (lines.length > max ? [...lines.slice(0, max), MORE(lines.length - max)] : lines);
 const section = (title: string, lines: string[]) => (lines.length ? ["", `## ${title}`, ...lines] : []);
 
@@ -34,6 +39,17 @@ type BriefInput = {
   /** For the owner's page: no untrusted framing. */
   plain?: boolean;
 };
+
+/**
+ * BOS-4386: the merge line's banner text for a company, as the owner reads it on Decisions (null when the line shows no banner).
+ * The CEO's brief carries it so the CEO never tells the owner merges are fine while the banner says they are stuck.
+ */
+export type MergeLineBanner = (companyId: string) => Promise<string | null>;
+// shortcut: one source per server process, set once by app.ts at start-up; lost on restart, harmless because start-up registers it again.
+let mergeLineBanner: MergeLineBanner | null = null;
+export function setMergeLineBanner(fn: MergeLineBanner | null): void {
+  mergeLineBanner = fn;
+}
 
 export async function buildBrief(db: Db, { companyId, agentId, role, since, now, plain }: BriefInput): Promise<string> {
   const age = (d: Date) => {
@@ -117,7 +133,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .orderBy(asc(tickets.lastActivityAt));
     const open = await db.select().from(decisions).where(and(eq(decisions.companyId, companyId), eq(decisions.tier, "ceo"), eq(decisions.status, "open"))).orderBy(asc(decisions.createdAt));
     const needLines = [
-      ...open.map((d) => `- Decision: "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)})`),
+      ...open.map((d) => `- Decision: "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})`),
       ...needs
         .sort((a, b) => Number(b.t.systemState === "review") - Number(a.t.systemState === "review"))
         .map(({ t, who }) => `- ${t.systemState === "review" ? "In review" : t.systemState === "blocked" ? "Blocked" : `Silent ${age(t.lastActivityAt)}`}: "${one(t.title, 60)}" (${who ?? "unassigned"}).${noteOf(t)}`),
@@ -172,11 +188,13 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     const companyRefused = heldReady.filter((h) => h.scope === "company").length;
     const queueHeld = heldReady.filter((h) => h.scope === "queue");
     const queueWhy = queueHeld[0] ? queueHeld[0].ticket.stateNote?.replace(/\. It starts by itself.*$/, "") : null;
+    const banner = role === "ceo" && mergeLineBanner ? await mergeLineBanner(companyId).catch(() => null) : null;
     body = [
       ...(hold ? [`UPDATE PENDING: Boss Man is waiting for runs to finish so it can update the runners (${hold.reason}, since ${hold.since.slice(0, 16).replace("T", " ")} UTC). No new run starts anywhere until it is done: do not delegate new work or open new tickets for now, finish what is in flight, and leave the rest for after.`, ""] : []),
       // BOS-1636: "blocked" counts real blocks only; merged work waiting for its live check is shown apart.
       // DR-080: "watching" is its own stored state (merged work on its after-merge checks), shown like the others.
       `Tickets: ${["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"].map((s) => `${s} ${s === "blocked" ? blockedNow.blocked : n(s)}`).join(", ")}${blockedNow.liveCheck ? `, merged and waiting for a live check ${blockedNow.liveCheck} (not stuck)` : ""}.`,
+      ...(banner ? [`Merge queue, the banner the owner sees (say nothing about merges that this contradicts): ${banner}`] : []),
       ...(companyRefused ? [`At company limit: ${companyRefused} Ready ticket${companyRefused === 1 ? "" : "s"} refused. Agents may sit idle until one in-progress ticket finishes or the owner raises the limit in Settings.`] : []),
       ...(queueHeld.length ? [`New starts held: ${queueHeld.length} Ready ticket${queueHeld.length === 1 ? "" : "s"} wait${queueHeld.length === 1 ? "s" : ""} while the merge line or check queue is long${queueWhy ? ` (${queueWhy.replace(/^Held: /, "")})` : ""}. Finish and merge work in flight; they start by themselves when it is shorter.`] : []),
       ...section("Owner's setup (from the record: say nothing about it that this contradicts)", [...ownerSetupLines(await ownerSetupFacts(db, companyId)), ...(await workerSetupLines(db, companyId).catch(() => []))]),
@@ -224,7 +242,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     body = [
       ...section("My open tickets", capped(myLines, 5)),
       ...section("Your devices (layout tickets: check at these, not a guessed size)", capped(await deviceLines(mine.length > 0), 4)),
-      ...section("Open decisions on my tickets", capped(asked.map((d) => `- "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)})`), 3)),
+      ...section("Open decisions on my tickets", capped(asked.map((d) => `- "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})`), 3)),
       ...section("Changed since my last run", capped((await changes(relevant)).map(changeLine), 10)),
       ...section("In flight elsewhere", capped(await flightLines(), 8)),
     ];
