@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, isNotNull, isNull, lt, lte, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, notInArray, sql, type SQL } from "drizzle-orm";
 import {
   billingCycle,
   bossCallerLabel,
@@ -19,10 +19,14 @@ import {
   parseOllamaBalance,
   parseOllamaUsage,
   parseOpenRouterCredits,
+  parseOllamaUsageDay,
   parseOpenRouterKeyUsage,
   parseSyntheticQuota,
+  NO_OUTSIDE_FIGURE,
   PROVIDER_ACCOUNT_SOURCES,
   PROVIDER_USAGE_ENV,
+  providerLabel,
+  readbackFor,
   type ProviderUsage,
   windowBounds,
   agyWindowKey,
@@ -33,12 +37,13 @@ import {
 import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
+import { lastCompleteDay, type ReadbackReading } from "./stuck-ledger-funding.js";
 import { weeklyMeters, weeklyShares } from "./plan-share.js";
 import { readFundingShares } from "./funding-shares.js";
 import { shareStandings } from "./share-holds.js";
 import { majorAt, opencodeStoreTransitions, opencodeTransitions, storeCountedAt, type OpencodeStoreTransition, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
-import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
+import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingReadbacks, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
 /** One row of provider_usage_readings. */
@@ -379,19 +384,47 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   }
 
   /**
-   * The secret that holds this source's provider key: the one attached to the source, else the company-wide
-   * grant under the provider's env name (Settings → Secrets). The company grant is used only when every grant
-   * under that name points to the same secret; with two companies on different keys it would be a guess whose
-   * account to show, so there is no figure until the owner attaches a key to the source (BOS-4260).
+   * The secret that holds this source's provider key: the one attached to the source, else the one granted under the
+   * provider's env name (Settings → Secrets) to the companies whose runs used this source in the last 7 days, which is the
+   * key those runs were given. Never another company's (BOS-3545): its account is not this source's. With no such key, or
+   * when the companies hold different ones, there is no single account to read, and `why` says so for the card.
    */
-  async function providerKey(source: FundingRow, envName = PROVIDER_USAGE_ENV[source.provider]): Promise<string | null> {
+  async function providerSecret(source: FundingRow, at: Date): Promise<{ secretId: string } | { why: string }> {
+    if (source.secretId) return { secretId: source.secretId };
+    const envName = PROVIDER_USAGE_ENV[source.provider];
+    const label = providerLabel(source.provider);
+    if (!envName) return { why: `Boss Man reads no usage figure from ${label}` };
+    const since = new Date(at.getTime() - 7 * 86_400_000);
+    const booked = await db.selectDistinct({ id: costEvents.companyId }).from(costEvents).where(and(eq(costEvents.fundingSourceId, source.id), gte(costEvents.occurredAt, since)));
+    const ran = await db.selectDistinct({ id: runs.companyId }).from(runs).where(and(eq(runs.fundingSourceId, source.id), gte(runs.endedAt, since)));
+    const users = [...new Set([...booked, ...ran].map((r) => r.id))];
+    if (!users.length) return { why: `no run has used this source in the last 7 days, so there is no ${label} key to read its usage with` };
+    const grants = await db.select({ secretId: secretGrants.secretId }).from(secretGrants).where(and(eq(secretGrants.envName, envName), inArray(secretGrants.companyId, users), isNull(secretGrants.deployTargetId)));
+    if (!grants.length) return { why: `no company using this source has an ${label} API key (add it as ${envName} in Settings → Secrets)` };
+    if (grants.length < users.length) return { why: `not every company using this source has an ${label} API key (add it as ${envName} in Settings → Secrets)` };
+    if (new Set(grants.map((g) => g.secretId)).size > 1) return { why: `the companies using this source have different ${label} API keys, so no one account's usage covers it` };
+    return { secretId: grants[0]!.secretId };
+  }
+
+  async function providerKey(source: FundingRow): Promise<string | null> {
+    if (!deps.reveal) return null;
+    const found = await providerSecret(source, now());
+    return "secretId" in found ? deps.reveal(found.secretId) : null;
+  }
+
+  /**
+   * Synthetic's key: the one attached to the source, else the company-wide grant (Settings → Secrets), used only when
+   * every grant under that name points to the same secret; with two companies on different keys it would be a guess
+   * whose account to show, so there is no figure until the owner attaches a key to the source (BOS-4260). Its quota also
+   * feeds the hold on new runs, so unlike `providerSecret` it doesn't wait for a run to have used the source.
+   */
+  async function syntheticKey(source: FundingRow): Promise<string | null> {
     if (!deps.reveal) return null;
     if (source.secretId) return deps.reveal(source.secretId);
-    if (!envName) return null;
     const grants = await db
       .select({ secretId: secretGrants.secretId })
       .from(secretGrants)
-      .where(and(eq(secretGrants.envName, envName), isNull(secretGrants.deployTargetId)));
+      .where(and(eq(secretGrants.envName, "SYNTHETIC_API_KEY"), isNull(secretGrants.deployTargetId)));
     const secretIds = [...new Set(grants.map((g) => g.secretId))];
     return secretIds.length === 1 ? deps.reveal(secretIds[0]!) : null;
   }
@@ -466,6 +499,74 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       limitMicros: at.limitMicros === null ? null : Number(at.limitMicros),
       ageSeconds: Math.max(0, Math.round((now().getTime() - at.takenAt.getTime()) / 1000)),
     };
+  }
+
+  /** The total-delta reading needs two readings at least this far apart, so "a day's use" is close to a day. */
+  const READBACK_MIN_SPAN_MS = 20 * 3_600_000;
+
+  /**
+   * BOS-3545: the provider's own figure for the daily readback of one source, for the last complete UTC day before `at`.
+   * Ollama: its usage endpoint's daily bucket for that day (tokens and dollars). OpenRouter: a fresh all-time reading less the
+   * newest one at least 20 hours older (the period is those two times, said in the words). Never throws; never logs the key.
+   */
+  async function readbackReading(sourceId: string, at: Date): Promise<ReadbackReading> {
+    const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, sourceId));
+    if (!source) return { ok: false, why: "the source is no longer on record" };
+    const mark = readbackFor(source.provider, source.kind);
+    if (mark.figure === null) return { ok: false, why: mark.why };
+    const { start, end, label } = lastCompleteDay(at);
+    const found = await providerSecret(source, at);
+    if ("why" in found) return { ok: false, why: found.why };
+    const account = found.secretId;
+    try {
+      if (source.provider === "ollama") {
+        const key = deps.reveal ? await deps.reveal(account) : null;
+        if (!key) return { ok: false, why: "the Ollama API key could not be read", account };
+        const res = await http("https://ollama.com/api/usage?range=7d", { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
+        if (!res.ok) return { ok: false, why: `Ollama's usage figure answered ${res.status}`, account };
+        const d = parseOllamaUsageDay(await res.json(), label);
+        if (!d) return { ok: false, why: `Ollama's reply had no complete figure for ${label}`, account };
+        // Its dollars alone can't be compared: they are half of what Boss Man books for some models off-peak.
+        if (d.tokens === null) return { ok: false, why: `Ollama's reply gave no token count for ${label}${d.requests === null ? "" : `, only ${d.requests.toLocaleString("en-GB")} requests`}`, account };
+        return { ok: true, from: start, until: end, usedMicros: d.usedMicros, tokens: d.tokens, period: `${label} (UTC)`, account };
+      }
+      if (source.provider === "openrouter") {
+        const before = await db
+          .select()
+          .from(providerUsageReadings)
+          .where(and(eq(providerUsageReadings.fundingSourceId, source.id), lt(providerUsageReadings.takenAt, new Date(at.getTime() - READBACK_MIN_SPAN_MS))))
+          .orderBy(desc(providerUsageReadings.takenAt))
+          .limit(1);
+        const reading = await callProviderUsage(source);
+        if (!reading || reading.usedMicros === null) return { ok: false, why: "OpenRouter's usage figure could not be read", account };
+        // Kept like the card's own reading, so tomorrow's check has this one to start from.
+        await db.insert(providerUsageReadings).values({ fundingSourceId: source.id, scope: reading.scope, usedMicros: reading.usedMicros, limitMicros: reading.limitMicros, takenAt: at });
+        const prev = before[0];
+        if (!prev) return { ok: false, why: "this is OpenRouter's first daily reading; the comparison starts tomorrow", account };
+        if (prev.scope !== reading.scope) return { ok: false, why: "OpenRouter's figure changed from the key's to the account's; the comparison starts tomorrow", account };
+        // An all-time total never falls, so a lower one is another key's: the difference would say nothing.
+        if (reading.usedMicros < Number(prev.usedMicros)) return { ok: false, why: "OpenRouter's all-time total is lower than last time, as after a change of key; the comparison starts again tomorrow", account };
+        const iso = (d: Date) => `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+        return { ok: true, from: prev.takenAt, until: at, usedMicros: reading.usedMicros - Number(prev.usedMicros), tokens: null, oneSided: reading.scope === "account", period: `${iso(prev.takenAt)} to ${iso(at)}`, account };
+      }
+      return { ok: false, why: `Boss Man has no reader for ${mark.what}` };
+    } catch {
+      return { ok: false, why: `${source.provider === "ollama" ? "Ollama" : "the provider"} could not be reached`, account };
+    }
+  }
+
+  /** What the Funding card says about the daily readback (BOS-3545): what the source is checked against, or why nothing, and the newest result. */
+  async function readbackView(source: FundingRow): Promise<{ against: string | null; none: string | null; last: { day: string; verdict: string; words: string } | null }> {
+    const mark = readbackFor(source.provider, source.kind);
+    const none = (why: string) => ({ against: null, none: `${NO_OUTSIDE_FIGURE}: ${why}.`, last: null });
+    if (mark.figure === null) return none(mark.why);
+    // A figure read with a key: no key of its own is no figure, said as soon as it is so and gone as soon as one is added.
+    if (PROVIDER_USAGE_ENV[source.provider]) {
+      const found = await providerSecret(source, now());
+      if ("why" in found) return none(found.why);
+    }
+    const [last] = await db.select({ day: fundingReadbacks.day, verdict: fundingReadbacks.verdict, words: fundingReadbacks.words }).from(fundingReadbacks).where(eq(fundingReadbacks.fundingSourceId, source.id)).orderBy(desc(fundingReadbacks.day)).limit(1);
+    return { against: mark.what, none: null, last: last ?? null };
   }
 
   /** The newest stored account reading for a source (BOS-4260). */
@@ -598,7 +699,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       // A Synthetic source usually has no secret attached; the key is the one granted as SYNTHETIC_API_KEY from
       // Settings > Secrets. Like the other providers, use it only when every grant points to one secret and ignore
       // deploy-target grants, so two companies' keys are never guessed (BOS-4260 review).
-      const key = await providerKey(source, "SYNTHETIC_API_KEY");
+      const key = await syntheticKey(source);
       if (!key) return unknown;
       // Synthetic's quota endpoint is free and doesn't count against the plan's limits.
       const res = await http("https://api.synthetic.new/v2/quotas", { headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
@@ -899,6 +1000,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   }
 
   return {
+    readbackReading,
     async create(input: typeof fundingSources.$inferInsert) {
       const [row] = await db.insert(fundingSources).values(input).returning();
       return row!;
@@ -1001,6 +1103,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         providerQuota: await providerQuota(source),
         /** The provider's own read-only usage figure beside Boss Man's count (BOS-3337); null when it has no endpoint or key. */
         providerUsage: await providerUsage(source),
+        /** BOS-3545: what the daily readback checks this source against (or why nothing), and its newest result. */
+        readback: await readbackView(source),
         /** A provider that reports this cycle's balance (Ollama Cloud, BOS-4260); null for other providers, no key, or no reading. */
         providerAccount: await providerAccount(source),
         daily: await this.daily(id, now, timeZone),
