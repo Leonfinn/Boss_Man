@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -115,7 +116,6 @@ export function firstSentence(text: string): [string, string] {
 
 /** What the owner reads when an answer didn't go: what failed and what to do (BOS-1236). */
 export const sendFailed = (err: unknown) => `Couldn't send your answer: ${((err as Error).message ?? "").replace(/[.\s]+$/, "")}. Your note is kept; try again.`;
-const fromYou =(reason: string) => reason.replace(/\bthe owner\b/gi, "you");
 const agentOf = (d: Decision) => d.agentName ?? "The agent";
 
 /**
@@ -183,20 +183,6 @@ export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs
       )}
     </div>
   );
-}
-
-/**
- * The one recommendation a card shows (BOS-328). Boss Man's rule sets `recommendedOption` when the
- * card is made; when the CEO has since advised Allow or Deny on a permission card, the CEO's call
- * is the headline and the primary button, and `rule` carries the rule's opposite verdict so the
- * card can say so instead of showing two recommendations.
- */
-export function effectiveRecommendation(d: Pick<Decision, "kind" | "options" | "recommendedOption" | "context">): { option: string | null | undefined; rule: string | null } {
-  const advice = d.context?.advice;
-  if (d.kind !== "permission" || advice?.state !== "advised" || !advice.recommendation) return { option: d.recommendedOption, rule: null };
-  const option = d.options.find((o) => (advice.recommendation === "allow" ? /^allow once$/i.test(o) : /^deny$/i.test(o)));
-  if (!option) return { option: d.recommendedOption, rule: null };
-  return { option, rule: d.recommendedOption && d.recommendedOption !== option ? d.recommendedOption : null };
 }
 
 /** The tickets a card is about, each as its own link; nothing when it has none. */
@@ -516,7 +502,7 @@ function useQueueView() {
 
 /** Current vs proposed harness, provider, model and paid from on a model-change card (BOS-128). */
 function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Decision; editing: boolean; onEdit: () => void; onCancel: () => void; onSubmit: (config: ModelConfigView) => void; busy: boolean }) {
-  const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 60_000, `model-change-sources-${d.id}`);
+  const sources = usePoll((signal) => (d.companyId ? api<FundingSource[]>(`/api/companies/${d.companyId}/funding-sources`, { signal }) : Promise.resolve([])), 60_000, `model-change-sources-${d.id}`);
   const before = d.context?.before;
   // Once answered, show what actually landed (the owner's Edit values), not the CEO's proposal.
   const proposed = d.context?.applied?.config ?? d.context?.proposed;
@@ -882,9 +868,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     pickProject(null);
     if (kindChoice) window.location.hash = queueViewHref({ kind: null, oldestFirst: queueView.oldestFirst });
   };
-  // (BOS-1691) A card folded away while its author re-checks it leaves a line in the main list, never a silent gap.
-  const recheckCards = shown.filter((d) => !!d.waiting && !!d.rechecking?.hidden);
-  const waitingCards = shown.filter((d) => !!d.waiting && !d.rechecking?.hidden);
+  const waitingCards = shown.filter((d) => !!d.waiting);
   // (BOS-1691) Cards that left the list in the last 2 hours say why in plain sight, not only inside the "Closed" fold.
   const recentNotices = shownNotices.filter((n) => Date.parse(n.notice.until) > Date.now());
   // (BOS-969, BOS-996) The heading takes both numbers from the server tally, the same figure the menu
@@ -1117,7 +1101,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         ? <p className="banner" role="alert">Couldn't load your decisions. It will try again shortly.</p>
         : <Loader label="Loading decisions" />)}
       {/* (BOS-3070) Cards hidden by a filter are still open: never say "Nothing needs you" over them. */}
-      {loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 ? (
+      {loaded && queueCards.length === 0 && waitingCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 ? (
         startBlock && startBlock.items.length > 0 ? (
           // BOS-2814: no agent can start yet, so no "Nothing needs you" and no celebration picture.
           <section className="state" data-testid="no-decisions-yet">
@@ -1178,7 +1162,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
               const checking = land?.state === "running" && !land.stale;
               const staleCheck = land?.state === "running" && !!land.stale;
               return (
-                // (BOS-1691) Touching or typing in a card counts as having it open, so a later close or re-check tells the feed.
+                // (BOS-1691) Touching or typing in a card counts as having it open, so a later close tells the feed.
                 <li className={`decision${d.id === linkedId ? " linked" : ""}`} id={`decision-${d.id}`} key={d.id} data-shortcut-card tabIndex={-1} onPointerDown={() => markOpened(d.id)} onFocusCapture={() => markOpened(d.id)} style={asking ? { opacity: 0.7 } : undefined} aria-busy={asking || undefined} aria-current={d.id === linkedId ? "true" : undefined}>
                   <div className="body">
                     <div className="head-line">
@@ -1309,18 +1293,6 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                           </>
                         );
                       })()
-                    )}
-                    {/* BOS-1193: a card the owner sees is valid or already closed. One kept in the list while it is re-checked
-                        (urgent, holding a live run, or a merge card) says who is checking it; one nobody re-checked in time says who failed to. */}
-                    {d.rechecking && !done && (
-                      <p role="status" className="strip amber" data-testid="rechecking-note">
-                        <strong>Being re-checked.</strong> {d.rechecking.by} is confirming this is still needed{d.staleReason ? `, because ${fromYou(d.staleReason)}` : ""}. If it isn't, the card closes by itself. You can still answer now.
-                      </p>
-                    )}
-                    {d.notRechecked && !done && (
-                      <p role="status" className="strip red" data-testid="not-rechecked-note">
-                        <strong>Not re-checked.</strong> {d.notRechecked}
-                      </p>
                     )}
                     {rule && (
                       <>
@@ -1828,12 +1800,15 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     // (BOS-2824) A team plan's hire button follows the ticks, so it says how many will be hired.
                                     const shown = d.context?.type === "team_plan" && o === "Hire the ticked ones" ? `Hire the ${(picks[d.id] ?? d.context.hires!.map((_, j) => j)).length} ticked` : o;
                                     const rec = o === eff.option;
+                                    // BOS-3849: the reason for the recommended answer, as "Why: …" directly under its button.
+                                    const why = rec ? whyUnderRecommended(d, eff.option) : null;
+                                    const whyId = `why-${d.id}`;
                                     const effect = effects.get(o);
                                     const effectId = `effect-${d.id}-${i}`;
                                     const waitsForNote = noteEmpty && noteFor.includes(o);
                                     // BOS-3906 (WCAG 2.5.3): no aria-label; the spoken name starts with the visible words, then the tag.
                                     const button = (
-                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={effect ? effectId : waitsForNote ? `note-first-${d.id}` : undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
+                                      <button type="button" key={o} className={`btn${rec ? " primary" : ""}`} aria-describedby={[effect ? effectId : waitsForNote ? `note-first-${d.id}` : null, why ? whyId : null].filter(Boolean).join(" ") || undefined} disabled={busy === d.id || waitsForNote || (d.context?.type === "workflow_change" && !notes[d.id]?.trim())} title={waitsForNote ? `${NOTE_FIRST}: the box above` : d.context?.type === "workflow_change" && !notes[d.id]?.trim() ? "Type a reason above to Apply or Skip" : undefined} onClick={() => (d.context?.type === "model_change" && o === "Edit" ? setModelEdits((m) => ({ ...m, [d.id]: true })) : o === "Reassign" && d.context?.type === "stale_blocker" && d.context.blockerTicketId ? void openReassign(d) : pressOption(d, o))}>
                                         {shown}
                                         {rec && !stacked && <> {recTag}</>}
                                       </button>
@@ -1842,6 +1817,12 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                       <div className="answer" key={o}>
                                         {button}
                                         {(effect || rec) && <p className="effect" id={effectId}>{effect}{rec && <> {recTag}</>}</p>}
+                                        {why && <p className="rec-why" id={whyId}>{why}</p>}
+                                      </div>
+                                    ) : why ? (
+                                      <div className="rec-wrap" key={o}>
+                                        {button}
+                                        <p className="rec-why" id={whyId}>{why}</p>
                                       </div>
                                     ) : button;
                                   })}
@@ -1955,29 +1936,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           {typeof banner === "function" ? banner(true) : null}
           </>
           )}
-          {recheckCards.length > 0 && (
-            // (BOS-1691) In place of each card being re-checked: who has it, after what, and when it is back at the latest.
-            // (BOS-3628) The live region is this wrapper, not the list items: role="status" is not allowed on an li
-            // and took the list role away, so screen readers lost the list structure.
-            <div role="status">
-              <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
-                {recheckCards.map((d) => (
-                  <li key={d.id} id={`decision-${d.id}`} className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
-                    <TicketRefs about={d.about} />
-                    <strong className="strip-title">{d.question.split("\n")[0]}</strong>
-                    <div style={{ fontSize: 13 }}>
-                      Being re-checked by {d.rechecking!.by}
-                      {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
-                      {d.rechecking!.backBy ? `Back on your list by ${atTime(d.rechecking!.backBy)}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this page says why.
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
           {waitingCards.length > 0 && (
-            // (BOS-551) Cards whose ticket is back with an agent, or that the agent is re-checking: not the
-            // owner's to do yet. Folded at the bottom so they never sit beside the cards that are ready.
+            // (BOS-551) Cards whose ticket is back with an agent: not the owner's to do yet. Folded at the bottom so they never sit beside the cards that are ready.
             // A link to one of these (BOS-1159) opens the fold and marks the card, so it is never hidden behind a closed group.
             <details className="sub" open={waitingCards.some((d) => d.id === linkedId) || undefined}>
               <summary>{figureText("decisions.withTeam", waitingCards.length)}, nothing to do yet</summary>
