@@ -299,3 +299,6 @@ export function envPrints(own: Word[], cmd: Stage): boolean {
   if (own.some((a) => /^(?:-|--ignore-environment|--help|--version|-[0v]*i[0iv]*)$/.test(a.text))) return false;
   return !valuesHidden(cmd, false);
 }
+
+/** `yarn run env` prints the environment as JSON, so a filter that keeps names in `env`'s own output doesn't hide the values (BOS-4843). */
+export const jsonEnvPrints = (cmd: Stage): boolean => !valuesHidden(cmd, true);
