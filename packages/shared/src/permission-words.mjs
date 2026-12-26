@@ -22,7 +22,7 @@ export const ADDRESS_WHILE_GUARD_OPEN =
 export const ADDRESS_GUARD_UNPROVEN =
   "While a company's runner has not proven its network guard, treat everything as open: without the guard, an address added for that company changes nothing, because everything is already open.";
 
-/** Said under each key that agents' commands can use (Settings → Secrets), and in the guides. */
+/** Said under each key that agents' commands can use (Settings → Secrets), where the owner chooses who gets a new key, and in the guides. */
 export const KEY_ACCESS_LINE =
   "The agents it goes to can use it from any command or script, and Boss Man cannot see or limit what it does on the other machine. Anything an agent holds can be sent out to the internet by a command, so a key should go only to the agents that need it.";
 

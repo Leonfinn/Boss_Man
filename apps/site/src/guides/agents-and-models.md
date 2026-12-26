@@ -1,7 +1,7 @@
 ---
 title: Agents and models
 seoTitle: Choose a model for each AI agent: Claude, Codex, OpenCode
-description: Pick Claude Code, Codex or OpenCode per agent, use a plan or API key, and handle plan limits.
+description: Pick Claude Code, Codex, OpenCode or Google's Antigravity per agent, use a plan or API key, and handle plan limits.
 group: Set it up your way
 order: 5
 lead: Each agent runs one of four agent programs, with a model and a thinking level you choose. This guide covers the AI accounts you can use and how to set each agent up.
@@ -55,7 +55,7 @@ Chats and reviews always carry on. Use the default if the account has no extra u
 
 Agents on Synthetic's unlimited models (their names start `infinite:`) are never held, because those runs don't spend the plan's credits. Another agent on the same plan with a normal model is still held.
 
-**More than one company on a plan.** The plan's card also shows how much of each weekly limit each company has used, under **By company**. See [Where to see what agents spend](/guides/what-agents-cost#where-to-see-what-agents-spend).
+**More than one company on a plan.** The plan's card also shows what each company has used, under **By company**. See [Where to see what agents spend](/guides/what-agents-cost#where-to-see-what-agents-spend).
 
 **Agents with nothing under Paid from.** A Claude agent with no funding source chosen uses the company's default Claude login. When that login's plan is used up, Boss Man holds these agents too and sends you one card. They start again by themselves when the plan resets. If Boss Man can't tell when that is, it tries one run every 30 minutes, and the hold ends as soon as a run works. **Run now** and **Priority 1** start a task despite the hold.
 
@@ -107,6 +107,8 @@ If the clean-up fails twice in a row, you get a warning that says which part fai
 To change the limits, see [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md).
 
 The token figures for OpenCode agents count every call to the model, including calls by an agent's helper agents and calls made before a run failed.
+
+**Claude Code records.** With **Agent fence** on, Boss Man also deletes the records of an agent's earlier Claude Code runs after 14 days without use. The agent's memory notes stay. To change the number of days, see `BOSSMAN_AGENT_HISTORY_DAYS` in [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md).
 
 ## Google AI subscription (Antigravity)
 

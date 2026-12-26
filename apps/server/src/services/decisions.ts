@@ -3,7 +3,7 @@
 // whatever was waiting on it. The open queue is ranked by an explainable score (R20).
 import { createHash, randomUUID } from "node:crypto";
 import { createPermissionLog, type PermissionLog } from "./permission-log.js";
-import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner, recheckBackBy as backByAt, recheckLine, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
+import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
 import type { NotifyInput } from "./notifications.js";
 import { answerWakeTarget } from "./answer-wake-target.js";
 import { heldTicketForAnswer } from "./answer-held-ticket.js";
@@ -126,7 +126,7 @@ import { openReviewProposal } from "./skill-proposals.js";
 import { lineEvent } from "./merge-line.js";
 import { mergeContext } from "./decision-context.js";
 import { planCostRange, type PlanCostRange } from "./plan-cost-range.js";
-import { cardInvalidReason, closeCardBySystem, isCheckableCard, hiddenWhileRechecked, holdsLiveRun, RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "./card-validity.js";
+import { cardInvalidReason, closeCardBySystem, isCheckableCard, holdsLiveRun } from "./card-validity.js";
 import { runFolder } from "./run-folder.js";
 import { ensureFaultHold, heldTicketIds } from "./review-holds.js";
 import { notifyStaleHoldWording } from "./hold-wording.js";
@@ -383,7 +383,9 @@ export type DecisionContext =
   /** A change a workflow retro proposed (workflow_changes); Apply carries it out, Skip leaves things as they are. */
   | { type: "workflow_change"; changeId: string }
   /** The check on an applied change (part 4): Keep it or Revert it, with the measured result. */
-  | { type: "workflow_check"; changeId: string };
+  | { type: "workflow_check"; changeId: string }
+  /** BOS-3745: the PM proposes a new milestone date; the owner's Approve changes it, Keep the old date leaves it. */
+  | { type: "milestone_date"; milestoneId: string; targetDate: string; oldTargetDate: string | null; milestoneTitle: string; reason: string };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -400,6 +402,9 @@ export const RAISE_BUDGET = "Raise it by half";
 export const HARD_STOP = "Make it a hard stop";
 export const LEAVE_BUDGET = "Leave it";
 export const APPROVE_PLAN = "Approve plan";
+/** BOS-3745: the owner's choices on a proposed milestone date. */
+export const APPROVE_MILESTONE_DATE = "Approve";
+export const KEEP_MILESTONE_DATE = "Keep the old date";
 export const KEEP_PLANNING = "Keep planning";
 export const APPROVE_MERGE = "Approve and merge";
 /** BOS-4017: with nothing to merge (a project with no code repo), the card's approve option says just that. */
@@ -1337,6 +1342,8 @@ export type DeployWaitHook = {
 
 type TeamPlanHook = (ctx: Extract<DecisionContext, { type: "team_plan" }>, companyId: string, picks: number[]) => Promise<unknown>;
 type SkillHook = (ctx: Extract<DecisionContext, { type: "skill" }>, companyId: string, answer: string, by: string) => Promise<unknown>;
+/** BOS-3745: what to do once the owner answers a proposed milestone date; the answer text is one of the two choices. */
+type MilestoneDateHook = (ctx: Extract<DecisionContext, { type: "milestone_date" }>, companyId: string, answer: string, card: { raisedByAgentId: string | null; question: string }) => Promise<unknown>;
 /** BOS-3819: removes the skills of an approved removal card (services/skills.ts removeApproved). */
 type SkillRemovalHook = (ctx: Extract<DecisionContext, { type: "skill_removal" }>, companyId: string) => Promise<{ removed: { id: string; name: string; source: string; pack: string | null }[]; left: { name: string; why: string }[] }>;
 /** The workflow retro's side of its decisions (services/retro.ts): a check before Apply, and what to do once answered. */
@@ -1606,6 +1613,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   let retroHook: RetroHook | null = null;
   let onTeamPlan: TeamPlanHook | null = null;
   let onSkill: SkillHook | null = null;
+  let onMilestoneDate: MilestoneDateHook | null = null;
   let onSkillRemoval: SkillRemovalHook | null = null;
   let loopHooks: LoopHooks | null = null;
   let selfDeploy: SelfDeployHook | null = null;
@@ -2185,6 +2193,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         return `engagement:${c.engagementId}`;
       case "goal_check":
         return `feature:${c.featureId}`;
+      case "milestone_date":
+        return `milestone:${c.milestoneId}`;
       case "budget_limit":
         return `budget:${c.policyId}`;
       case "project_cap":
@@ -2948,6 +2958,48 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       onSkill = hook;
     },
 
+    /** BOS-3745: what applies a proposed milestone date once the owner answers. */
+    setMilestoneDateHook(hook: MilestoneDateHook) {
+      onMilestoneDate = hook;
+    },
+
+    /**
+     * BOS-3745: the owner's call on a milestone's new date. One open card per milestone: a new proposal for the same
+     * milestone closes the old one as superseded (it no longer applies) and raises this one, so the queue keeps one
+     * card per milestone. A closed card's dedupe key is dropped first, so a fresh proposal can use it again.
+     */
+    async raiseMilestoneDate(input: { companyId: string; agentId: string | null; milestoneId: string; milestoneTitle: string; oldTargetDate: string | null; targetDate: string; question: string; reason: string }, dbc: Db = db) {
+      const dedupeKey = `milestone_date:${input.milestoneId}`;
+      const at = now();
+      const options = [APPROVE_MILESTONE_DATE, KEEP_MILESTONE_DATE];
+      const row = await dbc.transaction(async (tx) => {
+        // The card this replaces: closed as superseded, its key freed so this one can take it.
+        const old = await tx.select({ id: decisions.id, question: decisions.question }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open")));
+        for (const o of old) {
+          await tx.update(decisions).set({ status: "withdrawn", dedupeKey: null, answeredAt: at }).where(and(eq(decisions.id, o.id), eq(decisions.status, "open")));
+        }
+        await tx.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, dedupeKey), ne(decisions.status, "open")));
+        const [inserted] = await tx
+          .insert(decisions)
+          .values({
+            companyId: input.companyId,
+            kind: "approval",
+            tier: "owner",
+            question: input.question,
+            options,
+            recommendedOption: APPROVE_MILESTONE_DATE,
+            raisedByAgentId: input.agentId,
+            dedupeKey,
+            context: { type: "milestone_date", milestoneId: input.milestoneId, milestoneTitle: input.milestoneTitle, oldTargetDate: input.oldTargetDate, targetDate: input.targetDate, reason: input.reason } satisfies Extract<DecisionContext, { type: "milestone_date" }>,
+            createdAt: at,
+          })
+          .returning({ id: decisions.id });
+        return { id: inserted!.id, replaced: old.map((o) => o.id) };
+      });
+      for (const id of row.replaced) await markDecisionNotificationRead(dbc, id, at);
+      return row;
+    },
+
     setSkillRemovalHook(hook: SkillRemovalHook) {
       onSkillRemoval = hook;
     },
@@ -3593,31 +3645,16 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (c.type === "question") return !!c.steps?.length;
         return false;
       };
-      // Why this card has nothing to do yet: the owner acted and the raising agent is checking it, or its
-      // ticket is back with an agent (a merge check sent back, a review bounced). A card that is still the
-      // owner's own call, or one that holds a live run, is not waiting.
+      // Why this card has nothing to do yet: its ticket is back with an agent (a merge check sent back, a
+      // review bounced). A card that is still the owner's own call, or one that holds a live run, is not waiting.
       const AGENT_BACK_STATES = new Set(["in_progress"]);
       // Only a merge/review card can be waiting on the agent because its ticket is back with one. A
       // question, to-do or setup card is the owner's own live ask: it must keep its answer buttons even
       // when its ticket reads "in progress" (an agent may hold the ticket while the owner's card is
       // open, because starting a ticket ignores decision blockers; BOS-551 follow-up). Folding it here
-      // would hide a reading behind a server update that resets it. An agent re-checking such a card
-      // after the owner acted is already how `staleAt` folds it, so nothing is lost.
+      // would hide a reading behind a server update that resets it.
       const aboutTicket = (c: DecisionContext) => c.type === "review_loop" || c.type === "risk_review" || c.type === "check_stuck" || c.type === "review_stall";
-      // (BOS-1193) Cards in a live re-check, and which of them the owner must still see.
-      const isRechecking = (r: (typeof sorted)[number]) => !!r.staleAt && (r.recheckStage === "author" || r.recheckStage === "ceo");
-      const hiddenRechecks = await hiddenWhileRechecked(db, sorted);
-      const recheckBackBy = (r: (typeof sorted)[number]) => backByAt(r, RECHECK_AUTHOR_MS, RECHECK_CEO_MS);
       const waitingOf = (r: (typeof sorted)[number]): { reason: string } | null => {
-        // (BOS-1159) A flagged card that still holds up a live ticket stays in the main list with its
-        // answer buttons: the Board shows that ticket as waiting on the owner, and the raising agent may
-        // never get to confirm or withdraw, so folding it left the owner a "Answer in Decisions" button
-        // that led to nothing. The card itself says the owner acted since it was written.
-        // (BOS-1193, DR-054) A card being re-checked is folded away whatever it blocks: the Board agrees (it shows "card being
-        // re-checked", not "Answer in Decisions"), and the card is back here, flagged as lapsed, if nobody settles it in an hour.
-        // Urgent cards, a request holding a live run and merge/review-loop cards stay in the main list, marked.
-        // BOS-1691: the line says who is checking it, after which of the owner's actions, and when it is back at the latest.
-        if (hiddenRechecks.has(r.id)) return { reason: recheckLine({ by: r.agentName ?? "the agent", reason: r.staleReason, backBy: recheckBackBy(r) }) };
         const c = contextOf(r);
         const t = cardTicket.get(r.id);
         if (aboutTicket(c) && t && t.state && AGENT_BACK_STATES.has(t.state)) {
@@ -3659,12 +3696,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
 
       return Promise.all(
         finalRows.map(async (r) => {
-          // (BOS-1193) A card kept in the main list while it is re-checked says who is checking it; one that nobody re-checked in
-          // time says plainly who failed to, not "may be out of date".
-          const backBy = isRechecking(r) ? recheckBackBy(r) : null;
-          const rechecking = isRechecking(r) ? { by: r.agentName ?? "the agent", stage: r.recheckStage as "author" | "ceo", ...(backBy ? { backBy: backBy.toISOString() } : {}), hidden: hiddenRechecks.has(r.id) } : null;
-          const notRechecked = r.staleAt && r.recheckStage === "lapsed" ? `Not re-checked: ${r.agentName ?? "the agent that raised it"} and the CEO didn't confirm this within an hour. Flagged because ${r.staleReason ?? "something it depends on changed"}.` : null;
-          const withRefs = { ...r, refs: refs.get(r.id) ?? {}, rechecking, notRechecked };
+          const withRefs = { ...r, refs: refs.get(r.id) ?? {} };
           const w = waitingOf(r);
           const step = handsOnIds.has(r.id) ? (stepOf[r.id] ?? null) : null;
           const e = edgeLabels.get(r.id);
@@ -3949,11 +3981,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // A permission request holds a live run and is the owner's alone: the CEO never withdraws it,
       // stale or not. It expires on its own (BOS-149).
       // BOS-1193: except a plan card whose run has ended. Nothing is waiting on it any more, and it is the CEO's to close
-      // when it is a duplicate, stale, or being re-checked (below); a run that is still alive is still refused.
+      // when it is a duplicate or stale (below); a run that is still alive is still refused.
       const planCard = (ctx as { plan?: boolean }).plan === true;
       if (ctx.type === "permission" && (!planCard || (await holdsLiveRun(db, d.context)))) throw new AnswerError("A permission request holds a live run, so the CEO can't withdraw it. Leave it for the owner; it expires on its own.");
-      // A card being re-checked is the CEO's to settle (BOS-1193), duplicate or stale or not.
-      const inRecheck = !!d.staleAt && (d.recheckStage === "author" || d.recheckStage === "ceo");
       // Fail closed: only system and info cards (and CEO-only stale-blocker alerts, BOS-4286) may be cleared outright,
       // and a live merge card never: it is waiting on the owner and can only be answered, not dropped (BOS-149).
       const direct = (isSystemCard(d) && ctx.type !== "check_stuck") || ctx.type === "stale_blocker";
@@ -3988,7 +4018,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
               : "This card is the owner's own choice. Withdraw it only when its ticket is finished or merged.",
           );
         }
-      } else if (!direct && !inRecheck && !replacingCard && !(await cardInvalidReason(db, d)) && !(await isDuplicate(d))) {
+      } else if (!direct && !replacingCard && !(await cardInvalidReason(db, d)) && !(await isDuplicate(d))) {
         throw new AnswerError("This card is the owner's. Withdraw it only when it is dead (its ticket is finished or merged), a duplicate of another open card, or replaced by another open question card on the same ticket (replacedBy card:<id>).");
       }
       const withdrawal: Withdrawal = { by: "ceo", agentId: input.agentId, name: ceo.name, note, at: now().toISOString() };
@@ -3999,7 +4029,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const closed = await db.transaction(async (tx) => {
         const [row] = await tx
           .update(decisions)
-          .set({ status: "withdrawn", answeredAt: now(), dedupeKey: null, recheckStage: null, context: mergeContext({ withdrawn: withdrawal }) })
+          .set({ status: "withdrawn", answeredAt: now(), dedupeKey: null, context: mergeContext({ withdrawn: withdrawal }) })
           .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")))
           .returning({ id: decisions.id });
         if (row) await revokeApproveTokens(tx as unknown as Db, d.id, now());
@@ -4559,6 +4589,20 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           await db.update(decisions).set({ status: "open", answer: null, answeredAt: null, context: d.context as object }).where(eq(decisions.id, id));
           throw err;
         }
+      } else if (ctx.type === "milestone_date") {
+        try {
+          await onMilestoneDate?.(ctx, d.companyId, answer, { raisedByAgentId: d.raisedByAgentId, question: d.question });
+        } catch (err) {
+          // Nothing changed, so leave the card open for another try, with its pre-answer context.
+          await db.update(decisions).set({ status: "open", answer: null, answeredAt: null, context: d.context as object }).where(eq(decisions.id, id));
+          // The date moved, or the milestone went, while the card was open: another try can't succeed, so the card is closed (as BOS-3824).
+          if ((err as { staleCard?: boolean }).staleCard) {
+            const reason = (err as Error).message;
+            await closeCardBySystem(db, d, reason, { markRead: (cid, when) => markDecisionNotificationRead(db, cid, when), release: (tid) => releaseIfFree(tid), now, notify: feed });
+            throw new AnswerError(`Nothing was changed, because ${reason}. Boss Man closed this card, and there is nothing more for you to do.`);
+          }
+          throw err instanceof AnswerError ? err : new AnswerError((err as Error).message);
+        }
       } else if (ctx.type === "hire" || ctx.type === "instructions" || ctx.type === "rename" || ctx.type === "standing_rules") {
         try {
           await onAgentDecision?.(ctx, d.companyId, answer === "Hire" || answer === "Apply the change");
@@ -4916,7 +4960,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (rb && !rb.ok) throw new AnswerError(rb.error);
       const facts = rb ? await withdrawFacts(d) : null;
       const closed = await db.transaction(async (tx) => {
-        const [row] = await tx.update(decisions).set({ status: "withdrawn", answeredAt: now(), dedupeKey: null, recheckStage: null }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning({ id: decisions.id });
+        const [row] = await tx.update(decisions).set({ status: "withdrawn", answeredAt: now(), dedupeKey: null }).where(and(eq(decisions.id, id), eq(decisions.status, "open"))).returning({ id: decisions.id });
         if (row) await revokeApproveTokens(tx as unknown as Db, id, now());
         return row;
       });
@@ -4932,35 +4976,6 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         await noticeWithdrawn(d, facts, { agentId: actor.agentId, agent: who?.name ?? "An agent", reason: rb.reason, replacedBy: rb.replacedBy });
       }
       return { id, withdrawn: true };
-    },
-
-    /**
-     * An author, or the CEO, confirms a card that is being re-checked still holds (BOS-1193, DR-054). The flag clears and
-     * the one line on what was checked goes in the card's history; nothing is written on the card's face. Refused when Boss
-     * Man can see the card is dead (the validity table), so a card it would close can't be confirmed. Only an author's own
-     * card, or any card at the CEO's stage or before, for the CEO.
-     */
-    async confirmRecheck(id: string, actor: { agentId: string }, checked: string) {
-      const line = checked.replace(/\s+/g, " ").trim().slice(0, 300);
-      if (line.length < 10) throw new AnswerError("Say in one line what you checked against the live state (at least 10 characters). It is kept in the card's history.");
-      const [d] = await db.select().from(decisions).where(and(eq(decisions.id, id), eq(decisions.status, "open")));
-      if (!d) return null;
-      const [a] = await db.select({ role: agents.role, companyId: agents.companyId, name: agents.name }).from(agents).where(eq(agents.id, actor.agentId));
-      const isCeo = a?.role === "ceo" && a.companyId === d.companyId;
-      if (!isCeo && d.raisedByAgentId !== actor.agentId) throw new AnswerError("You can only confirm a card you raised.");
-      if (!d.staleAt || !d.recheckStage) throw new AnswerError("This card is not being re-checked, so there is nothing to confirm.");
-      if (d.recheckStage === "lapsed") throw new AnswerError("This card was not re-checked in time and is back with the owner; it is theirs to answer.");
-      const dead = await cardInvalidReason(db, d);
-      if (dead) throw new AnswerError(`Boss Man can see this card is no longer valid (${dead}), so it can't be confirmed. Withdraw it instead.`);
-      const [row] = await db
-        .update(decisions)
-        .set({ staleAt: null, staleReason: null, recheckStage: null, recheckStageAt: null, recheckedAt: now(), recheckedByAgentId: actor.agentId, recheckNote: line, recheckCount: sql`${decisions.recheckCount} + 1` })
-        .where(and(eq(decisions.id, id), eq(decisions.status, "open"), isNotNull(decisions.recheckStage)))
-        .returning({ id: decisions.id });
-      if (!row) return null;
-      clearTallyCache();
-      await record(db, { companyId: d.companyId, agentId: actor.agentId, kind: "decision_rechecked", summary: `${a?.name ?? "An agent"} re-checked "${d.question.slice(0, 120)}" and it still holds: ${line}`, at: now() });
-      return { id };
     },
   };
 }
