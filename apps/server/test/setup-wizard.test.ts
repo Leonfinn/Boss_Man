@@ -317,6 +317,64 @@ describe("the setup wizard (R56)", () => {
     expect(clear.noFunding).toEqual([]);
   });
 
+  it("BOS-4794 review: a keyless account counts when its program reads a granted login, as CEO and as worker", async () => {
+    const c = (ctx = await setup());
+    const checklistDone = async (companyId: string) => ((await c.req("GET", `/api/companies/${companyId}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
+    const readBlock = async (companyId: string) =>
+      (await c.req("GET", `/api/companies/${companyId}/start-block`)).json() as { items: Array<{ id: string }>; noFunding: string[]; blockedNames: string[]; ceoBlocked: boolean; someCanStart: boolean };
+
+    // A local Ollama account (no stored key) used through OPENCODE_CONFIG_CONTENT ticks the CEO's checklist and clears the bar.
+    const ollamaCo = (await c.req("POST", "/api/companies", { name: "Local Ollama Linked Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: ollamaConfig } = (await c.req("POST", "/api/secrets", { name: "Local Ollama config", kind: "generic", value: "{}" })).json();
+    await c.req("POST", `/api/secrets/${ollamaConfig.id}/grants`, { companyId: ollamaCo.company.id, envName: "OPENCODE_CONFIG_CONTENT" });
+    const ollama = (await c.req("POST", "/api/funding-sources", { name: "Local Ollama", kind: "api_payg", provider: "ollama" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${ollamaCo.ceo.id}`, { fundingSourceId: ollama.id, agentKind: "opencode", model: "qwen3:8b" })).statusCode).toBe(200);
+    expect(await checklistDone(ollamaCo.company.id)).toBe(true);
+    expect((await readBlock(ollamaCo.company.id)).items.some((i) => i.id === "claude")).toBe(false);
+
+    // The same account on workers while the CEO is on a working Claude plan: neither worker is reported blocked.
+    const mixedCo = (await c.req("POST", "/api/companies", { name: "Mixed Keyless Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: claudeToken } = (await c.req("POST", "/api/secrets", { name: "CEO Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    await c.req("POST", `/api/secrets/${claudeToken.id}/grants`, { companyId: mixedCo.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const claude = (await c.req("POST", "/api/funding-sources", { name: "CEO Claude plan", kind: "subscription", provider: "anthropic", secretId: claudeToken.id })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${mixedCo.ceo.id}`, { fundingSourceId: claude.id, agentKind: "claude", model: "claude-sonnet-4-5" })).statusCode).toBe(200);
+    const { secret: workerConfig } = (await c.req("POST", "/api/secrets", { name: "Worker Ollama config", kind: "generic", value: "{}" })).json();
+    await c.req("POST", `/api/secrets/${workerConfig.id}/grants`, { companyId: mixedCo.company.id, envName: "OPENCODE_CONFIG_CONTENT" });
+    const workerOllama = (await c.req("POST", "/api/funding-sources", { name: "Worker local Ollama", kind: "api_payg", provider: "ollama" })).json() as { id: string };
+    const fern = (await c.req("POST", `/api/companies/${mixedCo.company.id}/agents`, { name: "Fern", agentKind: "opencode", fundingSourceId: workerOllama.id, model: "qwen3:8b" })).json() as { id: string };
+    // A Claude Code worker on a keyless OpenRouter account through ANTHROPIC_AUTH_TOKEN also counts.
+    const { secret: workerAuthToken } = (await c.req("POST", "/api/secrets", { name: "Worker router token", kind: "generic", value: "sk-or-example-key" })).json();
+    await c.req("POST", `/api/secrets/${workerAuthToken.id}/grants`, { companyId: mixedCo.company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
+    const workerRouter = (await c.req("POST", "/api/funding-sources", { name: "Worker keyless router", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    const gus = (await c.req("POST", `/api/companies/${mixedCo.company.id}/agents`, { name: "Gus", agentKind: "claude", fundingSourceId: workerRouter.id, model: "claude-sonnet-4-5" })).json() as { id: string };
+    const reg = (await c.req("POST", `/api/companies/${mixedCo.company.id}/runner`)).json() as { runnerId: string };
+    c.runners.connect(reg.runnerId, () => true);
+    const mixed = await readBlock(mixedCo.company.id);
+    expect(mixed.items).toEqual([]);
+    expect(mixed.noFunding).not.toContain(fern.id);
+    expect(mixed.noFunding).not.toContain(gus.id);
+    expect(mixed.blockedNames).toEqual([]);
+    expect(mixed.ceoBlocked).toBe(false);
+
+    // Claude Code on a keyless OpenRouter account with ANTHROPIC_AUTH_TOKEN counts for the CEO too.
+    const routerCo = (await c.req("POST", "/api/companies", { name: "Router Gateway Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: authToken } = (await c.req("POST", "/api/secrets", { name: "Router auth token", kind: "generic", value: "sk-or-example-key" })).json();
+    await c.req("POST", `/api/secrets/${authToken.id}/grants`, { companyId: routerCo.company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
+    const router = (await c.req("POST", "/api/funding-sources", { name: "Router keyless", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${routerCo.ceo.id}`, { fundingSourceId: router.id, agentKind: "claude", model: "claude-sonnet-4-5" })).statusCode).toBe(200);
+    expect(await checklistDone(routerCo.company.id)).toBe(true);
+    expect((await readBlock(routerCo.company.id)).items.some((i) => i.id === "claude")).toBe(false);
+
+    // An unrelated login still doesn't tick: OpenCode on a keyless OpenRouter account reads no ANTHROPIC_AUTH_TOKEN.
+    const wrongCo = (await c.req("POST", "/api/companies", { name: "Wrong Login Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: unrelated } = (await c.req("POST", "/api/secrets", { name: "Unrelated token", kind: "generic", value: "sk-or-example-key" })).json();
+    await c.req("POST", `/api/secrets/${unrelated.id}/grants`, { companyId: wrongCo.company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
+    const router2 = (await c.req("POST", "/api/funding-sources", { name: "Router keyless 2", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${wrongCo.ceo.id}`, { fundingSourceId: router2.id })).statusCode).toBe(200);
+    expect(await checklistDone(wrongCo.company.id)).toBe(false);
+    expect((await readBlock(wrongCo.company.id)).items.some((i) => i.id === "claude")).toBe(true);
+  });
+
   it("BOS-4794: counts a shared ranked Claude subscription from another company as a working account", async () => {
     const c = (ctx = await setup());
     const first = (await c.req("POST", "/api/companies", { name: "First Co" })).json() as { company: { id: string } };

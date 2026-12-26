@@ -43,6 +43,10 @@ const ENV_PROVIDERS: Record<string, string> = {
   ...Object.fromEntries(CONNECT_OPTIONS.filter((o) => o.secret).map((o) => [o.secret!.envName, o.provider])),
 };
 type GrantRow = { secretId: string; envName: string };
+type AccountContext = {
+  usable: Awaited<ReturnType<typeof usableFundingSources>>;
+  runner: { state: string | null; stop: string | null } | null;
+};
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
@@ -52,8 +56,8 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
    * granted credential the agent can use. A keyless Google account counts only while Google's agy on this company's
    * runner is signed in and not stopped, the same readiness facts the scheduler uses before starting a run.
    */
-  async function workingAccount(companyId: string, agent: { agentKind: string; fundingSourceId: string | null } | undefined, grants: GrantRow[]): Promise<{ ok: boolean; label?: string; reason?: string }> {
-    const usable = await usableFundingSources(db, companyId);
+  async function workingAccount(companyId: string, agent: { agentKind: string; fundingSourceId: string | null } | undefined, grants: GrantRow[], pre?: AccountContext): Promise<{ ok: boolean; label?: string; reason?: string }> {
+    const usable = pre?.usable ?? (await usableFundingSources(db, companyId));
     const loginFits = (harness: string | undefined, envName: string, provider?: string) => {
       const loginProvider = ENV_PROVIDERS[envName];
       if (!loginProvider) return false;
@@ -65,7 +69,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const source = usable.find((s) => s.id === agent.fundingSourceId);
       if (!source || harnessProviderProblem(agent.agentKind, source.provider, source.kind)) return { ok: false };
       if (source.provider === "google") {
-        const [r] = await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId));
+        const r = pre ? pre.runner : ((await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId)))[0] ?? null);
         if (r?.state === "signed_in" && !r.stop) return { ok: true };
         if (r?.stop) return { ok: false, label: "Google's Antigravity tool on this company's runner", reason: `Google's Antigravity tool isn't running on this company's runner: ${r.stop}` };
         const state = r?.state === "signed_out" ? "signed out" : r?.state === "unknown" ? "not readable" : "not signed in";
@@ -78,7 +82,13 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // this program reads; another granted login never stands in for the CEO's own account (BOS-4794 review).
       if (source.secretId) return { ok: grants.some((g) => g.secretId === source.secretId && loginFits(agent.agentKind, g.envName, source.provider)) };
       // A plan signed in to in its own tool (no pasted secret) counts while a granted login for its provider is readable.
-      if (envs.some((e) => RUN_CREDENTIALS.includes(e) && ENV_PROVIDERS[e] === source.provider && loginFits(agent.agentKind, e, source.provider))) return { ok: true };
+      // OpenCode's own config (OPENCODE_CONFIG_CONTENT) carries any provider's setup, such as local Ollama, and Claude
+      // Code reaches OpenRouter through ANTHROPIC_AUTH_TOKEN the same way it reaches a gateway (BOS-4794 review).
+      if (envs.some((e) => RUN_CREDENTIALS.includes(e) && (
+        (e === "OPENCODE_CONFIG_CONTENT" && agent.agentKind === "opencode" && loginFits(agent.agentKind, e, source.provider)) ||
+        (e === "ANTHROPIC_AUTH_TOKEN" && agent.agentKind === "claude" && (source.provider === "gateway" || source.provider === "openrouter") && loginFits(agent.agentKind, e, source.provider)) ||
+        (ENV_PROVIDERS[e] === source.provider && loginFits(agent.agentKind, e, source.provider))
+      ))) return { ok: true };
       return { ok: false };
     }
     // No account linked yet: the checklist counts any granted login this agent's program reads.
@@ -124,8 +134,12 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
     async startBlock(companyId: string) {
       const [c] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
       if (!c) return null;
-      const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
-      const grants = await db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId)));
+      const [[runner], [runnerAgy], grants, usable] = await Promise.all([
+        db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId)),
+        db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId)),
+        db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
+        usableFundingSources(db, companyId),
+      ]);
       const team = await db.select({ id: agents.id, role: agents.role, name: agents.name, agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
       const ceo = team.find((a) => a.role === "ceo");
       const items: Array<{ id: "claude" | "funding" | "runner"; label: string; reason: string }> = [];
@@ -133,7 +147,8 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // BOS-4794 review: work out the account for each agent, not from the CEO alone, so a working worker isn't
       // told it has no account when only the CEO's sign-in is bad. Paused agents aren't expected to start.
       const active = team.filter((a) => !a.paused);
-      const accounts = await Promise.all(active.map(async (a) => ({ agent: a, account: await workingAccount(companyId, a, grants) })));
+      const accountDeps: AccountContext = { usable, runner: runnerAgy ?? null };
+      const accounts = await Promise.all(active.map(async (a) => ({ agent: a, account: await workingAccount(companyId, a, grants, accountDeps) })));
       const blocked = accounts.filter(({ account }) => !account.ok);
       const runnerMissing = !runner || !deps.isConnected(runner.id);
       const someCanStart = !runnerMissing && accounts.some(({ account }) => account.ok);
@@ -148,6 +163,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
         items,
         noFunding: blocked.map(({ agent }) => agent.id),
         blockedNames: blocked.map(({ agent }) => displayName(agent)),
+        ceoBlocked: blocked.some(({ agent }) => agent.id === ceo?.id),
         someCanStart,
       };
     },

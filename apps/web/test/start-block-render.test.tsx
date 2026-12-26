@@ -42,12 +42,15 @@ afterAll(async () => {
 });
 
 const scratch = process.env.BOSSMAN_SCRATCH;
-const pageHtml = (bar: ReactNode) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(bar)}</main></body></html>`;
+const pageHtml = (bar: ReactNode) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(bar)}</main></body></html>`;
 const html = pageHtml(
   <StartBlockBar block={{ items: [{ id: "claude", label: "an account to run on" }, { id: "funding", label: "what pays for the CEO" }, { id: "runner", label: "a connected runner" }], noFunding: [] }} />,
 );
 const partialHtml = pageHtml(
-  <StartBlockBar block={{ items: [{ id: "claude", label: "a Google sign-in under Settings → Funding" }], noFunding: ["ceo1"], blockedNames: ["the CEO"], someCanStart: true }} />,
+  <StartBlockBar block={{ items: [{ id: "claude", label: "a Google sign-in under Settings → Funding" }], noFunding: ["ceo1"], blockedNames: ["the CEO"], ceoBlocked: true, someCanStart: true }} />,
+);
+const workerHtml = pageHtml(
+  <StartBlockBar block={{ items: [{ id: "claude", label: "an account to run on" }], noFunding: ["w1"], blockedNames: ["Fern"], ceoBlocked: false, someCanStart: true }} />,
 );
 
 const read = () => {
@@ -106,6 +109,24 @@ describe.skipIf(!browser)("the start-block bar in a real browser (BOS-2814)", ()
         expect(got.overflow).toBeLessThanOrEqual(1);
         expect(got.pageOverflow).toBeLessThanOrEqual(1);
         if (scratch) await page.screenshot({ path: `${scratch}/start-block-partial-${d.name}.png`, fullPage: true });
+      } finally {
+        await page.close();
+      }
+    });
+    it(`${d.name} (BOS-4794 review): a blocked worker is named and fixed on Agents`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(workerHtml, { waitUntil: "load" });
+        const got = await page.evaluate(read);
+        expect(got.text).toContain("Fern can't start yet.");
+        expect(got.text).not.toContain("Your agents can't start yet.");
+        expect(got.text).toContain("Missing: an account to run on");
+        expect(got.text).toContain("Agents");
+        expect(got.buttonVisible).toBe(true);
+        expect(got.buttonInside).toBe(true);
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        expect(got.pageOverflow).toBeLessThanOrEqual(1);
+        if (scratch) await page.screenshot({ path: `${scratch}/start-block-worker-${d.name}.png`, fullPage: true });
       } finally {
         await page.close();
       }
