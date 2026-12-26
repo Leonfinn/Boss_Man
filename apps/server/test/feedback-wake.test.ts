@@ -174,6 +174,34 @@ describe("feedback note wakes (BOS-4261)", () => {
     expect(merged[0]!.note).toContain(idOf("Third idea."));
   });
 
+  it("gives portal notes on the CEO fallback a minimum gap after a started wake, deferring and merging them without dropping", async () => {
+    ctx = await setup({ support: false, ceoTriage: true });
+    const c = ctx;
+    await c.feedback.portalIdea(c.company.id, "visitor-1", { title: "First", text: "First idea." });
+    const [first] = await c.wakeRows(c.ceo.id);
+    expect(first).toBeTruthy();
+    expect(first!.reason).toBe("feedback note");
+    const launchedAt = new Date(c.clock().getTime() + 10_000);
+    await c.db.update(wakes).set({ status: "launched", launchedAt }).where(eq(wakes.id, first!.id));
+    c.setClock(new Date(launchedAt.getTime() + 60_000));
+    await c.feedback.portalIdea(c.company.id, "visitor-2", { title: "Second", text: "Second idea." });
+    const afterSecond = (await c.wakeRows(c.ceo.id)).filter((w) => w.id !== first!.id);
+    expect(afterSecond).toHaveLength(1);
+    expect(afterSecond[0]).toMatchObject({ reason: "feedback note", status: "deferred" });
+    expect(afterSecond[0]!.notBefore!.getTime()).toBe(launchedAt.getTime() + 10 * 60_000);
+    c.setClock(new Date(launchedAt.getTime() + 2 * 60_000));
+    await c.feedback.portalIdea(c.company.id, "visitor-3", { title: "Third", text: "Third idea." });
+    const merged = (await c.wakeRows(c.ceo.id)).filter((w) => w.id !== first!.id);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.notBefore!.getTime()).toBe(launchedAt.getTime() + 10 * 60_000);
+    const notes = await c.db.select().from(feedbackNotes);
+    const idOf = (text: string) => notes.find((n) => n.text === text)!.id;
+    expect(merged[0]!.note).toContain(idOf("Second idea."));
+    expect(merged[0]!.note).toContain(idOf("Third idea."));
+    expect(merged[0]!.note).toContain("The company has no Support agent, so this came to you.");
+    expect(merged[0]!.note).not.toContain("nudge the product manager");
+  });
+
   it("keeps a merged feedback wake's text bounded to the first notes and the instructions once", async () => {
     ctx = await setup();
     const c = ctx;
@@ -204,9 +232,13 @@ describe("feedback note wakes (BOS-4261)", () => {
       for (const id of ids.slice(0, 10)) expect(note).toContain(id);
       expect(note).not.toContain(ids[10]!);
       expect(note).toContain("and 15 more in the inbox");
+      expect(note.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} \(via [a-z0-9_-]+\)/g)).toHaveLength(10);
       expect(note.length).toBeLessThan(2000);
       expect(note.match(/the feedback tool/g)).toHaveLength(1);
       expect(note).toContain("no Support agent");
+      expect(note.match(/The company has no Support agent, so this came to you\./g)).toHaveLength(1);
+      expect(note.match(/Don't build anything yet; just triage\./g)).toHaveLength(1);
+      expect(note).not.toContain("nudge the product manager");
     } finally {
       if (prev === undefined) delete g.__bossmanCeoBatchDefaultOn;
       else g.__bossmanCeoBatchDefaultOn = prev;
@@ -257,6 +289,26 @@ describe("feedback note wakes (BOS-4261)", () => {
     const rows = await c.wakeRows(c.support!.id);
     expect(rows).toHaveLength(1);
     expect(rows[0]!.note).toContain("and 1 more in the inbox (via portal)");
+  });
+
+  it("still holds the next portal note for the gap when the started wake's only portal note was past the tenth listed", async () => {
+    ctx = await setup({ support: false, ceoTriage: true });
+    const c = ctx;
+    for (let i = 0; i < 10; i++) await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: `Agent note ${i}` });
+    await c.feedback.portalIdea(c.company.id, "visitor-1", { title: "Late portal idea", text: "Portal body." });
+    const [started] = await c.wakeRows(c.ceo.id);
+    expect(started).toBeTruthy();
+    expect(started!.note).toContain("and 1 more in the inbox (via portal)");
+    const notes = await c.db.select().from(feedbackNotes);
+    expect(started!.note).not.toContain(notes.find((n) => n.text === "Portal body.")!.id);
+    const launchedAt = new Date(c.clock().getTime() + 10_000);
+    await c.db.update(wakes).set({ status: "launched", launchedAt }).where(eq(wakes.id, started!.id));
+    c.setClock(new Date(launchedAt.getTime() + 60_000));
+    await c.feedback.portalIdea(c.company.id, "visitor-2", { title: "Next portal idea", text: "Next body." });
+    const after = (await c.wakeRows(c.ceo.id)).filter((w) => w.id !== started!.id);
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({ reason: "feedback note", status: "deferred" });
+    expect(after[0]!.notBefore!.getTime()).toBe(launchedAt.getTime() + 10 * 60_000);
   });
 
   it("puts a portal visitor's name inside the untrusted block in Support's inbox read", async () => {
