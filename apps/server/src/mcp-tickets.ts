@@ -35,6 +35,7 @@ import { termsOnBranch } from "./services/branch-owner-terms.js";
 import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem } from "./services/list-guard-move.js";
 import { reviewTicketWriteRefusal } from "./services/skill-proposals.js";
 import { wipQueuedNote } from "./services/agent-wip.js";
+import { forgetMergeFix, startMergeCheckFix } from "./services/merge-check-fix.js";
 import { moveTicket } from "./services/ticket-moves.js";
 import { planSaveCheck } from "./services/plan-refs.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
@@ -658,6 +659,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         if (fixesMergeCheck !== undefined) {
           const marked = await db.update(tickets).set({ fixesMergeCheck }).where(and(eq(tickets.id, ticketId), onlyMark && expected_version !== undefined ? eq(tickets.version, expected_version) : undefined)).returning({ id: tickets.id });
           if (!marked.length) return fail(await staleVersionMessage(db, scope.companyId, ticketId, expected_version!));
+          if (!fixesMergeCheck) await forgetMergeFix(db, ticketId);
         }
         // The ordering links go in once the ticket's own fields were written, so a stale version refuses the whole call.
         const waitsLines: string[] = [];
@@ -686,14 +688,16 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         for (const reviewerId of told) {
           await Promise.resolve(hooks.wake?.(reviewerId, { reason: "setup steps corrected", ticketId, causedByRunId: scope.runId, note: `${me?.name ?? "An agent"} corrected the owner's setup steps on a ticket you approved, after it merged and before the owner's card went out. Reason: ${reason}\nNew steps:\n${ownerSetup?.trim() || "(none: cleared)"}\nOld steps:\n${t.ownerSetup?.trim() || "(none)"}\nIf the new steps are wrong, say so on the ticket (ticket_reply) and tell the CEO; nothing else is needed.` })).catch(() => undefined);
         }
-        // Marking it urgent (BOS-1411, warning 2): a real conflict with a ticket ahead in the merge line is said here,
+        // Marking it urgent (BOS-1411, warning 2): a real conflict with a ticket ahead in the merge queue is said here,
         // where the order gets chosen. Read-only; nothing is linked, and the merge is not held.
         const urgentNote = urgent === true ? await conflictWarning(review, ticketId).catch(() => "") : "";
         // R40: marking a main-CI ticket says what the mark will and won't hold. Advice only.
         const markNote = fixesMergeCheck === true ? await githubOnlyMarkWarning(db, ticketId).catch(() => "") : "";
+        // BOS-4386: the fix is started by the mark itself: Backlog goes to Ready, its assignee is woken at once, the CEO is told.
+        const startNote = fixesMergeCheck === true ? await startMergeCheckFix(db, hooks.wake, { ticketId, byAgentId: scope.agentId ?? null, runId: scope.runId ?? null }).catch((e) => `It is marked as the fix, but starting it failed (${e instanceof Error ? e.message : "unknown error"}): assign and wake its assignee by hand.`) : "";
         // The new title or body says "after BOS-n" with no link to it (BOS-1375): advice only, read after the links above are written.
         const orderWarn = title !== undefined || body !== undefined ? unlinkedOrderWarning([title, body], new Set((await db.select({ number: tickets.number }).from(ticketDependencies).innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId)).where(eq(ticketDependencies.blockedTicketId, ticketId))).flatMap((r) => (r.number === null ? [] : [r.number])))) : "";
-        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${retiedCheckNote(retiedLinks)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}${planWarning}`);
+        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${retiedCheckNote(retiedLinks)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}${startNote ? ` ${startNote}` : ""}${planWarning}`);
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);
         throw err;

@@ -219,6 +219,22 @@ describe("the failure signature", () => {
       }
     });
 
+    it("names the first failed typecheck, though the other packages are checked after it and a SKIP line closes (BOS-4792)", () => {
+      const error = (file: string, name: string) => [`src/${file}.ts(973,14): error TS2304: Cannot find name '${name}'.`, " ELIFECYCLE  Command failed with exit code 2."];
+      const log = (steps: Array<[string, string[]]>) =>
+        [
+          "PASS check-all:guard:live-signal",
+          ...steps.flatMap(([name, errors]) => [...errors, `check-all: step typecheck:${name} took 40s (exit ${errors.length ? 2 : 0}, at 09:15:44 UTC)`, ...(errors.length ? [] : [`PASS check-all:typecheck:${name}`])]),
+          "SKIP  build, tests, ShellCheck, shell tests: a typecheck failed",
+          "check-all: peak memory of this check about 1.2 GB (ceiling 6912 MB, BOSSMAN_CHECK_MEMORY_MB)",
+        ].join("\n");
+      const server = "check-step:typecheck:server:src/scheduler.ts(<n>,<n>): error ts<n>: cannot find name 'reviewing'.";
+      const failed: [string, string[]] = ["server", error("scheduler", "reviewing")];
+      expect(logSignature(log([["shared", []], failed, ["web", []]]))).toBe(server);
+      expect(logSignature(log([["shared", []], ["web", []], failed]))).toBe(server);
+      expect(logSignature(log([["shared", []], failed, ["web", error("Board", "Card")]]))).toBe(server);
+    });
+
     it("is not taken from another check's log printed inside a test's output", () => {
       // The nested log ends in its own failed step; the outer check went on after it.
       const nested = fullLog("typecheck:shared", ["src/x.ts(1,2): error TS2304: Cannot find name 'NESTED'."]).split("\n");

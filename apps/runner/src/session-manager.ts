@@ -11,22 +11,24 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
-import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv } from "./command-env.js";
+import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv, toolLoginNames } from "./command-env.js";
+import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
+import { agyPermissionGuard } from "./agy-permission-guard.js";
+import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
-import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
+import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
-import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
 import { addonList, checkAddons } from "./addons.js";
 import { AGY_SERVER_ENV_NAME, hideAgyToken, newAgyServerToken } from "./agy-server-check.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { MessageBlocks } from "./message-blocks.js";
-import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
-import { gitAuthorEnv, isClone,RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
+import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel, type FenceRules } from "./fence.js";
+import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 import { PlainGitError } from "./git-config-guard.js";
 import { storeEnv } from "./store.js";
 
@@ -102,8 +104,6 @@ export type SessionManagerOptions = {
   lockRetryMs?: number;
   /** The pause between those retries (default 5-10 seconds, random so queued runs don't move in step). */
   lockRetryDelayMs?: number;
-  /** BOS-4089: how many times the container's OOM killer has acted (run-mem-guard.ts oomKillCount); null or unset = unknown. */
-  oomKills?: () => number | null;
   /** The company's granted secrets outside a run, e.g. a GIT_TOKEN for pushing a merge. */
   resolveCompanyEnv?: (purpose: "merge" | "check" | "deploy_tag") => Promise<Record<string, string>>;
   /** Where each run's skills are written for the agent to load (R71). */
@@ -125,6 +125,15 @@ export type SessionManagerOptions = {
   checkJobs?: import("./check-jobs.js").CheckJobs;
   /** BOS-2182: holds a new run while the workspace volume is almost full. */
   diskGuard?: import("./disk-guard.js").DiskGuard;
+  /** BOS-4036: reads a run's sampled peak memory and the container's cgroup oom_kill counter (backed by RunMemGuard). */
+  memory?: {
+    peekPeak: (runId: string) => import("./run-mem-guard.js").RunMemPeak | null;
+    takePeak: (runId: string, root?: number | RunRoot) => import("./run-mem-guard.js").RunMemPeak | null;
+    oomKillCount: () => number | null;
+    checkOomKill: () => number | null;
+    /** True when the harness an ACP adapter runs (Claude Code, Codex) has gone and oom_kill rose since it was last seen alive. */
+    harnessKilled: (runId: string, root: RunRoot) => boolean;
+  };
   log?: (msg: string) => void;
 };
 
@@ -620,6 +629,7 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     }),
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_DISABLE_CLAUDE_CODE: "1", // don't read ~/.claude as OpenCode config
+    OPENCODE_DISABLE_PROJECT_CONFIG: "1", // the project folder adds no settings, tool servers or approvals (BOS-4629)
   };
 }
 
@@ -693,6 +703,7 @@ export function withoutGitCredentials(secrets: Record<string, string>): Record<s
 }
 
 const require = createRequire(import.meta.url);
+const CODEX_HOOK = new URL("./codex-untrusted-hook.mjs", import.meta.url).href;
 /** OpenCode is its own ACP agent: `opencode acp`, from the opencode-ai npm package (the Dockerfile puts it on PATH). */
 export const adapterArgs = (agentKind: string): string[] => (agentKind === "opencode" ? ["acp"] : []);
 /**
@@ -740,6 +751,8 @@ type RunState = {
   agentKind: string;
   fenced: boolean;
   sessionId: string | null;
+  /** BOS-4102: the session this run was asked to reopen, known before `sessionId` is (see liveSessionIds). */
+  resumeSessionId: string | null;
   cancel: () => void;
   /** BOS-4032: ends the run with this error (set once the run's finish exists); the memory guard uses it. */
   end?: (error: string) => void;
@@ -1005,7 +1018,16 @@ export class SessionManager {
    * run.start until start() settles, and in `runs` from before start() settles until it ends, so there is no gap.
    */
   liveAgentIds(): string[] {
-    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...this.startingAgents.values()])];
+    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...[...this.startingAgents.values()].map((s) => s.agentId)])];
+  }
+
+  /**
+   * BOS-4102: the session ids in use now, or that a run was asked to reopen (counted from run.start until the run ends). The
+   * shared Claude history clean-up never removes these: a run that waited weeks reopens a transcript older than the keep-for.
+   */
+  liveSessionIds(): string[] {
+    const ids = [...[...this.runs.values()].flatMap((r) => [r.sessionId, r.resumeSessionId]), ...[...this.startingAgents.values()].map((s) => s.resumeSessionId)];
+    return [...new Set(ids.filter((id): id is string => !!id))];
   }
 
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
@@ -1028,7 +1050,7 @@ export class SessionManager {
    * of the run (run-procs.ts), including commands in a session of their own. Keyed by the same group id as runGroups().
    */
   runRoots(): RunRoot[] {
-    return [...this.runs.values()].flatMap((r) => (r.child.pid ? [{ pid: r.child.pid, mark: r.mark }] : []));
+    return [...this.runs.values()].flatMap((r) => (r.child.pid ? [{ pid: r.child.pid, mark: r.mark, harnessDepth: harnessDepthOf(r.agentKind) }] : []));
   }
 
   /**
@@ -1061,8 +1083,8 @@ export class SessionManager {
   }
 
   private starting = new Set<string>();
-  /** BOS-3475: run id -> agent id of each run between run.start and the end of its setup (see liveAgentIds). */
-  private startingAgents = new Map<string, string>();
+  /** BOS-3475: run id -> agent (and the session it will reopen) of each run between run.start and the end of its setup (see liveAgentIds, liveSessionIds). */
+  private startingAgents = new Map<string, { agentId: string; resumeSessionId: string | null }>();
   private cancelledEarly = new Set<string>();
   /** BOS-4404: the setup step each starting run is on, and its repeat timer, until run.started or its end. */
   private setupSteps = new Map<string, { step: RunSetupStep; timer: ReturnType<typeof setInterval> }>();
@@ -1113,7 +1135,7 @@ export class SessionManager {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
-        this.startingAgents.set(command.runId, command.agentId);
+        this.startingAgents.set(command.runId, { agentId: command.agentId, resumeSessionId: command.resumeSessionId ?? null });
         void this.start(command).finally(() => {
           this.starting.delete(command.runId);
           this.startingAgents.delete(command.runId);
@@ -1550,7 +1572,15 @@ export class SessionManager {
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
       // BOS-4439: Codex keeps its own model login in the commands it runs unless its shell environment policy says otherwise.
-      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}), shell_environment_policy: codexShellPolicy(existing.shell_environment_policy) });
+      env.CODEX_CONFIG = JSON.stringify({
+        ...existing,
+        ...(cmd.model ? { model: cmd.model } : {}),
+        shell_environment_policy: codexShellPolicy(existing.shell_environment_policy),
+        // BOS-4629: a skill in the project can't have Codex add a tool server.
+        features: { ...(existing.features as Record<string, unknown> | undefined), skill_mcp_dependency_install: false },
+      });
+      // BOS-4629: the adapter otherwise drops an attached server when a config file already uses its name.
+      env.DISABLE_MCP_CONFIG_FILTERING = "true";
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
     if (cmd.agentKind === "opencode") {
@@ -1707,7 +1737,7 @@ export class SessionManager {
     // BOS-3379: a Google run is granted its own agy folder (with its private copy of the sign-in), never the shared one.
     if (extra) readWrite.push(...extra.readWrite);
     const rules = fenceProfile({ cwd: cmd.cwd, home, tmp, repo, readOnly, readWrite });
-    return { command: fencedCommand(rules, bin, args), tmp };
+    return { command: fencedCommand(rules, bin, args), tmp, rules };
   }
 
   private async start(cmd: StartCommand) {
@@ -1885,11 +1915,25 @@ export class SessionManager {
     let bin: string;
     // BOS-3379: a Google run's own agy folder (its tool-server config and its copy of the sign-in), removed when it ends.
     let agyDir: string | null = null;
+    // BOS-4549: the folder with the run's own `bash`, which agy starts its commands with (agy-command-fence.ts).
+    let agyCommands = "";
     let agyGrant: { readWrite: string[]; readOnly: string[] } | undefined;
     let launchArgs = adapterArgs(cmd.agentKind);
-    const dropAgy = () => agyDir && rmSync(agyDir, { recursive: true, force: true });
+    const dropAgy = () => {
+      for (const d of [agyDir, agyCommands]) if (d) rmSync(d, { recursive: true, force: true });
+    };
     try {
       mkdirSync(cmd.cwd, { recursive: true });
+      // BOS-4629: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start.
+      if (cmd.agentKind === "opencode") {
+        const refusal = opencodeAddOnRefusal(cmd.cwd);
+        if (refusal) throw new Error(refusal);
+        env.OPENCODE_CONFIG_CONTENT = withProjectInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
+      }
+      if (cmd.agentKind === "codex" || cmd.agentKind === "opencode") {
+        const note = unloadedSettingsNote(cmd.agentKind, cmd.cwd);
+        if (note) emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_settings", text: note } });
+      }
       if (cmd.agentKind === "antigravity") {
         const agy = this.opts.antigravity;
         if (!agy || (!agy.installed() && !agy.updateDue())) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
@@ -1909,8 +1953,14 @@ export class SessionManager {
         // agy reads its tool servers from its own config file, not from session/new (it advertises no MCP capability).
         const set = agy.launch(agyDir, antigravityServers(this.opts.mcpUrl, cmd, secrets, (m) => emit({ type: "runner.log", level: "warn", message: m })));
         launchArgs = set.args;
-        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: set.readOnly };
+        agyCommands = agy.commandsDir(cmd.runId);
+        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: [...set.readOnly, agyCommands] };
       } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
+      // BOS-4629: the real Codex adapter starts behind the hook that stops it trusting the project folder.
+      if (cmd.agentKind === "codex" && !this.opts.adapterBins?.codex) {
+        launchArgs = ["--import", CODEX_HOOK, bin, ...launchArgs];
+        bin = process.execPath;
+      }
     } catch (err) {
       dropSkills();
       dropAgy();
@@ -1922,31 +1972,49 @@ export class SessionManager {
     let launch = { bin, args: launchArgs };
     let fenced: boolean | undefined;
     let runTmp: string | null = null;
-    if (cmd.fence) {
-      fenced = false;
-      if ((this.opts.fence?.level ?? "unavailable") === "unavailable") {
-        emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
-      } else {
-        try {
+    const dropTmp = () => {
+      dropAgy();
+      if (!runTmp) return;
+      rmSync(runTmp, { recursive: true, force: true });
+      this.liveTmpNames.delete(path.basename(runTmp));
+    };
+    try {
+      let outer: FenceRules | null = null;
+      if (cmd.fence) {
+        fenced = false;
+        if ((this.opts.fence?.level ?? "unavailable") === "unavailable") {
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
+        } else {
           const set = this.fenceRun(cmd, env, bin, launch.args, skillsDir, agyGrant);
           launch = set.command;
           runTmp = set.tmp;
+          outer = set.rules;
           fenced = true;
-        } catch (err) {
-          dropSkills();
-          dropAgy();
-          emit({
-            type: "run.ended",
-            runId: cmd.runId,
-            stopReason: null,
-            error: withDetails(
-              "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
-              String((err as Error)?.message ?? err).slice(0, 500),
-            ),
-          });
-          return;
         }
       }
+      // BOS-4549: fence on or off, agy may start only the run's own `bash` and `sh`; with a fence, commands get one of their own
+      // inside it, without the run's agy folder (agy-command-fence.ts).
+      if (agyDir) {
+        writeAgyCommandFence({ dir: agyCommands, outer, agyDir, binDir: path.dirname(bin), stripNames: toolLoginNames(cmd.mcpServers) });
+        launch = gatedAgyCommand({ bin, dir: agyCommands }, launch);
+      }
+    } catch (err) {
+      dropSkills();
+      dropTmp();
+      emit({
+        type: "run.ended",
+        runId: cmd.runId,
+        stopReason: null,
+        // BOS-4549: a Google run whose commands can't be kept from its logins never starts.
+        error:
+          err instanceof CommandEnvError
+            ? `This run was not started: ${err.message}.`
+            : withDetails(
+                "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
+                String((err as Error)?.message ?? err).slice(0, 500),
+              ),
+      });
+      return;
     }
     // BOS-4044: an unfenced OpenCode run (owner chat on a runner that can't fence) reads the runner's own config folder; closed the same way.
     if (cmd.agentKind === "opencode" && !fenced) {
@@ -1966,12 +2034,6 @@ export class SessionManager {
     // A proof or log an older run of this ticket left in /tmp moves into its kept scratch, which the restart
     // and the tmp sweep leave alone: /tmp is gone at the next restart, and so is the session's own temp folder.
     if (cmd.workspace) this.rescueTmp(cmd.workspace.ticketId, [tmpdir(), ...(runTmp ? [runTmp] : [])]);
-    const dropTmp = () => {
-      dropAgy();
-      if (!runTmp) return;
-      rmSync(runTmp, { recursive: true, force: true });
-      this.liveTmpNames.delete(path.basename(runTmp));
-    };
     // Where this run's MCP config file lives (Claude only): its own 0700 folder, removed when the run ends.
     let mcpDir: string | null = null;
     const dropMcp = () => mcpDir && rmSync(mcpDir, { recursive: true, force: true });
@@ -1997,6 +2059,8 @@ export class SessionManager {
     // Its own process group: the adapter runs Claude Code as a child, and if the adapter dies
     // Claude Code carries on headless with every permission denied (spike S4). Ending the run
     // kills the whole group.
+    // BOS-4036 & BOS-4089: snapshot the container's OOM-kill counter before launch so a SIGKILL after it rose says killed for memory.
+    const oomStart = this.opts.memory?.oomKillCount() ?? null;
     // BOS-4084: but a shell command leaves that group (OpenCode and Claude Code start each one in a session of its own), so the
     // run also carries a mark every program it starts inherits; the stop and the memory and CPU figures find the run by both.
     const mark = newRunMark();
@@ -2019,11 +2083,19 @@ export class SessionManager {
       }
     }
     let stderr = "";
+    let gateText = "";
     child.stderr?.on("data", (d) => {
       stderr = hideAgyToken(stderr + String(d), env).slice(-4000);
+      if (!agyDir) return;
+      // BOS-4549: what the start gate kept agy from starting, so an owner whose project has hooks or tool servers of its own can see why they don't run.
+      gateText += String(d);
+      for (const name of gateSkips(gateText)) {
+        emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: Google's agy tried to start ${name === "sh" ? "a hook" : `"${name}"`} by itself, which a hook or tool server in the project's files can ask for. Boss Man skipped it: it would run without a permission request, where this run's logins can be read.` });
+      }
+      gateText = gateText.slice(gateText.lastIndexOf("\n") + 1).slice(-200);
     });
 
-    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
+    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, resumeSessionId: cmd.resumeSessionId ?? null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();
@@ -2041,9 +2113,19 @@ export class SessionManager {
       // and text (e.g. the plan when the agent asks to leave plan mode) from what was seen then.
       const seen = toolCalls.get(id);
       const rawInput = isEmpty(req.toolCall.rawInput) ? (seen?.rawInput ?? req.toolCall.rawInput ?? null) : req.toolCall.rawInput;
-      const detail = (textOf(req.toolCall.content) || seen?.text || planOf(rawInput) || "").slice(0, 20_000);
+      const detail = cutPermissionDetail(textOf(req.toolCall.content) || seen?.text || planOf(rawInput) || "");
       const offeredMeta = (req._meta as Record<string, unknown> | null | undefined)?.[OFFERED_KINDS_META];
       const offeredKinds = Array.isArray(offeredMeta) ? offeredMeta.map(String) : req.options.map((o) => o.kind as string);
+      // BOS-4549: on a Google run, run_workflow and a tool naming the run's agy folder (its sign-in copy, its tool-server logins)
+      // are refused here, before the request is sent: no company rule, approval or card ever sees it (agy-permission-guard.ts).
+      if (agyDir) {
+        const guard = agyPermissionGuard({ name: req.toolCall.name, title: req.toolCall.title, kind: req.toolCall.kind, rawInput, locations: req.toolCall.locations }, { agyDir, cwd: cmd.cwd, home: env.HOME });
+        if (guard.refuse) {
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${(req.toolCall.title ?? req.toolCall.kind ?? "a tool").slice(0, 120)} was refused: ${guard.reason}.` });
+          const reject = pick("reject_once") ?? pick("reject_always");
+          return reject ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } };
+        }
+      }
       // Register for the verdict before announcing the request, so a fast verdict can't be lost.
       const verdict = new Promise<RequestPermissionResponse>((resolve) => {
         const settle = (v: "allow" | "deny") => {
@@ -2245,8 +2327,24 @@ export class SessionManager {
       storeTokens = now;
       if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
+    const memRoot: RunRoot | undefined = child.pid ? { pid: child.pid, mark, harnessDepth: harnessDepthOf(cmd.agentKind) } : undefined;
+    // BOS-4036 & BOS-4089: the run's reason when the kernel killed its agent for memory (with the peak sizes), else null. Called
+    // while the run is still listed as live, so the runner.oom_kill event checkOomKill may send names it too. Two ways to tell:
+    // the started program itself got the SIGKILL after the count rose; or, for Claude Code and Codex, which run under an ACP
+    // adapter that outlives them, the harness went as the count rose (the run then ends on the adapter's error or exit code).
+    const memoryKill = (code: number | null, signal: string | null, tail: string): string | null => {
+      const memory = this.opts.memory;
+      if (!memory) return null;
+      const oomNow = memory.checkOomKill();
+      const started = (signal === "SIGKILL" || code === 137) && oomStart !== null && oomNow !== null && oomNow > oomStart;
+      if (!started && !(memRoot && memory.harnessKilled(cmd.runId, memRoot))) return null;
+      const oomKill = memory.peekPeak(cmd.runId) ?? true;
+      return started ? agentProcessExitedError(code, tail, { signal, oomKill }) : agentProcessExitedError(null, tail, { signal: "SIGKILL", oomKill });
+    };
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036: sample one last time before killGroup so short runs still record their peak memory (including marked children, BOS-4084).
+      const memory = this.opts.memory?.takePeak(cmd.runId, memRoot) ?? null;
       this.runs.delete(cmd.runId);
       this.setupDone(cmd.runId);
       this.saveState();
@@ -2256,7 +2354,7 @@ export class SessionManager {
       const reply = message.update();
       if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
       const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}) });
+      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}), ...(memory ? { memory } : {}) });
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();
@@ -2267,8 +2365,6 @@ export class SessionManager {
     // BOS-4404: a stop before the session opens ends the run as cancelled and kills the agent's group. Until then the
     // session cancel has nothing to cancel, and the stuck start used to stay on the runner after the server gave up on it.
     state.abort = () => finish("cancelled", null);
-    // BOS-4089: the container's OOM kills so far, so a run whose agent dies by SIGKILL after it rose ends with a plain reason.
-    const oomAtStart = this.opts.oomKills?.() ?? null;
     // A tool that can't be started (missing, not executable) emits "error" and, with no listener, throws and takes the
     // whole runner down. End just this run with the reason; finish() ignores a run already ended, so a following "close"
     // does not end it twice.
@@ -2278,21 +2374,17 @@ export class SessionManager {
     });
     // "close", not "exit": by then stderr is fully read, and it holds the reason the agent died.
     child.on("close", (code, signal) => {
-      // BOS-4089: killed by the container's own OOM killer (the memory guard's backstop): say so, not "exited (code null)".
-      if (code === null && signal === "SIGKILL" && oomAtStart !== null && this.runs.has(cmd.runId)) {
-        const now = this.opts.oomKills?.() ?? null;
-        if (now !== null && now > oomAtStart) {
-          finish(null, OOM_KILLED_MESSAGE);
-          return;
-        }
-      }
       // The no-core-dump shell wrapper (BOS-1059) turns a tool that can't be started into exit 127 / 126, not an "error".
       const noStart = (code === 127 && /exec: .*not found/.test(stderr)) || (code === 126 && /exec: .*(Permission denied|not executable)/i.test(stderr));
       if (noStart && this.runs.has(cmd.runId)) {
         finish(null, couldNotStartAgent(cmd.agentKind, code === 127 ? "not found" : "not allowed to run"));
         return;
       }
-      if (this.runs.has(cmd.runId)) finish(null, agentProcessExitedError(code, stderrTail(stderr)));
+      if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036 & BOS-4089: check the container's cgroup oom_kill counter while this run is still listed as live so any
+      // runner.oom_kill event includes it, and keep the exit signal (and memory-kill reason with peak size) on the run's end.
+      const tail = stderrTail(stderr);
+      finish(null, memoryKill(code, signal, tail) ?? agentProcessExitedError(code, tail, { signal }));
     });
 
     try {
@@ -2559,7 +2651,10 @@ export class SessionManager {
       // BOS-4505: a turn that failed (the provider refused a call, the agent died) still ran the calls before it, and
       // OpenCode's store holds them; the reply that would have carried a figure never came.
       if (cmd.agentKind === "opencode" && this.runs.has(cmd.runId)) await countTokens(undefined);
-      if (this.runs.has(cmd.runId)) finish(null, sessionError(cmd.agentKind, message));
+      if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036: also here, not only on "close": a killed harness's adapter answers with an error of its own and stays, and a
+      // command that still holds a dead agent's stderr keeps "close" from coming.
+      finish(null, memoryKill(child.exitCode, child.signalCode, message) ?? sessionError(cmd.agentKind, message));
     }
   }
 }

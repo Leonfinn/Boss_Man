@@ -40,6 +40,8 @@ An agent **cannot reach**:
 - the runner's own key and your company's git login
 - other runs' temporary folders, and the shared temporary folder (`/tmp`)
 
+On a Google model, the agent's commands also can't open the run's copy of your Google sign-in. [Who can read this sign-in](/guides/agents-and-models#google-ai-subscription-antigravity) says what is left open, and what changes with the fence off.
+
 When the fence refuses something, the agent sees "Permission denied", and Boss Man writes it to the permission log. The fence never asks you anything and does not change which permission cards you get. Permission cards are a separate check: see [Permissions: who is asked first](/guides/permissions).
 
 ### Where to see it
