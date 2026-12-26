@@ -418,4 +418,48 @@ describe("the Release Manager is woken when a release's install result lands (BO
     await c.releaseResultWatch.run();
     expect(await watchCards()).toHaveLength(2);
   });
+
+  it("a repository that is no longer watched ends its failing spell, so its card closes by itself and a later watch starts fresh (BOS-4769)", async () => {
+    const clock = { at: T0 };
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/releases")) return new Response(JSON.stringify({ message: "Not Found" }), { status: 404, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify({ message: "unexpected request" }), { status: 500, headers: { "content-type": "application/json" } });
+    };
+    const c = (ctx = await setupApp({ fetch: fetchImpl, now: () => clock.at }));
+    const { companyId, projectId } = await homeCompany(c);
+    const key = releaseResultKey(companyId, "example-org", "example-repo");
+    const watchCards = async () =>
+      (await c.db.select().from(decisions)).filter((d) => (d.context as { ladder?: { kind?: string } }).ladder?.kind === "release_result_watch_unreadable");
+
+    await c.releaseResultWatch.run();
+    clock.at = new Date(T0.getTime() + FAILED_ALERT_MS + 60_000);
+    await c.releaseResultWatch.run();
+    expect(await watchCards()).toHaveLength(1);
+    const [card] = await watchCards();
+
+    // Correcting the project's repository address takes the old repository out of the watched set (as archiving it would).
+    await c.db.update(projects).set({ repoUrl: "https://github.com/example-org/fixed-repo" }).where(eq(projects.id, projectId));
+    await c.releaseResultWatch.run();
+    expect(await releaseResultWatchOkReason(c.db, key)).toBe("the release-result watch no longer watches that repository");
+    const [row] = await c.db.select().from(settings).where(eq(settings.key, key));
+    const state = row!.value as { seen?: string[]; error?: string; failedSince?: string; alertedAt?: string };
+    expect(state.error).toBeUndefined();
+    expect(state.failedSince).toBeUndefined();
+    expect(state.alertedAt).toBeUndefined();
+    await c.alerts.sweep();
+    const closed = (await watchCards()).find((d) => d.id === card!.id)!;
+    expect(closed.status).toBe("withdrawn");
+    expect((closed.context as { withdrawn?: { note?: string } }).withdrawn?.note).toMatch(/no longer watches/);
+
+    // Watched again weeks later, the first failed read starts a new day rather than inheriting the old failing spell.
+    await c.db.update(projects).set({ repoUrl: "https://github.com/example-org/example-repo" }).where(eq(projects.id, projectId));
+    clock.at = new Date(T0.getTime() + 14 * 24 * 3_600_000);
+    await c.releaseResultWatch.run();
+    const [again] = await c.db.select().from(settings).where(eq(settings.key, key));
+    expect((again!.value as { failedSince?: string; alertedAt?: string })).toMatchObject({ failedSince: clock.at.toISOString() });
+    expect((again!.value as { alertedAt?: string }).alertedAt).toBeUndefined();
+    await c.alerts.sweep();
+    expect(await watchCards()).toHaveLength(1);
+  });
 });
