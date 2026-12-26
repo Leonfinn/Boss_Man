@@ -12,13 +12,13 @@ import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_R
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
 import { OTHER_CARD_HELD, otherTicketCardsNamed, ticketHasOpenCard } from "./services/owner-todo.js";
 import { mirrorLaterReply, noteResultReported } from "./services/owner-result.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { boardWatchEnd, goLiveWaitWords, type GoLiveWait, FEATURE_STATUSES, HORIZONS, IMPORTANCE, planFirstByDefault, portalVerdict, RISK_TIERS, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, stateNoteLine, untrusted, UNTRUSTED_NOTE, isTaskSize, SIZE_SCALE, type TaskSize } from "@boss-man/shared";
+import { goLiveWaitWords, type GoLiveWait, FEATURE_STATUSES, HORIZONS, IMPORTANCE, planFirstByDefault, portalVerdict, RISK_TIERS, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, stateNoteLine, untrusted, UNTRUSTED_NOTE, isTaskSize, SIZE_SCALE, type TaskSize } from "@boss-man/shared";
+import { watchEndsFor } from "./services/watch-end.js";
 import { hashToken } from "./auth.js";
 import type { Db } from "./db/client.js";
 import { agents, companies, costEvents, decisions as decisionsTable, engagements as engagementsTable, features, keyResults, milestones, objectives, projects, runs as runsTable, runTokens, ticketDependencies, ticketImages, tickets, wakes, workflowColumns } from "./db/schema.js";
@@ -1578,20 +1578,22 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
           if (!named.length) return fail(`No agent called "${who}" in your company. Give the name exactly as the board shows it (any case).`);
         }
         const start = offset ?? 0;
-        const checkedTicket = alias(tickets, "checked_ticket");
         const rows = await db
-          .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, outcome: tickets.outcome, assignee: agents.name, createdAt: tickets.createdAt, finishedAt: sql<Date | null>`case when ${tickets.systemState} = 'done' then ${finishedAtSql} end`, featureId: tickets.featureId, featureTitle: features.title, recurring: tickets.recurring, urgent: tickets.urgent, lastActivityAt: tickets.lastActivityAt, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, stateNoteStaleAt: tickets.stateNoteStaleAt, stateNoteStaleReason: tickets.stateNoteStaleReason, size: tickets.size, milestoneId: milestoneOfTicket, milestoneTitle: milestones.title, mergeCommit: tickets.mergeCommit, goLiveWait: tickets.goLiveWait, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, parentMergeCommit: checkedTicket.mergeCommit, parentWatchUntil: checkedTicket.watchUntil, parentLiveAt: checkedTicket.liveAt, parentMergedAt: checkedTicket.mergedAt })
+          .select({ id: tickets.id, companyId: tickets.companyId, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, outcome: tickets.outcome, assignee: agents.name, createdAt: tickets.createdAt, finishedAt: sql<Date | null>`case when ${tickets.systemState} = 'done' then ${finishedAtSql} end`, featureId: tickets.featureId, featureTitle: features.title, recurring: tickets.recurring, urgent: tickets.urgent, lastActivityAt: tickets.lastActivityAt, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, stateNoteStaleAt: tickets.stateNoteStaleAt, stateNoteStaleReason: tickets.stateNoteStaleReason, size: tickets.size, milestoneId: milestoneOfTicket, milestoneTitle: milestones.title, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, goLiveWait: tickets.goLiveWait, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, acceptanceCriteria: tickets.acceptanceCriteria, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion })
           .from(tickets)
           .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
           .leftJoin(features, eq(features.id, tickets.featureId))
           .leftJoin(milestones, sql`${milestones.id} = ${milestoneOfTicket}`)
-          .leftJoin(checkedTicket, eq(checkedTicket.id, tickets.checksTicketId))
           .where(where)
           .orderBy(desc(tickets.lastActivityAt))
           .limit(40)
           .offset(start);
+        const pageEnds = await watchEndsFor(
+          db,
+          rows.map((r) => ({ id: r.id, companyId: r.companyId, mergeCommit: r.mergeCommit, noCode: r.noCode, mergedAt: r.mergedAt, liveAt: r.liveAt, watchUntil: r.watchUntil, acceptanceCriteria: r.acceptanceCriteria, stateNote: r.stateNote, checksTicketId: r.checksTicketId, checksCriterion: r.checksCriterion, goLiveWait: r.goLiveWait, systemState: r.state, outcome: r.outcome })),
+        );
         const json = JSON.stringify(
-          rows.map(({ featureId, featureTitle, finishedAt, recurring, urgent, size, milestoneId, milestoneTitle, mergeCommit, goLiveWait, watchUntil, liveAt, mergedAt, parentMergeCommit, parentWatchUntil, parentLiveAt, parentMergedAt, ...r }) => {
+          rows.map(({ featureId, featureTitle, finishedAt, recurring, urgent, size, milestoneId, milestoneTitle, mergeCommit, noCode: _nc, goLiveWait, watchUntil, liveAt, mergedAt, acceptanceCriteria: _ac, checksTicketId: _ct, checksCriterion: _cc, companyId: _co, ...r }) => {
             const out = withNote(ref(r));
             const fin = finishedAt ? new Date(finishedAt) : null;
             const madeSince = sinceAt ? [...(r.createdAt >= sinceAt ? ["created"] : []), ...(fin && fin >= sinceAt ? ["finished"] : [])] : undefined;
@@ -1599,10 +1601,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
             const plan = ms ? { ...(mergeCommit && r.state !== "done" ? { merged: true } : {}), countsTowardPointsLeft: notCounted === null, ...(notCounted ? { notCountedBecause: notCounted } : {}) } : {};
             const watch = r.state === "watching"
               ? (() => {
-                  const w = boardWatchEnd(
-                    { mergeCommit, watchUntil, liveAt, mergedAt },
-                    parentMergeCommit ? { mergeCommit: parentMergeCommit, watchUntil: parentWatchUntil, liveAt: parentLiveAt, mergedAt: parentMergedAt } : null,
-                  );
+                  const w = pageEnds.get(r.id) ?? { endsAt: null, explicit: false };
                   return { watchEndsAt: w.endsAt ? w.endsAt.toISOString() : "no end date", ...(w.endsAt && !w.explicit ? { watchEndDefault: true } : {}) };
                 })()
               : {};
@@ -1615,16 +1614,19 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
         let watchLine = "";
         if (state === "watching") {
           const allWatching = await db
-            .select({ mergeCommit: tickets.mergeCommit, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, parentMergeCommit: checkedTicket.mergeCommit, parentWatchUntil: checkedTicket.watchUntil, parentLiveAt: checkedTicket.liveAt, parentMergedAt: checkedTicket.mergedAt })
+            .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, outcome: tickets.outcome, stateNote: tickets.stateNote, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, acceptanceCriteria: tickets.acceptanceCriteria, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion, goLiveWait: tickets.goLiveWait })
             .from(tickets)
             .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
             .leftJoin(features, eq(features.id, tickets.featureId))
-            .leftJoin(checkedTicket, eq(checkedTicket.id, tickets.checksTicketId))
             .where(where);
+          const allEnds = await watchEndsFor(
+            db,
+            allWatching.map((w) => ({ id: w.id, companyId: w.companyId, mergeCommit: w.mergeCommit, noCode: w.noCode, mergedAt: w.mergedAt, liveAt: w.liveAt, watchUntil: w.watchUntil, acceptanceCriteria: w.acceptanceCriteria, stateNote: w.stateNote, checksTicketId: w.checksTicketId, checksCriterion: w.checksCriterion, goLiveWait: w.goLiveWait, systemState: w.state, outcome: w.outcome })),
+          );
           let noDate = 0;
           let defaulted = 0;
           for (const w of allWatching) {
-            const we = boardWatchEnd(w, w.parentMergeCommit ? { mergeCommit: w.parentMergeCommit, watchUntil: w.parentWatchUntil, liveAt: w.parentLiveAt, mergedAt: w.parentMergedAt } : null);
+            const we = allEnds.get(w.id) ?? { endsAt: null, explicit: false };
             if (!we.endsAt) noDate++;
             else if (!we.explicit) defaulted++;
           }
@@ -1678,13 +1680,10 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
       // BOS-2907: GitHub's images job per architecture and how far install-images.test.sh got, for Docker-only criteria.
       const imagesLines = await review.imagesJobLines(ticketId, scope.companyId);
       const liveLine = await goLiveLine(db, t);
-      // BOS-3949: the Board's watch end date (or "no end date"), from the same boardWatchEnd helper work.ts uses.
+      // BOS-3949 / BOS-4626: the Board's watch end date (or "no end date"), from the same look-up work.ts uses.
       const watchLine = t.systemState === "watching"
         ? await (async () => {
-            const [parent] = !t.mergeCommit && t.checksTicketId
-              ? await db.select({ mergeCommit: tickets.mergeCommit, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, t.checksTicketId))
-              : [];
-            const w = boardWatchEnd(t, parent);
+            const w = (await watchEndsFor(db, [t])).get(t.id) ?? { endsAt: null, explicit: false };
             if (!w.endsAt) return "Watch ends: no end date.";
             return `Watch ends: ${w.endsAt.toISOString().slice(0, 16).replace("T", " ")} UTC${w.explicit ? "" : " (14-day default)"}.`;
           })()

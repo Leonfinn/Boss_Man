@@ -46,7 +46,11 @@ const PARKED_SHOWN = 4;
 /** A merged ticket whose watch has run past its end date (the agent's date, or the 14-day default): it sorts first in the Merged lane. */
 const watchPastEnd = (t: { watchEndsAt?: string | null }) => !!t.watchEndsAt && Date.parse(t.watchEndsAt) < Date.now();
 /** Past the 14-day default with no date from the agent: the amber "No date" tag; whole days since the watch began. */
-const watchNoDateDays = (t: { watchEndsAt?: string | null; watchUntil?: string | null }) => (t.watchEndsAt && !t.watchUntil && watchPastEnd(t) ? 14 + Math.floor((Date.now() - Date.parse(t.watchEndsAt)) / 86_400_000) : null);
+const watchNoDateDays = (t: { watchEndsAt?: string | null; watchEndDefault?: boolean; watchStartedAt?: string | null }, now = Date.now()) => {
+  if (!t.watchEndDefault || !t.watchEndsAt || Date.parse(t.watchEndsAt) >= now) return null;
+  const start = t.watchStartedAt ? Date.parse(t.watchStartedAt) : Date.parse(t.watchEndsAt) - 14 * 86_400_000;
+  return Math.floor((now - start) / 86_400_000);
+};
 /** "3 days", or hours when it has been less than a day. */
 const stuckFor = (ms: number) => {
   const days = Math.floor(ms / 86_400_000);
@@ -917,7 +921,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
                 Merged and live. Waiting for your answer on a card. <a href={`#/decisions/${t.ownerQuestionId}`}>Open the card</a>
               </>
             ) : (
-              `${watchingWords(t)}.${watchNoDateDays(t) !== null ? " Past 14 days with no date. The watchdog and then the CEO are told, not you." : ""}`
+              `${watchingWords(t)}.${watchNoDateDays(t) !== null ? " Past the watch end with no date from the agent. The watchdog and then the CEO are told, not you." : ""}`
             )}
           </span>
         </span>
