@@ -15,7 +15,7 @@ import { GITHUB_WAIT_LABEL, holdView, mergeHolds } from "./review-holds.js";
 import { holdsMergeSql } from "./ticket-links.js";
 import { clashWords } from "./merge-line.js";
 import { ciWaitRestartsFor, type CiRestart, type CiRestartHistory } from "./ci-wait-restarts.js";
-import { mergeLineHealth, startBrakeOff, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
+import { EMPTY_MERGE_SLOT_GRACE_MIN, mergeLineHealth, startBrakeOff, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
 import { openLineFaults } from "./line-faults.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { goLiveWaitWords } from "@boss-man/shared";
@@ -1268,7 +1268,16 @@ export function mergeQueueService(
       const refOfId = (id: string) => waiting.find((w) => w.ticketId === id)?.ref ?? running.find((r) => r.ticketId === id)?.ref ?? waiting.find((w) => w.ticketId === id)?.title ?? id.slice(0, 8);
       const clearTickets = clearAt === null ? [] : [...mergeRunning.map((r) => r.ticketId), ...waiting.filter((w) => w.actor === "system" && !w.decisionId && (w.state === "waiting_for_check_capacity" || w.state === "waiting_for_seat" || w.state === "waiting_for_slot")).map((w) => w.ticketId), ...ciWait.keys()].map((ticketId) => ({ ticketId, ref: refOfId(ticketId) }));
       const estimateUnreliable = clearAt !== null && deps.estimates ? estimateAccuracy(await deps.estimates(companyId).catch(() => ({ open: null, settled: [] }))).unreliable : null;
-      const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, pause, clearAt, covered: clearAt === null ? undefined : clearTickets.length, estimateUnreliable, faults });
+      // BOS-4499: when a merge check last ended in this company, so a slot that only just emptied is not called stuck.
+      const [lastEnd] = await db
+        .select({ endedAt: checkJobs.endedAt })
+        .from(checkJobs)
+        .innerJoin(projects, eq(projects.id, checkJobs.projectId))
+        .where(and(eq(projects.companyId, companyId), eq(checkJobs.kind, "merge"), isNotNull(checkJobs.endedAt), gte(checkJobs.endedAt, new Date(t.getTime() - EMPTY_MERGE_SLOT_GRACE_MIN * 60_000))))
+        .orderBy(desc(checkJobs.endedAt))
+        .limit(1);
+      const lastCheckEndedAt = lastEnd?.endedAt?.getTime() ?? null;
+      const line = mergeLineHealth({ running, waiting, recent: recentRows, slots }, { now: t, emptySeatSince, workerReady, heldBehindFix, pause, clearAt, covered: clearAt === null ? undefined : clearTickets.length, estimateUnreliable, faults, lastCheckEndedAt });
       // R47: only read the landings when there is no limit, so a company with the brake on pays nothing.
       const landed = company?.brakeLimit == null ? (await mergeQueueQueries.landedSince(db, companyId, new Date(t.getTime() - 24 * 3_600_000))).map((r) => r.at.getTime()) : [];
       const brakeOff = startBrakeOff({ brakeLimit: company?.brakeLimit ?? null, waiting, landed, now: t });

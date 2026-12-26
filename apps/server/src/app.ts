@@ -1509,12 +1509,15 @@ export async function buildApp(opts: AppOptions) {
   });
   // The stuck-work ledger (DR-085, BOS-3245): deadlines from stored rows, one fault card per key on the ladder, the
   // delivering wake's receipt. main.ts runs its pass every minute on the leader.
+  // BOS-4499: the live merge phases (review.runningMerges, built below); read lazily since review is built after the ledger.
+  let liveMergePhases: () => Promise<Map<string, string>> = async () => new Map();
   const ledger = stuckLedger(db, {
     alerts,
     updateWaits: () => currentUpdateWaits(),
     homeCompany: serverCo,
     // BOS-3247: the merge line's kinds read the train's seated tickets (leader memory) and the owner's sign-off facts.
     trainSeats: () => trainSeatList(db),
+    mergePhases: () => liveMergePhases(),
     ownerHeld: (companyId, projectId) => ownerSignedOffHeld(db, companyId, projectId, (opts.now?.() ?? new Date())),
     // BOS-3248: the free-capacity kinds count free slots as the scheduler does, and the kinds where Boss Man starts the work
     // itself wake the assignee through the scheduler's own notify (so quiet hours, holds and loop limits apply as to any wake).
@@ -1692,6 +1695,11 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
   });
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
+  // BOS-4499: the merge phase words for a running slot's fault (the same holderPhase wording server_status and the Merges tab use).
+  liveMergePhases = async () =>
+    new Map(
+      await Promise.all(review.runningMerges().map(async (r) => [r.ticketId, (await review.seatPhase(r.ticketId)).phase] as const)),
+    );
   // The main-CI watcher (BOS-1072): a ticket for each distinct failing step of GitHub CI on main.
   const mainCi = mainCiService(db, {
     gitHosts,
