@@ -1,6 +1,6 @@
 {
-  "id": "6a36b9b3-1ff4-4266-a9d8-c62d8bcfa70c",
-  "prevId": "0bab2c6e-93e8-4d26-a977-28b9a1379a59",
+  "id": "98ad0b11-6c4f-44c2-8a2c-0c78058c3b31",
+  "prevId": "7538882d-61c3-4a97-9425-1e6b47d66bb9",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -6708,166 +6708,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.known_failures": {
-      "name": "known_failures",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "signature": {
-          "name": "signature",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "cause": {
-          "name": "cause",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "fix": {
-          "name": "fix",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "found_ticket_id": {
-          "name": "found_ticket_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "recorded_by_agent_id": {
-          "name": "recorded_by_agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_matched_at": {
-          "name": "last_matched_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "known_failures_signature": {
-          "name": "known_failures_signature",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "signature",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "known_failures_last_matched": {
-          "name": "known_failures_last_matched",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "last_matched_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "known_failures_company_id_companies_id_fk": {
-          "name": "known_failures_company_id_companies_id_fk",
-          "tableFrom": "known_failures",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "known_failures_found_ticket_id_tickets_id_fk": {
-          "name": "known_failures_found_ticket_id_tickets_id_fk",
-          "tableFrom": "known_failures",
-          "tableTo": "tickets",
-          "columnsFrom": [
-            "found_ticket_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "known_failures_recorded_by_agent_id_agents_id_fk": {
-          "name": "known_failures_recorded_by_agent_id_agents_id_fk",
-          "tableFrom": "known_failures",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "recorded_by_agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.mcp_servers": {
       "name": "mcp_servers",
       "schema": "",
@@ -10005,124 +9845,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.review_diff_pins": {
-      "name": "review_diff_pins",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "ticket_id": {
-          "name": "ticket_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "reviewer_agent_id": {
-          "name": "reviewer_agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "run_id": {
-          "name": "run_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "base_commit": {
-          "name": "base_commit",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "head": {
-          "name": "head",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "diff_hash": {
-          "name": "diff_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "stale_base": {
-          "name": "stale_base",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "review_diff_pins_slot": {
-          "name": "review_diff_pins_slot",
-          "columns": [
-            {
-              "expression": "ticket_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "reviewer_agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "review_diff_pins_ticket_id_tickets_id_fk": {
-          "name": "review_diff_pins_ticket_id_tickets_id_fk",
-          "tableFrom": "review_diff_pins",
-          "tableTo": "tickets",
-          "columnsFrom": [
-            "ticket_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "review_diff_pins_reviewer_agent_id_agents_id_fk": {
-          "name": "review_diff_pins_reviewer_agent_id_agents_id_fk",
-          "tableFrom": "review_diff_pins",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "reviewer_agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.review_hold_waits": {
       "name": "review_hold_waits",
       "schema": "",
@@ -10909,6 +10631,21 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "runner_events_occurred_at": {
+          "name": "runner_events_occurred_at",
+          "columns": [
+            {
+              "expression": "occurred_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -11241,19 +10978,6 @@
         },
         "model": {
           "name": "model",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "stepped_down": {
-          "name": "stepped_down",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "start_head": {
-          "name": "start_head",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -13722,6 +13446,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "watch_outside": {
+          "name": "watch_outside",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "watch_asked_at": {
+          "name": "watch_asked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "live_evidence": {
           "name": "live_evidence",
           "type": "text",
@@ -16073,6 +15809,284 @@
             "id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.review_diff_pins": {
+      "name": "review_diff_pins",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "ticket_id": {
+          "name": "ticket_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reviewer_agent_id": {
+          "name": "reviewer_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "base_commit": {
+          "name": "base_commit",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "head": {
+          "name": "head",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "diff_hash": {
+          "name": "diff_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "stale_base": {
+          "name": "stale_base",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "review_diff_pins_slot": {
+          "name": "review_diff_pins_slot",
+          "columns": [
+            {
+              "expression": "ticket_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "reviewer_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "review_diff_pins_ticket_id_tickets_id_fk": {
+          "name": "review_diff_pins_ticket_id_tickets_id_fk",
+          "tableFrom": "review_diff_pins",
+          "tableTo": "tickets",
+          "columnsFrom": [
+            "ticket_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "review_diff_pins_reviewer_agent_id_agents_id_fk": {
+          "name": "review_diff_pins_reviewer_agent_id_agents_id_fk",
+          "tableFrom": "review_diff_pins",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "reviewer_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.known_failures": {
+      "name": "known_failures",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signature": {
+          "name": "signature",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "cause": {
+          "name": "cause",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "fix": {
+          "name": "fix",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "found_ticket_id": {
+          "name": "found_ticket_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recorded_by_agent_id": {
+          "name": "recorded_by_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_matched_at": {
+          "name": "last_matched_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "known_failures_signature": {
+          "name": "known_failures_signature",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "signature",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "known_failures_last_matched": {
+          "name": "known_failures_last_matched",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "last_matched_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "known_failures_company_id_companies_id_fk": {
+          "name": "known_failures_company_id_companies_id_fk",
+          "tableFrom": "known_failures",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "known_failures_found_ticket_id_tickets_id_fk": {
+          "name": "known_failures_found_ticket_id_tickets_id_fk",
+          "tableFrom": "known_failures",
+          "tableTo": "tickets",
+          "columnsFrom": [
+            "found_ticket_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "known_failures_recorded_by_agent_id_agents_id_fk": {
+          "name": "known_failures_recorded_by_agent_id_agents_id_fk",
+          "tableFrom": "known_failures",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "recorded_by_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },

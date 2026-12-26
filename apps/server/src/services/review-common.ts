@@ -46,6 +46,13 @@ export function checkNeverFinished(v: { timedOut: boolean; exitCode: number | nu
   return null;
 }
 
+const TYPECHECK_STEP_FAILED = /^(?:FAIL {1,2}typecheck |check-all: step typecheck:\S+ took \d+s \(exit [1-9])/m;
+const COMPILE_ERROR = /\berror TS\d+:/;
+/** BOS-4792: a typecheck step failed with the compiler's own errors. A missing compiler or a failed install prints no "error TSnnnn". */
+export function failedToCompile(output: string): boolean {
+  return TYPECHECK_STEP_FAILED.test(output) && COMPILE_ERROR.test(output);
+}
+
 /**
  * True when the check gave up only because it waited too long for the shared heavy-phase lock:
  * scripts/check-all.sh exits 75 with this wording before any step runs, so nothing the agent wrote failed.
@@ -123,8 +130,6 @@ export const HANDED_OVER_WHY = "this server copy handed over";
  */
 export const TRAIN_TRIAL_MIN_MS = Number(process.env.BOSSMAN_TRAIN_TRIAL_MIN_MS) > 0 ? Number(process.env.BOSSMAN_TRAIN_TRIAL_MIN_MS) : 30_000;
 export const TRAIN_TRIAL_FALLBACK_MS = 10 * 60_000;
-/** BOS-1070: the owner's switch for waiting on the git host's CI before a merge. Off until they turn it on. */
-export const WAIT_FOR_CI_KEY = "wait_for_ci";
 /** BOS-1762: the owner's switch for landing a passed merge across a main move that touches none of its files. On unless set to false. */
 export const MERGE_CARRY_KEY = "merge_carry";
 /** BOS-1762: the landing turn's cap in minutes (0 = no landing turns). */
