@@ -60,7 +60,7 @@ import { addonsService, mergeHostAddons, unknownAddons } from "./services/addons
 import { probeColours } from "./services/bluegreen.js";
 import { createStallMonitor } from "./services/stall-monitor.js";
 import { isHandlerTimeout, ownerRouteTiming, timeoutReply } from "./services/owner-route-timing.js";
-import { dailyBackupService } from "./services/daily-backup.js";
+import { dailyBackupService, trueNasProject } from "./services/daily-backup.js";
 import { tokenExpiryService } from "./services/token-expiry.js";
 import { hostWarningService } from "./services/host-warnings.js";
 import { openTicketNaming } from "./services/owner-follow-up.js";
@@ -1619,6 +1619,7 @@ export async function buildApp(opts: AppOptions) {
     },
     composeCmd: () => hostFacts.value("compose.cmd"),
     imageInstall: () => process.env.BOSSMAN_IMAGE_INSTALL === "1",
+    appProject: () => trueNasProject(process.env),
     log: (m) => app.log.warn(m),
   });
   // BOS-2825: a git or Claude token whose own end date is a week away gets one owner card, raised by main.ts's leader timer.

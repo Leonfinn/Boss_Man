@@ -65,6 +65,7 @@ From: [Install Boss Man](/guides/install-boss-man).
 A new install needs a one-time setup code to create the owner account. To see the code again:
 
 - **Image install:** in the folder with `images.env`, run `docker compose --env-file images.env -f docker-compose.images.yml run --rm setup`. It prints the same code again and replaces nothing.
+- **TrueNAS app:** on the Apps screen, open the `boss-man` app, press **View Logs** on the `setup` row of its **Workloads** card, then **Connect**. The code is on the line that starts `One-time setup code:`. Not yet confirmed on a real TrueNAS screen.
 - **Build-from-source install:** in `$B/src`, run `docker compose logs server | grep "One-time setup code"`. If it prints nothing, see [Make the owner account](/guides/install-boss-man#6-make-the-owner-account).
 
 From: [Install Boss Man](/guides/install-boss-man).
