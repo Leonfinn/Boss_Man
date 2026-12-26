@@ -470,6 +470,8 @@ export const OWNER_FIELDS = {
     "Requires approval (you approve each deploy here too)", "After a successful deploy, move tag", "Tag name", "In the repo of",
     // The Penpot form (BOS-1582).
     "Penpot address", "Access token", "Export email (optional)", "Export password (optional)",
+    // BOS-4444: the Penpot form's choice of who gets the login.
+    "Every agent in this company", "Only the agents I tick",
     // The status filter on a deploy target's history (BOS-2409).
     "Show",
   ],
@@ -511,7 +513,8 @@ export const OWNER_FIELDS = {
     "Lend it to the others as the week goes by (recommended)", "Keep it until the reset",
   ],
   // "Add" is the kind of credential to add (Claude token, GitHub token, Other…). "Ends on" is the token's own end date (BOS-2825).
-  Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "This secret expires", "The new value expires", "Rotate: new value"],
+  // BOS-4444: the two choices of who gets a new key; the agents' own tick-boxes are named after each agent.
+  Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "This secret expires", "The new value expires", "Rotate: new value", "Every agent in this company", "Only the agents I tick"],
   Workflow: ["Show each agent"],
 } as const satisfies Partial<Record<OwnerScreen, readonly string[]>>;
 

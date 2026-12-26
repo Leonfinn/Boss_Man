@@ -3,7 +3,7 @@ import { summariseUse } from "../src/services/secrets.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { decryptSecret, encryptSecret } from "../src/crypto.js";
 import { and, eq } from "drizzle-orm";
-import { activity, agents, runs, secretAccessLog, secrets } from "../src/db/schema.js";
+import { activity, agents, runs, secretAccessLog, secretGrantAgents, secrets } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 // Made-up key shapes, joined at run time so this file holds no key-shaped line for the secret scans (BOS-1932).
@@ -256,6 +256,70 @@ describe("which agents get a key", () => {
     expect((await s.put(g, [s.a, s.foreign])).statusCode).toBe(400);
     expect((await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json()[0].agentIds).toEqual([]);
     expect((await s.put(crypto.randomUUID(), [])).statusCode).toBe(404);
+  });
+
+  // BOS-4444: no agent is handed GIT_TOKEN, but its list still says whose runs Boss Man uses it for (BOS-1891).
+  it("still limits whose runs a git login is used for", async () => {
+    const s = await setup();
+    const g = await s.grant("Git", "GIT_TOKEN");
+    expect((await s.put(g, [s.a])).statusCode).toBe(204);
+    expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.ra)).toEqual({ GIT_TOKEN: "v-GIT_TOKEN" });
+    expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.rb)).toEqual({});
+  });
+
+  // BOS-4444: the owner's Add form says who gets a new key in the same call that makes the grant.
+  describe("a new key names its agents when it is made", () => {
+    const post = async (c: string, envName: string, extra: Record<string, unknown>) => {
+      const sid = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: `Key ${envName}`, kind: "generic", value: `v-${envName}` } })).json().secret.id;
+      return t.app.inject({ method: "POST", url: `/api/secrets/${sid}/grants`, headers: { cookie }, payload: { companyId: c, envName, ...extra } });
+    };
+
+    it("holds a key only for the named agents from the first moment, with no step where every agent has it", async () => {
+      const s = await setup();
+      const made = await post(s.c, "NAMED_KEY", { agentIds: [s.a] });
+      expect(made.statusCode).toBe(201);
+      // The very first read after the grant exists already excludes B: grant and agent rows were written together.
+      expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.ra)).toEqual({ NAMED_KEY: "v-NAMED_KEY" });
+      expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.rb)).toEqual({});
+      const listed = (await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json();
+      expect(listed.find((g: { id: string }) => g.id === made.json().id).agentIds).toEqual([s.a]);
+    });
+
+    it("everyAgent: true is the owner's explicit choice and leaves no agent rows", async () => {
+      const s = await setup();
+      const made = await post(s.c, "WIDE_KEY", { everyAgent: true, agentIds: [] });
+      expect(made.statusCode).toBe(201);
+      expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.rb)).toEqual({ WIDE_KEY: "v-WIDE_KEY" });
+      expect((await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json()[0].agentIds).toEqual([]);
+    });
+
+    it("refuses 'only these agents' with none named, and both choices at once, without saving a grant", async () => {
+      const s = await setup();
+      expect((await post(s.c, "EMPTY_KEY", { agentIds: [] })).statusCode).toBe(422);
+      expect((await post(s.c, "BOTH_KEY", { agentIds: [s.a], everyAgent: true })).statusCode).toBe(422);
+      expect((await post(s.c, "NOT_EVERY_KEY", { everyAgent: false })).statusCode).toBe(422);
+      expect((await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json()).toEqual([]);
+    });
+
+    it("refuses an agent from another company and writes no grant, no agent row and no activity line", async () => {
+      const s = await setup();
+      const bad = await post(s.c, "FOREIGN_KEY", { agentIds: [s.a, s.foreign] });
+      expect(bad.statusCode).toBe(400);
+      expect((await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json()).toEqual([]);
+      expect(await t.db.select().from(secretGrantAgents)).toEqual([]);
+      expect((await t.db.select().from(activity).where(and(eq(activity.companyId, s.c), eq(activity.kind, "settings")))).map((r) => r.summary)).toEqual([]);
+    });
+
+    it("a key made before this change, with no agent list, still goes to every agent (no key changes hands)", async () => {
+      const s = await setup();
+      // Made the old way: no choice in the call.
+      const old = await s.grant("Old", "OLD_KEY");
+      await post(s.c, "NEW_KEY", { agentIds: [s.a] });
+      expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.rb)).toEqual({ OLD_KEY: "v-OLD_KEY" });
+      expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.ra)).toEqual({ OLD_KEY: "v-OLD_KEY", NEW_KEY: "v-NEW_KEY" });
+      const listed = (await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json();
+      expect(listed.find((g: { id: string }) => g.id === old).agentIds).toEqual([]);
+    });
   });
 });
 

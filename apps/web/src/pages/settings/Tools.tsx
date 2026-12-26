@@ -6,6 +6,7 @@ import { when } from "../Runs";
 import { Section, useAction } from "./shared";
 import { Loader } from "../../components/Loader";
 import { LoadError } from "../../components/LoadError";
+import { AgentChoice, NOBODY_CHOSEN, whoIsChosen, type WhoGetsIt } from "../../components/AgentChoice";
 
 /** Plain words for the codes the server stores. The tables and the add forms both read these, so they can't drift apart. */
 const TRANSPORT_LABEL = { http: "Streamable HTTP", sse: "SSE" } as const;
@@ -183,22 +184,8 @@ type PenpotView = {
   exportAgentIds: string[];
 };
 
-/** Ticks for the agents that get something; none ticked means every agent in the company. */
-function AgentTicks({ legend, agents, picked, onChange }: { legend: string; agents: Company["agents"]; picked: string[]; onChange: (ids: string[]) => void }) {
-  return (
-    <fieldset style={{ border: 0, padding: 0, margin: 0 }}>
-      <legend style={{ fontWeight: 600, fontSize: 14 }}>{legend}</legend>
-      <span className="muted" style={{ fontSize: 13 }}>
-        Leave all unticked to give it to every agent in this company.
-      </span>
-      {agents.map((a) => (
-        <label key={a.id} style={{ display: "block" }}>
-          <input type="checkbox" checked={picked.includes(a.id)} onChange={(e) => onChange(e.target.checked ? [...picked, a.id] : picked.filter((id) => id !== a.id))} /> {a.name}
-        </label>
-      ))}
-    </fieldset>
-  );
-}
+/** What is saved for a login already stored (an empty list is every agent). One not saved yet has no choice until the owner makes it. */
+const storedChoice = (saved: boolean, ids: string[]): WhoGetsIt => (ids.length ? { who: "some", agentIds: ids } : saved ? { who: "every", agentIds: [] } : NOBODY_CHOSEN);
 
 /**
  * Penpot (BOS-1582): one form for the address, access token and export login agents use for designs (docs/16). It saves
@@ -208,7 +195,7 @@ function AgentTicks({ legend, agents, picked, onChange }: { legend: string; agen
 export function PenpotSettings({ company }: { company: Company }) {
   const q = usePoll((signal) => api<PenpotView>(`/api/companies/${company.id}/penpot`, { signal }), 60_000, `penpot-${company.id}`);
   const act = useAction();
-  const [edit, setEdit] = useState<{ url: string; token: string; email: string; password: string; agentIds: string[]; exportAgentIds: string[] } | null>(null);
+  const [edit, setEdit] = useState<{ url: string; token: string; email: string; password: string; who: WhoGetsIt; exportWho: WhoGetsIt } | null>(null);
   const v = q.data;
   if (!v) {
     return (
@@ -217,15 +204,19 @@ export function PenpotSettings({ company }: { company: Company }) {
       </Section>
     );
   }
-  const start = () => setEdit({ url: v.url ?? "", token: "", email: "", password: "", agentIds: v.agentIds, exportAgentIds: v.exportAgentIds });
+  const start = () => setEdit({ url: v.url ?? "", token: "", email: "", password: "", who: storedChoice(v.token.set, v.agentIds), exportWho: storedChoice(v.password.set, v.exportAgentIds) });
   const f = edit;
+  // The export login is asked about only when there is one, saved or typed.
+  const hasExport = !!f && (v.password.set || !!f.email.trim() || !!f.password);
+  const chosen = !!f && whoIsChosen(f.who) && (!hasExport || whoIsChosen(f.exportWho));
+  const useChoice = (e: NonNullable<typeof f>) => ({ agentIds: e.who.agentIds, everyAgent: e.who.who === "every" });
   const set = (k: "url" | "token" | "email" | "password") => (e: { target: { value: string } }) => f && setEdit({ ...f, [k]: e.target.value });
   const names = (ids: string[]) => (ids.length ? company.agents.filter((a) => ids.includes(a.id)).map((a) => a.name).join(", ") : "every agent");
   const save = (e: FormEvent) => {
     e.preventDefault();
     if (!f) return;
     void act.run(async () => {
-      await api(`/api/companies/${company.id}/penpot`, { method: "PUT", body: { url: f.url, token: f.token, email: f.email, password: f.password, agentIds: f.agentIds, exportAgentIds: f.exportAgentIds } });
+      await api(`/api/companies/${company.id}/penpot`, { method: "PUT", body: { url: f.url, token: f.token, email: f.email, password: f.password, ...useChoice(f), exportAgentIds: f.exportWho.agentIds, exportEveryAgent: f.exportWho.who === "every" } });
       setEdit(null);
       q.reload();
       return "Saved. Agents get it from their next run, and the network guard opens Penpot's address for this company's runner.";
@@ -234,7 +225,7 @@ export function PenpotSettings({ company }: { company: Company }) {
   const removeExport = () =>
     f &&
     void act.run(async () => {
-      await api(`/api/companies/${company.id}/penpot`, { method: "PUT", body: { email: null, password: null, agentIds: f.agentIds, exportAgentIds: [] } });
+      await api(`/api/companies/${company.id}/penpot`, { method: "PUT", body: { email: null, password: null, ...useChoice(f), exportAgentIds: [] } });
       setEdit(null);
       q.reload();
       return "Export login removed. Everything else in Penpot still works; export says what is missing.";
@@ -314,10 +305,10 @@ export function PenpotSettings({ company }: { company: Company }) {
               {kept(v.password) || "The agent account's password, used nowhere else."}
             </span>
           </div>
-          <AgentTicks legend="Agents who use Penpot" agents={company.agents} picked={f.agentIds} onChange={(ids) => setEdit({ ...f, agentIds: ids })} />
-          <AgentTicks legend="Agents who export PNGs" agents={company.agents} picked={f.exportAgentIds} onChange={(ids) => setEdit({ ...f, exportAgentIds: ids })} />
+          <AgentChoice legend="Which agents use Penpot" agents={company.agents} value={f.who} onChange={(who) => setEdit({ ...f, who })} />
+          {hasExport && <AgentChoice legend="Which agents export PNGs" agents={company.agents} value={f.exportWho} onChange={(exportWho) => setEdit({ ...f, exportWho })} />}
           <div style={{ gridColumn: "1 / -1", display: "flex", gap: 8 }}>
-            <button className="btn primary" type="submit" disabled={act.busy}>
+            <button className="btn primary" type="submit" disabled={act.busy || !chosen}>
               Save Penpot
             </button>
             {v.password.set && (

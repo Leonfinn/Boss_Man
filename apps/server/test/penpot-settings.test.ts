@@ -247,6 +247,45 @@ describe("Penpot in Settings (BOS-1582)", () => {
     expect(env.PENPOT_PASSWORD).toBeUndefined();
   });
 
+  it("makes a new login with its agent list, so a failed second step can't leave every agent holding it (BOS-4444)", async () => {
+    const c = (ctx = await setup());
+    vi.spyOn(c.secrets, "setGrantAgents").mockRejectedValue(new Error("stopped part way"));
+    const r = await c.req("PUT", `/api/companies/${c.co.id}/penpot`, { url: "http://192.168.1.50:9001", token: TOKEN, email: "agent@example.com", password: PASSWORD, agentIds: [c.designer.id], everyAgent: false, exportAgentIds: [c.designer.id], exportEveryAgent: false });
+    expect(r.statusCode).toBe(200);
+    const grants = (await c.req("GET", `/api/companies/${c.co.id}/grants`)).json() as Array<{ envName: string; agentIds: string[] }>;
+    expect(grants).toHaveLength(4);
+    expect(grants.filter((g) => g.agentIds.join() !== c.designer.id)).toEqual([]);
+  });
+
+  it("narrows who holds a saved token before the new value is written (BOS-4444)", async () => {
+    const c = (ctx = await setup());
+    const url = `/api/companies/${c.co.id}/penpot`;
+    await c.req("PUT", url, { url: "http://192.168.1.50:9001", token: TOKEN, agentIds: [], everyAgent: true, exportAgentIds: [] });
+    const rotate = c.secrets.rotate.bind(c.secrets);
+    const heldBy: string[][] = [];
+    vi.spyOn(c.secrets, "rotate").mockImplementation(async (...args) => {
+      heldBy.push((await c.secrets.grantsForCompany(c.co.id)).find((g) => g.secretId === args[0])!.agentIds);
+      return rotate(...args);
+    });
+    expect((await c.req("PUT", url, { token: `${TOKEN}-new`, agentIds: [c.designer.id], everyAgent: false, exportAgentIds: [] })).statusCode).toBe(200);
+    expect(heldBy).toEqual([[c.designer.id]]);
+  });
+
+  it("refuses a choice of agents that names nobody, or says both, and writes nothing (BOS-4444)", async () => {
+    const c = (ctx = await setup());
+    const url = `/api/companies/${c.co.id}/penpot`;
+    const base = { url: "http://192.168.1.50:9001", token: TOKEN, agentIds: [], exportAgentIds: [] };
+    const login = { ...base, everyAgent: true, email: "agent@example.com", password: PASSWORD };
+    for (const bad of [{ ...base, everyAgent: false }, { ...base, everyAgent: true, agentIds: [c.designer.id] }, { ...login, exportEveryAgent: false }]) {
+      const r = await c.req("PUT", url, bad);
+      expect(r.statusCode, JSON.stringify(bad)).toBe(400);
+      expect(r.body, JSON.stringify(bad)).toContain("choose every agent");
+    }
+    expect((await c.req("GET", "/api/secrets")).json()).toEqual([]);
+    // With no export login to give, there is no export choice to make.
+    expect((await c.req("PUT", url, { ...base, everyAgent: true, exportEveryAgent: false })).statusCode).toBe(200);
+  });
+
   it("penpotAddress opens only a plain http(s) host:port that isn't one of Boss Man's own services", () => {
     expect(penpotAddress("http://192.168.1.50:9001")).toBe("192.168.1.50:9001");
     expect(penpotAddress("https://penpot.example.com/")).toBe("penpot.example.com:443");

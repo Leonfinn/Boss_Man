@@ -2520,17 +2520,25 @@ export async function buildApp(opts: AppOptions) {
       envName: z.string().regex(/^[A-Z_][A-Z0-9_]*$/, "Use an environment variable name like CLAUDE_CODE_OAUTH_TOKEN"),
       /** Only runs carrying out an approved deploy to this target get the secret. */
       deployTargetId: Uuid.optional(),
+      /** BOS-4444: who gets it, said by the owner's screen: the named agents (at least one) or `everyAgent: true`, never both. Left out, every agent (older callers). */
+      agentIds: z.array(Uuid).max(200).optional(),
+      everyAgent: z.boolean().optional(),
     });
 
     owner.post("/api/secrets/:id/grants", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
       const body = GrantInput.parse(req.body);
+      // A choice that says nothing ("only these agents", none named) or two at once is refused, never read as "every agent".
+      if (body.agentIds?.length ? body.everyAgent : !body.everyAgent && (body.everyAgent === false || !!body.agentIds)) {
+        return reply.code(422).send({ error: "choose_agents", message: "Name at least one agent, or choose every agent." });
+      }
       try {
-        const grant = await secretsSvc.grant(id, body.companyId, body.envName, body.deployTargetId);
+        const grant = await secretsSvc.grant(id, body.companyId, body.envName, body.deployTargetId, body.everyAgent ? undefined : body.agentIds);
         void modelProbe.onGrant(body.companyId, body.envName).catch((err) => app.log.warn({ err }, "model probe failed"));
         return reply.code(201).send(grant);
       } catch (err) {
         if ((err as Error).message.startsWith("That deploy target")) return reply.code(422).send({ error: "invalid_target", message: (err as Error).message });
+        if ((err as Error).message.startsWith("Every agent must belong")) return reply.code(400).send({ error: "invalid_agents", message: (err as Error).message });
         throw err;
       }
     });
