@@ -140,6 +140,11 @@ export type ExpectRule = {
    * `met` and `clearWhen` check: say a run closes the fault only where one does.
    */
   closesWhen: string;
+  /**
+   * BOS-3677: the closer needs something after the fixer's part is done (a quiet half hour, a merge, a queue that drains), so a
+   * run that ends with the fault still open proves nothing: the card does not climb then, only at its act-by time.
+   */
+  settlesLater?: true;
 };
 
 type BlockerRef = { blockerTicketId: string; event: "merged" | "done" };
@@ -691,7 +696,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       fixerAgentId: f.fixerAgentId,
       ...(f.about?.length ? { about: f.about } : {}),
       minutes: f.kind in EXPECT_RULES ? EXPECT_RULES[f.kind as ExpectKind].actByMin : DETECTOR_ACT_BY_MIN[f.kind as DetectorKind],
-      ...(f.kind in EXPECT_RULES ? { closesWhen: EXPECT_RULES[f.kind as ExpectKind].closesWhen } : {}),
+      ...(f.kind in EXPECT_RULES ? { closesWhen: EXPECT_RULES[f.kind as ExpectKind].closesWhen, settlesLater: EXPECT_RULES[f.kind as ExpectKind].settlesLater } : {}),
       clearWhen: [f.clearWhen].flat(),
       context: { fault: { kind: f.kind, key: f.key, ...(f.expectationId ? { expectationId: f.expectationId } : {}) } satisfies FaultContext },
     });
@@ -850,6 +855,8 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
   async function fixerRunEnded(d: typeof decisions.$inferSelect, ladder: Ladder, w: typeof wakes.$inferSelect, t: Date): Promise<string | null> {
     if (w.status !== "launched" && w.status !== "steered" && w.status !== "dropped") return null;
     if (ladder.planBy && ladder.planRung === "fixer") return null;
+    // Read from the rule, not the card, so a card raised before the rule was marked is covered too.
+    if (EXPECT_RULES[(d.context as { fault?: FaultContext }).fault?.kind as ExpectKind]?.settlesLater) return null;
     // A note put into a live run counts once the scheduler has marked it read there. One the run never read is queued again as a
     // new wake (scheduler.ts requeueUnreceivedSteeredWakes), whose run is found below: until then nobody has tried.
     if (w.status === "steered" && w.statusReason?.startsWith("delivered into run ")) return null;
@@ -865,11 +872,13 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       .orderBy(desc(runs.startedAt))
       .limit(1);
     if (!run?.endedAt) return null;
-    // The same work goes on in a wake that is already queued: the run cut off is picked up again, or the note is given again.
+    // The same work goes on in a wake that is already queued. On a ticket, any wake for this agent brings the fixer back to it
+    // (as BOS-4495 counts work in hand). With no ticket only a resumed run or the note given again is the same work.
+    const sameWork = w.ticketId ? eq(wakes.ticketId, w.ticketId) : and(isNull(wakes.ticketId), inArray(wakes.reason, ["resume", FAULT_REASON, UPDATE_FAULT_REASON]));
     const [next] = await db
       .select({ id: wakes.id })
       .from(wakes)
-      .where(and(eq(wakes.agentId, w.agentId), w.ticketId ? eq(wakes.ticketId, w.ticketId) : isNull(wakes.ticketId), inArray(wakes.status, ["queued", "deferred"]), inArray(wakes.reason, ["resume", FAULT_REASON, UPDATE_FAULT_REASON])))
+      .where(and(eq(wakes.agentId, w.agentId), sameWork, inArray(wakes.status, ["queued", "deferred"])))
       .limit(1);
     if (next) return null;
     if (CUT_OFF_OUTCOME.test(run.outcome ?? "") && t.getTime() - run.endedAt.getTime() < RESUME_GRACE_MS) return null;

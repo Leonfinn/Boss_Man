@@ -374,7 +374,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "fault",
     {
       description:
-        "Answer a stuck-work fault Boss Man raised to you (its wake names the fault id). Usually you just do the work: the wake says what closes the fault, and it then closes by itself. If your run ends with the fault still open and no plan filed, it goes to the CEO at once. When it can't be done now, action plan says what you will do and by when (at most 24 hours ahead); that time becomes the fault's deadline, and if it is still stuck then, it goes to the CEO. Only the agent the fault is with now can answer.",
+        "Answer a stuck-work fault Boss Man raised to you (its wake names the fault id). Usually you just do the work: the wake says what closes the fault, and it then closes by itself. If your run ends with the fault still open and no plan filed, it goes to the CEO at once, unless the wake says the fault may still be open when your run ends. When it can't be done now, action plan says what you will do and by when (at most 24 hours ahead); that time becomes the fault's deadline, and if it is still stuck then, it goes to the CEO. Only the agent the fault is with now can answer.",
       inputSchema: { action: z.enum(["plan"]), id: z.string().uuid(), plan: z.string().min(1).max(500), by: z.string().datetime({ offset: true }) },
     },
     async ({ id, plan, by }) => {

@@ -72,6 +72,8 @@ export type Ladder = {
   fixerAgentId?: string | null;
   /** BOS-3677: what closes the fault, in the rule's own words ("the verdict is given"); the fixer's wake quotes it. */
   closesWhen?: string;
+  /** BOS-3677: the fault can only close some time after the fixer's part is done, so the end of their run does not move it on. */
+  settlesLater?: true;
   /** DR-085: the wake that delivered the card to its current rung, which the ledger checks for a receipt. */
   delivery?: { wakeId: string; rung: Rung; at: string; /** Set when the receipt failed on a rung it can't climb from. */ failed?: string } | null;
   /** DR-085: the time the holder said its plan is done by (the `fault` tool); it is the rung's new deadline. */
@@ -120,6 +122,8 @@ export type AlertInput = {
   minutes?: number;
   /** BOS-3677: what closes the fault, in words that follow "It closes by itself when". */
   closesWhen?: string;
+  /** BOS-3677: ExpectRule.settlesLater, which changes what the fixer's wake says about the end of the run. */
+  settlesLater?: true;
 };
 
 /** The first part of a raise's cause key, e.g. "start-fail" from "start-fail:<agent>:<wake>". */
@@ -297,9 +301,17 @@ export function alertLadder(
     if (rung === "fixer") {
       // DR-085: the fixer is a worker; it acts on the cause. BOS-3677: a run of its own closes only some kinds, so the note says
       // what closes this one (the rule's closesWhen) and what happens when the run ends without it.
+      const found = [`Boss Man's stuck-work check found something for you to fix (fault ${d.id}).`, untrusted("Boss Man alert", d.question)];
+      if (ladder.settlesLater) {
+        const limit = ladder.minutes ?? minutes;
+        return [
+          ...found,
+          `It closes by itself when ${ladder.closesWhen ?? "its cause is gone"}. That can come some time after your part is done, so do your part now; the fault may still be open when your run ends.`,
+          `If it is still open in ${limit} minutes, it goes to ${LABEL.ceo}. If it needs longer than that, file a plan with the fault tool (action plan: what you will do and by when, at most 24 hours ahead).`,
+        ].join("\n");
+      }
       return [
-        `Boss Man's stuck-work check found something for you to fix (fault ${d.id}).`,
-        untrusted("Boss Man alert", d.question),
+        ...found,
         `It closes by itself when ${ladder.closesWhen ?? "its cause is gone"}. Get that done in this run${ladder.ticketId ? " and carry on with the ticket's work" : ""}.`,
         "If it can't be done now, file a plan with the fault tool (action plan: what you will do and by when, at most 24 hours ahead).",
         `If your run ends with the fault still open and no plan filed, it goes to ${LABEL.ceo} at once with your last reply. It also goes there if nothing changes within ${ladder.minutes ?? minutes} minutes.`,
@@ -552,6 +564,7 @@ export function alertLadder(
         ...(input.fixerAgentId !== undefined ? { fixerAgentId: input.fixerAgentId } : {}),
         ...(input.minutes !== undefined ? { minutes: input.minutes } : {}),
         ...(input.closesWhen !== undefined ? { closesWhen: input.closesWhen } : {}),
+        ...(input.settlesLater ? { settlesLater: true as const } : {}),
         hops: [],
       };
       const clearWhen = input.clearWhen ?? (row.clearWhen && kindId ? row.clearWhen(cause) : await inferClearWhen(input));

@@ -269,6 +269,17 @@ describe("a fixer's run ends with the fault still open (BOS-3677)", () => {
     expect(await rungAfterPass(card.id)).toBe("ceo");
   });
 
+  it("any wake queued for the same agent on the same ticket keeps it with the fixer; one on another ticket does not", async () => {
+    const { t, card, run } = await fixerRunning();
+    ctx.advance(5);
+    await endRun(run.id);
+    const reply = await queueWake("message", t.id);
+    expect(await rungAfterPass(card.id)).toBe("fixer");
+    const other = await ctx.ticket("Something else", "in_progress");
+    await ctx.db.update(wakes).set({ ticketId: other.id }).where(eq(wakes.id, reply.id));
+    expect(await rungAfterPass(card.id)).toBe("ceo");
+  });
+
   it("a wake read inside a run already going climbs when that run ends, not while its reading is unsettled", async () => {
     const { t, card, run } = await fixerRunning();
     // As the scheduler leaves it: the note went into a run that began before the fault, so only the wake names that run.

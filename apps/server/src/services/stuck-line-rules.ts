@@ -270,12 +270,13 @@ export async function lineIsPaused(db: Db, projectId: string | null, now: Date):
 }
 
 /** An event kind: raised through `found`, closed by its own `clearWhen`. `ref.key` (or the builder) names the one card; `ref.words` is its evidence. */
-function eventRule(o: { actByMin: number; closesWhen: string; fixer: "infra" | "ceo"; key: (row: ExpectRow, ref: Ref) => string; clearWhen: (row: ExpectRow, ref: Ref) => ClearWhen; owner?: (row: ExpectRow, ref: Ref, ctx?: { ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean> }) => Promise<boolean>; fallback: string }): ExpectRule {
+function eventRule(o: { actByMin: number; closesWhen: string; settlesLater?: true; fixer: "infra" | "ceo"; key: (row: ExpectRow, ref: Ref) => string; clearWhen: (row: ExpectRow, ref: Ref) => ClearWhen; owner?: (row: ExpectRow, ref: Ref, ctx?: { ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean> }) => Promise<boolean>; fallback: string }): ExpectRule {
   return {
     dueAfterMin: 0,
     actByMin: o.actByMin,
     source: "adapter",
     closesWhen: o.closesWhen,
+    settlesLater: o.settlesLater,
     met: async () => stray,
     fixer: async (db, row) => (o.fixer === "infra" ? ((await infraEngineer(db, row.companyId))?.id ?? null) : null),
     blocksOwner: async (_db, row, _now, ctx) => (o.owner ? o.owner(row, refOf(row), ctx) : false),
@@ -579,6 +580,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     actByMin: 30,
     source: "adapter",
     closesWhen: "the check queue has stopped growing (or, where the alert names an update wait, once that wait is over)",
+    settlesLater: true, // the queue has to drain
     async met(db, row, { now }) {
       return queueGrowthOverReason(db, row.companyId, now);
     },
@@ -603,6 +605,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     actByMin: 30,
     fixer: "infra",
     closesWhen: "no queued quick check has waited past the longest wait the check queue promises",
+    settlesLater: true, // the overdue checks have to get their turn
     key: (row) => `quick-check-overdue:${row.companyId}`,
     clearWhen: (row) => ({ kind: "quickChecksWithinCeiling", companyId: row.companyId }),
     fallback: "A quick check has waited past the longest wait the check line promises.",
@@ -614,6 +617,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     actByMin: 60,
     fixer: "infra",
     closesWhen: "no check has failed with that line for 30 minutes and no ticket is still held on this fault",
+    settlesLater: true, // 30 quiet minutes after the fix
     key: (row, ref) => str(ref.key) ?? `shared-check-failure:${row.subject}`,
     clearWhen: (row, ref) => ({ kind: "checkFailureQuiet", companyId: row.companyId, key: str(ref.key) ?? row.subject }),
     owner: async (row, ref, ctx) => (ref.signedOffHeld === true && ctx?.ownerHeld ? ctx.ownerHeld(row.companyId, null) : false),
@@ -625,6 +629,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     actByMin: 30,
     fixer: "infra",
     closesWhen: "main passes its own check again",
+    settlesLater: true, // the fix has to merge and main's check run again
     key: (row) => `main-red:${row.subject}`,
     clearWhen: (row) => ({ kind: "mainGreen", projectId: row.subject }),
     fallback: "Main failed its own check.",
@@ -680,6 +685,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     actByMin: 60,
     fixer: "infra",
     closesWhen: "the ticket has merged",
+    settlesLater: true, // the merge Boss Man started has to finish
     key: (row) => `restart-cap:${row.subject}`,
     clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
     fallback: "A merge waited over an hour to restart after a server update.",

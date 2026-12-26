@@ -67,13 +67,23 @@ describe("the ledger on a real database", () => {
       expect(ladder.rung, kind).toBe("fixer");
       const [wake] = await t.db.select().from(wakes).where(eq(wakes.id, ladder.delivery!.wakeId));
       expect(wake!.note, kind).toContain(`It closes by itself when ${words}.`);
-      expect(wake!.note, kind).toContain("If your run ends with the fault still open and no plan filed, it goes to");
+      if (EXPECT_RULES[kind].settlesLater) {
+        expect(wake!.note, kind).toContain(`If it is still open in ${EXPECT_RULES[kind].actByMin} minutes, it goes to`);
+        expect(wake!.note, kind).not.toMatch(/in this run|at once/);
+      } else {
+        expect(wake!.note, kind).toContain("If your run ends with the fault still open and no plan filed, it goes to");
+      }
       expect(wake!.note, kind).not.toMatch(/already closes the fault/);
     }
     // The next test counts fault cards and wakes from zero.
     await t.db.delete(decisions);
     await t.db.delete(wakes);
     await t.db.delete(tickets);
+  });
+
+  // A kind belongs here only when its fixer can do everything asked and the fault still stands until a later event.
+  it("only these kinds wait for their act-by time when the fixer's run ends", () => {
+    expect(EXPECT_KINDS.filter((k) => EXPECT_RULES[k].settlesLater).sort()).toEqual(["main-red", "queue-growing", "quick-check-overdue", "restart-cap-held", "shared-check-failure"]);
   });
 
   // Criteria 5 and 7: a healthy day gives 0 fault wakes and 0 fault cards, and the tallies show the checks ran. Six blockers
