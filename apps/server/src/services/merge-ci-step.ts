@@ -3,7 +3,7 @@
 // context as `ctx` and the attempt's setup values as `a`. It sets `a.ci` and returns the CI wait's closures, which
 // landOnce and the merge rounds (merge-rounds.ts) use.
 import { and, eq, gt, inArray, ne } from "drizzle-orm";
-import { fullCheckAtGate, fullCheckAtGateOn, githubCiMode, gatesMerges, githubCiNotUsedLine, ticketRef, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
+import { fullCheckAtGate, fullCheckAtGateOn, githubCiMode, gatesMerges, githubCiNotUsedLine, ticketRef, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
@@ -22,7 +22,7 @@ import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
 import { mergeHolds, touchesScope } from "./review-holds.js";
 import { knownRedOnly, mainCiFailures, namedFiles, type BranchFailure, type OpenFailure } from "./main-ci.js";
-import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, checkWaitedForLock, ciBounceRecord, FLAKE_RERUN_MAX_MS, HANDED_OVER_WHY, INFRA_CAUSE_TEXT, INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, MERGE_WAIT_MS, ReviewError, type InfraCause, type LandOnceResult } from "./review-common.js";
+import { CHECK_JOB_POLL_MS, checkCommands, checkNeverFinished, checkVerdict, checkWaitedForLock, ciBounceRecord, FLAKE_RERUN_MAX_MS, HANDED_OVER_WHY, INFRA_CAUSE_TEXT, INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, MERGE_WAIT_MS, ReviewError, type InfraCause, type LandOnceResult } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
@@ -48,7 +48,7 @@ export const CI_GAVE_UP_WINDOW_MS = 3 * 60 * 60_000;
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
   const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciBudgetWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, holdForWaits, holdForSharedFailure } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, runnerBack, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, runnerBack, ask, sendBack, keepBounce, whileActive, readDiff, changed, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the project's GitHub CI setting on "Every merge", a GitHub project's merge also waits for GitHub CI on the
   // exact merge commit. The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only
   // on green. BOS-4370: the project setting is the only input (the company switch "Wait for GitHub CI before merging" is gone).
@@ -882,9 +882,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   // before the merge; with CI they run inside the split merge, beside the CI wait. BOS-4700: the runner checks a.checkCommit in a
   // fresh clone, fenced where it can fence, as a queued job. A runner without "verify-commit" would run the check in the
   // ticket's own copy, which the agent writes, so it is never asked: the merge waits for the runner update.
+  // Each ask is a clone of its own, so the project check and the deeper one go as one command, as in a queued job.
   const unqueuedChecks = async (stop: CiStop): Promise<LandOnceResult | null> => {
   let tooOld = false;
-  for (const command of serverChecks ? [] : checks) {
+  for (const command of serverChecks ? [] : checkCommands(a)) {
+    const both = command === a.combinedCommand; // two checks in one ask: each keeps the time it had by itself
     await touch();
     // Through the gate: at most N checks run at once. A runner that doesn't answer counts as an infra failure too.
     const runCheck = (alone: boolean) =>
@@ -897,7 +899,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
             await runnerBack(); // what it can do is only known once it is connected
             tooOld = !deps.runners.can(runner.id, "verify-commit");
             if (tooOld) throw new Error("the runner is too old to run this check safely");
-            return ask<VerifyResult>((requestId) => ({ type: "workspace.verify", requestId, projectId: t.projectId, ticketId, command, ...(a.checkCommit ? { commit: a.checkCommit } : {}), ...(scanList ? { scanList } : {}) }), VERIFY_ASK_TIMEOUT_MS);
+            return ask<VerifyResult>((requestId) => ({ type: "workspace.verify", requestId, projectId: t.projectId, ticketId, command, ...(a.checkCommit ? { commit: a.checkCommit } : {}), ...(both ? { timeoutMs: 2 * VERIFY_TIMEOUT_MS } : {}), ...(scanList ? { scanList } : {}) }), VERIFY_ASK_TIMEOUT_MS + (both ? VERIFY_TIMEOUT_MS : 0));
           })().catch((err: Error): VerifyResult & { noAnswer: true } => {
             // The runner went away mid-check: land() runs the merge again once it is back, without using the check retries.
             if (err instanceof RunnerGone) throw err;

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, asc, eq, sql } from "drizzle-orm";
-import type { RunnerCommand } from "@boss-man/shared";
+import { VERIFY_TIMEOUT_MS, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkResults, decisions, notifications, projects, tickets, wakes } from "../src/db/schema.js";
@@ -227,6 +227,18 @@ describe("the pull-request push is pinned to the reviewed head (BOS-1413 follow-
     expect((await c.approve()).json()).toMatchObject({ outcome: "merged" });
     expect(checked()).toEqual([REVIEWED]);
     expect(await results()).toEqual([{ sha: REVIEWED, passed: true }]);
+  });
+
+  // Each ask is a fresh clone of its own, so a deeper check asked for by itself would not find what the first one installed.
+  it("asks for the project's check and a different deeper check once, as one command in one clone", async () => {
+    const { c } = await withChecks({ branch: REVIEWED, covers: false, pins: [], checks: { failing: [] } });
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm install && pnpm typecheck", deepVerifyCommand: "pnpm test:e2e" });
+    await c.db.update(tickets).set({ risk: "high" }).where(eq(tickets.id, c.ticket.id));
+    expect((await c.approve()).json()).toMatchObject({ outcome: "merged" });
+    const asks = c.sent.filter((x) => x.type === "workspace.verify");
+    // The two share one clock, so they get the time both had.
+    expect(asks).toEqual([expect.objectContaining({ command: "export BOSSMAN_FULL_CHECK_NEXT=1; pnpm install && pnpm typecheck && pnpm test:e2e", timeoutMs: 2 * VERIFY_TIMEOUT_MS })]);
+    expect(await c.db.select({ sha: checkResults.sha, kind: checkResults.kind, passed: checkResults.passed }).from(checkResults).where(eq(checkResults.ticketId, c.ticket.id))).toEqual([{ sha: REVIEWED, kind: "deep_verify", passed: true }]);
   });
 
   it("checks the commit main was merged into too, before it gets a pull request", async () => {

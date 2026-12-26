@@ -107,6 +107,16 @@ describe("the check of a pull-request landing (BOS-4700)", () => {
     await expect(ws.verify({ projectId, ticketId }, "true", { commit: "d".repeat(40) })).rejects.toThrow("doesn't have this version of the code");
   });
 
+  it("stops the check at the time limit the server names in workspace.verify", async () => {
+    const { ws, head } = await ticket();
+    const answer = await new Promise<unknown>((resolve) => {
+      const m = new SessionManager({ mcpUrl: "http://127.0.0.1:1/mcp", resolveEnv: async () => ({}), emit: () => {}, workspaces: ws, reply: (_id, r) => resolve(r) });
+      // The command outlasts any machine's 200 ms; with the limit dropped it would run past this test's own time limit.
+      m.handle({ type: "workspace.verify", requestId: "r1", projectId, ticketId, command: "sleep 600", commit: head, timeoutMs: 200 });
+    });
+    expect(answer).toMatchObject({ ok: true, data: { ok: false, timedOut: true } });
+  });
+
   it("checks the commit the server names in workspace.verify", async () => {
     const { ws, copy, head } = await ticket();
     writeFileSync(path.join(copy, "later.txt"), "later\n");

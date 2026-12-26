@@ -24,7 +24,7 @@ import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds, mergeWaits } from "./review-holds.js";
 import { readyToMerge, urgentYieldBlockers } from "./overlap-hold.js";
-import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, failedToCompile, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
+import { CHECK_JOB_POLL_MS, checkCommands, checkNeverFinished, checkVerdict, failedToCompile, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
@@ -117,7 +117,7 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
   const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, stopped, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, stopped, whileActive, askMerge, checks, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
   const { ciNow, ciWantedNow, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
   const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId) : null;
@@ -140,7 +140,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   // BOS-1365: one job per merge. Two jobs on one tree each waited for a slot and a quick merge landed in between. When the
   // deep check differs from the project check, one job runs both (project check first, with FULL_CHECK_NEXT so it skips what
   // the deep check repeats). The deep check is "also", never instead. skipChecks leaves `checks` empty, so nothing is queued.
-  const queuedChecks = combinedCommand && checks.length > 1 ? [combinedCommand] : [...new Set(checks)];
+  const queuedChecks = checkCommands(a);
   // base / expectBase only reach a runner that announced "merge-base" (the train checks that before it runs).
   // carryFrom (BOS-1820) only reaches a runner that announced "merge-refresh" (ciRefreshOn checks that).
   const prepare = (base?: string, carryFrom?: { commit: string; tree: string }) => askMerge((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message, phase: "prepare", ...(base ? { base } : {}), ...(carryFrom ? { carryFrom } : {}) }), MERGE_WAIT_MS);

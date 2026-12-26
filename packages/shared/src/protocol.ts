@@ -391,8 +391,9 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * check job runs, never in the ticket's own copy (the agent writes that one), and fenced wherever the runner can fence
    * (VerifyResult.fenced says so). commit: the approved head; without it (an older server) the ticket's branch head.
    * Sent only to runners with the "verify-commit" feature: an older one runs it unfenced in the ticket's own copy.
+   * timeoutMs: how long the command may run, VERIFY_TIMEOUT_MS when left out.
    */
-  z.object({ type: z.literal("workspace.verify"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, command: z.string().min(1), commit: CommitId.optional(), scanList: z.string().max(60_000).optional() }),
+  z.object({ type: z.literal("workspace.verify"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, command: z.string().min(1), commit: CommitId.optional(), timeoutMs: z.number().int().positive().optional(), scanList: z.string().max(60_000).optional() }),
   /** Whether the ticket's new migration numbers are free (BOS-219), against the default branch and these other branches. */
   z.object({ type: z.literal("workspace.migrations"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), others: z.array(z.string().min(1)).max(50) }),
   /** Whether the ticket's branch still merges into the target, without merging it (BOS-426). */

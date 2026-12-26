@@ -1392,7 +1392,7 @@ export class SessionManager {
         }
         const work =
           command.type === "workspace.verify"
-            ? ws.verify({ projectId: command.projectId, ticketId: command.ticketId }, command.command, { commit: command.commit, scanList: command.scanList })
+            ? ws.verify({ projectId: command.projectId, ticketId: command.ticketId }, command.command, { commit: command.commit, scanList: command.scanList, timeoutMs: command.timeoutMs })
             : (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets): Promise<unknown> =>
                 command.type === "workspace.detect"
                   ? ws.detect({ projectId: command.projectId, repoUrl: command.repoUrl, baseRef: command.baseRef }, secrets)
