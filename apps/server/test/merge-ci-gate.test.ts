@@ -1137,6 +1137,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     // BOS-1873: only the owner can change the token, so it carries no CEO ladder.
     expect((cards[0]!.context as { ladder?: unknown }).ladder).toBeUndefined();
     expect(cards[0]!.question).toMatch(/can't read GitHub Actions runs.*Repository permissions → Actions: Read-only/);
+    expect(cards[0]!.question).toContain('set "GitHub CI" to "Only before review of CI and image changes", "Before a release only" or "Off"');
     // No GitHub Checks permission named ("Settings → Server and runner → Checks" is Boss Man's own page).
     expect(cards[0]!.question).not.toMatch(/Checks:/);
     expect(cards[0]!.context).toMatchObject({ type: "check_stuck", ticketId: c.ticket.id });
