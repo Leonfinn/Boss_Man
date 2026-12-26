@@ -2,12 +2,10 @@
 // letters, no names or host details) replayed through the check queue at 1, 3 and 5 slots. BOS-4520's failure decision is
 // replayed through the real merge-train landing code in merge-train-landing.test.ts at 1, 3 and 5 seats.
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, companies, projects, settings, tickets } from "../src/db/schema.js";
-import { checkQueue, QUICK_STARVE_MS } from "../src/services/check-queue.js";
 import { resetTrains } from "../src/services/merge-train.js";
 import { DEC21_CHECK_JOBS, DEC21_INCIDENT, DEC21_LINE } from "./fixtures/merge-line-21-dec.js";
+import { replayCheckQueue } from "./helpers/check-queue-replay.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -39,105 +37,10 @@ describe("21 Dec fixture: the 18:02 incident and its old timings", () => {
   });
 });
 
-async function replayCheckQueue(slots: number) {
-  const { db } = await shared;
-  await db.delete(checkJobs);
-  await db.delete(settings);
-  const [co] = await db.insert(companies).values({ name: `Replay Co ${slots}` }).returning();
-  const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Main" }).returning();
-  const [dev] = await db.insert(agents).values({ companyId: co!.id, name: "Dev", role: "worker", agentKind: "claude", title: "Developer" }).returning();
-  const q = checkQueue(db);
-  await q.setSlots(slots);
-
-  const letters = [...new Set(DEC21_CHECK_JOBS.map((r) => r.who))];
-  const ticketByLetter = new Map<string, string>();
-  for (let i = 0; i < letters.length; i++) {
-    const [t] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `Job ${letters[i]}`, number: i + 1, assigneeAgentId: dev!.id }).returning();
-    ticketByLetter.set(letters[i]!, t!.id);
-  }
-
-  type Running = { jobId: string; kind: "merge" | "pre_review"; finishAt: number };
-  type QueuedMeta = { jobId: string; kind: "merge" | "pre_review"; queuedAt: number; durMs: number };
-  const running: Running[] = [];
-  const waiting = new Map<string, QueuedMeta>();
-  const startedJobs = new Set<string>();
-  const violations: string[] = [];
-  let maxWaiting = 0;
-
-  const jobs = DEC21_CHECK_JOBS.map((row, idx) => ({
-    idx,
-    ticketId: ticketByLetter.get(row.who)!,
-    kind: row.kind,
-    scope: row.scope,
-    queuedAt: Date.parse(row.queued),
-    durMs: row.started ? Math.max(10, Date.parse(row.finished) - Date.parse(row.started)) : 0,
-  })).sort((a, b) => a.queuedAt - b.queuedAt || a.idx - b.idx);
-
-  let nextIdx = 0;
-  const claimAt = async (nowMs: number) => {
-    const claimed = await q.claimNext(null, new Date(nowMs), co!.id);
-    for (const c of claimed) {
-      const meta = waiting.get(c.id);
-      if (!meta) continue;
-      if (meta.kind === "pre_review") {
-        const runningMerges = running.filter((r) => r.kind === "merge").length;
-        const reservedForQuick = slots >= 2 && runningMerges >= slots - 1;
-        const singleSlotStarvedQuick = slots === 1 && nowMs - meta.queuedAt >= QUICK_STARVE_MS;
-        if (!reservedForQuick && !singleSlotStarvedQuick) {
-          for (const w of waiting.values()) if (w.kind === "merge" && w.queuedAt < meta.queuedAt) violations.push(`pre ${new Date(meta.queuedAt).toISOString()} ahead of merge ${new Date(w.queuedAt).toISOString()} at ${new Date(nowMs).toISOString()}`);
-        }
-      }
-      waiting.delete(c.id);
-      startedJobs.add(c.id);
-      running.push({ jobId: c.id, kind: meta.kind, finishAt: nowMs + meta.durMs });
-    }
-    if (waiting.size > maxWaiting) maxWaiting = waiting.size;
-  };
-
-  while (nextIdx < jobs.length || running.length > 0) {
-    const nextArrival = nextIdx < jobs.length ? jobs[nextIdx]!.queuedAt : Infinity;
-    let nextFinish = Infinity;
-    for (const r of running) if (r.finishAt < nextFinish) nextFinish = r.finishAt;
-    if (nextFinish <= nextArrival) {
-      const nowMs = nextFinish;
-      for (let i = running.length - 1; i >= 0; i--) {
-        if (running[i]!.finishAt <= nowMs) {
-          const done = running.splice(i, 1)[0]!;
-          await db.update(checkJobs).set({ state: "passed", endedAt: new Date(nowMs) }).where(eq(checkJobs.id, done.jobId));
-        }
-      }
-      await claimAt(nowMs);
-    } else {
-      const nowMs = nextArrival;
-      while (nextIdx < jobs.length && jobs[nextIdx]!.queuedAt <= nowMs) {
-        const j = jobs[nextIdx++]!;
-        const { job } = await q.enqueue({
-          companyId: co!.id,
-          projectId: p!.id,
-          ticketId: j.ticketId,
-          kind: j.kind,
-          scope: j.scope,
-          commit: `c-${j.idx}`,
-          tree: `t-${j.idx}`,
-          command: `pnpm test ${j.idx}`,
-          priority: 1,
-          placeAt: new Date(j.queuedAt),
-        });
-        waiting.set(job.id, { jobId: job.id, kind: j.kind, queuedAt: j.queuedAt, durMs: j.durMs });
-      }
-      if (waiting.size > maxWaiting) maxWaiting = waiting.size;
-      if (running.length < slots) await claimAt(nowMs);
-    }
-  }
-  const all = await db.select({ id: checkJobs.id, state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.companyId, co!.id));
-  const live = all.filter((j) => j.state !== "cancelled");
-  return { total: jobs.length, nonCancelled: live.length, unstarted: live.filter((j) => !startedJobs.has(j.id)).length, violations, maxWaiting };
-}
-
 describe("21 Dec check queue replay (BOS-3955)", () => {
   for (const slots of [1, 3, 5]) {
     it(`${slots} slot${slots > 1 ? "s" : ""}: every queued job starts and no merge check waits behind a later-queued pre-review check`, async () => {
-      const res = await replayCheckQueue(slots);
+      const res = await replayCheckQueue((await shared).db, DEC21_CHECK_JOBS, slots);
       expect(res.total).toBe(DEC21_CHECK_JOBS.length);
       // Every job the queue kept (not cancelled as superseded) must have started: none is stranded in the queue.
       expect(res.nonCancelled).toBeGreaterThan(15);
@@ -147,4 +50,3 @@ describe("21 Dec check queue replay (BOS-3955)", () => {
     }, 30_000);
   }
 });
-

@@ -1,11 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq, inArray, like, sql } from "drizzle-orm";
+import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, agents, checkJobs, companies, decisions, notifications, quotaSamples, reviewHolds, reviewRequests, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
+import { activity, agents, checkJobs, checkResults, companies, decisions, notifications, quotaSamples, reviewHolds, reviewRequests, runs, ticketDependencies, ticketMessages, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { readWatchdogSettings } from "@boss-man/shared";
@@ -316,6 +316,76 @@ describe("the watchdog sweep (BOS-58)", () => {
     const told = () => ctx.db.select().from(notifications).where(sql`${notifications.title} like '%waited%for your decision'`);
     expect(await told()).toHaveLength(1);
     expect(await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "owner_reminder"))).toHaveLength(1);
+  });
+
+  it("rule 2: a reminder about an open card updates the card's one Notifications row and adds no flag (BOS-3724)", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "Penpot export", systemState: "blocked", stateChangedAt: ctx.ago(600) });
+    const [waiting] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Add the secrets?", options: ["Done", "Not yet"], recommendedOption: "Done", createdAt: ctx.ago(479) }).returning();
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: waiting!.id });
+    // The card already has its one row in Notifications, which the owner read.
+    expect(await ctx.notes.syncDecisions()).toBe(1);
+    await ctx.db.update(notifications).set({ readAt: ctx.now() }).where(eq(notifications.decisionId, waiting!.id));
+    await ctx.watchdog.run();
+    ctx.advance(2);
+    await ctx.watchdog.run();
+    ctx.advance(24 * 60);
+    await ctx.watchdog.run();
+    // No separate "has waited ... for your decision" flag: the card's own row counts the reminder and is unread again.
+    expect(await ctx.db.select().from(notifications).where(sql`${notifications.title} like '%waited%for your decision'`)).toHaveLength(0);
+    const rows = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, waiting!.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ remindedCount: 1, readAt: null });
+    expect(rows[0]!.remindedAt).not.toBeNull();
+    expect(await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "owner_reminder"))).toHaveLength(1);
+    // Answering the card clears that same row, and nothing else is left open for it.
+    await ctx.decisions.answer(waiting!.id, "Done");
+    const [after] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, waiting!.id));
+    expect(after!.readAt).not.toBeNull();
+    // A reminder after the answer touches nothing.
+    expect(await ctx.notes.remindCard(waiting!.id)).toBe(false);
+  });
+
+  // BOS-3724: one card holding several tickets is still one reminder, not one per ticket.
+  it("rule 2: one card holding three tickets counts one reminder (BOS-3724)", async () => {
+    await ctx.switchOn();
+    const [waiting] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Add the secrets?", options: ["Done", "Not yet"], recommendedOption: "Done", createdAt: ctx.ago(479) }).returning();
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket({ title: `Penpot export ${i}`, systemState: "blocked", stateChangedAt: ctx.ago(600) });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: waiting!.id });
+    }
+    expect(await ctx.notes.syncDecisions()).toBe(1);
+    await ctx.db.update(notifications).set({ readAt: ctx.now() }).where(eq(notifications.decisionId, waiting!.id));
+    await ctx.watchdog.run();
+    ctx.advance(2);
+    await ctx.watchdog.run();
+    ctx.advance(24 * 60);
+    await ctx.watchdog.run();
+    expect(await ctx.db.select().from(notifications).where(sql`${notifications.title} like '%waited%for your decision'`)).toHaveLength(0);
+    const rows = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, waiting!.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ remindedCount: 1, readAt: null });
+  });
+
+  // BOS-3724: the "holding up N tickets" page is the card's own row, and answering the card clears it.
+  it("urgent page: a decision holding up 3 tickets uses the card's one row, and answering clears it (BOS-3724)", async () => {
+    await ctx.switchOn();
+    const [big] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Pick a layout?", options: ["A", "B"], recommendedOption: "A", createdAt: ctx.ago(5) }).returning();
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket({ title: `Held ${i}`, systemState: "blocked", stateChangedAt: ctx.ago(5) });
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: big!.id });
+    }
+    await ctx.watchdog.run();
+    const thisCard = () => ctx.db.select().from(notifications).where(or(eq(notifications.decisionId, big!.id), like(notifications.title, "%holding up%")));
+    const rows = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ title: "Your decision is holding up 3 tickets", readAt: null });
+    expect(rows[0]!.body).toContain("Pick a layout?");
+    expect(await thisCard()).toHaveLength(1);
+    await ctx.decisions.answer(big!.id, "A");
+    const [after] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, big!.id));
+    expect(after!.readAt).not.toBeNull();
+    expect(await thisCard()).toHaveLength(1);
   });
 
   it("rule 2: does not remind the owner about a card they have answered (BOS-175)", async () => {
@@ -1947,6 +2017,27 @@ describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
     // Snoozing it is still open to the Scrum Master.
     const [flag] = await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, t.id));
     expect(isError(await call({ action: "snooze", flagId: flag!.id, hours: 4, reason: "Being checked: reviews open when the quick check passes." }))).toBe(false);
+  });
+
+  it("BOS-4231: for a held ticket whose quick check passed, the refusal names the git host or the fix, not the quick check", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    const push = await ctx.ticket({ title: "Push refused", systemState: "review", stateChangedAt: ctx.ago(230), checkHoldAt: ctx.ago(229) });
+    await quickJob(push.id, { state: "passed", queuedAt: ctx.ago(229), endedAt: ctx.ago(229) });
+    await ctx.db.insert(checkResults).values({ companyId: ctx.companyId, ticketId: push.id, sha: "aaa", kind: "ci_preflight_deferred", passed: false, detail: `${ctx.dev.id}||push|${ctx.ago(200).getTime()}|GitHub refused the push` });
+    await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: push.id, rule: "stale_review", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: { idleMs: 230 * 60_000 } });
+    const chase = await call({ action: "chase_review", ticketId: push.id, reason: "In review 3.8h with no movement." });
+    expect(isError(chase)).toBe(true);
+    expect(textOf(chase)).toContain("GitHub refused Boss Man's push or could not be reached");
+    expect(textOf(chase)).not.toContain("quick check is");
+
+    const fix = await ctx.ticket({ title: "Waits on fix", systemState: "review", stateChangedAt: ctx.ago(230), checkHoldAt: ctx.ago(229) });
+    await quickJob(fix.id, { state: "passed", queuedAt: ctx.ago(229), endedAt: ctx.ago(229) });
+    await ctx.db.insert(checkResults).values({ companyId: ctx.companyId, ticketId: fix.id, sha: "aaa", kind: "ci_preflight_deferred", passed: false, detail: `${ctx.dev.id}||fix|${ctx.ago(200).getTime()}|Waits on BOS-4230, which fixes the merge check: x` });
+    await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: fix.id, rule: "stale_review", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: { idleMs: 230 * 60_000 } });
+    const chaseFix = await call({ action: "chase_review", ticketId: fix.id, reason: "In review 3.8h with no movement." });
+    expect(isError(chaseFix)).toBe(true);
+    expect(textOf(chaseFix)).toContain("waits on BOS-4230");
+    expect(textOf(chaseFix)).not.toContain("quick check is");
   });
 
   it("in record-only mode writes the step down and reaches nobody; with no Scrum Master picked it takes no step at all", async () => {

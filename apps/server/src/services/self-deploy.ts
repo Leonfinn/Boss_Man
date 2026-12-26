@@ -13,6 +13,7 @@ import { wakeUpdateWatchers, wakeWatchers } from "./watch-triggers.js";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { releaseClearedKey } from "./card-keys.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { priorityGroup } from "./priority-group.js";
@@ -1930,6 +1931,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         companyId,
         question: `This update changes the ${word}'s settings, and they are not applied yet. Apply them when you are ready: Boss Man is unreachable for a few seconds.`,
         key: `${SERVICE_KEY}${svc}:${a.deployed}`,
+        repeat: "once",
         steps: serviceSteps(svc, a.deployed, a, host),
         check: `Settings → Server and runner → This server: Role reads ${ROLE_EXPECTED}, and this card clears by itself once the host sees the ${word} running with its new settings.`,
         rollback: serviceRollback(svc),
@@ -2269,7 +2271,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const c = await finishRebuildCard(a!, checkout, live);
     // Marked seen even when the card check holds the card (the CEO gets the fix card then): never one per minute.
     await putSetting(FINISH_REBUILD_SEEN, { commit: checkout });
-    await raiseOwnerTodo(db, { companyId, question: c.question, key: `${FINISH_REBUILD_CARD}:${checkout}`, steps: c.steps, check: c.check, ...(c.rollback ? { rollback: c.rollback } : {}), ofDecisionId: "system", commit: checkout, fromCommit: live });
+    await raiseOwnerTodo(db, { companyId, question: c.question, key: `${FINISH_REBUILD_CARD}:${checkout}`, steps: c.steps, check: c.check, ...(c.rollback ? { rollback: c.rollback } : {}), ofDecisionId: "system", commit: checkout, fromCommit: live, repeat: "once" });
     deps.log?.(`self-deploy: the checkout is at ${short(checkout)} but the server runs ${short(live)} and no card covers it; raised "${FINISH_REBUILD_LABEL}"`);
   }
 
@@ -2386,6 +2388,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (!w) return;
     if (w.alertChannel !== "none") {
       await clearOwnerTodo(db, WATCH_ALERT_CHANNEL_CARD, "An outside alert channel is now active for the host watchman. Marked done.");
+      await releaseClearedKey(db, WATCH_ALERT_CHANNEL_CARD);
       return;
     }
     const companyId = await cardCompany();
@@ -2406,6 +2409,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const st = await deployerScriptState();
     if (st.state === "current") {
       await clearOwnerTodo(db, DEPLOYER_SCRIPT_CARD, "The host reports it runs the live deployer script. Marked done.");
+      await releaseClearedKey(db, DEPLOYER_SCRIPT_CARD);
       return;
     }
     if (st.state === "none") return;

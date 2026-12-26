@@ -31,15 +31,15 @@ afterEach(() => {
 describe("noticesToCsv", () => {
   it("writes one row per notice with type, lowered by, push result and the full link, quoting commas", () => {
     const csv = noticesToCsv([
-      mk("a", { requested: "page", level: "flag", demotedBy: "quiet hours", body: "Hello, \"you\"", pushError: "ntfy refused", readAt: "2026-11-21T00:00:00.000Z" }),
+      mk("a", { requested: "page", level: "flag", demotedBy: "quiet hours", remindedCount: 2, body: "Hello, \"you\"", pushError: "ntfy refused", readAt: "2026-11-21T00:00:00.000Z" }),
       mk("b", { level: "ask", requested: "ask", pushedAt: "2026-11-20T10:00:05.000Z" }),
     ]);
     const lines = csv.trim().split("\r\n");
-    expect(lines[0]).toBe("Time,Company,Type,Asked-for type (when lowered),Lowered by,Title,Text,Read at,Pushed to phone at,Push error,Link");
+    expect(lines[0]).toBe("Time,Company,Type,Asked-for type (when lowered),Lowered by,Reminded times,Title,Text,Read at,Pushed to phone at,Push error,Link");
     expect(lines).toHaveLength(3);
-    expect(lines[1]).toContain(",Acme,Flag,Page,quiet hours,Title a,\"Hello, \"\"you\"\"\",2026-11-21T00:00:00.000Z,,ntfy refused,");
+    expect(lines[1]).toContain(",Acme,Flag,Page,quiet hours,2,Title a,\"Hello, \"\"you\"\"\",2026-11-21T00:00:00.000Z,,ntfy refused,");
     expect(lines[1]).toMatch(/,http:\/\/localhost[^,]*#\/tickets\/t1$/);
-    expect(lines[2]).toContain(",Acme,Ask,,,Title b,,,2026-11-20T10:00:05.000Z,,");
+    expect(lines[2]).toContain(",Acme,Ask,,,,Title b,,,2026-11-20T10:00:05.000Z,,");
   });
 });
 
@@ -53,7 +53,7 @@ describe("noticesToCsv seeded rows", () => {
     ]);
     expect(csv.split("\r\n").length).toBeGreaterThanOrEqual(6);
     expect(csv).toContain("\"'=SUM(A1), \"\"x\"\"\nline two\"");
-    expect(csv).toContain(",,Note,,,'=SUM".replace("'=SUM", "\"'=SUM"));
+    expect(csv).toContain(",,Note,,,,\"'=SUM");
     expect(csv.startsWith("Time,Company,Type,")).toBe(true);
   });
 });

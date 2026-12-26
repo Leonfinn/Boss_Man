@@ -1,5 +1,5 @@
 {
-  "id": "f64a3af1-f776-437b-a005-a30ce6ac2b13",
+  "id": "ad14abe2-731f-436d-a027-17ecd00def3f",
   "prevId": "6d86dc2b-b2c8-4164-8488-c872fc0b11ca",
   "version": "7",
   "dialect": "postgresql",
@@ -4116,6 +4116,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "quiet_until": {
+          "name": "quiet_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -7856,12 +7862,6 @@
         "info_ask_card_id": {
           "name": "info_ask_card_id",
           "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "push_handled_at": {
-          "name": "push_handled_at",
-          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
