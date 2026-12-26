@@ -7,7 +7,7 @@
 // NEW_SESSION_ID names the session session/new makes (its row is made at once, with zero tokens, as OpenCode does).
 import readline from "node:readline";
 import path from "node:path";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
@@ -34,6 +34,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") send({ id: msg.id, result: { protocolVersion: 1, authMethods: [], agentCapabilities: { loadSession: true } } });
   else if (msg.method === "session/new") {
+    if (process.env.REFUSE_SESSION_NEW) {
+      send({ id: msg.id, error: { code: -32603, message: "provider sign-in refused" } });
+      return;
+    }
     if (!process.env.NO_STORE) withDb((db) => grow(db, { id: sessionId }));
     send({ id: msg.id, result: { sessionId, configOptions: [] } });
   } else if (msg.method === "session/load") {
@@ -43,6 +47,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   else if (msg.id !== undefined) send({ id: msg.id, result: {} });
 });
 async function prompt(msg) {
+  // PROMPT_STARTED: a file the test waits for to know the prompt is in flight (for a mid-turn kill or memory stop).
+  if (process.env.PROMPT_STARTED) writeFileSync(process.env.PROMPT_STARTED, "");
   const turn = turns.shift() ?? {};
   // waitFor: hold the reply until this file exists (the test sends a message meanwhile), with a deadline.
   const deadline = Date.now() + 20_000;

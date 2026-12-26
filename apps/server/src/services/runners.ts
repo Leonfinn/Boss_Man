@@ -115,6 +115,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     at: Date,
     outcome: string | null,
     usage?: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number },
+    storeCounted?: boolean,
     memory?: { agentPeakBytes: number; childrenPeakBytes: number },
   ) {
     // A run Boss Man stopped on purpose (the run time limit, BOS-846) says why. A real finish keeps the outcome
@@ -125,17 +126,19 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       if (r?.stopReason) outcome = `stopped: ${r.stopReason}`;
     }
     const tokens = usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {};
+    // BOS-4618: per-run OpenCode store-counted mark (true/false); absent on an older runner, leaving the column null.
+    const storeMark = storeCounted !== undefined ? { opencodeStoreCounted: storeCounted } : {};
     const mem = memory ? { peakAgentMemoryBytes: memory.agentPeakBytes, peakChildrenMemoryBytes: memory.childrenPeakBytes } : {};
     // BOS-4404: a run is ended once. The never-started sweep ends a run "lost: never started" and then asks the runner
     // to drop it; the runner's "cancelled" answer arrived later and rewrote the outcome, and fired the end hooks (chat's
     // "asked again" wake among them) a second time. A later end now only adds the tokens and memory it carries.
     const [ended] = await tx
       .update(runs)
-      .set({ endedAt: at, outcome, ...tokens, ...mem })
+      .set({ endedAt: at, outcome, ...tokens, ...storeMark, ...mem })
       .where(and(eq(runs.id, runId), isNull(runs.endedAt)))
       .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome, startedAt: runs.startedAt });
     if (!ended) {
-      if (usage || memory) await tx.update(runs).set({ ...tokens, ...mem }).where(eq(runs.id, runId));
+      if (usage || memory || storeCounted !== undefined) await tx.update(runs).set({ ...tokens, ...storeMark, ...mem }).where(eq(runs.id, runId));
       return undefined;
     }
     // BOS-3701: a refusal for a usage limit marks the account used up until the reset the provider gave (else the next
@@ -413,7 +416,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
           .onConflictDoUpdate({ target: runs.id, set: { acpSessionId: event.acpSessionId, model: event.model, lastEventAt: at } });
         return [];
       case "run.ended":
-        const ended = await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage, event.memory);
+        const ended = await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage, event.storeCounted, event.memory);
         if (!ended) {
           // Already ended here (BOS-4404): its tokens and memory are kept and costed, but its outcome stands and its end hooks
           // (chat's "asked again", the scheduler's next launch) have already run once.
@@ -642,7 +645,15 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     async endRun(runId: string, outcome: string, at: Date = new Date(), how: { interrupted?: boolean } = {}): Promise<boolean> {
       const [run] = await db.select().from(runs).where(and(eq(runs.id, runId), isNull(runs.endedAt)));
       if (!run) return false;
-      const ended = await db.transaction(async (tx) => markEnded(tx, runId, at, outcome));
+      // BOS-4618: an OpenCode run the server ends after its session opened carries no runner mark, and its store was
+      // not read for the turn still open, so mark it not store-counted instead of letting the runner's history file it
+      // under the title-call note. A run that never started made no model call and keeps the history fallback.
+      let storeCounted: boolean | undefined;
+      if (run.agentId && run.acpSessionId) {
+        const [agent] = await db.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, run.agentId));
+        if (agent?.agentKind === "opencode") storeCounted = false;
+      }
+      const ended = await db.transaction(async (tx) => markEnded(tx, runId, at, outcome, undefined, storeCounted));
       // Ended by someone else since the read above (BOS-4404): their end already ran the hooks.
       if (!ended) return false;
       await recordRunChangeAfterEnd(db, runId);

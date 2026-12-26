@@ -1451,7 +1451,7 @@ function CreditHeadline({ credit }: { credit: NonNullable<FundingStatus["credit"
  */
 function OllamaAccount({ s }: { s: FundingStatus }) {
   const a = s.providerAccount;
-  const lowReads = !!s.incompleteSince;
+  const lowReads = !!(s.incompleteSince || s.fallbackLowSince);
   const weekMicros = s.daily.reduce((n, d) => n + d.costMicros, 0);
   const usageLink = (
     <a href="https://ollama.com/settings/usage" target="_blank" rel="noreferrer">
@@ -1678,11 +1678,20 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
       {s.incompleteSince && (
         <span className="muted" style={{ fontSize: 12 }}>
           Some OpenCode 1.x runs {lowRange(s.incompleteSince, s.incompleteUntil)} recorded only the last model call of
-          each run, not every call in it, so this card's tokens and cost for those runs read low and can't be corrected
-          after the fact. A runner built with OpenCode 2.x counts every call, and a runner counting from OpenCode's own
-          store counts every call except the title call (the small call OpenCode makes to name a new session): runs they
-          serve read in full or miss only that title call. This note stays only while some last-call-only runs remain in
-          the week shown.
+          each run, not every call in it, so this card's tokens and cost for those runs read low by more than the one
+          title call and can't be corrected after the fact. A runner built with OpenCode 2.x counts every call, and a
+          runner counting from OpenCode's own store counts every call except the title call (the small call OpenCode
+          makes to name a new session); runs where that store couldn't be read are noted separately. This note stays
+          only while some last-call-only runs remain in the week shown.
+        </span>
+      )}
+      {s.fallbackLowSince && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Some OpenCode 1.x runs {lowRange(s.fallbackLowSince, s.fallbackLowUntil)} read low by more than the one title
+          call: OpenCode's session store couldn't be read, or a reopened session had no starting reading, so they fell
+          back to the last model call for some of their work, or the run was cut off before its last turn was counted.
+          Their tokens and cost read low and can't be corrected after the fact. A runner built with OpenCode 2.x counts
+          every call, title call included; this note stays only while such runs remain in the week shown.
         </span>
       )}
       {s.titleCallLowSince && (
@@ -1690,9 +1699,9 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
           Some OpenCode 1.x runs {lowRange(s.titleCallLowSince, s.titleCallLowUntil)} were counted from OpenCode's own
           session store, which holds every model call of a run except the one small title call OpenCode makes for each
           new session, so their tokens and cost normally read low only by that one small title call per session (that
-          gap can't be corrected after the fact). A run whose store could not be read fell back to the last model call
-          and reads lower still. A runner built with OpenCode 2.x counts every call, title call included; this note
-          stays only while such runs remain in the week shown.
+          gap can't be corrected after the fact). Runs where the store couldn't be read, or a reopened session had no
+          starting reading, are noted separately. A runner built with OpenCode 2.x counts every call, title call
+          included; this note stays only while such runs remain in the week shown.
         </span>
       )}
     </section>
