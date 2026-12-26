@@ -7,7 +7,8 @@
  * the same for every such failure. Here the signature comes from the failed step's own output and nothing else.
  *
  * The failed step: the quick check prints "FAIL  <step>" and then the step's last lines; the full check streams each step's output
- * and then prints "check-all: step <step> took 12s (exit 1, ...)" as its last step line. Within that step, by what it ran:
+ * and then prints "check-all: step <step> took 12s (exit 1, ...)". That is its last step line, except after a typecheck: the other
+ * packages are still typechecked and a SKIP line says so (BOS-4792), and the first failed one counts. Within that step, by what it ran:
  *   - a shell test: its last FAIL line and what followed;
  *   - a web build: the bundler's error block;
  *   - vitest: the failing test (or test file) and the message under it, an unhandled error, or the tests that skipped. Passing tests
@@ -88,6 +89,9 @@ const PNPM = /^\s*(?:ELIFECYCLE\b|ERR_PNPM_|Exit status \d|[>$] )/;
 /** check-all.sh's line for a step that failed, printed after the step's output; and the lines before which that output starts. */
 const FULL_STEP_FAILED = /^check-all: step (\S+) took \d+s \(exit [1-9]\d*\b/;
 const FULL_STEP_EDGE = /^(?:PASS check-all:|check-all: (?:step|budget) )/;
+/** check-all.sh's line when it stops after its typecheck steps, and the last step line of a step that is not one of them. */
+const TYPECHECK_STOP = /^SKIP {2}.*: a typecheck failed$/;
+const OTHER_STEP = /^check-all: step (?!typecheck:)/;
 
 type Step = { name: string | null; full: boolean; lines: string[] };
 
@@ -97,10 +101,16 @@ function failedStep(log: string): Step {
   // A cut log starts with a summary the runner put there, then part of a line.
   if (/^\[Earlier in the log: /.test(lines[0] ?? "")) lines = lines.slice(2);
 
-  // The full check stops at the failed step, so only its own closing lines may follow: a check log printed inside a test's output
-  // has more after it.
-  const failed = findLast(lines, FULL_STEP_FAILED);
-  if (failed >= 0 && lines.slice(failed + 1).every((l) => !l.trim() || l.startsWith("check-all:"))) {
+  // The full check stops at the failed step, or after its typechecks with a SKIP line, so only its own closing lines may follow: a
+  // check log printed inside a test's output has more after it.
+  const closes = (at: number) => at >= 0 && lines.slice(at + 1).every((l) => !l.trim() || l.startsWith("check-all:"));
+  const stop = findLast(lines, TYPECHECK_STOP);
+  let failed = findLast(lines, FULL_STEP_FAILED);
+  if (closes(stop)) {
+    const from = findLast(lines.slice(0, stop), OTHER_STEP);
+    failed = lines.findIndex((l, i) => i > from && i < stop && FULL_STEP_FAILED.test(l));
+  } else if (!closes(failed)) failed = -1;
+  if (failed >= 0) {
     const before = lines.slice(0, failed);
     return { name: FULL_STEP_FAILED.exec(lines[failed]!)![1]!, full: true, lines: before.slice(findLast(before, FULL_STEP_EDGE) + 1) };
   }

@@ -76,7 +76,8 @@ describe("the owner's card", () => {
       const steps = (card!.context as { steps: string[] }).steps.join("\n");
       expect(steps).toContain("Settings → Secrets");
       // Switching GitHub CI off is the other way out; it sits in the question, not in the steps that send the owner to GitHub.
-      expect(card!.question).toContain('turn off "Wait for GitHub CI" in Settings → Server and runner → Limits and checks');
+      expect(card!.question).toContain('set "GitHub CI" to "Only before review of CI and image changes", "Before a release only" or "Off"');
+      expect(card!.question).not.toContain("Wait for GitHub CI");
       expect(JSON.stringify(card)).not.toMatch(/ghp_|github_pat_/);
     });
   });
