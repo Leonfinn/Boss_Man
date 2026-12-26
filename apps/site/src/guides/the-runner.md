@@ -59,6 +59,8 @@ Plan on 16 GB of memory for one company with the default settings, or 8 GB with 
 
 The setup wizard's runner step, and **Settings → Server and runner → Limits and checks**, show a memory line such as "This machine can run 8 agents at once, or 3 agents plus 1 check." If it suggests lowering **Agents at once**, do that, so agents and checks do not run out of memory.
 
+To see how much memory a run used, open **Activity → Runs**, or the run's own page. If the runner runs out of memory and an agent is stopped, the run says so. Boss Man starts its task again by itself, at most twice an hour for each task. If it keeps happening, lower **Agents at once**.
+
 ## Related
 
 - [How updates work](/guides/how-updates-work): what happens to the runner during an update.

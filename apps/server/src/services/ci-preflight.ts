@@ -45,6 +45,54 @@ export const PREFLIGHT_WAITING_KIND = "ci_preflight_waiting";
 /** BOS-2284: the quick check on this sha did not pass, so GitHub's run was never started (kept so the skip is recorded once). */
 export const PREFLIGHT_SKIPPED_KIND = "ci_preflight_skipped";
 
+/**
+ * BOS-4231: GitHub's run could not start for a reason no branch caused (the git host refused the push or was unreachable, or a
+ * merge-check fix is open). Detail: "<agent>|<wf mark or empty>|<push or fix>|<words>". Not a result: the ticket stays held
+ * as "Being checked" with its quick-check pass, and the run is started again by itself (retryDeferred).
+ */
+export const PREFLIGHT_DEFERRED_KIND = "ci_preflight_deferred";
+/** BOS-4231: a lasting refusal was escalated to the CEO (once per refusal episode). Detail: the host's words. */
+export const PREFLIGHT_ESCALATED_KIND = "ci_preflight_escalated";
+/** BOS-4231: a run got through after an escalation, ending that refusal episode. */
+const PREFLIGHT_RECOVERED_KIND = "ci_preflight_recovered";
+/** How long after a refused push the run is tried again. A merge-check fix needs no wait: it is looked at on every sweep. */
+export const DEFER_RETRY_MS = 30 * 60_000;
+/** BOS-4231: a refusal still holding this long wakes the CEO once, with the git host's own words. */
+export const DEFER_ESCALATE_MS = 2 * 60 * 60_000;
+/**
+ * BOS-4231: what a git host says when it refuses the account or can't be reached (a suspended account, 401/403, a dead host).
+ * Matched only on the git push's own failure (see hostRefusedPush): a secrets-scan block or a runner-local error is never a host
+ * refusal. Bare status numbers and "permission denied" are not matched: a path like auth.ts:403 or a local EACCES must not look
+ * like a refused push.
+ */
+const HOST_REFUSED = /suspend|unauthori[sz]ed|forbidden|authentication failed|access denied|bad credentials|could not read from remote|could not resolve host|unable to access|failed to connect to|operation timed out|network is unreachable|temporary failure in name resolution|empty reply from server|ssh: connect to host|couldn't connect to server|connection (?:refused|reset|timed out)|econn(?:refused|reset)|enotfound|service unavailable|bad gateway|(?:returned error|http error|http status|status code):? (?:401|403|502|503|504)\b|http (?:401|403|502|503|504)\b/i;
+/**
+ * BOS-4231: a refusal the git host sends about the branch's own content (a too-large file, a secret-scanning block, a
+ * repository rule). It can name a path like docs/suspend-demo.mp4 or auth.ts:403, so it is checked before HOST_REFUSED:
+ * such a refusal goes back to the author, not held as the host's fault. A large-file warning is included because git may
+ * report an oversized push only as "the remote end hung up unexpectedly" or "early EOF".
+ */
+const BRANCH_REFUSED = /pre-receive hook declined|push declined due to repository rule violations|\bGH0\d{2}\b|exceeds GitHub's file size limit|File .+? is \d+(?:\.\d+)? (?:KB|MB|GB)\b/i;
+/** The runner's error for a git push that git itself refused: "Couldn't push the merge commit to <branch> for the git host's CI: <stderr>". */
+const RUNNER_PUSH_FAILURE = /^Couldn't push (?:the merge commit to \S+ for the git host's CI|the renumbered branch|[^:]+): /;
+/** The runner's error for a fetch from the git host: "git fetch failed (exit 128): <stderr>". */
+const RUNNER_FETCH_FAILURE = /^git fetch failed \(exit \d+\): /;
+/** The runner stopped a fetch that timed out: the host could not be reached. */
+const RUNNER_FETCH_TIMEOUT = /^git fetch timed out after \d+ s and was stopped$/i;
+/** Node's own exec error shape for a git fetch or push (untimed path): "Command failed: git fetch ...". */
+const NODE_GIT_FAILURE = /^Command failed: git (?:fetch|push)\b/i;
+/** An error the runner raised itself (a secrets-scan block, a conflicts answer, a local failure): never a host refusal. */
+const NOT_A_PUSH_ERROR = /^(?:Not pushed to GitHub|The runner answered|GitHub's CI run could not be started|The commit to publish)/i;
+/** A git client's own stderr line, without the runner's wrapper: remote:/fatal:/ssh:/HTTP 401/returned error/connection errors. */
+const GIT_STDERR_LINE = /^(?:remote:|fatal:|error:|ssh:|warning:|The requested URL|Could not resolve host|Connection (?:refused|reset|timed out)|HTTP (?:401|403|502|503|504)\b)/i;
+export const hostRefusedPush = (message: string) => {
+  if (NOT_A_PUSH_ERROR.test(message)) return false;
+  if (BRANCH_REFUSED.test(message)) return false;
+  if (RUNNER_FETCH_TIMEOUT.test(message)) return true;
+  if (!RUNNER_PUSH_FAILURE.test(message) && !RUNNER_FETCH_FAILURE.test(message) && !NODE_GIT_FAILURE.test(message) && !GIT_STDERR_LINE.test(message)) return false;
+  return HOST_REFUSED.test(message);
+};
+
 /** What the service needs from the project's host and runner; null: GitHub CI can't be used here, so nothing is asked or refused. */
 export type PreflightContext = {
   target: CiTarget;
@@ -77,6 +125,17 @@ export type PreflightDeps = {
    * merge's own push to the same bossman-ci branch would cancel this run). Without it the release sweep does it a little later.
    */
   releaseHolds?: (ticketId: string) => PromiseLike<unknown> | unknown;
+  /**
+   * BOS-4231: the open merge-check fixes ("BOS-n") this ticket waits on. While there are any, GitHub's run is not started (it
+   * pushes through the account the broken gate uses) and the ticket stays held; the run starts by itself once they are live.
+   * Without it nothing is held back.
+   */
+  fixes?: (ticketId: string) => Promise<string[]>;
+  /**
+   * BOS-4231: tells the ticket's company CEO once that a refused push has held a ticket past DEFER_ESCALATE_MS. Returns false
+   * (or throws) when nobody could be told, so the next sweep tries again; without it nothing is escalated.
+   */
+  wakeCeo?: (t: { id: string; companyId: string; title: string }, note: string) => PromiseLike<boolean> | boolean;
 };
 
 /**
@@ -90,7 +149,59 @@ export function homeCompanyOnly<T>(db: Db, context: (t: { id: string; companyId:
 }
 
 /** BOS-2880: where GitHub's CI before review stands for a commit, as the "Being checked" hold reads it. */
-export type PreflightHoldState = { state: "none" | "passed" | "waiting" } | { state: "failed"; detail: string };
+export type PreflightHoldState = { state: "none" | "passed" | "waiting" } | { state: "failed"; detail: string } | { state: "deferred"; detail: string };
+
+/** BOS-4231: a current deferral, for the screens that describe a held ticket ("waits on BOS-n" or the git host refused/unreachable). */
+export type PreflightDeferred = { why: "push" | "fix"; fixes: string[] };
+
+/** A deferred row's detail ("<agent>|<mark>|<why>|<since ms>|<words>"; the words may hold "|"). Older rows lack the since. */
+const parseDeferred = (detail: string) => {
+  const [agentId = "", mark = "", why = "", fourth = "", ...rest] = detail.split("|");
+  const timed = /^\d+$/.test(fourth);
+  return {
+    agentId,
+    needsMain: mark === WORKFLOW_MARK,
+    why: why === "fix" ? ("fix" as const) : ("push" as const),
+    since: timed ? Number(fourth) : null,
+    words: (timed ? rest : [fourth, ...rest]).join("|"),
+  };
+};
+
+/**
+ * BOS-4231: the current CI deferral of each ticket, for the Board, the ticket page and the watchdog. A deferral is current
+ * when no newer start, result, wait or not-applicable row exists (a retry is then running or the hold ended), and no newer
+ * pre-review check job or GitHub CI row exists for a different commit (a newer commit is then what is being checked).
+ */
+export async function activeDeferredFor(db: Db, ticketIds: string[]): Promise<Map<string, PreflightDeferred>> {
+  const out = new Map<string, PreflightDeferred>(); // not state: a local rebuilt from the database on every call
+  if (!ticketIds.length) return out;
+  const rows = await db
+    .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, detail: checkResults.detail, at: checkResults.at })
+    .from(checkResults)
+    .where(and(inArray(checkResults.ticketId, ticketIds), eq(checkResults.kind, PREFLIGHT_DEFERRED_KIND)))
+    .orderBy(desc(checkResults.at));
+  const newest = new Map<string, { sha: string | null; detail: string | null; at: Date }>(); // not state: a local of this call
+  for (const r of rows) if (!newest.has(r.ticketId)) newest.set(r.ticketId, r);
+  if (!newest.size) return out;
+  const ids = [...newest.keys()];
+  const others = await db
+    .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, at: checkResults.at })
+    .from(checkResults)
+    .where(and(inArray(checkResults.ticketId, ids), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_WAITING_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND])));
+  const jobs = await db
+    .select({ ticketId: checkJobs.ticketId, commit: checkJobs.commit, queuedAt: checkJobs.queuedAt, endedAt: checkJobs.endedAt })
+    .from(checkJobs)
+    .where(and(inArray(checkJobs.ticketId, ids), eq(checkJobs.kind, "pre_review")));
+  for (const [ticketId, r] of newest) {
+    if (!r.sha || !r.detail) continue;
+    if (others.some((o) => o.ticketId === ticketId && o.sha && o.at > r.at)) continue;
+    if (jobs.some((j) => j.ticketId === ticketId && j.commit !== r.sha && (j.queuedAt > r.at || (j.endedAt !== null && j.endedAt > r.at)))) continue;
+    const d = parseDeferred(r.detail);
+    const fixes = d.why === "fix" ? (/^Waits on (.*?)(?:, which fixes the merge check|$)/.exec(d.words)?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean) : [];
+    out.set(ticketId, { why: d.why, fixes });
+  }
+  return out;
+}
 
 const short = (s: string) => s.slice(0, 8);
 
@@ -190,9 +301,65 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
     return { tests: [...tests].sort(), counted };
   }
 
+  const fixHoldText = (fixes: string[]) => `Waits on ${fixes.join(", ")}, which fixes the merge check: GitHub's CI before review is not started while it is open. Your quick-check pass stands, and the run starts by itself once that ticket is merged and live; nothing to do.`;
+  const deferredPushWords = (message: string) => `GitHub refused Boss Man's git account or could not be reached (${message.slice(0, 300)}). That is the account or the host, not your code. Your quick-check pass stands.`;
+  const deferredPushText = (message: string) =>
+    `${deferredPushWords(message)} Boss Man tries GitHub's CI again by itself every ${Math.round(DEFER_RETRY_MS / 60_000)} minutes; nothing to do.`;
+  const deferredPushUnheldText = (message: string) =>
+    `${deferredPushWords(message)} When you move the ticket to review, it waits there as "Being checked" and Boss Man tries GitHub's CI again by itself every ${Math.round(DEFER_RETRY_MS / 60_000)} minutes.`;
+
+  const deferredWords = (detail: string | null) => parseDeferred(detail ?? "").words || "see the ticket";
+
+  /** Masks numbers and hex ids so a changing time ("after 107 ms") or request id adds no ticket line (BOS-4231). */
+  const maskWords = (s: string) =>
+    s
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "#")
+      .replace(/\b(?=[0-9a-f]*\d)[0-9a-f]{6,}\b/gi, "#")
+      .replace(/\d+/g, "#");
+
+  /**
+   * BOS-4231: keeps "GitHub's run is held, not failed" for a commit: a row the hold reads as waiting, and one line on the ticket.
+   * One row per refusal episode: a retry refused again refreshes its time, so a ticket held for days gets no row or line per
+   * try. The first time of the episode (`since`) is carried across every push refusal on this head, whatever the host's words
+   * (git's "failed to connect ... after 107 ms" changes on every try), until a result or not-applicable mark comes in between;
+   * so a lasting refusal is escalated once at two hours. Only words that differ after masking numbers/ids add a ticket line.
+   * Returns whether the ticket line's words were new.
+   */
+  async function defer(t: { id: string; companyId: string }, head: string, agentId: string, needsMain: boolean, why: "push" | "fix", text: string): Promise<boolean> {
+    const prev = await latest(t.id, PREFLIGHT_DEFERRED_KIND, head);
+    const prevD = prev?.detail ? parseDeferred(prev.detail) : null;
+    const words = text.slice(0, 800);
+    // A result or not-applicable mark recorded after the previous deferral ends that episode; a retry's "started" row does not.
+    let ended = false;
+    if (prev) {
+      for (const k of [PREFLIGHT_KIND, PREFLIGHT_NA_KIND]) {
+        const x = await latest(t.id, k, head);
+        if (x && x.at > prev.at) ended = true;
+      }
+    }
+    const sameKind = !!prev && !!prevD && prevD.agentId === agentId && prevD.needsMain === needsMain && prevD.why === why;
+    // Push refusals share one episode whatever the words or agent/mark on the same head; a fix hold only while its text stands.
+    const continues = !!prev && !!prevD && !ended && (why === "fix" ? sameKind : prevD.why === "push");
+    const since = continues ? (prevD!.since ?? prev!.at.getTime()) : Date.now();
+    const sameWords = sameKind && (why === "push" ? maskWords(prevD!.words) === maskWords(words) : prevD!.words === words);
+    const detail = `${agentId}|${needsMain ? WORKFLOW_MARK : ""}|${why}|${since}|${words}`.slice(0, 1100);
+    if (continues && prev) {
+      await db.update(checkResults).set({ at: new Date(), detail }).where(eq(checkResults.id, prev.id));
+      if (sameWords) return false;
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review for commit ${short(head)} is held, not failed: ${text.slice(0, 600)}` }).catch(() => undefined);
+      return true;
+    }
+    await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: PREFLIGHT_DEFERRED_KIND, passed: false, detail });
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review for commit ${short(head)} is held, not failed: ${text.slice(0, 600)}` }).catch(() => undefined);
+    return true;
+  }
+
   /** Returns "superseded" when a newer push replaced this run: nothing was kept, and the branch now belongs to that push. */
   async function run(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain = false): Promise<"superseded" | void> {
     let passed = false;
+    let pushed = false;
+    let deferred = false;
+    let deferredMessage = "";
     let text: string;
     // BOS-4255: the second account's token was refused as suspended while the run went (or the pause was already on): the run is
     // skipped, not failed, so the ticket goes on to review. Kept as a not-applicable row, which the hold reads as passed.
@@ -206,7 +373,20 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       } else {
         let pushedBranch = "";
         const outcome = await publishAndWait(
-          { hosts: deps.hosts, target: ctx.target, timing, publish: (commit) => (needsMain ? ctx.publish(commit, true) : ctx.publish(commit)), announce: async (branch) => { pushedBranch = branch; await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `Pushed your branch merged with main (${short(prep.commit)}) to ${branch} for GitHub's CI jobs. Nothing to do; you are woken with the result.` }); } },
+          {
+            hosts: deps.hosts,
+            target: ctx.target,
+            timing,
+            publish: async (commit) => {
+              const res = needsMain ? await ctx.publish(commit, true) : await ctx.publish(commit);
+              if (res.status === "published" && res.hasWorkflows === true) pushed = true;
+              return res;
+            },
+            announce: async (branch) => {
+              pushedBranch = branch;
+              await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `Pushed your branch merged with main (${short(prep.commit)}) to ${branch} for GitHub's CI jobs. Nothing to do; you are woken with the result.` });
+            },
+          },
           prep,
           { stopped: false },
         );
@@ -224,25 +404,59 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
           skipped = skippedText(outcome.said);
           deps.log?.(`GitHub CI pre-check: run for ticket ${short(t.id)} (${short(head)}) skipped, the second account's token is paused`);
         }
-        // BOS-2438: the early run held main's workflow files, so tests that read them can't judge the branch's workflow edit.
-        const set = needsMain && outcome.kind === "failed" && pushedBranch ? await setAside(ctx, outcome.status.failed, pushedBranch) : null;
-        if (skipped) {
+        // BOS-4231: the host refused Boss Man's git account or could not be reached: no branch caused it, so it is no result.
+        if (outcome.kind === "refused" || outcome.kind === "error") {
+          deferred = true;
+          deferredMessage = outcome.message;
+          text = deferredPushText(outcome.message);
+        } else if (skipped) {
           passed = true;
           text = skipped;
-        } else if (set && !set.counted) {
-          passed = true;
-          text = `${asideNote(set.tests)} Nothing else failed, so GitHub's CI jobs count as passed on your branch merged with main (${short(prep.commit)}). The merge gate runs your own workflow files after the reviews, and those tests must pass there.`;
         } else {
-          const w = await words(ctx, outcome, short(prep.commit));
-          passed = w.passed;
-          text = set?.tests.length ? `${asideNote(set.tests)} The other failures below still count.\n${w.text}` : w.text;
+          // BOS-2438: the early run held main's workflow files, so tests that read them can't judge the branch's workflow edit.
+          const set = needsMain && outcome.kind === "failed" && pushedBranch ? await setAside(ctx, outcome.status.failed, pushedBranch) : null;
+          if (set && !set.counted) {
+            passed = true;
+            text = `${asideNote(set.tests)} Nothing else failed, so GitHub's CI jobs count as passed on your branch merged with main (${short(prep.commit)}). The merge gate runs your own workflow files after the reviews, and those tests must pass there.`;
+          } else {
+            const w = await words(ctx, outcome, short(prep.commit));
+            passed = w.passed;
+            text = set?.tests.length ? `${asideNote(set.tests)} The other failures below still count.\n${w.text}` : w.text;
+          }
         }
       }
     } catch (err) {
-      text = err instanceof CiPublishError ? err.message : `GitHub's CI run could not be started: ${(err as Error).message}`;
+      // BOS-4231: a refused push (a suspended account, 401/403) or an unreachable host is no failure of the branch. Only the git
+      // push's own error counts (see hostRefusedPush): a secrets-scan block, a runner-local error or CiPublishError is still sent back.
+      if (!(err instanceof CiPublishError) && hostRefusedPush((err as Error).message ?? "")) {
+        deferred = true;
+        deferredMessage = (err as Error).message;
+        text = deferredPushText(deferredMessage);
+      } else {
+        text = err instanceof CiPublishError ? err.message : `GitHub's CI run could not be started: ${(err as Error).message}`;
+      }
+    }
+    if (deferred) {
+      const fresh = await defer(t, head, agentId, needsMain, "push", text);
+      // A ticket held as "Being checked" stays held (check-hold reads the deferral as "waiting"). One not held (a mid-work
+      // request_check) is told once, so it doesn't wait for a wake that would never come.
+      const held = await Promise.resolve(deps.settleHold?.(t.id)).catch(() => "none" as const);
+      if (held === "waiting" || !fresh) return;
+      // A ticket not held yet (a mid-work request_check) is not swept by retryDeferred until it is in review: say when the run comes.
+      const wakeText = deferredMessage ? deferredPushUnheldText(deferredMessage) : text;
+      await Promise.resolve(deps.wake?.(agentId, { ticketId: t.id, reason: "check_result", note: `GitHub CI before review (commit ${short(head)}): not started.\n${wakeText}`, priority: 2 })).catch(() => undefined);
+      return;
     }
     await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: skipped ? PREFLIGHT_NA_KIND : PREFLIGHT_KIND, passed, detail: text.slice(0, skipped ? 500 : 1000) });
     await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: ${skipped ? "skipped" : passed ? "passed" : "failed"} for commit ${short(head)}. ${text.slice(0, 600)}` }).catch(() => undefined);
+    // BOS-4231: a run whose push got through ends an earlier escalation's refusal episode; say on the ticket once that GitHub is
+    // working again. A merge conflict, a secrets-scan block or a runner error never reached GitHub, so it is not recovery.
+    const escalated = await latest(t.id, PREFLIGHT_ESCALATED_KIND);
+    const recovered = await latest(t.id, PREFLIGHT_RECOVERED_KIND);
+    if (pushed && escalated && (!recovered || recovered.at < escalated.at)) {
+      await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: PREFLIGHT_RECOVERED_KIND, passed: true, detail: `GitHub CI before review worked again for commit ${short(head)}` });
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review worked again for commit ${short(head)}: the refusal the CEO was told about is over.` }).catch(() => undefined);
+    }
     // BOS-2880: a ticket held as "Being checked" is settled by its hold (a pass opens the reviews with no agent run; a failure
     // sends it back to In progress and wakes the agent once, with this text). Only a ticket not held wakes its agent here.
     const settled = await Promise.resolve(deps.settleHold?.(t.id)).catch(() => "none" as const);
@@ -277,6 +491,20 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       });
     running.set(t.id, { head, done });
     return true;
+  }
+
+  /**
+   * BOS-4231: launch, unless a merge-check fix is open: GitHub's run would push through the account the broken gate uses, and
+   * what it found would say nothing about the branch. Held then ("deferred", with its row and the fixes named), and started by
+   * retryDeferred once they are live. "unavailable": the runner can't push main's workflows (as launch's false).
+   */
+  async function launchOrDefer(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain: boolean): Promise<"started" | "deferred" | "unavailable"> {
+    const fixes = await Promise.resolve(deps.fixes?.(t.id)).catch(() => undefined);
+    if (fixes?.length) {
+      await defer(t, head, agentId, needsMain, "fix", fixHoldText(fixes));
+      return "deferred";
+    }
+    return launch(t, agentId, head, ctx, needsMain) ? "started" : "unavailable";
   }
 
   /**
@@ -325,7 +553,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       if (running.get(ticketId)?.head === w.sha) return "none";
       const ctx = await deps.context(t).catch(() => null);
       if (!ctx) return "waiting"; // no runner yet: the recovery sweep tries again
-      if (!launch(t, agentId, w.sha, ctx, needsMain)) return "waiting"; // runner without main's workflows: the recovery sweep tries again
+      const how = await launchOrDefer(t, agentId, w.sha, ctx, needsMain);
+      if (how !== "started") return "waiting"; // runner without main's workflows (the recovery sweep tries again), or held for a merge-check fix (retryDeferred starts it)
       await record(db, { companyId: t.companyId, ticketId, kind: PREFLIGHT_ACTIVITY, summary: `${wasSkipped ? "A later check" : "The quick check"} passed on ${short(w.sha)}, so GitHub's CI jobs were started for it.` }).catch(() => undefined);
       return "started";
     }
@@ -335,6 +564,26 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
     await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: w.sha, kind: PREFLIGHT_SKIPPED_KIND, passed: false, detail: `quick check ${last.state}` });
     await record(db, { companyId: t.companyId, ticketId, kind: PREFLIGHT_ACTIVITY, summary: `GitHub's CI jobs before review were NOT started for ${short(w.sha)}: the quick check on that commit ${last.state === "failed" ? "failed" : `did not pass (${last.state})`}. Fix it and commit, or if it only ran out of time, ask again with request_check: GitHub's run starts once a check passes on the commit.` }).catch(() => undefined);
     return "skipped";
+  }
+
+  /**
+   * BOS-4231: a refused push still holding a ticket in review after DEFER_ESCALATE_MS wakes the company CEO once for this
+   * refusal episode, with the git host's own words, and says on the ticket who was told. A run that gets through ends the
+   * episode (run() notes it). Returns true when the CEO was told now.
+   */
+  async function escalateDeferred(t: { id: string; companyId: string; title: string }, r: { sha: string | null; at: Date }, d: ReturnType<typeof parseDeferred>, now: Date): Promise<boolean> {
+    if (!deps.wakeCeo || !r.sha || d.why !== "push") return false;
+    const since = d.since ?? r.at.getTime();
+    if (now.getTime() - since < DEFER_ESCALATE_MS) return false;
+    const done = await latest(t.id, PREFLIGHT_ESCALATED_KIND, r.sha);
+    if (done && done.at.getTime() >= since) return false;
+    const hours = Math.round(DEFER_ESCALATE_MS / 3_600_000);
+    const note = `GitHub CI before review for "${t.title}" has been held for over ${hours} hours: ${d.words} The git account or host needs fixing (an account suspended, a token without permission, or a host unreachable); GitHub's own words are above. The ticket stays in review and Boss Man keeps trying GitHub's CI every ${Math.round(DEFER_RETRY_MS / 60_000)} minutes.`;
+    const told = await Promise.resolve(deps.wakeCeo(t, note)).catch(() => false);
+    if (told === false) return false;
+    await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: r.sha, kind: PREFLIGHT_ESCALATED_KIND, passed: false, detail: d.words.slice(0, 1000), at: now });
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `The CEO was told after ${hours} hours held: ${d.words.slice(0, 200)} The ticket stays in review and the run is tried again by itself.` }).catch(() => undefined);
+    return true;
   }
 
   return {
@@ -353,6 +602,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       const started = await latest(ticketId, PREFLIGHT_STARTED_KIND, head);
       // A result older than the newest start belongs to an earlier attempt on this commit: the new run is still going.
       if (r && (!started || r.at >= started.at)) return r.passed ? { state: "passed" } : { state: "failed", detail: r.detail ?? "see the ticket" };
+      // BOS-4231: held for a reason no branch caused (a refused push, an open merge-check fix): the newest word on this commit.
+      const dfr = await latest(ticketId, PREFLIGHT_DEFERRED_KIND, head);
+      if (dfr && (!started || dfr.at >= started.at) && (!r || dfr.at > r.at)) return { state: "deferred", detail: deferredWords(dfr.detail) };
       if (running.get(ticketId)?.head === head || started) return { state: "waiting" };
       const w = await latest(ticketId, PREFLIGHT_WAITING_KIND, head);
       if (!w) return { state: "none" };
@@ -386,7 +638,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, kind: checkResults.kind, at: checkResults.at, companyId: checkResults.companyId, state: tickets.systemState })
         .from(checkResults)
         .innerJoin(tickets, eq(tickets.id, checkResults.ticketId))
-        .where(and(eq(tickets.projectId, projectId), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_WAITING_KIND])))
+        .where(and(eq(tickets.projectId, projectId), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_WAITING_KIND, PREFLIGHT_DEFERRED_KIND])))
         .orderBy(desc(checkResults.at))
         .limit(500);
       const released: string[] = [];
@@ -415,6 +667,47 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
     },
 
     /**
+     * BOS-4231: starts again the runs held for a reason no branch caused, for tickets still held as "Being checked" in review. A
+     * run held for an open merge-check fix starts as soon as that fix is merged and live; one held for a refused push is tried
+     * again DEFER_RETRY_MS after its last refusal. Safe to call any number of times (the sweep does, every minute or so): a run
+     * already going, a result kept since, or a newer start is left alone.
+     */
+    async retryDeferred(now: Date = new Date()): Promise<{ started: number }> {
+      const rows = await db.select().from(checkResults).where(eq(checkResults.kind, PREFLIGHT_DEFERRED_KIND)).orderBy(desc(checkResults.at)).limit(200);
+      const seen = new Set<string>();
+      let started = 0;
+      for (const r of rows) {
+        if (seen.has(r.ticketId) || !r.sha || !r.detail) continue;
+        seen.add(r.ticketId); // only the newest deferral per ticket matters
+        const d = parseDeferred(r.detail);
+        // Something newer for this commit (a start, a result, a not-applicable mark) answers the deferral already.
+        let answered = false;
+        for (const k of [PREFLIGHT_STARTED_KIND, PREFLIGHT_KIND, PREFLIGHT_NA_KIND]) {
+          const x = await latest(r.ticketId, k, r.sha);
+          if (x && x.at > r.at) answered = true;
+        }
+        if (answered) continue;
+        const [t] = await db.select().from(tickets).where(eq(tickets.id, r.ticketId));
+        if (!t || t.systemState !== "review" || !t.checkHoldAt) continue;
+        // BOS-4231: a refusal that lasts past the ceiling wakes the CEO once, with the host's own words (even before a retry is due).
+        await escalateDeferred(t, r, d, now).catch((err) => deps.log?.(`GitHub CI pre-check escalation: ticket ${short(t.id)}: ${err instanceof Error ? err.message : String(err)}`));
+        if (running.has(r.ticketId)) continue;
+        if (d.why === "push" && now.getTime() - r.at.getTime() < DEFER_RETRY_MS) continue;
+        // BOS-2284: retry only for the commit whose newest quick check passed; a newer commit still being checked is not run.
+        // BOS-4231: endedAt breaks a queue-time tie (a check run again after main's fault keeps the failed one's queue time, BOS-3567).
+        const [lastJob] = await db.select({ state: checkJobs.state, commit: checkJobs.commit }).from(checkJobs).where(and(eq(checkJobs.ticketId, r.ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt), desc(checkJobs.endedAt)).limit(1);
+        if (!lastJob || lastJob.state !== "passed" || lastJob.commit !== r.sha) continue;
+        const ctx = await deps.context(t).catch(() => null);
+        if (!ctx) continue;
+        const how = await launchOrDefer(t, d.agentId, r.sha, ctx, d.needsMain).catch((err) => (deps.log?.(`GitHub CI pre-check retry: ticket ${short(t.id)}: ${err instanceof Error ? err.message : String(err)}`), "unavailable" as const));
+        if (how !== "started") continue;
+        started++;
+        await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `${d.why === "fix" ? "The merge-check fix is live" : "Trying GitHub's CI again"}, so GitHub's CI jobs were started for ${short(r.sha)}.` }).catch(() => undefined);
+      }
+      return { started };
+    },
+
+    /**
      * After a server restart: a run that started (row) but has no result (row) lost its in-memory run, and the author was told
      * to wait for a wake that would never come. Start those again. Safe to call twice: a run in memory is skipped.
      */
@@ -429,6 +722,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         seen.add(s.ticketId); // only the newest start per ticket matters
         if (running.has(s.ticketId)) continue;
         if (await latest(s.ticketId, PREFLIGHT_KIND, s.sha)) continue;
+        // BOS-4231: a run held after this start is not lost; retryDeferred owns it.
+        const held = await latest(s.ticketId, PREFLIGHT_DEFERRED_KIND, s.sha);
+        if (held && held.at >= s.at) continue;
         // BOS-4243: released by a change of the project's GitHub CI setting (releaseProject): no run is coming back.
         const released = await latest(s.ticketId, PREFLIGHT_NA_KIND, s.sha);
         if (released && released.at >= s.at) continue;
@@ -444,12 +740,13 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
           continue;
         }
         const [startedBy = s.detail, mark = ""] = s.detail.split("|");
-        if (!launch(t, startedBy, s.sha, ctx, mark === WORKFLOW_MARK)) {
+        const how = await launchOrDefer(t, startedBy, s.sha, ctx, mark === WORKFLOW_MARK);
+        if (how === "unavailable") {
           skipped++;
           skippedIds.push(t.id);
           continue;
         }
-        n++;
+        if (how === "started") n++;
       }
       // BOS-2284: runs that waited for a quick check whose end this process never saw (a restart in between).
       const waiting = await db.select({ ticketId: checkResults.ticketId }).from(checkResults).where(eq(checkResults.kind, PREFLIGHT_WAITING_KIND)).orderBy(desc(checkResults.at)).limit(200);
@@ -531,7 +828,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         if (!w || (skipped && skipped.at >= w.at)) await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: d.head, kind: PREFLIGHT_WAITING_KIND, passed: false, detail: touchesWorkflows(paths) ? `${agentId}|${tree ?? ""}|${WORKFLOW_MARK}` : tree ? `${agentId}|${tree}` : agentId });
         return "This branch changes CI or image files, so GitHub's own CI jobs run on it too, but only after your quick check passes on this exact commit (a red GitHub run on unfinished work only sends the owner a failure notice). If the quick check fails, GitHub's run is skipped and the ticket says so. If your code is finished, move the ticket to review now: it waits there as \"Being checked\" and the reviews open when both pass. You are woken only if one fails; do not poll. If GitHub's jobs truly don't apply, ask again with ciNotApplicable and a reason.";
       }
-      launch(t, agentId, d.head, ctx, touchesWorkflows(paths));
+      const how = await launchOrDefer(t, agentId, d.head, ctx, touchesWorkflows(paths));
+      if (how === "deferred") return `This branch changes CI or image files, so GitHub's own CI jobs run on it too, but they are held while a ticket that fixes the merge check is open. Your quick-check pass is kept. If your code is finished, move the ticket to review now: it waits there as "Being checked" and GitHub's run starts by itself once the hold clears. Do not poll.`;
       return `This branch changes CI or image files, so GitHub's own CI jobs run on it merged with main as well${touchesWorkflows(paths) ? " (with main's workflow files, not yours: your workflow edit is first run by the merge gate after the reviews)" : ""} (this can take a while). If your code is finished, move the ticket to review now: it waits there as "Being checked" and the reviews open when they pass. You are woken only if they fail; do not poll. If they truly don't apply, ask again with ciNotApplicable and a reason.`;
     },
 
@@ -555,6 +853,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       if (r?.passed) return null;
       if (running.get(t.id)?.head !== d.head && (await pausedNow(ctx))) return null; // BOS-4255: skipped for a pause, never a reason to refuse
       if (running.get(t.id)?.head === d.head) return "GitHub's CI jobs are still running on this branch. Wait for the result (you are woken), then move it to review.";
+      const dfr = await latest(t.id, PREFLIGHT_DEFERRED_KIND, d.head);
+      if (dfr && (!r || dfr.at > r.at)) return `GitHub's CI jobs are held, not failed: ${deferredWords(dfr.detail)} Hand the ticket in from In progress (move it to review) and it waits as "Being checked" until they have run.`;
       const w = await latest(t.id, PREFLIGHT_WAITING_KIND, d.head);
       if (w && !r) {
         const skipped = await latest(t.id, PREFLIGHT_SKIPPED_KIND, d.head);
