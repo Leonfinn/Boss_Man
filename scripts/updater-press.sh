@@ -11,6 +11,9 @@
 #                    throwaway registry, because an updater only replaces one that came by digest) or a full name@sha256:...
 #   --soak           seconds the new version is watched before the old one is stopped (default 900, as installed)
 #   --wait           seconds to wait for the whole update on top of that (default 1800)
+#   --by-hand        update the way the guide tells the owner of an install whose button cannot work: install the older release exactly
+#                    as published, then put the new install file and images.env in its place, remove the old updater and start. The new
+#                    updater then moves the server by itself. --compose and --updater are what it is given at that point.
 # Without --compose and --updater, a release whose own updater has no temporary folder (0.1.0-beta.7 and older: its button cannot
 # work) is started with the newer release's install file and updater, and the output says so.
 #
@@ -25,8 +28,9 @@ set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 die() { echo "updater-press: $*" >&2; exit 2; }
-from="" to="" compose="" updater="" soak=900 wait_s=1800
+from="" to="" compose="" updater="" soak=900 wait_s=1800 by_hand=0
 while [ "$#" -gt 0 ]; do
+  if [ "$1" = --by-hand ]; then by_hand=1; shift; continue; fi
   [ "$#" -ge 2 ] || die "$1 needs a value (see the top of this file)"
   case "$1" in
     --from) from="${2#v}" ;;
@@ -113,8 +117,8 @@ download "$from" "$T/from" docker-compose.images.yml images.env
 download "$to" "$T/to" docker-compose.images.yml images.env release.json
 digest_of() { jq -r --arg n "boss-man-$1" '.images[] | select(.name == $n) | .digest' "$T/to/release.json"; }
 
-{
-  cat "$T/from/images.env"
+settings() { # <folder of a release's files>: its images.env with this test's own lines, as an owner adds theirs
+  cat "$1/images.env"
   echo
   echo "BOSSMAN_BIND=127.0.0.1"
   echo "BOSSMAN_HOST_PORT=$port"
@@ -123,11 +127,13 @@ digest_of() { jq -r --arg n "boss-man-$1" '.images[] | select(.name == $n) | .di
   echo "BOSSMAN_FRONT_RANGE=$net.72/29"
   echo "BOSSMAN_FRONT_PROXY_IP=$net.66"
   [ -z "${BOSSMAN_DOCKER_SOCK:-}" ] || echo "BOSSMAN_DOCKER_SOCK=$BOSSMAN_DOCKER_SOCK"
-} >"$T/images.env"
+}
+settings "$T/from" >"$T/images.env"
 
 # Which install file and which updater does it start with?
 docker compose --env-file "$T/images.env" -f "$T/from/docker-compose.images.yml" config --format json >"$T/from.json" || { bad "the install file of release $from cannot be read"; exit 1; }
-if [ -z "$compose$updater" ] && jq -e '(.services.updater.tmpfs // []) | length == 0' "$T/from.json" >"$T/temp.log"; then
+if [ "$by_hand" = 1 ]; then compose="${compose:-$T/to/docker-compose.images.yml}"
+elif [ -z "$compose$updater" ] && jq -e '(.services.updater.tmpfs // []) | length == 0' "$T/from.json" >"$T/temp.log"; then
   say "NOTE: release $from's own Update button cannot work (its updater has nowhere to write a temporary file), so this test starts with"
   say "      the server of $from and the install file and updater of $to. It therefore does not show the updater replacing itself."
   compose="$T/to/docker-compose.images.yml"
@@ -144,18 +150,21 @@ if [ -n "$updater" ] && [[ "$updater" != *@sha256:* ]]; then
   pushed="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$reg/press/boss-man-updater:press" | grep -F "$reg/press/boss-man-updater@" | head -n 1)"
   docker rmi "$reg/press/boss-man-updater:press" >"$T/untag.log" 2>&1 || cat "$T/untag.log"
   [ -n "$pushed" ] || { bad "the throwaway registry gave no digest for $updater"; exit 1; }
-  say "starting with the updater $updater, as $pushed"
+  say "the updater under test is $updater, as $pushed"
   updater="$pushed"
 fi
-cp "$compose" "$T/docker-compose.images.yml"
-{
-  echo "services:"
-  echo "  updater:"
-  [ -z "$updater" ] || echo "    image: $updater"
-  echo "    environment:"
-  echo "      UPDATER_SOAK_SECONDS: \"$soak\""
-} >"$T/press.yml"
-files=(-f "$T/docker-compose.images.yml" -f "$T/press.yml")
+use_files() { # <install file> <updater image, or empty for the install file's own>
+  cp "$1" "$T/docker-compose.images.yml"
+  {
+    echo "services:"
+    echo "  updater:"
+    [ -z "$2" ] || echo "    image: $2"
+    echo "    environment:"
+    echo "      UPDATER_SOAK_SECONDS: \"$soak\""
+  } >"$T/press.yml"
+  files=(-f "$T/docker-compose.images.yml" -f "$T/press.yml")
+}
+if [ "$by_hand" = 1 ]; then use_files "$T/from/docker-compose.images.yml" ""; else use_files "$compose" "$updater"; fi
 
 health() { curl -fsS --max-time 5 "http://127.0.0.1:$port/api/ready" 2>"$T/health.err"; }
 # wait_for <seconds> <what> <command...>: polls until the command succeeds.
@@ -202,11 +211,22 @@ fetch(process.env.BOSSMAN_UPDATER_URL + p, { method: m, headers: { authorization
 }
 updater_digest() { docker inspect -f '{{.Config.Image}}' "$UP" 2>&1 | sed 's/.*@//'; }
 
-echo "--- Pressing Update to $to"
-first_updater="$(docker inspect -f '{{.Id}}' "$UP")"
-began_with="$(updater_digest)"
-answer="$(ask POST /move "{\"version\":\"$to\",\"serverDigest\":\"$(digest_of server)\"}")"
-[[ "$answer" == 202\ * ]] && ok "the updater took the request" || { bad "the updater refused the request: ${answer:0:400}"; exit 1; }
+if [ "$by_hand" = 1 ]; then
+  echo "--- Putting the new files in place, as the guide says, and waiting for the server to move to $to by itself"
+  settings "$T/to" >"$T/images.env"
+  use_files "$compose" "$updater"
+  docker rm -f "$UP" >"$T/rm.log" 2>&1 || cat "$T/rm.log"
+  dc up -d >"$T/up.log" 2>&1 || { tail -n 20 "$T/up.log" | cut -c1-300; bad "the start command failed with the new files"; exit 1; }
+  ok "the start command works with the new files"
+  first_updater="$(docker inspect -f '{{.Id}}' "$UP")"
+  began_with="$(updater_digest)"
+else
+  echo "--- Pressing Update to $to"
+  first_updater="$(docker inspect -f '{{.Id}}' "$UP")"
+  began_with="$(updater_digest)"
+  answer="$(ask POST /move "{\"version\":\"$to\",\"serverDigest\":\"$(digest_of server)\"}")"
+  [[ "$answer" == 202\ * ]] && ok "the updater took the request" || { bad "the updater refused the request: ${answer:0:400}"; exit 1; }
+fi
 end=$((SECONDS + soak + wait_s)) said="" pressed=0 body="{}"
 while [ "$SECONDS" -lt "$end" ]; do
   st="$(ask GET /status)"
