@@ -11,8 +11,11 @@ import { createServer } from "../src/server.js";
 import { runMove } from "../src/move.js";
 import { selfUpdate, newGate } from "../src/selfupdate.js";
 import { redactEvidence } from "../src/redact.js";
+import { httpProbe } from "../src/swap.js";
 import {
+  checkReadyResponse,
   createWatchman,
+  HELD_ON_PURPOSE_WORDS,
   MAX_EVIDENCE_BYTES,
   MAX_RECOVERY_NOTICE_ATTEMPTS,
   NO_CHANNEL_LOG_THROTTLE_MS,
@@ -57,9 +60,7 @@ function makeEnv(over: Record<string, string> = {}) {
     if (!proxy.running) return { ok: false, reason: "no response from /api/ready" };
     const r = await probe("server-live");
     if (!r) return { ok: false, reason: "no response from /api/ready" };
-    if (r.ok && r.role === "leader") return { ok: true };
-    if (r.ok && r.role === "standby") return { ok: false, reason: "server answered in standby mode instead of leader" };
-    return { ok: false, reason: `ready endpoint returned ok=${r.ok} role=${r.role ?? "unknown"}` };
+    return checkReadyResponse(200, JSON.stringify(r));
   };
   let busy = false;
   let initialReady = true;
@@ -1091,5 +1092,170 @@ describe("updater watchman (BOS-4040)", () => {
     await moveP;
     moveEvents.push("move:done");
     expect(moveEvents).toEqual(["move:waitIdle:start", "move:waitIdle:done", "move:done"]);
+  });
+});
+
+describe("a moved-away copy is held on purpose (BOS-4711)", () => {
+  // Shaped like the server's real reason, which holds double quotes.
+  const REASON = 'this copy was moved away and stays on standby on purpose. Run the "Clearing the mark" command on this machine';
+  const ALERTS = {
+    UPDATER_NTFY_ALERT_URL: "https://ntfy.example.com/bossman",
+    UPDATER_WEBHOOK_URL: "https://hooks.example.com/bossman",
+    UPDATER_HEARTBEAT_URL: "https://hc.example.com/ping",
+  };
+  type Env = ReturnType<typeof makeEnv>;
+  const touched = (t: Env) => t.fake.calls.filter((c) => c.method !== "GET" || c.path.includes("/logs?"));
+  const ticks = async (t: Env, n: number) => {
+    let st = await t.watch.tick();
+    for (let i = 1; i < n; i++) {
+      t.advanceMin();
+      st = await t.watch.tick();
+    }
+    t.advanceMin();
+    return st;
+  };
+
+  test("no promote, restart, evidence, alert, webhook or heartbeat, and it is logged once", async () => {
+    const t = makeEnv(ALERTS);
+    const blue = t.fake.addLive("blue", "0.1.0");
+    blue.role = "standby";
+    blue.standbyReason = REASON;
+
+    const st = await ticks(t, 10);
+    expect(st).toMatchObject({ state: "healthy", consecutiveFails: 0, downSince: null, lastIncident: null, heldOnPurpose: HELD_ON_PURPOSE_WORDS });
+    expect(t.fake.signals).toEqual([]);
+    expect(touched(t)).toEqual([]);
+    expect(t.sent).toEqual([]);
+    expect(existsSync(path.join(t.stateDir, "watch-evidence.log"))).toBe(false);
+    expect(t.logs.filter((l) => l.includes(HELD_ON_PURPOSE_WORDS))).toHaveLength(1);
+
+    // A week on, after the updater restarted: still quiet, and the state file remembers that it was logged.
+    t.advanceMin(7 * 24 * 60);
+    t.watch.loadState();
+    expect((await t.watch.tick()).heldOnPurpose).toBe(HELD_ON_PURPOSE_WORDS);
+    expect(t.logs.filter((l) => l.includes(HELD_ON_PURPOSE_WORDS))).toHaveLength(1);
+    expect(t.sent).toEqual([]);
+  });
+
+  test("a proxy that stops later is left stopped while the server still says it is held", async () => {
+    const t = makeEnv(ALERTS);
+    const blue = t.fake.addLive("blue", "0.1.0");
+    blue.role = "standby";
+    blue.standbyReason = REASON;
+    await ticks(t, 1);
+    t.proxy.running = false;
+    expect(await ticks(t, 6)).toMatchObject({ state: "healthy", heldOnPurpose: HELD_ON_PURPOSE_WORDS });
+    expect(t.proxy.running).toBe(false);
+    expect(t.sent).toEqual([]);
+
+    // The server stops answering too: no longer known to be held, so it is an outage like any other.
+    blue.running = false;
+    const st = await ticks(t, 1);
+    expect(st).toMatchObject({ state: "degraded", consecutiveFails: 1 });
+    expect(st.heldOnPurpose).toBeUndefined();
+  });
+
+  test.each(["exited server", "stopped proxy and exited server"])("a recovery that turns up a held copy goes quiet (%s)", async (shape) => {
+    const t = makeEnv(ALERTS);
+    const blue = t.fake.addLive("blue", "0.1.0", { running: false });
+    if (shape.startsWith("stopped proxy")) t.proxy.running = false;
+    t.fake.onStart = (name) => {
+      if (name !== "server-blue") return;
+      blue.role = "standby";
+      blue.standbyReason = REASON;
+    };
+    const st = await ticks(t, 6);
+    expect(st).toMatchObject({ state: "healthy", lastIncident: null, heldOnPurpose: HELD_ON_PURPOSE_WORDS });
+    expect(t.fake.signals).toEqual([]);
+    expect(t.sent).toEqual([]);
+    expect(t.fake.calls.some((c) => c.path.includes("server-blue/stop"))).toBe(false);
+  });
+
+  test.each([
+    ["null", null],
+    ["missing", undefined],
+    ["empty", ""],
+  ])("standby with a %s reason is still a failure: it recovers and alerts", async (_name, reason) => {
+    const t = makeEnv({ UPDATER_NTFY_ALERT_URL: ALERTS.UPDATER_NTFY_ALERT_URL });
+    const blue = t.fake.addLive("blue", "0.1.0");
+    blue.role = "standby";
+    blue.standbyReason = reason;
+    // The promote signal is refused, so the outage lasts.
+    t.fake.failCall = (c) => (c.path.includes("/kill?") ? { status: 204, body: Buffer.alloc(0) } : undefined);
+
+    const st = await ticks(t, 4);
+    expect(st.state).toBe("down");
+    expect(st.heldOnPurpose).toBeUndefined();
+    expect(t.fake.calls.filter((c) => c.path.includes("server-blue/kill?signal=SIGUSR2"))).toHaveLength(2);
+    expect(t.sent.map((r) => r.headers?.["Title"])).toEqual(["Boss Man is down (recovery failed)"]);
+  });
+
+  test("only ok, standby and a non-empty text reason count as held", () => {
+    const held = (body: object, status = 200) => checkReadyResponse(status, JSON.stringify(body));
+    expect(held({ ok: true, role: "standby", standbyReason: REASON })).toMatchObject({ ok: false, held: true });
+    for (const standbyReason of [null, "", true, 1, {}]) expect(held({ ok: true, role: "standby", standbyReason })).not.toHaveProperty("held");
+    expect(held({ ok: false, role: "standby", standbyReason: REASON })).not.toHaveProperty("held");
+    expect(held({ ok: true, role: "standby", standbyReason: REASON }, 503)).not.toHaveProperty("held");
+    expect(held({ ok: true, role: "leader", standbyReason: REASON })).toEqual({ ok: true });
+  });
+
+  test("the direct server probe carries the reason", async () => {
+    // A loopback address of its own, because the probe's port is fixed.
+    const host = "127.47.11.1";
+    const srv = http.createServer((_req, res) => void res.end(JSON.stringify({ ok: true, role: "standby", standbyReason: REASON })));
+    await new Promise<void>((resolve, reject) => srv.once("error", reject).listen(3100, host, resolve));
+    try {
+      expect(await httpProbe(host)).toMatchObject({ ok: true, role: "standby", standbyReason: REASON });
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  test("a 'back up' notice still waiting to be re-sent is dropped, not sent later", async () => {
+    const t = makeEnv({ UPDATER_NTFY_ALERT_URL: ALERTS.UPDATER_NTFY_ALERT_URL });
+    const blue = t.fake.addLive("blue", "0.1.0");
+    blue.healthy = false;
+    await ticks(t, 4);
+    t.setHttpStatus(500);
+    blue.healthy = true;
+    await ticks(t, 1);
+    const attempts = t.sent.length;
+    expect(t.sent.at(-1)?.headers?.["Title"]).toBe("Boss Man is back up");
+
+    t.setHttpStatus(200);
+    blue.role = "standby";
+    blue.standbyReason = REASON;
+    await ticks(t, 2);
+    blue.role = "leader";
+    blue.standbyReason = null;
+    await ticks(t, 2);
+    expect(t.sent).toHaveLength(attempts);
+  });
+
+  test("an open outage closes with no 'back up' message, and clearing the mark resumes normal watching", async () => {
+    const t = makeEnv(ALERTS);
+    const blue = t.fake.addLive("blue", "0.1.0");
+    blue.healthy = false;
+    expect((await ticks(t, 4)).lastIncident).toMatchObject({ outcome: "alerted", paged: true });
+    const alerts = t.sent.length;
+    expect(alerts).toBe(2); // ntfy and webhook, both "down"
+
+    blue.healthy = true;
+    blue.role = "standby";
+    blue.standbyReason = REASON;
+    expect(await ticks(t, 3)).toMatchObject({ state: "healthy", consecutiveFails: 0, downSince: null, lastIncident: null });
+    expect(t.sent).toHaveLength(alerts);
+
+    // Mark cleared, copy still on standby: counting starts again from one, then the usual promotion.
+    blue.standbyReason = null;
+    const first = await ticks(t, 1);
+    expect(first).toMatchObject({ state: "degraded", consecutiveFails: 1, lastIncident: null });
+    expect(first.heldOnPurpose).toBeUndefined();
+    const st = await ticks(t, 2);
+    expect(st).toMatchObject({ state: "healthy", lastIncident: { cause: "stuck_in_standby", outcome: "recovered", paged: false } });
+    expect(t.fake.signals).toEqual(["server-blue SIGUSR2"]);
+    expect(t.logs.filter((l) => l.includes("no longer held on purpose"))).toHaveLength(1);
+    await ticks(t, 1);
+    expect(t.sent.slice(alerts).map((r) => r.url)).toEqual([ALERTS.UPDATER_HEARTBEAT_URL]);
   });
 });

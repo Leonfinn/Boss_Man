@@ -82,7 +82,7 @@ jobs:
           fi
           files="$(git diff --name-only "$BEFORE" "$GITHUB_SHA")"
           # hoststeps: the owner-procedure rehearsals (scripts/rehearse/, DR-024).
-          echo "hoststeps=$(grep -qE '^(deploy/|docker-compose[^/]*$|scripts/rehearse/|docs/20-https-tailscale\.md|\.github/workflows/)' <<<"$files" && echo true || echo false)" >>"$GITHUB_OUTPUT"
+          echo "hoststeps=$(grep -qE '^(deploy/|docker-compose[^/]*$|scripts/rehearse/|scripts/move-guide-commands\.test\.sh$|docs/20-https-tailscale\.md|docs/21-move-to-new-host\.md|\.github/workflows/)' <<<"$files" && echo true || echo false)" >>"$GITHUB_OUTPUT"
           # check: leader.test.ts needs a real Postgres, and dependency or CI changes can differ on GitHub's machines.
           echo "check=$(grep -qE '^(apps/server/src/leader\.ts|apps/server/src/db/|apps/server/drizzle/|apps/server/test/leader\.test\.ts|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.github/workflows/)' <<<"$files" && echo true || echo false)" >>"$GITHUB_OUTPUT"
           echo "images=$(grep -qE "$images_paths" <<<"$files" && echo true || echo false)" >>"$GITHUB_OUTPUT"
@@ -290,6 +290,8 @@ jobs:
         run: scripts/use-docker-mirror.sh
       - name: Tailscale sidecar starts, stays up and keeps its state (docs/20-https-tailscale.md)
         run: scripts/rehearse/tailscale.sh
+      - name: The move guide's mark and clear commands work against the real database (docs/21-move-to-new-host.md)
+        run: MOVE_GUIDE_REAL=1 scripts/test-shell.sh scripts/move-guide-commands.test.sh
 
   images:
     needs: changes
