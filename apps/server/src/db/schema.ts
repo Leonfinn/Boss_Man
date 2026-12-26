@@ -398,8 +398,8 @@ export const projects = pgTable("projects", {
   archivedAt: timestamp("archived_at", { withTimezone: true }),
   /** True for a project made after BOS-3467: the brief upkeep loop opens its first brief ticket itself. Projects that existed before it are false and keep the owner's button. */
   briefAuto: boolean("brief_auto").notNull().default(true),
-  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge" (the default, as before), "before_release" (never at a merge or before review; the gate runs the full check instead) or "off". */
-  githubCi: text("github_ci").notNull().default("every_merge"),
+  /** BOS-4243, BOS-4370: whether Boss Man sends this project's work to GitHub for CI: "every_merge" (merges wait on a GitHub run), "review_only" (only a branch that changes CI or image files gets a run, before review), "before_release" (no run at a merge or before review; the gate runs the full check instead) or "off" (the default). */
+  githubCi: text("github_ci").notNull().default("off"),
   /** BOS-4241: hourly cap on GitHub writes (push, branch delete, re-run, cancel) per token; null uses the default (40). */
   githubWritesPerHour: integer("github_writes_per_hour"),
   createdAt: createdAt(),
@@ -727,23 +727,18 @@ export const decisions = pgTable("decisions", {
   context: jsonb("context").notNull().default({}),
   createdAt: createdAt(),
   answeredAt: timestamp("answered_at", { withTimezone: true }),
-  /** An owner action made this open card possibly out of date (BOS-123); the author is woken to confirm or withdraw it. */
+  /**
+   * Retired by BOS-3984: these eight columns belonged to the card re-check (BOS-123, BOS-1193) and no code reads or
+   * writes them. They stay because the release before this one still selects them, and an update can switch back to it
+   * (docs/10-migrations.md, expand/contract); a later migration can drop them.
+   */
   staleAt: timestamp("stale_at", { withTimezone: true }),
   staleReason: text("stale_reason"),
-  /**
-   * Where a flagged card is in its re-check (BOS-1193, DR-054): "author" (the agent that raised it has 30 minutes),
-   * "ceo" (the CEO has a further 30), or "lapsed" (neither confirmed it, so it is back with the owner and says so).
-   * Null when the card is not being re-checked. The card stays `open` throughout, so holds and answers keep working.
-   */
   recheckStage: text("recheck_stage"),
-  /** When the card entered its current re-check stage; the deadline for the stage counts from here. */
   recheckStageAt: timestamp("recheck_stage_at", { withTimezone: true }),
-  /** When the last re-check confirmed the card still holds; events older than this don't flag it again. */
   recheckedAt: timestamp("rechecked_at", { withTimezone: true }),
-  /** The agent that confirmed it, and the one line on what they checked (kept for the card's history, never on its face). */
   recheckedByAgentId: uuid("rechecked_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
   recheckNote: text("recheck_note"),
-  /** How many times a re-check confirmed this card; a card confirmed twice and flagged again within a day goes straight to the CEO. */
   recheckCount: integer("recheck_count").notNull().default(0),
   /**
    * BOS-2555: the answer was information the card asked the owner for (a log, a screenshot, a value), so its
@@ -2591,6 +2586,8 @@ export const activity = pgTable(
     index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
     // BOS-4548: the run repeat watch asks whether a live run was already marked, by the run id inside the detail.
     index("activity_repeat_watch").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_repeat_watch'`),
+    // BOS-4289: undelivered nudges and chain-cut wakes, read by every sweep pass (alertUndeliveredQuestions) and per-run prompts.
+    index("activity_undelivered_message").on(t.companyId, t.at).where(sql`${t.kind} = 'undelivered_message'`),
     // BOS-4383: attributeLegacyHoldLinks reads a ticket's hold and dependency rows to stamp old links without a maker.
     index("activity_hold_links").on(t.ticketId, t.at).where(sql`${t.kind} in ('overlap_hold', 'dependency')`),
   ],

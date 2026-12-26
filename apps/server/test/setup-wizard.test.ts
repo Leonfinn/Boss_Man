@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, runners as runnersTable, tickets } from "../src/db/schema.js";
+import { companies, runners as runnersTable, tickets } from "../src/db/schema.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -121,6 +121,16 @@ describe("the setup wizard (R56)", () => {
     expect(two.ceo.fundingSourceId).toBeNull();
   });
 
+  it("BOS-3586/BOS-4646: with two Claude plans a new company's CEO waits for the owner's pick on the first screen", async () => {
+    const c = (ctx = await setup());
+    await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" });
+    await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" });
+    const made = (await c.req("POST", "/api/companies", { name: "Two Plans Co" })).json() as { company: { id: string }; ceo: { id: string; fundingSourceId: string | null } };
+    expect(made.ceo.fundingSourceId).toBeNull();
+    const choices = (await c.req("GET", `/api/companies/${made.company.id}/funding-sources`)).json() as Array<{ name: string }>;
+    expect(choices.map((s) => s.name).sort()).toEqual(["Claude Max", "Claude Max 2"]);
+  });
+
   it("BOS-4646: a single funding source whose provider can't run the CEO's harness is not attached to the CEO", async () => {
     const c = (ctx = await setup());
     const source = (await c.req("POST", "/api/funding-sources", { name: "OpenAI", kind: "api_credit", provider: "openai" })).json() as { id: string };
@@ -202,10 +212,9 @@ describe("the setup wizard (R56)", () => {
     await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
     const done = await read();
     expect(done.items).toEqual([]);
-    // Every agent but the paused Wiki Maintainer (it has no funding until the owner starts it) is paid for.
-    const [unpaid] = await c.db.select({ name: agents.name }).from(agents).where(eq(agents.id, done.noFunding[0]!));
-    expect(done.noFunding).toHaveLength(1);
-    expect(unpaid!.name).toBe("Wiki Maintainer");
+    // Connecting the Claude plan also pays the paused Wiki Maintainer on its Default model (BOS-3586), so no agent is
+    // left without an account.
+    expect(done.noFunding).toEqual([]);
   });
 
   it("says when the token can't push", async () => {
