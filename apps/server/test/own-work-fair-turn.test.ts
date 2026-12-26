@@ -320,6 +320,88 @@ describe("own work's fair turn (BOS-4706)", () => {
     expect(await statusOf(review.id)).toBe("queued");
   });
 
+  it("keeps a review first when the only own work is a young check result", async () => {
+    ctx = await setup();
+    const worker = await ctx.agent("Dougal");
+    const author = await ctx.agent("Author");
+    const resultTicket = await ctx.ticket("Still in progress");
+    await ctx.db.update(tickets).set({ assigneeAgentId: worker.id, systemState: "in_progress" }).where(eq(tickets.id, resultTicket));
+    const result = (
+      await ctx.db
+        .insert(wakes)
+        .values({ companyId: ctx.company.id, agentId: worker.id, ticketId: resultTicket, reason: "check_result", priority: 3, status: "queued", note: "check result", createdAt: new Date(Date.now() - MIN) })
+        .returning()
+    )[0]!;
+    const review = await queuedReview(worker.id, author.id, await ctx.ticket("Review me"), new Date(Date.now() - 10 * MIN));
+    await ctx.scheduler.tickOnce();
+    expect(await launchedTicket()).toBe(review.ticketId);
+    expect(await statusOf(result.id)).toBe("queued");
+  });
+
+  it("keeps a young own resume ahead of older work and a review after a restart", async () => {
+    ctx = await setup();
+    const worker = await ctx.agent("Dougal");
+    const author = await ctx.agent("Author");
+    const resumeTicket = await ctx.ticket("Cut-off work");
+    const work = await queuedWork(worker.id, await ctx.ticket("Fresh work"), "assigned", new Date(Date.now() - 2 * HOUR));
+    const resume = await queuedWork(worker.id, resumeTicket, "resume", new Date(Date.now() - MIN), 3);
+    const review = await queuedReview(worker.id, author.id, await ctx.ticket("Review me"), new Date(Date.now() - MIN));
+    await ctx.scheduler.tickOnce();
+    expect(await launchedTicket()).toBe(resumeTicket);
+    expect(await statusOf(work.id)).toBe("queued");
+    expect(await statusOf(review.id)).toBe("queued");
+  });
+
+  it("keeps an urgent own ticket ahead of older ordinary work in the fair turn", async () => {
+    ctx = await setup();
+    const worker = await ctx.agent("Dougal");
+    const author = await ctx.agent("Author");
+    const urgentTicket = await ctx.ticket("Urgent fix");
+    await queuedWork(worker.id, urgentTicket, "assigned", new Date(Date.now() - 3 * HOUR));
+    await ctx.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, urgentTicket));
+    const ordinary = await queuedWork(worker.id, await ctx.ticket("Older ordinary fix"), "assigned", new Date(Date.now() - 4 * HOUR));
+    const review = await queuedReview(worker.id, author.id, await ctx.ticket("Review me"), new Date(Date.now() - MIN));
+    await ctx.scheduler.tickOnce();
+    expect(await launchedTicket()).toBe(urgentTicket);
+    expect(await statusOf(ordinary.id)).toBe("queued");
+    expect(await statusOf(review.id)).toBe("queued");
+  });
+
+  it("keeps the owner's answer ahead of older work when the fair turn is due by wait", async () => {
+    ctx = await setup();
+    const worker = await ctx.agent("Dougal");
+    const author = await ctx.agent("Author");
+    const answerTicket = await ctx.ticket("Ticket with a card");
+    await ctx.db.update(tickets).set({ assigneeAgentId: worker.id, systemState: "in_progress" }).where(eq(tickets.id, answerTicket));
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, ticketId: answerTicket, reason: "decision answered", priority: 3, status: "queued", note: "The owner answered.", createdAt: new Date(Date.now() - 61 * MIN) });
+    const work = await queuedWork(worker.id, await ctx.ticket("Older assigned work"), "assigned", new Date(Date.now() - 65 * MIN));
+    const review = await queuedReview(worker.id, author.id, await ctx.ticket("Review me"), new Date(Date.now() - 5 * MIN));
+    await ctx.scheduler.tickOnce();
+    expect(await launchedTicket()).toBe(answerTicket);
+    expect(await statusOf(work.id)).toBe("queued");
+    expect(await statusOf(review.id)).toBe("queued");
+  });
+
+  it.each([
+    ["the owner's Run now", "woken by owner", 4, false],
+    ["the owner's card answer", "decision answered", 3, false],
+    ["an urgent own ticket", "assigned", 2, true],
+  ])("keeps %s ahead of older ordinary work once a turn is due after reviews in a row", async (_name, reason, priority, urgent) => {
+    ctx = await setup();
+    const worker = await ctx.agent("Dougal");
+    const author = await ctx.agent("Author");
+    const ownerTicket = await ctx.ticket("Owner wake");
+    await ctx.db.update(tickets).set({ assigneeAgentId: worker.id, systemState: "in_progress", urgent }).where(eq(tickets.id, ownerTicket));
+    await ctx.db.insert(wakes).values({ companyId: ctx.company.id, agentId: worker.id, ticketId: ownerTicket, reason, priority, status: "queued", note: reason, createdAt: new Date(Date.now() - MIN) });
+    const ordinary = await queuedWork(worker.id, await ctx.ticket("Older ordinary work"), "assigned", new Date(Date.now() - 10 * MIN));
+    for (let i = 1; i <= FAIR_TURN_REVIEWS_IN_A_ROW; i++) await reviewRun(worker.id, new Date(Date.now() - i * 10 * MIN));
+    const review = await queuedReview(worker.id, author.id, await ctx.ticket("Review me"), new Date(Date.now() - MIN));
+    await ctx.scheduler.tickOnce();
+    expect(await launchedTicket()).toBe(ownerTicket);
+    expect(await statusOf(ordinary.id)).toBe("queued");
+    expect(await statusOf(review.id)).toBe("queued");
+  });
+
   it("does not let an agent with no review queued pass another agent's review", async () => {
     ctx = await setup({ company: 1 });
     const builder = await ctx.agent("Builder");

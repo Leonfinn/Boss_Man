@@ -2639,7 +2639,8 @@ export function schedulerService(
             slots.push(i);
             mine.push(queue[i]!);
           }
-          const ownWork = mine.filter((w) => isOwnWorkWake(w, w.ticketId ? ticketAssignee.get(w.ticketId) : null));
+          // Class-waiting wakes (the owner's Run now, message or answer, and card wakes) already sort first; they are not part of the fair turn and must never be promoted or re-ordered.
+          const ownWork = mine.filter((w) => isOwnWorkWake(w, w.ticketId ? ticketAssignee.get(w.ticketId) : null) && wakeClassOf(w) !== "waiting");
           if (!ownWork.length) continue;
           const waited = (w: (typeof queue)[number]) => t.getTime() - w.createdAt.getTime();
           let reviewsInARow = 0;
@@ -2655,20 +2656,18 @@ export function schedulerService(
               else break;
             }
           }
-          // A check-result wake goes with the turn even when it is young: it is what frees work held for it (BOS-1555).
-          const promoted = ownWork.filter((w) => fairTurnDue(waited(w), reviewsInARow) || w.reason === CHECK_RESULT_REASON);
-          if (!promoted.length) continue;
-          // BOS-3133 keeps a resume ahead of fresh work, so it goes before the other own work wakes.
-          const byAge = (a: (typeof queue)[number], b: (typeof queue)[number]) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id);
-          promoted.sort((a, b) => (a.reason === "resume" ? 0 : 1) - (b.reason === "resume" ? 0 : 1) || byAge(a, b));
+          // A turn starts only when an own work wake is really due: a young check result or resume alone never goes ahead of a review.
+          if (!ownWork.some((w) => fairTurnDue(waited(w), reviewsInARow))) continue;
+          // Keep the order the queue already gave (resumes first per BOS-3133, then urgent work and age), and carry with the turn
+          // a young resume, a check result (BOS-1555) and an urgent or fixes-live own ticket so each keeps its place.
+          const promoted = ownWork.filter((w) => fairTurnDue(waited(w), reviewsInARow) || w.reason === "resume" || w.reason === CHECK_RESULT_REASON || protectedTicket(w));
           for (const w of promoted) fairTurnPromoted.add(w.id);
           const promotedIds = new Set(promoted.map((w) => w.id));
-          const rest = mine.filter((w) => !promotedIds.has(w.id));
           const desired = [
-            ...rest.filter((w) => wakeClassOf(w) === "waiting" && !ordinaryReview(w)),
+            ...mine.filter((w) => wakeClassOf(w) === "waiting" && !ordinaryReview(w)),
             ...promoted,
-            ...rest.filter(ordinaryReview),
-            ...rest.filter((w) => wakeClassOf(w) !== "waiting" && !ordinaryReview(w)),
+            ...mine.filter(ordinaryReview),
+            ...mine.filter((w) => wakeClassOf(w) !== "waiting" && !ordinaryReview(w) && !promotedIds.has(w.id)),
           ];
           for (let k = 0; k < slots.length; k++) queue[slots[k]!] = desired[k]!;
         }
