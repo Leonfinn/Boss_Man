@@ -96,8 +96,8 @@ export const CHATGPT_ERRORS = {
 } as const;
 export type ChatgptError = keyof typeof CHATGPT_ERRORS;
 
-/** Before the fence is turned off while somebody is signed in with ChatGPT. */
-export const CHATGPT_FENCE_OFF_WARNING = "This also signs Boss Man out of ChatGPT: the runner removes the sign-in before an agent works outside the fence.";
+/** Before the fence is turned off, wherever that can be chosen. */
+export const CHATGPT_FENCE_OFF_WARNING = "If you signed in with ChatGPT, this also signs you out: the runner removes the sign-in before an agent works outside the fence.";
 /** A run outside the fence that ended before it began, because the sign-in is still on the disk. */
 export const CHATGPT_NOT_REMOVED =
   "This run didn't start: it works outside the agent fence, where an agent could read your ChatGPT sign-in, and the runner couldn't remove the sign-in from its disk first. Check the runner's disk, then press Disconnect in Settings → Funding.";
@@ -107,8 +107,6 @@ export const CHATGPT_BLOCKED_WORDS: Record<ChatgptBlocked, string> = {
   fence_off: "The agent fence is off, so an agent could read your ChatGPT sign-in. Turn the fence on in Settings → Permissions, then sign in.",
   no_fence: CHATGPT_ERRORS.no_fence,
 };
-/** The tick box the owner ticks before the sign-in button works. */
-export const CHATGPT_CONSENT_LABEL = "Agents may use my ChatGPT plan when I'm not here";
 export const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 /** Where the owner removes Boss Man's access at OpenAI by hand. */
 export const CHATGPT_REVOKE_BY_HAND = "OpenAI couldn't be told, so also remove Boss Man's access in ChatGPT's own settings.";

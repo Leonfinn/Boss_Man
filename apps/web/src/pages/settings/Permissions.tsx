@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { FENCE_OFF_CONSEQUENCE, SECOND_OPINION_PRESETS } from "@boss-man/shared";
+import { CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, SECOND_OPINION_PRESETS } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
@@ -46,7 +46,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
           ? `Nobody chose Off, so agent work is held while this host can't fence. Choose Off below only if you accept: ${FENCE_OFF_CONSEQUENCE}`
           : `Nobody chose Off: it was Boss Man's old default. ${FENCE_OFF_CONSEQUENCE}`;
   const chooseOff = () => {
-    if (!window.confirm(`Run agents without the fence? ${FENCE_OFF_CONSEQUENCE} Agent runs can also read each other's memory and start-up keys.`)) return;
+    if (!window.confirm(`Run agents without the fence? ${FENCE_OFF_CONSEQUENCE} Agent runs can also read each other's memory and start-up keys. ${CHATGPT_FENCE_OFF_WARNING}`)) return;
     void act.run(async () => {
       await api(`/api/companies/${company.id}`, { method: "PATCH", body: { fenceMode: "off" } });
       onChanged();
@@ -82,7 +82,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
           onChange={(e) => {
             const fenceMode = e.target.value;
             // Off is the owner's explicit choice, made after reading what it means (BOS-940).
-            if (fenceMode === "off" && !window.confirm(`Turn the agent fence off? ${FENCE_OFF_CONSEQUENCE} Agent runs can also read each other's memory and start-up keys.`)) return;
+            if (fenceMode === "off" && !window.confirm(`Turn the agent fence off? ${FENCE_OFF_CONSEQUENCE} Agent runs can also read each other's memory and start-up keys. ${CHATGPT_FENCE_OFF_WARNING}`)) return;
             void act.run(async () => {
               await api(`/api/companies/${company.id}`, { method: "PATCH", body: { fenceMode } });
               onChanged();
