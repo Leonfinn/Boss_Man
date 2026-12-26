@@ -81,25 +81,44 @@ remove() {
     done
   fi
   # Docker gives a container an unnamed volume for each folder its image declares and nothing is mounted on (the backup service has one:
-  # Postgres's data folder, which it never uses). No name shows whose they are, so they are listed while the containers still exist,
-  # and -v below takes them away with their container.
-  local volumes left v
-  volumes="$({ docker ps -aq --filter "label=com.bossman.install=$P"; docker ps -aq --filter "name=^$P-registry\$"; } \
-    | xargs -r docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' | sort -u)"
+  # Postgres's data folder, which it never uses). No name shows whose they are, so they are listed while the containers still exist.
+  # -v below takes most of them away with their container, but not one that compose passed on to a remade container, as the guide's
+  # block does to the backup service: Docker then takes it for a volume with a name and keeps it. Those are removed by name.
+  local left end=$((SECONDS + 60))
+  mine '{{.ID}}' | xargs -r docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' \
+    | grep -xE '[0-9a-f]{64}' | sort -u >"$T/unnamed.txt"
   {
     # The updater and the launcher first (they make containers), then everything of this install twice, then compose's own.
     docker rm -f -v "$UP" "$UP-next" "$P-launcher"
-    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f -v
-    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f -v
+    mine '{{.ID}}' | xargs -r docker rm -f -v
+    mine '{{.ID}}' | xargs -r docker rm -f -v
     [ "${#files[@]}" -eq 0 ] || dc down -v --remove-orphans
-    docker ps -aq --filter "name=^$P-registry\$" | xargs -r docker rm -f -v
-    docker volume ls -q --filter "name=^${P}_" | xargs -r docker volume rm
   } >"$T/remove.log" 2>&1
-  docker volume ls -q >"$T/volumes.log"
-  left="$(docker ps -aq --filter "label=com.bossman.install=$P"; docker volume ls -q --filter "name=^${P}_"; docker network ls -q --filter "name=^${P}_"
-    for v in $volumes; do grep -xF -- "$v" "$T/volumes.log"; done)"
-  [ -z "$left" ] || { cat "$T/remove.log"; echo "FAIL this test left containers, volumes or networks of $P behind"; fail=1; }
+  # Tried again for up to a minute: a container that is still being removed keeps its volumes and networks in use.
+  while :; do
+    { volumes_left | xargs -r docker volume rm; docker network ls -q --filter "name=^${P}_" | xargs -r docker network rm; } >>"$T/remove.log" 2>&1
+    left="$(left_behind)"
+    [ -n "$left" ] && [ "$SECONDS" -lt "$end" ] || break
+    sleep 2
+  done
+  [ -z "$left" ] || { cat "$T/remove.log"; echo "FAIL this test left these containers, volumes or networks of $P behind:"; echo "     | ${left//$'\n'/$'\n     | '}"; fail=1; }
   rm -rf "$T"
+}
+# mine <format>: this test's containers. Two labels, because the backup service has only compose's own in 0.1.0-beta.7 and older.
+mine() {
+  local f
+  for f in "label=com.bossman.install=$P" "label=com.docker.compose.project=$P" "name=^$P-registry\$"; do docker ps -a --filter "$f" --format "$1"; done | sort -u
+}
+volumes_left() { # the names of this test's volumes that still exist
+  docker volume ls -q >"$T/volumes.log" || return
+  grep "^${P}_" "$T/volumes.log"
+  grep -xF -f "$T/unnamed.txt" "$T/volumes.log"
+}
+left_behind() { # everything of this test that still exists, one a line
+  docker volume ls -q >"$T/volumes.log" || { echo "not known: Docker does not answer"; return; }
+  mine 'container {{.Names}}'
+  volumes_left | sed 's/^/volume /'
+  docker network ls --filter "name=^${P}_" --format 'network {{.Name}}'
 }
 finish() {
   local rc=$?
