@@ -65,6 +65,23 @@ sock="$(BOSSMAN_DOCKER_SOCK=/run/user/1000/docker.sock docker compose --env-file
 echo "$cfg" | jq -e '.services.setup.network_mode == "none" and (.services.setup.cap_add == ["CHOWN"])' >/dev/null && ok "setup has no network and one capability" || bad "setup is not locked down"
 echo "$cfg" | jq -e '[.services.setup.volumes[] | select(.target == "/updater-key")] | length == 1' >/dev/null && ok "setup makes the updater's key" || bad "setup does not mount the updater key volume"
 echo "$cfg" | jq -e '.services.updater.cap_add == ["SETGID","SETUID"] or .services.updater.cap_add == ["SETUID","SETGID"]' >/dev/null && ok "the updater keeps only SETUID and SETGID" || bad "updater capabilities"
+# BOS-4805: the Update button needs an updater that can reach GitHub and write a temporary file, on a disk that is otherwise
+# read-only. beta.6 had no way out and beta.7 no temporary folder, so every button update failed on both. Prints one line per
+# problem; the two published files below prove it sees each of them.
+updater_problems() {
+  jq -r '. as $c | .services.updater as $u
+    | (if [$u.networks // {} | keys[] | select($c.networks[.].internal != true)] | length > 0 then empty else "no way out to the internet" end),
+      (if [$u.tmpfs // [] | .[] | select(test("^/tmp:(.*,)?size=[0-9]+[kmKM](,|$)"))] | length == 1 then empty else "no temporary folder with a size limit" end),
+      (if ($u.tmpfs // []) | length <= 1 then empty else "more than one writable folder in memory" end),
+      (if $u.read_only == true then empty else "its disk is not read-only" end)'
+}
+probs="$(echo "$cfg" | updater_problems)"
+[ -z "$probs" ] && ok "the updater has a way out, one temporary folder with a size limit and a read-only disk" || bad "the updater: $probs"
+for f in "beta6|no way out to the internet
+no temporary folder with a size limit" "beta7|no temporary folder with a size limit"; do
+  old="$(docker compose --env-file "$T/images.env" -f "scripts/fixtures/images-updater-${f%%|*}.yml" config --format json 2>&1 | updater_problems 2>&1)"
+  [ "$old" = "${f#*|}" ] && ok "that check fails on the ${f%%|*} updater ($(echo "$old" | tr '\n' ';' | sed 's/;$//; s/;/; /g'))" || bad "the updater check on ${f%%|*} says: $old"
+done
 # BOS-1227 (941c): compose owns the database, the proxy, the updater and setup, and nothing else. A server or launcher service here
 # would let `docker compose up` bring an old one back beside the updater's, which is the fight the design rules out.
 svcs="$(echo "$cfg" | jq -r '.services | keys | join(" ")')"
