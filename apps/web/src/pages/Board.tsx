@@ -607,13 +607,20 @@ export function buildTitle(b: BuildResult): string {
   return b.state === "failed" && b.failing.length ? `Failing: ${b.failing.join(", ")}` : buildWords(b);
 }
 
+/** BOS-4542: the marked Review states wait for a person, not for another merge: own words and tooltip, not "held before review". */
+const MERGE_MAIN_LABEL = "merge main";
+const HAND_IN_LABELS = new Set(["hand in again", "hand in the new head"]);
+
 /** BOS-4470: the server's line for a held ticket, with the clashing file's folders left out: "clashes with BOS-12 in app.ts". */
 export function heldWords(line: string): string {
+  if (line === MERGE_MAIN_LABEL || HAND_IN_LABELS.has(line)) return line;
   return line.replace(/^(clashes with .+ in )(?:.*\/)([^/]+)$/, "$1$2");
 }
 
 /** The tag's tooltip: what the hold is, with the file's full path. A hold from before the trial merge has no clash to name. */
 export function heldTitle(line: string): string {
+  if (line === MERGE_MAIN_LABEL) return "Finished, but it needs main merged: its developer has been asked to do it, and its reviews open after that.";
+  if (HAND_IN_LABELS.has(line)) return "Finished, and waiting in review for its developer to hand it in again: its reviews open after that.";
   const why = line.startsWith("clashes with ") ? `Boss Man tried the merge, and this branch ${line}` : `this ticket ${line}`;
   return `Finished, and held before review: ${why}. Its reviews open after that merges.`;
 }

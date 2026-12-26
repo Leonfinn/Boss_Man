@@ -41,7 +41,7 @@ export type SnapTicket = {
    * `checks` list misses (a newer cancelled row, a pass waiting on GitHub's CI) cannot turn the wait into a "no movement in review" flag.
    */
   beingChecked?: boolean;
-  /** BOS-4542: a ticket in review waiting for its author to merge main (no review is open on purpose): not stalled. */
+  /** BOS-4542: a ticket in review waiting for its author to merge main or hand it in again (no review is open on purpose); missedWork's safety net watches it. */
   needsMainMerged?: boolean;
   /**
    * BOS-4304: a Blocked or Backlog ticket parked until a date still ahead: what its own reason or note names (a ticket, a card)
@@ -225,6 +225,7 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
     } else if (x.state === "review") {
       // Approved by everyone: the merge sweep owns it, and raises a merge card of its own if it can't land.
       // BOS-3884: held before review behind a same-files merge: no review is open until that merges.
+      // BOS-4542: waiting for its author to merge main or hand in again is watched by missedWork's bounded re-wake and escalation instead.
       if (x.mergeWaiting || x.held || x.heldBehind?.length || x.needsMainMerged) continue;
       // BOS-2416: "Being checked": its quick check is queued or running, so nobody can act. No stale-review alert while it
       // is; one "check line backed up" note once a queued check has waited past CHECK_LINE_BACKED_UP_MS.

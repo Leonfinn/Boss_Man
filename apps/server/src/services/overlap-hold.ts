@@ -95,12 +95,14 @@ async function trialUnavailable(db: Db, t: { id: string; companyId: string }, ah
  * BOS-3327: when the branch's update was already renumbered (main merged in and the number moved by Boss Man), the
  * line says so in one plain line instead of telling the author to merge main by hand.
  */
-export function overlapReleasedLine(merged: Named[], renamed: Array<{ from: string; to: string }> = []): string {
+export function overlapReleasedLine(merged: Named[], renamed: Array<{ from: string; to: string }> = [], opts: { mergeNeeded?: boolean } = {}): string {
   const one = merged.length === 1;
   if (renamed.length) {
     const moved = renamed.map((r) => `${r.from.slice(0, 4)} to ${r.to.slice(0, 4)}`).join(", ");
     return `- ${list(merged.map((m) => m.ref ?? `"${m.title}"`))} ${one ? "is" : "are"} on main. Boss Man merged main into your branch and renumbered your database update (${moved}); the SQL is unchanged. Run your checks, then move this ticket to review.`;
   }
+  // BOS-4542 review: a real clash means main must be merged; don't tell the author to keep the head in that same note.
+  if (opts.mergeNeeded) return `- ${list(merged.map((m) => m.ref ?? `"${m.title}"`))} ${one ? "is" : "are"} on main. Merge main into your branch, run your checks, then move this ticket to review: its reviews open on that head.`;
   return `- ${list(merged.map((m) => m.ref ?? `"${m.title}"`))} ${one ? "is" : "are"} on main. Merge main only if it clashes; if it doesn't, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review: its reviews open on that head.`;
 }
 

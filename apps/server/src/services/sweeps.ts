@@ -10,6 +10,7 @@ import { ageWords, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isI
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { releaseLeftOverlapHolds, settleHeldBeforeReview } from "./overlap-hold.js";
+import { DECLINED_WHY, needsMainMergedLabel, needsMainMergedNextStep, type DeclinedWhy } from "./overlap-return.js";
 import { retestOverlapHolds } from "./overlap-retest.js";
 import type { TrialRunners } from "./trial-clash.js";
 import { endRemergePending } from "./remerge-pending.js";
@@ -1245,12 +1246,15 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    */
   async function approvedUnmerged() {
     const stuck = await db
-      .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, urgent: tickets.urgent, refusal: tickets.pullRequestNote })
+      .select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId, urgent: tickets.urgent, refusal: tickets.pullRequestNote, needsMainMergedAt: tickets.needsMainMergedAt })
       .from(tickets)
       .innerJoin(companies, eq(companies.id, tickets.companyId))
       .where(and(eq(tickets.systemState, "review"), eq(companies.paused, false)));
     const out: Array<(typeof stuck)[number] & { approvedAt: number }> = [];
     for (const ticket of stuck) {
+      // BOS-4542 review: a ticket waiting in Review for its author to merge main or hand it in again is not an interrupted
+      // merge, even if an older review round passed; retrying its merge or raising a "merge didn't finish" card is wrong.
+      if (ticket.needsMainMergedAt) continue;
       const rows = await latestRows(db, ticket.id);
       if (!rows.length || evaluate(rows) !== "passed") continue;
       // A merge that is alive holds the sweep back. Chat, chases and note refreshes on the ticket don't count (BOS-362).
@@ -1792,7 +1796,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .leftJoin(msObjective, eq(msObjective.id, milestones.objectiveId))
       .where(
         and(
-          inArray(tickets.systemState, ["ready", "in_progress"]),
+          // BOS-4542 review: finished work waiting in Review for its author to merge main or hand it in again is also
+          // watched here, so a lost wake gets a bounded re-wake and then an escalation instead of sitting for ever.
+          or(inArray(tickets.systemState, ["ready", "in_progress"]), and(eq(tickets.systemState, "review"), isNotNull(tickets.needsMainMergedAt))),
           eq(agents.paused, false),
           isNull(agents.retiredAt),
           eq(companies.paused, false),
@@ -1816,11 +1822,18 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     for (const { ticket, agent } of candidates) {
       const agentId = ticket.assigneeAgentId!;
       if (done.has(agentId)) continue;
+      const marked = ticket.systemState === "review" && !!ticket.needsMainMergedAt;
       // Blocked the way decisions.ts decides it: any dependency not yet resolved.
       if ((await openBlockers(db, ticket.id)).length) continue;
       // BOS-4177: a Ready ticket held by a start hold (merge/check/owner queue, WIP limit, Next up) cannot start yet;
       // waking the agent only launches a refused run that writes "still held".
       if (ticket.systemState === "ready" && (await agentWipHold(db, ticket)).hold) continue;
+      // BOS-4542 review: a marked ticket being checked cannot act either; wait for the queued/running check to end.
+      if (marked) {
+        if (ticket.checkHoldAt) continue;
+        const [liveCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticket.id), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
+        if (liveCheck) continue;
+      }
       // Active means a run on this ticket that hasn't ended; the last run's end counts as activity.
       const ticketRuns = await db.select({ lastEventAt: runs.lastEventAt, endedAt: runs.endedAt }).from(runs).where(eq(runs.ticketId, ticket.id));
       if (ticketRuns.some((r) => !r.endedAt)) continue;
@@ -1839,10 +1852,19 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const [open] = await db.select({ id: decisions.id }).from(decisions).where(and(like(decisions.dedupeKey, `missed:${ticket.id}:%`), eq(decisions.status, "open"))).limit(1);
       if (open) continue;
 
+      // BOS-4542 review: a marked ticket gets one bounded re-wake past the 30-minute limit, then the stuck-work card;
+      // other work keeps its two nudges a day.
+      const allowedWakes = marked ? 1 : MISSED_NUDGES_PER_DAY;
+      let markedReason: DeclinedWhy = "error";
+      if (marked) {
+        const [mr] = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticket.id), eq(activity.kind, "needs_main_merged"))).orderBy(desc(activity.at)).limit(1);
+        const why = (mr?.detail as { why?: string } | null)?.why;
+        if (why && why in DECLINED_WHY) markedReason = why as DeclinedWhy;
+      }
       // A CEO plan with a deadline holds the card until the deadline plus a grace; after that one card says it passed (BOS-612).
       const planAt = ticket.ceoPlanDeadline;
-      if (planAt && planHoldsAlerts(ticket, t, limits.planGraceMs) && recent.length >= MISSED_NUDGES_PER_DAY) continue;
-      if (planAt && t.getTime() >= planAt.getTime() + limits.planGraceMs && !ticket.ceoPlanAlertedAt && recent.length >= MISSED_NUDGES_PER_DAY) {
+      if (planAt && planHoldsAlerts(ticket, t, limits.planGraceMs) && recent.length >= allowedWakes) continue;
+      if (planAt && t.getTime() >= planAt.getTime() + limits.planGraceMs && !ticket.ceoPlanAlertedAt && recent.length >= allowedWakes) {
         // BOS-3953: the live note goes after the 300-character cut so a closed card the plan names is never cut off.
         const planLive = await planLiveNote(db, ticket.companyId, ticket.ceoPlan);
         const row = await opts.alert({
@@ -1862,7 +1884,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (row) result.gaveUp++;
         continue;
       }
-      if (recent.length >= MISSED_NUDGES_PER_DAY) {
+      if (recent.length >= allowedWakes) {
         // One decision per round of nudges: the key names the latest wake.
         const key = `missed:${ticket.id}:${recent[0]!.id}`;
         // An answered card keeps its key, so the insert below would do nothing: skip the runner lookup too (it is a whole-branch diff).
@@ -1871,6 +1893,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         // Runs that moved nothing: no new commit, state change or review verdict since the last progress (BOS-612).
         const empty = await emptyRuns(ticket, t);
         const reassign = empty !== null && empty >= limits.emptyRunsBeforeReassign;
+        const stuck =
+          `"${ticket.title}" looks stuck. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it; it was last active ${ago(t.getTime() - lastActive.getTime())} ago.` +
+          (reassign ? ` ${agent} has run on it ${empty} times with no new commit, state change or review, so reassign it (assign_ticket).` : " Look into it, or reassign it.");
         // Scrum Master first, then the CEO; the owner only if the CEO escalates it (BOS-1015).
         const row = await opts.alert({
             companyId: ticket.companyId,
@@ -1879,7 +1904,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             duty: true,
             ticketId: ticket.id,
             about: [agentId],
-            question: `"${ticket.title}" looks stuck. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it; it was last active ${ago(t.getTime() - lastActive.getTime())} ago.${reassign ? ` ${agent} has run on it ${empty} times with no new commit, state change or review, so reassign it (assign_ticket).` : " Look into it, or reassign it."}`,
+            question: marked
+              ? `"${ticket.title}" looks stuck: it waits in Review for its author to ${needsMainMergedLabel(markedReason)}. ${agent} was woken about it ${recent.length === 1 ? "once" : `${recent.length} times`} in the last day and nothing is running on it; it was last active ${ago(t.getTime() - lastActive.getTime())} ago.${reassign ? ` ${agent} has run on it ${empty} times with no new commit, state change or review, so reassign it (assign_ticket).` : " Look into it, or reassign it."}`
+              : stuck,
             options: reassign ? [REASSIGN, "Got it"] : ["Got it"],
             recommended: reassign ? REASSIGN : "Got it",
             dedupeKey: key,
@@ -1892,10 +1919,54 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         agentId,
         ticketId: ticket.id,
         reason: MISSED_REASON,
-        note: `Nothing is running on this ticket, and it was last active at ${lastActive.toISOString().slice(0, 16).replace("T", " ")} UTC (${ago(t.getTime() - lastActive.getTime())} ago). Pick it up, or say why it's stuck.`,
+        note: marked
+          ? `Nothing is running on this ticket, and it is still in Review waiting for you to ${needsMainMergedLabel(markedReason)} (last active ${ago(t.getTime() - lastActive.getTime())} ago). ${needsMainMergedNextStep(markedReason)}`
+          : `Nothing is running on this ticket, and it was last active at ${lastActive.toISOString().slice(0, 16).replace("T", " ")} UTC (${ago(t.getTime() - lastActive.getTime())} ago). Pick it up, or say why it's stuck.`,
       });
       done.add(agentId);
       result.woken++;
+    }
+    // BOS-4542 review: if marked finished work was later unassigned, there is no author to re-wake; raise one card to have it assigned.
+    const unassignedMarked = await db
+      .select({ ticket: tickets })
+      .from(tickets)
+      .innerJoin(companies, eq(companies.id, tickets.companyId))
+      .where(
+        and(
+          eq(tickets.systemState, "review"),
+          isNotNull(tickets.needsMainMergedAt),
+          isNull(tickets.assigneeAgentId),
+          eq(companies.paused, false),
+          lte(tickets.lastActivityAt, new Date(t.getTime() - limits.missedAfterMs)),
+          isNull(tickets.monitorAt),
+          sql`not ${cantMoveFor(tickets, { planByCard: true })}`,
+        ),
+      );
+    for (const { ticket } of unassignedMarked) {
+      if (ticket.checkHoldAt) continue;
+      const [liveCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticket.id), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
+      if (liveCheck) continue;
+      const ticketRuns = await db.select({ lastEventAt: runs.lastEventAt, endedAt: runs.endedAt }).from(runs).where(eq(runs.ticketId, ticket.id));
+      if (ticketRuns.some((r) => !r.endedAt)) continue;
+      const lastActive = ticketRuns.reduce<Date>((m, r) => later(later(m, r.lastEventAt), r.endedAt)!, ticket.lastActivityAt);
+      if (t.getTime() - lastActive.getTime() < limits.missedAfterMs) continue;
+      const key = `missed:${ticket.id}:unassigned`;
+      const [already] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.companyId, ticket.companyId), eq(decisions.dedupeKey, key))).limit(1);
+      if (already) continue;
+      const row = await opts.alert({
+        companyId: ticket.companyId,
+        kind: "looks_stuck",
+        from: "scrum_master",
+        duty: true,
+        ticketId: ticket.id,
+        about: [],
+        question: `"${ticket.title}" is finished work waiting in Review for its author to merge main or hand it in again, but nobody is assigned to it. Assign it, or say why it is stuck.`,
+        options: ["Assign it", "Got it"],
+        recommended: "Assign it",
+        dedupeKey: key,
+        clearWhen: [{ kind: "ticketDone", ticketId: ticket.id }],
+      });
+      if (row) result.gaveUp++;
     }
     return result;
   }

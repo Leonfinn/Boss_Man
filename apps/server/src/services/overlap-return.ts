@@ -53,6 +53,42 @@ export const DECLINED_WHY = {
 export type DeclinedWhy = keyof typeof DECLINED_WHY;
 
 /**
+ * BOS-4542 review: the "needs main merged" mark covers several reasons (a real clash, a renumber Boss Man did, a new
+ * head, a try that gave no answer). Only a real clash asks the author to merge main; the rest ask for a hand-in on the
+ * head they have. One source for the Board tag, wake, state note and ticket message, so they never contradict.
+ */
+export function needsMainMergedLabel(why: DeclinedWhy | null | undefined): string {
+  if (!why || why === "clash") return "merge main";
+  if (why === "migration_renumbered") return "hand in the new head";
+  return "hand in again";
+}
+
+/** The name the wake note gives the mark itself, so it matches the reason (only a clash is "needs main merged"). */
+export function needsMainMergedMarkLabel(why: DeclinedWhy | null | undefined): string {
+  if (!why || why === "clash") return "needs main merged";
+  if (why === "migration_renumbered") return "needs hand-in on the new head";
+  return "needs hand-in again";
+}
+
+export function needsMainMergedStateNote(why: DeclinedWhy, reasonText: string): string {
+  if (why === "clash") return `Needs main merged: the same-files hold lifted, but ${reasonText}. It stays in Review; merge main into your branch, run your checks, then move this ticket to review again.`;
+  if (why === "migration_renumbered") return `Needs hand-in: the same-files hold lifted, but ${reasonText}. It stays in Review; run your checks on the new head, then move this ticket to review again.`;
+  return `Needs hand-in again: the same-files hold lifted and it could not return to review by itself (${reasonText}). It stays in Review; merge main only if it clashes, run your checks, then move this ticket to review again.`;
+}
+
+export function needsMainMergedMessage(why: DeclinedWhy, reasonText: string): string {
+  if (why === "clash") return `The ticket it was held behind has merged. Boss Man could not open this ticket's reviews by itself: ${reasonText}. It stays in Review; merge main into your branch, run your checks, then move this ticket to review again.`;
+  if (why === "migration_renumbered") return `The ticket it was held behind has merged. Boss Man merged main into your branch and renumbered its database update: ${reasonText}. It stays in Review; run your checks on the new head, then move this ticket to review again.`;
+  return `The ticket it was held behind has merged. Boss Man could not open this ticket's reviews by itself: ${reasonText}. It stays in Review; merge main only if it clashes, run your checks, then move this ticket to review again.`;
+}
+
+export function needsMainMergedNextStep(why: DeclinedWhy): string {
+  if (why === "clash") return "Merge main into your branch, run your checks, then move this ticket to review again: the quick check runs on the new head and the reviews open when it passes.";
+  if (why === "migration_renumbered") return "Run your checks on the new head, then move this ticket to review again: the quick check runs on it and the reviews open when it passes.";
+  return "Merge main only if it clashes; if it doesn't, keep the head as it is (an unneeded merge is a new head and costs a new quick check). Then move this ticket to review again: the quick check runs on the new head and the reviews open when it passes.";
+}
+
+/**
  * BOS-4495: the answer to the clean-with-main try. A plain boolean still works (true is clean, false is a clash).
  * `renumber` (BOS-4470): it merges, but only once its database update takes a new number.
  */
@@ -230,8 +266,9 @@ export async function returnHeldToReviewOutcome(db: Db, ticketId: string, d: Ove
   };
   /** The hold this release began under is gone: another release returned the ticket (success), or a newer hold stands. */
   const lost = async (detail: Record<string, unknown> = {}): Promise<ReturnHeldOutcome> => {
-    const [cur] = await db.select({ systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt }).from(tickets).where(eq(tickets.id, ticketId));
-    if (cur?.systemState === "review") return cur.reviewHeldAt ? declined("held_again", detail) : { returned: true };
+    const [cur] = await db.select({ systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt, needsMainMergedAt: tickets.needsMainMergedAt }).from(tickets).where(eq(tickets.id, ticketId));
+    // BOS-4542 review: another release that marked it needs-main-merged already owns the outcome (and its wake).
+    if (cur?.systemState === "review") return cur.reviewHeldAt || cur.needsMainMergedAt ? declined("held_again", detail) : { returned: true };
     return declined("move_lost", detail);
   };
   try {

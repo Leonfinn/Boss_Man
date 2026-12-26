@@ -32,7 +32,7 @@ import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./
 import { STARTED_ON_WAKE, systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
 import { blockedHolds, lastBlockerFinishedAt, openBlockers, ticketBlockerFinished } from "./ticket-links.js";
-import { DECLINED_WHY, type DeclinedWhy, type ReturnHeldOutcome } from "./overlap-return.js";
+import { DECLINED_WHY, needsMainMergedMarkLabel, needsMainMergedMessage, needsMainMergedNextStep, needsMainMergedStateNote, type DeclinedWhy, type ReturnHeldOutcome } from "./overlap-return.js";
 import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
@@ -1065,7 +1065,16 @@ export function schedulerService(
         }
         // BOS-3713: how to wait is HOW_TO_WAIT, once: it is one of the starter rules every prompt carries (builtInRulesFor), not repeated here.
         lines.push("", PLAIN_SUMMARY_RULE);
-        if (!reviewing) lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
+        if (!reviewing)
+          lines.push(
+            "",
+            "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." +
+              (t.t.systemState === "review"
+                ? t.t.needsMainMergedAt
+                  ? " This ticket is in review waiting for its author to merge main or hand in its new head: once you have done what the state note asks, a set_ticket_state to review hands in the new head for its quick check and opens its reviews; it is not a note-only update (ticket_reply also works for a note only)."
+                  : " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)."
+                : ""),
+          );
         // BOS-4425: plan mode is the assignee's work, not an approver's (or a reviewer's, or a short reply run's).
         if (t.t.planFirst && !t.t.planApprovedAt && t.t.assigneeAgentId === agent.id && !reviewing && !isReplyLane(w.reason) && w.reason !== WATCH_REASON) lines.push("", planFirstText(agent.agentKind));
         else if (t.t.plan && t.t.planApprovedAt) lines.push("", "The approved plan for this ticket:", cut(t.t.plan, 8000, () => "read the full ticket with tickets read"));
@@ -3381,7 +3390,7 @@ export function schedulerService(
       const written = await endHoldIfSame(db, cur.id, began, async (tx) => {
         const [m] = await tx
           .update(tickets)
-          .set({ reviewHeldAt: null, needsMainMergedAt: at, stateNote: `Needs main merged: the same-files hold lifted, but it could not return to review by itself (${reasonText}). It stays in Review; merge main and move it to review again.`, stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
+          .set({ reviewHeldAt: null, needsMainMergedAt: at, stateNote: needsMainMergedStateNote(reason, reasonText), stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
           .where(and(eq(tickets.id, cur.id), eq(tickets.systemState, "review"), isNull(tickets.needsMainMergedAt)))
           .returning({ id: tickets.id, assigneeAgentId: tickets.assigneeAgentId, companyId: tickets.companyId });
         return { marked: m ?? null };
@@ -3389,16 +3398,16 @@ export function schedulerService(
       if (!written) return false;
       const marked = written.marked;
       if (!marked) return true;
-      await record(db, { companyId: marked.companyId, ticketId: marked.id, kind: "needs_main_merged", summary: `Needs main merged: the same-files hold lifted and it could not return to review by itself (${reasonText}). It stays in Review for its author.`, at });
-      await db.insert(ticketMessages).values({ companyId: marked.companyId, ticketId: marked.id, author: "system", text: `The ticket it was held behind has merged. Boss Man could not open this ticket's reviews by itself: ${reasonText}. It stays in Review; merge main into your branch, then move this ticket to review again.` });
+      await record(db, { companyId: marked.companyId, ticketId: marked.id, kind: "needs_main_merged", summary: `Needs main merged: the same-files hold lifted and it could not return to review by itself (${reasonText}). It stays in Review for its author.`, detail: { why: reason }, at });
+      await db.insert(ticketMessages).values({ companyId: marked.companyId, ticketId: marked.id, author: "system", text: needsMainMergedMessage(reason, reasonText) });
       if (!marked.assigneeAgentId) return true;
-      const base = await unblockedNote(db, marked.id).catch(() => undefined);
-      const nextStep = reason === "migration_renumbered" ? "Run your checks on the new head, then move this ticket to review again: its reviews open on that head." : "Merge main into your branch, run your checks, then move this ticket to review again: the quick check runs on the new head and the reviews open when it passes.";
+      const base = await unblockedNote(db, marked.id, undefined, { mergeNeeded: reason === "clash" }).catch(() => undefined);
+      const nextStep = needsMainMergedNextStep(reason);
       await this.notify(marked.assigneeAgentId, {
         ticketId: marked.id,
         reason: "unblocked",
         causedByRunId,
-        note: `${base ? `${base}\n` : ""}Boss Man could not open this ticket's reviews by itself: ${reasonText}. It stays in Review, marked "needs main merged", so it does not wait for a start slot. ${nextStep}`,
+        note: `${base ? `${base}\n` : ""}Boss Man could not open this ticket's reviews by itself: ${reasonText}. It stays in Review, marked "${needsMainMergedMarkLabel(reason)}", so it does not wait for a start slot. ${nextStep}`,
       });
       return true;
     },

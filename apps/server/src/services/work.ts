@@ -30,11 +30,12 @@ import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
 import { heldBeforeReviewLine } from "./overlap-hold.js";
+import { DECLINED_WHY, needsMainMergedLabel, type DeclinedWhy } from "./overlap-return.js";
 import { activeDeferredFor } from "./ci-preflight.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
 import { closeWaits, describeWait, type ResolvedWait } from "./event-waits.js";
-import { agents, checkJobs, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
+import { activity, agents, checkJobs, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
 import { baselineRefusal } from "./hand-offs.js";
 import { looksStuck, type StuckFlag } from "./board-stuck.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
@@ -427,8 +428,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // BOS-4231: a held ticket whose quick check passed and whose GitHub CI is deferred (a refused push or an open fix).
       const deferredCi = await activeDeferredFor(db, [...beingChecked]);
       // BOS-3884 / BOS-4542: finished work held before review (same files), or waiting in Review for its author to merge
-      // main, has no review open on purpose either; it shows "Held · waits on BOS-n (same files)" or "Held · merge main"
-      // in Review and is nobody's to act on.
+      // main or hand it in again, has no review open on purpose either; it shows "Held · waits on BOS-n (same files)" or
+      // "Held · merge main" / "Held · hand in again" in Review and is nobody's to act on. The marked label follows the
+      // reason the release recorded, so a renumber or a new head does not claim a merge is needed.
       const heldBeforeReview = new Map<string, string>();
       {
         const marked = [
@@ -436,9 +438,23 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           ...offBoardReview.map((id) => byId.get(id)!).filter((t) => t && (t.reviewHeldAt || t.needsMainMergedAt) && !t.checkHoldAt),
         ];
         const [co] = marked.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
+        const markedNeedsMain = marked.filter((t) => !!t.needsMainMergedAt);
+        const whyById = new Map<string, DeclinedWhy>();
+        if (markedNeedsMain.length) {
+          const markRows = await db
+            .select({ ticketId: activity.ticketId, detail: activity.detail })
+            .from(activity)
+            .where(and(inArray(activity.ticketId, markedNeedsMain.map((t) => t.id)), eq(activity.kind, "needs_main_merged")))
+            .orderBy(desc(activity.at));
+          for (const r of markRows) {
+            if (!r.ticketId || whyById.has(r.ticketId)) continue;
+            const why = (r.detail as { why?: string } | null)?.why;
+            if (why && why in DECLINED_WHY) whyById.set(r.ticketId, why as DeclinedWhy);
+          }
+        }
         for (const t of marked) {
           if (t.needsMainMergedAt) {
-            heldBeforeReview.set(t.id, "merge main");
+            heldBeforeReview.set(t.id, needsMainMergedLabel(whyById.get(t.id)));
             continue;
           }
           const line = await heldBeforeReviewLine(db, t.id, co?.prefix);

@@ -372,7 +372,7 @@ export type Ticket = {
   mergeCommit?: string | null;
   /** In review and not the owner's to act on: still with its reviewers, or approved by all of them and only merging (BOS-667). */
   reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null;
-  /** BOS-3884: with reviewStage "held_before_review", what it waits on ("waits on BOS-12 (same files)"); its reviews open after that merges. */
+  /** BOS-3884 / BOS-4542: with reviewStage "held_before_review", what it waits on ("waits on BOS-12 (same files)", "clashes with BOS-12 in app.ts") or what its author was asked to do ("merge main", "hand in again", "hand in the new head"). */
   heldBeforeReview?: string | null;
   /** BOS-1906: with reviewStage "checking", where its quick check stands ("running now", "no. 3 in line"). */
   checkLine?: string | null;

@@ -28,7 +28,7 @@ const project = { id: "p1", companyId: "c1", name: "Development", repoUrl: "http
 const board = () => ({
   project, workingAgents: 0, withoutTicket: [],
   columns: [
-    { id: "col0", name: "Review", systemState: "review", wipLimit: null, tickets: [ticket("h1", 1, LONG), ticket("h2", 2, OLD)] },
+    { id: "col0", name: "Review", systemState: "review", wipLimit: null, tickets: [ticket("h1", 1, LONG), ticket("h2", 2, OLD), ticket("h3", 3, "merge main"), ticket("h4", 4, "hand in again")] },
     { id: "col1", name: "Done", systemState: "done", wipLimit: null, tickets: [] },
   ],
 });
@@ -42,15 +42,24 @@ const measure = () =>
       return { text: (e.textContent ?? "").trim(), title: e.title, cutX: e.scrollWidth - e.clientWidth, cutY: e.scrollHeight - e.clientHeight, inside: box.left >= card.left && box.right <= card.right && box.bottom <= card.bottom, height: box.height };
     });
 
-describe("the words of a held ticket's tag (BOS-4470)", () => {
+describe("the words of a held ticket's tag (BOS-4470, BOS-4542)", () => {
   it("shows the file's name without its folders, and leaves a line with no file as it is", () => {
     expect(heldWords("clashes with BOS-12 in apps/server/src/app.ts")).toBe("clashes with BOS-12 in app.ts");
     expect(heldWords("clashes with BOS-12 in README.md")).toBe("clashes with BOS-12 in README.md");
     expect(heldWords(OLD)).toBe(OLD);
+    expect(heldWords("merge main")).toBe("merge main");
+    expect(heldWords("hand in again")).toBe("hand in again");
+    expect(heldWords("hand in the new head")).toBe("hand in the new head");
   });
   it("the tooltip has the full path, and says a merge was tried only when one was", () => {
     expect(heldTitle("clashes with BOS-12 in apps/server/src/app.ts")).toContain("tried the merge, and this branch clashes with BOS-12 in apps/server/src/app.ts");
     expect(heldTitle(OLD)).not.toContain("tried the merge");
+  });
+  it("the marked Review states get their own tooltip: what the developer was asked to do, not another ticket's merge", () => {
+    expect(heldTitle("merge main")).toBe("Finished, but it needs main merged: its developer has been asked to do it, and its reviews open after that.");
+    expect(heldTitle("hand in again")).toContain("hand it in again");
+    expect(heldTitle("hand in the new head")).toContain("hand it in again");
+    for (const line of ["merge main", "hand in again", "hand in the new head"]) expect(heldTitle(line)).not.toContain("this ticket");
   });
 });
 
@@ -61,7 +70,7 @@ describe.skipIf(!browser || !server)("the held tag on a Board card, in a real br
       const page = await openApp(browser!, server!, { width, height, hasTouch: touch, pixelRatio: touch ? 3 : 1, api: { "/api/projects/p1/board": board(), "/api/companies/c1/projects": [project] } });
       try {
         const tags = (await page.evaluate(measure)) as ReturnType<typeof measure>;
-        expect(tags.map((t) => t.text).sort()).toEqual(["Held · clashes with BOS-4465 in merge-queue-held-before-review-render.test.tsx", `Held · ${OLD}`]);
+        expect(tags.map((t) => t.text).sort()).toEqual(["Held · clashes with BOS-4465 in merge-queue-held-before-review-render.test.tsx", "Held · hand in again", "Held · merge main", `Held · ${OLD}`]);
         for (const t of tags) {
           expect(t.cutX, t.text).toBeLessThanOrEqual(1);
           expect(t.cutY, t.text).toBeLessThanOrEqual(1);
@@ -69,6 +78,8 @@ describe.skipIf(!browser || !server)("the held tag on a Board card, in a real br
           expect(t.height).toBeGreaterThan(0);
         }
         expect(tags.find((t) => t.text.includes("clashes"))!.title).toContain("apps/web/test/merge-queue-held-before-review-render.test.tsx");
+        expect(tags.find((t) => t.text === "Held · merge main")!.title).toContain("its developer has been asked to do it");
+        expect(tags.find((t) => t.text === "Held · hand in again")!.title).toContain("hand it in again");
         expect(await page.evaluate(contentEdgeProblems, { boxSelector: ".ticket" })).toEqual([]);
       } finally {
         await page.close();

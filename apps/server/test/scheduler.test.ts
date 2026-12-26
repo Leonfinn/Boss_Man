@@ -1106,6 +1106,29 @@ describe("scheduler", () => {
     expect(ctx.commands.find((c) => c.agentId === worker.id)!.prompt).not.toContain(rule);
   });
 
+  it("tells a woken author of a ticket waiting for main merged that hand-in opens reviews, not that the move only updates the note", async () => {
+    ctx = await setup({ instance: 2 });
+    const [marked] = await ctx.db
+      .insert(tickets)
+      .values({ companyId: ctx.company.id, projectId: ctx.project.id, title: "Waiting for main merged", assigneeAgentId: ctx.ceo.id, systemState: "review", needsMainMergedAt: new Date() })
+      .returning();
+    const [plain] = await ctx.db
+      .insert(tickets)
+      .values({ companyId: ctx.company.id, projectId: ctx.project.id, title: "Ordinary review", assigneeAgentId: ctx.ceo.id, systemState: "review" })
+      .returning();
+    await ctx.scheduler.wake({ agentId: ctx.ceo.id, ticketId: marked!.id, reason: "unblocked", note: "Merge main and hand in." });
+    await ctx.tick();
+    const markedPrompt = ctx.commands[0]!.prompt;
+    expect(markedPrompt).toContain("a set_ticket_state to review hands in the new head for its quick check and opens its reviews");
+    expect(markedPrompt).not.toContain("only updates the note and does not re-request reviews");
+    await ctx.endRun(ctx.commands[0]!.runId);
+
+    await ctx.scheduler.wake({ agentId: ctx.ceo.id, ticketId: plain!.id, reason: "unblocked", note: "Note refreshed." });
+    await ctx.tick();
+    const plainPrompt = ctx.commands[1]!.prompt;
+    expect(plainPrompt).toContain("a set_ticket_state to review only updates the note and does not re-request reviews");
+  });
+
   it("launches higher priority first when capacity is short", async () => {
     ctx = await setup({ instance: 1 });
     const worker = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer" })).json();

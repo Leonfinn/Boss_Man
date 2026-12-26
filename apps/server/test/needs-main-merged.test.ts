@@ -10,7 +10,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkJobs, decisions, expectations, projects, reviewRequests, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, checkJobs, decisions, expectations, projects, reviewRequests, runs, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { MISSED_REASON } from "../src/services/scheduler.js";
 import { issueRunToken } from "../src/mcp.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { OVERLAP_HOLD_KIND, RELEASE_WAIT_MS, releaseLeftOverlapHolds, settleHeldBeforeReview } from "../src/services/overlap-hold.js";
@@ -149,9 +150,41 @@ describe("BOS-4542: a declined release stays in Review marked needs main merged"
     expect(woke[0]!.agentId).toBe(ctx.dev.id);
     expect(woke[0]!.note).toContain("does not merge cleanly with main");
     expect(woke[0]!.note).toContain('marked "needs main merged"');
+    expect(woke[0]!.note).toContain("Merge main into your branch");
+    // A real clash asks for a merge, so the base release note must not also say to keep the head.
+    expect(woke[0]!.note).not.toContain("keep the head as it is");
+    expect(after.stateNote).toContain("merge main into your branch");
+    const msgs = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
+    expect(msgs.some((m) => m.text.includes("merge main into your branch"))).toBe(true);
     const board = (await ctx.req("GET", `/api/projects/${ctx.project.id}/board`)).json() as { columns: Array<{ tickets: Array<{ id: string; reviewStage?: string | null; heldBeforeReview?: string | null; waitingOnOwner?: boolean; noReviewer?: boolean }> }> };
     const card = board.columns.flatMap((c) => c.tickets).find((t) => t.id === b.id)!;
     expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: "merge main", waitingOnOwner: false, noReviewer: false });
+  });
+
+  it("a non-clash decline (a new head) asks for a hand-in again and keeps the keep-the-head advice, not a merge", async () => {
+    const a = await mergedBlocker();
+    await standIn({ status: "prepared" });
+    ctx.setHead(NEW_HEAD);
+    const b = await heldInReview(a.id, "New head to hand in");
+    expect(await ctx.scheduler.releaseIfUnblocked(b.id)).toBe(true);
+    const after = await row(b.id);
+    expect(after.systemState).toBe("review");
+    expect(after.needsMainMergedAt).not.toBeNull();
+    expect(after.stateNote).toContain("Needs hand-in again");
+    expect(after.stateNote).toContain("head moved since its last passing quick check");
+    expect(after.stateNote).toEqual(expect.stringContaining("merge main only if it clashes"));
+    const woke = await unblocked(b.id);
+    expect(woke).toHaveLength(1);
+    expect(woke[0]!.note).toContain("head moved since its last passing quick check");
+    expect(woke[0]!.note).toContain("keep the head as it is");
+    expect(woke[0]!.note).not.toContain("Merge main into your branch");
+    expect(woke[0]!.note).toContain('marked "needs hand-in again"');
+    const msgs = await ctx.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, b.id));
+    expect(msgs.some((m) => m.text.includes("merge main only if it clashes"))).toBe(true);
+    const board = (await ctx.req("GET", `/api/projects/${ctx.project.id}/board`)).json() as { columns: Array<{ tickets: Array<{ id: string; reviewStage?: string | null; heldBeforeReview?: string | null }> }> };
+    const card = board.columns.flatMap((c) => c.tickets).find((t) => t.id === b.id)!;
+    expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: "hand in again" });
+    expect(await reviews(b.id)).toEqual([]);
   });
 
   it("still wakes the author at the agent's in-progress limit and sets no start-slot hold", async () => {
@@ -377,5 +410,177 @@ describe("BOS-4542: a batch of slow releases is time-budgeted across sweep passe
       expect(await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, b.id))).toEqual([]);
       expect(await unblocked(b.id)).toHaveLength(1);
     }
+  });
+});
+
+describe("BOS-4542 review: the safety net, restarts, and the old-round skip", () => {
+  const missed = (id: string) => ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, id), eq(wakes.reason, MISSED_REASON)));
+  const freshApp = () =>
+    buildApp({ db: ctx.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock });
+  const diffData = () => ({
+    baseCommit: "a".repeat(40),
+    head: HEAD,
+    tree: "t".repeat(40),
+    commits: [{ sha: HEAD, subject: "The change" }],
+    files: [{ path: "x.ts", added: 1, removed: 0 }],
+    diff: "diff",
+    truncated: false,
+  });
+  const conflictData = { status: "conflicts", commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40), conflicts: ["x.ts"] };
+
+  it("a lost first wake is re-woken once after the 30-minute limit, then escalated to the Scrum Master or CEO", async () => {
+    const a = await mergedBlocker();
+    await standIn({ status: "conflicts" });
+    const b = await heldInReview(a.id, "Lost wake chain");
+    await ctx.scheduler.releaseIfUnblocked(b.id);
+    const first = await unblocked(b.id);
+    expect(first).toHaveLength(1);
+    const at = clock.getTime();
+    // The author got the first wake and its run ended without a hand-in.
+    await ctx.db.update(wakes).set({ status: "launched" }).where(eq(wakes.id, first[0]!.id));
+    await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: b.id, startedAt: new Date(at), endedAt: new Date(at), lastEventAt: new Date(at), outcome: "end_turn" });
+
+    clock = new Date(at + 31 * 60_000);
+    expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 1, gaveUp: 0 } });
+    const again = await missed(b.id);
+    expect(again).toHaveLength(1);
+    expect(again[0]!.agentId).toBe(ctx.dev.id);
+    expect(again[0]!.note).toContain("still in Review");
+    expect(again[0]!.note).toContain("Merge main into your branch");
+    expect((await row(b.id)).needsMainMergedAt).not.toBeNull();
+
+    // That re-wake is spent on another run with no hand-in: past the next window it escalates instead of waking for ever.
+    const t1 = clock.getTime();
+    await ctx.db.update(wakes).set({ status: "launched" }).where(eq(wakes.id, again[0]!.id));
+    await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: b.id, startedAt: new Date(t1), endedAt: new Date(t1), lastEventAt: new Date(t1), outcome: "end_turn" });
+    clock = new Date(t1 + 4 * 3_600_000 + 60_000);
+    expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0, gaveUp: 1 } });
+    expect(await missed(b.id)).toHaveLength(1);
+    const cards = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.co.company.id), sql`${decisions.dedupeKey} like ${`missed:${b.id}:%`}`));
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("looks stuck");
+    expect(cards[0]!.question).toContain("waits in Review");
+  });
+
+  it("the safety net stays quiet while the author has a live run or the ticket has a queued/running check", async () => {
+    const a = await mergedBlocker();
+    await standIn({ status: "conflicts" });
+    const b = await heldInReview(a.id, "Quiet while busy");
+    await ctx.scheduler.releaseIfUnblocked(b.id);
+    const first = await unblocked(b.id);
+    await ctx.db.update(wakes).set({ status: "launched" }).where(eq(wakes.id, first[0]!.id));
+    const at = clock.getTime();
+    clock = new Date(at + 31 * 60_000);
+
+    const [live] = await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: b.id, startedAt: clock, outcome: null }).returning();
+    expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0, gaveUp: 0 } });
+    expect(await missed(b.id)).toEqual([]);
+
+    // The run ended long ago; a queued check still holds the wake off.
+    await ctx.db.update(runs).set({ endedAt: new Date(at), lastEventAt: new Date(at) }).where(eq(runs.id, live!.id));
+    const [job] = await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: b.id, kind: "pre_review", scope: "quick", commit: NEW_HEAD, tree: "tree-busy", state: "queued" }).returning();
+    expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0, gaveUp: 0 } });
+    await ctx.db.update(checkJobs).set({ state: "running" }).where(eq(checkJobs.id, job!.id));
+    expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0, gaveUp: 0 } });
+    expect(await missed(b.id)).toEqual([]);
+  });
+
+  it("a restart between the release and the mark: the fresh server's sweep releases it, marks it and wakes its author once", async () => {
+    const a = await mergedBlocker();
+    const b = await heldInReview(a.id, "Restart before mark");
+    const reg = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/runner`, {})).json() as { runnerId: string };
+    let oldRequest: string | null = null;
+    let onOldAsked: (() => void) | null = null;
+    const oldAsked = new Promise<void>((r) => (onOldAsked = r));
+    ctx.runners.connect(
+      reg.runnerId,
+      (c) => {
+        if (c.type === "workspace.diff") queueMicrotask(() => ctx.runners.resolveReply({ requestId: c.requestId, ok: true, data: diffData() as never }));
+        if (c.type === "workspace.merge") {
+          oldRequest = c.requestId;
+          onOldAsked?.();
+        }
+        return true;
+      },
+      [],
+    );
+    const old = ctx.scheduler.releaseIfUnblocked(b.id);
+    await oldAsked;
+    expect(oldRequest).not.toBeNull();
+
+    // The server restarts while the old clean-with-main try is still out; the fresh server has an empty try queue.
+    const fresh = await freshApp();
+    try {
+      fresh.runners.connect(
+        reg.runnerId,
+        (c) => {
+          if (c.type === "workspace.diff") queueMicrotask(() => fresh.runners.resolveReply({ requestId: c.requestId, ok: true, data: diffData() as never }));
+          if (c.type === "workspace.merge") queueMicrotask(() => fresh.runners.resolveReply({ requestId: c.requestId, ok: true, data: conflictData as never }));
+          return true;
+        },
+        [],
+      );
+      await settleHeldBeforeReview(ctx.db, (id) => fresh.scheduler.releaseIfUnblocked(id));
+      // The old release finally gets its conflict too: it sees the mark and does not mark or wake a second time.
+      ctx.runners.resolveReply({ requestId: oldRequest!, ok: true, data: conflictData as never });
+      expect(await old).toBe(false);
+    } finally {
+      await fresh.app.close();
+    }
+    const after = await row(b.id);
+    expect(after).toMatchObject({ systemState: "review", reviewHeldAt: null });
+    expect(after.needsMainMergedAt).not.toBeNull();
+    expect(await unblocked(b.id)).toHaveLength(1);
+    expect(await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, "needs_main_merged")))).toHaveLength(1);
+  });
+
+  it("a restart between the mark and the wake: the mark survives, and the fresh server's missed-work sweep re-wakes the author", async () => {
+    const a = await mergedBlocker();
+    await standIn({ status: "conflicts" });
+    const b = await heldInReview(a.id, "Restart after mark");
+    await ctx.scheduler.releaseIfUnblocked(b.id);
+    expect((await row(b.id)).needsMainMergedAt).not.toBeNull();
+    // The mark transaction committed but the process died before the wake reached the queue.
+    await ctx.db.delete(wakes).where(eq(wakes.ticketId, b.id));
+    const fresh = await freshApp();
+    try {
+      clock = new Date(clock.getTime() + 10 * 60_000);
+      expect(await fresh.sweeps.run()).toMatchObject({ missedWork: { woken: 0, gaveUp: 0 } });
+      expect(await missed(b.id)).toEqual([]);
+      clock = new Date(clock.getTime() + 25 * 60_000);
+      expect(await fresh.sweeps.run()).toMatchObject({ missedWork: { woken: 1, gaveUp: 0 } });
+      const again = await missed(b.id);
+      expect(again).toHaveLength(1);
+      expect(again[0]!.note).toContain("still in Review");
+    } finally {
+      await fresh.app.close();
+    }
+  });
+
+  it("a marked ticket later unassigned raises one card to have it assigned instead of sitting silent", async () => {
+    const a = await mergedBlocker();
+    await standIn({ status: "conflicts" });
+    const b = await heldInReview(a.id, "Unassigned while marked");
+    await ctx.scheduler.releaseIfUnblocked(b.id);
+    await ctx.db.update(tickets).set({ assigneeAgentId: null }).where(eq(tickets.id, b.id));
+    clock = new Date(clock.getTime() + 31 * 60_000);
+    expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0, gaveUp: 1 } });
+    const cards = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.co.company.id), eq(decisions.dedupeKey, `missed:${b.id}:unassigned`)));
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("nobody is assigned");
+    expect(cards[0]!.options).toEqual(["Assign it", "Got it"]);
+    // A second pass leaves the open card alone.
+    expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0, gaveUp: 0 } });
+  });
+
+  it("approvedUnmerged skips a marked ticket with an older approved round: no retry and no merge-didn't-finish card", async () => {
+    const a = await mergedBlocker();
+    await standIn({ status: "conflicts" });
+    const b = await heldInReview(a.id, "Marked with an old approved round");
+    await ctx.scheduler.releaseIfUnblocked(b.id);
+    await ctx.db.insert(reviewRequests).values({ ticketId: b.id, kind: "code", reviewerAgentId: ctx.dev.id, round: 1, seq: 0, status: "approved", createdAt: new Date(clock.getTime() - 2 * 3_600_000), decidedAt: new Date(clock.getTime() - 3_600_000) });
+    clock = new Date(clock.getTime() + 2 * 3_600_000);
+    expect(await ctx.sweeps.run()).toMatchObject({ unmergedApprovals: 0 });
+    expect(await ctx.db.select().from(decisions).where(eq(decisions.dedupeKey, `merge-stuck:${b.id}`))).toEqual([]);
   });
 });

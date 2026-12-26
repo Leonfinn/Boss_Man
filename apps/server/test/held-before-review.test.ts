@@ -140,7 +140,7 @@ describe("held before review stays in Review (BOS-3884)", () => {
     const after = await row(b.id);
     expect(after).toMatchObject({ systemState: "review", reviewHeldAt: null });
     expect(after.needsMainMergedAt).not.toBeNull();
-    expect(after.stateNote).toContain("Needs main merged");
+    expect(after.stateNote).toContain("Needs hand-in again");
     expect(await reviews(b.id)).toEqual([]);
     const woke = await unblocked(b.id);
     expect(woke).toHaveLength(1);
