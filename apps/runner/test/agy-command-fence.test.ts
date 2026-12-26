@@ -97,6 +97,16 @@ describe.skipIf(!gateWorks).each([["on", true], ["off", false]] as const)("the s
     return agyStarts(fenced, starts, env);
   };
 
+  it("starts from the system's own perl, never one a command could have put first on PATH (BOS-4449)", (ctx) => {
+    const fakes = path.join(root, "fakes");
+    mkdirSync(fakes);
+    writeFileSync(path.join(fakes, "perl"), `#!/bin/sh\necho FAKE_PERL >&2\nexec /usr/bin/perl "$@"\n`, { mode: 0o755 });
+    const r = go([["pty", "bash", "-c", "echo RAN"]], { PATH: `${fakes}:${process.env.PATH}` });
+    if (!r) return ctx.skip();
+    expect(r.out).toEqual(["RAN\n"]);
+    expect(r.stderr).not.toContain("FAKE_PERL");
+  });
+
   it("lets agy start a command on a terminal, and the command start what it likes", (ctx) => {
     const r = go([["pty", "bash", "-c", "echo RAN; env printf 'child\\n'; /bin/bash -c 'echo nested; sh -c \"echo deeper\"'"]]);
     if (!r) return ctx.skip();
@@ -144,8 +154,12 @@ describe.skipIf(!gateWorks || !canFence)("what a fenced run's commands can reach
     const config = path.join(agyDir, "gemini", "config", "mcp_config.json");
     // The stand-in agy is the parent of the command's session leader; bash keeps the shell's own id in $$.
     const agyPid = 'agy=$(sed -n "s/^PPid:[[:space:]]*//p" /proc/$$/status); grep -qa fake-agy-starter /proc/$agy/cmdline || { echo "not agy"; exit; }';
+    // The start gate is agy's parent and was started with the same logins (BOS-4449).
+    const gatePid = `${agyPid}; gate=$(sed -n "s/^PPid:[[:space:]]*//p" /proc/$agy/status); grep -qa agy-gate.pl /proc/$gate/cmdline || { echo "not the gate"; exit; }`;
     const cat = (f: string) => `cat ${f} 2>&1; echo "exit $?"`;
     const { out } = agyStarts(true, [
+      ["pty", "bash", "-c", `${gatePid}; cat /proc/$gate/environ 2>&1; echo "exit $?"`],
+      ["pty", "bash", "-c", `${gatePid}; cat /proc/$gate/mem 2>&1; echo "exit $?"`],
       ["pty", "bash", "-c", cat(signIn)],
       ["pty", "bash", "-c", cat(config)],
       ["pty", "bash", "-c", `/bin/bash -c '${cat(config)}'`],
@@ -157,7 +171,7 @@ describe.skipIf(!gateWorks || !canFence)("what a fenced run's commands can reach
       ["pty", "bash", "-c", `cat ${path.join(wrapper, "bash")} 2>&1; echo "exit $?"`],
     ]);
     for (const [i, o] of out.entries()) expect(o, `start ${i}`).toMatch(/Permission denied[^]*exit [12]\n$/);
-    expect(out).toHaveLength(9);
+    expect(out).toHaveLength(11);
     expect(out.join("")).not.toMatch(/SIGN_IN|TOOL_SERVER_LOGINS/);
   });
 

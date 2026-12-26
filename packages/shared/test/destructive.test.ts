@@ -2303,32 +2303,31 @@ describe("sed scripts that run a program, however they are spelled (BOS-4601)", 
     expect(evaluatePermission(exec(`sed "e'id'" f`), []).outcome).toBe("owner");
   });
 
-  it("reads a 100,000-character script in time that grows in line with its length", () => {
+  // One case per shape (BOS-4888): the check is CPU time, but vitest's own 5 s limit is wall-clock. With all seven shapes
+  // in one test they shared it, and one stall on a busy GitHub machine used it up with every CPU limit below still met.
+  it.each([
+    ["edits", "", "s/a/b/;", true],
+    ["one long pattern", "s/", "[[:e", false],
+    ["bracket classes", "/", "[[:alpha:]/]", false],
+    ["open brackets", "/", "[[.", false],
+    ["comments", "", "#e\n", true],
+    ["labels", "", ":a;ba;", true],
+    ["appended text", "a ", "\\\n", true],
+  ] as const)("reads a 100,000-character script in time that grows in line with its length (%s)", (name, head, unit, plain) => {
     // CPU time, not wall-clock, with the floor and cap of the BOS-4567 test below: linear work here takes a few
     // milliseconds, and a search repeated for each character takes tens of seconds.
-    const shapes: Array<[string, string, string, boolean]> = [
-      ["edits", "", "s/a/b/;", true],
-      ["one long pattern", "s/", "[[:e", false],
-      ["bracket classes", "/", "[[:alpha:]/]", false],
-      ["open brackets", "/", "[[.", false],
-      ["comments", "", "#e\n", true],
-      ["labels", "", ":a;ba;", true],
-      ["appended text", "a ", "\\\n", true],
-    ];
-    const cpu = (script: string, plain: boolean): number => {
+    const cpu = (script: string): number => {
       const start = process.cpuUsage();
       for (let i = 0; i < 3; i++) expect(evaluatePermission(exec(`sed '${script}'`), []).outcome).toBe(plain ? "allow" : "owner");
       const used = process.cpuUsage(start);
       return used.user + used.system;
     };
-    for (const [name, head, unit, plain] of shapes) {
-      const build = (len: number) => head + unit.repeat(Math.ceil(len / unit.length));
-      cpu(build(50_000), plain); // warm up
-      const half = cpu(build(50_000), plain);
-      const full = cpu(build(100_000), plain);
-      expect(full, `${name}: 50k=${half}us 100k=${full}us`).toBeLessThan(1_000_000);
-      expect(full, `${name}: 50k=${half}us 100k=${full}us`).toBeLessThanOrEqual(Math.max(half * 3, 250_000));
-    }
+    const build = (len: number) => head + unit.repeat(Math.ceil(len / unit.length));
+    cpu(build(50_000)); // warm up
+    const half = cpu(build(50_000));
+    const full = cpu(build(100_000));
+    expect(full, `${name}: 50k=${half}us 100k=${full}us`).toBeLessThan(1_000_000);
+    expect(full, `${name}: 50k=${half}us 100k=${full}us`).toBeLessThanOrEqual(Math.max(half * 3, 250_000));
   });
 });
 
@@ -2533,28 +2532,29 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
 
   // The limit is CPU time, not wall clock, so a busy machine does not trip it. A linear scan takes about 150 ms here, so a
   // GitHub runner 5 times slower still passes; a quadratic scan of 100,000 characters takes many seconds and fails.
-  it("keeps BOS-4525 inline scanners linear on 100,000-character inputs", () => {
-    const cases: Array<[string, string, "allow" | "owner"]> = [
-      ["unclosed regex f(/[ x20k", `node -e '${"f(/[ ".repeat(20_000)}'`, "allow"],
-      ["open( x20k", `python3 -c '${"open(".repeat(20_000)}'`, "owner"],
-      ["open(Path( x10k", `python3 -c '${"open(Path(".repeat(10_000)}'`, "owner"],
-      ["writeFileSync( x7.1k", `node -e '${"writeFileSync(".repeat(7_143)}'`, "owner"],
-      [".__dict__ chain 100k", `python3 -c 'a${".__dict__".repeat(11_111)}'`, "allow"],
-      ["escaped quote 100k", `python3 -c '"${'\\"'.repeat(50_000)}'`, "allow"],
-      // Round 3: safe writes each followed by an unclosed regex. A fresh regex state per write call re-read the rest of
-      // the line once per call (14 s at 88k characters against 1.6 s on main, Jane and Dougal). Each unit has a space,
-      // so no other pattern reads the script as one 100k word and hides what this case measures.
-      ['writeFileSync("/tmp/x", /[); x3.6k', `node -e '${'writeFileSync("/tmp/x", /[); '.repeat(3_600)}'`, "allow"],
-      ['writeFileSync("a", /[); x4.2k', `node -e '${'writeFileSync("a", /[); '.repeat(4_200)}'`, "allow"],
-      ['writeFileSync("a", /[ nested x4.5k', `node -e '${'writeFileSync("a", /[ '.repeat(4_500)}${")".repeat(4_500)}'`, "allow"],
-    ];
-    for (const [label, cmd, expected] of cases) {
-      const start = process.cpuUsage();
-      const res = evaluatePermission(exec(cmd), []);
-      const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
-      expect(res.outcome, label).toBe(expected);
-      expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
-    }
+  // One case per input (BOS-4888), so they don't share vitest's own 5 s wall-clock limit.
+  it.each([
+    ["unclosed regex f(/[ x20k", `node -e '${"f(/[ ".repeat(20_000)}'`, "allow"],
+    ["open( x20k", `python3 -c '${"open(".repeat(20_000)}'`, "owner"],
+    ["open(Path( x10k", `python3 -c '${"open(Path(".repeat(10_000)}'`, "owner"],
+    ["writeFileSync( x7.1k", `node -e '${"writeFileSync(".repeat(7_143)}'`, "owner"],
+    [".__dict__ chain 100k", `python3 -c 'a${".__dict__".repeat(11_111)}'`, "allow"],
+    ["escaped quote 100k", `python3 -c '"${'\\"'.repeat(50_000)}'`, "allow"],
+    // Round 3: safe writes each followed by an unclosed regex. A fresh regex state per write call re-read the rest of
+    // the line once per call (14 s at 88k characters against 1.6 s on main, Jane and Dougal). Each unit has a space,
+    // so no other pattern reads the script as one 100k word and hides what this case measures.
+    ['writeFileSync("/tmp/x", /[); x3.6k', `node -e '${'writeFileSync("/tmp/x", /[); '.repeat(3_600)}'`, "allow"],
+    ['writeFileSync("a", /[); x4.2k', `node -e '${'writeFileSync("a", /[); '.repeat(4_200)}'`, "allow"],
+    ['writeFileSync("a", /[ nested x4.5k', `node -e '${'writeFileSync("a", /[ '.repeat(4_500)}${")".repeat(4_500)}'`, "allow"],
+  ] as const)("keeps BOS-4525 inline scanners linear on 100,000-character inputs (%s)", (label, cmd, expected) => {
+    const start = process.cpuUsage();
+    const res = evaluatePermission(exec(cmd), []);
+    const cpuMs = (process.cpuUsage(start).user + process.cpuUsage(start).system) / 1000;
+    expect(res.outcome, label).toBe(expected);
+    expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(1000);
+  });
+
+  it("keeps BOS-4525 inline scanners linear on 10,000 nested vars(", () => {
     const nestedVars = `python3 -c '${"vars(".repeat(10_000)}${")".repeat(10_000)}'`;
     const start = process.cpuUsage();
     expect(commandRisks(nestedVars)).toEqual([]);
