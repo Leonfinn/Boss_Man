@@ -25,6 +25,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { ciStep } from "./merge-ci-step.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
+import { overlappingFiles } from "./review-diff-page.js";
 import { ensureSystemHold, failedQuickCheck } from "./review-holds.js";
 import { agentLimitHold } from "./agent-wip.js";
 import { holdInReady } from "./ready-hold-send-back.js";
@@ -37,6 +38,7 @@ import { logSignature } from "./known-failure-signature.js";
 import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
 import { markRemergePending } from "./remerge-pending.js";
 import { sendBackDetail } from "./boss-man-moves.js";
+import { clearClashesOf } from "./branch-clashes.js";
 
 type TicketRepo = Awaited<ReturnType<ReviewCtx["ticketWithRepo"]>>;
 /**
@@ -88,7 +90,7 @@ export type MergeAttempt = {
 };
 
 export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions, begun: Date = new Date()): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown; ciBranchPass?: boolean }> {
-  const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, afterMergeLeft, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, templates, holdForWaits, holdForSharedFailure, refuseIfHeld } = ctx;
+  const { db, deps, state: reviewState, queue, beatNow, ticketWithRepo, carriedBetween, approvedAndWaiting, refuseUnchecked, refuseCarried, announceMerged, releaseMerged, afterMergeLeft, prepareMerged, closeAfterMerge, tellCeoLiveFix, pagePriorityMerge, tellCeo, checkStuck, wait, tellAgent, templates, holdForWaits, holdForSharedFailure, refuseIfHeld } = ctx;
   const { t, repoUrl, defaultBranch, verifyCommand, deepVerifyCommand, landing, gitHost, gitApiBase, githubCi } = await ticketWithRepo(ticketId);
   // An answer to an older "merge stuck" ask can arrive after the ticket merged: nothing to do again.
   if (t.systemState === "done") return { outcome: "done", delivered: null, detail: { note: "It was already finished, so nothing ran again." } };
@@ -516,6 +518,17 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // code on this branch and reset its approvals. The ticket stays in review with the reason; the CEO hears once per reason,
   // and the sweep's merge-stuck card carries it after its one retry.
   if (m.status === "uncommitted" && m.foreign?.length) {
+    const overlap = overlappingFiles(m);
+    if (overlap.length) {
+      const all = [...new Set([...m.files, ...m.foreign])];
+      const note = `Not merged: the ticket's copy on the runner is at an older commit: it may have fallen behind its branch, or hold a staged undo of recent commits. These files in it aren't on the branch: ${all.slice(0, 10).join(", ")}${all.length > 10 ? ", …" : ""}. Don't commit them unless the author staged an undo on purpose (then commit it); otherwise have them restore the copy to its branch head without committing, and look before restoring, since restoring discards an intended undo. The branch itself is unchanged.`;
+      if (note !== t.pullRequestNote) {
+        await db.update(tickets).set({ pullRequestNote: note }).where(eq(tickets.id, ticketId));
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: note });
+        await tellCeo(t, "copy not clean", `${note} Have the author commit the undo if they meant it, or put the copy back to its branch head; look before restoring, since restoring discards an intended undo. Then retry the merge.`).catch(() => undefined);
+      }
+      return { outcome: "uncommitted", delivered: null, detail: m };
+    }
     const note = `Not merged: the ticket's copy on the runner has changes to ${m.foreign.length} file${m.foreign.length > 1 ? "s" : ""} that ${defaultBranch} changed and this branch never touched (${m.foreign.slice(0, 10).join(", ")}${m.foreign.length > 10 ? ", …" : ""})${m.files.length ? `, besides its own uncommitted ${m.files.join(", ")}` : ""}. They aren't this ticket's work, so the author wasn't asked to commit them. The branch itself is unchanged.`;
     if (note !== t.pullRequestNote) {
       await db.update(tickets).set({ pullRequestNote: note }).where(eq(tickets.id, ticketId));
@@ -586,10 +599,11 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // (landVisible / startLanding) asks after the riders are updated and the marker is no longer "running"; the pass then runs
   // as soon as its window opens (or is queued for the next minute sweep once the window does). Its deletes go through the
   // hourly write limiter and are recorded by git-hosts.deleteCiBranch (BOS-4241 & BOS-4245) from the project's target config.
-  // BOS-4325: when "Wait for GitHub CI before merging" is off, no delete pass is asked for.
   // BOS-4388: a branch this attempt did push is asked for even when the project's own setting changed away from "Every merge"
-  // meanwhile (leaving it to the sweep keeps a live branch on GitHub for hours); only the company switch stops it.
-  const askCiBranchPass = m.status === "merged" && ciParts.hasPushedCi() && (await ciParts.branchCleanupWanted());
+  // meanwhile (leaving it to the sweep keeps a live branch on GitHub for hours). A merge that never pushed one (hasPushedCi false:
+  // the project was not on "Every merge") asks for nothing, so no GitHub write happens for it (BOS-4325). BOS-4370: the company
+  // switch that used to stop this is gone.
+  const askCiBranchPass = m.status === "merged" && ciParts.hasPushedCi();
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
     const names = m.renamed.map((r) => `${r.from} landed as ${r.to}`).join("; ");
@@ -604,19 +618,29 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // merge (BOS-1762): its tree is the passed one plus main's newer files, which no check here has run on.
   if (serverChecks && m.status === "merged" && !m.carried) await queue.setMainState(t.projectId, "green", m.commit);
   // Its own after-merge checks keep this ticket open (DR-024 #5), but not the ones riding along.
-  const mine = await closeAfterMerge(t, m.commit, causedByRunId, changed?.files.map((f) => f.path));
+  // BOS-4612: record and close the primary and every rider before any held ticket is released; the releases run last.
+  const { release: releasePrimary, ...mine } = await prepareMerged(t, m.commit, causedByRunId, changed?.files.map((f) => f.path));
+  const riderReleases: Array<() => Promise<void>> = [];
   for (const c of together) {
+    // BOS-3211/BOS-4470: read the release window and clear the rider's clash records before it moves on.
+    await deps.releaseWindow?.(c.ticketId).catch(() => undefined);
     await db.update(tickets).set({ mergeCommit: m.commit, lastActivityAt: new Date() }).where(eq(tickets.id, c.ticketId));
     // BOS-2653: each of a rider's merges is kept too, with the files this merge changed.
     if (m.commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: c.ticketId, commit: m.commit, at: new Date(), files: changed?.files.map((f) => f.path) });
-    await announceMerged(c.ticketId);
     // A fix riding along on this merge is just as live (BOS-639).
     const [rider] = await db.select().from(tickets).where(eq(tickets.id, c.ticketId));
     if (rider) await tellCeoLiveFix(rider, m.commit).catch(() => undefined);
     if (rider) await pagePriorityMerge(rider).catch(() => undefined);
+    await clearClashesOf(db, c.ticketId, new Date());
+    // BOS-4612: record the rider's merge right before closing it, and both before releasing the tickets held behind it.
     if (rider) await lineEvent(db, rider, { event: "merged", commit: m.commit });
-    await deps.work.updateTicket(c.ticketId, { state: "done", outcome: "completed", overLimit: true });
+    await deps.work.updateTicket(c.ticketId, { state: "done", outcome: "completed", overLimit: true }, { deferDependents: true });
+    await announceMerged(c.ticketId);
+    riderReleases.push(() => releaseMerged(c.ticketId, causedByRunId));
   }
+  // BOS-4612: releases last, each guarded, so one failed release never fails the landing or stops the others.
+  await releasePrimary();
+  for (const release of riderReleases) await release();
   // Merge train: a check that failed once and passed its re-run lands, but says so (Brains' build point 1).
   return { ...mine, delivered: mine.delivered, ...(askCiBranchPass ? { ciBranchPass: true } : {}), detail: flakyCheck && mine.detail && typeof mine.detail === "object" ? { ...(mine.detail as object), flaky: `The merge check \`${flakyCheck}\` failed once and passed when run again on the same tree: a flaky test.` } : mine.detail };
 }

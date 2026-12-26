@@ -30,8 +30,9 @@ import { runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import { lineClearReason } from "./stuck-line-rules.js";
-import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
+import { fundingFiguresAgreeNow } from "./stuck-ledger-funding.js";
 import { folderFlag } from "./folder-ceilings.js";
+import { dailyInstallFreshReason } from "./stuck-ledger-daily-install.js";
 import { groupedUndeliveredQuestion, type UndeliveredGroup, type UndeliveredMember } from "./fault-match.js";
 import type { ActiveWait } from "./update-waits.js";
 
@@ -152,6 +153,8 @@ export type ClearWhen =
   | { kind: "fundingFiguresAgree"; sourceId: string }
   /** BOS-3548: a Boss Man folder is back under its ceiling, or has stopped growing, or is no longer measured (folder-over-ceiling's fault). */
   | { kind: "folderUnderCeiling"; key: string }
+  /** BOS-4225: the daily install test's stored newest run is fresh and green again (daily-install-stale's fault). */
+  | { kind: "dailyInstallFresh"; companyId: string }
   /**
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
@@ -330,6 +333,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "folderUnderCeiling":
         if (typeof c.key === "string") out.push({ kind: "folderUnderCeiling", key: c.key });
         break;
+      case "dailyInstallFresh":
+        if (typeof c.companyId === "string") out.push({ kind: "dailyInstallFresh", companyId: c.companyId });
+        break;
       case "undeliveredGroupCleared":
         out.push({ kind: "undeliveredGroupCleared" });
         break;
@@ -402,7 +408,7 @@ const hhmm = (d: Date) => d.toISOString().slice(11, 16);
  */
 const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
   "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "checkFailureQuiet", "companyRanOk", "costBackInBand",
-  "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
+  "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "gateFaultCleared", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
   "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
   "queueGrowthOver", "quickChecksWithinCeiling", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
   "stuckTrendCalm", "sweepStepOk", "unpricedModelGone",
@@ -618,12 +624,14 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return up ? null : "the pile is no longer up on a week ago";
       }
       case "fundingFiguresAgree": {
-        const v = await fundingFigureVerdict(db, c.sourceId, now());
+        const v = await fundingFiguresAgreeNow(db, c.sourceId, now());
         if (!v) return "the account is no longer on record";
-        return v.verdict === "agree" ? `the account's booked use and its own quota reading agree for ${v.day}` : null;
+        return v.agree ? v.reason : null;
       }
       case "folderUnderCeiling":
         return (await folderFlag(db, c.key, now())) ? null : "the folder is back under its ceiling, or has stopped growing";
+      case "dailyInstallFresh":
+        return dailyInstallFreshReason(db, c.companyId, now());
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone
         // ticks it on (a publish by hand or by the CEO/PM), or the feature goes from record. The keep-off

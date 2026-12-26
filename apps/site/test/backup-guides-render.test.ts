@@ -56,6 +56,8 @@ const pages = [
     shots: [
       { name: "backups", title: "Backups made before each update" },
       { name: "keys", title: "Copy the two keys" },
+      { name: "going-back-image", title: "Image install" },
+      { name: "going-back-source", title: "Build from source" },
       { name: "restore", title: "Restore the live database" },
     ],
   },
@@ -65,7 +67,10 @@ const pages = [
       { snippet: "opencode-data-backup-*.tar.gz", must: "-perm /077 -print" },
       { snippet: "db-backup-before-*.sql.gz", must: "before-*.sql.gz" },
     ],
-    shots: [{ name: "older-backups", title: "Older backups can be read by every user on the machine" }],
+    shots: [
+      { name: "damaged-data", title: "An update damaged my data." },
+      { name: "older-backups", title: "Older backups can be read by every user on the machine" },
+    ],
   },
 ];
 
@@ -250,6 +255,112 @@ describeInBrowsers("Backup guide commands render on laptop and phone (BOS-4375)"
             await page.evaluate(() => window.scrollTo(0, 0));
             await screenshot({ path: path.join(shotsDir, `updates-and-backups-full-${engineName}-${width}.png`), fullPage: true });
           }
+        } finally {
+          await page.close();
+        }
+      },
+      120_000,
+    );
+
+    browserTest(
+      `${width}px (${size}): "Go back to an earlier version" and the damaged-data note draw with their links (BOS-4811)`,
+      async (browser) => {
+        const page = await browser.newPage({ viewport: { width, height } });
+        try {
+          await page.goto(`${base}/guides/updates-and-backups.html`, { waitUntil: "load" });
+          const goBack = await page.evaluate(() => {
+            const heading = document.getElementById("go-back-to-an-earlier-version") as HTMLElement | null;
+            const section: Element[] = [];
+            if (heading) {
+              let el: Element | null = heading.nextElementSibling;
+              while (el && el.tagName !== "H2") {
+                section.push(el);
+                el = el.nextElementSibling;
+              }
+            }
+            const els = heading ? [heading, ...section] : [];
+            const boxes = els.map((el) => {
+              const box = el.getBoundingClientRect();
+              const cs = getComputedStyle(el);
+              return { left: box.left, right: box.right, width: box.width, height: box.height, drawn: box.width > 0 && box.height > 0 && cs.visibility !== "hidden" && cs.display !== "none" };
+            });
+            const links = els.flatMap((el) => Array.from(el.querySelectorAll("a"))).map((a) => ({ text: a.textContent ?? "", href: (a as HTMLAnchorElement).href }));
+            return {
+              heading: heading?.textContent ?? null,
+              text: els.map((el) => el.textContent ?? "").join("\n"),
+              boxes,
+              links,
+              scrollOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            };
+          });
+          expect(goBack.heading).toBe("Go back to an earlier version");
+          expect(goBack.text).toContain("For 15 minutes after a server update");
+          expect(goBack.text).toContain("After those 15 minutes there is no switch back in the app");
+          expect(goBack.text).toContain("The backup holds the database only.");
+          expect(goBack.text).toContain("Agents' working files");
+          expect(goBack.text).toContain("scripts/deploy.sh --rollback");
+          expect(goBack.text).toContain("Go back to the previous release after the 15 minutes");
+          expect(goBack.text).toContain("run them there as root");
+          expect(goBack.text).not.toContain("$D/host-deployer.sh");
+          expect(goBack.text).toContain("not yet confirmed");
+          expect(goBack.links).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ href: expect.stringMatching(/\/docs\/35-install-from-images\.md$/) }),
+              expect.objectContaining({ href: expect.stringMatching(/\/docs\/06-install-truenas\.md$/) }),
+            ]),
+          );
+          expect(goBack.boxes.length).toBeGreaterThan(2);
+          for (const box of goBack.boxes) {
+            expect(box.drawn).toBe(true);
+            expect(box.left).toBeGreaterThanOrEqual(-1);
+            expect(box.right).toBeLessThanOrEqual(width + 1);
+          }
+          expect(goBack.scrollOverflow).toBeLessThanOrEqual(1);
+
+          await page.goto(`${base}/guides/troubleshooting.html`, { waitUntil: "load" });
+          const damaged = await page.evaluate(() => {
+            const heading = document.getElementById("an-update-damaged-my-data") as HTMLElement | null;
+            const section: Element[] = [];
+            if (heading) {
+              let el: Element | null = heading.nextElementSibling;
+              while (el && !/^H[23]$/.test(el.tagName)) {
+                section.push(el);
+                el = el.nextElementSibling;
+              }
+            }
+            const els = heading ? [heading, ...section] : [];
+            const boxes = els.map((el) => {
+              const box = el.getBoundingClientRect();
+              const cs = getComputedStyle(el);
+              return { left: box.left, right: box.right, width: box.width, height: box.height, drawn: box.width > 0 && box.height > 0 && cs.visibility !== "hidden" && cs.display !== "none" };
+            });
+            const links = els.flatMap((el) => Array.from(el.querySelectorAll("a"))).map((a) => ({ text: a.textContent ?? "", href: (a as HTMLAnchorElement).href }));
+            return {
+              text: els.map((el) => el.textContent ?? "").join("\n"),
+              boxes,
+              links,
+              scrollOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            };
+          });
+          expect(damaged.text).not.toContain("not written yet");
+          expect(damaged.text).toContain("Daily database backup, copy-off and restore");
+          expect(damaged.text).toContain("confirmed on a Debian 12 machine with Docker on 20 December 2026");
+          expect(damaged.text).toContain("loses everything Boss Man recorded after the backup");
+          expect(damaged.text).toContain("holds only the database");
+          expect(damaged.text).toContain("not yet confirmed");
+          expect(damaged.links).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ href: expect.stringMatching(/\/docs\/35-install-from-images\.md$/) }),
+              expect.objectContaining({ href: expect.stringMatching(/\/guides\/updates-and-backups#go-back-to-an-earlier-version$/) }),
+            ]),
+          );
+          expect(damaged.boxes.length).toBeGreaterThan(1);
+          for (const box of damaged.boxes) {
+            expect(box.drawn).toBe(true);
+            expect(box.left).toBeGreaterThanOrEqual(-1);
+            expect(box.right).toBeLessThanOrEqual(width + 1);
+          }
+          expect(damaged.scrollOverflow).toBeLessThanOrEqual(1);
         } finally {
           await page.close();
         }

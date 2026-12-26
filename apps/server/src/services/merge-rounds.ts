@@ -13,10 +13,10 @@ import { RunnerGone } from "./runners.js";
 import { clearMergeCards } from "./decisions.js";
 import { FIX_FIRST_TEXT, MACHINE_RUNNER, MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
-import { lastLandingAt, lineEvent, MERGE_LINE_KIND, TRAIN_CLASH_FILES } from "./merge-line.js";
+import { lastLandingAt, lineEvent, MERGE_LINE_KIND, TRAIN_CLASH_FILES, type SeatWaitWhy } from "./merge-line.js";
 import { classifyGitPushError } from "./github-calls.js";
 import { parseGitPushRateLimitUntil } from "./github-rate-limit.js";
-import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
+import { mainGen, setTrainSpare, trainFor, trainView, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { ciRedFix, fixFirstReason } from "./fix-first.js";
 import { mainCiFailures } from "./main-ci.js";
@@ -24,6 +24,7 @@ import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds, mergeWaits } from "./review-holds.js";
 import { gateFaultPlace, gatePushSucceeded } from "./gate-fault-hold.js";
+import { currentUpdateHold, liveSeatWaitReason } from "./seat-wait-reason.js";
 import { readyToMerge, urgentYieldBlockers } from "./overlap-hold.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, failedToCompile, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
@@ -456,11 +457,12 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // review: one already back in review gets a new landing, which reuses this job on the same tree (enqueue's "live")
           // and keeps its place, so cancelling it here would fail that landing with "job stuck".
           if ((cur.state === "queued" || cur.state === "running") && (await (o.leftReview ?? leftReview)())) {
-            // BOS-4223: a stopped attempt (cancel_merge) keeps the ticket in review, but no new landing reuses its job, so it is
-            // cancelled too. This covers a stop that came while the landing was still preparing, before the job was queued.
-            if (await stopped()) await deps.cancelCheck?.(cur.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => undefined);
+            // BOS-4110 / BOS-4223: a stopped attempt (cancel_merge) keeps the ticket in review, but no new landing reuses its job,
+            // so it is cancelled too. This covers a stop that came while the landing was still preparing, before the job was queued.
+            const wasStopped = await stopped();
+            if (wasStopped) await deps.cancelCheck?.(cur.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => undefined);
             else if (!(await inReview())) await deps.cancelCheck?.(cur.id, "The ticket left review, so its merge check was stopped.").catch(() => undefined);
-            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the ticket left review" });
+            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: wasStopped ? "the merge attempt was stopped" : "the ticket left review" });
             return { status: "left_review" };
           }
           // BOS-1833: a hold set after the attempt began (a merge-check fix hold, a card, a waits-on link) still applies to a
@@ -546,6 +548,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // A merge card left by an earlier attempt no longer applies once the check has passed.
           await clearMergeCards(db, ticketId, { by: "system", note: "The merge check has now passed, so this retry card is no longer needed.", at: new Date().toISOString() });
         }
+        if (cur.state === "cancelled" && (await (o.leftReview ?? leftReview)())) return { status: "left_review" };
         if (cur.state === "cancelled" && cur.reason === SUPERSEDED_TEXT) return { status: "job_superseded" };
         // BOS-4223: the CEO or the owner stopped this merge attempt and cancelMerge stopped its check with it: the attempt ends
         // as stopped (the same as the left-review end above), not as a stuck check with a merge card.
@@ -879,7 +882,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         const [n] = await namedTickets([id]).catch(() => []);
         return n?.ref ?? (n ? `"${n.title}"` : "a ticket behind it");
       };
-      // Stops this member's own wait as soon as a pass behind covers it, or when GitHub CI is turned off for it: the company switch "Wait for GitHub CI before merging" or the project's GitHub CI setting (BOS-4325, BOS-4243).
+      // Stops this member's own wait as soon as a pass behind covers it, or when the project's GitHub CI setting moves away from "Every merge" (BOS-4325, BOS-4243, BOS-4370).
       const watch = (async () => {
         while (!finished && !ciStop.stopped) {
           // BOS-4336: this attempt no longer holds the place (a newer attempt does, or it is gone): its GitHub wait ends now,
@@ -989,7 +992,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         if (notMine()) return { kind: "stopped" };
         const covering = ciStop.why?.startsWith(COVERED_WHY) ? (behind() ?? coveredBy) : null;
         if (covering) return covered(covering, null);
-        // BOS-4325: "Wait for GitHub CI before merging" was turned off while waiting: mark accepted so unproven counts and
+        // BOS-4325: the project's GitHub CI setting was changed away from "Every merge" while waiting: mark accepted so unproven counts and
         // any member behind in ciFailure unblock, and let this member land on Boss Man's own check.
         if (ciStop.disabled) {
           train.ciState(ticketId, prep.commit, "accepted");
@@ -1094,6 +1097,20 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     };
     let joined = false;
     try {
+      /**
+       * BOS-4217: why this ticket waits for a place, worked out from live state when the hold starts, so the next reading can
+       * tell a full queue from an update hold or a restart. Holds that stop new merges are read first; then the train's own
+       * answer (every place taken, or the unproven cap keeping it out of a free one). Read only here, so a failed lookup can't
+       * stop the landing.
+       */
+      const seatWaitReason = async (): Promise<{ why: SeatWaitWhy; whyText?: string }> => {
+        const updateHold = await currentUpdateHold(db);
+        const trainOn = await queue.train();
+        const view = trainView(t.projectId);
+        const w = view?.waitingWhy(ticketId) ?? null;
+        const a = liveSeatWaitReason({ updateHold, trainOn, waitingWhy: w });
+        return { why: a.why, ...(a.detail !== null ? { whyText: a.detail } : {}) };
+      };
       seat: for (;;) {
         // BOS-4336: only the first join may take over a place another attempt holds; back here later, a newer attempt's place is not taken back.
         // (Its own place given up just before, to land alone, it simply joins again.)
@@ -1107,13 +1124,14 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         // cancelled the one, `finally` halted the other), so the fix_first mark is dropped and its next seat prepares as usual.
         train.movedBackSeen(ticketId);
         train.join(ticketId, { ...at, headOnly, clash, attempt });
-        let held = false;
+        let holdWhy: { why: SeatWaitWhy; whyText?: string } | null = null;
         await refreshSpare();
         await claimFix();
         while (!train.seated(ticketId)) {
-          if (!held) {
-            held = true;
-            await lineEvent(db, t, { event: "hold_started", hold: "train", note: headOnly ? "waiting to land on main alone, after the merge train ahead" : "waiting for a place in the merge train" });
+          const seatWhy = await seatWaitReason();
+          if (!holdWhy || holdWhy.why !== seatWhy.why || holdWhy.whyText !== seatWhy.whyText) {
+            holdWhy = seatWhy;
+            await lineEvent(db, t, { event: "hold_started", hold: "train", ...seatWhy, note: headOnly ? "waiting to land on main alone, after the merges ahead in the merge queue" : "waiting for a place in the merge queue" });
           }
           await pause();
           await refreshSpare();
@@ -1227,7 +1245,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           const ref = { prep };
           // BOS-2360: with CI gating, GitHub runs on this member's commit beside its own check; `halt` in `finally` stops
           // the wait whenever this member restacks or its attempt ends without landing.
-          // BOS-4325: re-read wait_for_ci live on every merge slot and restack so unticking the switch never pushes a new CI branch.
+          // BOS-4325: re-read the project's GitHub CI setting live on every merge slot and restack so changing it never pushes a new CI branch.
           const ownStop: CiStop = { stopped: false };
           const activeCi = await ciNow();
           const side = activeCi ? trainCi(prep, ownStop) : null;

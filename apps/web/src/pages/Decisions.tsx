@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, effectiveRecommendation, figureText, whyUnderRecommended, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 export { effectiveRecommendation, whyUnderRecommended };
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
@@ -116,7 +116,6 @@ export function firstSentence(text: string): [string, string] {
 
 /** What the owner reads when an answer didn't go: what failed and what to do (BOS-1236). */
 export const sendFailed = (err: unknown) => `Couldn't send your answer: ${((err as Error).message ?? "").replace(/[.\s]+$/, "")}. Your note is kept; try again.`;
-const fromYou =(reason: string) => reason.replace(/\bthe owner\b/gi, "you");
 const agentOf = (d: Decision) => d.agentName ?? "The agent";
 
 /**
@@ -503,7 +502,7 @@ function useQueueView() {
 
 /** Current vs proposed harness, provider, model and paid from on a model-change card (BOS-128). */
 function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Decision; editing: boolean; onEdit: () => void; onCancel: () => void; onSubmit: (config: ModelConfigView) => void; busy: boolean }) {
-  const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 60_000, `model-change-sources-${d.id}`);
+  const sources = usePoll((signal) => (d.companyId ? api<FundingSource[]>(`/api/companies/${d.companyId}/funding-sources`, { signal }) : Promise.resolve([])), 60_000, `model-change-sources-${d.id}`);
   const before = d.context?.before;
   // Once answered, show what actually landed (the owner's Edit values), not the CEO's proposal.
   const proposed = d.context?.applied?.config ?? d.context?.proposed;
@@ -706,6 +705,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   }, [linkedId, loaded, decisions.length]);
   const [answered, setAnswered] = useState<Record<string, string>>({});
   const [alwaysScopes, setAlwaysScopes] = useState<Record<string, "agent" | "company">>({});
+  /** BOS-3462: the lesson card's second tick, "Every project in this company"; off means this project (today's default). */
+  const [companyLesson, setCompanyLesson] = useState<Record<string, boolean>>({});
   const [alwaysTtls, setAlwaysTtls] = useState<Record<string, AlwaysTtl>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -869,9 +870,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     pickProject(null);
     if (kindChoice) window.location.hash = queueViewHref({ kind: null, oldestFirst: queueView.oldestFirst });
   };
-  // (BOS-1691) A card folded away while its author re-checks it leaves a line in the main list, never a silent gap.
-  const recheckCards = shown.filter((d) => !!d.waiting && !!d.rechecking?.hidden);
-  const waitingCards = shown.filter((d) => !!d.waiting && !d.rechecking?.hidden);
+  const waitingCards = shown.filter((d) => !!d.waiting);
   // (BOS-1691) Cards that left the list in the last 2 hours say why in plain sight, not only inside the "Closed" fold.
   const recentNotices = shownNotices.filter((n) => Date.parse(n.notice.until) > Date.now());
   // (BOS-969, BOS-996) The heading takes both numbers from the server tally, the same figure the menu
@@ -975,7 +974,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       // BOS-2742: a button answer carries this card's pictures in its note, where the server and the agent's wake read them.
       const note = (extra.custom ? notes[d.id] ?? "" : withAttachments(notes[d.id]?.trim() ?? "", attachedTo(d.id))).trim();
       const reasonLink = reasonLinks[d.id]?.trim();
-      const r = await api<{ endedHere?: boolean }>(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: answerText, ...(note ? { note } : {}), ...(reasonLink ? { reasonLink } : {}), ...(extra.custom ? { custom: true } : {}), ...(isAlways ? { alwaysScope: d.context?.alwaysAgent ? (alwaysScopes[d.id] ?? "agent") : "company", alwaysTtl: alwaysTtls[d.id] ?? "always" } : {}), ...(extra.modelConfig ? { modelConfig: extra.modelConfig } : {}), ...(extra.assigneeAgentId ? { assigneeAgentId: extra.assigneeAgentId } : {}), ...(d.context?.hires && option === "Hire the ticked ones" ? { picks: picks[d.id] ?? d.context.hires.map((_, i) => i) } : {}) } });
+      const r = await api<{ endedHere?: boolean }>(`/api/decisions/${d.id}/answer`, { method: "POST", body: { answer: answerText, ...(note ? { note } : {}), ...(reasonLink ? { reasonLink } : {}), ...(extra.custom ? { custom: true } : {}), ...(isAlways ? { alwaysScope: d.context?.alwaysAgent ? (alwaysScopes[d.id] ?? "agent") : "company", alwaysTtl: alwaysTtls[d.id] ?? "always" } : {}), ...(extra.modelConfig ? { modelConfig: extra.modelConfig } : {}), ...(extra.assigneeAgentId ? { assigneeAgentId: extra.assigneeAgentId } : {}), ...(d.context?.hires && option === "Hire the ticked ones" ? { picks: picks[d.id] ?? d.context.hires.map((_, i) => i) } : {}), ...(d.context?.type === "lesson" && companyLesson[d.id] ? { company: true } : {}) } });
       setAnswered((a) => ({ ...a, [d.id]: option }));
       // The card is answered, so its kept note and answer are done with, and the attachments went with it.
       forgetNote(d.id);
@@ -1104,8 +1103,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         ? <p className="banner" role="alert">Couldn't load your decisions. It will try again shortly.</p>
         : <Loader label="Loading decisions" />)}
       {/* (BOS-3070) Cards hidden by a filter are still open: never say "Nothing needs you" over them. */}
-      {loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 && recheckCards.length === 0 ? (
-        startBlock && startBlock.items.length > 0 ? (
+      {loaded && queueCards.length === 0 && waitingCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 ? (
+        startBlock && startBlock.items.length > 0 && !startBlock.someCanStart ? (
           // BOS-2814: no agent can start yet, so no "Nothing needs you" and no celebration picture.
           <section className="state" data-testid="no-decisions-yet">
             <p>No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.</p>
@@ -1165,7 +1164,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
               const checking = land?.state === "running" && !land.stale;
               const staleCheck = land?.state === "running" && !!land.stale;
               return (
-                // (BOS-1691) Touching or typing in a card counts as having it open, so a later close or re-check tells the feed.
+                // (BOS-1691) Touching or typing in a card counts as having it open, so a later close tells the feed.
                 <li className={`decision${d.id === linkedId ? " linked" : ""}`} id={`decision-${d.id}`} key={d.id} data-shortcut-card tabIndex={-1} onPointerDown={() => markOpened(d.id)} onFocusCapture={() => markOpened(d.id)} style={asking ? { opacity: 0.7 } : undefined} aria-busy={asking || undefined} aria-current={d.id === linkedId ? "true" : undefined}>
                   <div className="body">
                     <div className="head-line">
@@ -1296,18 +1295,6 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                           </>
                         );
                       })()
-                    )}
-                    {/* BOS-1193: a card the owner sees is valid or already closed. One kept in the list while it is re-checked
-                        (urgent, holding a live run, or a merge card) says who is checking it; one nobody re-checked in time says who failed to. */}
-                    {d.rechecking && !done && (
-                      <p role="status" className="strip amber" data-testid="rechecking-note">
-                        <strong>Being re-checked.</strong> {d.rechecking.by} is confirming this is still needed{d.staleReason ? `, because ${fromYou(d.staleReason)}` : ""}. If it isn't, the card closes by itself. You can still answer now.
-                      </p>
-                    )}
-                    {d.notRechecked && !done && (
-                      <p role="status" className="strip red" data-testid="not-rechecked-note">
-                        <strong>Not re-checked.</strong> {d.notRechecked}
-                      </p>
                     )}
                     {rule && (
                       <>
@@ -1804,6 +1791,15 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                               <>
                                 {questionField}
                                 {noteFor.length > 0 && noteField}
+                                {d.context?.type === "lesson" && (
+                                  <div className="field" data-testid="lesson-scope">
+                                    <label htmlFor={`lesson-scope-${d.id}`}>Where should it apply?</label>
+                                    <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                                      <input type="checkbox" id={`lesson-scope-${d.id}`} checked={companyLesson[d.id] ?? false} onChange={(e) => setCompanyLesson((s) => ({ ...s, [d.id]: e.target.checked }))} /> Every project in this company
+                                    </label>
+                                    <p className="muted" style={{ fontSize: 13, margin: 0 }}>{ownerTerm("every-project")?.meaning} {companyLesson[d.id] ? "Tick on: it is kept once for the company." : "Tick off: today's choice, it is kept for this project only."}</p>
+                                  </div>
+                                )}
                                 {!modelEdits[d.id] && <p className="answer-label" id={`answer-label-${d.id}`}>Your answer</p>}
                                 <div className={`actions${stacked ? " stacked" : d.kind === "question" ? " wide" : ""}`} role="group" data-shortcut-open aria-labelledby={modelEdits[d.id] ? undefined : `answer-label-${d.id}`} onClickCapture={(e) => {
                                   const target = e.target as HTMLElement | null;
@@ -1951,29 +1947,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           {typeof banner === "function" ? banner(true) : null}
           </>
           )}
-          {recheckCards.length > 0 && (
-            // (BOS-1691) In place of each card being re-checked: who has it, after what, and when it is back at the latest.
-            // (BOS-3628) The live region is this wrapper, not the list items: role="status" is not allowed on an li
-            // and took the list role away, so screen readers lost the list structure.
-            <div role="status">
-              <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
-                {recheckCards.map((d) => (
-                  <li key={d.id} id={`decision-${d.id}`} className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
-                    <TicketRefs about={d.about} />
-                    <strong className="strip-title">{d.question.split("\n")[0]}</strong>
-                    <div style={{ fontSize: 13 }}>
-                      Being re-checked by {d.rechecking!.by}
-                      {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
-                      {d.rechecking!.backBy ? `Back on your list by ${atTime(d.rechecking!.backBy)}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this page says why.
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
           {waitingCards.length > 0 && (
-            // (BOS-551) Cards whose ticket is back with an agent, or that the agent is re-checking: not the
-            // owner's to do yet. Folded at the bottom so they never sit beside the cards that are ready.
+            // (BOS-551) Cards whose ticket is back with an agent: not the owner's to do yet. Folded at the bottom so they never sit beside the cards that are ready.
             // A link to one of these (BOS-1159) opens the fold and marks the card, so it is never hidden behind a closed group.
             <details className="sub" open={waitingCards.some((d) => d.id === linkedId) || undefined}>
               <summary>{figureText("decisions.withTeam", waitingCards.length)}, nothing to do yet</summary>
