@@ -19,6 +19,7 @@ import { namedFiles } from "./main-ci.js";
 import { isShellTest, repoRelative, SAFE_TEST_PATH } from "./ci-flake.js";
 import { failingTestFiles } from "./main-rerun.js";
 import { suspectMain } from "./main-rot.js";
+import { faultHasKindAndKeyPrefix, matchingFaultKey } from "./fault-match.js";
 import type { LineFound } from "./stuck-line-rules.js";
 
 export const CHECK_FAILURE_KIND = "check_failure_key";
@@ -151,19 +152,19 @@ export async function joinMainCiFailure(
   if (!deps.fault) return false;
   const base = `ci:${p.mainKey}`.toLowerCase();
   const [open] = await db
-    .select({ key: sql<string>`${decisions.context}->'fault'->>'key'` })
+    .select({ context: decisions.context })
     .from(decisions)
     .where(
       and(
         eq(decisions.companyId, p.companyId),
         eq(decisions.status, "open"),
         sql`(${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner')`,
-        sql`${decisions.context}->'fault'->>'kind' = 'shared-check-failure'`,
-        sql`(${decisions.context}->'fault'->>'key' = ${base} or ${decisions.context}->'fault'->>'key' like ${`${base} > %`})`,
+        faultHasKindAndKeyPrefix(decisions.context, "shared-check-failure", base),
       ),
     )
     .limit(1);
-  if (!open) return false;
-  await deps.fault("shared-check-failure", { companyId: p.companyId, subject: open.key, ref: { key: open.key, words: `${p.line} It is failing on main too (${p.url}), so it is not any one ticket's branch.`, signedOffHeld: false } });
+  const key = open ? matchingFaultKey(open.context, "shared-check-failure", (k) => k === base || k.startsWith(`${base} > `)) : null;
+  if (!key) return false;
+  await deps.fault("shared-check-failure", { companyId: p.companyId, subject: key, ref: { key, words: `${p.line} It is failing on main too (${p.url}), so it is not any one ticket's branch.`, signedOffHeld: false } });
   return true;
 }

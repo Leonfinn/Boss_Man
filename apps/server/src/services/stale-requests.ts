@@ -6,13 +6,12 @@
 // The "checking an old card" re-read wakes are gone: a card Boss Man can see is dead closes by itself (the validity
 // table, card-validity.ts, every sweep), a card that named its own end closes by it (clearsWhen, alert-clearing.ts),
 // a go-live card shows the open security alerts on its face, and every other card keeps its own route and deadline
-// (CEO first, then the owner) and the ladder's climb. A card still in a re-check from before this change goes back
-// on the owner's list at its deadline (recheckDeadlines), with no wake.
+// (CEO first, then the owner) and the ladder's climb. BOS-3984 removed the re-check itself; a migration cleared the
+// marks of any card still in one, so it is an ordinary open card again.
 import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, deploys, runs, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
-import { RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "./card-validity.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
 import { isHeldBeforeReview, overlapLinkBlockers } from "./overlap-hold.js";
 import { ticketBlockerFinished } from "./ticket-links.js";
@@ -145,25 +144,6 @@ export async function ownerActed(db: Db, input: { companyId: string; ticketIds: 
   const flaggedTickets = noted.map((n) => n.id);
   if (flaggedTickets.length) await db.update(tickets).set({ stateNoteStaleAt: now, stateNoteStaleReason: input.reason }).where(inArray(tickets.id, flaggedTickets));
   return { flaggedTickets };
-}
-
-/**
- * Drains the re-checks left from before BOS-3682, run from the sweep. No card enters a re-check any more, so nobody is
- * woken for one: a card still in the author's stage 30 minutes on, or the CEO's stage 30 minutes on, goes back on the
- * owner's list as an ordinary card (flag cleared), not as "lapsed", which would blame an agent that was never asked.
- */
-export async function recheckDeadlines(db: Db, input: { now?: Date }) {
-  const now = input.now ?? new Date();
-  const due = or(
-    and(eq(decisions.recheckStage, "author"), sql`${decisions.recheckStageAt} <= ${new Date(now.getTime() - RECHECK_AUTHOR_MS)}`),
-    and(eq(decisions.recheckStage, "ceo"), sql`${decisions.recheckStageAt} <= ${new Date(now.getTime() - RECHECK_CEO_MS)}`),
-  );
-  const back = await db
-    .update(decisions)
-    .set({ staleAt: null, staleReason: null, recheckStage: null, recheckStageAt: null })
-    .where(and(eq(decisions.status, "open"), due))
-    .returning({ id: decisions.id });
-  return { returned: back.map((b) => b.id) };
 }
 
 export type OwnerAnswer ={ kind: "decision" | "message"; question: string | null; answer: string; at: Date; /** The answered card, for a decision (BOS-1591). */ cardId?: string; /** The ticket the card was about, like "BOS-976" (BOS-1591). */ ticketRef?: string | null; /** The owner's note on the card answer (BOS-1593). */ note?: string };

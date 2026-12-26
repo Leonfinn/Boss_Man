@@ -67,6 +67,7 @@ reads:
   - /api/projects/:id/brief
   - /api/projects/:id/spend
   - /api/risk-tiers
+  - /api/secrets
 
 ## #/chat
 sections: 
@@ -293,7 +294,6 @@ reads:
   - /api/settings/check-workers/line
   - /api/settings/check-workers/stats
   - /api/settings/merge-carry
-  - /api/settings/wait-for-ci
   - /api/wip-limits
 
 ## #/settings/<company>/notifications

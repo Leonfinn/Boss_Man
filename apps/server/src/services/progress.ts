@@ -62,7 +62,8 @@ export async function progressSweep(db: Db, t: Date, deps: ProgressDeps) {
     .from(runs)
     .innerJoin(tickets, eq(tickets.id, runs.ticketId))
     .leftJoin(agents, eq(agents.id, runs.agentId))
-    .where(and(isNull(runs.endedAt), isNotNull(runs.agentId), inArray(tickets.systemState, ["in_progress", "review"]), or(isNull(runs.purpose), ne(runs.purpose, "chat"))));
+    // BOS-4583: a run already being stopped can't answer a status request, and asking would only queue one for a new run.
+    .where(and(isNull(runs.endedAt), isNull(runs.cancelRequestedAt), isNotNull(runs.agentId), inArray(tickets.systemState, ["in_progress", "review"]), or(isNull(runs.purpose), ne(runs.purpose, "chat"))));
   for (const { run, agentName, title } of live) {
     if (!active(run.companyId) || waiting.has(run.id)) continue;
     const s = settings.get(run.companyId)!;

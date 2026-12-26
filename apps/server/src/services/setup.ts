@@ -32,7 +32,7 @@ const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
-export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput) => Promise<{ id: string; name: string }> }) {
+export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }> }) {
   return {
     async progress(): Promise<SetupProgress> {
       const read = async (): Promise<SetupProgress> => {
@@ -168,8 +168,8 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
     },
 
     /** The one-press starter team (BOS-3258): see hireStarterTeam below. */
-    async hireStarterTeam(companyId: string, ids: string[]) {
-      return hireStarterTeam(db, companyId, ids, deps.hire);
+    async hireStarterTeam(companyId: string, ids: string[], opts: { starterJobs?: boolean } = {}) {
+      return hireStarterTeam(db, companyId, ids, deps.hire, opts);
     },
   };
 }
@@ -190,7 +190,7 @@ type HireResult = { hired: string[]; skipped: string[]; secondReader: string | n
  * on. The owner approving the card is the approval, so nothing waits: no role is paused. Each role already on the team
  * is left alone, so a second press never makes a second copy.
  */
-async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (companyId: string, input: StarterHireInput) => Promise<StarterHire>): Promise<HireResult> {
+async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<StarterHire>, hireOpts: { starterJobs?: boolean } = {}): Promise<HireResult> {
   const [c] = await db.select({ purpose: companies.purpose, policy: companies.reviewPolicy }).from(companies).where(eq(companies.id, companyId));
   if (!c) return { error: "not_found" };
   if (!c.purpose) return { error: "no_purpose" };
@@ -226,7 +226,7 @@ async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (
       continue;
     }
     const tpl = role.template ? AGENT_TEMPLATES.find((t) => t.id === role.template) : undefined;
-    const made = await hire(companyId, { name: role.name, template: tpl?.id, title: tpl?.title ?? role.name, instructions: tpl?.instructions ?? role.instructions ?? null, role: tpl?.role ?? "worker", agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId, duty: tpl?.duty ?? role.duty ?? null });
+    const made = await hire(companyId, { name: role.name, template: tpl?.id, title: tpl?.title ?? role.name, instructions: tpl?.instructions ?? role.instructions ?? null, role: tpl?.role ?? "worker", agentKind: ceo.agentKind, model: ceo.model, thinking: ceo.thinking, fundingSourceId: ceo.fundingSourceId, duty: tpl?.duty ?? role.duty ?? null }, hireOpts);
     hired.push(made.name);
     if (role.secondReader) secondReaderId = made.id;
   }
