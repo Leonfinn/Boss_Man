@@ -7,7 +7,7 @@ import type { Db } from "../db/client.js";
 import { liveTagOf, type TargetRules } from "./deploys.js";
 import { readingsFor } from "./key-result-readings.js";
 import { agentAvatars, agentSkills, companies, deployTargets, policyRules, features, keyResults, mcpServers, milestones, objectives, projects, secretGrantAgents, secretGrants, secrets, skills, ticketDependencies, ticketMessages, tickets, wikiPages, workflowColumns } from "../db/schema.js";
-import { liveWikiPage, slugify } from "./wiki.js";
+import { COMPANY_LESSONS_SLUG, liveWikiPage, slugify } from "./wiki.js";
 import { currentAgents } from "./agents.js";
 import { exportSettings } from "./company-settings-package.js";
 import { AGENT_NOTES_FILE, exportAgentNotes, exportWatchdog } from "./company-way-of-working.js";
@@ -158,7 +158,11 @@ export async function exportCompany(db: Db, companyId: string, opts: ExportOptio
 
   if (opts.wiki) {
     const pages = await db.select().from(wikiPages).where(and(eq(wikiPages.companyId, companyId), liveWikiPage)).orderBy(asc(wikiPages.slug));
-    for (const p of pages) files[`wiki/${p.slug}.md`] = strToU8(`---\n${JSON.stringify({ slug: p.slug, title: p.title, folder: p.folder, ticket: p.ticketId })}\n---\n${p.body}`);
+    for (const p of pages) {
+      // BOS-3462: the company-wide lessons live on their row's column, not in the page body, so carry them in the front matter.
+      const meta = { slug: p.slug, title: p.title, folder: p.folder, ticket: p.ticketId, ...(p.slug === COMPANY_LESSONS_SLUG && p.companyLessons.length ? { companyLessons: p.companyLessons } : {}) };
+      files[`wiki/${p.slug}.md`] = strToU8(`---\n${JSON.stringify(meta)}\n---\n${p.body}`);
+    }
   }
 
   if (opts.tickets !== "none") {

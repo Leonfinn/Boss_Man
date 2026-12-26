@@ -68,10 +68,11 @@ export async function seedTeam(
  * The one check every agent-list test shares (BOS-4237): the list carries the active and paused agents of the
  * shared team, and leaves the retired one out. `idsOf` turns a list row into its agent id.
  */
-export function expectCurrentTeamOnly<T>(rows: T[], team: { active: string; paused: string; retired: string }, idsOf: (row: T) => string | null, listName: string): void {
+export function expectCurrentTeamOnly<T>(rows: T[], team: { active: string; paused: string; retired: string }, idsOf: (row: T) => string | null, listName: string, opts: { paused?: boolean } = {}): void {
   const ids = rows.map(idsOf);
   if (ids.includes(team.retired)) throw new Error(`${listName} shows the retired agent from the shared test team; it must read through currentAgents(companyId).`);
-  for (const [what, id] of [["active", team.active], ["paused", team.paused]] as const) {
+  const expected = opts.paused === false ? [["active", team.active]] as const : [["active", team.active], ["paused", team.paused]] as const;
+  for (const [what, id] of expected) {
     if (!ids.includes(id)) throw new Error(`${listName} leaves out the ${what} agent from the shared test team; it must read through currentAgents(companyId).`);
   }
 }

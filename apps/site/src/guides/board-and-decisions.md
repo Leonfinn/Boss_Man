@@ -89,13 +89,13 @@ A strip at the top of the board says how many tickets wait on you.
 
 ### Held in review
 
-Two agents sometimes change the same files. When a ticket is finished and shares a file with approved work in the merge queue, Boss Man tries the merge first. If the two changes fit together, the reviews open as usual.
+Two agents sometimes change the same files. A finished ticket can then wait in In review until approved work in the merge queue has merged. Its amber tag starts with **Held** and names the other ticket. Its reviews have not opened yet, so nobody spends time on code that is about to change.
 
-If they really clash, the ticket waits in In review with an amber tag that names the other ticket and the file, such as **Held · clashes with FERN-12 in app.ts**. Its reviews have not opened yet, so nobody spends time on code that is about to change.
+From 0.1.0-beta.8, Boss Man tries the merge first and holds the ticket only if the two changes really clash. The tag then names the file too, such as **Held · clashes with FERN-12 in app.ts**. In older releases, changing the same file is enough to be held.
 
 You do not need to do anything. When the other ticket merges, the reviews open by themselves. If the work no longer fits, it goes back to its agent first.
 
-A **Priority 1** ticket is never held behind a routine one: if they clash, the routine ticket waits for it instead. If both are Priority 1, the later one is held as usual.
+A **Priority 1** ticket is never held behind a routine one: the routine ticket waits for it instead. If both are Priority 1, the later one is held as usual.
 
 ## The ticket page
 
@@ -113,7 +113,7 @@ On the ticket page you can also:
 
 Open **Decisions** in the sidebar. The number beside it counts only the cards that need you now. Cards in "Waiting, nothing to do yet" are not in that number: the page heading shows them separately, for example "3 need you · 2 with the team". Alerts the team is still handling are folded under **Being handled by the team**.
 
-Each card shows what kind it is (Plan, Permission, Approval, Question, Stale blocker, Stalled run and others), what is being asked and the options.
+Each card shows what kind it is (Plan, Permission, Approval, Question, Stalled run and others), what is being asked and the options.
 
 Each card also says which project it is for, or **Company-wide** when it is not about one project. When cards come from more than one project, chips at the top filter the list: **All projects**, one chip per project, and **Company-wide**. Decisions remembers your choice in this browser. If no open card belongs to the project you chose any more, the list goes back to **All projects**.
 

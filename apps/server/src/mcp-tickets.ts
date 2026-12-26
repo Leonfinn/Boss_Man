@@ -4,7 +4,7 @@
 import { and, asc, eq, gt, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, carriedCriteria as criteriaToCarry, addsUsabilityCriterion, holdEarlyAfterMergePasses, WATCH_DAILY_CHECKS, WATCH_TRIGGERS, WATCH_DEFAULT_DAYS, WATCH_MAX_DAYS, watchEndsAt, REAL_USE_ASK, USABILITY_ADDED_NOTE, withUsabilityCriterion, goLiveWaitWords, type GoLiveWait, acceptanceCriteriaSchema, criterionText, pageClauseRefusal, pageClauses, runnerBlindRefusal, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_DATE_MAX_DAYS, BLOCKED_DATE_MAX_MS, BLOCKED_UNTIL_REASON_MAX, criteriaText, isAfterMerge, isTaskSize, latestAfterMergeFails, readCriteria, missingVerdicts, planFirstByDefault, RISK_TIERS, SIZE_SCALE, ticketRef } from "@boss-man/shared";
+import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, carriedCriteria as criteriaToCarry, addsUsabilityCriterion, hasLanded, holdEarlyAfterMergePasses, WATCH_DAILY_CHECKS, WATCH_TRIGGERS, WATCH_DEFAULT_DAYS, WATCH_MAX_DAYS, watchEndFor, watchEndsAt, REAL_USE_ASK, USABILITY_ADDED_NOTE, withUsabilityCriterion, goLiveWaitWords, type GoLiveWait, acceptanceCriteriaSchema, criterionText, pageClauseRefusal, pageClauses, runnerBlindRefusal, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_DATE_MAX_DAYS, BLOCKED_DATE_MAX_MS, BLOCKED_UNTIL_REASON_MAX, criteriaText, isAfterMerge, isTaskSize, latestAfterMergeFails, readCriteria, missingVerdicts, planFirstByDefault, RISK_TIERS, SIZE_SCALE, ticketRef } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { agents, companies, decisions as decisionsTable, engagements as engagementsTable, features, projects, reviewRequests, runs as runsTable, ticketDependencies, ticketImages, tickets, workflowColumns } from "./db/schema.js";
 import { record } from "./services/activity.js";
@@ -35,6 +35,7 @@ import { termsOnBranch } from "./services/branch-owner-terms.js";
 import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem } from "./services/list-guard-move.js";
 import { reviewTicketWriteRefusal } from "./services/skill-proposals.js";
 import { wipQueuedNote } from "./services/agent-wip.js";
+import { forgetMergeFix, startMergeCheckFix } from "./services/merge-check-fix.js";
 import { moveTicket } from "./services/ticket-moves.js";
 import { planSaveCheck } from "./services/plan-refs.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
@@ -657,6 +658,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         if (fixesMergeCheck !== undefined) {
           const marked = await db.update(tickets).set({ fixesMergeCheck }).where(and(eq(tickets.id, ticketId), onlyMark && expected_version !== undefined ? eq(tickets.version, expected_version) : undefined)).returning({ id: tickets.id });
           if (!marked.length) return fail(await staleVersionMessage(db, scope.companyId, ticketId, expected_version!));
+          if (!fixesMergeCheck) await forgetMergeFix(db, ticketId);
         }
         // The ordering links go in once the ticket's own fields were written, so a stale version refuses the whole call.
         const waitsLines: string[] = [];
@@ -690,9 +692,11 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const urgentNote = urgent === true ? await conflictWarning(review, ticketId).catch(() => "") : "";
         // R40: marking a main-CI ticket says what the mark will and won't hold. Advice only.
         const markNote = fixesMergeCheck === true ? await githubOnlyMarkWarning(db, ticketId).catch(() => "") : "";
+        // BOS-4386: the fix is started by the mark itself: Backlog goes to Ready, its assignee is woken at once, the CEO is told.
+        const startNote = fixesMergeCheck === true ? await startMergeCheckFix(db, hooks.wake, { ticketId, byAgentId: scope.agentId ?? null, runId: scope.runId ?? null }).catch((e) => `It is marked as the fix, but starting it failed (${e instanceof Error ? e.message : "unknown error"}): assign and wake its assignee by hand.`) : "";
         // The new title or body says "after BOS-n" with no link to it (BOS-1375): advice only, read after the links above are written.
         const orderWarn = title !== undefined || body !== undefined ? unlinkedOrderWarning([title, body], new Set((await db.select({ number: tickets.number }).from(ticketDependencies).innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId)).where(eq(ticketDependencies.blockedTicketId, ticketId))).flatMap((r) => (r.number === null ? [] : [r.number])))) : "";
-        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${retiedCheckNote(retiedLinks)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}${planWarning}`);
+        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${retiedCheckNote(retiedLinks)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}${startNote ? ` ${startNote}` : ""}${planWarning}`);
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);
         throw err;
@@ -816,18 +820,28 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // A note-only call on a ticket already in Watching keeps the watch it has.
       if (state === "watching" && (watching_for?.trim() || withCriteria.prev !== "watching") && !watch_trigger && !watch_outside?.trim()) return fail(WATCH_NAMES_NOTHING);
       if (watching_for?.trim()) {
-        let [m] = await db.select({ mergeCommit: tickets.mergeCommit, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(eq(tickets.id, ticketId));
+        let [m] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(eq(tickets.id, ticketId));
         // BOS-2967: a check ticket never merges; it watches on behalf of the build it checks, once that build is live,
         // and its watch ends from that build's go-live (the same rule event-check-end.ts applies to it).
-        if (!m?.mergeCommit && withCriteria.checksTicketId && withCriteria.checksCriterion) {
-          const [p] = await db.select({ mergeCommit: tickets.mergeCommit, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(and(eq(tickets.id, withCriteria.checksTicketId), eq(tickets.companyId, scope.companyId)));
-          if (!p?.mergeCommit) return fail("A watch on a check ticket starts once the ticket it checks has merged and is live. That ticket has not merged yet.");
-          if (p.goLiveWait && !p.liveAt) return fail("The ticket this checks has merged but is not live yet. Set the watch once it is live; Boss Man wakes you at go-live.");
+        if (!hasLanded(m) && withCriteria.checksTicketId && withCriteria.checksCriterion) {
+          const [p] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(and(eq(tickets.id, withCriteria.checksTicketId), eq(tickets.companyId, scope.companyId)));
+          if (!hasLanded(p)) return fail("A watch on a check ticket starts once the ticket it checks has merged and is live. That ticket has not merged yet.");
+          if (p!.goLiveWait && !p!.liveAt) return fail("The ticket this checks has merged but is not live yet. Set the watch once it is live; Boss Man wakes you at go-live.");
           m = p;
         }
-        if (!m?.mergeCommit) return fail("A watch is for a merged ticket whose after-merge checks wait for a later event. This ticket has not merged.");
+        if (!m || !hasLanded(m)) return fail("A watch is for a merged ticket whose after-merge checks wait for a later event. This ticket has not merged.");
         // BOS-3707: naming the event or outside reason of a watch that is already on keeps the end date it has.
-        const held = !watchUntil && withCriteria.prev === "watching" && withCriteria.watchingFor ? watchEndsAt({ watchUntil: withCriteria.watchUntil, liveAt: m.liveAt, mergedAt: m.mergedAt }) : null;
+        // BOS-4626: use the ticket's criteria-aware end (7-day event, 14-day duration floor) when it has landed.
+        const held =
+          !watchUntil && withCriteria.prev === "watching" && withCriteria.watchingFor
+            ? await (async () => {
+                const [own] = await db
+                  .select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, mergedAt: tickets.mergedAt, liveAt: tickets.liveAt, watchUntil: tickets.watchUntil, acceptanceCriteria: tickets.acceptanceCriteria, stateNote: tickets.stateNote })
+                  .from(tickets)
+                  .where(eq(tickets.id, ticketId));
+                return own && hasLanded(own) ? watchEndFor(own).endsAt : watchEndsAt({ watchUntil: withCriteria.watchUntil, liveAt: m.liveAt, mergedAt: m.mergedAt });
+              })()
+            : null;
         if (held && held.getTime() > Date.now()) {
           watchUntil = held;
           keptEnd = true;
@@ -971,8 +985,8 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // Every criterion is held there, after-merge ones included; see holdableUnreported.
       let holdAll = false;
       if (state === "done" && !sameState && (outcome ?? "completed") === "completed" && !(await managerIn(db, scope))) {
-        const [own] = await db.select({ mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
-        holdAll = await holdableUnreported(db, { id: ticketId, mergeCommit: own?.mergeCommit ?? null, criteria: withCriteria.criteria, note: withCriteria.current }, await review.needsChanges(ticketId, scope.companyId).catch(() => false));
+        const [own] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, ticketId));
+        holdAll = await holdableUnreported(db, { id: ticketId, mergeCommit: own?.mergeCommit ?? null, noCode: own?.noCode ?? null, mergedAt: own?.mergedAt ?? null, criteria: withCriteria.criteria, note: withCriteria.current }, await review.needsChanges(ticketId, scope.companyId).catch(() => false));
       }
       // G1: a done that hands a failed or not-reported criterion on closes the ticket and carries that criterion to the
       // follow-up, so closing is the way to finish a ticket whose outcome can't be settled now (a receipt, an owner step).
@@ -1311,7 +1325,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (keptEnd && watchUntil) watchNote = `\n\nThe watch keeps its end date, ${watchUntil.toISOString()}. Pass watch_until to change it.`;
       if (watching_for?.trim()) {
         // BOS-3707: a watch with no outside reason any more keeps no daily re-read from the one before.
-        if (!watch_outside?.trim()) await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorAttempts: 0 }).where(and(eq(tickets.id, ticketId), like(tickets.monitorNote, `${DAILY_WATCH_NOTE}%`)));
+        if (!watch_outside?.trim()) await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null, monitorAttempts: 0 }).where(and(eq(tickets.id, ticketId), like(tickets.monitorNote, `${DAILY_WATCH_NOTE}%`)));
         if (watch_trigger) watchNote += `\n\nWatch trigger: ${watch_trigger}. Boss Man wakes you on this ticket when it happens.`;
         else if (watch_outside?.trim()) {
           // BOS-3707: only a watch for what Boss Man can't see is re-read every day.

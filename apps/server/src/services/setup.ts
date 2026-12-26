@@ -1,11 +1,12 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
-import { and, asc, eq, inArray, isNotNull, notInArray, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
+import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
+import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, CONNECT_OPTIONS, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, HARNESS_LOGINS, harnessProviderProblem, harnessProviders, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
+import { agents, companies, fundingSources, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { currentAgents } from "./agents.js";
+import { usableFundingSources } from "./company-funding.js";
 
 /** The first merge, stored once when first seen so a later revert or delete doesn't change it. `minutes` runs from the owner account's creation (setup start) to the merge. */
 export type FirstMerge = { ref: string; ticketId: string; mergedAt: string; minutes: number };
@@ -29,11 +30,72 @@ export function formatSetupDuration(minutes: number): string {
  * credential. The keys the connect step saves (CONNECT_ENV_NAMES, BOS-2815) are added too, so OpenRouter,
  * Ollama Cloud and Synthetic keys count as well.
  */
-const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_AUTH_TOKEN", ...CONNECT_ENV_NAMES];
+const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENCODE_CONFIG_CONTENT", ...CONNECT_ENV_NAMES];
+const ENV_PROVIDERS: Record<string, string> = {
+  CLAUDE_CODE_OAUTH_TOKEN: "anthropic",
+  ANTHROPIC_API_KEY: "anthropic",
+  OPENAI_API_KEY: "openai",
+  CODEX_API_KEY: "openai",
+  AWS_BEARER_TOKEN_BEDROCK: "bedrock",
+  ANTHROPIC_FOUNDRY_API_KEY: "foundry",
+  ANTHROPIC_AUTH_TOKEN: "gateway",
+  // An OpenAI-compatible service set up in OpenCode's own config (local Ollama, another gateway).
+  OPENCODE_CONFIG_CONTENT: "gateway",
+  ...Object.fromEntries(CONNECT_OPTIONS.filter((o) => o.secret).map((o) => [o.secret!.envName, o.provider])),
+};
+type GrantRow = { secretId: string; envName: string };
+type AccountContext = {
+  usable: Awaited<ReturnType<typeof usableFundingSources>>;
+  runner: { state: string | null; stop: string | null } | null;
+};
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
 export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }> }) {
+  /**
+   * BOS-4794: whether the company has any working account to run on: a usable account fitted to a program, or a
+   * granted credential the agent can use. A keyless Google account counts only while Google's agy on this company's
+   * runner is signed in and not stopped, the same readiness facts the scheduler uses before starting a run.
+   */
+  async function workingAccount(companyId: string, agent: { agentKind: string; fundingSourceId: string | null } | undefined, grants: GrantRow[], pre?: AccountContext): Promise<{ ok: boolean; label?: string; reason?: string }> {
+    const usable = pre?.usable ?? (await usableFundingSources(db, companyId));
+    const loginFits = (harness: string | undefined, envName: string, provider?: string) => {
+      const loginProvider = ENV_PROVIDERS[envName];
+      if (!loginProvider) return false;
+      if (!harness) return true;
+      return harnessProviders(harness).includes(provider ?? loginProvider) && (HARNESS_LOGINS[harness] ?? []).includes(envName);
+    };
+    const envs = grants.map((g) => g.envName);
+    if (agent?.fundingSourceId) {
+      const source = usable.find((s) => s.id === agent.fundingSourceId);
+      if (!source || harnessProviderProblem(agent.agentKind, source.provider, source.kind)) return { ok: false };
+      if (source.provider === "google") {
+        const r = pre ? pre.runner : ((await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId)))[0] ?? null);
+        if (r?.state === "signed_in" && !r.stop) return { ok: true };
+        if (r?.stop) return { ok: false, label: "Google's Antigravity tool on this company's runner", reason: `Google's Antigravity tool isn't running on this company's runner: ${r.stop}` };
+        const state = r?.state === "signed_out" ? "signed out" : r?.state === "unknown" ? "not readable" : "not signed in";
+        return { ok: false, label: "a Google sign-in under Settings → Funding", reason: `Google sign-in needed: ${source.name} is ${state} on this company's runner (press Sign in to Google under Settings → Funding → Funding sources)` };
+      }
+      // A ranked Claude subscription can be shared from another company (the run token choice swaps it in), so it
+      // counts for Claude Code even when its token is granted to the company that owns it.
+      if (source.kind === "subscription" && source.provider === "anthropic" && source.fallbackRank != null && agent.agentKind === "claude") return { ok: true };
+      // An account with its own stored secret counts only when that secret is granted to this company under a login
+      // this program reads; another granted login never stands in for the CEO's own account (BOS-4794 review).
+      if (source.secretId) return { ok: grants.some((g) => g.secretId === source.secretId && loginFits(agent.agentKind, g.envName, source.provider)) };
+      // A plan signed in to in its own tool (no pasted secret) counts while a granted login for its provider is readable.
+      // OpenCode's own config (OPENCODE_CONFIG_CONTENT) carries any provider's setup, such as local Ollama, and Claude
+      // Code reaches OpenRouter through ANTHROPIC_AUTH_TOKEN the same way it reaches a gateway (BOS-4794 review).
+      if (envs.some((e) => RUN_CREDENTIALS.includes(e) && (
+        (e === "OPENCODE_CONFIG_CONTENT" && agent.agentKind === "opencode" && loginFits(agent.agentKind, e, source.provider)) ||
+        (e === "ANTHROPIC_AUTH_TOKEN" && agent.agentKind === "claude" && (source.provider === "gateway" || source.provider === "openrouter") && loginFits(agent.agentKind, e, source.provider)) ||
+        (ENV_PROVIDERS[e] === source.provider && loginFits(agent.agentKind, e, source.provider))
+      ))) return { ok: true };
+      return { ok: false };
+    }
+    // No account linked yet: the checklist counts any granted login this agent's program reads.
+    if (envs.some((e) => RUN_CREDENTIALS.includes(e) && loginFits(agent?.agentKind, e))) return { ok: true };
+    return { ok: false };
+  }
   return {
     async progress(): Promise<SetupProgress> {
       const read = async (): Promise<SetupProgress> => {
@@ -67,25 +129,44 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
 
     /**
      * BOS-2814: why an agent can't start yet, from the same facts the checklist reads. `items` are the must-haves
-     * still missing (a Claude account, what pays for the CEO, a connected runner); `noFunding` are the agents with
+     * still missing (a working account, what pays for the CEO, a connected runner); `noFunding` are the agents with
      * nothing paying for them. Both empty means every agent can start.
      */
     async startBlock(companyId: string) {
       const [c] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
       if (!c) return null;
-      const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
-      const envs = (await db.select({ env: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS)))).map((g) => g.env);
-      const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, role: a.role, name: a.name, fundingSourceId: a.fundingSourceId }));
+      const [[runner], [runnerAgy], grants, usable] = await Promise.all([
+        db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId)),
+        db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId)),
+        db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
+        usableFundingSources(db, companyId),
+      ]);
+      const team = await currentAgents(db, companyId);
       const ceo = team.find((a) => a.role === "ceo");
       const items: Array<{ id: "claude" | "funding" | "runner"; label: string; reason: string }> = [];
-      if (envs.length === 0) items.push({ id: "claude", label: "a Claude account", reason: "the company has no Claude account to run on yet" });
+      const displayName = (a: { name: string }) => (a.name === "CEO" ? "the CEO" : a.name);
+      // BOS-4794 review: work out the account for each agent, not from the CEO alone, so a working worker isn't
+      // told it has no account when only the CEO's sign-in is bad. Paused agents aren't expected to start.
+      const active = team.filter((a) => !a.paused);
+      const accountDeps: AccountContext = { usable, runner: runnerAgy ?? null };
+      const accounts = await Promise.all(active.map(async (a) => ({ agent: a, account: await workingAccount(companyId, a, grants, accountDeps) })));
+      const blocked = accounts.filter(({ account }) => !account.ok);
+      const runnerMissing = !runner || !deps.isConnected(runner.id);
+      const someCanStart = !runnerMissing && accounts.some(({ account }) => account.ok);
+      const shown = blocked.find(({ agent }) => agent.id === ceo?.id) ?? blocked[0];
+      if (shown) items.push({ id: "claude", label: shown.account.label ?? "an account to run on", reason: shown.account.reason ?? "the company has no working account to run on yet" });
       if (ceo && !ceo.fundingSourceId) {
         // What an agent's "Not started" line says, and its button: the CEO's account is the one the wizard's step 7 sets.
-        const who = ceo.name === "CEO" ? "the CEO" : ceo.name;
-        items.push({ id: "funding", label: "what pays for the CEO", reason: `${who} has no Claude account to run on yet` });
+        items.push({ id: "funding", label: "what pays for the CEO", reason: `${displayName(ceo)} has no account to run on yet` });
       }
-      if (!runner || !deps.isConnected(runner.id)) items.push({ id: "runner", label: "a connected runner", reason: "the runner isn't connected" });
-      return { items, noFunding: team.filter((a) => !a.fundingSourceId).map((a) => a.id) };
+      if (runnerMissing) items.push({ id: "runner", label: "a connected runner", reason: "the runner isn't connected" });
+      return {
+        items,
+        noFunding: blocked.map(({ agent }) => agent.id),
+        blockedNames: blocked.map(({ agent }) => displayName(agent)),
+        ceoBlocked: blocked.some(({ agent }) => agent.id === ceo?.id),
+        someCanStart,
+      };
     },
 
     /**
@@ -104,8 +185,9 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       if (!c) return null;
       const withRepo = await db.select({ id: projects.id, verify: projects.verifyCommand }).from(projects).where(and(eq(projects.companyId, companyId), isNotNull(projects.repoUrl)));
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
-      const envs = (await db.select({ env: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, [...RUN_CREDENTIALS, "GIT_TOKEN"])))).map((g) => g.env);
-      const [ceo] = await db.select({ fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+      const grants = await db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, [...RUN_CREDENTIALS, "GIT_TOKEN"]), isNull(secretGrants.deployTargetId)));
+      const envs = grants.map((g) => g.envName);
+      const [ceo] = await db.select({ agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
       // BOS-4646: the regular jobs Boss Man starts are not a first ticket the owner wrote.
       const jobTicketIds = (await db.select({ value: settings.value }).from(settings).where(sql`${settings.key} like ${`starter-job:${companyId}:%`}`))
         .map((r) => (r.value as { ticketId?: string | null } | null)?.ticketId)
@@ -116,7 +198,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const base = [
         { id: "company", label: "Say what the company is for", done: !!(c.mission?.trim() || c.purpose) },
         { id: "runner", label: "Start the runner", done: !!runner && deps.isConnected(runner.id) },
-        { id: "credential", label: "Add a Claude setup-token or API key", done: envs.some((e) => RUN_CREDENTIALS.includes(e)) },
+        { id: "credential", label: "Connect an account to run on", done: (await workingAccount(companyId, ceo, grants)).ok },
         { id: "funding", label: "Choose what pays for the CEO", done: !!ceo?.fundingSourceId },
         { id: "ticket", label: "Write a first ticket", done: (ticketCount?.n ?? 0) > 0 },
       ];
@@ -182,7 +264,7 @@ function roleMatch(role: StarterRole, a: { template: string | null; duty: string
 }
 
 type StarterHire = { id: string; name: string };
-type HireResult = { hired: string[]; skipped: string[]; secondReader: string | null } | { error: "not_found" | "no_purpose" | "nothing_ticked" | "no_model" | "unknown_roles"; unknown?: string[] };
+type HireResult = { hired: string[]; skipped: string[]; secondReader: string | null } | { error: "not_found" | "no_purpose" | "nothing_ticked" | "no_model" | "unknown_roles"; unknown?: string[] } | { error: "ceo_mismatch"; message: string };
 
 /**
  * The one-press starter team (BOS-3258): hire the ticked roles on the company's normal model setup, start the Wiki
@@ -204,6 +286,10 @@ async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (
   // The company's normal model: the CEO is set up first, and every starter role runs on the same setup.
   const [ceo] = await db.select({ agentKind: agents.agentKind, model: agents.model, thinking: agents.thinking, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
   if (!ceo?.fundingSourceId) return { error: "no_model" };
+  // BOS-4794: refuse before hiring anyone when the CEO's stored account and program don't fit, so no half-made team is left.
+  const [source] = await db.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
+  const pairProblem = source ? harnessProviderProblem(ceo.agentKind, source.provider, source.kind) : null;
+  if (pairProblem) return { error: "ceo_mismatch", message: `The starter team can't be hired on the CEO's setup: ${pairProblem} Fix the CEO on the Agents page, then try again.` };
 
   const hired: string[] = [];
   const skipped: string[] = [];

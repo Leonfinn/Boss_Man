@@ -249,7 +249,9 @@ describe("currentAgents: every agent list leaves the retired agent out (BOS-4237
     const c = await setup();
     const team = await seedTeam(c.db, c.company.id);
     const body = (await c.req("GET", `/api/companies/${c.company.id}/start-block`)).json() as { noFunding: string[] };
-    expectCurrentTeamOnly(body.noFunding.map((id) => ({ id })), team, (r) => r.id, "Start block agents with no funding");
+    // Paused agents are not expected to start (BOS-4794), so the start block leaves the paused one out too.
+    expectCurrentTeamOnly(body.noFunding.map((id) => ({ id })), team, (r) => r.id, "Start block agents with no funding", { paused: false });
+    expect(body.noFunding).not.toContain(team.paused);
   });
 
   it("starter team hiring does not treat a retired agent as an existing hire", async () => {
@@ -269,6 +271,19 @@ describe("currentAgents: every agent list leaves the retired agent out (BOS-4237
     const activeSm = all.filter((a) => a.template === "scrum-master" && !a.retiredAt);
     expect(activeSm).toHaveLength(1);
     expect(activeSm[0]!.id).not.toBe(team.retired);
+  });
+
+  it("wake-model harnesses in use leave the retired agent out", async () => {
+    const c = await setup();
+    await seedTeam(c.db, c.company.id, {
+      active: { agentKind: "opencode" },
+      paused: { agentKind: "codex" },
+      retired: { agentKind: "antigravity" },
+    });
+    const body = (await c.req("GET", `/api/companies/${c.company.id}/wake-models`)).json() as { harnessesInUse: string[] };
+    expect(body.harnessesInUse).toContain("opencode");
+    expect(body.harnessesInUse).toContain("codex");
+    expect(body.harnessesInUse).not.toContain("antigravity");
   });
 
   it("recommended setup offers template lines only for current agents", async () => {
