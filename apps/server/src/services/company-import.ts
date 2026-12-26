@@ -5,7 +5,7 @@
 import { eq } from "drizzle-orm";
 import { strFromU8, unzipSync } from "fflate";
 import { z } from "zod";
-import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
+import { SYSTEM_STATES, withWatchingColumn, ruleProblems, RuleMatchSchema,type PolicyMatch, type PolicyOutcome, columnProblems, DEFAULT_REVIEW_POLICY, noLooserThan, normalisePolicyMarked, REVIEW_KINDS, ReviewPolicySchema, repoUrlAllowed, findCredential, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret,THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, harnessLabel, harnessProviderProblem, providerLabel, type ReviewKind, type ReviewPolicy } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { endpointProblem } from "./deploys.js";
 import { agentAvatars, agentSkills, agents, companies, deployTargets, features, fundingSources, policyRules, keyResults, keyResultReadings, mcpServers, milestones, objectives, projects, skills, ticketMessages, tickets, wikiPages, wikiRevisions, workflowColumns, type ImportWishes } from "../db/schema.js";
@@ -634,7 +634,17 @@ function remapPolicy(policy: unknown, ids: Map<string, string>, marks: Partial<R
 /** Cheap DB preconditions checked before any external pointer fetches or writes (BOS-3613). */
 export async function checkImportPreconditions(db: Db, pkg: Package, opts: { name?: string; fundingSourceId?: string | null } = {}) {
   const name = opts.name?.trim() || pkg.company.name;
-  if (opts.fundingSourceId && !(await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.id, opts.fundingSourceId))).length) throw new ImportError(400, "No such funding source.");
+  if (opts.fundingSourceId) {
+    const [source] = await db.select({ name: fundingSources.name, provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, opts.fundingSourceId));
+    if (!source) throw new ImportError(400, "No such funding source.");
+    // BOS-4794: the chosen account must fit every imported agent's program, the same rule the agent form saves with.
+    const misfits = pkg.agents.filter((a) => harnessProviderProblem(a.agentKind, source.provider, source.kind));
+    if (misfits.length) {
+      const names = misfits.map((a) => `${a.name} (${harnessLabel(a.agentKind)})`).join(", ");
+      const first = harnessProviderProblem(misfits[0]!.agentKind, source.provider, source.kind);
+      throw new ImportError(400, `The account ${source.name} (${providerLabel(source.provider)}) can't run these agents: ${names}. ${first} Pick an account that fits them, or import without an account and set each agent's account afterwards.`);
+    }
+  }
   if ((await db.select({ id: companies.id }).from(companies).where(eq(companies.name, name))).length) throw new ImportError(409, `There's already a company called ${name}. Pick another name.`);
 }
 

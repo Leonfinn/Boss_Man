@@ -99,7 +99,8 @@ export function setAsideNote({ setAside, takenOut }: SetAside, review: boolean):
   if (setAside.length) feed.push(`This ticket's branch changes ${listed(setAside)}. The run started on the reviewed version, or without the file when there is none. The branch keeps its change, for review and merge.`);
   if (takenOut.length) feed.push(`Changed or added earlier and never committed, so taken out or put back to the reviewed version: ${listed(takenOut)}.`);
   if (setAside.length) {
-    const one = plain(setAside[0]!);
+    // The commands below get run: a name goes in one only when no shell reads anything else into it.
+    const one = setAside.find((f) => /^\.?\w[\w./-]*$/.test(f)) ?? "<file>";
     out.push(
       `This branch changes settings files that can hold permissions, hooks or tool servers: ${listed(setAside)}. Every run starts on the version of them that was reviewed, so the files on disk here are not the branch's, or are missing. The branch still holds its own version, and that is what the review shows and what merges.`,
       `- Read the branch's version with \`git show HEAD:${one}\`.`,
