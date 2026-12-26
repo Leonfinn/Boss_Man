@@ -1,0 +1,1 @@
+ALTER TABLE "funding_sources" ADD COLUMN "account_changed_at" timestamp with time zone;

@@ -83,9 +83,10 @@ export async function defaultLogin(db: Db, companyId: string): Promise<DefaultLo
 type HoldKey = { fundingSourceId: string } | { companyId: string };
 const keyOf = (t: HoldTarget): HoldKey => (isDefault(t) ? { companyId: t.defaultOf } : { fundingSourceId: t.id });
 
-async function loadHold(db: Db, key: HoldKey): Promise<HoldTarget | null> {
+async function loadHold(db: Db, key: HoldKey, lock = false): Promise<HoldTarget | null> {
   if ("companyId" in key) return defaultLogin(db, key.companyId);
-  const [src] = await db.select().from(fundingSources).where(eq(fundingSources.id, key.fundingSourceId));
+  const q = db.select().from(fundingSources).where(eq(fundingSources.id, key.fundingSourceId));
+  const [src] = lock ? await q.for("update") : await q;
   return src ?? null;
 }
 
@@ -225,12 +226,15 @@ export function usedUpReason(account: string, resetAt: Date, known: boolean): st
  * Records a limit refusal on the run's funding source, inside the run-end transaction. A refusal in the same period
  * keeps the period's start (one alert per period) and never replaces a known reset with a probe time.
  */
-export async function recordUsedUp(tx: Db, input: ({ fundingSourceId: string } | { companyId: string }) & { text: string; at: Date }, lastRealReset?: (window: string) => Promise<Date | null>): Promise<{ until: Date; known: boolean; since: Date; newPeriod: boolean } | null> {
+export async function recordUsedUp(tx: Db, input: ({ fundingSourceId: string } | { companyId: string }) & { text: string; at: Date; runStartedAt?: Date }, lastRealReset?: (window: string) => Promise<Date | null>): Promise<{ until: Date; known: boolean; since: Date; newPeriod: boolean } | null> {
   const limit = usedUpLimit(input.text);
   if (!limit) return null;
   const key: HoldKey = "fundingSourceId" in input ? { fundingSourceId: input.fundingSourceId } : { companyId: input.companyId };
-  const src = await loadHold(tx, key);
+  const src = await loadHold(tx, key, true);
   if (!src) return null;
+  // BOS-4729: a refusal from a run that started on the account before its key or provider changed belongs to the old
+  // account and must not mark the new one used up. Without a run start time, it cannot be tied to the new account.
+  if (!isDefault(src) && src.accountChangedAt && (!input.runStartedAt || input.runStartedAt.getTime() < src.accountChangedAt.getTime())) return null;
   const at = input.at;
   // BOS-3741: a dead process's error ends in its stderr, which the agent's own session may be able to write. A limit
   // seen there still counts (the 30-minute probe will find out), but no reset time is read from it, and neither is the
@@ -267,6 +271,11 @@ export async function recordUsedUp(tx: Db, input: ({ fundingSourceId: string } |
 export async function endUsedUpOnCleanRun(tx: Db, run: { fundingSourceId: string | null; companyId?: string | null; startedAt: Date }, at: Date): Promise<boolean> {
   const key: HoldKey | null = run.fundingSourceId ? { fundingSourceId: run.fundingSourceId } : run.companyId ? { companyId: run.companyId } : null;
   if (!key) return false;
+  // BOS-4729: a clean run that started before the account changed proves nothing about the new account's hold.
+  if ("fundingSourceId" in key) {
+    const [src] = await tx.select({ accountChangedAt: fundingSources.accountChangedAt }).from(fundingSources).where(eq(fundingSources.id, key.fundingSourceId)).for("update");
+    if (src?.accountChangedAt && run.startedAt.getTime() < src.accountChangedAt.getTime()) return false;
+  }
   const ended = await updateHold(tx, key, { usedUpUntil: at, usedUpResetKnown: true, usedUpSince: null }, (c) => and(isNotNull(c.usedUpSince), lt(c.usedUpSince, run.startedAt)));
   if (ended && "fundingSourceId" in key) {
     await tx
@@ -411,13 +420,15 @@ export function accountUsedUp(
      * on that source gets one alert for the period, never one per run.
      */
     async afterRun(runId: string): Promise<number> {
-      const [run] = await db.select({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, outcome: runs.outcome, agentKind: agents.agentKind }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
+      const [run] = await db.select({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, outcome: runs.outcome, agentKind: agents.agentKind, startedAt: runs.startedAt }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
       if (!run || !usedUpLimit(run.outcome)) return 0;
       // BOS-3730: a run with no funding source used its company's default login; only that company's agents wait on it.
       const onDefault = onDefaultLogin(run);
       if (!run.fundingSourceId && !onDefault) return 0;
       const source: HoldTarget | null = onDefault ? await defaultLogin(db, run.companyId) : await loadHold(db, { fundingSourceId: run.fundingSourceId! });
       if (!source?.usedUpSince || !source.usedUpUntil) return 0;
+      // BOS-4729: a run that started before the account changed is the old account's refusal, not the new one's alert.
+      if (!isDefault(source) && source.accountChangedAt && run.startedAt.getTime() < source.accountChangedAt.getTime()) return 0;
       const t = deps.now();
       const companySet = new Set<string>([run.companyId]);
       if (!isDefault(source)) for (const r of await db.selectDistinct({ companyId: agents.companyId }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)))) companySet.add(r.companyId);

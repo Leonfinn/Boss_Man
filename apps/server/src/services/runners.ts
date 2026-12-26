@@ -137,14 +137,14 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     // on it ends the hold. Any funding source kind.
     if (ended?.fundingSourceId && outcome?.startsWith("error:")) {
       const sourceId = ended.fundingSourceId;
-      await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
+      await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at, runStartedAt: ended.startedAt }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
     } else if (ended?.fundingSourceId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
       await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: ended.fundingSourceId, startedAt: ended.startedAt }, at);
     } else if (ended && !ended.fundingSourceId && ended.agentId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
       // BOS-3730: a run with no account used its company's default login; a Claude one records or ends that login's hold.
       const [agent] = await tx.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, ended.agentId));
       if (agent && agent.agentKind === "claude") {
-        if (outcome?.startsWith("error:")) await recordUsedUp(tx as unknown as Db, { companyId: ended.companyId, text: outcome, at });
+        if (outcome?.startsWith("error:")) await recordUsedUp(tx as unknown as Db, { companyId: ended.companyId, text: outcome, at, runStartedAt: ended.startedAt });
         else await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: null, companyId: ended.companyId, startedAt: ended.startedAt }, at);
       }
     }
@@ -152,7 +152,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     // full for an hour so new runs go to the next account instead of failing there again (BOS-463). A
     // real reading from the account replaces this as soon as one arrives.
     if (ended?.fundingSourceId && outcome && /weekly limit/i.test(outcome)) {
-      await funding.recordQuota(ended.fundingSourceId, [{ provider: "anthropic", window: "seven_day", utilization: 1, resetsAt: new Date(at.getTime() + 60 * 60_000), status: "rejected", overageInUse: false }], at, tx);
+      await funding.recordQuota(ended.fundingSourceId, [{ provider: "anthropic", window: "seven_day", utilization: 1, resetsAt: new Date(at.getTime() + 60 * 60_000), status: "rejected", overageInUse: false }], at, tx, ended.startedAt);
     }
     // The run is over, so its token goes with it (BOS-513).
     // On `tx`, never the outer `db`: PGlite has one connection, so an outer-handle statement inside the
@@ -395,7 +395,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
    */
   async function apply(tx: Tx, runner: Runner, event: RunnerEvent, at: Date): Promise<Array<() => Promise<unknown>>> {
     // Any word from a run counts as a sign of life for stall detection (R32).
-    if ("runId" in event && event.type !== "run.started") {
+    if ("runId" in event && event.runId && event.type !== "run.started") {
       await tx.update(runs).set({ lastEventAt: sql`greatest(${runs.lastEventAt}, ${at.toISOString()}::timestamptz)` }).where(eq(runs.id, event.runId));
     }
     switch (event.type) {
@@ -496,9 +496,13 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "run.workspace":
         await tx.update(tickets).set({ branch: event.branch, baseCommit: event.baseCommit }).where(eq(tickets.id, event.ticketId));
         return [];
-      case "run.quota":
-        await funding.recordQuotaFromAdapter(event.fundingSourceId, event, tx);
+      case "run.quota": {
+        // BOS-4729: tie the reading to the run that produced it; a run started before the source's account changed
+        // belongs to the old account and its late reading is ignored.
+        const [run] = event.runId ? await tx.select({ startedAt: runs.startedAt }).from(runs).where(eq(runs.id, event.runId)) : [];
+        await funding.recordQuotaFromAdapter(event.fundingSourceId, event, tx, run?.startedAt);
         return [];
+      }
       case "runner.antigravity": {
         // BOS-3379: the sign-in state and what is left; the lapse card (or its closing) follows after commit (app.ts).
         const r = await funding.recordAntigravity(runner.id, event, tx);

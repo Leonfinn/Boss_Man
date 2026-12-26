@@ -1,18 +1,31 @@
 // BOS-4729: after a funding source's key or provider changes, no reading saved from the old account may be shown on
-// the card or used by the quota hold. Synthetic's saved quota readings, hold samples, warnings, window history and
-// failure backoff all belong to the old account; so do Ollama's/OpenRouter's usage readings. These tests fail on the
-// old code, which left Synthetic's readings, samples, warnings and backoff in place.
+// the card or used by the quota hold. Synthetic's saved quota readings, hold samples, warnings, window history,
+// failure backoff, used-up hold and owner-notified flags all belong to the old account; so do Ollama's/OpenRouter's
+// usage readings and late events from runs started on the old account. These tests fail on the old code.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { fundingQuotaHolds, fundingWindowSummaries, providerQuotaReadings, providerQuotaWarnings, quotaSamples } from "../src/db/schema.js";
+import { fundingQuotaHolds, fundingSources, fundingWindowSummaries, providerQuotaReadings, providerQuotaWarnings, quotaSamples } from "../src/db/schema.js";
+import { endUsedUpOnCleanRun, recordUsedUp } from "../src/services/account-used-up.js";
 
 const QUOTA_URL = "https://api.synthetic.new/v2/quotas";
-const weekly = (usedPercent: number) => ({
-  subscription: { limit: 500, requests: 0, renewsAt: "2026-12-10T12:00:00.000Z" },
-  planWeeklyLimit: { nextRegenAt: "2026-12-10T12:00:00.000Z", percentRemaining: 100 - usedPercent, nextRegenPercent: 2 },
+const weekly = (usedPercent: number) => {
+  const renewsAt = new Date(Date.now() + 6 * 3_600_000).toISOString();
+  return {
+    subscription: { limit: 500, requests: 0, renewsAt },
+    planWeeklyLimit: { nextRegenAt: renewsAt, percentRemaining: 100 - usedPercent, nextRegenPercent: 2 },
+  };
+};
+const limitSamples = (utilization: number, resetsAt: Date) => [{ provider: "anthropic" as const, window: "seven_day", utilization, resetsAt, status: null, overageInUse: false }];
+const oldHold = () => ({
+  usedUpUntil: new Date(Date.now() + 4 * 86_400_000),
+  usedUpSince: new Date(Date.now() - 3_600_000),
+  usedUpResetKnown: true,
+  usedUpWindow: "the weekly limit",
+  quotaHeldNotified: true,
+  quotaOverageNotified: true,
 });
 
 type Answer = { used: number; fail?: boolean; gate?: () => Promise<void> };
@@ -27,7 +40,7 @@ afterEach(async () => {
 async function setup() {
   const calls: Array<{ url: string; authorization: string | null }> = [];
   const answers: Record<string, Answer> = {};
-  const clock = { at: new Date("2026-12-10T10:00:00.000Z") };
+  const clock = { at: new Date() };
   const now = () => new Date(clock.at);
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -45,7 +58,7 @@ async function setup() {
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, fetch, now });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   return { ...built, db, close, req, calls, answers, clock, advance: (ms: number) => (clock.at = new Date(clock.at.getTime() + ms)) };
 }
 
@@ -56,6 +69,7 @@ const rowsFor = {
   samples: (c: Ctx, id: string) => c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, id)),
   summaries: (c: Ctx, id: string) => c.db.select().from(fundingWindowSummaries).where(eq(fundingWindowSummaries.fundingSourceId, id)),
   holds: (c: Ctx, id: string) => c.db.select().from(fundingQuotaHolds).where(eq(fundingQuotaHolds.fundingSourceId, id)),
+  source: (c: Ctx, id: string) => c.db.select().from(fundingSources).where(eq(fundingSources.id, id)),
 };
 
 async function secret(c: Ctx, name: string, value: string) {
@@ -63,7 +77,7 @@ async function secret(c: Ctx, name: string, value: string) {
 }
 
 describe("a funding source's account change drops the old account's readings (BOS-4729)", () => {
-  it("clears Synthetic's quota readings, hold samples, warnings, window history, holds and failure backoff on a key change", async () => {
+  it("clears Synthetic's quota readings, hold samples, warnings, window history, holds, backoff, used-up hold and notified flags on a key change", async () => {
     const c = (ctx = await setup());
     c.answers["sk-syn-one"] = { used: 96 };
     c.answers["sk-syn-two"] = { used: 12.3 };
@@ -74,6 +88,7 @@ describe("a funding source's account change drops the old account's readings (BO
     // Warnings belong to the old account too (96% used has passed 60%, 80% and 92%).
     await c.refreshSyntheticQuota();
     await c.db.insert(fundingQuotaHolds).values({ fundingSourceId: source.id, window: "synthetic_weekly" });
+    await c.db.update(fundingSources).set(oldHold()).where(eq(fundingSources.id, source.id));
     expect(await rowsFor.readings(c, source.id)).toHaveLength(1);
     expect(await rowsFor.warnings(c, source.id)).toHaveLength(3);
     expect(await rowsFor.samples(c, source.id)).toHaveLength(1);
@@ -88,9 +103,21 @@ describe("a funding source's account change drops the old account's readings (BO
     expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 9600 });
     expect(c.calls.length, "inside the old key's failed-call backoff").toBe(callsBefore);
 
-    // Attach the second key: the old reading and backoff are gone, so the new key is read at once.
+    // Attach the second key: the old reading, backoff, used-up hold and flags are gone, so the new key is read at once.
     const patched = await c.req("PATCH", `/api/funding-sources/${source.id}`, { secretId: two.id });
     expect(patched.statusCode).toBe(200);
+    const [cleared] = await rowsFor.source(c, source.id);
+    expect(cleared, "old account's used-up hold and notified flags are cleared").toMatchObject({
+      usedUpUntil: null,
+      usedUpSince: null,
+      usedUpResetKnown: false,
+      usedUpWindow: null,
+      quotaHeldNotified: false,
+      quotaOverageNotified: false,
+    });
+    expect(cleared!.accountChangedAt).not.toBeNull();
+    expect(await rowsFor.samples(c, source.id)).toHaveLength(0);
+
     const after = await statusOf(c, source.id);
     expect(after.providerQuota).toMatchObject({ used: 1230, limit: 10_000 });
     expect(c.calls.filter((x) => x.url === QUOTA_URL).map((x) => x.authorization)).toContain("Bearer sk-syn-two");
@@ -134,7 +161,7 @@ describe("a funding source's account change drops the old account's readings (BO
     expect(await rowsFor.summaries(c, second.id)).toHaveLength(0);
   });
 
-  it("does not let a refresh started on the old key save its reading after the key changes", async () => {
+  it("does not let a refresh that started on the old key send or save after the key changes", async () => {
     const c = (ctx = await setup());
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -145,8 +172,7 @@ describe("a funding source's account change drops the old account's readings (BO
     const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic slow", kind: "subscription", provider: "synthetic", secretId: one.id }).then((r) => r.json() as { id: string });
 
     const pending = statusOf(c, source.id);
-    for (let i = 0; i < 50 && !c.calls.some((x) => x.authorization === "Bearer sk-syn-one"); i++) await new Promise((r) => setTimeout(r, 10));
-    expect(c.calls.some((x) => x.authorization === "Bearer sk-syn-one")).toBe(true);
+    await vi.waitFor(() => expect(c.calls.some((x) => x.authorization === "Bearer sk-syn-one")).toBe(true), { timeout: 15_000 });
     expect((await c.req("PATCH", `/api/funding-sources/${source.id}`, { secretId: two.id })).statusCode).toBe(200);
     release();
     await pending;
@@ -155,5 +181,122 @@ describe("a funding source's account change drops the old account's readings (BO
 
     expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 1230 });
     expect(await rowsFor.readings(c, source.id)).toHaveLength(1);
+  });
+
+  it("re-reads a source before calling when an earlier slow source let its key change: the five-minute refresh never sends or saves the old key", async () => {
+    const c = (ctx = await setup());
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    c.answers["sk-syn-a"] = { used: 50, gate: () => gate };
+    c.answers["sk-syn-b-old"] = { used: 96 };
+    c.answers["sk-syn-b-new"] = { used: 12.3 };
+    const aKey = await secret(c, "Synthetic A key", "sk-syn-a");
+    const bOld = await secret(c, "Synthetic B old", "sk-syn-b-old");
+    const bNew = await secret(c, "Synthetic B new", "sk-syn-b-new");
+    await c.req("POST", "/api/funding-sources", { name: "Synthetic A", kind: "subscription", provider: "synthetic", secretId: aKey.id });
+    const b = await c.req("POST", "/api/funding-sources", { name: "Synthetic B", kind: "subscription", provider: "synthetic", secretId: bOld.id }).then((r) => r.json() as { id: string });
+
+    const refreshing = c.refreshSyntheticQuota();
+    await vi.waitFor(() => expect(c.calls.some((x) => x.authorization === "Bearer sk-syn-a")).toBe(true), { timeout: 15_000 });
+    // While A is still slow, B's key changes to another account.
+    expect((await c.req("PATCH", `/api/funding-sources/${b.id}`, { secretId: bNew.id })).statusCode).toBe(200);
+    release();
+    await refreshing;
+    expect(c.calls.filter((x) => x.url === QUOTA_URL && x.authorization === "Bearer sk-syn-b-old"), "the old key is never sent after the change").toHaveLength(0);
+    expect(c.calls.filter((x) => x.url === QUOTA_URL && x.authorization === "Bearer sk-syn-b-new"), "the new key is used once").toHaveLength(1);
+    const readings = await rowsFor.readings(c, b.id);
+    expect(readings).toHaveLength(1);
+    expect(readings[0]!.used).toBe(1230);
+    const samples = await rowsFor.samples(c, b.id);
+    expect(samples).toHaveLength(1);
+    expect(samples[0]!.utilization).toBeCloseTo(0.123, 5);
+  });
+
+  it("ignores quota readings, refusals and clean-run endings from runs that started before the account changed", async () => {
+    const c = (ctx = await setup());
+    c.answers["sk-syn-one"] = { used: 96 };
+    const one = await secret(c, "Synthetic one", "sk-syn-one");
+    const two = await secret(c, "Synthetic two", "sk-syn-two");
+    const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic run guard", kind: "subscription", provider: "synthetic", secretId: one.id }).then((r) => r.json() as { id: string });
+    const t1 = new Date(c.clock.at);
+    const oldStart = new Date(t1.getTime() - 60_000);
+    expect((await c.req("PATCH", `/api/funding-sources/${source.id}`, { secretId: two.id })).statusCode).toBe(200);
+
+    // A quota event from a run that started on the old account is ignored.
+    const oldReading = await c.funding.recordQuota(source.id, limitSamples(0.99, new Date(t1.getTime() + 3_600_000)), new Date(t1.getTime() + 5_000), c.db, oldStart);
+    expect(oldReading).toEqual([]);
+    expect(await c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source.id))).toHaveLength(0);
+    // A quota event from a run that started after the change is stored.
+    const newReading = await c.funding.recordQuota(source.id, limitSamples(0.4, new Date(t1.getTime() + 3_600_000)), new Date(t1.getTime() + 5_000), c.db, new Date(t1.getTime() + 1_000));
+    expect(newReading).toHaveLength(1);
+
+    // A refusal from an old run does not mark the new account used up.
+    const refusedOld = await recordUsedUp(c.db, { fundingSourceId: source.id, text: "error: Claude Max: You've hit your weekly limit", at: new Date(t1.getTime() + 6_000), runStartedAt: oldStart });
+    expect(refusedOld).toBeNull();
+    expect((await rowsFor.source(c, source.id))[0]!.usedUpUntil).toBeNull();
+    // A refusal from a new run does, and an old clean run cannot end it; a new clean run does.
+    const refusedNew = await recordUsedUp(c.db, { fundingSourceId: source.id, text: "error: Claude Max: You've hit your weekly limit", at: new Date(t1.getTime() + 7_000), runStartedAt: new Date(t1.getTime() + 2_000) });
+    expect(refusedNew).not.toBeNull();
+    expect(await endUsedUpOnCleanRun(c.db, { fundingSourceId: source.id, startedAt: oldStart }, new Date(t1.getTime() + 8_000))).toBe(false);
+    expect((await rowsFor.source(c, source.id))[0]!.usedUpSince).not.toBeNull();
+    expect(await endUsedUpOnCleanRun(c.db, { fundingSourceId: source.id, startedAt: new Date(t1.getTime() + 8_000) }, new Date(t1.getTime() + 9_000))).toBe(true);
+    expect((await rowsFor.source(c, source.id))[0]!.usedUpSince).toBeNull();
+    // Even a period that predates the old run cannot be ended by a run that started before the account changed.
+    await c.db.update(fundingSources).set({ usedUpSince: new Date(t1.getTime() - 120_000), usedUpUntil: new Date(t1.getTime() + 3_600_000), usedUpResetKnown: true }).where(eq(fundingSources.id, source.id));
+    expect(await endUsedUpOnCleanRun(c.db, { fundingSourceId: source.id, startedAt: oldStart }, new Date(t1.getTime() + 10_000))).toBe(false);
+    expect((await rowsFor.source(c, source.id))[0]!.usedUpSince).not.toBeNull();
+  });
+
+  it("clears the old account's state when its attached secret's value is replaced or the secret is deleted under Settings → Secrets", async () => {
+    const c = (ctx = await setup());
+    c.answers["sk-syn-one"] = { used: 96 };
+    c.answers["sk-syn-two"] = { used: 12.3 };
+    const one = await secret(c, "Synthetic rotate", "sk-syn-one");
+    const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic secret", kind: "subscription", provider: "synthetic", secretId: one.id }).then((r) => r.json() as { id: string });
+    expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 9600 });
+    await c.db.update(fundingSources).set(oldHold()).where(eq(fundingSources.id, source.id));
+    expect(await rowsFor.readings(c, source.id)).toHaveLength(1);
+    expect(await rowsFor.samples(c, source.id)).toHaveLength(1);
+
+    // Replacing the attached key's value is a new account: old readings, samples, hold and flags are gone.
+    const rotated = await c.req("PUT", `/api/secrets/${one.id}/value`, { value: "sk-syn-two" });
+    expect(rotated.statusCode).toBe(200);
+    expect(await rowsFor.readings(c, source.id)).toHaveLength(0);
+    expect(await rowsFor.samples(c, source.id)).toHaveLength(0);
+    expect((await rowsFor.source(c, source.id))[0]).toMatchObject({ usedUpUntil: null, usedUpSince: null, quotaHeldNotified: false, quotaOverageNotified: false });
+    expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 1230 });
+    const afterRotate = c.calls.filter((x) => x.url === QUOTA_URL).map((x) => x.authorization);
+    expect(afterRotate.at(-1)).toBe("Bearer sk-syn-two");
+
+    // Deleting the attached secret nulls the source's key and drops the new account's readings and hold too.
+    await c.db.update(fundingSources).set(oldHold()).where(eq(fundingSources.id, source.id));
+    const deleted = await c.req("DELETE", `/api/secrets/${one.id}`);
+    expect(deleted.statusCode).toBe(204);
+    expect(await rowsFor.readings(c, source.id)).toHaveLength(0);
+    expect(await rowsFor.samples(c, source.id)).toHaveLength(0);
+    expect((await rowsFor.source(c, source.id))[0]).toMatchObject({ secretId: null, usedUpUntil: null, usedUpSince: null, quotaHeldNotified: false, quotaOverageNotified: false });
+  });
+
+  it("keeps the source and its readings unchanged when clearing them fails partway through (one transaction)", async () => {
+    const c = (ctx = await setup());
+    c.answers["sk-syn-one"] = { used: 96 };
+    c.answers["sk-syn-two"] = { used: 12.3 };
+    const one = await secret(c, "Synthetic atomic one", "sk-syn-one");
+    const two = await secret(c, "Synthetic atomic two", "sk-syn-two");
+    const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic atomic", kind: "subscription", provider: "synthetic", secretId: one.id }).then((r) => r.json() as { id: string });
+    expect((await statusOf(c, source.id)).providerQuota).toMatchObject({ used: 9600 });
+    expect(await rowsFor.readings(c, source.id)).toHaveLength(1);
+    expect(await rowsFor.samples(c, source.id)).toHaveLength(1);
+
+    // Force the sample delete to fail after the source update and earlier deletes would have run.
+    await c.db.execute(sql`CREATE OR REPLACE FUNCTION fail_quota_sample_delete() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'forced delete failure'; END; $$ LANGUAGE plpgsql`);
+    await c.db.execute(sql`CREATE TRIGGER fail_quota_sample_delete BEFORE DELETE ON quota_samples FOR EACH ROW EXECUTE FUNCTION fail_quota_sample_delete()`);
+
+    const patched = await c.req("PATCH", `/api/funding-sources/${source.id}`, { secretId: two.id });
+    expect(patched.statusCode).toBeGreaterThanOrEqual(500);
+    const [row] = await rowsFor.source(c, source.id);
+    expect(row).toMatchObject({ secretId: one.id, provider: "synthetic" });
+    expect(await rowsFor.readings(c, source.id), "the source and its readings roll back together").toHaveLength(1);
+    expect(await rowsFor.samples(c, source.id)).toHaveLength(1);
   });
 });

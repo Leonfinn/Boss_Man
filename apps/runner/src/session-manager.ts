@@ -2216,7 +2216,7 @@ export class SessionManager {
             const key = JSON.stringify(rl);
             if (key !== lastQuota) {
               lastQuota = key;
-              emit({ type: "run.quota", fundingSourceId: cmd.fundingSourceId, claudeMeta: { "_claude/rateLimit": rl } });
+              emit({ type: "run.quota", runId: cmd.runId, fundingSourceId: cmd.fundingSourceId, claudeMeta: { "_claude/rateLimit": rl } });
             }
           }
           return;

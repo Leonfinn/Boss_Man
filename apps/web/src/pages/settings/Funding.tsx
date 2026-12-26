@@ -28,6 +28,7 @@ type KeyProvider = "ollama" | "openrouter" | "synthetic";
 const isKeyProvider = (p: string): p is KeyProvider => p === "ollama" || p === "openrouter" || p === "synthetic";
 const KEY_ENV: Record<KeyProvider, string> = { ollama: "OLLAMA_API_KEY", openrouter: "OPENROUTER_API_KEY", synthetic: "SYNTHETIC_API_KEY" };
 const providerLabel = (id: string) => PROVIDERS.find(([value]) => value === id)?.[1] ?? id;
+const withArticle = (label: string) => `${/^[aeiou]/i.test(label) ? "an" : "a"} ${label}`;
 
 /**
  * The key picker for a source whose provider figure the card reads with a key attached to it (BOS-4260): Ollama's
@@ -194,7 +195,7 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
               ? ` The ${providerLabel(form.provider)} key you chose will be attached instead.`
               : keyProvider
                 ? ` Choose a key for ${providerLabel(form.provider)} if you want one attached to this source.`
-                : ` ${providerLabel(form.provider)} sources don't use an attached key.`}
+                : ` This form can't attach a key to ${withArticle(providerLabel(form.provider))} source.`}
           </p>
         )}
         <details style={{ gridColumn: "1 / -1" }}>

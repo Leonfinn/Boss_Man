@@ -146,10 +146,10 @@ describe("Ollama funding source key picker (BOS-4260)", () => {
     expect(screen.getByTestId("funding-key-removed-warning").textContent).toContain(
       "The current key belongs to Ollama and will be taken off when you save. The OpenRouter key you chose will be attached instead.",
     );
-    // A provider that doesn't use an attached key still says the old key comes off.
+    // A provider this form can't attach a key to still says the old key comes off, without claiming the provider never uses one.
     fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "openai" } });
     expect(screen.getByTestId("funding-key-removed-warning").textContent).toContain(
-      "The current key belongs to Ollama and will be taken off when you save. OpenAI sources don't use an attached key.",
+      "The current key belongs to Ollama and will be taken off when you save. This form can't attach a key to an OpenAI source.",
     );
   });
 

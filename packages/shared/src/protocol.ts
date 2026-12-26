@@ -101,7 +101,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     costMicrosDelta: z.number().int().nonnegative(),
     model: z.string().nullable(),
   }),
-  z.object({ type: z.literal("run.quota"), fundingSourceId: Uuid, claudeMeta: z.unknown().optional(), codexRateLimits: z.unknown().optional() }),
+  z.object({ type: z.literal("run.quota"), runId: Uuid.optional(), fundingSourceId: Uuid, claudeMeta: z.unknown().optional(), codexRateLimits: z.unknown().optional() }),
   z.object({
     type: z.literal("run.ended"),
     runId: Uuid,
