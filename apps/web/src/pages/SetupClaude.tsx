@@ -14,19 +14,49 @@ type Grant = { id: string; envName: string; secretName: string; secretId?: strin
 export type ReadyFunding = { secretId: string; optionId: string };
 
 /** What a half-finished save already made, so a retry carries on instead of making a second secret or source. */
-type Made = { secretId?: string; granted?: boolean; sourceId?: string; replaced?: boolean };
+type Made = { secretId?: string; granted?: boolean; sourceId?: string; replaced?: boolean; kindFrom?: string };
 /** Existing logins the connect step already holds, by `env:<variable>`, so a pasted value replaces its secret instead of making a second. */
 export type SourceBySecret = Record<string, string>;
 
 const guideUrl = (slug: string) => `https://github.com/Leonfinn/Boss_Man/blob/main/apps/site/src/guides/${slug}.md`;
+
+type SourceRow = { id: string; name?: string; kind: string; provider: string; secretId?: string | null };
+
+/**
+ * BOS-4796: the connect row a stored key belongs to, and the name the "Connected" line shows. Rows can share one
+ * variable (the Ollama Cloud plan and API key both use OLLAMA_API_KEY), so pick the row by the kind of the funding
+ * source holding that key; when no source says, show the neutral provider name rather than guessing a plan.
+ */
+export function savedConnection(
+  grants: Array<{ envName: string; secretId?: string | null }>,
+  sources: Array<{ kind: string; provider: string; secretId?: string | null }>,
+): { option: ConnectOption | null; label: string } | null {
+  const granted = new Set(grants.map((g) => g.envName));
+  for (const o of CONNECT_OPTIONS) {
+    if (!o.secret || !granted.has(o.secret.envName)) continue;
+    const sharing = CONNECT_OPTIONS.filter((x) => x.secret?.envName === o.secret!.envName);
+    if (sharing.length === 1) return { option: o, label: o.name };
+    const grant = grants.find((g) => g.envName === o.secret!.envName);
+    const sameKey = grant?.secretId ? sources.filter((s) => s.secretId === grant.secretId && s.provider === o.provider) : [];
+    const kinds = new Set(sameKey.map((s) => s.kind));
+    const byKind = kinds.size === 1 ? sharing.find((x) => x.kind === [...kinds][0]) : undefined;
+    if (byKind) return { option: byKind, label: byKind.name };
+    return { option: null, label: o.provider === "ollama" ? "Ollama Cloud" : providerLabel(o.provider) };
+  }
+  return null;
+}
 
 /**
  * An option the connect step has already done: its key is granted to the company, so it pays for agents and
  * the step says so. Null when none is (the first save).
  */
 export async function existingConnection(company: Company): Promise<ConnectOption | null> {
-  const grants = await api<Grant[]>(`/api/companies/${company.id}/grants`);
-  return CONNECT_OPTIONS.find((o) => o.secret && grants.some((g) => g.envName === o.secret!.envName)) ?? null;
+  const [grants, sources] = await Promise.all([
+    api<Grant[]>(`/api/companies/${company.id}/grants`),
+    api<SourceRow[]>("/api/funding-sources"),
+  ]);
+  if (!Array.isArray(grants)) return null;
+  return savedConnection(grants, Array.isArray(sources) ? sources : [])?.option ?? null;
 }
 
 /**
@@ -58,31 +88,39 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
     made.granted = true;
   }
   if (!made.sourceId) {
-    const all = await api<Array<{ id: string; kind: string; provider: string; secretId?: string | null }>>("/api/funding-sources");
+    const all = await api<SourceRow[]>("/api/funding-sources");
     const sameSecret = Array.isArray(all) ? all.filter((s) => s.secretId === made.secretId) : [];
-    // BOS-4796: the Ollama plan and API key rows share OLLAMA_API_KEY, so the same key's source must match this row's
-    // kind and provider; choosing the plan must not silently keep a pay-as-you-go source (and vice versa).
-    const source = sameSecret.find((s) => s.kind === o.kind && s.provider === o.provider) ?? sameSecret[0];
-    if (source) {
-      made.sourceId = source.id;
-      if (source.kind !== o.kind || source.provider !== o.provider) {
-        await api(`/api/funding-sources/${source.id}`, { method: "PATCH", body: { kind: o.kind, provider: o.provider } });
+    // BOS-4796: the Ollama plan and API key rows share OLLAMA_API_KEY and provider, so picking one when the other
+    // kind already uses the same key changes that Ollama source's kind (never its provider). Other rows reuse a
+    // same-provider source untouched, and a different-provider source is never patched into this row.
+    const source = sameSecret.find((s) => s.kind === o.kind && s.provider === o.provider) ?? sameSecret.find((s) => s.provider === o.provider);
+    if (source?.id) {
+      if (source.kind !== o.kind && o.provider === "ollama") {
+        await api(`/api/funding-sources/${source.id}`, { method: "PATCH", body: { kind: o.kind } });
+        made.kindFrom = source.kind;
       }
+      made.sourceId = source.id;
     } else {
       made.sourceId = (await api<{ id: string }>("/api/funding-sources", { method: "POST", body: { name: `${company.name} ${providerLabel(o.provider)}`, kind: o.kind, provider: o.provider, secretId: made.secretId } })).id;
     }
   }
   const stored = "Saved. It is stored encrypted and is not shown again.";
+  const kindNote =
+    made.kindFrom === "api_payg"
+      ? " The Ollama Cloud funding source that uses this key is now a fixed monthly plan instead of pay as you go."
+      : made.kindFrom === "subscription"
+        ? " The Ollama Cloud funding source that uses this key is now pay as you go instead of a fixed monthly plan, so every company using it is charged for each use."
+        : "";
   const ceo = company.agents.find((a) => a.role === "ceo");
-  if (!ceo) return `${stored} This company has no CEO yet, so choose what pays for it on the "What pays for the CEO" step.`;
+  if (!ceo) return `${stored}${kindNote} This company has no CEO yet, so choose what pays for it on the "What pays for the CEO" step.`;
   const kept = await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`);
-  if (kept) return `${stored} ${kept}`;
+  if (kept) return `${stored}${kindNote} ${kept}`;
   // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
   // as that program reads this account's login.
   if (!(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
     await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
   }
-  return `${stored} It also pays for the CEO, so the "What pays for the CEO" step is done.`;
+  return `${stored}${kindNote} It also pays for the CEO, so the "What pays for the CEO" step is done.`;
 }
 
 /**
@@ -122,9 +160,9 @@ export function theCeoAccountInUse(
 }
 
 /**
- * Makes a plan the CEO runs on, for a row whose plan is signed in to in its own tool (BOS-2815): a subscription
- * funding source for that provider, used again if the company already has one, then the CEO's link. No value is
- * pasted here, so this is the one pick step 7 offers for a plan row instead of the full funding form.
+ * Makes a plan the CEO runs on, for a row with no value to paste (BOS-2815): a subscription funding source for that
+ * provider, used again if the company already has one, then the CEO's link. This is the one pick step 7 offers for a
+ * plan row instead of the full funding form.
  */
 export async function runPlan(o: ConnectOption, company: Company, made: Made): Promise<string> {
   if (!connectAvailable(o)) return `${o.name} isn't available yet: ${o.notAvailable}`;
@@ -183,7 +221,7 @@ function CommandSteps({ o }: { o: ConnectOption }) {
   );
 }
 
-/** The sign-in steps for a plan set up in its own tool (Codex, Ollama): install first, sign in, then one click to pay for the CEO. */
+/** The sign-in steps for a plan set up in its own tool (the ChatGPT plan in Codex): install first, sign in, then one click to pay for the CEO. */
 function SignInSteps({ o, company, onSaved }: { o: ConnectOption; company: Company; onSaved: (secretId: string, optionId: string) => void }) {
   const s = o.signIn;
   const act = useAction();
@@ -377,7 +415,7 @@ export function ConnectList({ options, open, company, known, onPick, onSaved }: 
  */
 export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; onChanged: () => void; onSaved: (secretId: string, optionId: string) => void }) {
   const grants = usePoll((signal) => api<Grant[]>(`/api/companies/${company.id}/grants`, { signal }), 30_000, `setup-connect-grants-${company.id}`);
-  const sources = usePoll((signal) => api<Array<{ id: string; name?: string; secretId?: string | null }>>("/api/funding-sources", { signal }), 30_000, "setup-sources");
+  const sources = usePoll((signal) => api<SourceRow[]>("/api/funding-sources", { signal }), 30_000, "setup-sources");
   // The stored keys, so the CEO's account is named only while the key it runs on is still there (BOS-3587).
   const secrets = usePoll((signal) => api<Array<{ id: string }>>("/api/secrets", { signal }), 30_000, `setup-secrets-${company.id}`);
   const [open, setOpen] = useState<string | null>(null);
@@ -385,12 +423,10 @@ export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; 
   if (grants.data === null) return <Loader label="Loading what your agents can connect to" size={16} />;
   if (!Array.isArray(grants.data)) return <LoadError what="what your agents can connect to" message="Boss Man sent something unexpected. Reload the page, or continue with a later step." onRetry={grants.reload} />;
   const sourceList = Array.isArray(sources.data) ? sources.data : [];
-  const granted = new Set(grants.data.map((g) => g.envName));
-  const saved = CONNECT_OPTIONS.find((o) => o.secret && granted.has(o.secret.envName));
+  const saved = savedConnection(grants.data, sourceList);
   // By variable, so a value is saved onto the secret already there.
   const known: SourceBySecret = {};
   for (const g of grants.data) if (g.secretId) known[`env:${g.envName}`] = g.secretId;
-  const name = (o: ConnectOption) => o.name;
   // The account the Agents page shows for the CEO (its funding source), named only while that source still exists and
   // still has its key. A plan signed in to in its own tool has no key, so it is named with no secretId (BOS-3587).
   const secretIds = new Set((Array.isArray(secrets.data) ? secrets.data : []).map((s) => s.id));
@@ -400,7 +436,7 @@ export function ClaudeStep({ company, onChanged, onSaved }: { company: Company; 
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {saved && (
         <p role="status">
-          <span className="tag green">Connected</span> Your agents can run on {name(saved)}.{" "}
+          <span className="tag green">Connected</span> Your agents can run on {saved.label}.{" "}
           {ceoAccountInUse ? `The CEO is paid from ${ceoAccountInUse}.` : "No account pays for the CEO yet; choose one on the \"What pays for the CEO\" step."} To change it, use <a href={`#/settings/${company.id}/funding`}>Settings → Funding</a>.
         </p>
       )}

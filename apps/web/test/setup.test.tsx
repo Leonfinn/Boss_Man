@@ -693,8 +693,122 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
     expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["PUT /api/secrets/s5/value", "PATCH /api/funding-sources/f5", "PATCH /api/agents/a1"]);
     expect(mine[0]!.body).toEqual({ value: "made-up-ollama-key" });
-    expect(mine[1]!.body).toEqual({ kind: "subscription", provider: "ollama" });
+    expect(mine[1]!.body).toEqual({ kind: "subscription" });
     expect(mine[2]!.body).toEqual({ fundingSourceId: "f5", agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro" });
+    expect(screen.getByText(/now a fixed monthly plan instead of pay as you go/)).toBeTruthy();
+  });
+
+  it("a retry after the Ollama source change fails patches the source again before moving the CEO (BOS-4796)", async () => {
+    const writes: Array<{ url: string; method: string; body: unknown }> = [];
+    let failSourcePatch = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        writes.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : null });
+        if (url === "/api/funding-sources/f5" && method === "PATCH" && failSourcePatch) {
+          failSourcePatch = false;
+          return new Response(JSON.stringify({ error: "The server is busy. Try again." }), { status: 500 });
+        }
+        const body =
+          url === "/api/setup-progress" ? { dismissed: false, step: 3, companyId: "c1" }
+          : url.endsWith("/grants") ? [{ id: "g5", envName: "OLLAMA_API_KEY", secretId: "s5", secretName: "App Co Ollama Cloud API key", hint: null, deployTargetId: null, agentIds: [] }]
+          : url === "/api/funding-sources" && method === "GET" ? [{ id: "f5", name: "App Co Ollama", kind: "api_payg", provider: "ollama", secretId: "s5" }]
+          : url.endsWith("/setup-checklist") ? [] : [];
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Ollama Cloud plan"));
+    fireEvent.change(screen.getByLabelText("Ollama key"), { target: { value: "made-up-ollama-key" } });
+    fireEvent.click(screen.getByText("Save and connect"));
+    await screen.findByRole("alert");
+    expect(writes.some((c) => c.method === "PATCH" && c.url === "/api/agents/a1")).toBe(false);
+    fireEvent.click(screen.getByText("Save and connect"));
+    await screen.findByText(/stored encrypted/);
+    const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
+    expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["PUT /api/secrets/s5/value", "PATCH /api/funding-sources/f5", "PATCH /api/funding-sources/f5", "PATCH /api/agents/a1"]);
+    expect(screen.getByText(/now a fixed monthly plan instead of pay as you go/)).toBeTruthy();
+  });
+
+  it("re-saving a Synthetic key leaves a Synthetic monthly plan as a subscription and never patches its source (BOS-4796)", async () => {
+    const writes: Array<{ url: string; method: string; body: unknown }> = [];
+    stub({
+      writes,
+      grants: [{ id: "g8", envName: "SYNTHETIC_API_KEY", secretId: "s8", secretName: "App Co Synthetic", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f8", name: "App Co Synthetic", kind: "subscription", provider: "synthetic", secretId: "s8" }],
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Synthetic"));
+    fireEvent.change(screen.getByLabelText("Synthetic key"), { target: { value: "made-up-synthetic-key" } });
+    fireEvent.click(screen.getByText("Save and connect"));
+    await screen.findByText(/stored encrypted/);
+    const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
+    expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["PUT /api/secrets/s8/value", "PATCH /api/agents/a1"]);
+    expect(mine.some((c) => c.url.startsWith("/api/funding-sources/"))).toBe(false);
+  });
+
+  it("a same-key source for another provider is left alone and a new Ollama source is made instead (BOS-4796)", async () => {
+    const writes: Array<{ url: string; method: string; body: unknown }> = [];
+    stub({
+      writes,
+      grants: [{ id: "g5", envName: "OLLAMA_API_KEY", secretId: "s5", secretName: "App Co Ollama Cloud API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Other", kind: "subscription", provider: "anthropic", secretId: "s5" }],
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Ollama Cloud plan"));
+    fireEvent.change(screen.getByLabelText("Ollama key"), { target: { value: "made-up-ollama-key" } });
+    fireEvent.click(screen.getByText("Save and connect"));
+    await screen.findByText(/stored encrypted/);
+    const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
+    expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["PUT /api/secrets/s5/value", "POST /api/funding-sources", "PATCH /api/agents/a1"]);
+    expect(mine[1]!.body).toMatchObject({ kind: "subscription", provider: "ollama", secretId: "s5" });
+  });
+
+  it("picking the Ollama Cloud API key row when a subscription source uses the same key turns it into pay as you go and says so (BOS-4796)", async () => {
+    const writes: Array<{ url: string; method: string; body: unknown }> = [];
+    stub({
+      writes,
+      grants: [{ id: "g5", envName: "OLLAMA_API_KEY", secretId: "s5", secretName: "App Co Ollama Cloud API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Ollama", kind: "subscription", provider: "ollama", secretId: "s5" }],
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByText("Ollama Cloud API key"));
+    fireEvent.change(screen.getByLabelText("Ollama key"), { target: { value: "made-up-ollama-key" } });
+    fireEvent.click(screen.getByText("Save and connect"));
+    await screen.findByText(/stored encrypted/);
+    const mine = writes.filter((c) => c.method !== "GET" && c.url !== "/api/setup-progress");
+    expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["PUT /api/secrets/s5/value", "PATCH /api/funding-sources/f5", "PATCH /api/agents/a1"]);
+    expect(mine[1]!.body).toEqual({ kind: "api_payg" });
+    expect(screen.getByText(/now pay as you go instead of a fixed monthly plan, so every company using it is charged for each use/)).toBeTruthy();
+  });
+
+  it("the Connected line names the pay-as-you-go Ollama row when that is the kind of the source holding the key (BOS-4796)", async () => {
+    stub({
+      grants: [{ id: "g5", envName: "OLLAMA_API_KEY", secretId: "s5", secretName: "App Co Ollama Cloud API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Ollama", kind: "api_payg", provider: "ollama", secretId: "s5" }],
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText(/Your agents can run on Ollama Cloud API key\./)).toBeTruthy();
+    expect(screen.queryByText(/Your agents can run on Ollama Cloud plan\./)).toBeNull();
+  });
+
+  it("the Connected line names the Ollama Cloud plan when the source holding the key is a subscription (BOS-4796)", async () => {
+    stub({
+      grants: [{ id: "g5", envName: "OLLAMA_API_KEY", secretId: "s5", secretName: "App Co Ollama Cloud API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [{ id: "f5", name: "App Co Ollama", kind: "subscription", provider: "ollama", secretId: "s5" }],
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText(/Your agents can run on Ollama Cloud plan\./)).toBeTruthy();
+  });
+
+  it("the Connected line says Ollama Cloud neutrally when no source says which kind the key is (BOS-4796)", async () => {
+    stub({
+      grants: [{ id: "g5", envName: "OLLAMA_API_KEY", secretId: "s5", secretName: "App Co Ollama Cloud API key", hint: null, deployTargetId: null, agentIds: [] }],
+      sources: [],
+    });
+    render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
+    expect(await screen.findByText(/Your agents can run on Ollama Cloud\./)).toBeTruthy();
   });
 
   it("a key that doesn't start the way the provider's keys do says what to copy, tied to the field, and saves nothing", async () => {

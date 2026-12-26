@@ -79,7 +79,8 @@ Your agents need an account to run on, and that account is what you pay for thei
 
 - **Claude Pro or Max plan**: on your own computer, install Claude Code, then run `claude setup-token`. It prints a setup token. Paste it into **The setup token** and choose **Save and connect**.
 - **An API key** (Anthropic, OpenAI, Ollama Cloud, Synthetic or OpenRouter): make the key on the provider's website, as the row's steps say. Paste it into the box, for example **Anthropic key**, and choose **Save and connect**.
-- **ChatGPT plan** or **Ollama Cloud plan**: you sign in to these in their own tool on the computer the runner runs on, as the row's steps say. Choose **Pay for the CEO with** that plan.
+- **ChatGPT plan**: you sign in to it in Codex on the computer the runner runs on, as the row's steps say. Choose **Pay for the CEO with** that plan.
+- **Ollama Cloud plan**: make an Ollama API key on ollama.com, as the row's steps say, and paste it into **Ollama key**. The plan's included credit is used first, then any purchased credit, which is real money. Choose **Save and connect**.
 - **Other API provider** (Amazon Bedrock, Microsoft Foundry or an LLM gateway): these need more than one value, so the row sends you to **Settings → Secrets** instead.
 
 A saved key or token also pays for the CEO, so the **What pays for the CEO** step is done for you. The step then shows **Connected** and names the account your agents can run on. If it is not a Claude account, change the CEO's agent to OpenCode or Codex on the **Agents** page.
