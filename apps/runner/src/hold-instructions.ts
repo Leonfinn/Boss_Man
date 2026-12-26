@@ -13,7 +13,8 @@ export const HELD_PROJECT_INSTRUCTIONS_CLAUDE = { settingSources: ["user"], stri
 
 /**
  * OpenCode: its switch for project config, and the one for skills outside its own folders (without it the checkout's
- * .agents/skills still load). Boss Man's own skills reach it through skills.paths, which neither switch touches.
+ * .agents/skills still load). Boss Man's own skills reach it through skills.paths, which neither switch touches. The first is
+ * on in every run (BOS-4629), which then names the project's AGENTS.md itself (withProjectInstructions): a held run skips that.
  */
 export const HELD_PROJECT_INSTRUCTIONS_OPENCODE_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_EXTERNAL_SKILLS: "1" } as const;
 

@@ -150,27 +150,34 @@ describe("a held run on the runner", () => {
     expect(readFileSync(path.join(plugin!.path, "skills", "own", "SKILL.md"), "utf8")).toBe("own skill\n");
   });
 
-  it("OpenCode starts with its project config and outside skills switched off only when held", async () => {
+  it("OpenCode is handed the project's AGENTS.md, and reads outside skills, only when the run is not held", async () => {
     const run = async (over: Record<string, unknown>) => {
+      const cwd = tmp("bm-hold-oc-ws-");
+      mkdirSync(path.join(cwd, ".git"));
+      writeFileSync(path.join(cwd, "AGENTS.md"), "project rules\n");
       const dump = path.join(tmp("bm-hold-oc-"), "dump.json");
       let done!: () => void;
       const ended = new Promise<void>((r) => (done = r));
       const manager = new SessionManager({ mcpUrl: "http://127.0.0.1:9/mcp", baseEnv: { PATH: process.env.PATH }, adapterBins: { opencode: path.join(here, "fake-opencode.mjs") }, resolveEnv: async () => ({ DUMP: dump }), skillsRoot: tmp("bm-hold-oc-skills-"), emit: (e) => e.type === "run.ended" && done() });
-      manager.handle({ type: "run.start", runId: "r2", agentId: "a1", agentKind: "opencode", model: null, cwd: tmp("bm-hold-oc-ws-"), prompt: "hi", mcpToken: "t", ...over } as never);
+      manager.handle({ type: "run.start", runId: "r2", agentId: "a1", agentKind: "opencode", model: null, cwd, prompt: "hi", mcpToken: "t", ...over } as never);
       await ended;
       manager.shutdown();
-      return JSON.parse(readFileSync(dump, "utf8")) as { projectConfigOff: string | null; externalSkillsOff: string | null; pluginText?: string; skillText: string | null; config: { autoupdate: boolean; skills?: unknown; plugin?: string[] } };
+      return JSON.parse(readFileSync(dump, "utf8")) as { projectConfigOff: string | null; externalSkillsOff: string | null; pluginText?: string; skillText: string | null; config: { autoupdate: boolean; skills?: unknown; plugin?: string[]; instructions?: string[] } };
     };
     const held = await run({ holdProjectInstructions: true });
     expect(held).toMatchObject({ projectConfigOff: "1", externalSkillsOff: "1", pluginText: expect.stringContaining("tool.execute.after") });
     expect(held.config).toMatchObject({ autoupdate: false });
     expect(held.config.skills).toBeUndefined();
+    // BOS-4629 hands every OpenCode run the project's AGENTS.md by name, since the switch stops OpenCode finding it; not a held one.
+    expect(held.config.instructions).toBeUndefined();
     // With skills of its own the held run keeps both: the skills folder and the runner's plugin.
     const withSkill = await run({ holdProjectInstructions: true, skills: [SKILL] });
     expect(withSkill.pluginText).toBe(held.pluginText);
     expect(withSkill.config.skills).toMatchObject({ paths: [expect.stringMatching(/\.claude\/skills$/)] });
+    expect(withSkill.config.instructions).toBeUndefined();
     const plain = await run({ skills: [SKILL] });
-    expect(plain).toMatchObject({ projectConfigOff: null, externalSkillsOff: null });
+    expect(plain).toMatchObject({ projectConfigOff: "1", externalSkillsOff: null });
+    expect(plain.config.instructions).toEqual([expect.stringMatching(/AGENTS\.md$/)]);
     expect(plain.config.plugin).toBeUndefined();
   });
 
