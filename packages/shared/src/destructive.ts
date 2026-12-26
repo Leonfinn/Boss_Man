@@ -2945,9 +2945,16 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
           const script = /^(?:run|run-script|rum|urn)$/.test(run[0]?.text ?? "") ? afterOptions(run.slice(1), NPM_VALUED_LONG) : [];
           if (script[0]?.text === "env") {
             const sep = script.findIndex((a) => a.text === "--");
-            // Options before the `--` are npm's.
-            const own = (sep < 0 ? script : script.slice(0, sep)).filter((a) => !a.text.startsWith("-"));
-            w = sep < 0 ? own : [...own, ...script.slice(sep + 1)];
+            // Options before the `--` are npm's, and env never sees them or their values: `npm run env -w server` prints.
+            // Which ones take the next word can't be told for sure, so the words are read three ways: only the options known
+            // to take one do, every option does (as npm reads one it doesn't know), and none does.
+            const own = sep < 0 ? script : script.slice(0, sep);
+            const given = sep < 0 ? [] : script.slice(sep + 1);
+            const without = (takesNext: (option: string) => boolean): Word[] => [
+              ...own.filter((a, i) => !a.text.startsWith("-") && !(i > 0 && own[i - 1]!.text.startsWith("-") && takesNext(own[i - 1]!.text))),
+              ...given,
+            ];
+            w = follow([without((o) => NPM_VALUED_LONG.includes(o)), without((o) => !o.includes("=")), without(() => false)]);
             wrapped = true;
             continue;
           }

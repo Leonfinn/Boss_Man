@@ -2850,6 +2850,18 @@ describe("corepack, git, env and scripts started through a package runner (BOS-4
     "npm run env",
     "npm run-script env",
     "npm --loglevel silent run env --silent",
+    // npm keeps its own options and their values, so env is given no words and prints.
+    "npm run env -w server",
+    "npm run env --workspace server",
+    "npm run env --workspace=server",
+    "npm run env --workspace server | sort",
+    "npm run env --loglevel silent",
+    "npm run env --prefix ./x",
+    "npm run env --some-new-option x",
+    "npm run env -w server --silent --loglevel silent",
+    "corepack npm run env -w server",
+    "npm run env --loglevel silent -- printenv",
+    "npm run env -w server -- FOO=1",
     // -c gives a shell the script.
     "pnpm dlx -p x -c env",
     "pnpm dlx -p x -c 'printenv GIT_TOKEN'",
@@ -2861,6 +2873,9 @@ describe("corepack, git, env and scripts started through a package runner (BOS-4
 
   it.each([
     "npm run env -- rm -rf /etc/x",
+    "npm run env -w server -- rm -rf /etc/x",
+    "npm run env --silent rimraf /etc/x",
+    "npm run env -w server --silent rimraf /etc/x",
     "pnpm dlx -c 'rm -rf /etc/x'",
     "pnpm dlx -c 'eslint src;' rm -rf /etc/x",
     "pnpm exec -c 'rm -rf /etc/x'",
@@ -2888,7 +2903,11 @@ describe("corepack, git, env and scripts started through a package runner (BOS-4
     "yarn add env",
     "yarn run env > /dev/null",
     "npm run env -- node x.js",
+    "npm run env -w server -- node x.js",
+    "npm run env -w server > /dev/null",
+    "npm run env --silent -- node x.js",
     "npm run build env",
+    "npm run build -w env",
     // A -p after the script file is the script's.
     "node scripts/build.js -p \"$PORT\"",
     "yarn node scripts/build.js -p \"$PORT\"",
@@ -2964,6 +2983,8 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["npx -- repeated", "npx -- ".repeat(14_300) + "true", "owner", 2],
     ["npx git -- repeated", "npx git " + "-- ".repeat(33_400) + "a", "allow", 0],
     ["npm run env -- repeated", "npm run env -- ".repeat(6_700) + "true", "owner", 1],
+    ["npm run env options repeated", "npm run env " + "-w a ".repeat(20_000), "deny", 0],
+    ["npm run env -w a -- repeated", "npm run env -w a -- ".repeat(5_000) + "true", "owner", 2],
     ["pnpm dlx -c 'a b' repeated", "pnpm dlx -c 'a b' ".repeat(5_600) + "true", "allow", 0],
     ["pnpm dlx -c 'pnpm dlx' repeated", "pnpm dlx -c 'pnpm dlx' ".repeat(4_400) + "true", "owner", 1],
     ["corepack npx chain, python3 open(", `${"corepack npx --cache npx ".repeat(5)}python3 -c '${"open(".repeat(20_000)}'`, "owner", 1],
@@ -3037,7 +3058,9 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     // 11 links have 21 places to start reading from, so far fewer readings than the limit allows for a short command.
     expect(charactersReread(c)).toBeLessThanOrEqual(40 * c.length);
     expect(evaluatePermission(exec(c), []).outcome).toBe("owner");
-  });
+    // The counts above are the check, not the time: five readings of 100,000 characters passed vitest's 5 s on one busy CPU.
+    // 20 s still catches the fault itself, which took 536 s.
+  }, 20_000);
 
   it("asks when one word is too long to read again (BOS-4568)", () => {
     const c = `npx --cache x eslint '${"a".repeat(MAX_REREAD_CHARS)}'`;
