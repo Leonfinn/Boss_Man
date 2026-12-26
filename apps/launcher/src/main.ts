@@ -10,7 +10,7 @@
 //   BOSSMAN_CHECK_SLOTS         optional upper bound on the full checks a runner may run at once. Normally unset: "Checks at once" in Settings decides (BOS-993)
 //   BOSSMAN_OPENCODE_SESSION_DAYS  days a runner keeps OpenCode sessions (default 3, 0 = age-based clean-up off)
 //   BOSSMAN_OPENCODE_MAX_DB_GB     per-database size cap in GB for OpenCode session databases (default 10, 0 = size cap off)
-//   BOSSMAN_AGENT_HISTORY_DAYS     days a runner keeps Claude transcripts in agents' homes (default 14, 0 = never delete)
+//   BOSSMAN_AGENT_HISTORY_DAYS     days a runner keeps Claude transcripts, in agents' homes and its own Claude folder (default 14, 0 = never delete)
 //   BOSSMAN_CHECK_CPU_LANES  on = each queued check on the runner gets its own CPUs (BOS-3871); unset or off = as before
 //   PNPM_STORE_DIR         shared pnpm store for every agent install, a folder under the workspaces volume (default: its .pnpm-store)
 //   BOSSMAN_PACKAGE_IMPORT_METHOD  how pnpm puts package files into each ticket's copy: auto, hardlink, copy, clone or clone-or-copy (default: the runner's hardlink; BOS-3938)

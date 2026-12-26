@@ -82,4 +82,24 @@ describe("Review lane stage words (BOS-3742)", () => {
     const yourReview = screen.getByRole("region", { name: "Your review" });
     expect(within(yourReview).getByTestId("owner-asks-lane-stage-words").textContent).toBe(meaning("waiting-for-you"));
   });
+
+  it("BOS-4231: a held-for-CI ticket says its quick check passed and why CI is held, and the lane hint explains it", async () => {
+    stub([
+      lane({
+        tickets: [
+          card({ id: "t1", title: "Waits on a fix", reviewStage: "checking", checkDeferred: { why: "fix", fixes: ["BOS-4230"] } }),
+          card({ id: "t2", title: "Push refused", reviewStage: "checking", checkDeferred: { why: "push", fixes: [] } }),
+        ],
+      }),
+    ]);
+    render(<Board companies={[company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
+
+    const checking = await screen.findByRole("region", { name: "Being checked" });
+    expect(checking.textContent).toContain("A task held for GitHub CI has passed its quick check");
+    expect(checking.textContent).toContain("Held · waits on BOS-4230");
+    expect(checking.textContent).toContain("Held · GitHub CI");
+    expect(checking.textContent).toContain("Quick check passed, held for GitHub CI: it waits on BOS-4230");
+    expect(checking.textContent).toContain("Quick check passed, held for GitHub CI: GitHub refused Boss Man's push or could not be reached");
+    expect(checking.textContent).not.toContain("Quick check: waiting");
+  });
 });

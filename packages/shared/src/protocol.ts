@@ -14,6 +14,17 @@ export const HEARTBEAT_MS = 15_000;
 
 const Uuid = z.string().uuid();
 
+/** The most of a permission request's detail (a plan) the runner sends. */
+export const PERMISSION_DETAIL_MAX = 20_000;
+const DETAIL_TAIL = 6_000;
+const DETAIL_CUT_MARK = "\n\n[… the middle was cut to fit …]\n\n";
+
+/** A long plan loses its middle, not its end: the walk-through the card checks for sits there (BOS-4617). */
+export function cutPermissionDetail(text: string): string {
+  if (text.length <= PERMISSION_DETAIL_MAX) return text;
+  return text.slice(0, PERMISSION_DETAIL_MAX - DETAIL_TAIL - DETAIL_CUT_MARK.length) + DETAIL_CUT_MARK + text.slice(-DETAIL_TAIL);
+}
+
 /** One window of Google's Antigravity allowance on the wire (BOS-3379); `resetsAt` is ISO or null. */
 const AgyWindowWire = z.object({
   group: z.enum(["gemini", "partner"]),
@@ -89,7 +100,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     rawInput: z.unknown(),
     optionKinds: z.array(z.string()),
     /** Text the agent attached to the request, e.g. the plan when it asks to leave plan mode (R40). */
-    detail: z.string().max(20_000).optional(),
+    detail: z.string().max(PERMISSION_DETAIL_MAX).optional(),
     /** The agent's id for the tool call, so two requests for one call (OpenCode asks for a folder, then the command) can be told apart from a repeat. */
     toolCallId: z.string().max(200).optional(),
   }),
@@ -113,6 +124,13 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     usage: z
       .object({ inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative(), cachedReadTokens: z.number().int().nonnegative(), cachedWriteTokens: z.number().int().nonnegative() })
       .optional(),
+    /**
+     * BOS-4618: on an OpenCode run, whether every token figure came from OpenCode's own session store (true: complete
+     * except the one title call), or some came from the reply's last-call figure because the store read failed or a
+     * reopened session had no starting reading, or the run was cut off before its last turn was counted (false).
+     * Absent from older runners and other agents; the server then falls back to the runner's store-use history.
+     */
+    storeCounted: z.boolean().optional(),
     /** Peak anonymous resident memory over the run, in bytes (BOS-4036): the agent program itself and separately the programs it started. Absent from an older runner or hosts without /proc. */
     memory: z
       .object({
@@ -632,9 +650,15 @@ export type RunSetupStep = Extract<RunnerMessage, { type: "run.setup" }>["step"]
 export const RUN_SETUP_REPEAT_MS = 30_000;
 
 /** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. "opencode-store-usage" (BOS-4508): counts an OpenCode run's tokens from OpenCode's own session store, so the server records since when this runner's OpenCode 1.x runs read low only by the title call. */
-export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity", "trial-merge", "opencode-store-usage"] as const;
+export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run"] as const;
 /** BOS-4508: the runner counts OpenCode runs from OpenCode's own session store (BOS-4505), so the server tells runs after this from older last-call-only runs. */
 export const OPENCODE_STORE_USAGE_FEATURE = "opencode-store-usage";
+/**
+ * BOS-4618: information only. The runner announces this to say it sends the optional per-run storeCounted mark on
+ * run.ended; servers act on the field's presence, so an older server ignores the unknown feature and an older runner
+ * announces no feature and no field.
+ */
+export const OPENCODE_STORE_PER_RUN_FEATURE = "opencode-store-per-run";
 /** BOS-3379: the server sends Google sign-ins, readings and Google runs only to a runner whose hello lists this. */
 export const ANTIGRAVITY_FEATURE = "antigravity";
 
@@ -693,6 +717,13 @@ export type WorkerMessage = z.infer<typeof WorkerMessage>;
 export const WorkerCommand = z.discriminatedUnion("type", [CheckRunCommand, CheckCancelCommand, CheckAckCommand]);
 export type WorkerCommand = z.infer<typeof WorkerCommand>;
 
+/**
+ * The ticket's copy holds changes its branch doesn't: `files` are the author's to commit, `foreign` (BOS-1231) are not.
+ * BOS-4619: a staged undo of the copy's own commits is listed in `files` (never moved). When the reflogs can't tell an
+ * undo from a copy that fell behind, its files appear in both lists: refused as uncommitted, and never offered to commit.
+ */
+export type UncommittedFiles = { files: string[]; foreign?: string[] };
+
 /** What a ticket changed against its base (R39). */
 export type WorkspaceDiff = {
   baseCommit: string;
@@ -724,6 +755,12 @@ export type WorkspaceDiff = {
    * lists main's changes since that start as its own. Fine for reading; never a file list to decide on (overlap notes).
    */
   staleBase?: string;
+  /**
+   * BOS-4619: files in the ticket's copy that aren't on its branch: tracked changes and untracked files that aren't
+   * ignored. `foreign` (BOS-1231) differ only because the copy fell behind its branch, so they are never the author's
+   * to commit. Absent from an older runner, which behaves as before.
+   */
+  uncommitted?: UncommittedFiles;
 };
 
 /** The outcome of a ticket's check (R47). */
@@ -784,7 +821,7 @@ export const ciBranchFor = (ticketId: string) => `bossman-ci/${ticketId}`;
  * differ only because the branch moved on, so they are never the author's to commit. While any are there, the CEO is
  * told instead of the author.
  */
-export type Uncommitted = { status: "uncommitted"; files: string[]; foreign?: string[] };
+export type Uncommitted = { status: "uncommitted" } & UncommittedFiles;
 
 export type MergeResult =
   /** Server-queued merge check, phase "prepare" (BOS-316): the merge commit is built and kept, not pushed. */

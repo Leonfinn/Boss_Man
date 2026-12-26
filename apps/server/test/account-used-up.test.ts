@@ -222,14 +222,17 @@ async function setup(opts: { secondAccount?: boolean; defaultLogin?: boolean } =
   const hire = async (name: string) => (await req("POST", `/api/companies/${company.id}/agents`, { name })).json() as { id: string };
   const rex = await hire("Rex");
   const rod = await hire("Rod");
+  // The built-in Wiki Maintainer is paid from the plan too (BOS-3586): the company's POST /api/companies ran before the
+  // source existed, so POST /api/funding-sources linked it when Claude Max was added.
+  const [wiki] = await db.select().from(agents).where(and(eq(agents.companyId, company.id), eq(agents.duty, "wiki")));
   // With defaultLogin, no "Paid from" account: the agents run on the company's default login (BOS-3730).
-  for (const a of [ceo, rex, rod]) await db.update(agents).set({ fundingSourceId: opts.defaultLogin ? null : source.id }).where(eq(agents.id, a.id));
+  for (const a of opts.defaultLogin ? [ceo, rex, rod, wiki!] : [ceo, rex, rod]) await db.update(agents).set({ fundingSourceId: opts.defaultLogin ? null : source.id }).where(eq(agents.id, a.id));
   const tick = async () => {
     await built.scheduler.slow();
     return built.scheduler.tick();
   };
   const accountCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, company.id), like(decisions.question, opts.defaultLogin ? "%default Claude login%" : "%Claude Max%")));
-  return { ...built, db, close, req, company, ceo, rex, rod, source, second, commands, endRun, tick, clock, release, accountCards };
+  return { ...built, db, close, req, company, ceo, rex, rod, wiki: wiki!, source, second, commands, endRun, tick, clock, release, accountCards };
 }
 
 /** Polls until `check` returns true, with a deadline (no fixed sleep: GitHub's runners are several times slower). */
@@ -255,7 +258,7 @@ async function firstRefusal(c: NonNullable<typeof ctx>, error = REFUSAL) {
 const heldUsedUp = (c: NonNullable<typeof ctx>) => c.db.select().from(wakes).where(and(eq(wakes.status, "deferred"), like(wakes.statusReason, `${USED_UP_PREFIX}%`)));
 
 describe("a used-up account (BOS-3701)", () => {
-  it("1. replaying 50 weekly-limit refusals: after the first no run starts on it until the reset, and one alert names the account and the reset", async () => {
+  it("1. replaying 50 weekly-limit refusals: after the first no run starts on it until the reset, and one alert names the account and the reset", { timeout: 120_000 }, async () => {
     const c = (ctx = await setup());
     await firstRefusal(c);
     expect(c.commands).toHaveLength(1);
@@ -287,7 +290,9 @@ describe("a used-up account (BOS-3701)", () => {
     // Exactly one alert names the account, and it says when it resets and how many agents wait.
     const cards = await c.accountCards();
     expect(cards).toHaveLength(1);
-    expect(cards[0]!.question).toContain("Claude Max is used up until Mon 16 Nov 15:00 UTC. 3 agents are waiting.");
+    // Four agents are paid from Claude Max: the CEO, Rex, Rod, and the built-in Wiki Maintainer (BOS-3586 links it to the plan).
+    expect(c.wiki.fundingSourceId).toBe(c.source.id);
+    expect(cards[0]!.question).toContain("Claude Max is used up until Mon 16 Nov 15:00 UTC. 4 agents are waiting.");
     // The CEO is paid from the same account with nothing to fall back on, so no source has room for it: the owner gets it.
     expect((cards[0]!.context as { decisionsKind?: string }).decisionsKind).toBe("alert:account_used_up_owner");
     expect(cards[0]!.tier).toBe("owner");

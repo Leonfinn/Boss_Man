@@ -12,7 +12,7 @@ import type { Ladder } from "./alert-ladder.js";
 import { faultHasAnyKind, matchingFaultKind } from "./fault-match.js";
 
 /** The fault kinds that mean merges are not moving (the rest are the CEO's to look at and do not turn the banner red). */
-export const BANNER_FAULT_KINDS = ["seat-no-check", "passed-not-landed", "check-over-limit", "no-landing", "merge-line-stalled", "queue-growing", "shared-check-failure"] as const;
+export const BANNER_FAULT_KINDS = ["seat-no-check", "passed-not-landed", "check-over-limit", "no-landing", "merge-slot-stalled", "merge-line-stalled", "queue-growing", "shared-check-failure"] as const;
 
 export type LineFault = {
   id: string;
