@@ -163,7 +163,7 @@ describe("raising a card whose option promises a hand-over (DR-078 N2)", () => {
 
 describe("phone Approve (DR-078 N5)", () => {
   it("is off when the recommended option has a need, by its flag or its words", () => {
-    const card = { kind: "question", context: { type: "question", approveSummary: "Mark the check done" }, options: [PASTED, "It failed"], recommendedOption: PASTED, raisedByAgentId: randomUUID(), status: "open", tier: "owner", forAgentId: null, staleAt: null, recheckStage: null } as unknown as Parameters<typeof phoneApprovable>[0];
+    const card = { kind: "question", context: { type: "question", approveSummary: "Mark the check done" }, options: [PASTED, "It failed"], recommendedOption: PASTED, raisedByAgentId: randomUUID(), status: "open", tier: "owner", forAgentId: null } as unknown as Parameters<typeof phoneApprovable>[0];
     expect(phoneApprovable(card, false)).toBe(false);
     const flagged = { ...card, options: ["Sent", "Not now"], recommendedOption: "Sent", context: { type: "question", approveSummary: "Mark the check done", noteOptions: ["Sent"] } } as typeof card;
     expect(phoneApprovable(flagged, false)).toBe(false);

@@ -140,8 +140,8 @@ export type Project = {
   landing: "merge" | "pull_request";
   gitHost: "github" | "gitea" | null;
   gitApiBase: string | null;
-  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge", "before_release" or "off". */
-  githubCi?: "every_merge" | "before_release" | "off";
+  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge", "review_only", "before_release" or "off". */
+  githubCi?: "every_merge" | "review_only" | "before_release" | "off";
   starred: boolean;
   ticketCostCapMicros: number | null;
   monthlyCapMicros: number | null;
@@ -236,14 +236,6 @@ export type Decision = {
   recommendedWhy?: string | null;
   tier: "ceo" | "owner";
   createdAt: string;
-  /** An owner action made this card possibly out of date; the raising agent is checking it (BOS-123). */
-  staleAt?: string | null;
-  staleReason?: string | null;
-  /** BOS-1193: set while the card is being re-checked but still shown (urgent, a live run, a merge card): who is checking it. */
-  /** BOS-1691: `hidden` when it is off the main list for the re-check (a line shows in its place); `backBy` is the latest it returns. */
-  rechecking?: { by: string; stage: "author" | "ceo"; backBy?: string; hidden?: boolean } | null;
-  /** BOS-1193: set when nobody re-checked the card in an hour; says plainly who failed to. */
-  notRechecked?: string | null;
   companyName: string;
   agentName: string | null;
   /** The agent a CEO-tier decision is put to instead of the CEO (review policy). */
@@ -372,6 +364,10 @@ export type Ticket = {
   watchingFor?: string | null;
   watchUntil?: string | null;
   watchEndsAt?: string | null;
+  /** BOS-4626: true when watchEndsAt fell back to the 14-day default (no recorded date and no criteria rule). */
+  watchEndDefault?: boolean;
+  /** BOS-4626: when the watch began (go-live or merge), so a past-end tag counts days from the real start. */
+  watchStartedAt?: string | null;
   /** BOS-2934: merged, and it (or a check ticket's build) still waits for the update: counted as "waiting for go-live", not "watching". */
   goLiveWaiting?: boolean;
   /** BOS-2934: a check ticket whose build is itself still in the lane; the build's card counts the watch. */
@@ -384,6 +380,8 @@ export type Ticket = {
   heldBeforeReview?: string | null;
   /** BOS-1906: with reviewStage "checking", where its quick check stands ("running now", "no. 3 in line"). */
   checkLine?: string | null;
+  /** BOS-4231: with reviewStage "checking", its quick check has passed and GitHub's CI before review is held: on a merge-check fix, or because the git host refused the push or was unreachable. */
+  checkDeferred?: { why: "push" | "fix"; fixes: string[] } | null;
   /** BOS-2435: the git host's build result for a card in Review; null with no git host or no branch. */
   build?: { state: "passed" | "failed" | "running" | "none" | "unavailable"; failing: string[] } | null;
   /** A reviewer passed it but holds the merge (BOS-808). */
@@ -394,8 +392,6 @@ export type Ticket = {
   ownerQuestion?: string | null;
   /** The open card behind `ownerQuestion`, so the Board's button opens that exact card. */
   ownerQuestionId?: string | null;
-  /** The agent re-checking a card this ticket waits on (BOS-1193); the board says so instead of asking the owner to answer. */
-  recheckingBy?: string | null;
   approvedBy?: string | null;
 };
 /** A reviewer's "Passed, hold merge" (BOS-808): why, what it waits on, and the line the badge shows. */
@@ -476,6 +472,11 @@ export type FundingStatus = {
     ageSeconds: number;
   } | null;
   /**
+   * BOS-3545: the daily readback. `against` is what the source is checked against (null when nothing: `none` says why, in
+   * plain words starting "No outside figure to check against"); `last` is the newest day's result with both figures.
+   */
+  readback?: { against: string | null; none: string | null; last: { day: string; verdict: string; words: string } | null };
+  /**
    * A provider that reports this cycle's balance (Ollama Cloud, BOS-4260): its own figure for the plan's spending
    * period and for Boss Man's 7-day window, read from the provider with the key the funding source holds. Null for
    * other providers, no readable key, or no reading yet, so the card falls back to Boss Man's own estimate.
@@ -504,10 +505,14 @@ export type FundingStatus = {
   incompleteSince?: string | null;
   /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */
   incompleteUntil?: string | null;
-  /** BOS-4508: the earliest OpenCode 1.x run in the window counted from OpenCode's own store (BOS-4505); it holds every model call except the one small title call per session, so it normally reads low by that (a failed store read falls back to the last model call). Null when none. */
+  /** BOS-4508: the earliest OpenCode 1.x run in the window counted completely from OpenCode's own store (BOS-4505); it holds every model call except the one small title call per session, so it reads low only by that. Null when none. */
   titleCallLowSince?: string | null;
-  /** BOS-4508: the latest store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
+  /** BOS-4508: the latest complete store-counted OpenCode run in the window, so the title-call note can bound itself to its runs. */
   titleCallLowUntil?: string | null;
+  /** BOS-4618: the earliest OpenCode 1.x run in the window that read low by more than the one title call: the store read failed, a reopened session had no starting reading, or the run was cut off before its last turn was counted. Null when none. */
+  fallbackLowSince?: string | null;
+  /** BOS-4618: the latest such fallback run in the window, so its note can bound itself to its runs. */
+  fallbackLowUntil?: string | null;
   /** The zone the days are cut in: the server's own. */
   timeZone?: string;
   /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */

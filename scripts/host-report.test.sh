@@ -57,11 +57,33 @@ cat >"$K/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 printf 'docker.%s\n' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)" >>"$FAKE_DOCKER_LOG"
 case "$*" in
+  "ps -a --format "*)
+    # BOS-4108 review: one unfiltered listing, including a network guard (only boss-man.netguard, no Compose/launcher/
+    # install label) and a plain `docker run` container, so both are in Other containers and the total.
+    printf 'abc123def456\tbm-server-1\texited\tboss-man\tserver\t-\t-\t-\n'
+    printf 'abc123def457\tbm-db-1\trunning\tboss-man\tdb\t-\t-\t-\n'
+    printf 'abc123def458\tbm-netguard\trunning\t-\t-\t-\t-\t-\n'
+    printf 'abc123def459\tbm-plain\trunning\t-\t-\t-\t-\t-\n' ;;
   "ps -a --filter label=com.docker.compose.project --format "*)
     printf 'abc123def456\tbm-server-1\texited\tExited (1) 2 hours ago\t2 hours ago\tboss-man\tserver\t-\t-\n'
     printf 'abc123def457\tbm-db-1\trunning\tUp 2 hours (unhealthy)\t2 hours ago\tboss-man\tdb\t-\t-\n' ;;
   "ps -a --filter label=boss-man.launcher=1 --format "*) ;;
+  "ps -a --filter label=com.bossman.install --format "*) ;;
   "ps -aq --filter label=com.docker.compose.project") printf 'abc123def456\nabc123def457\n' ;;
+  "stats --no-stream --format "*)
+    # BOS-4108: bm-server-1 is stopped (0 in use), bm-db-1 uses 300MiB of 1GiB; the netguard and plain container too.
+    printf 'abc123def456\tbm-server-1\t0B / 0B\n'
+    printf 'abc123def457\tbm-db-1\t300MiB / 1GiB\n'
+    printf 'abc123def458\tbm-netguard\t2MiB / 4GiB\n'
+    printf 'abc123def459\tbm-plain\t5MiB / 15GiB\n' ;;
+  "inspect -f {{.LogPath}}|"*)
+    case "${*: -1}" in
+      # bm-server-1's json-file log has no size limit (max-size unset) and no memory limit; bm-db-1 has 10m and 1GiB.
+      abc123def456) printf '/var/lib/docker/containers/abc123def456/abc123def456-json.log|json-file|<no value>|0|boss-man|server|<no value>|<no value>|<no value>\n' ;;
+      abc123def457) printf '/var/lib/docker/containers/abc123def457/abc123def457-json.log|json-file|10m|1073741824|boss-man|db|<no value>|<no value>|<no value>\n' ;;
+      abc123def458) printf '/var/lib/docker/containers/abc123def458/log|json-file|10m|4294967296|-|-|-|-|-\n' ;;
+      abc123def459) printf '/var/lib/docker/containers/abc123def459/log|json-file|10m|0|-|-|-|-|-\n' ;;
+    esac ;;
   "ps --filter label=com.docker.compose.service=ntfy --format {{.Names}}") echo bm-ntfy-1 ;;
   # BOS-4512: this project's launchers: the staging stack's (labelled) built from one commit, this install's from another.
   "ps --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=launcher --format "*) printf 'staging %s\n- %s\n' "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" ;;
@@ -130,7 +152,8 @@ root_parity() { # awkdir dir out-file -> prints the missing keys
   (
     eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
     declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
-    PATH="$awkdir:$K/bin:$PATH" FAKE_DOCKER_LOG="$log" report_docker_facts "$dir"
+    mkdir -p "$dir/state"
+    PATH="$awkdir:$K/bin:$PATH" STATE="$dir/state" FAKE_DOCKER_LOG="$log" report_docker_facts "$dir"
   )
   local recorded
   recorded="$(cd "$dir" && find . -name 'docker.*.txt' | sed 's#^\./##; s#\.txt$##' | sort -u)"
@@ -159,6 +182,120 @@ for part in '"container_status": {' '"restart_counts": {' '"addons": {' '"ntfy":
   [[ $a == "$b" ]] || fail "handed root's reads, the $part section differs: by hand '$a', handed '$b'"
 done
 grep -qF '"unhealthy": 1' "$K/handed.json" || fail "the fake docker's unhealthy database was not counted"
+# 2b-2. BOS-4108: each container's memory in use, memory limit and log limit, and (from root's stat of the log file)
+# its log size. bm-db-1 uses 300MiB of a 1GiB limit and its log has a 10m limit; bm-server-1 is stopped and its log
+# driver keeps no file. The section is the same by hand and handed root's reads (the parity above covers it).
+has "$K/by-hand.json" '"containers": {"bm-server-1": {"memoryBytes": 0, "project": "boss-man", "service": "server"}, "bm-db-1": {"memoryBytes": 314572800, "memoryLimitBytes": 1073741824, "logLimitBytes": 10485760, "project": "boss-man", "service": "db"}, "bm-netguard": {"memoryBytes": 2097152, "memoryLimitBytes": 4294967296, "logLimitBytes": 10485760}, "bm-plain": {"memoryBytes": 5242880, "logLimitBytes": 10485760}}'
+has "$K/handed.json" '"containers": {"bm-server-1": {"memoryBytes": 0, "project": "boss-man", "service": "server"}, "bm-db-1": {"memoryBytes": 314572800, "memoryLimitBytes": 1073741824, "logLimitBytes": 10485760, "project": "boss-man", "service": "db"}, "bm-netguard": {"memoryBytes": 2097152, "memoryLimitBytes": 4294967296, "logLimitBytes": 10485760}, "bm-plain": {"memoryBytes": 5242880, "logLimitBytes": 10485760}}'
+# Handed root's log sizes, each container's log size is carried, and no empty no-log-limit check fact is written (the
+# panel reads the limit from each container's logLimitBytes; BOS-4108 security review).
+(cd "$I/src" && BOSSMAN_REPORT_DOCKER_DIR="$K/root" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_LOG_SIZES=$'abc123def456 2048\nabc123def457 4096' BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$K/logs.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed with root's log sizes handed over (BOS-4108)"; }
+has "$K/logs.json" '"bm-db-1": {"memoryBytes": 314572800, "memoryLimitBytes": 1073741824, "logBytes": 4096, "logLimitBytes": 10485760, "project": "boss-man", "service": "db"}'
+has "$K/logs.json" '"bm-server-1": {"memoryBytes": 0, "logBytes": 2048, "project": "boss-man", "service": "server"}'
+hasnt "$K/logs.json" '"container_memory"'
+# A failed stats read must not publish every container as 0 bytes in use. docker_read_ok tells failure from an empty
+# answer, and the reporter leaves the containers section out (BOS-4108 review: Rex and Dougal).
+SF="$T/sfail"; mkdir -p "$SF/bin"
+cat >"$SF/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  "ps -a --format "*) printf 'abc123def456\tbm-server-1\trunning\tboss-man\tserver\t-\t-\t-\n' ;;
+  "stats --no-stream --format "*) exit 1 ;;
+  "inspect -f {{.LogPath}}|"*) printf '/var/lib/docker/containers/abc123def456/log|json-file|10m|1073741824|boss-man|server|<no value>|<no value>|<no value>\n' ;;
+  *) exit 0 ;;
+esac
+FAKE
+chmod +x "$SF/bin/docker"
+sed "s#^export PATH=.*#export PATH=$SF/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-sfail.sh"
+(cd "$I/src" && BOSSMAN_REPORT_OUT=- bash scripts/host-report-sfail.sh >"$T/sfail.json" 2>"$T/sfail.err") || { cat "$T/sfail.err"; fail "a failing docker stats made the whole report fail (BOS-4108)"; }
+hasnt "$T/sfail.json" '"containers":'
+hasnt "$T/sfail.json" '"memoryBytes":'
+rm -f "$I/src/scripts/host-report-sfail.sh"
+# BOS-4108 review: one container whose figure Docker cannot read ("-- / --") and a running one with no stats row must
+# have no memoryBytes at all (never 0); a stopped container with no stats row is known stopped, so it reads 0.
+UF="$T/unread"; mkdir -p "$UF/bin"
+cat >"$UF/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  "ps -a --format "*)
+    printf 'abc123def456\tbm-stopped\texited\t-\t-\t-\t-\t-\n'
+    printf 'abc123def457\tbm-bad\trunning\t-\t-\t-\t-\t-\n'
+    printf 'abc123def458\tbm-missing\trunning\t-\t-\t-\t-\t-\n'
+    printf 'abc123def459\tbm-good\trunning\t-\t-\t-\t-\t-\n' ;;
+  "stats --no-stream --format "*)
+    printf 'abc123def457\tbm-bad\t-- / --\n'
+    printf 'abc123def459\tbm-good\t10MiB / 1GiB\n' ;;
+  "inspect -f {{.LogPath}}|"*) printf '|json-file|<no value>|0|-|-|-|-|-\n' ;;
+  *) exit 0 ;;
+esac
+FAKE
+chmod +x "$UF/bin/docker"
+sed "s#^export PATH=.*#export PATH=$UF/bin:\$PATH#" "$here/host-report.sh" >"$I/src/scripts/host-report-unread.sh"
+(cd "$I/src" && BOSSMAN_REPORT_OUT=- bash scripts/host-report-unread.sh >"$UF/report.json" 2>"$UF/err") || { cat "$UF/err"; fail "an unreadable container figure made the whole report fail (BOS-4108)"; }
+has "$UF/report.json" '"containers": {"bm-stopped": {"memoryBytes": 0}, "bm-bad": {}, "bm-missing": {}, "bm-good": {"memoryBytes": 10485760}}'
+rm -f "$I/src/scripts/host-report-unread.sh"
+# 2b-3. BOS-4108: the same fields on an image install, whose containers come from three places: Compose (database, proxy,
+# backup, updater), the launcher (each runner and its network guard) and the updater's own label (server colours,
+# launcher, helpers). The stand-in docker also reports the host's total as stats' limit for a container with no limit;
+# the report must leave that out and take only a configured limit from inspect. Root stats each log file itself.
+IM="$T/image"; mkdir -p "$IM/src/scripts" "$IM/src/apps/server" "$IM/deployer/inbox" "$IM/deployer/outbox" "$IM/deployer/state" "$IM/bin" "$IM/logs"
+sed "s#^export PATH=.*#export PATH=$IM/bin:\$PATH#" "$here/host-report.sh" >"$IM/src/scripts/host-report.sh"
+chmod +x "$IM/src/scripts/host-report.sh"
+cp "$here/host-deployer.sh" "$IM/src/scripts/host-deployer.sh"
+printf 'a\n' >"$IM/src/apps/server/a"
+git init -q -b main "$IM/src"; git -C "$IM/src" add -A; git -C "$IM/src" commit -qm base
+head -c 5000 /dev/zero >"$IM/logs/db.log"
+head -c 7000 /dev/zero >"$IM/logs/proxy.log"
+head -c 6000 /dev/zero >"$IM/logs/runner.log"
+head -c 100 /dev/zero >"$IM/logs/guard.log"
+head -c 8000 /dev/zero >"$IM/logs/server.log"
+head -c 9000 /dev/zero >"$IM/logs/launcher.log"
+cat >"$IM/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  "ps -a --format "*)
+    printf 'aa11bb22cc01\tboss-man-db-1\trunning\tboss-man\tdb\t-\t-\tboss-man\n'
+    printf 'aa11bb22cc02\tboss-man-proxy-1\trunning\tboss-man\tproxy\t-\t-\tboss-man\n'
+    printf 'aa11bb22cc03\tboss-man-runner-app-co\trunning\t-\t-\t-\t1\tboss-man\n'
+    printf 'aa11bb22cc04\tboss-man-netguard-app-co\trunning\t-\t-\t-\t-\tboss-man\n'
+    printf 'aa11bb22cc05\tboss-man-server-blue\trunning\t-\t-\t-\t-\tboss-man\n'
+    printf 'aa11bb22cc06\tboss-man-launcher\trunning\t-\t-\t-\t-\tboss-man\n' ;;
+  "ps -aq --filter label=com.docker.compose.project") printf 'aa11bb22cc01\naa11bb22cc02\n' ;;
+  "stats --no-stream --format "*)
+    printf 'aa11bb22cc01\tboss-man-db-1\t400MiB / 1GiB\n'
+    printf 'aa11bb22cc02\tboss-man-proxy-1\t20MiB / 15.6GiB\n'
+    printf 'aa11bb22cc03\tboss-man-runner-app-co\t1500MiB / 4GiB\n'
+    printf 'aa11bb22cc04\tboss-man-netguard-app-co\t1MiB / 15.6GiB\n'
+    printf 'aa11bb22cc05\tboss-man-server-blue\t300MiB / 2GiB\n'
+    printf 'aa11bb22cc06\tboss-man-launcher\t30MiB / 15.6GiB\n' ;;
+  "inspect -f {{.LogPath}}|"*)
+    case "${*: -1}" in
+      aa11bb22cc01) printf '%s|json-file|10m|1073741824|boss-man|db|<no value>|<no value>|boss-man\n' "$FAKE_LOGS/db.log" ;;
+      aa11bb22cc02) printf '%s|json-file|<no value>|0|boss-man|proxy|<no value>|<no value>|boss-man\n' "$FAKE_LOGS/proxy.log" ;;
+      aa11bb22cc03) printf '%s|json-file|10m|4294967296|<no value>|<no value>|<no value>|1|boss-man\n' "$FAKE_LOGS/runner.log" ;;
+      aa11bb22cc04) printf '%s|json-file|<no value>|0|<no value>|<no value>|<no value>|<no value>|boss-man\n' "$FAKE_LOGS/guard.log" ;;
+      aa11bb22cc05) printf '%s|json-file|10m|2147483648|<no value>|<no value>|<no value>|<no value>|boss-man\n' "$FAKE_LOGS/server.log" ;;
+      aa11bb22cc06) printf '%s|json-file|10m|0|<no value>|<no value>|<no value>|<no value>|boss-man\n' "$FAKE_LOGS/launcher.log" ;;
+    esac ;;
+  *) exit 0 ;;
+esac
+FAKE
+chmod +x "$IM/bin/docker"
+# Root's own reads over the image install's three listings, then root's stat of each log file.
+(
+  eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
+  declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
+  mkdir -p "$IM/root/state"
+  PATH="$IM/bin:$PATH" FAKE_LOGS="$IM/logs" STATE="$IM/root/state" report_docker_facts "$IM/root"
+)
+has "$IM/root/state/report-log-sizes.txt" 'aa11bb22cc03 6000'
+has "$IM/root/state/report-log-sizes.txt" 'aa11bb22cc05 8000'
+(cd "$IM/src" && FAKE_LOGS="$IM/logs" BOSSMAN_REPORT_DOCKER_DIR="$IM/root" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_LOG_SIZES="$(cat "$IM/root/state/report-log-sizes.txt")" BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$IM/handed.json" 2>"$IM/err") || { cat "$IM/err"; fail "the reporter failed on the image install's containers (BOS-4108)"; }
+has "$IM/handed.json" '"containers": {"boss-man-db-1": {"memoryBytes": 419430400, "memoryLimitBytes": 1073741824, "logBytes": 5000, "logLimitBytes": 10485760, "project": "boss-man", "service": "db", "install": "boss-man"}, "boss-man-proxy-1": {"memoryBytes": 20971520, "logBytes": 7000, "project": "boss-man", "service": "proxy", "install": "boss-man"}, "boss-man-runner-app-co": {"memoryBytes": 1572864000, "memoryLimitBytes": 4294967296, "logBytes": 6000, "logLimitBytes": 10485760, "install": "boss-man", "launcher": true}, "boss-man-netguard-app-co": {"memoryBytes": 1048576, "logBytes": 100, "install": "boss-man"}, "boss-man-server-blue": {"memoryBytes": 314572800, "memoryLimitBytes": 2147483648, "logBytes": 8000, "logLimitBytes": 10485760, "install": "boss-man"}, "boss-man-launcher": {"memoryBytes": 31457280, "logBytes": 9000, "logLimitBytes": 10485760, "install": "boss-man"}}'
+hasnt "$IM/handed.json" '"container_memory"'
+# By hand, with no root, the memory, memory limit, log limit and labels still show; log sizes come only from root's stat.
+(cd "$IM/src" && FAKE_LOGS="$IM/logs" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$IM/by-hand.json" 2>"$IM/err") || { cat "$IM/err"; fail "the reporter failed by hand on the image install (BOS-4108)"; }
+has "$IM/by-hand.json" '"boss-man-server-blue": {"memoryBytes": 314572800, "memoryLimitBytes": 2147483648, "logLimitBytes": 10485760, "install": "boss-man"}'
 # BOS-4512: the launcher image's source commit (its image label) is in the report, by hand and handed root's read; the staging
 # stack's launcher (carrying boss-man.stack) is never taken for this install's.
 LAUNCHER_B="$(printf 'b%.0s' {1..40})"
@@ -505,7 +642,7 @@ bg_env_run() { printf '%s' "$1" >"$BGD/proxy/active.caddy"
 [[ $(bg_env_run $'# nothing here\n') == "BG=yes;COLOUR=" ]] || fail "an include with no colour must hand over an empty colour"
 # The values reach the reporter through the one block it reads.
 grep -qF 'BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR' "$here/host-deployer.sh" || fail "report_env_block does not carry the blue/green facts"
-grep -qF 'BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_PENPOT_CONFIGURED | BOSSMAN_REPORT_BACKUPS)' "$here/host-report.sh" || fail "the reporter does not accept the blue/green, Penpot and backup hand-over facts"
+grep -qF 'BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_LOG_SIZES | BOSSMAN_REPORT_PROJECT | BOSSMAN_REPORT_STACK | BOSSMAN_REPORT_PENPOT_CONFIGURED | BOSSMAN_REPORT_BACKUPS)' "$here/host-report.sh" || fail "the reporter does not accept the blue/green, log-size, project/stack, Penpot and backup hand-over facts"
 
 # 10. BOS-4485: Penpot taken down on purpose (containers removed, volumes and settings kept) is reported as `taken_down`
 # (not a warning), never not_set_up; only a host where Penpot was never set up reports not_set_up. Containers that exist

@@ -11,11 +11,12 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
+import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { heldClaudeOptions, heldOpencodeEnv } from "./hold-instructions.js";
@@ -629,6 +630,7 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     }),
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_DISABLE_CLAUDE_CODE: "1", // don't read ~/.claude as OpenCode config
+    OPENCODE_DISABLE_PROJECT_CONFIG: "1", // the project folder adds no settings, tool servers or approvals (BOS-4629)
   };
 }
 
@@ -702,6 +704,7 @@ export function withoutGitCredentials(secrets: Record<string, string>): Record<s
 }
 
 const require = createRequire(import.meta.url);
+const CODEX_HOOK = new URL("./codex-untrusted-hook.mjs", import.meta.url).href;
 /** OpenCode is its own ACP agent: `opencode acp`, from the opencode-ai npm package (the Dockerfile puts it on PATH). */
 export const adapterArgs = (agentKind: string): string[] => (agentKind === "opencode" ? ["acp"] : []);
 /**
@@ -749,6 +752,8 @@ type RunState = {
   agentKind: string;
   fenced: boolean;
   sessionId: string | null;
+  /** BOS-4102: the session this run was asked to reopen, known before `sessionId` is (see liveSessionIds). */
+  resumeSessionId: string | null;
   cancel: () => void;
   /** BOS-4032: ends the run with this error (set once the run's finish exists); the memory guard uses it. */
   end?: (error: string) => void;
@@ -843,13 +848,26 @@ export class SessionManager {
     const file = this.opts.stateFile;
     if (!file || !existsSync(file)) return [];
     let leftover: string[] = [];
+    let kinds: Record<string, string> = {};
     try {
-      leftover = (JSON.parse(readFileSync(file, "utf8")) as { runs?: string[] }).runs ?? [];
+      const saved = JSON.parse(readFileSync(file, "utf8")) as { runs?: string[]; kinds?: Record<string, string> };
+      leftover = saved.runs ?? [];
+      kinds = saved.kinds ?? {};
     } catch {
       this.opts.log?.("couldn't read the active-runs file; starting clean");
     }
     for (const runId of leftover) {
-      this.opts.emit({ type: "run.ended", runId, stopReason: null, error: "The runner restarted while this run was going.", interrupted: true });
+      // BOS-4618: an OpenCode run cut off by a restart may have lost the turn it was in, so its tokens were not read
+      // from the store; mark it not store-counted unless it is known not to be OpenCode.
+      const storeCounted = kinds[runId] === "opencode" ? false : undefined;
+      this.opts.emit({
+        type: "run.ended",
+        runId,
+        stopReason: null,
+        error: "The runner restarted while this run was going.",
+        interrupted: true,
+        ...(storeCounted !== undefined ? { storeCounted } : {}),
+      });
     }
     this.saveState();
     return leftover;
@@ -903,8 +921,12 @@ export class SessionManager {
   private saveState() {
     const file = this.opts.stateFile;
     if (!file) return;
+    // BOS-4618: keep each live run's agent kind beside its id, so a restart can mark a cut-off OpenCode run not store-counted.
+    // The `kinds` map is left out when empty, so an older reader that only knows `runs` is unaffected.
+    const kinds: Record<string, string> = {};
+    for (const [runId, state] of this.runs) kinds[runId] = state.agentKind;
     // Write-then-rename so a crash mid-write can't leave a torn file.
-    writeFileSync(`${file}.tmp`, JSON.stringify({ runs: [...this.runs.keys()] }));
+    writeFileSync(`${file}.tmp`, JSON.stringify({ runs: [...this.runs.keys()], ...(Object.keys(kinds).length ? { kinds } : {}) }));
     renameSync(`${file}.tmp`, file);
   }
 
@@ -1014,7 +1036,16 @@ export class SessionManager {
    * run.start until start() settles, and in `runs` from before start() settles until it ends, so there is no gap.
    */
   liveAgentIds(): string[] {
-    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...this.startingAgents.values()])];
+    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...[...this.startingAgents.values()].map((s) => s.agentId)])];
+  }
+
+  /**
+   * BOS-4102: the session ids in use now, or that a run was asked to reopen (counted from run.start until the run ends). The
+   * shared Claude history clean-up never removes these: a run that waited weeks reopens a transcript older than the keep-for.
+   */
+  liveSessionIds(): string[] {
+    const ids = [...[...this.runs.values()].flatMap((r) => [r.sessionId, r.resumeSessionId]), ...[...this.startingAgents.values()].map((s) => s.resumeSessionId)];
+    return [...new Set(ids.filter((id): id is string => !!id))];
   }
 
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
@@ -1070,8 +1101,8 @@ export class SessionManager {
   }
 
   private starting = new Set<string>();
-  /** BOS-3475: run id -> agent id of each run between run.start and the end of its setup (see liveAgentIds). */
-  private startingAgents = new Map<string, string>();
+  /** BOS-3475: run id -> agent (and the session it will reopen) of each run between run.start and the end of its setup (see liveAgentIds, liveSessionIds). */
+  private startingAgents = new Map<string, { agentId: string; resumeSessionId: string | null }>();
   private cancelledEarly = new Set<string>();
   /** BOS-4404: the setup step each starting run is on, and its repeat timer, until run.started or its end. */
   private setupSteps = new Map<string, { step: RunSetupStep; timer: ReturnType<typeof setInterval> }>();
@@ -1122,7 +1153,7 @@ export class SessionManager {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
-        this.startingAgents.set(command.runId, command.agentId);
+        this.startingAgents.set(command.runId, { agentId: command.agentId, resumeSessionId: command.resumeSessionId ?? null });
         void this.start(command).finally(() => {
           this.starting.delete(command.runId);
           this.startingAgents.delete(command.runId);
@@ -1574,7 +1605,15 @@ export class SessionManager {
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
       // BOS-4439: Codex keeps its own model login in the commands it runs unless its shell environment policy says otherwise.
-      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}), shell_environment_policy: codexShellPolicy(existing.shell_environment_policy) });
+      env.CODEX_CONFIG = JSON.stringify({
+        ...existing,
+        ...(cmd.model ? { model: cmd.model } : {}),
+        shell_environment_policy: codexShellPolicy(existing.shell_environment_policy),
+        // BOS-4629: a skill in the project can't have Codex add a tool server.
+        features: { ...(existing.features as Record<string, unknown> | undefined), skill_mcp_dependency_install: false },
+      });
+      // BOS-4629: the adapter otherwise drops an attached server when a config file already uses its name.
+      env.DISABLE_MCP_CONFIG_FILTERING = "true";
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
     if (cmd.agentKind === "opencode") {
@@ -1921,6 +1960,16 @@ export class SessionManager {
     };
     try {
       mkdirSync(cmd.cwd, { recursive: true });
+      // BOS-4629: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start.
+      if (cmd.agentKind === "opencode") {
+        const refusal = opencodeAddOnRefusal(cmd.cwd);
+        if (refusal) throw new Error(refusal);
+        env.OPENCODE_CONFIG_CONTENT = withProjectInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
+      }
+      if (cmd.agentKind === "codex" || cmd.agentKind === "opencode") {
+        const note = unloadedSettingsNote(cmd.agentKind, cmd.cwd);
+        if (note) emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_settings", text: note } });
+      }
       if (cmd.agentKind === "antigravity") {
         const agy = this.opts.antigravity;
         if (!agy || (!agy.installed() && !agy.updateDue())) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
@@ -1943,6 +1992,11 @@ export class SessionManager {
         agyCommands = agy.commandsDir(cmd.runId);
         agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: [...set.readOnly, agyCommands] };
       } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
+      // BOS-4629: the real Codex adapter starts behind the hook that stops it trusting the project folder.
+      if (cmd.agentKind === "codex" && !this.opts.adapterBins?.codex) {
+        launchArgs = ["--import", CODEX_HOOK, bin, ...launchArgs];
+        bin = process.execPath;
+      }
     } catch (err) {
       dropSkills();
       dropAgy();
@@ -2077,7 +2131,7 @@ export class SessionManager {
       gateText = gateText.slice(gateText.lastIndexOf("\n") + 1).slice(-200);
     });
 
-    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
+    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, resumeSessionId: cmd.resumeSessionId ?? null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();
@@ -2095,7 +2149,7 @@ export class SessionManager {
       // and text (e.g. the plan when the agent asks to leave plan mode) from what was seen then.
       const seen = toolCalls.get(id);
       const rawInput = isEmpty(req.toolCall.rawInput) ? (seen?.rawInput ?? req.toolCall.rawInput ?? null) : req.toolCall.rawInput;
-      const detail = (textOf(req.toolCall.content) || seen?.text || planOf(rawInput) || "").slice(0, 20_000);
+      const detail = cutPermissionDetail(textOf(req.toolCall.content) || seen?.text || planOf(rawInput) || "");
       const offeredMeta = (req._meta as Record<string, unknown> | null | undefined)?.[OFFERED_KINDS_META];
       const offeredKinds = Array.isArray(offeredMeta) ? offeredMeta.map(String) : req.options.map((o) => o.kind as string);
       // BOS-4549: on a Google run, run_workflow and a tool naming the run's agy folder (its sign-in copy, its tool-server logins)
@@ -2281,6 +2335,14 @@ export class SessionManager {
     // covers those turns, so they count only if the run ends without one.
     let storeTokens: OpencodeTokens | null = null;
     let unreadUsage: RunUsage | undefined;
+    // BOS-4618: per-run mark for the server's Funding note. True only while every token figure came from the store's
+    // growth; false once a turn used the reply's last-call figure (no starting reading), the store stayed unread, or
+    // the run was cut off with a turn still open. `promptSent` keeps a run that never sent a turn (session/new refused)
+    // from being marked as reading low, and `turnOpen` covers a turn the run ended before its store reading was taken.
+    let storeComplete = cmd.agentKind === "opencode";
+    let unreadTurns = false;
+    let promptSent = false;
+    let turnOpen = false;
     const readStore = async () => {
       if (cmd.agentKind !== "opencode" || !state.sessionId) return null;
       const dataHome = opencodeDataHomeOf(env);
@@ -2298,14 +2360,28 @@ export class SessionManager {
         if (reply) usage = addUsage(usage, reply);
         return;
       }
+      // No prompt was ever sent (e.g. session/new was refused): there is no turn to read and nothing to fall back for.
+      if (!promptSent) {
+        turnOpen = false;
+        return;
+      }
       const now = await readStore();
       if (!now) {
+        unreadTurns = true;
+        turnOpen = false;
         if (reply) unreadUsage = addUsage(unreadUsage, reply);
         return;
       }
       unreadUsage = undefined;
-      if (storeTokens) usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
-      else if (reply) usage = addUsage(usage, reply);
+      if (storeTokens) {
+        usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
+      } else {
+        // No starting reading: this total is only a baseline, so the turn falls back to the reply's last-call figure.
+        storeComplete = false;
+        if (reply) usage = addUsage(usage, reply);
+      }
+      unreadTurns = false;
+      turnOpen = false;
       storeTokens = now;
       if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
@@ -2336,7 +2412,16 @@ export class SessionManager {
       const reply = message.update();
       if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
       const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}), ...(memory ? { memory } : {}) });
+      const storeCounted = cmd.agentKind === "opencode" ? storeComplete && !unreadTurns && !turnOpen : undefined;
+      emit({
+        type: "run.ended",
+        runId: cmd.runId,
+        stopReason,
+        error,
+        ...(counted ? { usage: counted } : {}),
+        ...(storeCounted !== undefined ? { storeCounted } : {}),
+        ...(memory ? { memory } : {}),
+      });
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();
@@ -2603,6 +2688,8 @@ export class SessionManager {
         if (state.nextStepPoll) clearInterval(state.nextStepPoll);
         state.nextStepPoll = undefined;
       };
+      promptSent = true;
+      turnOpen = true;
       let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: first }] });
       turnEnded();
       await countTokens(result);
@@ -2616,6 +2703,8 @@ export class SessionManager {
         // One report per message (BOS-3656): a joined one is cut, and the chat would answer a message past the cut again.
         for (const m of held) emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: m.slice(0, 4000), fullLength: m.length } });
         message.split();
+        promptSent = true;
+        turnOpen = true;
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
         turnEnded();
         await countTokens(result);

@@ -50,7 +50,7 @@
 // lookup off the company-wide range), so it survives a server restart. Recording never fails the merge it
 // describes: a write error is swallowed. The rows carry no agent, so the brief and "what did this run do"
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -249,6 +249,28 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
     .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), sql`${activity.detail}->>'event' = 'left'`))
     .limit(1);
   return !!row;
+}
+
+/** The rows that start a pass through the line (an approval, a merge attempt) or end it unmerged. */
+const PASS_EDGES = ["approved", "attempt", "left"];
+
+/**
+ * BOS-4110: the ticket's latest "left" row when no "approved" or "attempt" row has followed it, or null otherwise. Lets the
+ * orphan sweep tell whether a landing owns a merge check job even while the ticket stays in review (e.g. after cancel_merge).
+ * Only those rows count: an exiting landing can still write others after "left" (its check's start or end, its landing
+ * turn's end), and they start no new pass. An adopted merge (BOS-1371) writes no "attempt", but the attempt it carries on
+ * did, after any earlier "left". Through the partial index on (ticket_id, at).
+ */
+export async function lastLineLeft(db: Db, ticketId: string): Promise<{ at: Date; to: string; by?: string } | null> {
+  const [row] = await db
+    .select({ at: activity.at, detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, PASS_EDGES)))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  if (!row) return null;
+  const e = row.detail as unknown as MergeLineEvent;
+  return e.event === "left" ? { at: row.at, to: e.to, ...(e.by ? { by: e.by } : {}) } : null;
 }
 
 /**
@@ -492,28 +514,33 @@ export async function recordCancelled(db: Db, t: { id: string; companyId: string
  * still retried as before. An approval after the stop also ends the skip: it is a fresh decision to merge.
  */
 export async function lastAttemptCancelled(db: Db, ticketId: string): Promise<boolean> {
-  const [row] = await db
-    .select({ detail: activity.detail })
-    .from(activity)
-    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["approved", "attempt", "left"])))
-    .orderBy(desc(activity.at))
-    .limit(1);
-  const e = row?.detail as unknown as MergeLineEvent | undefined;
-  return e?.event === "left" && e.to === CANCELLED;
+  return (await lastLineLeft(db, ticketId))?.to === CANCELLED;
 }
 
 const sameHold =(a:Extract<MergeLineEvent, { event: "hold_started" }>, b: Extract<MergeLineEvent, { event: "hold_started" }>) =>
   a.hold === b.hold &&
   (a.carried ?? []).map((c) => c.ticketId).sort().join(",") === (b.carried ?? []).map((c) => c.ticketId).sort().join(",");
 
+/** True when the ticket is in review and has not changed state since `at`. A ticket reopened after its merge has, so its next merge is recorded in full. */
+async function stillInReviewSince(db: Db, ticketId: string, at: Date): Promise<boolean> {
+  const [row] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), lte(tickets.stateChangedAt, at)));
+  return !!row;
+}
+
 /**
  * Records one moment of a ticket's pass through the merge line. Closes an open hold first when anything else
  * happens. A repeat of the hold already open is not written again, and "left" (and a hold) is only written for
  * a ticket that is in the line, so moving an unapproved ticket out of review leaves no row. Never throws.
+ *
+ * BOS-4612: a server stop between the "merged" row and the move out of review leaves a landed ticket in review, and the
+ * restart lands it again only to finish that move. Nothing is written for that second pass (no "attempt", no second
+ * "merged"), so the merge counts once.
  */
 export async function lineEvent(db: Db, t: { id: string; companyId: string }, e: MergeLineEvent, at: Date = new Date()): Promise<void> {
   try {
-    const prev = (await lastEvent(db, t.id))?.detail;
+    const before = await lastEvent(db, t.id);
+    const prev = before?.detail;
+    if (before && prev?.event === "merged" && (await stillInReviewSince(db, t.id, before.at))) return;
     const inLine = !!prev && prev.event !== "merged" && prev.event !== "left";
     if ((e.event === "left" || e.event === "hold_started") && !inLine) return;
     if (e.event === "merged" && prev?.event === "merged") return;
