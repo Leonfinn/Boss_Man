@@ -1,5 +1,5 @@
 {
-  "id": "c9c3ff9d-8f43-4895-9f89-6f704bdd646b",
+  "id": "ad14abe2-731f-436d-a027-17ecd00def3f",
   "prevId": "6d86dc2b-b2c8-4164-8488-c872fc0b11ca",
   "version": "7",
   "dialect": "postgresql",
@@ -71,21 +71,6 @@
             },
             {
               "expression": "at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "activity_ticket": {
-          "name": "activity_ticket",
-          "columns": [
-            {
-              "expression": "ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -2940,7 +2925,7 @@
           "name": "company_id",
           "type": "uuid",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
         "project_id": {
           "name": "project_id",
@@ -3112,7 +3097,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "set null",
+          "onDelete": "cascade",
           "onUpdate": "no action"
         },
         "cost_events_project_id_projects_id_fk": {
@@ -4128,6 +4113,12 @@
         "delivery": {
           "name": "delivery",
           "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "quiet_until": {
+          "name": "quiet_until",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
@@ -11060,21 +11051,6 @@
           "method": "btree",
           "with": {}
         },
-        "runs_run_ticket": {
-          "name": "runs_run_ticket",
-          "columns": [
-            {
-              "expression": "run_ticket_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "runs_live": {
           "name": "runs_live",
           "columns": [
@@ -14426,21 +14402,6 @@
           "columns": [
             {
               "expression": "run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "wakes_ticket": {
-          "name": "wakes_ticket",
-          "columns": [
-            {
-              "expression": "ticket_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
