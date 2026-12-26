@@ -51,6 +51,26 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
     expect(msg).toContain("still paid from App Co Claude plan");
   });
+  it("re-picking the account the CEO already runs on keeps the program and model the owner chose (BOS-4794)", async () => {
+    const onOllama: Company = {
+      ...company("new"),
+      agents: [{ ...company("new").agents[0]!, agentKind: "opencode", model: "ollama/qwen3:8b" }],
+    };
+    const msg = await runConnect(ollama as never, onOllama, "key", { sourceId: "new" }, {});
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    expect(msg).toContain("pays for the CEO");
+    // A stored mismatch is repaired instead: the program and model are sent with the account.
+    const wrongProgram = company("new");
+    await runConnect(ollama as never, wrongProgram, "key", { sourceId: "new" }, {});
+    const patch = calls.find((c) => c.method === "PATCH")!;
+    expect(patch.body).toEqual({ fundingSourceId: "new", agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro" });
+  });
+  it("tells the owner where to sign in after a plan row pays for the CEO (BOS-4794)", async () => {
+    const google = CONNECT_OPTIONS.find((o) => o.id === "google-plan")!;
+    const msg = await runPlan(google, company(null), { sourceId: "new" });
+    expect(msg).toContain("Settings → Funding");
+    expect(msg).not.toContain("runner runs on");
+  });
 });
 
 // BOS-3587, criterion 3: the "Connected" line names the CEO's real account, and stops naming it once the account or

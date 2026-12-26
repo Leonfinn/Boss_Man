@@ -28,7 +28,8 @@ const company = (fundingSourceId: string | null): Company => ({
 
 function validSet(o: ConnectOption, body: Record<string, unknown>): boolean {
   const harness = body.agentKind as string;
-  const model = body.model as string;
+  const model = body.model as string | null;
+  if (model === null) return harness === o.harness && harnessProviders(harness).includes(o.provider);
   const owner = modelProvider(model);
   return harness === o.harness && harnessProviders(harness).includes(o.provider) && modelFitProblem(harness, o.provider, model) === null && (owner === null || owner === o.provider);
 }
@@ -54,6 +55,7 @@ describe("the setup wizard's connect rows (BOS-4794)", () => {
         expect(patched[0]!.path).toBe("/api/agents/a1");
         expect(patched[0]!.body).toMatchObject({ fundingSourceId: "f1", agentKind: o.harness, model: o.model });
         expect(validSet(o, patched[0]!.body!)).toBe(true);
+        expect(patched[0]!.body).toHaveProperty("model");
       });
       continue;
     }
@@ -66,6 +68,7 @@ describe("the setup wizard's connect rows (BOS-4794)", () => {
         expect(patched[0]!.path).toBe("/api/agents/a1");
         expect(patched[0]!.body).toMatchObject({ fundingSourceId: "f1", agentKind: o.harness, model: o.model });
         expect(validSet(o, patched[0]!.body!)).toBe(true);
+        expect(patched[0]!.body).toHaveProperty("model");
       });
       continue;
     }

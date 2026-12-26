@@ -182,8 +182,8 @@ export type ConnectOption = {
   secret: { kind: SecretKind; envName: string } | null;
   /** The harness its agents run on, so the runner reports the right models. */
   harness: Harness;
-  /** The model the setup wizard sets on the CEO for this account, one the account serves. */
-  model: string;
+  /** The model the setup wizard sets on the CEO for this account, one the account serves; null means the program's own default. */
+  model: string | null;
   /** Why this row can't be picked yet, in plain words; absent when it can be. */
   notAvailable?: string;
   /** The value's expected start, for the plain error under the box; null when Boss Man can't tell. */
@@ -210,7 +210,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "anthropic",
     secret: { kind: "claude_oauth_token", envName: "CLAUDE_CODE_OAUTH_TOKEN" },
     harness: "claude",
-    model: "claude-sonnet-4-5",
+    model: null,
     valueStarts: "sk-ant-oat01-",
     steps: null,
     command: { install: INSTALL, installUrl: "https://code.claude.com/docs/en/setup", run: "claude setup-token", makeUrl: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token", checked: "27 November 2026", note: "Claude Code's setup and authentication pages; the command has not been run for this wizard." },
@@ -226,7 +226,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "anthropic",
     secret: { kind: "anthropic_api_key", envName: "ANTHROPIC_API_KEY" },
     harness: "claude",
-    model: "claude-sonnet-4-5",
+    model: null,
     valueStarts: "sk-ant-api",
     steps: { site: "platform.claude.com: Billing (buy credit), then Spend limits (set a monthly cap), then API keys → Create key", url: "https://platform.claude.com/settings/keys", checked: "27 November 2026", note: "Anthropic's help pages; not yet walked through in a signed-in Console." },
     command: null,
@@ -242,7 +242,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "openai",
     secret: null,
     harness: "codex",
-    model: "gpt-5",
+    model: null,
     notAvailable: "Signing in to Codex on the runner's computer doesn't reach an agent running inside its container yet.",
     valueStarts: null,
     steps: null,
@@ -266,7 +266,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "openai",
     secret: { kind: "openai_api_key", envName: "OPENAI_API_KEY" },
     harness: "codex",
-    model: "gpt-5",
+    model: null,
     valueStarts: "sk-",
     steps: { site: "platform.openai.com: Billing (add credit and a monthly limit), then API keys → Create new secret key", url: "https://platform.openai.com/api-keys", checked: "not yet confirmed", note: "OpenAI changes this console often; check the page before following it." },
     command: null,
@@ -359,7 +359,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "google",
     secret: null,
     harness: "antigravity",
-    model: "gemini-3-pro",
+    model: null,
     valueStarts: null,
     steps: null,
     command: null,
@@ -382,7 +382,7 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     provider: "gateway",
     secret: null,
     harness: "claude",
-    model: "claude-sonnet-4-5",
+    model: null,
     valueStarts: null,
     steps: null,
     command: null,
@@ -390,6 +390,23 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
     guide: "agents-and-models",
   },
 ];
+
+/** BOS-4794: the program to save with an account chosen outside the connect rows: keep the current program when it
+ * can run on this provider, else the one the connect rows use for it. */
+export function harnessForProvider(provider: string, currentHarness?: string | null): Harness {
+  if (currentHarness && harnessProviders(currentHarness).includes(provider as FundingProvider)) return currentHarness as Harness;
+  const row = CONNECT_OPTIONS.find((o) => o.provider === provider && !o.notAvailable && o.id !== "other") ?? CONNECT_OPTIONS.find((o) => o.provider === provider && o.id !== "other");
+  return row?.harness ?? "opencode";
+}
+
+/** BOS-4794: the model to save with an account chosen outside the connect rows: keep the current model when the
+ * program stays the same and it serves this provider, else the connect row's model for that program (null means
+ * the program's own default). */
+export function modelForProvider(provider: string, harness: string, currentModel?: string | null, currentHarness?: string | null): string | null {
+  if (harness === currentHarness && currentModel && (modelProvider(currentModel) ?? provider) === provider && modelFitProblem(harness, provider, currentModel) === null) return currentModel;
+  const row = CONNECT_OPTIONS.find((o) => o.provider === provider && !o.notAvailable && o.id !== "other" && o.harness === harness);
+  return row?.model ?? null;
+}
 
 /** Whether a connect row can be picked and saved in the wizard; false while its sign-in can't reach an agent yet. */
 export const connectAvailable = (o: ConnectOption): boolean => !o.notAvailable;

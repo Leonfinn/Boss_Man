@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectAvailable, connectValueProblem, connectSetsUpElsewhere, connectSaves, harnessProviders, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
+import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectAvailable, connectValueProblem, connectSetsUpElsewhere, connectSaves, harnessForProvider, harnessProviders, modelForProvider, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
 
 describe("the connect step's list of ways to pay (BOS-2815)", () => {
   it("covers every provider an agent can run on, with a plan and a key by each other where both exist", () => {
@@ -33,19 +33,37 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
   });
 
   it("names a model the account serves for every row, and marks the sign-ins that can't reach an agent yet", () => {
-    // BOS-4794: each row's program, account and model is a valid set; rows whose sign-in can't reach an agent say why and
-    // cannot be picked, while keeping their place in the list.
+    // BOS-4794: each row's program, account and model is a valid set; null means the program's own default (Claude
+    // on Anthropic, Codex on OpenAI, Antigravity on Google), so the starter team is never pinned to an older model.
     for (const o of CONNECT_OPTIONS) {
-      expect(o.model, o.id).toBeTruthy();
       expect(harnessProviders(o.harness), o.id).toContain(o.provider);
-      expect(modelFitProblem(o.harness, o.provider, o.model), o.id).toBeNull();
-      const owner = modelProvider(o.model);
-      expect(owner === null || owner === o.provider, o.id).toBe(true);
+      if (o.model !== null) {
+        expect(modelFitProblem(o.harness, o.provider, o.model), o.id).toBeNull();
+        const owner = modelProvider(o.model);
+        expect(owner === null || owner === o.provider, o.id).toBe(true);
+      }
+      if (["claude-plan", "anthropic-key", "openai-key", "chatgpt-plan", "google-plan"].includes(o.id)) expect(o.model, o.id).toBeNull();
     }
     expect(CONNECT_OPTIONS.filter((o) => !connectAvailable(o)).map((o) => o.id)).toEqual(["chatgpt-plan", "ollama-plan"]);
     for (const id of ["chatgpt-plan", "ollama-plan"]) {
       expect(CONNECT_OPTIONS.find((o) => o.id === id)!.notAvailable, id).toMatch(/doesn't reach an agent/);
     }
+  });
+
+  it("picks a fitting program and model outside the connect rows, keeping the current program when it can run on the account", () => {
+    // BOS-4794: the "What pays for the CEO" picker sends this set with the account.
+    expect(harnessForProvider("openrouter", "claude")).toBe("claude");
+    expect(harnessForProvider("openai", "claude")).toBe("codex");
+    expect(harnessForProvider("ollama", "claude")).toBe("opencode");
+    expect(harnessForProvider("synthetic", "claude")).toBe("opencode");
+    expect(harnessForProvider("google", "claude")).toBe("antigravity");
+    expect(harnessForProvider("anthropic", "opencode")).toBe("opencode");
+    expect(harnessForProvider("anthropic", "antigravity")).toBe("claude");
+    expect(modelForProvider("ollama", "opencode", "claude-sonnet-4-5", "claude")).toBe("ollama-cloud/kimi-k3.1-pro");
+    expect(modelForProvider("synthetic", "opencode", null, "claude")).toBe("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    expect(modelForProvider("openrouter", "claude", "claude-sonnet-4-5", "claude")).toBe("claude-sonnet-4-5");
+    expect(modelForProvider("google", "antigravity", "claude-sonnet-4-5", "claude")).toBeNull();
+    expect(modelForProvider("anthropic", "claude", "gpt-5", "claude")).toBeNull();
   });
 
   it("tells an owner what to do with a key that doesn't look like the provider's", () => {

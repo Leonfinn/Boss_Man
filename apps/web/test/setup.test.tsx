@@ -194,7 +194,7 @@ describe("setup wizard: connect and runner steps (BOS-1495, BOS-2815)", () => {
     expect(mine[0]!.body).toMatchObject({ kind: "claude_oauth_token" });
     expect(mine[1]!.body).toMatchObject({ envName: "CLAUDE_CODE_OAUTH_TOKEN" });
     expect(mine[2]!.body).toMatchObject({ kind: "subscription", provider: "anthropic", secretId: "s1" });
-    expect(mine[3]!.body).toEqual({ fundingSourceId: "f1", agentKind: "claude", model: "claude-sonnet-4-5" });
+    expect(mine[3]!.body).toEqual({ fundingSourceId: "f1", agentKind: "claude", model: null });
   });
 
   const allDone = ["company", "project", "runner", "credential", "git", "checks", "funding", "ticket"].map((id) => ({ id, label: id, done: true }));
@@ -423,6 +423,72 @@ describe("setup wizard refresh", () => {
   });
 });
 
+describe("the What pays for the CEO picker sets a fitting program and model (BOS-4794)", () => {
+  const sources = [
+    { id: "s-openai", name: "OpenAI key", kind: "api_payg", provider: "openai" },
+    { id: "s-ollama", name: "Ollama key", kind: "api_payg", provider: "ollama" },
+    { id: "s-synthetic", name: "Synthetic key", kind: "api_payg", provider: "synthetic" },
+    { id: "s-openrouter", name: "OpenRouter key", kind: "api_payg", provider: "openrouter" },
+    { id: "s-google", name: "Google AI", kind: "subscription", provider: "google" },
+    { id: "s-anthropic", name: "Claude Max", kind: "subscription", provider: "anthropic" },
+  ];
+  const ceoWith = (over: Record<string, unknown>) =>
+    ({
+      id: "a1",
+      companyId: "c1",
+      name: "CEO",
+      role: "ceo",
+      agentKind: "claude",
+      model: "claude-opus-4-5",
+      fundingSourceId: null,
+      paused: false,
+      starred: false,
+      duty: null,
+      ...over,
+    }) as Company["agents"][number];
+  function renderPicker(ceo: Company["agents"][number], writes: Array<Record<string, unknown>>) {
+    stubFetchByUrl({
+      "/api/setup-progress": { dismissed: false, step: 6, companyId: "c1" },
+      "/api/companies/c1/funding-sources": sources,
+      "/api/funding-sources": sources,
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [project],
+      "/api/agents/a1": (_url: string, init?: RequestInit) => {
+        if (init?.method === "PATCH") writes.push(JSON.parse(String(init.body)));
+        return { ok: true };
+      },
+    });
+    render(<Setup companies={[{ ...company, agents: [ceo] }]} go={() => {}} onChanged={() => {}} />);
+  }
+  it("switches from a Claude CEO to each non-Claude provider with a valid set, and back to Claude from Codex", async () => {
+    const expected: Record<string, { agentKind: string; model: string | null }> = {
+      "s-openai": { agentKind: "codex", model: null },
+      "s-ollama": { agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro" },
+      "s-synthetic": { agentKind: "opencode", model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" },
+      "s-openrouter": { agentKind: "claude", model: "claude-opus-4-5" },
+      "s-google": { agentKind: "antigravity", model: null },
+    };
+    for (const [sourceId, want] of Object.entries(expected)) {
+      const writes: Array<Record<string, unknown>> = [];
+      renderPicker(ceoWith({}), writes);
+      const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+      await waitFor(() => expect(select.options.length).toBe(sources.length + 1));
+      fireEvent.change(select, { target: { value: sourceId } });
+      await waitFor(() => expect(writes).toHaveLength(1));
+      expect(writes[0]).toEqual({ fundingSourceId: sourceId, ...want });
+      cleanup();
+    }
+    // Back to Claude from a Codex CEO on an OpenAI account: the program changes to Claude Code and the old model is cleared.
+    const writes: Array<Record<string, unknown>> = [];
+    renderPicker(ceoWith({ agentKind: "codex", model: "gpt-5", fundingSourceId: "s-openai" }), writes);
+    const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(select.options.length).toBe(sources.length + 1));
+    fireEvent.change(select, { target: { value: "s-anthropic" } });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toEqual({ fundingSourceId: "s-anthropic", agentKind: "claude", model: null });
+  });
+});
+
 describe("the Finish setting up card and the first merge", () => {
   const ids = ["company", "project", "runner", "credential", "git", "checks", "funding", "ticket"];
   const show = (merged: boolean) => {
@@ -531,7 +597,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     expect(mine[0]!.body).toMatchObject({ kind: "anthropic_api_key" });
     expect(mine[1]!.body).toMatchObject({ envName: "ANTHROPIC_API_KEY", companyId: "c1" });
     expect(mine[2]!.body).toMatchObject({ kind: "api_payg", provider: "anthropic", secretId: "s9" });
-    expect(mine[3]!.body).toEqual({ fundingSourceId: "f9", agentKind: "claude", model: "claude-sonnet-4-5" });
+    expect(mine[3]!.body).toEqual({ fundingSourceId: "f9", agentKind: "claude", model: null });
   });
 
   it("a key that doesn't start the way the provider's keys do says what to copy, tied to the field, and saves nothing", async () => {
@@ -649,7 +715,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     // A subscription source for Google with no value pasted, then the CEO set to Antigravity and Gemini.
     expect(mine.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/funding-sources", "PATCH /api/agents/a1"]);
     expect(mine[0]!.body).toMatchObject({ kind: "subscription", provider: "google" });
-    expect(mine[1]!.body).toEqual({ fundingSourceId: "f9", agentKind: "antigravity", model: "gemini-3-pro" });
+    expect(mine[1]!.body).toEqual({ fundingSourceId: "f9", agentKind: "antigravity", model: null });
   });
 
   it("pressing a plan row's one click reuses the subscription source the company already holds", async () => {
@@ -661,7 +727,7 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
     await screen.findByText(/Google AI plan now pays for the CEO/);
     expect(writes.filter((c) => c.method === "POST" && c.url === "/api/funding-sources")).toEqual([]);
     const patch = writes.filter((c) => c.method === "PATCH" && c.url === "/api/agents/a1").at(-1)!;
-    expect(patch.body).toEqual({ fundingSourceId: "f9", agentKind: "antigravity", model: "gemini-3-pro" });
+    expect(patch.body).toEqual({ fundingSourceId: "f9", agentKind: "antigravity", model: null });
   });
 
   it("step 7 says to go back to the connect step until something there is saved, above the form", async () => {
