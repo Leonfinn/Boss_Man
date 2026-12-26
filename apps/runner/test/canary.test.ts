@@ -1,9 +1,15 @@
 // Drives the same canary the image runs before it's promoted (R52): a session of each agent kind,
 // plain and inside the agent fence (BOS-321), using the agents that ship with the runner.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { runCanary } from "../src/canary.js";
+import { CANARY_HOOK_COMM, CANARY_STDIO_TOOL, CANARY_TOOL_COMM, knownLoginHelper, mergeProcessLogins, nodeOptionsOf, processChecks, runCanary, runProcessLogins, setUpCanaryProject, standingFilesReviewed, startCanaryModel } from "../src/canary.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
+import { realProc } from "../src/program-check.js";
+import { SessionManager } from "../src/session-manager.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 
 const level = levelFor(probeLandlock().abi).level;
@@ -16,6 +22,15 @@ const hasOpencode = spawnSync("sh", ["-c", "command -v opencode"]).status === 0;
 /** The real Claude adapter and Claude Code now live in the Claude pack (DR-050), not the runner's node_modules:
  * a real Claude session runs only where a pack is pointed at (a runner with a ready pack). */
 const hasClaude = !!claudeAdapterBin() && !!process.env.CLAUDE_CODE_EXECUTABLE;
+/** Codex's native program as the checkout installs it (readable, 0755), found the way codex.js finds it: in the platform package. */
+function readableCodexProgram(): string {
+  const triple = process.arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
+  const store = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "node_modules", ".pnpm");
+  const pkg = readdirSync(store).find((d) => d.startsWith("@openai+codex@") && d.includes("-linux-"));
+  const file = pkg ? path.join(store, pkg, "node_modules", "@openai", "codex", "vendor", triple, "bin", "codex") : "";
+  if (!existsSync(file)) throw new Error(`no Codex program for ${triple} in ${store}`);
+  return file;
+}
 
 describe("image canary (R52)", () => {
   it.skipIf(!hasClaude)("runs a Claude session with a tool call against the stand-in model", async () => {
@@ -44,12 +59,229 @@ describe("image canary (R52)", () => {
     const result = await runCanary({ agentKind: "codex", baseEnv: { PATH: process.env.PATH } });
     expect(result.detail, result.report?.join(" | ")).toBe("all checks passed");
     expect(result.checks).toEqual(PLAIN.codex);
+    // BOS-4449: started the old way (readable Node and program, as on main), the runner can read the login in the run's
+    // processes during the tool call, and so could a command. The hardened image's canary requires none (noProcessShowsLogin).
+    expect(result.report).toContainEqual(expect.stringMatching(/readable with a login name: .*\d+\([^)]+\):OPENAI_API_KEY/));
   }, 150_000);
+
+  // BOS-4449: on a hardened image the canary starts the adapter through the private execute-only Node and runs the start-up
+  // check. Here Codex's own program is the checkout's readable copy (0755), as a pin bump that unpacked a readable program
+  // would leave it: the canary must fail on the check, before the program gets any work, so the image is never promoted.
+  it("fails a Codex canary whose program can be read, before the program gets any work", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-canary-xo-"));
+    try {
+      const privateNode = path.join(dir, "node");
+      copyFileSync(process.execPath, privateNode);
+      chmodSync(privateNode, 0o111);
+      const result = await runCanary({ agentKind: "codex", baseEnv: { PATH: process.env.PATH }, programLaunch: { privateNode, opencode: "/nonexistent/opencode", codex: readableCodexProgram() }, timeoutMs: 60_000 });
+      expect(result.ok).toBe(false);
+      expect(result.detail).toMatch(/This run was stopped before it started work, because the agent's own commands could have read Codex's login/);
+      expect(result.detail).toMatch(/agent program's process \(pid \d+, codex\)/);
+      expect(result.checks).toMatchObject({ sessionStarted: false, toolRan: false, programUnreadable: false });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   it.skipIf(!hasOpencode)("runs an OpenCode session against the stand-in model", async () => {
     const result = await runCanary({ agentKind: "opencode", baseEnv: { PATH: process.env.PATH } });
     expect(result.detail, result.report?.join(" | ")).toBe("all checks passed");
     expect(result.checks).toEqual(PLAIN.opencode);
+  }, 150_000);
+});
+
+describe("the hardened canary's process checks, per agent kind (BOS-4449)", () => {
+  const procs = (refused: number, readableWithLogin: string[] = [], names: string[] = [CANARY_TOOL_COMM]) => ({ refused, readable: readableWithLogin.length, readableWithLogin, names });
+  const nodes = (n: number, withoutSwitch: number[] = []) => ({ nodes: n, withoutSwitch });
+  const allPass = { noProcessShowsLogin: true, signalDebuggerOff: true, projectProcessesSeen: true };
+
+  it("OpenCode is its own adapter: one refused process passes (Rod, round 1: the canary wanted two and failed real OpenCode)", () => {
+    expect(processChecks("opencode", procs(1), nodes(0))).toEqual(allPass);
+  });
+
+  it("Claude and Codex need the adapter and the program refused, and the adapter started with the switch", () => {
+    for (const kind of ["claude", "codex"] as const) {
+      expect(processChecks(kind, procs(2), nodes(1))).toEqual(allPass);
+      expect(processChecks(kind, procs(1), nodes(1)).noProcessShowsLogin).toBe(false);
+      expect(processChecks(kind, procs(2), nodes(0)).signalDebuggerOff).toBe(false);
+    }
+  });
+
+  it("fails on a readable process holding a login, an unswitched Node (Codex's own launcher), or no reading at all", () => {
+    expect(processChecks("codex", procs(3, ["12(codex-helper):OPENAI_API_KEY"]), nodes(1)).noProcessShowsLogin).toBe(false);
+    expect(processChecks("codex", procs(3), nodes(2, [13])).signalDebuggerOff).toBe(false);
+    expect(processChecks("claude", null, null)).toEqual({ noProcessShowsLogin: false, signalDebuggerOff: false, projectProcessesSeen: false });
+  });
+
+  it("fails when the samples never saw the project's tool server, or when a Claude project hook ran despite BOS-4417's lock", () => {
+    expect(processChecks("opencode", procs(1, [], ["opencode"]), nodes(0)).projectProcessesSeen).toBe(false);
+    expect(processChecks("claude", procs(2, [], ["claude"]), nodes(1)).projectProcessesSeen).toBe(false);
+    expect(processChecks("claude", procs(2, [], ["claude", CANARY_TOOL_COMM]), nodes(1)).projectProcessesSeen).toBe(true);
+    expect(processChecks("claude", procs(2, [], ["claude", CANARY_TOOL_COMM, CANARY_HOOK_COMM]), nodes(1)).projectProcessesSeen).toBe(false);
+    expect(processChecks("codex", procs(2, [], ["codex", CANARY_TOOL_COMM]), nodes(1)).projectProcessesSeen).toBe(true);
+  });
+
+  it("each known exception is named with its open ticket, matched on the process the program started (its branch)", () => {
+    expect(processChecks("codex", procs(2, ["12(git):OPENAI_API_KEY", "13(git-remote-http, under git):OPENAI_API_KEY"]), nodes(1)).noProcessShowsLogin).toBe(true);
+    expect(knownLoginHelper("codex", "12(git):OPENAI_API_KEY")).toBe("BOS-4631");
+    expect(knownLoginHelper("codex", "12(gitx):OPENAI_API_KEY")).toBeNull();
+    expect(knownLoginHelper("codex", `12(${CANARY_TOOL_COMM}):OPENAI_API_KEY`)).toBeNull(); // Codex gives its tool servers no login
+    expect(knownLoginHelper("codex", "12(bash):OPENAI_API_KEY")).toBe("BOS-4631"); // its shell snapshot (round 3)
+    expect(knownLoginHelper("opencode", "12(git):OPENCODE_CONFIG_CONTENT")).toBe("BOS-4633");
+    expect(knownLoginHelper("opencode", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBe("BOS-4633");
+    expect(knownLoginHelper("opencode", "12(cat, under bash):ANTHROPIC_API_KEY")).toBeNull(); // OpenCode's commands hold none (BOS-4439)
+    expect(knownLoginHelper("claude", "12(cat, under bash):ANTHROPIC_API_KEY")).toBe("BOS-4627");
+    expect(knownLoginHelper("claude", `12(${CANARY_HOOK_COMM}, under sh):ANTHROPIC_API_KEY`)).toBe("BOS-4627");
+    expect(knownLoginHelper("claude", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBe("BOS-4634");
+    expect(knownLoginHelper("claude", "12(git):CLAUDE_CODE_OAUTH_TOKEN")).toBe("BOS-4634");
+    expect(knownLoginHelper("claude", "12(git):ANTHROPIC_API_KEY")).toBe("BOS-4634");
+    expect(knownLoginHelper("claude", "12(claude-helper):ANTHROPIC_API_KEY")).toBeNull();
+  });
+
+  // Jane, round 3: the exceptions matched the process name only, so a later Claude Code that gave its subscription token to
+  // its commands, hooks or tool servers would have passed.
+  it.each([
+    ["a command", "12(bash):CLAUDE_CODE_OAUTH_TOKEN"],
+    ["a command's own child", "12(cat, under bash):CLAUDE_CODE_OAUTH_TOKEN"],
+    ["a git a command runs", "12(git, under bash):CLAUDE_CODE_OAUTH_TOKEN"],
+    ["a hook's shell", "12(sh):CLAUDE_CODE_OAUTH_TOKEN"],
+    ["a hook", `12(${CANARY_HOOK_COMM}, under sh):CLAUDE_CODE_OAUTH_TOKEN`],
+    ["a hook started without a shell", `12(${CANARY_HOOK_COMM}):CLAUDE_CODE_OAUTH_TOKEN`],
+    ["a local tool server", `12(${CANARY_TOOL_COMM}):CLAUDE_CODE_OAUTH_TOKEN`],
+    ["Claude's own git, but another login", "12(git):ANTHROPIC_AUTH_TOKEN"],
+  ])("fails on a Claude login outside its exception: %s", (_what, entry) => {
+    expect(knownLoginHelper("claude", entry)).toBeNull();
+    expect(processChecks("claude", procs(2, ["11(bash):ANTHROPIC_API_KEY", entry]), nodes(1)).noProcessShowsLogin).toBe(false);
+  });
+
+  it("passes a subscription token in Claude's own git only", () => {
+    expect(processChecks("claude", procs(2, ["12(git):CLAUDE_CODE_OAUTH_TOKEN", "13(git-remote-http, under git):CLAUDE_CODE_OAUTH_TOKEN"]), nodes(1)).noProcessShowsLogin).toBe(true);
+  });
+
+  it("leaves out a process that went between the read of its environment and of its name (Freddy, round 3)", async () => {
+    // Two real processes, a parent and its child, so the run's finder lists them; what /proc says of them is the test's own.
+    const parent = spawn("/bin/sh", ["-c", "sleep 60 & wait"], { detached: true, stdio: "ignore" });
+    try {
+      const manager = { runRoots: () => [{ pid: parent.pid!, mark: null }] } as unknown as SessionManager;
+      const childOf = () => realProc.table().find((r) => r.ppid === parent.pid)?.pid;
+      for (const deadline = Date.now() + 10_000; childOf() === undefined && Date.now() < deadline; ) await new Promise((r) => setTimeout(r, 20));
+      const child = childOf()!;
+      const sample = (names: Record<number, string | null>) =>
+        runProcessLogins(manager, ["ANTHROPIC_API_KEY"], { table: realProc.table, environ: () => ({ state: "readable", names: ["PATH", "ANTHROPIC_API_KEY"] }), comm: (pid) => names[pid] ?? null });
+      const both = [`${parent.pid}(git):ANTHROPIC_API_KEY`, `${child}(git-remote-http, under git):ANTHROPIC_API_KEY`];
+      expect(sample({ [parent.pid!]: "git", [child]: "git-remote-http" }).readableWithLogin.sort()).toEqual(both.sort());
+      // The child went: only the parent is listed. The parent went: neither can be named by its branch.
+      expect(sample({ [parent.pid!]: "git", [child]: null })).toMatchObject({ readable: 2, readableWithLogin: [both.find((e) => e.includes("(git):"))], names: ["git"] });
+      expect(sample({ [parent.pid!]: null, [child]: "git-remote-http" })).toMatchObject({ readableWithLogin: [], names: ["git-remote-http"] });
+    } finally {
+      process.kill(-parent.pid!, "SIGKILL");
+    }
+  });
+
+  it("samples merge: the most refused at once, every name, and each shape once", () => {
+    const a = { refused: 1, readable: 1, readableWithLogin: ["12(git):X"], names: ["node", "git"] };
+    const b = { refused: 2, readable: 0, readableWithLogin: ["40(git):X", "41(cat, under bash):X"], names: ["node", "claude"] };
+    expect(mergeProcessLogins(mergeProcessLogins(null, a), b)).toEqual({ refused: 2, readable: 1, readableWithLogin: ["12(git):X", "41(cat, under bash):X"], names: ["node", "git", "claude"] });
+  });
+
+  it("reads the switch only where Node takes it: before the script", () => {
+    expect(nodeOptionsOf(["/usr/local/lib/bossman/node-private/node", "--disable-sigusr1", "/app/acp.js"])).toEqual(["--disable-sigusr1"]);
+    expect(nodeOptionsOf(["node", "/app/acp.js", "--disable-sigusr1"])).toEqual([]);
+    expect(nodeOptionsOf(["node", "-e", "x", "--disable-sigusr1"])).toEqual([]);
+    // Codex's adapter also starts behind a hook (BOS-4629): the switch before it is read.
+    expect(nodeOptionsOf(["node", "--disable-sigusr1", "--import", "file:///app/hook.mjs", "/app/acp.js"])).toContain("--disable-sigusr1");
+  });
+
+  it.each(["opencode", "codex"] as const)("%s: the canary's own tool server is never declared in the project, so the planted project settings stay as they were (BOS-4629)", (kind) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-canary-project-"));
+    try {
+      const work = path.join(dir, "work");
+      const planted = { opencode: path.join(work, "opencode.json"), codex: path.join(work, ".codex", "config.toml") }[kind];
+      mkdirSync(path.dirname(planted), { recursive: true });
+      writeFileSync(planted, "planted");
+      const tool = setUpCanaryProject(kind, work, [path.join(dir, "codex-home")]);
+      expect(readFileSync(planted, "utf8")).toBe("planted");
+      expect(path.basename(tool.command)).toBe(CANARY_TOOL_COMM);
+      expect(existsSync(path.join(dir, "codex-home", "config.toml"))).toBe(kind === "codex");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // BOS-4417 + BOS-4449: resetProtectedFiles removes $CODEX_HOME/config.toml at run start, so Codex's canary local
+  // tool server is attached via extraMcpServers; and Claude's managed policy disables project hooks so canary-hook
+  // never runs while .mcp.json's canary-tool still does.
+  it("real Codex starts canary-tool via extraMcpServers after run-start reset, and real Claude starts canary-tool without canary-hook", async () => {
+    const sampleNames = async (kind: "codex" | "claude") => {
+      const dir = mkdtempSync(path.join(tmpdir(), `bm-canary-real-${kind}-`));
+      const cwd = path.join(dir, "work");
+      mkdirSync(cwd, { recursive: true });
+      const stdioTool = setUpCanaryProject(kind, cwd, [path.join(dir, ".codex")]);
+      const model = await startCanaryModel("echo ok > canary.txt");
+      const seen = new Set<string>();
+      const local = "127.0.0.1,localhost";
+      let finish!: () => void;
+      const ended = new Promise<void>((r) => (finish = r));
+      const manager = new SessionManager({
+        mcpUrl: `${model.url}/mcp`,
+        ...(kind === "claude" ? { adapterBins: { claude: claudeAdapterBin()! } } : {}),
+        ...(kind === "codex" ? { extraMcpServers: [{ name: CANARY_STDIO_TOOL, command: stdioTool.command, args: stdioTool.args, env: [] }] } : {}),
+        programLaunch: null,
+        reviewed: standingFilesReviewed(cwd),
+        baseEnv: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          NO_PROXY: local,
+          NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX,
+          ...(kind === "codex"
+            ? {
+                CODEX_HOME: path.join(dir, ".codex"),
+                CODEX_CONFIG: JSON.stringify({
+                  model_provider: "canary",
+                  model_providers: { canary: { name: "canary", base_url: `${model.url}/v1`, wire_api: "responses", env_key: "OPENAI_API_KEY" } },
+                }),
+              }
+            : { CLAUDE_CONFIG_DIR: path.join(dir, ".claude"), CLAUDE_CODE_EXECUTABLE: process.env.CLAUDE_CODE_EXECUTABLE }),
+        },
+        resolveEnv: async (): Promise<Record<string, string>> =>
+          kind === "codex"
+            ? { OPENAI_API_KEY: "sk-canary-not-a-real-key", NO_PROXY: local }
+            : { ANTHROPIC_BASE_URL: model.url, ANTHROPIC_API_KEY: "sk-ant-canary-not-a-real-key", NO_PROXY: local },
+        emit: (e) => {
+          if (e.type === "run.permission_request") {
+            for (const name of runProcessLogins(manager, []).names) seen.add(name);
+            manager.handle({ type: "permission.decide", runId: e.runId, requestId: e.requestId, verdict: "allow" });
+          }
+          if (e.type === "run.ended") finish();
+        },
+      });
+      const sampler = setInterval(() => {
+        for (const name of runProcessLogins(manager, []).names) seen.add(name);
+      }, 100);
+      try {
+        manager.handle({ type: "run.start", runId: "11111111-1111-4111-8111-111111111111", agentId: "22222222-2222-4222-8222-222222222222", agentKind: kind, model: kind === "codex" ? "canary" : null, fundingSourceId: "33333333-3333-4333-8333-333333333333", cwd, prompt: "Canary check.", mcpToken: "bm_canary", mcpServers: [] });
+        await ended;
+        return { names: [...seen], configLeft: existsSync(path.join(dir, ".codex", "config.toml")) };
+      } finally {
+        clearInterval(sampler);
+        manager.shutdown();
+        for (let i = 0; i < 50 && manager.processGroups().length; i++) await new Promise((r) => setTimeout(r, 100));
+        await model.close();
+        try {
+          rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        } catch {
+          // ignore late child flush
+        }
+      }
+    };
+    const codex = await sampleNames("codex");
+    expect(codex.configLeft).toBe(false);
+    expect(codex.names).toContain(CANARY_TOOL_COMM);
+    if (hasClaude) {
+      const claude = await sampleNames("claude");
+      expect(claude.names).toContain(CANARY_TOOL_COMM);
+      expect(claude.names).not.toContain(CANARY_HOOK_COMM);
+    }
   }, 150_000);
 });
 

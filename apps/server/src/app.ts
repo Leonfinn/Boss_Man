@@ -60,7 +60,7 @@ import { addonsService, mergeHostAddons, unknownAddons } from "./services/addons
 import { probeColours } from "./services/bluegreen.js";
 import { createStallMonitor } from "./services/stall-monitor.js";
 import { isHandlerTimeout, ownerRouteTiming, timeoutReply } from "./services/owner-route-timing.js";
-import { dailyBackupService } from "./services/daily-backup.js";
+import { dailyBackupService, trueNasProject } from "./services/daily-backup.js";
 import { tokenExpiryService } from "./services/token-expiry.js";
 import { hostWarningService } from "./services/host-warnings.js";
 import { openTicketNaming } from "./services/owner-follow-up.js";
@@ -1619,6 +1619,7 @@ export async function buildApp(opts: AppOptions) {
     },
     composeCmd: () => hostFacts.value("compose.cmd"),
     imageInstall: () => process.env.BOSSMAN_IMAGE_INSTALL === "1",
+    appProject: () => trueNasProject(process.env),
     log: (m) => app.log.warn(m),
   });
   // BOS-2825: a git or Claude token whose own end date is a week away gets one owner card, raised by main.ts's leader timer.
@@ -3771,10 +3772,12 @@ export async function buildApp(opts: AppOptions) {
 
     owner.post("/api/decisions/:id/answer", { bodyLimit: 15 * 1024 * 1024 }, async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      const { answer, assigneeAgentId, note: givenNote, reasonLink, custom, picks, modelConfig, alwaysScope, alwaysTtl } = z
+      const { answer, assigneeAgentId, note: givenNote, reasonLink, custom, picks, modelConfig, alwaysScope, alwaysTtl, company } = z
         .object({
           answer: z.string().trim().min(1).max(OWNER_MESSAGE_MAX),
           assigneeAgentId: Uuid.optional(),
+          // BOS-3462: the lesson card's "Every project in this company" tick.
+          company: z.boolean().optional(),
           // BOS-2798: a note can carry pasted command output, which the raiser's wake gets whole; 2000 refused most logs.
           // What reads it for a short field (a lesson, a change reason) caps or checks it there.
           // BOS-2874: one over NOTE_KEEP_MAX is never refused; the whole text is attached and the note keeps its start and end.
@@ -3797,7 +3800,7 @@ export async function buildApp(opts: AppOptions) {
         note = shrinkNote(note, file.markdown) ?? note;
       }
       try {
-        const result = await decisionsSvc.answer(id, answer, { assigneeAgentId, note, reasonLink, custom, picks, modelConfig, alwaysScope, alwaysTtl, by: await ownerName(req) });
+        const result = await decisionsSvc.answer(id, answer, { assigneeAgentId, note, reasonLink, custom, picks, modelConfig, alwaysScope, alwaysTtl, company, by: await ownerName(req) });
         return result ?? reply.code(404).send({ error: "not_open" });
       } catch (err) {
         if (err instanceof AnswerError) return reply.code(422).send({ error: "invalid_answer", message: err.message });

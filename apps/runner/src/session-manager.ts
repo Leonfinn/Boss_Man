@@ -13,7 +13,7 @@ import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods,
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
 import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
-import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv, toolLoginNames } from "./command-env.js";
+import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
 import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
@@ -24,7 +24,9 @@ import { applyProtectedLaunchEnv, CLAUDE_MANAGED_SETTINGS, clearNonFolders, merg
 import { setAsideNote } from "./set-aside.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { clearOpencodeStoreSettings } from "./opencode-store.js";
-import { withoutCoreDumps } from "./no-core.js";
+import { oomRefusalReader, withoutCoreDumps } from "./no-core.js";
+import { adapterCommand, programLaunchFromEnv, programProcessNames, type ProgramLaunch } from "./program-launch.js";
+import { checkRunPrograms, type ProcSource } from "./program-check.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { addonList, checkAddons } from "./addons.js";
 import { AGY_SERVER_ENV_NAME, hideAgyToken, newAgyServerToken } from "./agy-server-check.js";
@@ -95,6 +97,18 @@ export type SessionManagerOptions = {
   atNextStep?: { waitMs?: number; pollMs?: number };
   /** Override adapter executables, e.g. in tests. */
   adapterBins?: Partial<Record<string, string>>;
+  /** BOS-4449 + BOS-4417: extra ACP tool servers attached by the in-process canary (never exposed over the wire). */
+  extraMcpServers?: McpServer[];
+  /**
+   * BOS-4449: how agent programs start on a hardened image (the private execute-only Node, OpenCode's fixed path). Unset: read
+   * from the image (BOSSMAN_HARDENED_PROGRAMS=1); null: start them as before (a dev checkout, a test with fake adapters).
+   */
+  programLaunch?: ProgramLaunch | null;
+  /**
+   * BOS-4449: the start-up check that the adapter and the program refuse a /proc environ read. Unset: on when programLaunch is;
+   * true or an object: on (a test may pass its own /proc and a shorter wait); false: off.
+   */
+  programCheck?: boolean | { proc?: ProcSource; waitMs?: number };
   /** Google's agy tool on this runner (BOS-3379): installs it, signs in, reads usage, and sets up Google runs. */
   antigravity?: Antigravity;
   /** Where active runs are recorded, so a restart can report them as interrupted (R42). */
@@ -1117,7 +1131,7 @@ export class SessionManager {
    * of the run (run-procs.ts), including commands in a session of their own. Keyed by the same group id as runGroups().
    */
   runRoots(): RunRoot[] {
-    return [...this.runs.values()].flatMap((r) => (r.child.pid ? [{ pid: r.child.pid, mark: r.mark, harnessDepth: harnessDepthOf(r.agentKind) }] : []));
+    return [...this.runs.values()].flatMap((r) => (r.child.pid ? [{ pid: r.child.pid, mark: r.mark, harnessDepth: harnessDepthOf(r.agentKind, this.programLaunch !== null) }] : []));
   }
 
   /**
@@ -1197,6 +1211,55 @@ export class SessionManager {
   }
   /** BOS-4032: the host refused an agent's oom_score_adj once already (logged then, not on every run). */
   private oomScoreRefused = false;
+  /** BOS-4449: a Google run with no fence failed the start-up check once already (agy is a readable download): said once. */
+  private agyCheckWarned = false;
+
+  /** BOS-4449: the hardened launch (see opts.programLaunch). */
+  private get programLaunch(): ProgramLaunch | null {
+    return this.opts.programLaunch === undefined ? programLaunchFromEnv() : this.opts.programLaunch;
+  }
+
+  /**
+   * BOS-4449: the start-up check (program-check.ts). `program`: false checks the adapter alone (as soon as it answers), true
+   * also the program it started. A failure ends the run with the plain message and returns false. Google's agy is a readable
+   * file the runner downloads, under a readable start gate, so this check can't pass for it. With a fence, its commands run in
+   * an inner one that refuses /proc reads of both (BOS-4549, checked by agy's own canary), so it isn't asked. With no fence
+   * they can be read, as BOS-4549 says: logged once, and the run goes on.
+   */
+  private async checkPrograms(cmd: StartCommand, child: ChildProcess, env: NodeJS.ProcessEnv, program: boolean, finish: (stopReason: string | null, error: string | null) => void): Promise<boolean> {
+    const setting = this.opts.programCheck;
+    if (setting === false || (setting === undefined && !this.programLaunch)) return true;
+    if (!child.pid || !this.runs.has(cmd.runId)) return true;
+    if (cmd.agentKind === "antigravity" && this.runs.get(cmd.runId)!.fenced) return true;
+    const tuning = typeof setting === "object" ? setting : {};
+    const r = await checkRunPrograms({
+      adapterPid: child.pid,
+      program: agentProgram(cmd.agentKind),
+      // The program is found by its process name, so a fork, a tool server or a slow git is never taken for it (round 1).
+      programNames: program ? programProcessNames(cmd.agentKind, env) : [],
+      secretNames: modelLoginNames(cmd.agentKind),
+      ...(tuning.proc ? { proc: tuning.proc } : {}),
+      ...(tuning.waitMs !== undefined ? { waitMs: tuning.waitMs } : {}),
+    });
+    // Stopped, or ended, while the check waited (Rod, round 2): the run is over, and nothing after the check may run.
+    if (!this.runs.has(cmd.runId)) return false;
+    if (r.ok) {
+      // Not the program: a project's local tool server, a hook or a helper holding a login name. Logged, names only; taking the
+      // login out of those processes is not this check's job (program-check.ts), so the run goes on.
+      if (r.readableWithLogin.length) this.opts.log?.(`run ${cmd.runId}: processes the agent program started can be read by its commands and hold a login name (${r.readableWithLogin.join("; ").slice(0, 300)})`);
+      return true;
+    }
+    if (cmd.agentKind === "antigravity") {
+      if (!this.agyCheckWarned) {
+        this.agyCheckWarned = true;
+        this.opts.log?.(`with the fence off, an agent's own commands can read the logins of a Google run's agy program (${r.reason}); its runs go on`);
+      }
+      return true;
+    }
+    this.opts.log?.(`run ${cmd.runId} stopped by the start-up check: ${r.reason}`);
+    finish(null, r.message);
+    return false;
+  }
 
   handle(command: RunnerCommand) {
     switch (command.type) {
@@ -1795,6 +1858,8 @@ export class SessionManager {
       skillsDir,
       real(onPath(bin)) && path.dirname(real(onPath(bin))!),
       real(base.CLAUDE_CODE_EXECUTABLE) && path.dirname(real(base.CLAUDE_CODE_EXECUTABLE)!),
+      // BOS-4449: Codex's native program, which its adapter starts directly on a hardened runner (under /usr in the image).
+      real(env.CODEX_PATH) && path.dirname(real(env.CODEX_PATH)!),
       // The Claude pack (DR-050): the adapter and Claude Code live here, mounted read-only into the
       // container. Granted read-only, so an agent can't change the binary it runs (BOS-972).
       real(base.BOSSMAN_CLAUDE_PACK),
@@ -2029,11 +2094,15 @@ export class SessionManager {
         launchArgs = set.args;
         agyCommands = agy.commandsDir(cmd.runId);
         agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: [...set.readOnly, agyCommands] };
-      } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
-      // BOS-4629: the real Codex adapter starts behind the hook that stops it trusting the project folder.
-      if (cmd.agentKind === "codex" && !this.opts.adapterBins?.codex) {
-        launchArgs = ["--import", CODEX_HOOK, bin, ...launchArgs];
-        bin = process.execPath;
+      } else {
+        const given = this.opts.adapterBins?.[cmd.agentKind];
+        // BOS-4629: the real Codex adapter starts behind the hook that stops it trusting the project folder.
+        const nodeOptions = cmd.agentKind === "codex" && !given ? ["--import", CODEX_HOOK] : [];
+        // BOS-4449: on a hardened runner the adapter starts through the private execute-only Node, OpenCode from its fixed path,
+        // and Codex's adapter is pointed at Codex's native program (CODEX_PATH), set last so a granted secret can't change it.
+        const set = adapterCommand(cmd.agentKind, given ?? defaultBin(cmd.agentKind), launchArgs, this.programLaunch, nodeOptions);
+        ({ bin, args: launchArgs } = set);
+        if (set.env) Object.assign(env, set.env);
       }
     } catch (err) {
       dropSkills();
@@ -2209,30 +2278,27 @@ export class SessionManager {
     // run also carries a mark every program it starts inherits; the stop and the memory and CPU figures find the run by both.
     const mark = newRunMark();
     env[RUN_MARK_ENV] = mark;
-    const noCore = withoutCoreDumps(launch);
-    const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
     // BOS-4032: if the runner's own memory limit is reached anyway, the kernel should pick an agent, never the runner process that
     // keeps every other run going; its children inherit the score. Best effort only: the kernel allows it, but Docker's default
     // AppArmor profile (Debian, Ubuntu, Proxmox, TrueNAS hosts) refuses the write (infra review, 10 Dec 2026: EACCES on a live
     // runner). The guard that counts on every host is the per-agent memory ceiling (run-mem-guard.ts), set below the runner's limit.
-    if (child.pid) {
-      try {
-        writeFileSync(`/proc/${child.pid}/oom_score_adj`, "1000");
-      } catch (err) {
-        // ENOENT: no /proc (macOS) or the process has already gone. Anything else is the host refusing it: said once per runner.
-        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT" && (err as NodeJS.ErrnoException)?.code !== "ESRCH" && !this.oomScoreRefused) {
-          this.oomScoreRefused = true;
-          this.opts.log?.(`agent runs can't be given the first place for the kernel's out-of-memory stop on this host (${(err as NodeJS.ErrnoException)?.code ?? String(err)}); the per-agent memory ceiling still applies`);
-        }
-      }
-    }
+    // BOS-4449: the start wrapper writes it before the fence and the program start (no-core.ts), not the runner after the spawn.
+    const noCore = withoutCoreDumps(launch, { oomScoreAdj: 1000 });
+    const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
     let stderr = "";
     let gateText = "";
+    const readOomRefusal = oomRefusalReader();
     child.stderr?.on("data", (d) => {
-      stderr = hideAgyToken(stderr + String(d), env).slice(-4000);
+      const { rest, refused } = readOomRefusal(String(d));
+      // The host refused it: said once per runner.
+      if (refused && !this.oomScoreRefused) {
+        this.oomScoreRefused = true;
+        this.opts.log?.("agent runs can't be given the first place for the kernel's out-of-memory stop: this host refuses the write to /proc/self/oom_score_adj; the per-agent memory ceiling still applies");
+      }
+      stderr = hideAgyToken(stderr + rest, env).slice(-4000);
       if (!agyDir) return;
       // BOS-4549: what the start gate kept agy from starting, so an owner whose project has hooks or tool servers of its own can see why they don't run.
-      gateText += String(d);
+      gateText += rest;
       for (const name of gateSkips(gateText)) {
         emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: Google's agy tried to start ${name === "sh" ? "a hook" : `"${name}"`} by itself, which a hook or tool server in the project's files can ask for. Boss Man skipped it: it would run without a permission request, where this run's logins can be read.` });
       }
@@ -2493,7 +2559,7 @@ export class SessionManager {
       storeTokens = now;
       if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
-    const memRoot: RunRoot | undefined = child.pid ? { pid: child.pid, mark, harnessDepth: harnessDepthOf(cmd.agentKind) } : undefined;
+    const memRoot: RunRoot | undefined = child.pid ? { pid: child.pid, mark, harnessDepth: harnessDepthOf(cmd.agentKind, this.programLaunch !== null) } : undefined;
     // BOS-4036 & BOS-4089: the run's reason when the kernel killed its agent for memory (with the peak sizes), else null. Called
     // while the run is still listed as live, so the runner.oom_kill event checkOomKill may send names it too. Two ways to tell:
     // the started program itself got the SIGKILL after the count rose; or, for Claude Code and Codex, which run under an ACP
@@ -2573,6 +2639,9 @@ export class SessionManager {
       if (authIds.includes("api-key") && (env.CODEX_API_KEY || env.OPENAI_API_KEY)) {
         await this.setupStep(cmd.runId, "agent start", () => agent.request(methods.agent.authenticate, { methodId: "api-key" } as never));
       }
+      // BOS-4449: the adapter answered, so it is running (the wrapper and the fence helper have exec'd into it). Checked now,
+      // before the session opens and any tool server or start-up hook of the program runs; the program itself is checked below.
+      if (!(await this.checkPrograms(cmd, child, env, false, finish))) return;
       this.setupReport(cmd.runId, "tools check");
 
       const mcpServers: McpServer[] = [{ type: "http", name: "bossman", url: this.opts.mcpUrl, headers: [{ name: "Authorization", value: `Bearer ${cmd.mcpToken}` }] }];
@@ -2653,6 +2722,7 @@ export class SessionManager {
         const headers = token ? [{ name: m.headerName, value: m.headerValue.replaceAll("{secret}", () => token) }] : [];
         mcpServers.push({ type: m.transport, name: m.name, url: m.url, headers });
       }
+      if (cmd.agentKind !== "antigravity" && this.opts.extraMcpServers?.length) mcpServers.push(...this.opts.extraMcpServers);
       // Board tools only (owner chat): Claude's built-in tools are switched off through the
       // adapter's session options, so only the Boss Man MCP tools remain.
       // Claude: the servers go in a 0600 file in a folder of this run's own, not in session/new (BOS-553).
@@ -2706,6 +2776,11 @@ export class SessionManager {
       // Claude Code has read the file by now. Production runs are unfenced and share one user, so don't leave the token readable for the whole run (BOS-553 review).
       if (cmd.agentKind === "claude") dropMcp();
       state.sessionId = session.sessionId;
+      // BOS-4449: the program has started (Claude Code and Codex start theirs by session/new): checked before it gets any work.
+      // The session id is set first (the OpenCode prune leaves a live run's session alone), so a Stop now goes to cancel,
+      // not abort: until the prompt there is no turn to cancel, so a Stop ends the run (Rod, round 2: it was lost).
+      state.cancel = () => finish("cancelled", null);
+      if (!(await this.checkPrograms(cmd, child, env, true, finish))) return;
       if (session.resumed) {
         const earlier = this.sessionCosts.get(session.sessionId);
         if (earlier === undefined) costBaselineNeeded = true;
@@ -2719,6 +2794,7 @@ export class SessionManager {
         if (!session.resumed) storeTokens = NO_OPENCODE_TOKENS;
         else storeTokens = this.sessionTokens.get(session.sessionId) ?? (await readStore());
       }
+      if (!this.runs.has(cmd.runId)) return; // stopped (or ended) during the check or the read above: no prompt
       state.cancel = () => void agent.notify(methods.agent.session.cancel, { sessionId: session.sessionId });
       // Steering (BOS-1016): claude-agent-acp and codex-acp advertise it; OpenCode doesn't, so its messages wait for the turn to end.
       // promptRequired makes the adapter hand an idle session's message back to us instead of starting a detached turn,

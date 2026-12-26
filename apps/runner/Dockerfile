@@ -124,34 +124,65 @@ ARG OPENCODE_VERSION=1.19.3
 # runs checks, never an agent, so it needs neither, and the image then holds no Anthropic code (it can be published, DR-050).
 # The default (1) builds the runner exactly as before. The CLAUDE_CODE_EXECUTABLE path below then points at nothing, which is harmless: no agent run starts on a worker.
 ARG WITH_HARNESS=1
-USER node
-ENV HOME=/home/node \
-    NPM_CONFIG_PREFIX=/home/node/.npm-global \
-    PATH=/home/node/.npm-global/bin:$PATH
-RUN --mount=type=secret,id=extra_ca,uid=1000,required=false \
-    if [ -s /run/secrets/extra_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca npm_config_cafile=/run/secrets/extra_ca; fi \
- && if [ "$WITH_HARNESS" = 1 ]; then \
-      npm install -g --no-audit --no-fund "opencode-ai@${OPENCODE_VERSION}" \
-   && opencode --version; \
-    else ! command -v claude && ! command -v opencode; fi
-# Claude Code keeps its session transcripts here; it's a volume so a recovery run can reopen
-# an interrupted session after the container is recreated (R42). CLAUDE_CODE_EXECUTABLE is NOT
-# set here: the runner points it at the ready pack at start (DR-050).
-ENV CLAUDE_CONFIG_DIR=/home/node/.claude \
-    DISABLE_UPDATES=1 \
-    DISABLE_AUTOUPDATER=1 \
-    OPENCODE_DISABLE_AUTOUPDATE=1
-
-WORKDIR /home/node/app
-COPY --chown=node pnpm-workspace.yaml package.json pnpm-lock.yaml ./
-COPY --chown=node packages/shared/package.json packages/shared/
-COPY --chown=node apps/runner/package.json apps/runner/
+# Agent programs start from files no command can read (BOS-4449, DR-098 section 9.1). The kernel makes a process "not
+# dumpable" when its program file is unreadable to its user, and then no other process of that user (an agent's command)
+# can open its /proc/<pid>/environ or memory, where the model login sits. Everything below is root's, in folders that are
+# root's all the way up (/usr/local/lib/bossman), so no command can chmod, overwrite, rename or replace any of it (Jane,
+# finding A); the runner starts each program by its fixed path here, never by a name on PATH, and sets no mode at start.
+# Each mode is set in the same step that installs the file, so no file is stored twice in the image's layers (Dougal).
+# Only with WITH_HARNESS=1: a check worker runs no agent, so it gets no private Node (125 MB) and needs no OpenCode.
+#  - the private Node: a root-owned, execute-only copy of Node that starts the two Node adapters (claude-agent-acp in the
+#    Claude pack, codex-acp below), which hold the login in their environment too; /usr is read-only in the fence;
+#  - OpenCode: installed here as root, its program (opencode.exe, a link of the platform binary) made 0111.
+# Claude Code's program is made 0111 by the pack installer (claude-pack.ts), the only container that can write the pack.
+RUN --mount=type=secret,id=extra_ca,required=false \
+    set -eu; \
+    if [ -s /run/secrets/extra_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca npm_config_cafile=/run/secrets/extra_ca; fi; \
+    h=/usr/local/lib/bossman; \
+    install -d -o root -g root -m 0755 "$h"; \
+    if [ "$WITH_HARNESS" = 1 ]; then \
+      install -d -o root -g root -m 0755 "$h/node-private"; \
+      install -o root -g root -m 0111 /usr/local/bin/node "$h/node-private/node"; \
+      npm install -g --prefix "$h/opencode" --no-audit --no-fund "opencode-ai@${OPENCODE_VERSION}"; \
+      oc="$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe"; \
+      test -f "$oc" && ! test -L "$oc" || { echo "BOS-4449: OpenCode's program is not at $oc" >&2; exit 1; }; \
+      chown -R root:root "$h/opencode"; chmod -R go-w "$h/opencode"; chmod 0111 "$oc"; \
+      ln -s "$oc" /usr/local/bin/opencode; \
+      opencode --version; \
+      test "$(stat -c '%a %U' "$oc" "$h/node-private/node" | sort -u)" = "111 root" || { echo "BOS-4449: a hardened program is not 0111 root" >&2; exit 1; }; \
+    else ! command -v claude && ! command -v opencode && ! test -e "$h/node-private"; fi
+# The runner reads this to start the programs the hardened way and to run the start-up check (program-launch.ts).
+ENV BOSSMAN_HARDENED_PROGRAMS=${WITH_HARNESS}
+# The runner's own install, root-owned, under the same root-owned folder (BOS-4449): codex-acp, Codex's programs, the fence
+# helper and the command shell wrapper live here, so no command can rename a folder above them and put a fake in its place.
+# The runner reads it and writes nothing in it. Installed as root; Codex's native programs (vendor/<target>/bin: codex and
+# its helpers, and the rg it runs) are made 0111 in the same step, and the step fails if none match this architecture.
+# /usr/local/lib/bossman/codex is a root-owned link to Codex's native program: codex-acp starts it directly (CODEX_PATH), not
+# through Codex's own Node launcher, a second Node that SIGUSR1 would open a debugger in (Jane, BOS-4449 round 1).
+WORKDIR /usr/local/lib/bossman/app
+COPY pnpm-workspace.yaml package.json pnpm-lock.yaml ./
+COPY packages/shared/package.json packages/shared/
+COPY apps/runner/package.json apps/runner/
 # Hard links, not copies: pnpm's copy can fail with EAGAIN on ZFS-backed Docker (TrueNAS).
-RUN --mount=type=secret,id=extra_ca,uid=1000,required=false \
-    if [ -s /run/secrets/extra_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca npm_config_cafile=/run/secrets/extra_ca; fi \
- && pnpm install --frozen-lockfile --package-import-method=hardlink --prod --filter "@boss-man/runner..."
-COPY --chown=node packages/shared/src packages/shared/src
-COPY --chown=node apps/runner/src apps/runner/src
+RUN --mount=type=secret,id=extra_ca,required=false \
+    set -eu; \
+    if [ -s /run/secrets/extra_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca npm_config_cafile=/run/secrets/extra_ca; fi; \
+    pnpm install --frozen-lockfile --package-import-method=hardlink --prod --filter "@boss-man/runner..."; \
+    if [ "$WITH_HARNESS" = 1 ]; then \
+      case "$(dpkg --print-architecture)" in amd64) t=x86_64-unknown-linux-musl;; arm64) t=aarch64-unknown-linux-musl;; *) echo "unsupported architecture" >&2; exit 1;; esac; \
+      n=0; \
+      for f in node_modules/.pnpm/@openai+codex@*-linux-*/node_modules/@openai/codex/vendor/"$t"/bin/* node_modules/.pnpm/@openai+codex@*-linux-*/node_modules/@openai/codex/vendor/"$t"/codex-path/*; do \
+        if test -f "$f" && ! test -L "$f"; then chmod 0111 "$f"; n=$((n + 1)); fi; \
+      done; \
+      cx="$(find node_modules/.pnpm -path "*/@openai/codex/vendor/$t/bin/codex" -perm 0111)"; \
+      test -n "$cx" || { echo "BOS-4449: no Codex program for $t was made execute-only ($n files)" >&2; exit 1; }; \
+      test "$(printf '%s\n' "$cx" | wc -l)" = 1 || { echo "BOS-4449: more than one Codex program for $t: $cx" >&2; exit 1; }; \
+      ln -s "$PWD/$cx" /usr/local/lib/bossman/codex; \
+      echo "BOS-4449: $n Codex programs made execute-only for $t"; \
+    fi; \
+    test "$(find . -xdev ! -user root | head -1)" = "" || { echo "BOS-4449: the runner's install has files not owned by root" >&2; exit 1; }
+COPY packages/shared/src packages/shared/src
+COPY apps/runner/src apps/runner/src
 # The Claude pack (DR-050): the pinned package.json and its lockfile, the only input to the
 # first-start installer (src/claude-pack-main.ts). Root-owned and read-only to the runner user,
 # so no session can change what gets installed (npm ci checks each package's integrity hash).
@@ -172,12 +203,25 @@ ENV BOSSMAN_SCAN_SCRIPT=/usr/local/lib/bossman/scan-added-lines.mjs
 # The notice every published image carries (BOS-973).
 COPY NOTICE /NOTICE
 
+# From here on the runner's own user; everything above is root's.
+USER node
+ENV HOME=/home/node \
+    NPM_CONFIG_PREFIX=/home/node/.npm-global \
+    PATH=/home/node/.npm-global/bin:$PATH
+# Claude Code keeps its session transcripts here; it's a volume so a recovery run can reopen
+# an interrupted session after the container is recreated (R42). CLAUDE_CODE_EXECUTABLE is NOT
+# set here: the runner points it at the ready pack at start (DR-050).
+ENV CLAUDE_CONFIG_DIR=/home/node/.claude \
+    DISABLE_UPDATES=1 \
+    DISABLE_AUTOUPDATER=1 \
+    OPENCODE_DISABLE_AUTOUPDATE=1
+
 # Workspaces (one directory per ticket) and the event journal live on volumes, so a
 # restart replays unacknowledged events and keeps work in progress (R31).
 RUN mkdir -p /home/node/workspaces /home/node/runner-data /home/node/.claude /home/node/.local/share/opencode
 VOLUME ["/home/node/workspaces", "/home/node/runner-data", "/home/node/.claude", "/home/node/.local/share/opencode"]
 
-WORKDIR /home/node/app/apps/runner
+WORKDIR /usr/local/lib/bossman/app/apps/runner
 ARG BOSSMAN_IMAGE_VERSION=dev
 # The git commit the image is built from (BOS-764), so Boss Man can tell whether it already has a change.
 # Empty when built outside a git checkout; the runner then reports none.

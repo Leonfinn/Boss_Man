@@ -295,6 +295,12 @@ describe("approval lands in the background (B)", () => {
     expect(landingText({ outcome: "verify_failed", detail: { timedOut: true, ms: 660_000 } }, ctx)).toContain("the check timed out after 11 minutes. It's gone back to Engineer to fix");
     expect(landingText({ outcome: "conflicts", detail: { files: ["a.ts"] } }, ctx)).toBe("Approved, but not merged: the work conflicts with main in a.ts. It's gone back to Engineer to sort out.");
     expect(landingText({ outcome: "uncommitted", detail: { files: ["b.ts"] } }, ctx)).toContain("isn't saved to the branch yet (b.ts)");
+    const undo = landingText({ outcome: "uncommitted", detail: { files: ["app.txt", "bad.txt"], foreign: ["app.txt", "bad.txt"] } }, ctx);
+    expect(undo).toMatch(/staged undo/);
+    expect(undo).toMatch(/look before restoring/);
+    expect(undo).not.toMatch(/aren't this ticket's work/);
+    expect(undo.split("app.txt").length - 1).toBe(1);
+    expect(undo.split("bad.txt").length - 1).toBe(1);
   });
 
   // BOS-1220: a failed check always names what failed; never "exit code undefined".
@@ -937,6 +943,26 @@ describe("server-owned check queue (BOS-316)", () => {
     await c.db.delete(wakes);
     await approve(c);
     expect(await c.db.select().from(wakes)).toEqual([]);
+  });
+
+  it("says an older-index copy may hold a staged undo, names each file once, and doesn't call it other tickets' work (BOS-4619)", async () => {
+    const c = (ctx = await setup({ answers: { merge: { status: "uncommitted", files: ["app.txt", "bad.txt"], foreign: ["app.txt", "bad.txt"] } } }));
+    expect((await approve(c)).json()).toMatchObject({ outcome: "uncommitted" });
+    const sent = await c.db.select().from(wakes);
+    expect(sent.filter((w) => w.agentId === c.worker.id)).toEqual([]);
+    const ceo = sent.find((w) => w.agentId === c.ceo.id)!;
+    expect(ceo.reason).toBe("copy not clean");
+    expect(ceo.note).toMatch(/staged undo/);
+    expect(ceo.note).toMatch(/look before restoring/);
+    expect(ceo.note).not.toMatch(/aren't this ticket's work/);
+    const t = (await c.db.select().from(tickets).where(eq(tickets.id, c.ticket.id)))[0]!;
+    expect(t).toMatchObject({ systemState: "review", mergeCommit: null });
+    expect(t.pullRequestNote).toMatch(/staged undo/);
+    expect(t.pullRequestNote).toMatch(/look before restoring/);
+    expect(t.pullRequestNote).not.toMatch(/never touched/);
+    expect(t.pullRequestNote).not.toMatch(/aren't this ticket's work/);
+    expect(t.pullRequestNote!.split("app.txt").length - 1).toBe(1);
+    expect(t.pullRequestNote!.split("bad.txt").length - 1).toBe(1);
   });
 
   it("tells the agent to change approach when the same check failure comes back a third time (R50)", async () => {

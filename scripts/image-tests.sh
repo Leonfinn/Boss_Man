@@ -2,7 +2,7 @@
 # Container tests for the built images, run natively on each CPU architecture by CI's `images` job (BOS-971).
 # Needs Docker and the images boss-man-runner:ci and boss-man-netguard:current (build them first).
 #   scripts/image-tests.sh                 all tests
-#   scripts/image-tests.sh canary fence    only the named ones: canary, fence, netguard, no-anthropic, updater (needs boss-man-updater:ci)
+#   scripts/image-tests.sh canary fence    only the named ones: canary, hardened, fence, netguard, no-anthropic, updater (needs boss-man-updater:ci)
 # The no-Anthropic check is a normal one now that the Claude pack has landed (BOS-972). XFAIL_NO_ANTHROPIC=1
 # still marks it as expected to fail, for trying an old image.
 # Safe to run twice: it removes the containers and the network it makes, even when a test fails.
@@ -15,12 +15,14 @@ ARCH="$(docker version --format '{{.Server.Arch}}' 2>/dev/null || uname -m)"
 tag="bm-imgtest-$$"
 net="$tag-net"
 made=()
+vols=()
 
 say() { echo "image-tests[$ARCH]: $*"; }
 fail() { echo "image-tests[$ARCH]: FAIL: $*" >&2; exit 1; }
 cleanup() {
   local c
   for c in "${made[@]}"; do docker rm -f "$c" >/dev/null 2>&1 || true; done
+  for c in "${vols[@]}"; do docker volume rm "$c" >/dev/null 2>&1 || true; done
   docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -97,6 +99,7 @@ test_no_anthropic() {
   local hits
   hits="$(docker run --rm --entrypoint sh "$RUNNER_IMAGE" -c '
     find / -xdev \( -path /proc -o -path /sys \) -prune -o \
+      ! -path /etc/claude-code \
       \( -type d -path "*/node_modules/@anthropic-ai" -o -name claude -o -name "claude-code*" -o -name "claude-agent-sdk*" \) -print 2>/dev/null | head -20
     test -z "${CLAUDE_CODE_EXECUTABLE:-}" || echo "env CLAUDE_CODE_EXECUTABLE=$CLAUDE_CODE_EXECUTABLE"
   ')"
@@ -112,6 +115,105 @@ test_no_anthropic() {
     fail "no-anthropic passes now: the Claude pack has landed, so remove XFAIL_NO_ANTHROPIC from CI"
   fi
   say "no-anthropic ok"
+}
+
+# Agent programs start from files no command can read (BOS-4449, DR-098 section 9.1), for real on this architecture, as the
+# runner's user (uid 1000) with every capability dropped, as a live runner runs:
+#  1. the private Node, OpenCode's program and Codex's programs are root's, mode 0111: uid 1000 can't read, chmod, overwrite
+#     or replace them, and can't rename any folder above them (Jane, finding A: /usr/local/lib/bossman is root's all the way up);
+#  2. a program started from the private Node keeps its environment from another process of the same user, and from itself;
+#  3. the Claude pack is a read-only mount in the runner: chmod and overwrite of its claude program are refused (EROFS);
+#  4. the image says it is hardened (BOSSMAN_HARDENED_PROGRAMS=1), so the runner starts the programs this way and checks them.
+test_hardened() {
+  local out
+  out="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true --entrypoint bash "$RUNNER_IMAGE" -c '
+    set -u
+    h=/usr/local/lib/bossman
+    bad() { echo "BAD: $*"; }
+    test "$(id -u)" = 1000 || bad "not uid 1000"
+    test "${BOSSMAN_HARDENED_PROGRAMS:-}" = 1 || bad "BOSSMAN_HARDENED_PROGRAMS is not 1"
+    t=$(case "$(dpkg --print-architecture)" in amd64) echo x86_64-unknown-linux-musl;; arm64) echo aarch64-unknown-linux-musl;; esac)
+    files=("$h/node-private/node" "$h/opencode/lib/node_modules/opencode-ai/bin/opencode.exe")
+    for f in "$h"/app/node_modules/.pnpm/@openai+codex@*-linux-*/node_modules/@openai/codex/vendor/"$t"/bin/*; do files+=("$f"); done
+    test "${#files[@]}" -ge 4 || bad "expected the private Node, OpenCode and at least two Codex programs, found ${#files[@]}"
+    # The link codex-acp is pointed at (CODEX_PATH): root-owned, and it leads to one of the execute-only Codex programs above.
+    test "$(stat -c %U "$h/codex")" = root || bad "$h/codex is not root-owned"
+    case "$(readlink -f "$h/codex")" in "$h"/app/node_modules/.pnpm/*/vendor/"$t"/bin/codex) ;; *) bad "$h/codex does not lead to Codex'"'"'s program for $t" ;; esac
+    for f in "${files[@]}"; do
+      test "$(stat -c "%a %U %G" "$f")" = "111 root root" || bad "$f is $(stat -c "%a %U %G" "$f"), not 111 root root"
+      if cat "$f" > /dev/null 2>&1; then bad "$f can be read"; fi
+      if chmod 0755 "$f" 2> /dev/null; then bad "$f mode could be changed"; fi
+      if (: > "$f") 2> /dev/null; then bad "$f could be overwritten"; fi
+      if mv "$f" "$f.x" 2> /dev/null; then bad "$f could be renamed"; fi
+    done
+    d="$(dirname "${files[1]}")"
+    while [ "$d" != / ]; do
+      test "$(stat -c %U "$d")" = root || bad "$d is not root-owned"
+      if mv "$d" "$d.x" 2> /dev/null; then bad "$d could be renamed"; fi
+      d="$(dirname "$d")"
+    done
+    for d in "$h" "$h/app" "$h/app/node_modules" "$h/node-private" "$h/opencode"; do
+      if mv "$d" "$d.x" 2> /dev/null; then bad "$d could be renamed"; fi
+    done
+    test -z "$(find "$h" -xdev ! -user root -print -quit)" || bad "a file under $h is not root-owned"
+    test -z "$(find "$h" -xdev -writable -print -quit)" || bad "uid 1000 can write under $h"
+    # 2: a program from the private Node, holding a dummy login, read by another process of the same user and by itself.
+    FAKE_LOGIN=dummy "$h/node-private/node" -e "setTimeout(() => {}, 20000)" &
+    p=$!
+    # Wait until the forked shell has exec'"'"'d the program (its name becomes node), at most 10 s.
+    for _ in $(seq 100); do grep -qx node "/proc/$p/comm" 2> /dev/null && break; sleep 0.1; done
+    grep -qx node "/proc/$p/comm" || bad "the private Node program did not start"
+    if tr "\0" "\n" < "/proc/$p/environ" 2> /dev/null | grep -q FAKE_LOGIN; then bad "the private Node program'\''s environment can be read"; fi
+    if (exec < "/proc/$p/mem") 2> /dev/null; then bad "the private Node program'\''s memory can be opened"; fi
+    kill "$p"
+    self="$("$h/node-private/node" -e "try { require(\"fs\").readFileSync(\"/proc/self/environ\"); console.log(\"read\") } catch (e) { console.log(e.code) }")"
+    test "$self" = EACCES || bad "the private Node program could read its own environment ($self)"
+    # 3: the private Node as the runner starts an adapter (--disable-sigusr1) opens no debugger on SIGUSR1 (the signal then
+    # ends it, which is fine: no login leaves it). Node opens a debugger within milliseconds; the watch is 3 s. The control,
+    # without the switch, must open one, so a probe that sees nothing proves something. Each Node is signalled only once it
+    # has written its ready file: earlier, SIGUSR1 ends any Node. The canary checks the real adapters were started with the
+    # switch (canary.ts runNodesWithSwitch). A debugger is seen by Node'\''s own "Debugger listening" line on its error output,
+    # with --inspect-port=0 (any free port), as program-check.test.ts does: round 2 matched a port number and had it wrong.
+    signal_opens() {
+      local ready err p
+      ready="$(mktemp)" && rm -f "$ready"
+      err="$(mktemp)"
+      "$h/node-private/node" --inspect-port=0 "$@" -e "require(\"fs\").writeFileSync(process.argv[1], \"\"); setTimeout(() => {}, 20000)" "$ready" 2> "$err" &
+      p=$!
+      for _ in $(seq 100); do test -e "$ready" && break; sleep 0.1; done
+      test -e "$ready" || bad "the private Node did not start"
+      kill -USR1 "$p"
+      for _ in $(seq 30); do
+        if grep -q "Debugger listening" "$err"; then
+          kill "$p" 2> /dev/null; wait "$p" 2> /dev/null; rm -f "$ready" "$err"; return 0
+        fi
+        sleep 0.1
+      done
+      kill "$p" 2> /dev/null; wait "$p" 2> /dev/null; rm -f "$ready" "$err"; return 1
+    }
+    signal_opens || bad "no debugger seen in the private Node without --disable-sigusr1 (the control), so the probe proves nothing"
+    if signal_opens --disable-sigusr1; then bad "SIGUSR1 opened a debugger in the private Node started with --disable-sigusr1"; fi
+    echo checked "${#files[@]}" files
+  ' 2>&1)" || fail "hardened check did not run: $out"
+  [[ "$out" != *BAD:* ]] || fail "agent programs are not out of reach:"$'\n'"$out"
+  local first="$out"
+  # 4: the pack volume, filled once (as the installer would), then mounted read-only as the runner mounts it.
+  local vol="$tag-pack"
+  docker volume create "$vol" >/dev/null
+  vols+=("$vol")
+  out="$(docker run --rm --network none --entrypoint sh -v "$vol:/opt/bossman-claude" "$RUNNER_IMAGE" -c 'printf x > /opt/bossman-claude/claude.exe && chmod 0111 /opt/bossman-claude/claude.exe && echo filled' 2>&1)" || { docker volume rm "$vol" >/dev/null; fail "couldn't fill the test pack volume: $out"; }
+  out="$(docker run --rm --network none --cap-drop ALL --entrypoint sh -v "$vol:/opt/bossman-claude:ro" "$RUNNER_IMAGE" -c '
+    f=/opt/bossman-claude/claude.exe
+    chmod 0755 "$f" 2>&1 | grep -q "Read-only file system" && echo chmod-erofs
+    (: > "$f") 2>&1 | grep -q "Read-only file system" && echo write-erofs
+    test "$(stat -c %a "$f")" = 111 && echo still-111' 2>&1)" || true # judged below, with the output in the FAIL line
+  docker volume rm "$vol" >/dev/null
+  [[ "$out" == *chmod-erofs*write-erofs*still-111* ]] || fail "the read-only pack mount allowed a change: $out"
+  say "hardened ok ($(grep -o 'checked [0-9]* files' <<<"$first" || true); pack mount read-only: chmod and write refused with EROFS)"
+  # The image's size and its largest layers, for the size before and after (Dougal): one file stored once, no duplicate layer.
+  say "image size: $(docker image inspect --format '{{.Size}}' "$RUNNER_IMAGE") bytes; largest layers:"
+  # sed reads to the end: a `head -8` here closes the pipe on sort, which under pipefail ends the script at random (141).
+  docker history --no-trunc --format '{{.Size}}	{{.CreatedBy}}' "$RUNNER_IMAGE" | cut -c1-160 | sort -h -r | sed -n '1,8s/^/    /p'
 }
 
 # The updater image (BOS-1225, design section 10), for real on this architecture:
@@ -157,12 +259,15 @@ tests=("$@")
 ((${#tests[@]})) || tests=(canary fence netguard no-anthropic)
 for t in "${tests[@]}"; do
   case "$t" in
-    canary) test_canary ;;
+    # BOS-4449: the hardened check runs with the canary too, so CI's existing `canary` step (main's workflow, which a
+    # branch's pre-review GitHub run uses) proves it before sign-off; `hardened` alone runs just it.
+    canary) test_canary; test_hardened ;;
+    hardened) test_hardened ;;
     fence) test_fence ;;
     netguard) test_netguard ;;
     no-anthropic) test_no_anthropic ;;
     updater) test_updater ;;
-    *) fail "unknown test $t (canary, fence, netguard, no-anthropic, updater)" ;;
+    *) fail "unknown test $t (canary, hardened, fence, netguard, no-anthropic, updater)" ;;
   esac
 done
 say "all requested tests passed"
