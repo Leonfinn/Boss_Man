@@ -7,7 +7,7 @@
 // ```sh host="nas01" as="login". That line is not part of what the owner pastes; the web app reads it and shows
 // "On nas01, as the logged-in account." above the command. A block with neither is refused (R6).
 
-import { HOST_NAME, OWNER_CONTROLS, READBACK_MARKER, parseStep, recurringDutyHits, strayFence,type OwnerScreen, type StepPiece, type Where } from "@boss-man/shared";
+import { HOST_NAME, OWNER_CONTROLS, OWNER_FIELDS, OWNER_SECTIONS, READBACK_MARKER, parseStep, recurringDutyHits, strayFence,type OwnerScreen, type StepPiece, type Where } from "@boss-man/shared";
 import { ADDONS, type Addon, type AddonFacts, type AddonState } from "./addons.js";
 import { type ComposeFacts, type ComposeStep, composeFindings } from "./compose-steps.js";
 import { BRANCH_MARKER, formStepFindings } from "./owner-form-steps.js";
@@ -751,7 +751,7 @@ function namesOutsideUiElement(prose: string, site: string | null, options: read
 }
 
 /** The step sends the owner to a named site: "On GitHub, …", "… then in your Cloudflare account". Not a vendor's name
- * inside a control ("Wait for GitHub CI before merging"). */
+ * inside a control ("GitHub CI"). */
 const VENDOR_AS_PLACE = new RegExp(String.raw`(?:^|[.;:!?,(\n]\s*|\b(?:then|and)\s+)(?:on|in|at|open|visit|go\s+to|from)\s+(?![^.,;:\n"“→>]*\bboss man\b)[^.,;:\n"“→>]*(?:${OUTSIDE_VENDORS.source})`, "i");
 
 /**
@@ -781,13 +781,28 @@ const VENDOR_OWNS_PATH: readonly RegExp[] = (() => {
   ].map((s) => new RegExp(s, "i"));
 })();
 
+/** The project settings, by either way in: "Projects → Edit settings", "Projects → (the project) → Config". */
+const PROJECT_SETTINGS_PLACE = /\bProjects\b[\s\S]*\b(?:Edit settings|Config)\b/;
+/** The labels there that hold a vendor's name ("GitHub CI"), whole: "GitHub repo (owner/name)" cut short is GitHub's own repo. */
+const PROJECT_VENDOR_LABELS = [...OWNER_FIELDS.Projects, ...OWNER_FIELDS.Config, ...OWNER_SECTIONS["Projects → Edit settings"]]
+  .filter((l) => OUTSIDE_VENDORS.test(l))
+  .sort((a, b) => b.length - a.length);
+
+/** A step in a project's settings that names no outside site once those labels are taken out of it. */
+function onlyProjectLabelsNameVendor(prose: string, serverHost: string | null | undefined): boolean {
+  if (!PROJECT_SETTINGS_PLACE.test(prose)) return false;
+  return outsideSite(PROJECT_VENDOR_LABELS.reduce((text, label) => text.replaceAll(label, " "), prose), serverHost) === null;
+}
+
 /**
  * The outside site R19d judges a step on, or null. As `outsideSite`, but a vendor's name on a real Boss Man path is a
- * Boss Man control's own wording, not a place (Dougal, round 2): "Open Settings → Server and runner → Limits and checks
- * and tick "Wait for GitHub CI before merging"". "On GitHub, open Settings → …" stays GitHub's, however the step names it.
+ * Boss Man control's own wording or the thing being carried, not a place (Dougal, round 2): "Open Projects → Edit
+ * settings and set GitHub CI to Off", "Open Settings → Secrets and paste the GitHub token". "On GitHub, open
+ * Settings → …" stays GitHub's, however the step names it.
  */
 function quoteSite(prose: string, serverHost: string | null | undefined): string | null {
   const site = outsideSite(prose, serverHost);
+  if (site && onlyProjectLabelsNameVendor(prose, serverHost)) return null;
   if (!site || site.includes(".") || !hasWalkingSettingsPath(prose) || VENDOR_AS_PLACE.test(prose) || VENDOR_OWNS_PATH.some((re) => re.test(prose))) return site;
   return null;
 }

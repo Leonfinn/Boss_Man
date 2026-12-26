@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { OWNER_FIELDS, OWNER_SECTIONS } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, tickets } from "../src/db/schema.js";
@@ -281,7 +282,7 @@ describe("R19d round 2: names that start like a key, the owner's server, Boss Ma
   });
 
   it("takes a vendor's name on a real Boss Man path as Boss Man's own control", () => {
-    const tick = 'Open Settings → Server and runner → Checks and tick "Wait for GitHub CI before merging".';
+    const tick = 'Open Settings → Server and runner → Limits and checks and tick "Rebuild waiting merges when main moves", so GitHub merges sooner.';
     expect(r19d([tick])).toEqual([]);
     expect(r19d([TOKEN, tick, "Press Save."])).toEqual([]);
     expect(r19d([tick], { question: "Tick the GitHub box? Agents can't open the Settings page." })).toEqual([]);
@@ -349,8 +350,8 @@ describe("R19d round 3: a Settings path on the vendor's own site", () => {
   });
 
   it.each([
-    "Open Settings → Server and runner → Checks and tick Wait for GitHub CI before merging.",
-    "Open Settings → Server and runner → Checks → Wait for GitHub CI before merging.",
+    "Open Settings → Server and runner → Limits and checks and tick Rebuild waiting merges when main moves, so GitHub merges sooner.",
+    "Open Settings → Server and runner → Limits and checks → Rebuild waiting merges when main moves, so GitHub merges sooner.",
     "Open Settings → Secrets and paste the GitHub token into the Value field.",
     "Open Settings → Secrets and paste the token you made on GitHub.",
     "Open Settings → Secrets and paste the token made on GitHub.",
@@ -363,6 +364,39 @@ describe("R19d round 3: a Settings path on the vendor's own site", () => {
     "Open Settings → Secrets for the GitHub token and press Add.",
   ])("leaves a Boss Man step that mentions the vendor alone: %s", (step) => {
     expect(r19d([step])).toEqual([]);
+  });
+
+  // BOS-4370 moved the GitHub CI choice from Settings to each project's settings. The labels are read from the app's own
+  // list, so a control that moves or goes can't leave this test on an old name.
+  const projectLabels = [...new Set([...OWNER_FIELDS.Projects, ...OWNER_FIELDS.Config, ...OWNER_SECTIONS["Projects → Edit settings"]])].filter((l) => l.includes("GitHub"));
+
+  it("leaves a project's own settings with GitHub in their name alone", () => {
+    expect(projectLabels).toContain("GitHub CI");
+    for (const label of projectLabels) {
+      for (const step of [
+        `Open Projects → Edit settings → ${label}.`,
+        `Open Projects → Edit settings and set "${label}", then press Save.`,
+        `Open Projects → Development → Config and set ${label}, then press Save.`,
+        `Open Projects, press Edit settings next to the project and fill in the ${label} field.`,
+      ]) {
+        expect(r19d([step]), step).toEqual([]);
+        // It also ends a run of steps on the outside site.
+        const outside = 'Open https://github.com/example/site (opened 2026-12-22, shows "Archive repository") and press "Archive repository".';
+        expect(r19d([outside, step, "Press Save."]), step).toEqual([]);
+      }
+    }
+  });
+
+  it.each([
+    "On GitHub, open Projects → Edit settings and press Save.",
+    "Open Projects → Edit settings in your GitHub repo and press Save.",
+    "Open Projects → Edit settings and set GitHub CI to Off, then on GitHub click Archive repository.",
+    "Open Projects → Edit settings and set GitHub CI to Off, then open https://github.com/example/site and press Archive.",
+    "Open Projects → Edit settings and set GitHub CI to Off, then press Purge in Cloudflare.",
+    "Open the Actions tab and press Re-run under GitHub CI.",
+    "Open Projects → Roadmap and press Re-run under GitHub CI.",
+  ])("still refuses a step on the vendor's site that borrows a project setting's words: %s", (step) => {
+    expect(r19d([step]).map((f) => f.step)).toEqual([1]);
   });
 
   it("refuses the reported GitHub step on a whole card, and passes it once it quotes dated words", () => {
