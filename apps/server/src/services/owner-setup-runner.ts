@@ -3,7 +3,7 @@
 // update once the live runner image contains the merge of every ticket on the card; on a card with other needed
 // steps too, take the runner step off the owner's list and show it as already done. A step copied from another
 // ticket's bigger step set that none of the card's own tickets asks for is dropped first.
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, notInArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { decisions, tickets } from "../db/schema.js";
 import { closeCardBySystem } from "./card-validity.js";
@@ -12,6 +12,7 @@ import { commitIsLive } from "./go-live-wait.js";
 import type { NotifyInput } from "./notifications.js";
 import { plainSetupStep } from "@boss-man/shared";
 import { isRunnerOnlyStep, runnerImageCommit, splitSteps, stepKey } from "./runner-image.js";
+import type { CardLint, LintFinding } from "./steps.js";
 
 type SetupCtx = {
   type?: string;
@@ -20,12 +21,54 @@ type SetupCtx = {
   steps?: unknown;
   doneSteps?: { step: string; note: string; at: string }[];
   readbacks?: { step: number; fact: string }[];
+  stepSources?: unknown[];
+  lint?: CardLint;
+  advice?: { state?: string };
 };
 
 const numbered = (steps: string[]) => steps.map((s, i) => `${i + 1}. ${s}`).join("\n");
 const plainKey = (step: string) => stepKey(plainSetupStep(step));
-/** A ticket step we can compare with the card's shown step: no host/company token or [when]/[reread] marker to fill or drop. */
-const comparableStep = (step: string) => !step.includes("{{") && !/\[(?:when|reread)\b/i.test(step);
+
+function remapLint(lint: CardLint, kept: Map<number, number>): CardLint {
+  const findings = (list: LintFinding[]) =>
+    list.flatMap((f) => {
+      const next = kept.get(f.step - 1);
+      return next === undefined ? [] : [{ ...f, step: next + 1 }];
+    });
+  return {
+    ...lint,
+    warn: findings(lint.warn ?? []),
+    ...(lint.override
+      ? {
+          override: {
+            ...lint.override,
+            findings: findings(lint.override.findings),
+            ...(lint.override.entries ? { entries: lint.override.entries.map((e) => ({ ...e, findings: findings(e.findings) })) } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * BOS-4666: an older grouping bug could copy a step from a bigger card's ticket onto this one. Never prune a
+ * card the CEO reworded, and only prune when every step the card's own tickets ask for is on the card (so a
+ * host-filled command or other wording drift keeps everything). A leftover step is dropped only when it is
+ * positively traced to another ticket in the company that isn't on this card; anything else stays for the owner.
+ */
+export function pruneUnaskedSteps(input: { ownSteps: string[][]; cardSteps: string[]; otherOwnerSetups: string[][]; clarified: boolean }): string[] {
+  const { ownSteps, cardSteps, otherOwnerSetups, clarified } = input;
+  const needed = new Set(ownSteps.flat().map(plainKey));
+  const shown = new Set(cardSteps.map(plainKey));
+  const ownNonRunner = ownSteps.flat().filter((s) => !isRunnerOnlyStep(s));
+  const canPrune = !clarified && ownSteps.every((list) => list.length > 0) && ownNonRunner.every((s) => shown.has(plainKey(s)));
+  if (!canPrune) return cardSteps;
+  const elsewhere = new Set(otherOwnerSetups.flat().map(plainKey));
+  return cardSteps.filter((s) => {
+    const key = plainKey(s);
+    return needed.has(key) || !elsewhere.has(key);
+  });
+}
 
 export async function syncRunnerSetupCards(
   db: Db,
@@ -64,13 +107,16 @@ export async function syncRunnerSetupCards(
     const runnerSteps = steps.filter(isRunnerOnlyStep);
     if (!runnerSteps.length) continue;
     const otherStepsAll = steps.filter((s) => !isRunnerOnlyStep(s));
-    // BOS-4666: an older grouping bug could copy a step from a bigger card's ticket onto this one. Drop any
-    // other step none of this card's own tickets asks for, but only when the ticket text matches the shown
-    // step exactly (no tokens or markers that change its wording).
     const ownedSteps = rows.map((r) => splitSteps(r.ownerSetup ?? ""));
-    const canPrune = ownedSteps.every((list) => list.length > 0 && list.every(comparableStep));
-    const needed = new Set(canPrune ? ownedSteps.flat().map(plainKey) : []);
-    const otherSteps = canPrune ? otherStepsAll.filter((s) => needed.has(plainKey(s))) : otherStepsAll;
+    const needed = new Set(ownedSteps.flat().map(plainKey));
+    const otherOwnerSetups = otherStepsAll.some((s) => !needed.has(plainKey(s))) && ctx.advice?.state !== "clarified"
+      ? (await db
+          .select({ ownerSetup: tickets.ownerSetup })
+          .from(tickets)
+          .where(and(eq(tickets.companyId, companyId), isNotNull(tickets.ownerSetup), notInArray(tickets.id, ticketIds))))
+          .map((r) => splitSteps(r.ownerSetup ?? ""))
+      : [];
+    const otherSteps = pruneUnaskedSteps({ ownSteps: ownedSteps, cardSteps: otherStepsAll, otherOwnerSetups, clarified: ctx.advice?.state === "clarified" });
     if (!otherSteps.length) {
       const note = `The runners already have this change: their image was built from ${short} (or a later merge), which includes every ticket on this card, so there is nothing left for you to press.`;
       const closed = await closeCardBySystem(db, card, note, { ...(deps.notify ? { notify: deps.notify } : {}), now: () => now });
@@ -101,9 +147,25 @@ export async function syncRunnerSetupCards(
           return next === undefined ? [] : [{ ...r, step: next + 1 }];
         })
       : undefined;
+    const stepSources = Array.isArray(ctx.stepSources)
+      ? steps.flatMap((_, i) => {
+          const next = kept.get(i);
+          return next === undefined ? [] : [ctx.stepSources![i] ?? null];
+        })
+      : undefined;
+    const lint = ctx.lint ? remapLint(ctx.lint, kept) : undefined;
     const updated = await db
       .update(decisions)
-      .set({ question, context: mergeContext({ steps: otherSteps, doneSteps, ...(ctx.readbacks ? { readbacks } : {}) }) })
+      .set({
+        question,
+        context: mergeContext({
+          steps: otherSteps,
+          doneSteps,
+          ...(ctx.readbacks ? { readbacks } : {}),
+          ...(ctx.stepSources ? { stepSources } : {}),
+          ...(ctx.lint ? { lint } : {}),
+        }),
+      })
       .where(and(eq(decisions.id, card.id), eq(decisions.status, "open")))
       .returning({ id: decisions.id });
     if (updated.length) {
