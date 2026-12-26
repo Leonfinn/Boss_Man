@@ -996,6 +996,12 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           fundingSourceId = pick?.id ?? null;
         }
       }
+      // BOS-4794: a new hire is never saved on an account its program can't run on, model or no model.
+      if (fundingSourceId) {
+        const [source] = await db.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
+        const pairProblem = source ? harnessProviderProblem(agentKind, source.provider) : null;
+        if (pairProblem) throw new AgentError(422, pairProblem);
+      }
       const [a] = await db
         .insert(agents)
         .values({
@@ -1068,18 +1074,23 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       }
       // One shared check, the same the CEO's tools use (BOS-3526): a save never stores a model or harness its
       // account can't serve, whichever path it takes (before this, the owner's save skipped validateModelConfig
-      // and let ollama-cloud/… sit on OpenRouter). Judged only when the model, harness or source changes, so a
-      // stale stored setup is never blocked from an unrelated edit.
+      // and let ollama-cloud/… sit on OpenRouter). The harness and account pair is checked even without a model, so a
+      // chosen account is never left on a program that can't use it (BOS-4794). Judged only when the model, harness
+      // or source changes, so a stale stored setup is never blocked from an unrelated edit.
       if (patch.model !== undefined || patch.agentKind !== undefined || patch.fundingSourceId !== undefined) {
         const harness = patch.agentKind ?? before.agentKind;
         const model = patch.model !== undefined ? patch.model : before.model;
         const sourceId = patch.fundingSourceId !== undefined ? patch.fundingSourceId : before.fundingSourceId;
-        if (model && sourceId) {
+        if (sourceId) {
           const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, sourceId));
           if (source) {
-            const owner = modelProvider(model);
-            const misfit = modelFitProblem(harness, source.provider, model) ?? (owner && owner !== source.provider ? `${providerLabel(source.provider)} can't run ${model}: it is ${providerLabel(owner)}'s model. Pick a ${providerLabel(owner)} source, or a model ${providerLabel(source.provider)} serves.` : null);
-            if (misfit) throw new AgentError(422, misfit);
+            const pairProblem = harnessProviderProblem(harness, source.provider);
+            if (pairProblem) throw new AgentError(422, pairProblem);
+            if (model) {
+              const owner = modelProvider(model);
+              const misfit = modelFitProblem(harness, source.provider, model) ?? (owner && owner !== source.provider ? `${providerLabel(source.provider)} can't run ${model}: it is ${providerLabel(owner)}'s model. Pick a ${providerLabel(owner)} source, or a model ${providerLabel(source.provider)} serves.` : null);
+              if (misfit) throw new AgentError(422, misfit);
+            }
           }
         }
       }

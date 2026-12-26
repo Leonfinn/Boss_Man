@@ -42,7 +42,7 @@ afterAll(async () => {
 
 const scratch = process.env.BOSSMAN_SCRATCH;
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
-  <StartBlockBar block={{ items: [{ id: "claude", label: "a Claude account" }, { id: "funding", label: "what pays for the CEO" }, { id: "runner", label: "a connected runner" }], noFunding: [] }} />,
+  <StartBlockBar block={{ items: [{ id: "claude", label: "an account to run on" }, { id: "funding", label: "what pays for the CEO" }, { id: "runner", label: "a connected runner" }], noFunding: [] }} />,
 )}</main></body></html>`;
 
 const read = () => {
@@ -75,7 +75,7 @@ describe.skipIf(!browser)("the start-block bar in a real browser (BOS-2814)", ()
         await page.setContent(html, { waitUntil: "load" });
         const got = await page.evaluate(read);
         expect(got.text).toContain("Your agents can't start yet.");
-        expect(got.text).toContain("a Claude account and what pays for the CEO and 1 more");
+        expect(got.text).toContain("an account to run on and what pays for the CEO and 1 more");
         expect(got.text).toContain("Finish setting up");
         expect(got.background).not.toBe("rgba(0, 0, 0, 0)");
         expect(got.buttonVisible).toBe(true);

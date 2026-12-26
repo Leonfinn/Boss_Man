@@ -167,7 +167,7 @@ describe("unpriced runs on a funding card", () => {
     const appCo = await company("App Co");
     const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
     const agent = (await post(`/api/companies/${appCo}/agents`, { name: "Freddy" })).json();
-    await t.app.inject({ method: "PATCH", url: `/api/agents/${agent.id}`, headers: { cookie }, payload: { fundingSourceId: ollama.id } });
+    await t.app.inject({ method: "PATCH", url: `/api/agents/${agent.id}`, headers: { cookie }, payload: { agentKind: "opencode", model: "ollama/kimi-k3.1-pro", fundingSourceId: ollama.id } });
     // Two runs on a model no one prices, and one the table prices for Ollama. The priced run has no "no list price" end
     // check, so only the unpriced two are counted.
     for (const [model, tokens, costCheck] of [
@@ -658,10 +658,12 @@ describe("editing and deleting funding sources", () => {
   });
 
   it("deletes a source with no history and unlinks its agents", async () => {
-    const s = await source();
+    // Make the company before the account, then give the Claude agent a Claude account: BOS-4794 refuses a mismatched pair.
     const co = await company("Co");
+    const s = await source("Claude", "anthropic");
     const agent = (await post(`/api/companies/${co}/agents`, { name: "Engineer" })).json();
-    await t.app.inject({ method: "PATCH", url: `/api/agents/${agent.id}`, headers: { cookie }, payload: { fundingSourceId: s.id } });
+    const linked = await t.app.inject({ method: "PATCH", url: `/api/agents/${agent.id}`, headers: { cookie }, payload: { fundingSourceId: s.id } });
+    expect(linked.statusCode).toBe(200);
     const res = await send("DELETE", `/api/funding-sources/${s.id}`);
     expect(res.json()).toEqual({ agentsUnlinked: 1 });
     expect((await get("/api/funding-sources")).json()).toEqual([]);

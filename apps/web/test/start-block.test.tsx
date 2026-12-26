@@ -12,7 +12,7 @@ import { Decisions } from "../src/pages/Decisions";
 
 afterEach(cleanup);
 
-const item = (id: "claude" | "funding" | "runner") => ({ id, label: { claude: "a Claude account", funding: "what pays for the CEO", runner: "a connected runner" }[id] });
+const item = (id: "claude" | "funding" | "runner") => ({ id, label: { claude: "an account to run on", funding: "what pays for the CEO", runner: "a connected runner" }[id] });
 const block = (...ids: Array<"claude" | "funding" | "runner">): StartBlock => ({ items: ids.map(item), noFunding: [] });
 
 describe("the red bar", () => {
@@ -20,7 +20,7 @@ describe("the red bar", () => {
     render(<StartBlockBar block={block("claude", "funding", "runner")} />);
     const bar = screen.getByTestId("start-block-bar");
     expect(bar.textContent).toContain("Your agents can't start yet.");
-    expect(bar.textContent).toContain("a Claude account and what pays for the CEO and 1 more");
+    expect(bar.textContent).toContain("an account to run on and what pays for the CEO and 1 more");
     expect(screen.getByRole("link", { name: "Finish setting up" }).getAttribute("href")).toBe("#/setup");
     expect(screen.queryByRole("button")).toBeNull();
   });
@@ -33,15 +33,15 @@ describe("the red bar", () => {
   });
 
   it("joins two items with 'and' only", () => {
-    expect(missingText([item("claude"), item("runner")])).toBe("a Claude account and a connected runner");
+    expect(missingText([item("claude"), item("runner")])).toBe("an account to run on and a connected runner");
   });
 });
 
 describe("a task's 'Not started' reason", () => {
   it("is the missing account for the CEO, then the runner, each with its own fix link", () => {
-    expect(notStartedReason(block("claude"), "ceo1", "the CEO", "c1")).toEqual({ text: "Not started: the CEO has no Claude account to run on yet.", link: "#/setup", linkText: "Connect one" });
+    expect(notStartedReason(block("claude"), "ceo1", "the CEO", "c1")).toEqual({ text: "Not started: the CEO has no working account to run on yet.", link: "#/setup", linkText: "Connect one" });
     expect(notStartedReason(block("runner"), "ceo1", "the CEO", "c1")).toEqual({ text: "Not started: the runner isn't connected.", link: "#/settings/c1/runner", linkText: "Start it" });
-    // An agent that nothing pays for can't run even when the company has a Claude account.
+    // An agent that nothing pays for can't run even when the company has a working account.
     expect(notStartedReason({ items: [], noFunding: ["w1"] }, "w1", "Fern", "c1")?.linkText).toBe("Connect one");
   });
 

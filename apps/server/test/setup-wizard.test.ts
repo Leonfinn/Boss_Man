@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
+import { CONNECT_OPTIONS, harnessProviders, modelFitProblem, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
@@ -156,6 +157,76 @@ describe("the setup wizard (R56)", () => {
     expect((await item("ticket")).done).toBe(true);
   });
 
+  it("BOS-4794: every pickable connect row saves a CEO setup the server accepts and starts a run on it", async () => {
+    const c = (ctx = await setup());
+    const rows = CONNECT_OPTIONS.filter((o) => !o.notAvailable && o.id !== "other");
+    const companiesByRow = new Map<string, { company: { id: string }; ceo: { id: string } }>();
+    // Make every company before any source exists, so a single-source company doesn't attach one by itself.
+    for (const o of rows) companiesByRow.set(o.id, (await c.req("POST", "/api/companies", { name: `Row Co ${o.id}` })).json());
+    for (const o of rows) {
+      const made = companiesByRow.get(o.id)!;
+      const sourceRes = await c.req("POST", "/api/funding-sources", { name: `Row source ${o.id}`, kind: o.kind, provider: o.provider });
+      expect(sourceRes.statusCode, `${o.id}: funding source`).toBe(201);
+      const source = sourceRes.json() as { id: string };
+      const saved = await c.req("PATCH", `/api/agents/${made.ceo.id}`, { fundingSourceId: source.id, agentKind: o.harness, model: o.model });
+      expect(saved.statusCode, `${o.id}: save`).toBe(200);
+      const [row] = await c.db.select().from(agents).where(eq(agents.id, made.ceo.id));
+      expect(row, o.id).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
+      expect(harnessProviders(row!.agentKind), o.id).toContain(o.provider);
+      expect(modelFitProblem(row!.agentKind, o.provider, row!.model!), o.id).toBeNull();
+      const reg = (await c.req("POST", `/api/companies/${made.company.id}/runner`)).json() as { runnerId: string };
+      const sent: RunnerCommand[] = [];
+      c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true), o.provider === "google" ? ["antigravity"] : undefined);
+      if (o.provider === "google") {
+        const [runnerRow] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
+        c.runners.ingest(runnerRow!, { seq: 1, at: new Date().toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: [], readAt: new Date().toISOString() } });
+      }
+      await c.req("POST", `/api/agents/${made.ceo.id}/wake`, { note: "Say hello." });
+      await c.scheduler.tick();
+      const start = sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === made.ceo.id);
+      expect(start, `${o.id}: run start`).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
+    }
+  });
+
+  it("BOS-4794: refuses an account and program that don't fit even with no model, and says what to change", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Mismatch Wizard Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const openai = (await c.req("POST", "/api/funding-sources", { name: "OpenAI key", kind: "api_payg", provider: "openai" })).json() as { id: string };
+    const refused = await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: openai.id });
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json().message).toContain("Claude Code can't run on OpenAI");
+    expect(refused.json().message).toContain("OpenCode");
+    const [afterRefusal] = await c.db.select().from(agents).where(eq(agents.id, ceo.id));
+    expect(afterRefusal).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: null });
+    // The matching program with the same account and no model is accepted, then changing only the program is refused.
+    expect((await c.req("PATCH", `/api/agents/${ceo.id}`, { agentKind: "codex", fundingSourceId: openai.id })).statusCode).toBe(200);
+    const back = await c.req("PATCH", `/api/agents/${ceo.id}`, { agentKind: "claude" });
+    expect(back.statusCode).toBe(422);
+    expect(back.json().message).toContain("Claude Code can't run on OpenAI");
+    // A new hire is refused the same way.
+    const hired = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Wrong Program", agentKind: "claude", fundingSourceId: openai.id });
+    expect(hired.statusCode).toBe(422);
+    expect(hired.json().message).toContain("Claude Code can't run on OpenAI");
+  });
+
+  it("BOS-4794: the checklist counts a working non-Claude account once it pays for the CEO", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Google Setup Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const checklist = async () => (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; label: string; done: boolean }>;
+    const block = async () => (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string; label: string; reason: string }>; noFunding: string[] };
+    const before = (await checklist()).find((i) => i.id === "credential")!;
+    expect(before.done).toBe(false);
+    expect(before.label).not.toContain("Claude");
+    expect((await block()).items.map((i) => i.id)).toEqual(["claude", "funding", "runner"]);
+    // Google AI plan: a subscription with no pasted key, signed in through Google's own tool on the runner.
+    const google = (await c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: google.id, agentKind: "antigravity", model: "gemini-3-pro" })).statusCode).toBe(200);
+    const after = await checklist();
+    expect(after.find((i) => i.id === "credential")!.done).toBe(true);
+    expect(after.find((i) => i.id === "funding")!.done).toBe(true);
+    expect((await block()).items.map((i) => i.id)).toEqual(["runner"]);
+  });
+
   it("gives a company with no repo a list that can finish: no git token or checks, first task finished", async () => {
     const c = (ctx = await setup());
     const { company } = (await c.req("POST", "/api/companies", { name: "Docs Co" })).json() as { company: { id: string } };
@@ -179,10 +250,11 @@ describe("the setup wizard (R56)", () => {
   it("names what keeps agents from starting, and clears it as each must-have is set (BOS-2814)", async () => {
     const c = (ctx = await setup());
     const { company, ceo } = (await c.req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
-    const read = async () => (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string; reason: string }>; noFunding: string[] };
+    const read = async () => (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string; label: string; reason: string }>; noFunding: string[] };
     const first = await read();
     expect(first.items.map((i) => i.id)).toEqual(["claude", "funding", "runner"]);
-    expect(first.items.find((i) => i.id === "funding")!.reason).toBe("the CEO has no Claude account to run on yet");
+    expect(first.items.find((i) => i.id === "claude")!.label).toBe("an account to run on");
+    expect(first.items.find((i) => i.id === "funding")!.reason).toBe("the CEO has no account to run on yet");
     expect(first.items.find((i) => i.id === "runner")!.reason).toBe("the runner isn't connected");
     expect(first.noFunding).toContain(ceo.id);
     const { secret } = (await c.req("POST", "/api/secrets", { name: "Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();

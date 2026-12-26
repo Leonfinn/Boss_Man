@@ -1,9 +1,9 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
 import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, harnessProviders, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
+import { agents, companies, fundingSources, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 
 /** The first merge, stored once when first seen so a later revert or delete doesn't change it. `minutes` runs from the owner account's creation (setup start) to the merge. */
@@ -33,6 +33,20 @@ const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
 export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }> }) {
+  /**
+   * BOS-4794: whether the company has any working account to run on: a saved credential the connect list can
+   * grant, or the CEO's own account fitted to its program (a keyless Google/Antigravity sign-in, or a source
+   * whose stored key is still granted).
+   */
+  async function hasWorkingAccount(companyId: string, ceo: { agentKind: string; fundingSourceId: string | null } | undefined, envs: string[]): Promise<boolean> {
+    if (envs.some((e) => RUN_CREDENTIALS.includes(e))) return true;
+    if (!ceo?.fundingSourceId) return false;
+    const [source] = await db.select({ provider: fundingSources.provider, secretId: fundingSources.secretId }).from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
+    if (!source || !harnessProviders(ceo.agentKind).includes(source.provider)) return false;
+    if (!source.secretId) return source.provider === "google";
+    const [grant] = await db.select({ id: secretGrants.id }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), eq(secretGrants.secretId, source.secretId))).limit(1);
+    return !!grant;
+  }
   return {
     async progress(): Promise<SetupProgress> {
       const read = async (): Promise<SetupProgress> => {
@@ -66,7 +80,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
 
     /**
      * BOS-2814: why an agent can't start yet, from the same facts the checklist reads. `items` are the must-haves
-     * still missing (a Claude account, what pays for the CEO, a connected runner); `noFunding` are the agents with
+     * still missing (a working account, what pays for the CEO, a connected runner); `noFunding` are the agents with
      * nothing paying for them. Both empty means every agent can start.
      */
     async startBlock(companyId: string) {
@@ -74,14 +88,14 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       if (!c) return null;
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
       const envs = (await db.select({ env: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS)))).map((g) => g.env);
-      const team = await db.select({ id: agents.id, role: agents.role, name: agents.name, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const team = await db.select({ id: agents.id, role: agents.role, name: agents.name, agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
       const ceo = team.find((a) => a.role === "ceo");
       const items: Array<{ id: "claude" | "funding" | "runner"; label: string; reason: string }> = [];
-      if (envs.length === 0) items.push({ id: "claude", label: "a Claude account", reason: "the company has no Claude account to run on yet" });
+      if (!(await hasWorkingAccount(companyId, ceo, envs))) items.push({ id: "claude", label: "an account to run on", reason: "the company has no working account to run on yet" });
       if (ceo && !ceo.fundingSourceId) {
         // What an agent's "Not started" line says, and its button: the CEO's account is the one the wizard's step 7 sets.
         const who = ceo.name === "CEO" ? "the CEO" : ceo.name;
-        items.push({ id: "funding", label: "what pays for the CEO", reason: `${who} has no Claude account to run on yet` });
+        items.push({ id: "funding", label: "what pays for the CEO", reason: `${who} has no account to run on yet` });
       }
       if (!runner || !deps.isConnected(runner.id)) items.push({ id: "runner", label: "a connected runner", reason: "the runner isn't connected" });
       return { items, noFunding: team.filter((a) => !a.fundingSourceId).map((a) => a.id) };
@@ -104,7 +118,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const withRepo = await db.select({ id: projects.id, verify: projects.verifyCommand }).from(projects).where(and(eq(projects.companyId, companyId), isNotNull(projects.repoUrl)));
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
       const envs = (await db.select({ env: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, [...RUN_CREDENTIALS, "GIT_TOKEN"])))).map((g) => g.env);
-      const [ceo] = await db.select({ fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
+      const [ceo] = await db.select({ agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
       // BOS-4646: the regular jobs Boss Man starts are not a first ticket the owner wrote.
       const jobTicketIds = (await db.select({ value: settings.value }).from(settings).where(sql`${settings.key} like ${`starter-job:${companyId}:%`}`))
         .map((r) => (r.value as { ticketId?: string | null } | null)?.ticketId)
@@ -115,7 +129,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const base = [
         { id: "company", label: "Say what the company is for", done: !!(c.mission?.trim() || c.purpose) },
         { id: "runner", label: "Start the runner", done: !!runner && deps.isConnected(runner.id) },
-        { id: "credential", label: "Add a Claude setup-token or API key", done: envs.some((e) => RUN_CREDENTIALS.includes(e)) },
+        { id: "credential", label: "Connect an account to run on", done: await hasWorkingAccount(companyId, ceo, envs) },
         { id: "funding", label: "Choose what pays for the CEO", done: !!ceo?.fundingSourceId },
         { id: "ticket", label: "Write a first ticket", done: (ticketCount?.n ?? 0) > 0 },
       ];

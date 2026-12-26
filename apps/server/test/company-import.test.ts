@@ -833,7 +833,7 @@ describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
     expect(await step("secrets")).toBe(true);
 
     // (2) Give each imported agent a funding source.
-    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    const funding = (await req("POST", "/api/funding-sources", { name: "Anthropic Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     const team = ((await req("GET", "/api/companies")).json() as Array<{ id: string; agents: Array<{ id: string; name: string }> }>).find((c) => c.id === companyId)!.agents;
     for (const a of team) expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id })).statusCode).toBe(200);
     expect(await step("funding")).toBe(true);
@@ -898,7 +898,7 @@ describe("import leaves one ordered 'Finish moving in' list (BOS-3269)", () => {
   it("still ticks the unpause and funding steps after an imported agent is renamed", async () => {
     const { req } = await setup();
     const { companyId, step, agentsOf } = await importMoving(req);
-    const funding = (await req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
+    const funding = (await req("POST", "/api/funding-sources", { name: "Anthropic Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     for (const a of await agentsOf()) {
       expect((await req("PATCH", `/api/agents/${a.id}`, { fundingSourceId: funding.id, paused: false })).statusCode).toBe(200);
     }
