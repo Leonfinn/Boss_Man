@@ -40,12 +40,12 @@ async function ask(c: Awaited<ReturnType<typeof setup>>, command: string) {
 describe("commands that print environment values (BOS-4569)", () => {
   it("refuses them with the hint first and then the verdict, and raises no card", async () => {
     const c = (ctx = await setup());
-    for (const cmd of ["env", "printenv GIT_TOKEN", "export -p", "env | sort > out.txt", "cat /proc/self/environ"]) {
+    for (const cmd of ["env", "printenv GIT_TOKEN", "export -p", "env | sort > out.txt", "cat /proc/self/environ", "docker exec app env", "echo $GIT_TOKEN"]) {
       const { result, cards } = await ask(c, cmd);
       expect(result, cmd).toEqual({ outcome: "deny", rule: ENV_PRINT_RULE, decisionId: null });
       expect(cards, cmd).toHaveLength(0);
       expect(c.sent.map((m) => m["type"]), cmd).toEqual(["run.message", "permission.decide"]);
-      expect(String(c.sent[0]!["text"])).toContain("env | cut -d= -f1");
+      expect(String(c.sent[0]!["text"])).toContain("env -0 | cut -z -d= -f1 | tr '\\0' '\\n'");
       expect(String(c.sent[0]!["text"])).toContain("printenv PATH");
       expect(c.sent[1]).toMatchObject({ verdict: "deny" });
     }
@@ -53,7 +53,7 @@ describe("commands that print environment values (BOS-4569)", () => {
 
   it("lets the safe forms through with no card and no message", async () => {
     const c = (ctx = await setup());
-    for (const cmd of ["env X=1 pnpm test", "env | cut -d= -f1", "printenv PATH", "set -euo pipefail", "export X=1"]) {
+    for (const cmd of ["env X=1 pnpm test", "env | cut -d= -f1", "env -0 | cut -z -d= -f1 | tr '\\0' '\\n'", "echo ${GIT_TOKEN:+set}", "printenv PATH", "set -euo pipefail", "export X=1"]) {
       const { result, cards } = await ask(c, cmd);
       expect(result.outcome, cmd).toBe("allow");
       expect(cards, cmd).toHaveLength(0);

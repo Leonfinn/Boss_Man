@@ -60,6 +60,17 @@ describe("ticket in review", () => {
     expect(screen.getByText("Decide now instead").closest("details")!.open).toBe(false);
   });
 
+  it("BOS-4231: a held ticket whose quick check passed says it is held for GitHub CI, not that its quick check is running", async () => {
+    show({ checkHoldAt: new Date().toISOString(), checkDeferred: { why: "fix", fixes: ["BOS-4230"] } }, []);
+    expect(await screen.findByText("quick check passed; it waits on BOS-4230 (which fixes the merge check) to be merged and live")).toBeTruthy();
+    const words = screen.getByTestId("ticket-review-stage-words");
+    expect(words.textContent).toContain("Quick check passed, held for GitHub CI:");
+    expect(words.textContent).toContain("BOS-4230");
+    expect(words.textContent).not.toBe(reviewStageWords("checking"));
+    expect(screen.getByText(/Its quick check has passed and it is held for GitHub CI:/)).toBeTruthy();
+    expect(screen.queryByText(/its quick check is queued or running/)).toBeNull();
+  });
+
   it("BOS-3076: approved by every reviewer with no sign-off owed, says Boss Man merges it", async () => {
     show({}, [review("approved")]);
     expect(await screen.findByText("approved; Boss Man merges it")).toBeTruthy();

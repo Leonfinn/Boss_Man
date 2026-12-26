@@ -106,7 +106,6 @@ const api = urlStub({
   "/api/work-in-hand-limits": { agent: 4, company: 40, kept: 3, defaults: { agent: 4, company: 40, kept: 3 } },
   "/api/settings/check-workers/stats": [],
   "/api/settings/check-workers/line": { days: [], kinds: [], busiestHours: [], waitingNow: 0, oldestWaitSeconds: null, timeZone: "UTC" },
-  "/api/settings/wait-for-ci": { on: false },
   "/api/settings/merge-carry": { on: false, turnMinutes: 30 },
   "/api/settings/main-ci": { on: false, projects: [] },
   "/api/settings/email": { settings: null, configured: false },

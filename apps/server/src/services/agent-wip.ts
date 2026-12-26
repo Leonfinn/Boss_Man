@@ -224,9 +224,11 @@ export async function workInHandRefs(db: Db, scope: { agentId?: string; companyI
   return rows.map((r) => ticketRef(r.prefix, r.number) ?? "a ticket");
 }
 
-/** Whether the owner, the CEO or Boss Man itself (not an agent, not a manager) marked this ticket urgent or as fixing a live fault. See `services/kept-mark.ts`. */
-export const hasKeptMark = (t: Pick<typeof tickets.$inferSelect, "urgent" | "fixesLive" | "keptMarkBy">): boolean =>
-  (t.keptMarkBy === "owner" || t.keptMarkBy === "ceo" || t.keptMarkBy === "system") && (t.urgent || !!t.fixesLive?.trim());
+type Marks = Pick<typeof tickets.$inferSelect, "urgent" | "fixesLive" | "keptMarkBy"> & { fixesMergeCheck?: boolean };
+
+/** Whether the owner, the CEO or Boss Man itself (not an agent, not a manager) marked this ticket urgent, as fixing a live fault or as fixing the merge check. See `services/kept-mark.ts`. */
+export const hasKeptMark = (t: Marks): boolean =>
+  (t.keptMarkBy === "owner" || t.keptMarkBy === "ceo" || t.keptMarkBy === "system") && (t.urgent || !!t.fixesLive?.trim() || !!t.fixesMergeCheck);
 
 /**
  * BOS-4466: the unstarted root of a wait: not started, nothing of its own open that it waits on, and a started, unfinished ticket
@@ -310,6 +312,13 @@ export function setStartHoldCounts(fn: StartHoldCounts | null): void {
   startHoldCounts = fn;
 }
 
+/**
+ * BOS-4386: the ticket marked as the fix for the merge check (only the CEO or a manager can mark it) or a kept mark goes over
+ * the in-progress limit and starts at once instead of waiting as its assignee's "Next up". BOS-4466: an agent's or a manager's
+ * urgent mark does not, and neither passes the work-in-hand limit here: only `keptStart` does that.
+ */
+export const jumpsLimits = (t: Marks): boolean => hasKeptMark(t) || !!t.fixesMergeCheck;
+
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /**
@@ -321,8 +330,8 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
  * a start hold at all (`wasStarted`). BOS-4466: an urgent or live-fix mark passes only when the owner or the CEO made it
  * (`hasKeptMark`): an agent's own mark is no way round.
  */
-export async function startHoldExempt(db: Db, t: Pick<typeof tickets.$inferSelect, "urgent" | "fixesLive" | "assigneeAgentId" | "keptMarkBy">): Promise<boolean> {
-  if (hasKeptMark(t)) return true;
+export async function startHoldExempt(db: Db, t: Marks & Pick<typeof tickets.$inferSelect, "assigneeAgentId">): Promise<boolean> {
+  if (jumpsLimits(t)) return true;
   if (!t.assigneeAgentId) return false;
   const [a] = await db.select({ role: agents.role }).from(agents).where(eq(agents.id, t.assigneeAgentId));
   return a?.role === "ceo";
@@ -333,7 +342,7 @@ export async function startHoldExempt(db: Db, t: Pick<typeof tickets.$inferSelec
  * quick checks and for cards that need the owner ("6 need you (limit 5)", the Dashboard badge's own words, R43); every one
  * that applies is named. Null when no setting is on, every count is under its limit, or the ticket passes them all.
  */
-export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect, "companyId" | "urgent" | "fixesLive" | "assigneeAgentId" | "noCode" | "keptMarkBy">): Promise<WipHold | null> {
+export async function queueStartHold(db: Db, t: Marks & Pick<typeof tickets.$inferSelect, "companyId" | "assigneeAgentId" | "noCode">): Promise<WipHold | null> {
   if (!startHoldCounts) return null;
   // BOS-4466: the merges-waiting brake is no longer read (the work-in-hand limit replaces it); `holdStartsMergesWaiting` stays in the table, unread.
   const [c] = await db.select({ checks: companies.holdStartsQuickChecksQueued, owner: companies.holdStartsOwnerWaiting }).from(companies).where(eq(companies.id, t.companyId));
@@ -359,12 +368,11 @@ export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect
 
 /**
  * BOS-4062: only the agent's own limit, for any ticket (started before or not): the agent already has `limits.agent` tickets in
- * progress, not counting `t`. Null when it has room, has no limit, or the ticket is urgent (it may go over, as a new start may).
+ * progress, not counting `t`. Null when it has room, has no limit, or the ticket `jumpsLimits` (it may go over, as a new start may).
  * Read by a failed quick check's send-back, to choose Ready over In progress, and by `agentWipHold` for a ticket that send-back held.
  */
-export async function agentLimitHold(db: Db, t: Pick<typeof tickets.$inferSelect, "id" | "assigneeAgentId" | "urgent" | "fixesLive" | "keptMarkBy">): Promise<WipHold | null> {
-  // BOS-4466: only the owner's or the CEO's mark lets a ticket over the limit; an agent's own urgent or live-fix mark does not.
-  if (!t.assigneeAgentId || hasKeptMark(t)) return null;
+export async function agentLimitHold(db: Db, t: Marks & Pick<typeof tickets.$inferSelect, "id" | "assigneeAgentId">): Promise<WipHold | null> {
+  if (!t.assigneeAgentId || jumpsLimits(t)) return null;
   const limit = (await readWipLimits(db)).agent;
   if (limit == null || (await agentHeldCount(db, t.assigneeAgentId, t.id)) < limit) return null;
   const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, t.assigneeAgentId));
@@ -425,17 +433,17 @@ export async function agentWipHold(db: Db, t: typeof tickets.$inferSelect, opts:
     const n = await countInProgress(db, eq(tickets.companyId, t.companyId), t.id, "company");
     if (n >= limits.company) hold = { limit: limits.company, scope: "company", reason: `Waiting: the company is at the limit of ${limits.company} in-progress tickets; starts when one finishes.` };
   }
-  if (hold && kept) {
+  if (hold && (kept || jumpsLimits(t))) {
     hold = null;
     over = true;
   }
   // The queue hold (BOS-1489) is checked first and named first: a long queue of checks is why nothing starts, whatever the agent's own room.
-  // BOS-2201: queueStartHold lets the owner's or the CEO's urgent and live-fix tickets and the CEO's own tickets past both of its limits (startHoldExempt).
+  // BOS-2201: queueStartHold lets a ticket that `jumpsLimits` and the CEO's own tickets past both of its limits (startHoldExempt).
   const queue = await queueStartHold(db, t);
   if (queue) return { hold: queue, urgentOver: false };
-  // BOS-1908: the agent is running another ticket, so a start for it waits as its Next up. A limit's own hold above wins; a ticket marked
-  // by the owner or the CEO and the agent's own move of its own ticket start as before (parked in progress).
-  if (!hold && !hasKeptMark(t) && !(opts.by && opts.by === t.assigneeAgentId)) hold = await nextUpHold(db, t);
+  // BOS-1908: the agent is running another ticket, so a start for it waits as its Next up. A limit's own hold above wins; a ticket
+  // that `jumpsLimits` and the agent's own move of its own ticket start as before (parked in progress).
+  if (!hold && !jumpsLimits(t) && !(opts.by && opts.by === t.assigneeAgentId)) hold = await nextUpHold(db, t);
   return { hold, urgentOver: !hold && over };
 }
 

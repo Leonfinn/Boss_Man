@@ -107,7 +107,8 @@ export function exportRow(r: { ticketId: string | null; at: Date; detail: Record
     with: Array.isArray(d.with) ? d.with.map((w) => str((w as { ticketId?: unknown } | null)?.ticketId)).filter((x): x is string => !!x).join(" ") || null : null,
     files: Array.isArray(d.files) ? d.files.filter((f): f is string => typeof f === "string").join(",") || null : null,
     // BOS-2089: a "restart" failure's note is the runner's own reason (lock time-out, no answer), so a run of them can be told apart.
-    note: d.event === "hold_started" || (d.event === "attempt_failed" && d.reason === "restart") ? str(d.note) : null,
+    // BOS-4157: a "hold_overridden" row's note is the CEO's reason for letting a ticket past a release-window hold.
+    note: d.event === "hold_started" || d.event === "hold_overridden" || (d.event === "attempt_failed" && d.reason === "restart") ? str(d.note) : null,
     action: str(d.action),
     rebuilds: typeof d.rebuilds === "number" ? d.rebuilds : null,
     reason: d.event === "rebuilt" ? str(d.why) : d.event === "attempt_failed" ? str(d.reason) : d.event === "ci_wait_ended" ? str(d.outcome) : null,

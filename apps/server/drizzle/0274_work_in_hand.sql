@@ -1,6 +1,6 @@
 -- BOS-4466: one count of work in hand. A ticket counts from its first start until it is merged or done, whatever its state.
 -- first_started_at is set by the trigger below on every write path (never by the caller) and cleared when the ticket is done.
--- kept_mark_by / kept_mark_at say who marked it urgent or as fixing a live fault ("owner" or "ceo"); only those marks may take a kept place.
+-- kept_mark_by / kept_mark_at say who marked it urgent, as fixing a live fault or the merge check ("owner", "ceo" or "system"); only those marks may take a kept place.
 ALTER TABLE "tickets" ADD COLUMN "first_started_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "tickets" ADD COLUMN "kept_mark_by" text;--> statement-breakpoint
 ALTER TABLE "tickets" ADD COLUMN "kept_mark_at" timestamp with time zone;--> statement-breakpoint
@@ -20,7 +20,7 @@ BEGIN
 		END IF;
 	END IF;
 	-- With no mark left there is nothing for a kept place to rest on.
-	IF NEW.kept_mark_by IS NOT NULL AND NOT (NEW.urgent OR btrim(coalesce(NEW.fixes_live, '')) <> '') THEN
+	IF NEW.kept_mark_by IS NOT NULL AND NOT (NEW.urgent OR btrim(coalesce(NEW.fixes_live, '')) <> '' OR NEW.fixes_merge_check) THEN
 		NEW.kept_mark_by = NULL;
 		NEW.kept_mark_at = NULL;
 	END IF;
