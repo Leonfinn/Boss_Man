@@ -748,6 +748,8 @@ type RunState = {
   agentKind: string;
   fenced: boolean;
   sessionId: string | null;
+  /** BOS-4102: the session this run was asked to reopen, known before `sessionId` is (see liveSessionIds). */
+  resumeSessionId: string | null;
   cancel: () => void;
   /** BOS-4032: ends the run with this error (set once the run's finish exists); the memory guard uses it. */
   end?: (error: string) => void;
@@ -1013,7 +1015,16 @@ export class SessionManager {
    * run.start until start() settles, and in `runs` from before start() settles until it ends, so there is no gap.
    */
   liveAgentIds(): string[] {
-    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...this.startingAgents.values()])];
+    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...[...this.startingAgents.values()].map((s) => s.agentId)])];
+  }
+
+  /**
+   * BOS-4102: the session ids in use now, or that a run was asked to reopen (counted from run.start until the run ends). The
+   * shared Claude history clean-up never removes these: a run that waited weeks reopens a transcript older than the keep-for.
+   */
+  liveSessionIds(): string[] {
+    const ids = [...[...this.runs.values()].flatMap((r) => [r.sessionId, r.resumeSessionId]), ...[...this.startingAgents.values()].map((s) => s.resumeSessionId)];
+    return [...new Set(ids.filter((id): id is string => !!id))];
   }
 
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
@@ -1069,8 +1080,8 @@ export class SessionManager {
   }
 
   private starting = new Set<string>();
-  /** BOS-3475: run id -> agent id of each run between run.start and the end of its setup (see liveAgentIds). */
-  private startingAgents = new Map<string, string>();
+  /** BOS-3475: run id -> agent (and the session it will reopen) of each run between run.start and the end of its setup (see liveAgentIds, liveSessionIds). */
+  private startingAgents = new Map<string, { agentId: string; resumeSessionId: string | null }>();
   private cancelledEarly = new Set<string>();
   /** BOS-4404: the setup step each starting run is on, and its repeat timer, until run.started or its end. */
   private setupSteps = new Map<string, { step: RunSetupStep; timer: ReturnType<typeof setInterval> }>();
@@ -1121,7 +1132,7 @@ export class SessionManager {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
-        this.startingAgents.set(command.runId, command.agentId);
+        this.startingAgents.set(command.runId, { agentId: command.agentId, resumeSessionId: command.resumeSessionId ?? null });
         void this.start(command).finally(() => {
           this.starting.delete(command.runId);
           this.startingAgents.delete(command.runId);
@@ -2058,7 +2069,7 @@ export class SessionManager {
       gateText = gateText.slice(gateText.lastIndexOf("\n") + 1).slice(-200);
     });
 
-    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
+    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, resumeSessionId: cmd.resumeSessionId ?? null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();

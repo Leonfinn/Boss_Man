@@ -2,6 +2,7 @@
 // (`<home>/.claude/projects/<project>/<session>.jsonl`, plus a folder of tool results beside it). Claude Code has its own clean-up
 // (`cleanupPeriodDays`, 30 days), but whether it runs for the runs Boss Man starts has not been checked, so nothing here relies on
 // it. A fenced agent's home is under the runner's data folder. This removes transcripts nobody has touched for a while.
+// BOS-4102: runs with no fence keep theirs in the runner's own Claude folder instead; pruneSharedHistory (below) cleans that one.
 //
 // Safe by construction:
 // - Only files named `<anything>.jsonl` directly in a project folder, and session folders named with a UUID, are removed. The
@@ -199,5 +200,66 @@ export async function pruneAgentHistory(opts: AgentHistoryOptions): Promise<Agen
     return touched;
   }
   if (result.removed) opts.log?.(`Agent history clean-up: removed ${result.removed} Claude transcript${result.removed === 1 ? "" : "s"} untouched for ${opts.keepDays} days from ${result.agents} agent home${result.agents === 1 ? "" : "s"}, ${(result.bytes / 1024 ** 2).toFixed(0)} MB`);
+  return result;
+}
+
+export interface SharedHistoryOptions {
+  /** The runner's own Claude folder (CLAUDE_CONFIG_DIR), which runs with no fence share. */
+  configDir: string;
+  /** Sessions untouched for this many days go; 0 or less turns the clean-up off. */
+  keepDays: number;
+  /** Claude session ids in use right now, or about to be reopened: never removed, whatever their age. */
+  liveSessionIds?: () => Iterable<string>;
+  now?: number;
+  log?: (m: string) => void;
+}
+
+/**
+ * BOS-4102: the same clean-up for the runner's own Claude folder. Runs with no fence write their transcripts there, and so did
+ * every run before the fence came on; nothing ever removed them (5.7 GB). Same rules as above: whole sessions judged by their
+ * newest file, only transcripts and session folders, never a project's `memory` (fenced agents' notes live there too), no link followed.
+ *
+ * Two things differ from the agents' homes:
+ * - All agents share this folder, so skipping it while any agent runs would mean a busy runner never cleans it. Instead a run
+ *   protects its own session. That is looked up in the same tick as the removal, so no run can start in between.
+ * - The removal is in-process, not fenced. The only thing under here a fenced agent can write is the inside of a `memory` folder,
+ *   which this never enters, so it can't swap a folder on the way for a link. An agent with no fence can already
+ *   delete anything the runner's user can.
+ */
+export async function pruneSharedHistory(opts: SharedHistoryOptions): Promise<{ removed: number; bytes: number }> {
+  const result = { removed: 0, bytes: 0 };
+  const projects = path.join(opts.configDir, "projects");
+  if (!(opts.keepDays > 0) || !realDir(projects)) return result;
+  const cutoff = (opts.now ?? Date.now()) - opts.keepDays * DAY;
+  const errors: string[] = [];
+  // Other work goes between sessions, so a long first pass doesn't hold the runner.
+  const letOthersRun = () => new Promise<void>((r) => setImmediate(r));
+  for (const project of names(projects)) {
+    const dir = path.join(projects, project);
+    try {
+      if (!realDir(dir)) continue;
+      for (const [id, targets] of sessionsIn(dir)) {
+        await letOthersRun();
+        // No await from here to the end of the removal: see the note on sessions in use above.
+        if (Math.max(...targets.map(newestMtime)) >= cutoff) continue;
+        if ([...(opts.liveSessionIds?.() ?? [])].some((live) => live.toLowerCase() === id)) continue;
+        for (const target of targets) {
+          const bytes = sizeOf(target);
+          try {
+            rmSync(target, { recursive: true, force: true });
+            result.removed++;
+            result.bytes += bytes;
+          } catch (err) {
+            errors.push(`${project}: ${String((err as Error)?.message ?? err)}`);
+          }
+        }
+      }
+    } catch (err) {
+      errors.push(`${project}: ${String((err as Error)?.message ?? err)}`); // one project that can't be read doesn't stop the rest
+    }
+    await letOthersRun();
+  }
+  if (errors.length) opts.log?.(`Shared Claude history clean-up: ${errors.length} problem${errors.length === 1 ? "" : "s"}, the first: ${errors[0]!.slice(0, 300)}`);
+  if (result.removed) opts.log?.(`Shared Claude history clean-up: removed ${result.removed} Claude transcript${result.removed === 1 ? "" : "s"} untouched for ${opts.keepDays} days, ${(result.bytes / 1024 ** 2).toFixed(0)} MB`);
   return result;
 }
