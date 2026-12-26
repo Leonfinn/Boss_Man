@@ -50,7 +50,9 @@ const merged: WaitLineTicket = { systemState: "watching", watchingFor: "No spam 
 const blockedUntil: WaitLineTicket = { systemState: "blocked", blockedUntil: "2026-12-02T17:37:53Z", blockedUntilReason: "the vendor ships the fix on 12/2, then the agent retries the import" };
 const checking: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z" };
 // BOS-4621: a ticket held in review with its quick check passed and GitHub's CI deferred (a refused push, or an open fix).
-const checkingDeferredPush: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z", checkDeferred: { why: "push", fixes: [], hostWords: "Your account is suspended" } };
+// The host words are real-shaped, as hostRefusalWords keeps them from the runner's push error.
+const checkingDeferredPush: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z", checkDeferred: { why: "push", fixes: [], hostWords: "Your account is suspended. Please visit https://support.github" } };
+const checkingDeferredUnreachable: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z", checkDeferred: { why: "push", fixes: [], hostWords: "Failed to connect to github.com port 443 after 75001 ms: Couldn't connect to server" } };
 const checkingDeferredFix: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z", checkDeferred: { why: "fix", fixes: ["BOS-4230"] } };
 // BOS-3157: the same watching facts, with an open owner card, in a block of its own.
 const card = { id: "card-1", question: "Shall I keep watching another week?" };
@@ -64,6 +66,7 @@ const states: Record<string, [WaitLineTicket, WaitLineBlocker[], typeof card | n
   "blocked-until": [blockedUntil, [], null],
   checking: [checking, [], null],
   "checking-deferred-push": [checkingDeferredPush, [], null],
+  "checking-deferred-unreachable": [checkingDeferredUnreachable, [], null],
   "checking-deferred-fix": [checkingDeferredFix, [], null],
   "blocked-on-ticket": [onTask, onTaskLinks, null],
   "blocked-on-event": [onEvent, [], null],
@@ -123,8 +126,12 @@ describe.skipIf(!browser)("the ticket page's wait line in a real browser (BOS-30
         // quick check passed and names why GitHub CI is held, on both causes.
         expect(got.find((g) => g.state === "checking")?.text).toMatch(/^Being checked: its quick check is queued or running\./);
         const deferredPush = got.find((g) => g.state === "checking-deferred-push")!;
-        expect(deferredPush.text).toMatch(/^Quick check passed, held for GitHub CI: GitHub refused Boss Man's push or could not be reached \(Your account is suspended\)\. Boss Man tries it again by itself\./);
+        expect(deferredPush.text).toMatch(/^Quick check passed, held for GitHub CI: GitHub refused Boss Man's push or could not be reached \(Your account is suspended\. Please visit https:\/\/support\.github\)\. Boss Man tries it again by itself\./);
         expect(deferredPush.text).not.toContain("queued or running");
+        const deferredUnreachable = got.find((g) => g.state === "checking-deferred-unreachable")!;
+        expect(deferredUnreachable.text).toMatch(/^Quick check passed, held for GitHub CI: GitHub refused Boss Man's push or could not be reached \(Failed to connect to github\.com port 443 after 75001 ms: Couldn't connect to server\)\. Boss Man tries it again by itself\./);
+        expect(deferredUnreachable.text).not.toContain("queued or running");
+        expect(deferredUnreachable.text).not.toContain("Couldn't push the merge commit");
         const deferredFix = got.find((g) => g.state === "checking-deferred-fix")!;
         expect(deferredFix.text).toMatch(/^Quick check passed, held for GitHub CI: it waits on BOS-4230 \(which fixes the merge check\) to be merged and live\. It starts by itself once that is done\./);
         expect(deferredFix.text).not.toContain("queued or running");
