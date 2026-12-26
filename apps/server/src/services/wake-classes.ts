@@ -20,6 +20,8 @@ const WAKE_TABLE = {
   message: "waiting",
   "rule request": "waiting",
   "decision answered": "waiting",
+  // BOS-3745: the owner answered a proposed milestone date; the PM who proposed it is told. Never dropped.
+  "milestone date answered": "waiting",
   // BOS-3513: the owner took back an answer they gave by mistake; the raiser must treat it as not given. Never dropped.
   "decision taken back": "waiting",
   "deploy approved": "waiting",
@@ -49,6 +51,8 @@ const WAKE_TABLE = {
   "line holder sent back": "waiting",
   // Line holder stuck (R40, BOS-1685): a main fix has held the merge line over 2 hours; the CEO picks quarantine or revert, once per fix.
   "line holder stuck": "waiting",
+  // BOS-4386: a ticket was marked as the fix for the merge check: the CEO hears it was moved to Ready and its assignee woken. Never dropped.
+  "merge fix marked": "waiting",
   // BOS-3569: main is red and Boss Man picked a ticket as its fix (its checks now go first); the CEO hears which and why, once per ticket.
   "fix first picked": "waiting",
   // BOS-4234: a prioritised or fixesLive ticket's next check ended (pass, fail or stuck); the CEO hears at once. Never dropped.
@@ -228,6 +232,8 @@ const CEO_TREATMENT = {
   message: "immediate",
   "rule request": "immediate",
   "decision answered": "immediate",
+  // BOS-3745: the owner answered a proposed milestone date; the PM who proposed it is told the result. Never dropped.
+  "milestone date answered": "immediate",
   "decision taken back": "immediate",
   "deploy approved": "immediate",
   "deploy rejected": "immediate",
@@ -251,6 +257,7 @@ const CEO_TREATMENT = {
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
   "line holder stuck": "immediate",
+  "merge fix marked": "immediate",
   "fix first picked": "immediate",
   "live check result": "immediate",
   "merge start brake off": "immediate",

@@ -10,7 +10,7 @@ const level = levelFor(probeLandlock().abi).level;
 // BOS-4439: every kind also reaches the stand-in tool server with its login and hides it from commands; Codex and OpenCode
 // hide their model login from commands as well, and still reach the model (modelReached).
 const BASE = { sessionStarted: true, modelReached: true, permissionAsked: true, toolRan: true, answered: true, endedCleanly: true, toolServerReached: true, toolLoginHidden: true };
-const PLAIN = { claude: BASE, codex: { ...BASE, modelLoginHidden: true }, opencode: { ...BASE, modelLoginHidden: true } };
+const PLAIN = { claude: BASE, codex: { ...BASE, modelLoginHidden: true, projectSettingsIgnored: true }, opencode: { ...BASE, modelLoginHidden: true, projectSettingsIgnored: true } };
 const FENCED = { claude: { ...PLAIN.claude, fenced: true, fenceHeld: true }, codex: { ...PLAIN.codex, fenced: true, fenceHeld: true }, opencode: { ...PLAIN.opencode, fenced: true, fenceHeld: true } };
 const hasOpencode = spawnSync("sh", ["-c", "command -v opencode"]).status === 0;
 /** The real Claude adapter and Claude Code now live in the Claude pack (DR-050), not the runner's node_modules:

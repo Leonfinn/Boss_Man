@@ -11,11 +11,12 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
+import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
@@ -628,6 +629,7 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     }),
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_DISABLE_CLAUDE_CODE: "1", // don't read ~/.claude as OpenCode config
+    OPENCODE_DISABLE_PROJECT_CONFIG: "1", // the project folder adds no settings, tool servers or approvals (BOS-4629)
   };
 }
 
@@ -701,6 +703,7 @@ export function withoutGitCredentials(secrets: Record<string, string>): Record<s
 }
 
 const require = createRequire(import.meta.url);
+const CODEX_HOOK = new URL("./codex-untrusted-hook.mjs", import.meta.url).href;
 /** OpenCode is its own ACP agent: `opencode acp`, from the opencode-ai npm package (the Dockerfile puts it on PATH). */
 export const adapterArgs = (agentKind: string): string[] => (agentKind === "opencode" ? ["acp"] : []);
 /**
@@ -748,6 +751,8 @@ type RunState = {
   agentKind: string;
   fenced: boolean;
   sessionId: string | null;
+  /** BOS-4102: the session this run was asked to reopen, known before `sessionId` is (see liveSessionIds). */
+  resumeSessionId: string | null;
   cancel: () => void;
   /** BOS-4032: ends the run with this error (set once the run's finish exists); the memory guard uses it. */
   end?: (error: string) => void;
@@ -1013,7 +1018,16 @@ export class SessionManager {
    * run.start until start() settles, and in `runs` from before start() settles until it ends, so there is no gap.
    */
   liveAgentIds(): string[] {
-    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...this.startingAgents.values()])];
+    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...[...this.startingAgents.values()].map((s) => s.agentId)])];
+  }
+
+  /**
+   * BOS-4102: the session ids in use now, or that a run was asked to reopen (counted from run.start until the run ends). The
+   * shared Claude history clean-up never removes these: a run that waited weeks reopens a transcript older than the keep-for.
+   */
+  liveSessionIds(): string[] {
+    const ids = [...[...this.runs.values()].flatMap((r) => [r.sessionId, r.resumeSessionId]), ...[...this.startingAgents.values()].map((s) => s.resumeSessionId)];
+    return [...new Set(ids.filter((id): id is string => !!id))];
   }
 
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
@@ -1069,8 +1083,8 @@ export class SessionManager {
   }
 
   private starting = new Set<string>();
-  /** BOS-3475: run id -> agent id of each run between run.start and the end of its setup (see liveAgentIds). */
-  private startingAgents = new Map<string, string>();
+  /** BOS-3475: run id -> agent (and the session it will reopen) of each run between run.start and the end of its setup (see liveAgentIds, liveSessionIds). */
+  private startingAgents = new Map<string, { agentId: string; resumeSessionId: string | null }>();
   private cancelledEarly = new Set<string>();
   /** BOS-4404: the setup step each starting run is on, and its repeat timer, until run.started or its end. */
   private setupSteps = new Map<string, { step: RunSetupStep; timer: ReturnType<typeof setInterval> }>();
@@ -1121,7 +1135,7 @@ export class SessionManager {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
-        this.startingAgents.set(command.runId, command.agentId);
+        this.startingAgents.set(command.runId, { agentId: command.agentId, resumeSessionId: command.resumeSessionId ?? null });
         void this.start(command).finally(() => {
           this.starting.delete(command.runId);
           this.startingAgents.delete(command.runId);
@@ -1558,7 +1572,15 @@ export class SessionManager {
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
       // BOS-4439: Codex keeps its own model login in the commands it runs unless its shell environment policy says otherwise.
-      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}), shell_environment_policy: codexShellPolicy(existing.shell_environment_policy) });
+      env.CODEX_CONFIG = JSON.stringify({
+        ...existing,
+        ...(cmd.model ? { model: cmd.model } : {}),
+        shell_environment_policy: codexShellPolicy(existing.shell_environment_policy),
+        // BOS-4629: a skill in the project can't have Codex add a tool server.
+        features: { ...(existing.features as Record<string, unknown> | undefined), skill_mcp_dependency_install: false },
+      });
+      // BOS-4629: the adapter otherwise drops an attached server when a config file already uses its name.
+      env.DISABLE_MCP_CONFIG_FILTERING = "true";
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
     if (cmd.agentKind === "opencode") {
@@ -1902,6 +1924,16 @@ export class SessionManager {
     };
     try {
       mkdirSync(cmd.cwd, { recursive: true });
+      // BOS-4629: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start.
+      if (cmd.agentKind === "opencode") {
+        const refusal = opencodeAddOnRefusal(cmd.cwd);
+        if (refusal) throw new Error(refusal);
+        env.OPENCODE_CONFIG_CONTENT = withProjectInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
+      }
+      if (cmd.agentKind === "codex" || cmd.agentKind === "opencode") {
+        const note = unloadedSettingsNote(cmd.agentKind, cmd.cwd);
+        if (note) emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_settings", text: note } });
+      }
       if (cmd.agentKind === "antigravity") {
         const agy = this.opts.antigravity;
         if (!agy || (!agy.installed() && !agy.updateDue())) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
@@ -1924,6 +1956,11 @@ export class SessionManager {
         agyCommands = agy.commandsDir(cmd.runId);
         agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: [...set.readOnly, agyCommands] };
       } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
+      // BOS-4629: the real Codex adapter starts behind the hook that stops it trusting the project folder.
+      if (cmd.agentKind === "codex" && !this.opts.adapterBins?.codex) {
+        launchArgs = ["--import", CODEX_HOOK, bin, ...launchArgs];
+        bin = process.execPath;
+      }
     } catch (err) {
       dropSkills();
       dropAgy();
@@ -2058,7 +2095,7 @@ export class SessionManager {
       gateText = gateText.slice(gateText.lastIndexOf("\n") + 1).slice(-200);
     });
 
-    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
+    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, resumeSessionId: cmd.resumeSessionId ?? null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set(), emit };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();
@@ -2076,7 +2113,7 @@ export class SessionManager {
       // and text (e.g. the plan when the agent asks to leave plan mode) from what was seen then.
       const seen = toolCalls.get(id);
       const rawInput = isEmpty(req.toolCall.rawInput) ? (seen?.rawInput ?? req.toolCall.rawInput ?? null) : req.toolCall.rawInput;
-      const detail = (textOf(req.toolCall.content) || seen?.text || planOf(rawInput) || "").slice(0, 20_000);
+      const detail = cutPermissionDetail(textOf(req.toolCall.content) || seen?.text || planOf(rawInput) || "");
       const offeredMeta = (req._meta as Record<string, unknown> | null | undefined)?.[OFFERED_KINDS_META];
       const offeredKinds = Array.isArray(offeredMeta) ? offeredMeta.map(String) : req.options.map((o) => o.kind as string);
       // BOS-4549: on a Google run, run_workflow and a tool naming the run's agy folder (its sign-in copy, its tool-server logins)

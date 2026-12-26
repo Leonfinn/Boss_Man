@@ -36,7 +36,8 @@ export async function staleVersionMessage(db: Db, companyId: string, ticketId: s
 
 /** What follows a real state change. Each is optional; the caller says what it wakes. */
 export type MoveHooks = {
-  onDone?: (ticket: TicketRow) => unknown;
+  /** BOS-4612: `deferDependents` skips releasing waiting tickets now, so a merge can record every ticket before any release. */
+  onDone?: (ticket: TicketRow, opts?: { deferDependents?: boolean }) => unknown;
   /** Opens the review round (the reviews the tier requires are requested and the reviewers woken). */
   onReview?: (ticket: TicketRow) => unknown;
   onFeature?: (featureId: string) => unknown;
@@ -157,7 +158,7 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
     systemState: target,
     columnId,
     outcome: target === "done" ? (opts.outcome ?? (t.systemState === "done" ? t.outcome : null) ?? "completed") : null,
-    ...(target === "done" ? { monitorAt: null } : {}),
+    ...(target === "done" ? { monitorAt: null, monitorOutside: null } : {}),
     // BOS-2997: Backlog takes the re-check date too (the sweep wakes the assignee when it passes). A date left over from a
     // Blocked stay is dropped on the way into Backlog, so it can never fire a wake nobody asked for.
     ...((target === "blocked" || target === "backlog") && opts.blockedUntil !== undefined

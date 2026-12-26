@@ -58,6 +58,12 @@ export type GoogleReading = { signedIn: boolean | "unknown"; lapsed?: boolean; s
 /** How long after a runner connects its queued runs are still starting up. */
 export const RUNNER_SETTLE_MS = 10 * 60_000;
 
+/**
+ * Timeout for runner workspace requests that may wait on the repo lock, reopen a worktree or fetch origin (BOS-4333).
+ * Matches the runner's 60 s fetch timeout; fast local-only reads (workspace.head, workspace.file, workspace.image) keep the 15 s default.
+ */
+export const RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS = 60_000;
+
 export function runnersService(db: Db, funding: ReturnType<typeof fundingService>) {
   let onPermission: PermissionHook | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;

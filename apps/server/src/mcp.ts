@@ -99,6 +99,8 @@ import { registerMergeLineExport } from "./mcp-merge-line.js";
 import { registerSecurityAlert } from "./mcp-security-alert.js";
 import { registerGithubReply } from "./mcp-github-reply.js";
 import type { githubWatchService } from "./services/github-watch.js";
+import type { fundingService } from "./services/funding.js";
+import { registerFiguresReading } from "./mcp-figures.js";
 import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
 import { registerAgentSetup } from "./mcp-agent-setup.js";
@@ -208,6 +210,10 @@ export type Services = {
   alerts: ReturnType<typeof alertLadder>;
   retro: ReturnType<typeof retroService>;
   serverStatus: ReturnType<typeof serverStatusService>;
+  /** The funding service, for figures_reading (BOS-4579). */
+  funding: ReturnType<typeof fundingService>;
+  /** The server clock, for readings that pin a window (BOS-4579); absent: the real clock. */
+  now?: () => Date;
   /** request_check (DR-003, BOS-316); absent where the queue is not wired. */
   checkRequests?: ReturnType<typeof checkRequestService>;
   /** What each host recorded about itself (BOS-427), for the owner-card lint's R6. */
@@ -275,7 +281,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   }
   if (retroAgent) registerRetro(server, services.retro, scope);
   registerRunTools(server, db, services, scope, hooks, undefined, withServerStatus);
-  registerRoadmap(server, db, services.work, services.planning, scope);
+  registerRoadmap(server, db, services.work, services.planning, services.decisions, scope);
   registerTicketMoves(server, db, { review: services.review, work: services.work, feedback: services.feedback, skillProposals: services.skillProposals, hostFacts: services.hostFacts, checkRequests: services.checkRequests }, scope, hooks, false);
   registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents }, scope, hooks.wake);
   registerViewImage(server, services.images, scope);
@@ -289,6 +295,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerCompanySettings(server, db, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   registerAgentSetup(server, db, scope);
+  registerFiguresReading(server, db, { funding: services.funding, now: services.now, readDiff: (ticketId, companyId) => services.review.diff(ticketId, companyId) }, scope);
   return server;
 }
 
@@ -759,10 +766,10 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "withdraw_decision",
     {
-      description: "List your own open decision cards with action list (no decisionId needed): each line has the card's id, the ticket, its first line, its age and where it sits (on the owner's queue, with the CEO until a time, or with the plan approver). Check it before you raise a card again. Take back a decision card you raised, once it no longer needs the owner: they have already acted, or the thing resolved itself. Only a card you raised and only while it is open; any ticket it blocked can move again. Say why in reason (at least 10 characters) and what replaces the card in replacedBy, both required: card:<id> (a newer open card), ticket:<ref> with when (what brings the card back), or none (then the reason must say why, 30+ characters). If the card had reached the owner, Boss Man tells them with a note on Decisions and a quiet feed note. A question card or a plan card (once its run has ended) can be withdrawn. When a card was already being re-checked before Boss Man stopped re-checks (nobody is woken for one any more), use action confirm with checked, one line on what you checked against the live state, if it still holds: the flag clears and nothing is written on the card. Boss Man refuses a confirm for a card it can see is dead.",
-      inputSchema: { decisionId: cardIdInput().optional(), reason: z.string().max(500).optional(), action: z.enum(["withdraw", "confirm", "list"]).optional(), checked: z.string().max(300).optional(), replacedBy: z.string().max(80).optional(), when: z.string().max(300).optional() },
+      description: "List your own open decision cards with action list (no decisionId needed): each line has the card's id, the ticket, its first line, its age and where it sits (on the owner's queue, with the CEO until a time, or with the plan approver). Check it before you raise a card again. Take back a decision card you raised, once it no longer needs the owner: they have already acted, or the thing resolved itself. Only a card you raised and only while it is open; any ticket it blocked can move again. Say why in reason (at least 10 characters) and what replaces the card in replacedBy, both required: card:<id> (a newer open card), ticket:<ref> with when (what brings the card back), or none (then the reason must say why, 30+ characters). If the card had reached the owner, Boss Man tells them with a note on Decisions and a quiet feed note. A question card or a plan card (once its run has ended) can be withdrawn.",
+      inputSchema: { decisionId: cardIdInput().optional(), reason: z.string().max(500).optional(), action: z.enum(["withdraw", "list"]).optional(), replacedBy: z.string().max(80).optional(), when: z.string().max(300).optional() },
     },
-    async ({ decisionId: givenId, reason, action, checked, replacedBy: givenReplacedBy, when }) => {
+    async ({ decisionId: givenId, reason, action, replacedBy: givenReplacedBy, when }) => {
       if (!scope.agentId) return fail("Only an agent's run can withdraw a decision.");
       // BOS-3182: action list reads the caller's own open cards (id, ticket, first line, age, where it sits); no id needed.
       if (action === "list") return text(myOpenCardsText(await myOpenCards(db, scope.companyId, scope.agentId), new Date()));
@@ -774,15 +781,6 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       const rb = await resolveReplacedBy(db, scope.companyId, givenReplacedBy);
       if (!rb.ok) return fail(rb.error);
       const replacedBy = rb.value;
-      if (action === "confirm") {
-        try {
-          const r = await decisions.confirmRecheck(decisionId, { agentId: scope.agentId }, checked ?? "");
-          return r ? text(`Confirmed decision ${r.id}: it stays with the owner, and nothing was written on the card.`) : fail("No open decision with that ID being re-checked.");
-        } catch (err) {
-          if (err instanceof AnswerError) return fail(err.message);
-          throw err;
-        }
-      }
       // DR-058 B: a withdraw names why and what replaces the card, so the owner is told when it had reached them.
       try {
         const r = await decisions.withdraw(decisionId, { agentId: scope.agentId }, reason, { replacedBy, when });
@@ -992,7 +990,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "runs",
     {
       description:
-        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), peak memory in bytes (peakAgentMemoryBytes for the agent program itself and peakChildrenMemoryBytes for programs it started; null when not sampled), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass offset to page through the rest: the next 100 rows start at the offset the list gave. Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price. action cost (CEO and Data & Analytics agent, read-only, BOS-3313): one run's per-turn cost records (runId): its run.cost deltas and final run.ended usage, oldest first, with the run's stored token figures; numbers and a model name only, no prompt text or secrets. History rows also carry wakeReason (why the run was woken, for runs on a ticket too) and changedAnything (true when the run's own records show a ticket move, nudge, card, commit, wiki write, check request or review; false when it only looked, including a run whose only record is a ticket reply or a chat answer (a note, BOS-3705); null when it has no reading) and batchSize (BOS-3703: how many colleagues' notes the run's wake gathered when it was the CEO's batch; null for any other run). action wakes (CEO and Data & Analytics agent, read-only, BOS-3441): the wake rows of the window (reason, status, status reason, agent, ticket, created, run id, batchSize; same from/to as history, default the last 7 days; limit up to 500, offset to page) and summary: per agent and wake reason, the ended runs, how many changed something, how many changed nothing or only posted a note (a ticket reply or a chat answer), the cost in costMicros, nothingShare (look-only over the runs with a reading) and lookOnly (of those, the runs whose only change was a note). looksLikeCheck is true when there are at least 10 readings and 9 in 10 were look-only: such a wake is a check and moves into code. action repeat_watch (CEO and Data & Analytics agent, read-only, BOS-4548): each run_repeat_watch activity row in the window, newest first, with its signals and figures: id, at, ticket, agent, runId, sent (true when the CEO note went out, false when it was only logged over the daily limit), summary, repeat {what, count}, error {text, count} and idle {minutes, spendMicros, crossed}; same from/to window and limit/offset as wakes. repeat.what and error.text are outside text (tool input and output): they come inside <untrusted> blocks, clipped to 120 characters, and notice carries the untrusted-text note; the other fields are Boss Man's own figures. action tools (CEO, read-only, BOS-4522): one run's tool calls from its stored transcript (runId), oldest first, each with tool, target (the path, search or URL of a read, edit, delete, move, search or fetch call, first line, redacted; empty for a command or any other kind, whose title can hold its text), time and result (completed, failed, or \"sent, no result\" when the call was sent and no result arrived: it may have run); titles and status only, no command bodies, tool output or secrets. Works for any run of your company, whichever harness ran it, and for a run that died.",
+        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), peak memory in bytes (peakAgentMemoryBytes for the agent program itself and peakChildrenMemoryBytes for programs it started; null when not sampled), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass offset to page through the rest: the next 100 rows start at the offset the list gave. Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price. action cost (CEO and Data & Analytics agent, read-only, BOS-3313): one run's per-turn cost records (runId): its run.cost deltas and final run.ended usage, oldest first, with the run's stored token figures; numbers and a model name only, no prompt text or secrets. History rows also carry wakeReason (why the run was woken, for runs on a ticket too) and changedAnything (true when the run's own records show a ticket move, nudge, card, commit, wiki write, check request or review; false when it only looked, including a run whose only record is a ticket reply or a chat answer (a note, BOS-3705); null when it has no reading) and batchSize (BOS-3703: how many colleagues' notes the run's wake gathered when it was the CEO's batch; null for any other run). action wakes (CEO and Data & Analytics agent, read-only, BOS-3441): the wake rows of the window (reason, status, status reason, agent, ticket, created, run id, batchSize, waitKind — \"time-only\" or \"event\" on schedule_check/monitor wakes, null on others — and waitOutside — the one-line outside reason on a time-only wake, null when none; same from/to as history, default the last 7 days; limit up to 500, offset to page; optional filters waitKind: \"time-only\" | \"event\" and missingOutside: true to list only time-only wakes with no outside line) and summary: per agent and wake reason, the ended runs, how many changed something, how many changed nothing or only posted a note (a ticket reply or a chat answer), the cost in costMicros, nothingShare (look-only over the runs with a reading) and lookOnly (of those, the runs whose only change was a note). looksLikeCheck is true when there are at least 10 readings and 9 in 10 were look-only: such a wake is a check and moves into code. action repeat_watch (CEO and Data & Analytics agent, read-only, BOS-4548): each run_repeat_watch activity row in the window, newest first, with its signals and figures: id, at, ticket, agent, runId, sent (true when the CEO note went out, false when it was only logged over the daily limit), summary, repeat {what, count}, error {text, count} and idle {minutes, spendMicros, crossed}; same from/to window and limit/offset as wakes. repeat.what and error.text are outside text (tool input and output): they come inside <untrusted> blocks, clipped to 120 characters, and notice carries the untrusted-text note; the other fields are Boss Man's own figures. action tools (CEO, read-only, BOS-4522): one run's tool calls from its stored transcript (runId), oldest first, each with tool, target (the path, search or URL of a read, edit, delete, move, search or fetch call, first line, redacted; empty for a command or any other kind, whose title can hold its text), time and result (completed, failed, or \"sent, no result\" when the call was sent and no result arrived: it may have run); titles and status only, no command bodies, tool output or secrets. Works for any run of your company, whichever harness ran it, and for a run that died.",
       inputSchema: {
         action: z.enum(["list", "message", "stop", "history", "cost", "wakes", "repeat_watch", "tools"]),
         from: z.string().max(40).optional(),
@@ -1000,6 +998,8 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         limit: z.number().int().min(1).max(500).optional(),
         offset: z.number().int().min(0).optional(),
         costCheck: z.enum(["out_of_band"]).optional(),
+        waitKind: z.enum(["time-only", "event"]).optional(),
+        missingOutside: z.boolean().optional(),
         runId: z.string().uuid().optional(),
         message: z.string().max(20_000).optional(),
         interrupt: z.boolean().optional(),
@@ -1043,8 +1043,12 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         }
         if (input.action === "wakes") {
           // BOS-3441: why agents were woken, and which wakes led to a run that changed something. Read-only.
+          if (input.waitKind === "event" && input.missingOutside) return fail("missingOutside only applies to time-only wakes.");
           const ref = await refsOf(db, scope.companyId);
-          const [lines, summary] = await Promise.all([wakeLines(db, scope.companyId, from, to, input.limit ?? 200, input.offset ?? 0), wakeSummary(db, scope.companyId, from, to)]);
+          const [lines, summary] = await Promise.all([
+            wakeLines(db, scope.companyId, from, to, input.limit ?? 200, input.offset ?? 0, { waitKind: input.waitKind, missingOutside: input.missingOutside }),
+            wakeSummary(db, scope.companyId, from, to),
+          ]);
           return text(JSON.stringify({
             from: from.toISOString(),
             to: to.toISOString(),
@@ -1912,6 +1916,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   registerViewImage(server, images, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   registerAgentSetup(server, db, scope);
+  registerFiguresReading(server, db, { funding: services.funding, now: services.now, readDiff: (ticketId, companyId) => services.review.diff(ticketId, companyId) }, scope);
   const ownTicket = async (id: string) => (await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, id), eq(tickets.companyId, scope.companyId))))[0] ?? null;
   const workFail = (err: unknown) => {
     if (err instanceof WorkError) return fail(err.message);
@@ -1919,7 +1924,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   };
 
   registerBoard(server, db, scope);
-  registerRoadmap(server, db, work, services.planning, scope);
+  registerRoadmap(server, db, work, services.planning, services.decisions, scope);
   registerTicketMoves(server, db, { review, work, feedback, skillProposals, hostFacts: services.hostFacts, checkRequests: services.checkRequests }, scope, hooks, true);
   registerNotes(server, db, scope, true, { ticketChat });
 

@@ -713,7 +713,7 @@ export async function moveWatchToChecks(db: Db, parentId: string, open: readonly
     if (p.watchOutside && o.assigneeAgentId) {
       await db
         .update(tickets)
-        .set({ monitorAt: new Date(Date.now() + 24 * 60 * 60 * 1000), monitorNote: `${DAILY_WATCH_NOTE}${p.watchingFor}`, monitorMax: WATCH_DAILY_CHECKS, monitorAttempts: 0 })
+        .set({ monitorAt: new Date(Date.now() + 24 * 60 * 60 * 1000), monitorNote: `${DAILY_WATCH_NOTE}${p.watchingFor}`, monitorOutside: p.watchOutside, monitorMax: WATCH_DAILY_CHECKS, monitorAttempts: 0 })
         .where(and(eq(tickets.id, o.id), isNull(tickets.monitorAt)));
     }
   }

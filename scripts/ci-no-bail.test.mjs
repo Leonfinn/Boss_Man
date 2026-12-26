@@ -4,12 +4,18 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
-// pnpm's own flags may sit between "pnpm" and the script name (--reporter-hide-prefix, BOS-1721).
-const run = /pnpm (-r |--filter \S+ )?((?:--[\w-]+ )*)(typecheck|test)\b/;
+// pnpm's own flags may sit between "pnpm" and the script name (--reporter-hide-prefix, BOS-1721), some with a value
+// (--filter="$PACKAGES", BOS-4826).
+const run = /pnpm (-r |--filter \S+ )?((?:--[\w-]+(?:=\S+)? )*)(typecheck|test)\b/;
 
 test("every pnpm typecheck/test run in ci.yml is recursive with --no-bail", () => {
-  const lines = ci.split("\n").filter((l) => !/^\s*#/.test(l) && run.test(l) && !/--filter/.test(l));
-  assert.ok(lines.length >= 3, "expected the check job's two steps and the worker-image run");
+  // Only a run of one named package (pnpm --filter <package> test) is left out: it has no other package to stop. A recursive
+  // run over a filtered share of the packages, as each part of the worker-image job does, is checked like the others (BOS-4865).
+  const lines = ci.split("\n").filter((l) => !/^\s*#/.test(l) && run.test(l) && !l.match(run)[1]?.startsWith("--filter "));
+  for (const script of ["typecheck", "test"]) {
+    const n = lines.filter((l) => l.match(run)[3] === script).length;
+    assert.ok(n >= 2, `expected a ${script} run in the check job and one in the worker-image job, found ${n}`);
+  }
   for (const l of lines) {
     const m = l.match(run);
     assert.equal(m[1], "-r ", `not recursive: ${l.trim()}`);

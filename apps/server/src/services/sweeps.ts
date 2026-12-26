@@ -14,6 +14,7 @@ import { retestOverlapHolds } from "./overlap-retest.js";
 import type { TrialRunners } from "./trial-clash.js";
 import { endRemergePending } from "./remerge-pending.js";
 import { alertNoBlocker } from "./no-blocker-alert.js";
+import { alertUndeliveredQuestions } from "./undelivered-messages.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
@@ -27,6 +28,7 @@ import { raiseHeldPortalCards } from "./feature-portal.js";
 import { record } from "./activity.js";
 import { planLiveNote, notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { agentWipHold, awaitingPlanApprovalSql, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, nothingToDoFor, readWipLimits, ticketIsBlocked, wasStarted, WIP_REFUSED_REASON } from "./agent-wip.js";
+import { startIdleMergeFixes } from "./merge-check-fix.js";
 import { blockedHolds, notOwnCheck, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
 import { checkPriority } from "./check-gate.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
@@ -44,6 +46,7 @@ import { progressSweep } from "./progress.js";
 import { noProgressSweep } from "./no-progress.js";
 import { runTimeLimitSweep } from "./run-time-limit.js";
 import { stepAlone, sweepStepGuard } from "./sweep-step-guard.js";
+import { closeOldReportCards } from "./chat-report-back.js";
 import { spendRateSweep } from "./spend-rate.js";
 import { CHECK_SCRIPT, runRepeatWatch } from "./run-repeat-watch.js";
 import { reconcileSweep } from "./spend-reconcile.js";
@@ -426,8 +429,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       ctx: Extract<DecisionContext, { type: "stale_blocker" }>;
     };
     const stale = new Map<string, Stale>();
-    // BOS-4056: an "until done" link to a merged, only-watching blocker is released as "until merged" (what "Drop dependency" on
-    // its card did), rather than one stale card per waiting ticket.
+    // BOS-4056: an "until done" link with no written reason to a merged, only-watching blocker is released as "until merged"
+    // (what "Drop dependency" on its card did), rather than one stale card per waiting ticket.
     const release: string[] = [];
 
     const ticketIds = [...new Set(deps.flatMap(({ dep }) => (dep.blockerTicketId ? [dep.blockerTicketId] : [])))];
@@ -537,7 +540,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (dep.until === "merged" && b.t.mergeCommit && blocked.checksTicketId !== b.t.id) continue;
         // BOS-4056: merged and watching its own after-merge work is activity, not a stall: free the link instead of flagging it.
         if (watchHolds(b.t, blocked, dep.until, ownCheckOpen.has(b.t.id))) {
-          release.push(dep.id);
+          // BOS-4696: a written reason says the wait must really last until done, so the link stays; only the card is skipped.
+          if (!dep.untilReason) release.push(dep.id);
           continue;
         }
         const idle = t.getTime() - later(later(b.t.lastActivityAt, runActivity.get(b.t.id)), settledAt.get(b.t.id))!.getTime();
@@ -590,12 +594,12 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       }
     }
 
-    // BOS-4056: release the "until done" links of merged, only-watching blockers as "until merged", which also wakes their
-    // assignees (a free ticket released by its blocker's merge). The link is kept; a blocker read as stalled above is not freed.
+    // BOS-4056: release the reason-less "until done" links of merged, only-watching blockers as "until merged", which also wakes
+    // their assignees (a free ticket released by its blocker's merge). The link is kept; a blocker read as stalled above is not freed.
     if (release.length) {
       await db
         .update(ticketDependencies)
-        .set({ until: "merged", untilReason: null, doneConfirmWokenAt: null })
+        .set({ until: "merged", doneConfirmWokenAt: null })
         .where(inArray(ticketDependencies.id, release));
     }
 
@@ -623,7 +627,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const needsLadder = !existingLadder || existingLadder.rung !== "ceo" || existingLadder.topRung !== "ceo";
       if (d.question !== e.question || JSON.stringify(d.options) !== JSON.stringify(e.options) || d.recommendedOption !== e.recommended || needsLadder) {
         const ladder: Ladder = existingLadder ? { ...existingLadder, rung: "ceo", topRung: "ceo" } : e.ctx.ladder!;
-        await db.update(decisions).set({ tier: "ceo", question: e.question, options: e.options, recommendedOption: e.recommended, context: { ...e.ctx, ladder } }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+        // BOS-3849: a changed recommended answer leaves the old reason about the wrong answer, so it goes.
+        await db
+          .update(decisions)
+          .set({ tier: "ceo", question: e.question, options: e.options, recommendedOption: e.recommended, context: { ...e.ctx, ladder }, ...(d.recommendedOption !== e.recommended ? { recommendedWhy: null } : {}) })
+          .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
       }
     }
     const toTell = new Map<string, string[]>();
@@ -762,7 +770,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     }
     const note = (w.note ?? "").replace(RETRY_MARK, "");
     const mark = `[Boss Man started this again: the earlier start never began (retry ${tries + 1} of ${limits.neverStartedRetries})]`;
-    await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, note: note ? `${note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: w.resumeRunId, causedByRunId: null });
+    await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, waitKind: w.waitKind, waitOutside: w.waitOutside, note: note ? `${note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: w.resumeRunId, causedByRunId: null });
     return true;
   }
 
@@ -997,7 +1005,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (w && ticketOpen && !retried && !w.deployId && opts.requeue) {
         const mark = `[Boss Man started this again: the earlier run sent nothing for ${ago(idle)} and was stopped as hung]`;
         // Queued, never launched past an update hold: the scheduler holds it like any work wake until the swap.
-        await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, note: w.note ? `${w.note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: null, causedByRunId: null });
+        await opts.requeue({ agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, waitKind: w.waitKind, waitOutside: w.waitOutside, note: w.note ? `${w.note}\n\n${mark}` : mark, priority: w.priority, resumeRunId: null, causedByRunId: null });
         again = true;
       }
       const who = r.agentName ?? "An agent";
@@ -2658,7 +2666,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // Waiting on a queued or running check: its result wakes the agent (BOS-1479), so a resume now only finds a check still in line.
       const [liveCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticket.id), eq(checkJobs.kind, "pre_review"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
       if (liveCheck) continue;
-      if (ticket.monitorAt) await db.update(tickets).set({ monitorAt: null, monitorNote: null }).where(and(eq(tickets.id, ticket.id), eq(tickets.monitorNote, CARRY_ON_NOTE)));
+      if (ticket.monitorAt) await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null }).where(and(eq(tickets.id, ticket.id), eq(tickets.monitorNote, CARRY_ON_NOTE)));
       await opts.wake({
         agentId: run.agentId!,
         ticketId: ticket.id,
@@ -2709,7 +2717,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     run: async (_noProgressRun: (t: Date) => Promise<{ raised: number }> = (t) => noProgress.run(t)): Promise<Pass> => {
       const t = now();
       // BOS-2160: each caught step below goes through `step`, which logs the failure, names it in `failedSteps` and,
-      // after three failing passes in a row, raises one owner card that closes itself after the step's next success.
+      // after three failing passes in a row, raises one alert that closes itself after the step's next success.
       const guard = await sweepStepGuard(db, { log: opts.log, alert: opts.alert, homeCompany: opts.homeCompany });
       const step = guard.step;
       // While the update hold is on nothing can start, so an idle ticket is not forgotten work. A hold that can't be
@@ -2753,7 +2761,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // Cards whose cause has gone close themselves here (DR-016, BOS-470), on any tier: a limit that
       // has reset, an agent that has run cleanly since, a ticket that has finished.
       const closedCards = opts.clearAlerts ? await step("close cards", () => opts.clearAlerts!(), undefined) : undefined;
+      await step("old report cards", () => closeOldReportCards(db, { now: () => t, notify: opts.notify }), 0);
       const urgentIdleResult = held ? { woken: 0 } : await step("urgent idle", () => urgentIdle(t), { woken: 0 });
+      // BOS-4386: a fix for the merge check left in Backlog or Ready with nobody on it is started, as marking it does (no other pass covers Backlog).
+      if (!held) await step("merge fix start", () => startIdleMergeFixes(db, (agentId, w) => opts.wake({ agentId, ...w, ticketId: w.ticketId ?? null } as WakeInput), t), 0);
       // BOS-3263: regular jobs whose next time has come are reopened and their assignee woken; no agent books it.
       // Before the release passes below, so a parked job whose own date has also passed is reopened by its schedule, with its reason.
       if (!held) await step("regular jobs", () => reopenDueRegularJobs(t), { reopened: 0, skipped: 0 });
@@ -2777,6 +2788,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         await step("overlap re-test", alone("overlap re-test", () => retestOverlapHolds(db, { trial: opts.trialRunners!, release: opts.releaseUnblocked!, tellCeo, now: () => t })), { projects: 0, tested: 0, released: 0, stillHeld: 0, noAnswer: 0 });
       // BOS-3568: after every release pass, a ticket the Board still shows as "no blocker recorded" past its promise is the CEO's card.
       if (!held && opts.detected) await step("no blocker recorded", () => alertNoBlocker(db, t, opts.detected!), 0);
+      // BOS-4289: a blocked ticket waiting on a dropped nudge or chain-cut wake shows as stuck work.
+      if (!held && opts.detected) await step("blocked undelivered question", () => alertUndeliveredQuestions(db, t, opts.detected!), 0);
       const missed = held ? { woken: 0, gaveUp: 0 } : await step("missed work", () => missedWork(t), { woken: 0, gaveUp: 0 });
       // After missed work, so its wakes already count against the free slots (BOS-574).
       const idleSlotsResult: { woken: number } = held ? { woken: 0 } : await step<{ woken: number }>("idle slots", () => idleSlots(t), { woken: 0 });
