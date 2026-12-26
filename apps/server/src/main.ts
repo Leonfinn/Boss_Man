@@ -3,6 +3,7 @@ import { databaseUrl } from "./database-url.js";
 import { openPglite, openPostgres } from "./db/client.js";
 import { buildApp } from "./app.js";
 import { createLeader } from "./leader.js";
+import { createRoleMemory } from "./role-memory.js";
 import { movedAwayReason } from "./services/moved-away.js";
 import { createBackground } from "./background.js";
 import { buildPortalApp } from "./portal.js";
@@ -45,10 +46,11 @@ const master = (() => {
 const { db, close } = env.DATABASE_URL ? await openPostgres(env.DATABASE_URL, { migrate: env.BOSSMAN_MIGRATE_ON_START !== "0" }) : await openPglite(env.BOSSMAN_PGLITE_DIR ?? "./data/pglite");
 
 // Who is in charge (leader.ts). BOSSMAN_LEADER_LOCK=0 turns the lock off; PGlite has none. Both mean "always the leader".
+const roleMemory = createRoleMemory(env, (m) => console.warn(m));
 const leader = createLeader({
   url: env.DATABASE_URL,
   enabled: env.BOSSMAN_LEADER_LOCK !== "0",
-  role: env.BOSSMAN_ROLE === "standby" ? "standby" : "auto",
+  role: roleMemory.startRole(),
   // Heartbeats in a row with no reply before stepping down (BOS-432). 1 = the old step-down-at-once behaviour.
   maxMisses: Number(env.BOSSMAN_LEADER_MISSES) >= 1 ? Number(env.BOSSMAN_LEADER_MISSES) : 2,
   // BOS-4041: a copy the move guide marked "moved away" never contests the lock.
@@ -275,8 +277,12 @@ leader.onPromote(async () => {
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.
-process.on("SIGUSR1", () => void leader.demote());
+process.on("SIGUSR1", () => {
+  roleMemory.save("standby");
+  void leader.demote();
+});
 process.on("SIGUSR2", () => {
+  roleMemory.save("leader");
   signalled = true;
   void leader.promote().finally(() => (signalled = false));
 });

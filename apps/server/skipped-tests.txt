@@ -4,3 +4,4 @@
 test/db-restart.test.ts | needs a real Postgres URL in the environment; the default suite uses PGlite
 test/db-pool-limits.test.ts | the real-Postgres half needs a real Postgres URL in the environment; the default suite uses PGlite
 test/leader.test.ts | needs a real Postgres URL in the environment; the default suite uses PGlite
+test/role-memory-restart.test.ts | the restart half (real main.ts) needs a real Postgres URL in the environment; the default suite uses PGlite
