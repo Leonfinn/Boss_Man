@@ -641,6 +641,18 @@ tbody tr { border-top: 1px solid var(--line); }
   table.stack-table td.stack-empty { display: none; }
 }
 
+/* BOS-3726: the wake-model picker table; on a phone the kind and the picker take the whole row so the chosen model and
+   its paying account are readable without scrolling sideways. */
+table.wake-models-table { min-width: 0; }
+.wake-models-table .wake-num { text-align: right; }
+@media (max-width: 640px) {
+  .wake-models-table .wake-num { text-align: left; }
+  table.stack-table.wake-models-table td.wake-kind-cell,
+  table.stack-table.wake-models-table td.wake-model-cell { display: block; }
+  table.stack-table.wake-models-table td.wake-kind-cell::before,
+  table.stack-table.wake-models-table td.wake-model-cell::before { display: block; margin-bottom: 4px; }
+}
+
 /* On a phone the sidebar becomes a compact bar above the page. */
 @media (max-width: 640px) {
   .side ul { flex-direction: row; flex-wrap: wrap; gap: 4px; }

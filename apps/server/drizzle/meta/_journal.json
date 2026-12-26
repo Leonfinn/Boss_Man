@@ -1814,6 +1814,27 @@
       "when": 1798224488818,
       "tag": "0277_mighty_skullbuster",
       "breakpoints": true
+    },
+    {
+      "idx": 278,
+      "version": "7",
+      "when": 1798224488819,
+      "tag": "0278_stepped_down",
+      "breakpoints": true
+    },
+    {
+      "idx": 279,
+      "version": "7",
+      "when": 1798224488820,
+      "tag": "0279_clumsy_apocalypse",
+      "breakpoints": true
+    },
+    {
+      "idx": 280,
+      "version": "7",
+      "when": 1798224488821,
+      "tag": "0280_opposite_flatman",
+      "breakpoints": true
     }
   ]
 }
