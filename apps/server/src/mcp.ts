@@ -12,13 +12,13 @@ import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_R
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
 import { OTHER_CARD_HELD, otherTicketCardsNamed, ticketHasOpenCard } from "./services/owner-todo.js";
 import { mirrorLaterReply, noteResultReported } from "./services/owner-result.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { boardWatchEnd, goLiveWaitWords, type GoLiveWait, FEATURE_STATUSES, HORIZONS, IMPORTANCE, planFirstByDefault, portalVerdict, RISK_TIERS, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, stateNoteLine, untrusted, UNTRUSTED_NOTE, isTaskSize, SIZE_SCALE, type TaskSize } from "@boss-man/shared";
+import { goLiveWaitWords, type GoLiveWait, FEATURE_STATUSES, HORIZONS, IMPORTANCE, planFirstByDefault, portalVerdict, RISK_TIERS, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, stateNoteLine, untrusted, UNTRUSTED_NOTE, isTaskSize, SIZE_SCALE, type TaskSize } from "@boss-man/shared";
+import { watchEndsFor } from "./services/watch-end.js";
 import { hashToken } from "./auth.js";
 import type { Db } from "./db/client.js";
 import { agents, companies, costEvents, decisions as decisionsTable, engagements as engagementsTable, features, keyResults, milestones, objectives, projects, runs as runsTable, runTokens, ticketDependencies, ticketImages, tickets, wakes, workflowColumns } from "./db/schema.js";
@@ -93,6 +93,7 @@ import { buildPaServer } from "./mcp-pa.js";
 import { registerRetro, registerWatchdog } from "./mcp-watchdog.js";
 import { traceCalls } from "./mcp-trace.js";
 import { guardSecrets } from "./mcp-secret-guard.js";
+import { offerByAudience, PROFILE_TOOLS, TOOL_AUDIENCE, toolRefusal, type ToolCaller } from "./mcp-audience.js";
 import { registerBoard, registerListMyWork, registerNotes, registerRequestNote, registerRoadmap } from "./mcp-board.js";
 import { registerDecisionTools } from "./mcp-decisions.js";
 import { registerMergeLineExport } from "./mcp-merge-line.js";
@@ -100,7 +101,7 @@ import { registerSecurityAlert } from "./mcp-security-alert.js";
 import { registerGithubReply } from "./mcp-github-reply.js";
 import type { githubWatchService } from "./services/github-watch.js";
 import type { fundingService } from "./services/funding.js";
-import { registerFiguresReading } from "./mcp-figures.js";
+import { holdsBranchTicket, registerFiguresReading } from "./mcp-figures.js";
 import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
 import { registerAgentSetup } from "./mcp-agent-setup.js";
@@ -241,7 +242,7 @@ export type Services = {
  * actions. Nothing that changes a ticket's state, risk, priority or work is ever registered, so
  * the Scrum Master can't close, cancel or re-rate a ticket however it is asked to.
  */
-const SCRUM_MASTER_TOOLS: ReadonlySet<string> = new Set(["tickets", "wiki", "whats_new", "list_my_work", "board", "ticket_reply", "open_attachment", "watchdog"]);
+const SCRUM_MASTER_TOOLS: ReadonlySet<string> = PROFILE_TOOLS.scrumMaster;
 
 /** Registers only the named tools on this server; the wiki among them is read-only. */
 const FEATURE_PAGE = 60;
@@ -271,9 +272,10 @@ function restrictTo(server: McpServer, only: ReadonlySet<string>) {
   }) as never;
 }
 
-function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, only?: ReadonlySet<string>, retroAgent = false, withServerStatus = true) {
+function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, only?: ReadonlySet<string>, retroAgent = false, withServerStatus = true, who: ToolCaller = null) {
   // BOS-2731: an agent's text for the wiki, tickets, replies and cards is refused if it holds a secret. Wrapped first so every registrar below is covered.
-  const server = guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" }));
+  // BOS-3722: then the caller's tool table (mcp-audience.ts): what it may not use is not listed, and a call to it gets the table's refusal.
+  const server = offerByAudience(guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" })), who);
   if (only) restrictTo(server, only);
   if (only === SCRUM_MASTER_TOOLS) {
     registerBoard(server, db, scope);
@@ -1014,7 +1016,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       if (input.action === "cost") {
         // BOS-3313: the per-turn cost data was readable only through the owner-only route, so neither the CEO nor
         // its Data & Analytics agent could show it. Same read, same readers as history, and the run must be ours.
-        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read a run's cost records.");
+        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail(toolRefusal("runs", null, input)!);
         if (!input.runId) return fail("Give the runId.");
         try {
           const data = await runs.costEvents(input.runId);
@@ -1035,7 +1037,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         return text(JSON.stringify({ runId: input.runId, outcome: run.outcome, ended: run.endedAt != null, calls }));
       }
       if (input.action === "history" || input.action === "wakes" || input.action === "repeat_watch") {
-        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail("Only your company's CEO or its Data & Analytics agent can read finished runs.");
+        if (me?.role !== "ceo" && me?.template !== "data-analytics") return fail(toolRefusal("runs", null, input)!);
         const to = input.to ? new Date(input.to) : new Date();
         const from = input.from ? new Date(input.from) : new Date(to.getTime() - 7 * 86_400_000);
         if (Number.isNaN(to.getTime()) || Number.isNaN(from.getTime())) return fail("from and to must be dates, such as 2026-11-01 or 2026-11-01T00:00:00Z.");
@@ -1079,7 +1081,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           return { ...r, costMicros: costOf.get(r.id) ?? 0, ticket: number == null ? null : t.ref, origin: number == null ? origin : null, seconds: r.endedAt ? Math.round((r.endedAt.getTime() - r.startedAt.getTime()) / 1000) : null };
         })));
       }
-      if (me?.role !== "ceo") return fail("Only your company's CEO can steer runs.");
+      if (me?.role !== "ceo") return fail(toolRefusal("runs", null, input)!);
       try {
         if (input.action === "list") return text(JSON.stringify(await runs.active(scope.companyId)));
         if (!input.runId) return fail("Give the runId.");
@@ -1108,7 +1110,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async ({ action, text: body }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role, name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-      if (me?.role !== "ceo") return fail("Only your company's CEO can change the standing rules.");
+      if (me?.role !== "ceo") return fail(TOOL_AUDIENCE.standing_rules!.refusal);
       if (action === "read") {
         const r = await getStandingRules(db, scope.companyId);
         return text(r.text ? `Standing rules (last changed by ${r.by ?? "someone"}):\n\n${r.text}` : "No standing rules are set.");
@@ -1397,7 +1399,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async ({ summary }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-      if (me?.role !== "ceo" || !scope.agentId) return fail("Only your company's CEO writes chapter handoffs.");
+      if (me?.role !== "ceo" || !scope.agentId) return fail(TOOL_AUDIENCE.handoff!.refusal);
       const c = await chapters.writeHandoff(scope.agentId, summary);
       if (!c) return fail("You have no open chapter to hand off from.");
       return text(`Handoff saved for chapter ${c.number + 1}.`);
@@ -1415,7 +1417,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async ({ answerId, verdict, note }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-      if (me?.role !== "ceo") return fail("Only your company's CEO marks the PA's answers.");
+      if (me?.role !== "ceo") return fail(TOOL_AUDIENCE.pa_verdict!.refusal);
       return (await pa.verdict(scope.companyId, answerId, verdict, note)) ? text(`Marked ${verdict}.`) : fail("No PA answer with that id in your company.");
     },
   );
@@ -1582,20 +1584,22 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
           if (!named.length) return fail(`No agent called "${who}" in your company. Give the name exactly as the board shows it (any case).`);
         }
         const start = offset ?? 0;
-        const checkedTicket = alias(tickets, "checked_ticket");
         const rows = await db
-          .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, outcome: tickets.outcome, assignee: agents.name, createdAt: tickets.createdAt, finishedAt: sql<Date | null>`case when ${tickets.systemState} = 'done' then ${finishedAtSql} end`, featureId: tickets.featureId, featureTitle: features.title, recurring: tickets.recurring, urgent: tickets.urgent, lastActivityAt: tickets.lastActivityAt, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, stateNoteStaleAt: tickets.stateNoteStaleAt, stateNoteStaleReason: tickets.stateNoteStaleReason, size: tickets.size, milestoneId: milestoneOfTicket, milestoneTitle: milestones.title, mergeCommit: tickets.mergeCommit, goLiveWait: tickets.goLiveWait, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, parentMergeCommit: checkedTicket.mergeCommit, parentWatchUntil: checkedTicket.watchUntil, parentLiveAt: checkedTicket.liveAt, parentMergedAt: checkedTicket.mergedAt })
+          .select({ id: tickets.id, companyId: tickets.companyId, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, outcome: tickets.outcome, assignee: agents.name, createdAt: tickets.createdAt, finishedAt: sql<Date | null>`case when ${tickets.systemState} = 'done' then ${finishedAtSql} end`, featureId: tickets.featureId, featureTitle: features.title, recurring: tickets.recurring, urgent: tickets.urgent, lastActivityAt: tickets.lastActivityAt, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, stateNoteStaleAt: tickets.stateNoteStaleAt, stateNoteStaleReason: tickets.stateNoteStaleReason, size: tickets.size, milestoneId: milestoneOfTicket, milestoneTitle: milestones.title, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, goLiveWait: tickets.goLiveWait, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, acceptanceCriteria: tickets.acceptanceCriteria, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion })
           .from(tickets)
           .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
           .leftJoin(features, eq(features.id, tickets.featureId))
           .leftJoin(milestones, sql`${milestones.id} = ${milestoneOfTicket}`)
-          .leftJoin(checkedTicket, eq(checkedTicket.id, tickets.checksTicketId))
           .where(where)
           .orderBy(desc(tickets.lastActivityAt))
           .limit(40)
           .offset(start);
+        const pageEnds = await watchEndsFor(
+          db,
+          rows.map((r) => ({ id: r.id, companyId: r.companyId, mergeCommit: r.mergeCommit, noCode: r.noCode, mergedAt: r.mergedAt, liveAt: r.liveAt, watchUntil: r.watchUntil, acceptanceCriteria: r.acceptanceCriteria, stateNote: r.stateNote, checksTicketId: r.checksTicketId, checksCriterion: r.checksCriterion, goLiveWait: r.goLiveWait, systemState: r.state, outcome: r.outcome })),
+        );
         const json = JSON.stringify(
-          rows.map(({ featureId, featureTitle, finishedAt, recurring, urgent, size, milestoneId, milestoneTitle, mergeCommit, goLiveWait, watchUntil, liveAt, mergedAt, parentMergeCommit, parentWatchUntil, parentLiveAt, parentMergedAt, ...r }) => {
+          rows.map(({ featureId, featureTitle, finishedAt, recurring, urgent, size, milestoneId, milestoneTitle, mergeCommit, noCode: _nc, goLiveWait, watchUntil, liveAt, mergedAt, acceptanceCriteria: _ac, checksTicketId: _ct, checksCriterion: _cc, companyId: _co, ...r }) => {
             const out = withNote(ref(r));
             const fin = finishedAt ? new Date(finishedAt) : null;
             const madeSince = sinceAt ? [...(r.createdAt >= sinceAt ? ["created"] : []), ...(fin && fin >= sinceAt ? ["finished"] : [])] : undefined;
@@ -1603,10 +1607,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
             const plan = ms ? { ...(mergeCommit && r.state !== "done" ? { merged: true } : {}), countsTowardPointsLeft: notCounted === null, ...(notCounted ? { notCountedBecause: notCounted } : {}) } : {};
             const watch = r.state === "watching"
               ? (() => {
-                  const w = boardWatchEnd(
-                    { mergeCommit, watchUntil, liveAt, mergedAt },
-                    parentMergeCommit ? { mergeCommit: parentMergeCommit, watchUntil: parentWatchUntil, liveAt: parentLiveAt, mergedAt: parentMergedAt } : null,
-                  );
+                  const w = pageEnds.get(r.id) ?? { endsAt: null, explicit: false };
                   return { watchEndsAt: w.endsAt ? w.endsAt.toISOString() : "no end date", ...(w.endsAt && !w.explicit ? { watchEndDefault: true } : {}) };
                 })()
               : {};
@@ -1619,16 +1620,19 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
         let watchLine = "";
         if (state === "watching") {
           const allWatching = await db
-            .select({ mergeCommit: tickets.mergeCommit, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, parentMergeCommit: checkedTicket.mergeCommit, parentWatchUntil: checkedTicket.watchUntil, parentLiveAt: checkedTicket.liveAt, parentMergedAt: checkedTicket.mergedAt })
+            .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, outcome: tickets.outcome, stateNote: tickets.stateNote, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, acceptanceCriteria: tickets.acceptanceCriteria, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion, goLiveWait: tickets.goLiveWait })
             .from(tickets)
             .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
             .leftJoin(features, eq(features.id, tickets.featureId))
-            .leftJoin(checkedTicket, eq(checkedTicket.id, tickets.checksTicketId))
             .where(where);
+          const allEnds = await watchEndsFor(
+            db,
+            allWatching.map((w) => ({ id: w.id, companyId: w.companyId, mergeCommit: w.mergeCommit, noCode: w.noCode, mergedAt: w.mergedAt, liveAt: w.liveAt, watchUntil: w.watchUntil, acceptanceCriteria: w.acceptanceCriteria, stateNote: w.stateNote, checksTicketId: w.checksTicketId, checksCriterion: w.checksCriterion, goLiveWait: w.goLiveWait, systemState: w.state, outcome: w.outcome })),
+          );
           let noDate = 0;
           let defaulted = 0;
           for (const w of allWatching) {
-            const we = boardWatchEnd(w, w.parentMergeCommit ? { mergeCommit: w.parentMergeCommit, watchUntil: w.parentWatchUntil, liveAt: w.parentLiveAt, mergedAt: w.parentMergedAt } : null);
+            const we = allEnds.get(w.id) ?? { endsAt: null, explicit: false };
             if (!we.endsAt) noDate++;
             else if (!we.explicit) defaulted++;
           }
@@ -1683,13 +1687,10 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
       const imagesLines = await review.imagesJobLines(ticketId, scope.companyId);
       // BOS-3681: the go-live line reads the branch only when the recorded merge shows live, so it can say "partly live".
       const liveLine = await goLiveLine(db, t, () => review.branchHasLaterCommits(t.id, scope.companyId));
-      // BOS-3949: the Board's watch end date (or "no end date"), from the same boardWatchEnd helper work.ts uses.
+      // BOS-3949 / BOS-4626: the Board's watch end date (or "no end date"), from the same look-up work.ts uses.
       const watchLine = t.systemState === "watching"
         ? await (async () => {
-            const [parent] = !t.mergeCommit && t.checksTicketId
-              ? await db.select({ mergeCommit: tickets.mergeCommit, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, t.checksTicketId))
-              : [];
-            const w = boardWatchEnd(t, parent);
+            const w = (await watchEndsFor(db, [t])).get(t.id) ?? { endsAt: null, explicit: false };
             if (!w.endsAt) return "Watch ends: no end date.";
             return `Watch ends: ${w.endsAt.toISOString().slice(0, 16).replace("T", " ")} UTC${w.explicit ? "" : " (14-day default)"}.`;
           })()
@@ -1892,16 +1893,16 @@ const NUDGE_INPUT = { agent: z.string().min(1), ticketId: z.string().uuid().opti
 /** Run tools the owner chat replaces with its own version (BOS-224). */
 const CHAT_SKIP: ReadonlySet<string> = new Set(["create_ticket", "nudge"]);
 /** The run tools a non-CEO agent's owner chat adds (BOS-1300): replying on a ticket, booking and clearing its own checks, and attaching a picture. */
-const CHAT_WORKER_RUN_TOOLS: ReadonlySet<string> = new Set(["ticket_reply", "schedule_check", "clear_check", "attach_image"]);
+const CHAT_WORKER_RUN_TOOLS: ReadonlySet<string> = PROFILE_TOOLS.chatWorker;
 
 /**
  * The owner chat's tools (v1.1): the board, plus the CEO's own run tools (BOS-224). Tickets it
  * makes are the owner's, not an agent's, and go through the same checks as the board's own forms.
  */
-function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, withRunTools: boolean, workerTools = false) {
+function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, withRunTools: boolean, workerTools = false, who: ToolCaller = null) {
   const { work, planning, feedback, notes, wiki, skills, skillProposals, review, agents: team, images, ticketChat } = services;
-  // Wrapped before any tool registers, or the registrars below keep the plain one (BOS-758).
-  const server = traceCalls(guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" })), db, scope.runId, scope.companyId);
+  // Wrapped before any tool registers, or the registrars below keep the plain one (BOS-758). BOS-3722: the caller's tool table last, so it is the outer wrapper.
+  const server = offerByAudience(traceCalls(guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" })), db, scope.runId, scope.companyId), who);
   // BOS-1300: an ordinary agent's chat also gets the ticket tools its runs have for its own tickets: reply, and book or clear a check.
   // Each of those already limits itself to the caller's company and (checks, moves) to the caller's own tickets.
   if (workerTools) {
@@ -2084,20 +2085,22 @@ export async function mcpRoutes(app: FastifyInstance, db: Db, services: Services
     // Stateless: a fresh server and transport per request.
     const [run] = await db.select({ purpose: runsTable.purpose }).from(runsTable).where(eq(runsTable.id, scope.runId));
     // A PA gets its read-only server whatever woke it (R87).
-    const [me] = scope.agentId ? await db.select({ duty: agents.duty, role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+    const [me] = scope.agentId ? await db.select({ duty: agents.duty, role: agents.role, template: agents.template, companyId: agents.companyId }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+    // BOS-3722: who is calling, for the tool table (an agent id from another company is no CEO here).
+    const who: ToolCaller = me && me.companyId === scope.companyId ? { role: me.role, template: me.template ?? null, holdsBranchTicket: await holdsBranchTicket(db, scope.companyId, scope.agentId!) } : null;
     // The Scrum Master gets its restricted server for its own runs (BOS-58); the owner's chat with it keeps the chat tools.
     const retroAgent = !!scope.agentId && run?.purpose !== "chat" && me?.duty !== "assistant" && (await services.retro.isRetroAgent(scope.companyId, scope.agentId));
     // The server view is the CEO's alone (BOS-224). In chat, only the CEO also gets its run tools:
     // another agent's chat stays board-only, so it can't outgrow its run's restrictions (BOS-58).
-    const ceo = me?.role === "ceo";
+    const ceo = who?.role === "ceo";
     const server =
       me?.duty === "assistant"
         ? buildPaServer(db, services, scope, { registerSharedTools, registerViewImage, registerBoard, registerListMyWork })
         : run?.purpose === "chat"
-          ? buildChatServer(db, services, scope, hooks, ceo, me ? runCapabilities(me, true).chatTools === "worker" : false)
+          ? buildChatServer(db, services, scope, hooks, ceo, me ? runCapabilities(me, true).chatTools === "worker" : false, who)
           : me?.duty === SCRUM_MASTER_DUTY
-            ? buildServer(db, services, scope, hooks, SCRUM_MASTER_TOOLS, retroAgent, false)
-            : buildServer(db, services, scope, hooks, undefined, retroAgent, ceo);
+            ? buildServer(db, services, scope, hooks, SCRUM_MASTER_TOOLS, retroAgent, false, who)
+            : buildServer(db, services, scope, hooks, undefined, retroAgent, ceo, who);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     reply.hijack();
     reply.raw.on("close", () => {

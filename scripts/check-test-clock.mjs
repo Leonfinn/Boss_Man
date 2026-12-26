@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 // The clock guard (BOS-3564): on 4 Dec a test's literal future blocked_until date lay in the past and every branch's quick
-// check went red, at a gate the whole team shares. This fails when a test file carries a literal YYYY-MM-DD date in the next
-// 60 days (or today) while the file reads the real clock (Date.now(), a bare new Date()), because that test stops passing on
+// check went red, at a gate the whole team shares. This fails when a test file carries a literal YYYY-MM-DD date that is today
+// or later while the file reads the real clock (Date.now(), a bare new Date()), because that test stops passing on
 // the day the date passes. Fix it the way the ticket says: make the date relative to now (apps/server/test/helpers/today.ts's
 // daysFromToday) or pin the clock (vi.setSystemTime, vi.useFakeTimers, or the test's own now/setNow);
 // or, when the date cannot reach the clock (a text the test only renders), mark it `test-clock-ok: <why>`.
 //
+// There is no "within N days" limit (BOS-4896). With one (60 days until then), a date further off passed when it was added and
+// turned main red weeks later, with no branch at fault. Without one, a passing day can only take a hit away, never add one: a
+// tree that passes today passes every later day, so only the branch that adds a date can fail for it, at its own quick check.
+// For a date that means "never", use the year 2090 or later (2099-01-01): the limit is a fixed year, so it does not move either.
+//
 // A date in a comment, and a `new Date("YYYY-MM-DD…")` (a fixed instant the test means, not "today"), are not counted.
-// Usage: check-test-clock.mjs [--root <dir>] [--today YYYY-MM-DD] [--days N] [--list]
+// Usage: check-test-clock.mjs [--root <dir>] [--today YYYY-MM-DD] [--list]
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
@@ -15,8 +20,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DOC = "BOS-3564 and apps/server/test/helpers/today.ts";
-export const WINDOW_DAYS = 60;
-const DAY_MS = 86_400_000;
+/** From this year on a literal date means "never". A fixed year, not a distance from today, so no date drifts into the rule. */
+export const NEVER_YEAR = 2090;
 const DATE_RE = /20\d{2}-\d{2}-\d{2}/g;
 const PIN_RE = /setSystemTime|useFakeTimers|fakeTimers\s*\(|vi\.setSystemTime|setNow\(/;
 // The real clock, read by a test itself: Date.now(), a bare new Date(). A `now` the test passes in (now: () => clock,
@@ -148,14 +153,14 @@ function fakeClockRanges(code) {
 
 
 /**
- * The hits in one file's source: a literal date today or within the window, in a file that reads the real clock.
+ * The hits in one file's source: a literal date today or later (before NEVER_YEAR), in a file that reads the real clock.
  * @returns {Array<{ line: number, date: string }>}
  */
-export function scanSource(src, { today, days = WINDOW_DAYS } = {}) {
+export function scanSource(src, { today }) {
   if (PIN_RE.test(src)) return [];
   if (!CLOCK_RE.test(src)) return [];
   const from = today.getTime();
-  const to = today.getTime() + days * DAY_MS;
+  const never = Date.UTC(NEVER_YEAR, 0, 1);
   const code = stripComments(src);
   const codeLines = code.split("\n");
   const sourceLines = src.split("\n");
@@ -173,7 +178,7 @@ export function scanSource(src, { today, days = WINDOW_DAYS } = {}) {
       while ((m = DATE_RE.exec(line))) {
         if (isImpossibleDay(m[0])) continue;
         const at = Date.parse(`${m[0]}T12:00:00Z`);
-        if (Number.isNaN(at) || at < from || at > to) continue;
+        if (Number.isNaN(at) || at < from || at >= never) continue;
         if (insideFixedDate(code, offset + m.index)) continue;
         if (insideExpectation(code, offset + m.index)) continue;
         if (pinned.some((span) => insidePinned(span, span.indexOf(m[0])))) continue;
@@ -215,7 +220,7 @@ function testFiles(root) {
  * The offending files and lines under root.
  * @returns {Array<{ file: string, hits: Array<{ line: number, date: string }> }>}
  */
-export function scanRepo(root, opts = {}) {
+export function scanRepo(root, opts) {
   const out = [];
   for (const file of testFiles(root)) {
     let src;
@@ -236,20 +241,18 @@ function main(argv) {
   const root = ri >= 0 ? args[ri + 1] : path.resolve(HERE, "..");
   const ti = args.indexOf("--today");
   const today = ti >= 0 ? new Date(`${args[ti + 1]}T00:00:00Z`) : new Date(new Date().toISOString().slice(0, 10) + "T00:00:00Z");
-  const di = args.indexOf("--days");
-  const days = di >= 0 ? Number(args[di + 1]) : WINDOW_DAYS;
   const list = args.includes("--list");
-  const bad = scanRepo(root, { today, days });
+  const bad = scanRepo(root, { today });
   if (list) {
     for (const { file, hits } of bad) for (const h of hits) console.log(`${file}:${h.line} ${h.date}`);
     return 0;
   }
   if (bad.length === 0) {
-    console.log(`check-test-clock: no test reads the real clock with a literal date within ${days} days of ${today.toISOString().slice(0, 10)}`);
+    console.log(`check-test-clock: no test reads the real clock with a literal date on or after ${today.toISOString().slice(0, 10)}`);
     return 0;
   }
   for (const { file, hits } of bad) {
-    for (const h of hits) console.error(`${file}:${h.line}: the literal date ${h.date} is within ${days} days of today, and this test reads the real clock.`);
+    for (const h of hits) console.error(`${file}:${h.line}: the literal date ${h.date} is today or still to come, and this test reads the real clock.`);
   }
   console.error(
     [
@@ -257,6 +260,7 @@ function main(argv) {
       "guard: a test holds a literal date it compares with the real clock (BOS-3564): it passes today and fails on the day the date passes.",
       "       Make the date relative to now (import { daysFromToday } from \"./helpers/today.js\" for a server test), or pin the clock",
       "       (vi.useFakeTimers({ toFake: [\"Date\"] }) + vi.setSystemTime(...), or the test's own now/setNow).",
+      `       For a date that means "never", use the year ${NEVER_YEAR} or later (2099-01-01).`,
       "       If the date cannot reach the clock (a text the test only renders), put `test-clock-ok: <why>` on its line or above it.",
       `       ${DOC}`,
     ].join("\n"),

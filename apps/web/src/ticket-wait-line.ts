@@ -1,4 +1,4 @@
-import { blockGroupKey, isParkedByDate, reviewStageWords, watchEndsAt } from "@boss-man/shared";
+import { blockGroupKey, isParkedByDate, reviewStageWords } from "@boss-man/shared";
 import { dayAndTimeWords, dayWords } from "./dates";
 
 /** The facts of a ticket the wait line reads (all already in the ticket page's data). */
@@ -8,6 +8,10 @@ export type WaitLineTicket = {
   goLiveNote?: { text: string } | null;
   watchingFor?: string | null;
   watchUntil?: string | null;
+  /** BOS-4626: the server's criteria-aware watch end, the same date the Board shows. */
+  watchEndsAt?: string | null;
+  /** BOS-4626: true when the server fell back to the 14-day default (no recorded date and no criteria rule). */
+  watchEndDefault?: boolean;
   liveAt?: string | null;
   mergedAt?: string | null;
   blockedUntil?: string | null;
@@ -63,8 +67,8 @@ export type WaitLine = {
 };
 
 /** The Board card's "Watching for: … · until …" words, shared so the card and the ticket page can't drift apart (BOS-3077). Ends without a full stop. */
-export function watchingWords(t: { watchingFor?: string | null; watchUntil?: string | null; watchEndsAt?: string | null }): string {
-  return `${t.watchingFor ? `Watching for: ${t.watchingFor}` : "Waiting for the agent to report the after-merge check"}${t.watchEndsAt ? ` · until ${dayWords(t.watchEndsAt)}${t.watchUntil ? "" : " (14-day default)"}` : ""}`;
+export function watchingWords(t: { watchingFor?: string | null; watchEndsAt?: string | null; watchEndDefault?: boolean }): string {
+  return `${t.watchingFor ? `Watching for: ${t.watchingFor}` : "Waiting for the agent to report the after-merge check"}${t.watchEndsAt ? ` · until ${dayWords(t.watchEndsAt)}${t.watchEndDefault ? " (14-day default)" : ""}` : ""}`;
 }
 
 /**
@@ -77,10 +81,10 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitL
     // The go-live card note (BOS-1546) already says this in its own box.
     if (t.goLiveNote) return null;
     if (t.goLiveWait) return { kind: "go-live", text: "Merged. Waiting for go-live: the work is not running on your server yet.", ownerAction: "Nothing is stuck. The update card, if one is open, is the only step." };
-    const end = watchEndsAt({ watchUntil: t.watchUntil, liveAt: t.liveAt, mergedAt: t.mergedAt });
+    // BOS-4626: the server's watch end, criteria-aware and the same date the Board card shows.
     // BOS-3157: with a card open on the ticket, "nothing here asks anything of you" would sit right above "Waiting on your decision".
     // The Board card already says it waits for the owner's answer; the page says which question, with its link.
-    const words = watchingWords({ watchingFor: t.watchingFor, watchUntil: t.watchUntil, watchEndsAt: end?.toISOString() ?? null });
+    const words = watchingWords({ watchingFor: t.watchingFor, watchEndsAt: t.watchEndsAt ?? null, watchEndDefault: t.watchEndDefault });
     if (ownerCard) return { kind: "watching", text: `Merged and live. ${words}. One question needs your answer: ${ownerCard.question}.`, ownerAction: "Nothing is stuck: the work itself is fine; the card below is the only step.", cardLink: `#/decisions/${ownerCard.id}` };
     return { kind: "watching", text: `Merged and live. ${words}.`, ownerAction: "Nothing is stuck. This is not blocked and nothing here asks anything of you." };
   }
