@@ -4,10 +4,11 @@
 // the weekly run would still be refused about 2 weeks in 3.
 //
 // The window opens when main's CHANGELOG.md names a new docs-check sha, and closes when a Release run that started after
-// it has ended (any conclusion: a refusal, a release and "nothing to release" all end it), or RELEASE_WINDOW_LIMIT_MS after
-// it opened, whichever comes first. BOS-4157: a run that failed after adding the version tags leaves a half-made release,
-// which keeps the window open until a later Release run succeeds with its release job actually run or the limit passes
-// (a new docs record carries it too; a green run that skipped the release says nothing and leaves it open).
+// it has ended (a refusal before tagging or a release that really ran end it), or RELEASE_WINDOW_LIMIT_MS after it opened,
+// whichever comes first. BOS-4157: a run that failed after adding the version tags leaves a half-made release, which keeps
+// the window open until a later Release run succeeds with its release job actually run or the limit passes (a new docs
+// record carries it too). BOS-4737: a scheduled run that skips its release job ends green without releasing, so it never
+// closes an open window (ordinary or half-made).
 // A run still going at the limit keeps it open until that run ends: its release step would be refused by a workflow change
 // that lands mid-run. While it is open the merge gate holds approved tickets whose diff touches the workflow folder or
 // changes the "Docs checked up to" line in CHANGELOG.md (mergeHolds, kind "release_window"), with their approvals kept;
@@ -171,7 +172,8 @@ const versionOfRun = (r: WorkflowRun, fallback?: string | null): string | null =
  * `taggedRuns` maps each completed non-success run id to whether its tagging step ran (true = half-made release, keeps the
  * window open; false = refused before tagging, closes as today unless a half-made release is already open; null = unreadable,
  * fail-safe keep open). `releaseRuns` maps each completed successful run id to whether its "release" job ran (true = it
- * finished the release; false = skipped, so it does not close a half-made window; null/missing = unreadable, fail-safe keep open).
+ * finished the release and closes the window; false = skipped, so it never closes an open window; null/missing = unreadable,
+ * fail-safe keep open).
  */
 export function stepWindow(
   prev: ReleaseWindowState | null,
@@ -204,9 +206,9 @@ export function stepWindow(
     let halfMade = open.halfMade;
     for (const r of completed) {
       if (r.conclusion === "success") {
-        // While a half-made release waits, only a success whose release job really ran finishes it: a scheduled run that
-        // skipped the release ends green and says nothing. A window that is not half-made closes as today.
-        const ran = halfMade ? (input.releaseRuns?.[r.id] ?? null) : true;
+        // Only a success whose "release" job really ran closes the window (BOS-4737): a scheduled run that skipped the
+        // release ends green and says nothing, so it neither closes an ordinary window nor finishes a half-made release.
+        const ran = input.releaseRuns?.[r.id] ?? null;
         if (ran === true) {
           closed = { record: open.record, openedAt: open.openedAt, closedAt: stamp, why: "release_ended", run: { id: r.id, url: r.url, conclusion: r.conclusion } };
           break;
