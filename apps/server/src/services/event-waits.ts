@@ -139,7 +139,7 @@ export async function closeWaits(db: Db, ticketId: string, reason: string, at: D
   return closed.length;
 }
 
-export type WaitWake = (agentId: string, input: { ticketId: string; reason: string; note: string }) => Promise<{ outcome: string }>;
+export type WaitWake = (agentId: string, input: { ticketId: string; reason: string; note: string; waitKind?: "time-only" | "event" | null; waitOutside?: string | null }) => Promise<{ outcome: string }>;
 
 /**
  * One pass over the open waits (the scheduler's slow pass): wakes the agent for each awaited event now on record, and closes
@@ -154,7 +154,7 @@ export async function eventWaitsPass(db: Db, at: Date, wake: WaitWake): Promise<
   for (const w of open) {
     if (paused.has(w.companyId)) continue;
     const [t] = await db.select().from(tickets).where(eq(tickets.id, w.ticketId));
-    const releaseBooking = () => db.update(tickets).set({ monitorAt: null, monitorNote: null }).where(and(eq(tickets.id, w.ticketId), eq(tickets.monitorAt, w.deadlineAt), eq(tickets.monitorNote, w.note)));
+    const releaseBooking = () => db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null }).where(and(eq(tickets.id, w.ticketId), eq(tickets.monitorAt, w.deadlineAt), eq(tickets.monitorNote, w.note)));
     if (!t || t.assigneeAgentId !== w.agentId || !WORKING_STATES.includes(t.systemState)) {
       const closed = await db.update(eventWaits).set({ closedAt: at, closedReason: "the ticket is no longer theirs to wait on" }).where(and(eq(eventWaits.id, w.id), isNull(eventWaits.closedAt))).returning({ id: eventWaits.id });
       if (closed.length) await releaseBooking();
@@ -168,6 +168,8 @@ export async function eventWaitsPass(db: Db, at: Date, wake: WaitWake): Promise<
     const woke = await wake(w.agentId, {
       ticketId: w.ticketId,
       reason: EVENT_ARRIVED_REASON,
+      waitKind: "event",
+      waitOutside: null,
       note: `You asked to be woken when ${label}: ${found}. You were waiting to re-check: ${w.note}. Act on it now. If you still need to wait for something else, call schedule_check with waitFor again; otherwise carry on or finish.`,
     });
     if (woke.outcome === "dropped") {

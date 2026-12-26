@@ -38,6 +38,7 @@ import { withoutCoreDumps } from "./no-core.js";
 import { CpuLanes, withCpuLane } from "./cpu-lanes.js";
 import { checkMigrations, journalAt, journalProblems, rebaseMigrations } from "./migrations.js";
 import { carryVerdict, nameList } from "./merge-carry.js";
+import { removeFolder } from "./remove-folder.js";
 import { trackCheckGroup, untrackCheckGroup } from "./cpu-sampler.js";
 import { checkSignoffCovers, type SignoffCover } from "./signoff-covers.js";
 import { storeEnv } from "./store.js";
@@ -244,15 +245,16 @@ export function formatDiskSize(bytes: number): string {
 }
 
 // BOS-4051: every removal of a kept scratch says which folder, how big it was and why, so the runner's log shows it.
-// Measuring awaits and a run may start meanwhile, so the reason is read again and the delete follows with no await between.
-async function removeStaleScratch(ticketId: string, dir: string, staleReason: () => string | null): Promise<boolean> {
-  if (!staleReason()) return false;
+// Measuring awaits and a run may start meanwhile, so the reason is read again and the removal follows with no await between:
+// `clear` (Workspaces.clear, BOS-4641) moves the folder out of its place, or deletes it on a host that can't fence, before it first awaits.
+async function removeStaleScratch(ticketId: string, dir: string, staleReason: () => string | null, clear: (dir: string) => Promise<boolean>): Promise<"kept" | "removed" | "failed"> {
+  if (!staleReason()) return "kept";
   const size = formatDiskSize(await diskUsage(dir));
   const why = staleReason();
-  if (!why) return false;
-  rmSync(dir, { recursive: true, force: true });
+  if (!why) return "kept";
+  if (!(await clear(dir))) return "failed"; // clear has logged it, and the hourly clean-up tries again
   console.log(`[runner] removed kept scratch of ticket ${ticketId} (${size}): ${why}`);
-  return true;
+  return "removed";
 }
 
 /** BOS-1413: a merge pinned to the reviewed head refuses any other branch commit. No pin (an older server) keeps the old behaviour. */
@@ -669,6 +671,20 @@ export class Workspaces {
   }
 
   /**
+   * Removes a checkout, or another folder an agent or a branch's own code could write in, held by the fence to that folder
+   * (BOS-4641, remove-folder.ts; in the runner's own process on a host that can't fence). Any new removal of such a folder goes
+   * through here; plain rmSync is for the runner's own files. True when it is gone. A failure is logged and the hourly clean-up
+   * tries again; with `must`, a folder still standing in its place throws instead, for a caller that can't go on with it there.
+   */
+  private async clear(target: string, must = false): Promise<boolean> {
+    const error = await removeFolder(target, { fenced: this.fenceCloneGit, asideRoot: path.join(this.root, "tmp") });
+    if (error === null) return true;
+    if (must && lstatSync(target, { throwIfNoEntry: false })) throw new Error(`Couldn't remove ${target}: ${error.slice(0, 300)}`);
+    console.warn(`[runner] couldn't remove everything in ${target}, so the hourly clean-up will try again: ${error.slice(0, 300)}`);
+    return false;
+  }
+
+  /**
    * Serialises work on one repo: in-process with a promise chain, and across processes with
    * a lock directory in the repo's folder. The lock is a lease its holder keeps touching (BOS-2089, repoLockAge):
    * one left by a dead process is taken over once its lease is REPO_LOCK_STALE_MS old.
@@ -727,7 +743,7 @@ export class Workspaces {
     // fetches or pushes, and a check worker's repo (made from a bundle) has no address at all, so for a job the
     // shared repo's own path stands in (a local path: it reaches no network).
     const url = checkJob ? await this.remoteUrl(repo).catch(() => repo) : await this.remoteUrl(repo);
-    rmSync(tmp, { recursive: true, force: true });
+    await this.clear(tmp, true);
     mkdirSync(path.dirname(tmp), { recursive: true });
     await this.git(["init", "--quiet", tmp]);
     writeFileSync(path.join(tmp, ".git", "objects", "info", "alternates"), `${path.join(repo, "objects")}\n`);
@@ -762,7 +778,7 @@ export class Workspaces {
    * the way is cleared first (BOS-634).
    */
   private async addCopy(repo: string, dir: string, commit: string, branch: string | null) {
-    if (existsSync(dir) && !existsSync(path.join(dir, ".git"))) rmSync(dir, { recursive: true, force: true });
+    if (existsSync(dir) && !existsSync(path.join(dir, ".git"))) await this.clear(dir, true);
     return this.makeClone(repo, dir, commit, branch);
   }
 
@@ -927,7 +943,7 @@ export class Workspaces {
       }
       // BOS-1476, BOS-344: an old-style review copy (a worktree, .git a file) is replaced by a clone. A review copy is
       // disposable (installed packages are reinstalled), and nothing here works on a worktree any more.
-      if (isOldStyleCopy(dir)) rmSync(dir, { recursive: true, force: true });
+      if (isOldStyleCopy(dir)) await this.clear(dir, true);
       if (existsSync(path.join(dir, ".git"))) {
         await this.gitWaitingForLocks(["checkout", "--quiet", "--force", "--detach", commit], dir, repo);
         await this.gitWaitingForLocks(["clean", "-fdq"], dir, repo);
@@ -1008,8 +1024,8 @@ export class Workspaces {
       } catch (err) {
         return { installed: false, detail: String((err as Error)?.message ?? err).slice(0, 500) };
       } finally {
-        rmSync(home, { recursive: true, force: true });
-        rmSync(this.jobTmpDir(id), { recursive: true, force: true });
+        await this.clear(home);
+        await this.clear(this.jobTmpDir(id));
         this.activeJobs.delete(id);
       }
     });
@@ -1143,7 +1159,7 @@ export class Workspaces {
       const dir = this.ticketDir(spec.ticketId);
       // The reviewer's copy goes with the ticket; nothing in it is kept.
       const review = this.reviewDir(spec.ticketId);
-      if (existsSync(path.join(review, ".git"))) rmSync(review, { recursive: true, force: true });
+      if (existsSync(path.join(review, ".git"))) await this.clear(review, true);
       await this.gitCode(["update-ref", "-d", this.reviewRef(spec.ticketId)], { cwd: repo });
       if (!existsSync(path.join(dir, ".git"))) return { savedPatch: false };
       // An old-style copy is refused and reported (the next disk report names it), never deleted here (BOS-344).
@@ -1158,15 +1174,16 @@ export class Workspaces {
         writeFileSync(this.patchFile(spec.ticketId), `${diff}\n`);
         savedPatch = true;
       }
-      rmSync(dir, { recursive: true, force: true });
+      await this.clear(dir, true);
       // The ticket is done with its copy: its kept scratch goes with it (BOS-592), like the copy's own files.
       // The server confirms that by itself (a ticket done, or a week past), so a stray release can't remove it first.
       const scratch = this.scratchDir(spec.ticketId);
       if (!opts.keepScratch) {
-        await removeStaleScratch(spec.ticketId, scratch, () => {
+        const staleReason = () => {
           const age = Date.now() - (statSync(scratch, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
           return age > RELEASED_SCRATCH_KEEP_MS ? "its work is released and the folder has been quiet" : null;
-        });
+        };
+        await removeStaleScratch(spec.ticketId, scratch, staleReason, (d) => this.clear(d));
       }
       // Turn checkpoints only matter while the ticket is being worked on.
       for (const c of await this.checkpoints(spec.projectId, spec.ticketId)) await this.git(["update-ref", "-d", c.ref], { cwd: repo });
@@ -1642,7 +1659,7 @@ export class Workspaces {
     const home = path.join(this.root, "check-jobs-home", spec.jobId);
     this.activeJobs.add(spec.jobId);
     try {
-      rmSync(dir, { recursive: true, force: true });
+      await this.clear(dir, true);
       await this.withRepoLock(spec.projectId, async () => {
         mkdirSync(path.dirname(dir), { recursive: true });
         // BOS-1544: git's own "invalid reference" reads like a bad commit id; this says where it's missing and why.
@@ -1661,12 +1678,12 @@ export class Workspaces {
         Object.assign(fence.env, hooks.limitsEnv ?? {});
         return await this.runCheck(dir, command, timeoutMs, hooks.queueMaxMs ?? VERIFY_QUEUE_MAX_MS, { onOutput: hooks.onOutput, onStart: hooks.onStart, fence }, { projectId: spec.projectId, list: hooks.scanList });
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        await this.clear(dir);
       }
     } finally {
       // The job's HOME/TMPDIR (whatever the tests left in it, and per-HOME caches) goes with the job.
-      rmSync(home, { recursive: true, force: true });
-      rmSync(this.jobTmpDir(spec.jobId), { recursive: true, force: true });
+      await this.clear(home);
+      await this.clear(this.jobTmpDir(spec.jobId));
       this.activeJobs.delete(spec.jobId);
     }
   }
@@ -2221,7 +2238,7 @@ export class Workspaces {
         const blocked = await this.scanBeforeCheck(scanDir, spec.projectId, scanList);
         if (blocked) throw new Error(`Not pushed to GitHub: the secrets scan found something in the branch.\n${blocked.slice(0, 800)}`);
       } finally {
-        rmSync(path.dirname(scanDir), { recursive: true, force: true });
+        await this.clear(path.dirname(scanDir));
       }
       const r = await this.gitCode(["push", "--quiet", "--force", url, `${commit}:refs/heads/${branch}`], { cwd: repo, env: auth });
       if (r.code !== 0) throw new Error(`Couldn't push the merge commit to ${branch} for the git host's CI: ${r.stderr.slice(0, 500)}`);
@@ -2845,6 +2862,7 @@ export class Workspaces {
    * created isn't caught), and stray temp files go. Linked copies are left alone: the server
    * decides which tickets are finished and releases those, keeping their branches. An old-style
    * worktree copy (its .git a file, BOS-344) is left alone too, with a warning: it is never deleted here.
+   * Each removal is held by the fence to its own folder (clear, BOS-4641); one that fails is logged and the pass goes on.
    */
   async housekeeping(now = Date.now()): Promise<DiskReport> {
     const removed: string[] = [];
@@ -2871,10 +2889,7 @@ export class Workspaces {
       const projectId = copyProject(dir);
       if (!projectId) {
         const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
-        if (age > 10 * 60_000) {
-          rmSync(dir, { recursive: true, force: true });
-          removed.push(ticketId);
-        }
+        if (age > 10 * 60_000 && (await this.clear(dir))) removed.push(ticketId);
         continue;
       }
       if (UUID.test(ticketId) && UUID.test(projectId)) tickets.push({ ticketId, projectId, bytes: await diskUsage(dir, seen) });
@@ -2903,9 +2918,10 @@ export class Workspaces {
         if (released && age > RELEASED_SCRATCH_KEEP_MS) return "its work is released and the folder has been quiet";
         return age > SCRATCH_KEEP_MS ? "no write for a week" : null;
       };
-      if (await removeStaleScratch(ticketId, dir, staleReason)) {
+      const outcome = await removeStaleScratch(ticketId, dir, staleReason, (d) => this.clear(d));
+      if (outcome !== "kept") {
         rmSync(this.scratchKeepMarker(ticketId), { force: true });
-        removed.push(ticketId);
+        if (outcome === "removed") removed.push(ticketId);
         continue;
       }
       scratch.push({ ticketId, bytes: await diskUsage(dir, seen) });
@@ -2920,8 +2936,7 @@ export class Workspaces {
     for (const ticketId of list(path.join(this.root, "reviews"))) {
       const dir = path.join(this.root, "reviews", ticketId);
       if (!copyProject(dir) && now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now) > 10 * 60_000) {
-        rmSync(dir, { recursive: true, force: true });
-        removed.push(ticketId);
+        if (await this.clear(dir)) removed.push(ticketId);
       }
     }
 
@@ -2931,21 +2946,19 @@ export class Workspaces {
       for (const jobId of list(path.join(this.root, sub))) {
         // A job's clone is built beside its folder as .<jobId>.new (makeClone): spared while its job is running.
         if (this.activeJobs.has(jobId.replace(/^\.(.+)\.new$/, "$1"))) continue;
-        rmSync(path.join(this.root, sub, jobId), { recursive: true, force: true });
-        removed.push(`${sub}/${jobId}`);
+        if (await this.clear(path.join(this.root, sub, jobId))) removed.push(`${sub}/${jobId}`);
       }
     }
-    // Their short temp folders (BOS-1087), spared while a running job owns them.
-    const liveTmp = new Set([...this.activeJobs].map((id) => shortTmpName(id)));
+    // Their short temp folders (BOS-1087), spared while a running job owns them. Asked again for each one: a job can start while the last one goes.
     for (const name of list(path.join(this.root, "jt"))) {
-      if (liveTmp.has(name)) continue;
-      rmSync(path.join(this.root, "jt", name), { recursive: true, force: true });
-      removed.push(`jt/${name}`);
+      if ([...this.activeJobs].some((id) => shortTmpName(id) === name)) continue;
+      if (await this.clear(path.join(this.root, "jt", name))) removed.push(`jt/${name}`);
     }
+    // Last, so a folder moved here above whose removal didn't finish is tried again once it is an hour old.
     const tmp = path.join(this.root, "tmp");
     for (const f of list(tmp)) {
       const p = path.join(tmp, f);
-      if (now - (statSync(p, { throwIfNoEntry: false })?.mtimeMs ?? now) > 3_600_000) rmSync(p, { recursive: true, force: true });
+      if (now - (statSync(p, { throwIfNoEntry: false })?.mtimeMs ?? now) > 3_600_000) await this.clear(p);
     }
 
     const repos = await Promise.all(list(reposDir).filter((n) => n.endsWith(".git")).map(async (n) => ({ projectId: n.slice(0, -4), bytes: await diskUsage(path.join(reposDir, n), seen) })));

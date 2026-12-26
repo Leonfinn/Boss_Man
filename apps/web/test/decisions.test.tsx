@@ -816,7 +816,9 @@ describe("model change cards (BOS-128)", () => {
     fireEvent.submit(screen.getByRole("button", { name: "Save and approve" }).closest("form")!);
     expect(fetch.mock.calls.some((c) => c[0] === "/api/decisions/d1/answer")).toBe(false);
 
-    // A Claude model on a Claude account fits again: the line names the account and Save is back on.
+    // A Claude model on a Claude account fits again once the program is Claude Code too (a Claude plan only works
+    // there): the line names the account and Save is back on.
+    fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "claude" } });
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
     expect((screen.getByRole("button", { name: "Save and approve" }) as HTMLButtonElement).disabled).toBe(false);
   });
