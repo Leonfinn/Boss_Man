@@ -99,10 +99,14 @@ jobs:
     # BOS-3755: 5 and 6 Dec 2026, 14 recent runs read through the public Actions API: of 13 that ran, 7 finished, in 10.8 to
     # 14.5 min (the test step is 10.3 to 14.1 of that; everything before it takes about 0.7 min), and 6 were cut off at
     # 15.1 to 15.3 min by the old 15, so the real longest run is not known (at least 15.3). GitHub reports a timed-out job
-    # as "cancelled" with no failing test, which sent BOS-3713 back three times. 25 is 1.5x the longest green run (14.5),
-    # rounded up to 5; with changes (10) ahead of it the chain is 35, far under the gate's 90 minutes (CI_TIMING.ceilingMs).
-    # If runs again end at the cap, read the "Slowest web test files" step before raising it. Was 15.
-    timeout-minutes: 25
+    # as "cancelled" with no failing test, which sent BOS-3713 back three times. If runs again end at the cap, read the
+    # "Slowest web test files" step before raising it.
+    # BOS-4826: 23 runs on main, 19 to 25 Dec 2026: 22 green in 14.1 to 24.6 min (median 18.6), one cut off at the 25 this was
+    # (run 51772970065; its second try took 24.3). No single file is to blame: the slowest takes 3 min of file time, and the
+    # suite grew from 529 to 702 files since 3 Dec, 139 to 241 of them opening a browser. 40 is 1.5x the longest green run
+    # (24.6), rounded up to 5; with changes (10) ahead of it the chain is 50, under the gate's 90 minutes
+    # (CI_TIMING.ceilingMs). A hung run still ends in 40 min. Was 25, and 15 before that.
+    timeout-minutes: 40
     env:
       # Same pin as the runner image's webkit add-on (apps/runner/Dockerfile); the tests resolve the
       # global install through NODE_PATH, as on the runner.
@@ -514,14 +518,27 @@ jobs:
   check-worker-image:
     needs: changes
     if: ${{ !startsWith(github.ref, 'refs/heads/bossman/') && needs.changes.outputs.images == 'true' }}
+    name: check-worker-image (${{ matrix.part }})
     runs-on: ubuntu-24.04
-    # BOS-3504: GitHub's machines run this job in two speeds, 27.3 to 35.8 min tests step on a fast one and 41.6 to 43.6 on a
-    # slow one (the slow spells last hours; the same run's `check` job slows by the same 1.5x). In 24 runs on 3 to 4 Dec (7 slow),
-    # the longest green run was 45.0 min and two slow runs were cut off at the old 45 with the tests still running. 70 is 1.5x
-    # the 45.0, rounded up to 5 like the other limits, and with changes (10) ahead of it the chain is 80, under the gate's
-    # 90-minute wait (CI_TIMING.ceilingMs). It still ends a hung run in 70 min instead of GitHub's 6 hours.
+    # BOS-4826: the suite is split over two machines, because one is no longer enough for it. GitHub's machines run this job at
+    # two speeds about 1.5x apart (BOS-3504), and since 3 Dec 2026 the suite has grown (server 733 to 916 test files, web 529
+    # to 702, of which 139 to 241 open a browser) and takes about 1.5x as long: the quicker runs went from 28 to 36 min up to
+    # 40 to 55, the slower ones from 40 to 45 up to 60 to 67, and two runs on 25 Dec were cut off at the 70 below. The limit
+    # can't follow: with changes (10) ahead of it 79 is the most the merge gate's 90-minute wait allows (CI_TIMING.ceilingMs).
+    # The server package is taken to be the largest share (an estimate, GitHub gave no time per package), so it runs on its own;
+    # the second part is everything that is NOT the server, so a new package is always run without a list to keep.
+    # apps/server/test/ci-worker-image-parts.test.ts checks that the parts cover every package. Before raising the limit or
+    # splitting again, read the "test minutes by package" notice each part writes.
     # Figures and run links: wiki "check-worker-image run times".
-    timeout-minutes: 70 # longest green run 45.0 min (3 Dec 2026); was 45 (cut off 2 of 7 slow runs), 90 before that
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: server
+            packages: "@boss-man/server"
+          - part: all but server
+            packages: "!@boss-man/server"
+    timeout-minutes: 70 # longest green run 67.2 min (23 Dec 2026) before the split; each part is expected well under it
     steps:
       - uses: actions/checkout@v7
       - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
@@ -540,6 +557,8 @@ jobs:
           if docker run --rm -e BOSSMAN_ROLE=check-worker -e BOSSMAN_URL=wss://example.com/api/check-worker/connect boss-man-check-worker:ci 2> err.txt; then echo "expected failure"; exit 1; fi
           grep -q "BOSSMAN_CHECK_WORKER_TOKEN_FILE" err.txt
       - name: The project's typecheck and tests inside the worker image (no skips hidden)
+        env:
+          PACKAGES: ${{ matrix.packages }}
         run: |
           # A copy owned by the image's user (uid 1000); the checkout belongs to the CI user.
           work="$RUNNER_TEMP/work"
@@ -554,13 +573,22 @@ jobs:
           # component tests fail under it ("React.act is not a function"). Tests run as tests, as in the other jobs.
           # GITHUB_ACTIONS is passed in too: the server's hot-path budget test gives GitHub's slow runners 300 ms, and
           # without it the container (still on a GitHub runner) held the dev-machine 100 ms limit and failed.
-          docker run --rm -v "$work/repo:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" --entrypoint sh \
+          # BOS-4826: PACKAGES is this part's share of the workspace. --fail-if-no-match: a renamed package fails the part
+          # instead of passing with nothing run.
+          docker run --rm -v "$work/repo:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" --entrypoint sh -e "PACKAGES=$PACKAGES" \
             -e CI=1 -e GITHUB_ACTIONS=true -e NODE_ENV=test -e BOSSMAN_REQUIRE_BROWSER=1 -e CHECK_ALL_FORCE=1 -e HOME=/home/node boss-man-check-worker:ci -c '
               pnpm install --frozen-lockfile --store-dir /tmp/pnpm-store &&
-              pnpm -r --no-bail typecheck; tc=$?;
-              pnpm -r --no-bail --reporter-hide-prefix test; ts=$?;
+              pnpm -r --no-bail --fail-if-no-match --filter="$PACKAGES" typecheck; tc=$?;
+              pnpm -r --no-bail --reporter-hide-prefix --report-summary --fail-if-no-match --filter="$PACKAGES" test; ts=$?;
               [ "$tc" = 0 ] && [ "$ts" = 0 ]' 2>&1 | tee "$RUNNER_TEMP/worker-check.log"
           rc=${PIPESTATUS[0]}
+          # BOS-4826: how long each package's tests took, as a notice anyone can read on the run's page (the raw log needs a
+          # login), so the next time this job gets slow the package is named instead of guessed at. It never fails the job.
+          node -e '
+            let r; try { r = require(process.argv[1]).executionStatus; } catch { process.exit(0); }
+            const rows = Object.entries(r).map(([p, s]) => [p.split("/").slice(-2).join("/"), (s.duration || 0) / 60000]).sort((a, b) => b[1] - a[1]);
+            console.log(`::notice title=check worker image: test minutes by package::${rows.map(([p, m]) => `${p} ${m.toFixed(1)}`).join(" | ")}`);
+          ' "$work/repo/pnpm-exec-summary.json" || true
           if [ "$rc" != 0 ]; then
             # Colour codes stripped first: they ate most of the 1500 characters and hid the error text itself (BOS-1595).
             # First the error blocks (the line and the 6 after it, for the first 4 matches), then the failed test names.

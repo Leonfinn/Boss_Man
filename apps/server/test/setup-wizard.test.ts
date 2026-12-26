@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
+import { CONNECT_OPTIONS, harnessForProvider, harnessProviders, harnessReadsAccount, modelFitProblem, modelForProvider, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { companies, runners as runnersTable, tickets } from "../src/db/schema.js";
+import { agents, companies, deployTargets, fundingSources, runners as runnersTable, secretGrants, tickets } from "../src/db/schema.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -95,16 +96,19 @@ describe("the setup wizard (R56)", () => {
     const item = async () => ((await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
     expect(await item()).toBe(false);
 
-    // An OpenRouter key, which agents could already run on but the checklist ignored.
+    // An OpenRouter key, which agents could already run on but the checklist ignored: it counts for an OpenCode CEO.
+    const openCode = (await c.req("POST", "/api/companies", { name: "Router Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string } };
     const { secret } = (await c.req("POST", "/api/secrets", { name: "App Co OpenRouter", kind: "generic", value: "sk-or-example-key" })).json();
-    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "OPENROUTER_API_KEY" });
-    expect(await item()).toBe(true);
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: openCode.company.id, envName: "OPENROUTER_API_KEY" });
+    const itemOf = async (id: string) => ((await c.req("GET", `/api/companies/${id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
+    expect(await itemOf(openCode.company.id)).toBe(true);
 
     // An existing company keeps its setup-token source and the CEO on it, whatever else is saved.
     const { secret: token } = (await c.req("POST", "/api/secrets", { name: "Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
     await c.req("POST", `/api/secrets/${token.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
     const source = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic", secretId: token.id })).json() as { id: string };
     await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
+    expect(await item()).toBe(true);
     const before = (await c.req("GET", "/api/funding-sources")).json() as Array<{ id: string; secretId: string | null }>;
     const ceoRow = (await c.req("GET", "/api/companies")).json() as Array<{ agents: Array<{ id: string; fundingSourceId: string | null }> }>;
     expect(before.find((s) => s.id === source.id)!.secretId).toBe(token.id);
@@ -138,6 +142,18 @@ describe("the setup wizard (R56)", () => {
     expect(claudeCeo.ceo.fundingSourceId).toBeNull();
     const codexCeo = (await c.req("POST", "/api/companies", { name: "Matching Co", ceo: { name: "CEO", agentKind: "codex" } })).json() as { ceo: { id: string; fundingSourceId: string | null } };
     expect(codexCeo.ceo.fundingSourceId).toBe(source.id);
+    // BOS-4794: an OpenRouter key is read only by OpenCode, so it isn't attached to a new Claude Code CEO either.
+    const c2 = await setup();
+    try {
+      const router = (await c2.req("POST", "/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+      const openRouterClaude = (await c2.req("POST", "/api/companies", { name: "Router Claude Co" })).json() as { ceo: { fundingSourceId: string | null } };
+      expect(openRouterClaude.ceo.fundingSourceId).toBeNull();
+      const openRouterOpenCode = (await c2.req("POST", "/api/companies", { name: "Router OpenCode Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { ceo: { fundingSourceId: string | null } };
+      expect(openRouterOpenCode.ceo.fundingSourceId).toBe(router.id);
+    } finally {
+      await c2.app.close();
+      await c2.close();
+    }
   });
 
   it("BOS-4646: the company item ticks from the purpose, and Boss Man's regular jobs do not tick the first ticket item", async () => {
@@ -154,6 +170,337 @@ describe("the setup wizard (R56)", () => {
     expect((await item("ticket")).done).toBe(false);
     await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Plan the launch" });
     expect((await item("ticket")).done).toBe(true);
+  });
+
+  it("BOS-4794: every pickable connect row saves a CEO setup the server accepts and starts a run on it", async () => {
+    const rows = CONNECT_OPTIONS.filter((o) => !o.notAvailable && o.id !== "other");
+    for (const o of rows) {
+      // A fresh install for each row, so an earlier row's plan is never already paying for this CEO.
+      const c = await setup();
+      try {
+        const made = (await c.req("POST", "/api/companies", { name: `Row Co ${o.id}` })).json() as { company: { id: string }; ceo: { id: string } };
+        const sourceRes = await c.req("POST", "/api/funding-sources", { name: `Row source ${o.id}`, kind: o.kind, provider: o.provider });
+        expect(sourceRes.statusCode, `${o.id}: funding source`).toBe(201);
+        const source = sourceRes.json() as { id: string };
+        const saved = await c.req("PATCH", `/api/agents/${made.ceo.id}`, { fundingSourceId: source.id, agentKind: o.harness, model: o.model });
+        expect(saved.statusCode, `${o.id}: save`).toBe(200);
+        const [row] = await c.db.select().from(agents).where(eq(agents.id, made.ceo.id));
+        expect(row, o.id).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
+        expect(harnessProviders(row!.agentKind), o.id).toContain(o.provider);
+        expect(modelFitProblem(row!.agentKind, o.provider, row!.model ?? ""), o.id).toBeNull();
+        const reg = (await c.req("POST", `/api/companies/${made.company.id}/runner`)).json() as { runnerId: string };
+        const sent: RunnerCommand[] = [];
+        c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true), o.provider === "google" ? ["antigravity"] : undefined);
+        if (o.provider === "google") {
+          const [runnerRow] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
+          c.runners.ingest(runnerRow!, { seq: 1, at: new Date().toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: [], readAt: new Date().toISOString() } });
+        }
+        await c.req("POST", `/api/agents/${made.ceo.id}/wake`, { note: "Say hello." });
+        await c.scheduler.tick();
+        const start = sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === made.ceo.id);
+        expect(start, `${o.id}: run start`).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
+      } finally {
+        await c.app.close();
+        await c.close();
+      }
+    }
+  });
+
+  it("BOS-4794: refuses an account and program that don't fit even with no model, and says what to change", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Mismatch Wizard Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const openai = (await c.req("POST", "/api/funding-sources", { name: "OpenAI key", kind: "api_payg", provider: "openai" })).json() as { id: string };
+    const refused = await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: openai.id });
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json().message).toContain("Claude Code can't run on OpenAI");
+    expect(refused.json().message).toContain("OpenCode");
+    const [afterRefusal] = await c.db.select().from(agents).where(eq(agents.id, ceo.id));
+    expect(afterRefusal).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: null });
+    // The matching program with the same account and no model is accepted, then saving a mismatched pair is refused.
+    expect((await c.req("PATCH", `/api/agents/${ceo.id}`, { agentKind: "codex", fundingSourceId: openai.id })).statusCode).toBe(200);
+    const back = await c.req("PATCH", `/api/agents/${ceo.id}`, { agentKind: "claude", fundingSourceId: openai.id });
+    expect(back.statusCode).toBe(422);
+    expect(back.json().message).toContain("Claude Code can't run on OpenAI");
+    // A new hire is refused the same way.
+    const hired = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Wrong Program", agentKind: "claude", fundingSourceId: openai.id });
+    expect(hired.statusCode).toBe(422);
+    expect(hired.json().message).toContain("Claude Code can't run on OpenAI");
+    // A Claude or ChatGPT plan is refused on a program that can't read its sign-in, and the message doesn't suggest OpenCode.
+    const plan = (await c.req("POST", "/api/funding-sources", { name: "Claude Plan", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const planHire = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Wrong Plan", agentKind: "opencode", fundingSourceId: plan.id });
+    expect(planHire.statusCode).toBe(422);
+    expect(planHire.json().message).toContain("OpenCode can't use a Claude plan");
+    expect(planHire.json().message).not.toContain("choose OpenCode");
+    const chatgpt = (await c.req("POST", "/api/funding-sources", { name: "ChatGPT Plan", kind: "subscription", provider: "openai" })).json() as { id: string };
+    for (const agentKind of ["claude", "opencode"]) {
+      const res = await c.req("PATCH", `/api/agents/${ceo.id}`, { agentKind, fundingSourceId: chatgpt.id, model: null });
+      expect(res.statusCode, agentKind).toBe(422);
+      expect(res.json().message).toContain("can't use a ChatGPT plan");
+      expect(res.json().message, agentKind).not.toContain("choose OpenCode");
+    }
+  });
+
+  it("BOS-4794: the hire auto-pick skips a plan the program can't read and saves no mismatch", async () => {
+    const c = (ctx = await setup());
+    const plan = (await c.req("POST", "/api/funding-sources", { name: "Claude Plan", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const { company } = (await c.req("POST", "/api/companies", { name: "Auto Pick Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
+    const skipped = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "OpenCode Hire", agentKind: "opencode" });
+    expect(skipped.statusCode).toBe(201);
+    expect((skipped.json() as { fundingSourceId: string | null }).fundingSourceId).toBeNull();
+    const fitted = await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Claude Hire", agentKind: "claude" });
+    expect(fitted.statusCode).toBe(201);
+    expect((fitted.json() as { fundingSourceId: string | null }).fundingSourceId).toBe(plan.id);
+  });
+
+  it("BOS-4794: a Google account counts only while its runner sign-in is good, and the start block says where to sign in", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Google Setup Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const checklist = async () => (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; label: string; done: boolean }>;
+    const block = async () => (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string; label: string; reason: string }>; noFunding: string[] };
+    const before = (await checklist()).find((i) => i.id === "credential")!;
+    expect(before.done).toBe(false);
+    expect(before.label).not.toContain("Claude");
+    expect((await block()).items.map((i) => i.id)).toEqual(["claude", "funding", "runner"]);
+    // Google AI plan: a subscription with no pasted key, signed in through Google's own tool on the runner.
+    const google = (await c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: google.id, agentKind: "antigravity", model: null })).statusCode).toBe(200);
+    // Never signed in yet: not working, and the start block names the Google sign-in and where to do it.
+    expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(false);
+    let item = (await block()).items.find((i) => i.id === "claude")!;
+    expect(item.label).toContain("Google sign-in");
+    expect(item.reason).toContain("Settings → Funding");
+    const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+    const [runnerRow] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
+    const report = async (seq: number, event: Record<string, unknown>) =>
+      c.runners.ingest(runnerRow!, { seq, at: new Date(Date.now() + seq * 1000).toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn: false, windows: [], readAt: new Date().toISOString(), ...event } as never });
+    await report(1, { signedIn: false });
+    expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(false);
+    item = (await block()).items.find((i) => i.id === "claude")!;
+    expect(item.reason).toContain("signed out");
+    await report(2, { signedIn: true });
+    expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(true);
+    expect((await block()).items.some((i) => i.id === "claude")).toBe(false);
+    await report(3, { signedIn: false });
+    expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(false);
+    // A runner where agy can't start is not ready either, and says why.
+    await report(4, { signedIn: "unknown", stopped: { reason: "agy can't start on this runner", sure: true } });
+    expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(false);
+    item = (await block()).items.find((i) => i.id === "claude")!;
+    expect(item.reason).toContain("agy can't start on this runner");
+  });
+
+  it("BOS-4794 review: the start block judges each agent's account, so a working worker isn't blocked by the CEO", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Mixed Team Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Fern Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const claude = (await c.req("POST", "/api/funding-sources", { name: "Fern Claude plan", kind: "subscription", provider: "anthropic", secretId: secret.id })).json() as { id: string };
+    const google = (await c.req("POST", "/api/funding-sources", { name: "CEO Google plan", kind: "subscription", provider: "google" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: google.id, agentKind: "antigravity", model: null })).statusCode).toBe(200);
+    const fern = (await c.req("POST", `/api/companies/${company.id}/agents`, { name: "Fern", agentKind: "claude", fundingSourceId: claude.id, model: "claude-opus-4-5" })).json() as { id: string };
+    const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+    c.runners.connect(reg.runnerId, () => true, ["antigravity"]);
+    const block = async () =>
+      (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string; label: string; reason: string }>; noFunding: string[]; blockedNames: string[]; someCanStart: boolean };
+    // Google is signed out: the CEO is blocked, Fern on a working Claude plan is not.
+    const out = await block();
+    expect(out.items.some((i) => i.id === "claude")).toBe(true);
+    expect(out.noFunding).toContain(ceo.id);
+    expect(out.noFunding).not.toContain(fern.id);
+    expect(out.blockedNames).toEqual(["the CEO"]);
+    expect(out.someCanStart).toBe(true);
+    // Once Google is signed in, nobody is blocked.
+    const [runnerRow] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
+    c.runners.ingest(runnerRow!, { seq: 1, at: new Date(Date.now() + 1000).toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: [], readAt: new Date().toISOString() } });
+    const clear = await block();
+    expect(clear.items).toEqual([]);
+    expect(clear.noFunding).toEqual([]);
+  });
+
+  it("BOS-4794 review: a keyless account counts when its program reads a granted login, as CEO and as worker", async () => {
+    const c = (ctx = await setup());
+    const checklistDone = async (companyId: string) => ((await c.req("GET", `/api/companies/${companyId}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
+    const readBlock = async (companyId: string) =>
+      (await c.req("GET", `/api/companies/${companyId}/start-block`)).json() as { items: Array<{ id: string }>; noFunding: string[]; blockedNames: string[]; ceoBlocked: boolean; someCanStart: boolean };
+
+    // A local Ollama account (no stored key) used through OPENCODE_CONFIG_CONTENT ticks the CEO's checklist and clears the bar.
+    const ollamaCo = (await c.req("POST", "/api/companies", { name: "Local Ollama Linked Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: ollamaConfig } = (await c.req("POST", "/api/secrets", { name: "Local Ollama config", kind: "generic", value: "{}" })).json();
+    await c.req("POST", `/api/secrets/${ollamaConfig.id}/grants`, { companyId: ollamaCo.company.id, envName: "OPENCODE_CONFIG_CONTENT" });
+    const ollama = (await c.req("POST", "/api/funding-sources", { name: "Local Ollama", kind: "api_payg", provider: "ollama" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${ollamaCo.ceo.id}`, { fundingSourceId: ollama.id, agentKind: "opencode", model: "qwen3:8b" })).statusCode).toBe(200);
+    expect(await checklistDone(ollamaCo.company.id)).toBe(true);
+    expect((await readBlock(ollamaCo.company.id)).items.some((i) => i.id === "claude")).toBe(false);
+
+    // The same account on workers while the CEO is on a working Claude plan: neither worker is reported blocked.
+    const mixedCo = (await c.req("POST", "/api/companies", { name: "Mixed Keyless Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: claudeToken } = (await c.req("POST", "/api/secrets", { name: "CEO Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    await c.req("POST", `/api/secrets/${claudeToken.id}/grants`, { companyId: mixedCo.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const claude = (await c.req("POST", "/api/funding-sources", { name: "CEO Claude plan", kind: "subscription", provider: "anthropic", secretId: claudeToken.id })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${mixedCo.ceo.id}`, { fundingSourceId: claude.id, agentKind: "claude", model: "claude-sonnet-4-5" })).statusCode).toBe(200);
+    const { secret: workerConfig } = (await c.req("POST", "/api/secrets", { name: "Worker Ollama config", kind: "generic", value: "{}" })).json();
+    await c.req("POST", `/api/secrets/${workerConfig.id}/grants`, { companyId: mixedCo.company.id, envName: "OPENCODE_CONFIG_CONTENT" });
+    const workerOllama = (await c.req("POST", "/api/funding-sources", { name: "Worker local Ollama", kind: "api_payg", provider: "ollama" })).json() as { id: string };
+    const fern = (await c.req("POST", `/api/companies/${mixedCo.company.id}/agents`, { name: "Fern", agentKind: "opencode", fundingSourceId: workerOllama.id, model: "qwen3:8b" })).json() as { id: string };
+    // A Claude Code worker on a keyless OpenRouter account through ANTHROPIC_AUTH_TOKEN also counts.
+    const { secret: workerAuthToken } = (await c.req("POST", "/api/secrets", { name: "Worker router token", kind: "generic", value: "sk-or-example-key" })).json();
+    await c.req("POST", `/api/secrets/${workerAuthToken.id}/grants`, { companyId: mixedCo.company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
+    const workerRouter = (await c.req("POST", "/api/funding-sources", { name: "Worker keyless router", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    const gus = (await c.req("POST", `/api/companies/${mixedCo.company.id}/agents`, { name: "Gus", agentKind: "claude", fundingSourceId: workerRouter.id, model: "claude-sonnet-4-5" })).json() as { id: string };
+    const reg = (await c.req("POST", `/api/companies/${mixedCo.company.id}/runner`)).json() as { runnerId: string };
+    c.runners.connect(reg.runnerId, () => true);
+    const mixed = await readBlock(mixedCo.company.id);
+    expect(mixed.items).toEqual([]);
+    expect(mixed.noFunding).not.toContain(fern.id);
+    expect(mixed.noFunding).not.toContain(gus.id);
+    expect(mixed.blockedNames).toEqual([]);
+    expect(mixed.ceoBlocked).toBe(false);
+
+    // Claude Code on a keyless OpenRouter account with ANTHROPIC_AUTH_TOKEN counts for the CEO too.
+    const routerCo = (await c.req("POST", "/api/companies", { name: "Router Gateway Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: authToken } = (await c.req("POST", "/api/secrets", { name: "Router auth token", kind: "generic", value: "sk-or-example-key" })).json();
+    await c.req("POST", `/api/secrets/${authToken.id}/grants`, { companyId: routerCo.company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
+    const router = (await c.req("POST", "/api/funding-sources", { name: "Router keyless", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${routerCo.ceo.id}`, { fundingSourceId: router.id, agentKind: "claude", model: "claude-sonnet-4-5" })).statusCode).toBe(200);
+    expect(await checklistDone(routerCo.company.id)).toBe(true);
+    expect((await readBlock(routerCo.company.id)).items.some((i) => i.id === "claude")).toBe(false);
+
+    // An unrelated login still doesn't tick: OpenCode on a keyless OpenRouter account reads no ANTHROPIC_AUTH_TOKEN.
+    const wrongCo = (await c.req("POST", "/api/companies", { name: "Wrong Login Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: unrelated } = (await c.req("POST", "/api/secrets", { name: "Unrelated token", kind: "generic", value: "sk-or-example-key" })).json();
+    await c.req("POST", `/api/secrets/${unrelated.id}/grants`, { companyId: wrongCo.company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
+    const router2 = (await c.req("POST", "/api/funding-sources", { name: "Router keyless 2", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${wrongCo.ceo.id}`, { fundingSourceId: router2.id })).statusCode).toBe(200);
+    expect(await checklistDone(wrongCo.company.id)).toBe(false);
+    expect((await readBlock(wrongCo.company.id)).items.some((i) => i.id === "claude")).toBe(true);
+  });
+
+  it("BOS-4794: counts a shared ranked Claude subscription from another company as a working account", async () => {
+    const c = (ctx = await setup());
+    const first = (await c.req("POST", "/api/companies", { name: "First Co" })).json() as { company: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Shared Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: first.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const shared = (await c.req("POST", "/api/funding-sources", { name: "Claude Max shared", kind: "subscription", provider: "anthropic", secretId: secret.id })).json() as { id: string };
+    await c.db.update(fundingSources).set({ fallbackRank: 1 }).where(eq(fundingSources.id, shared.id));
+    const second = (await c.req("POST", "/api/companies", { name: "Second Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    expect((await c.req("PATCH", `/api/agents/${second.ceo.id}`, { fundingSourceId: shared.id, agentKind: "claude", model: "claude-sonnet-4-5" })).statusCode).toBe(200);
+    const checklist = (await c.req("GET", `/api/companies/${second.company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(checklist.find((i) => i.id === "credential")!.done).toBe(true);
+    const block = (await c.req("GET", `/api/companies/${second.company.id}/start-block`)).json() as { items: Array<{ id: string }> };
+    expect(block.items.some((i) => i.id === "claude")).toBe(false);
+  });
+
+  it("BOS-4794: a key granted only to a deploy target is not a working account", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Deploy Grant Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Deploy Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    const [target] = await c.db.insert(deployTargets).values({ companyId: company.id, name: "prod", kind: "ssh", endpoint: "deploy@example.com" }).returning();
+    await c.db.insert(secretGrants).values({ secretId: secret.id, companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN", deployTargetId: target!.id });
+    const source = (await c.req("POST", "/api/funding-sources", { name: "Deploy Claude", kind: "api_payg", provider: "anthropic", secretId: secret.id })).json() as { id: string };
+    // Stored on the CEO (as an older save could): still not working because the grant is deploy-only.
+    await c.db.update(agents).set({ fundingSourceId: source.id }).where(eq(agents.id, ceo.id));
+    const checklist = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(checklist.find((i) => i.id === "credential")!.done).toBe(false);
+    const block = (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string }> };
+    expect(block.items.some((i) => i.id === "claude")).toBe(true);
+  });
+
+  it("BOS-4794: a granted key the CEO's program can't use does not count as a working account", async () => {
+    const c = (ctx = await setup());
+    const { company } = (await c.req("POST", "/api/companies", { name: "Wrong Key Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "OpenAI key", kind: "openai_api_key", value: "sk-example-openai-key" })).json();
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "OPENAI_API_KEY" });
+    const checklist = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(checklist.find((i) => i.id === "credential")!.done).toBe(false);
+  });
+
+  it("BOS-4794: the checklist and start block check the login the CEO's program reads, not just the provider", async () => {
+    const c = (ctx = await setup());
+    const done = async (companyId: string) => ((await c.req("GET", `/api/companies/${companyId}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>).find((i) => i.id === "credential")!.done;
+    const blocked = async (companyId: string) => ((await c.req("GET", `/api/companies/${companyId}/start-block`)).json() as { items: Array<{ id: string }> }).items.some((i) => i.id === "claude");
+
+    // Claude Code on an OpenRouter account that grants only OPENROUTER_API_KEY: Claude Code reads no OpenRouter login.
+    const routerCo = (await c.req("POST", "/api/companies", { name: "Claude On Router Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: routerKey } = (await c.req("POST", "/api/secrets", { name: "Router key", kind: "generic", value: "sk-or-example-key" })).json();
+    await c.req("POST", `/api/secrets/${routerKey.id}/grants`, { companyId: routerCo.company.id, envName: "OPENROUTER_API_KEY" });
+    const routerSource = (await c.req("POST", "/api/funding-sources", { name: "Router account", kind: "api_payg", provider: "openrouter", secretId: routerKey.id })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${routerCo.ceo.id}`, { fundingSourceId: routerSource.id })).statusCode).toBe(200);
+    expect(await done(routerCo.company.id)).toBe(false);
+    expect(await blocked(routerCo.company.id)).toBe(true);
+    // OpenCode reads OPENROUTER_API_KEY, so the same account counts once the CEO is OpenCode.
+    expect((await c.req("PATCH", `/api/agents/${routerCo.ceo.id}`, { agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4" })).statusCode).toBe(200);
+    expect(await done(routerCo.company.id)).toBe(true);
+    expect(await blocked(routerCo.company.id)).toBe(false);
+
+    // OpenCode on a Claude plan that grants CLAUDE_CODE_OAUTH_TOKEN: OpenCode reads no setup-token.
+    const planCo = (await c.req("POST", "/api/companies", { name: "OpenCode On Plan Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: planToken } = (await c.req("POST", "/api/secrets", { name: "Plan token", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    await c.req("POST", `/api/secrets/${planToken.id}/grants`, { companyId: planCo.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const planSource = (await c.req("POST", "/api/funding-sources", { name: "Plan account", kind: "subscription", provider: "anthropic", secretId: planToken.id })).json() as { id: string };
+    const refusedPlan = await c.req("PATCH", `/api/agents/${planCo.ceo.id}`, { fundingSourceId: planSource.id });
+    expect(refusedPlan.statusCode).toBe(422);
+    expect(refusedPlan.json().message).toContain("OpenCode can't use a Claude plan");
+    expect(refusedPlan.json().message).not.toContain("choose OpenCode");
+    expect((await c.db.select().from(agents).where(eq(agents.id, planCo.ceo.id)))[0]).toMatchObject({ agentKind: "opencode", fundingSourceId: null });
+    expect(await done(planCo.company.id)).toBe(false);
+    expect(await blocked(planCo.company.id)).toBe(true);
+    expect((await c.req("PATCH", `/api/agents/${planCo.ceo.id}`, { agentKind: "claude", fundingSourceId: planSource.id })).statusCode).toBe(200);
+    expect(await done(planCo.company.id)).toBe(true);
+    expect(await blocked(planCo.company.id)).toBe(false);
+
+    // Claude Code on OpenRouter through the documented gateway credential (ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN) counts.
+    const gatewayCo = (await c.req("POST", "/api/companies", { name: "Gateway Router Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: gatewayKey } = (await c.req("POST", "/api/secrets", { name: "Gateway key", kind: "generic", value: "sk-or-example-key" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${gatewayKey.id}/grants`, { companyId: gatewayCo.company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
+    await c.req("POST", `/api/secrets/${gatewayKey.id}/grants`, { companyId: gatewayCo.company.id, envName: "ANTHROPIC_BASE_URL" });
+    const gatewaySource = (await c.req("POST", "/api/funding-sources", { name: "Gateway router account", kind: "api_payg", provider: "openrouter", secretId: gatewayKey.id })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/agents/${gatewayCo.ceo.id}`, { fundingSourceId: gatewaySource.id })).statusCode).toBe(200);
+    expect(await done(gatewayCo.company.id)).toBe(true);
+    expect(await blocked(gatewayCo.company.id)).toBe(false);
+
+    // A documented local Ollama (OPENCODE_CONFIG_CONTENT) counts for OpenCode, and CODEX_API_KEY counts for Codex.
+    const localCo = (await c.req("POST", "/api/companies", { name: "Local Ollama Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string } };
+    const { secret: config } = (await c.req("POST", "/api/secrets", { name: "Local Ollama config", kind: "generic", value: "{}" })).json();
+    await c.req("POST", `/api/secrets/${config.id}/grants`, { companyId: localCo.company.id, envName: "OPENCODE_CONFIG_CONTENT" });
+    expect(await done(localCo.company.id)).toBe(true);
+    const codexCo = (await c.req("POST", "/api/companies", { name: "Codex Key Co", ceo: { name: "CEO", agentKind: "codex" } })).json() as { company: { id: string } };
+    const { secret: codexKey } = (await c.req("POST", "/api/secrets", { name: "Codex key", kind: "generic", value: "sk-example-codex-key" })).json();
+    await c.req("POST", `/api/secrets/${codexKey.id}/grants`, { companyId: codexCo.company.id, envName: "CODEX_API_KEY" });
+    expect(await done(codexCo.company.id)).toBe(true);
+    // A Claude Code CEO can't use CODEX_API_KEY.
+    const codexOnClaude = (await c.req("POST", "/api/companies", { name: "Codex Key Claude Co" })).json() as { company: { id: string } };
+    const { secret: codexKey2 } = (await c.req("POST", "/api/secrets", { name: "Codex key 2", kind: "generic", value: "sk-example-codex-key" })).json();
+    await c.req("POST", `/api/secrets/${codexKey2.id}/grants`, { companyId: codexOnClaude.company.id, envName: "CODEX_API_KEY" });
+    expect(await done(codexOnClaude.company.id)).toBe(false);
+  });
+
+  it("BOS-4794: the picker's saved OpenRouter and Claude-plan sets start a run with a login the program reads", async () => {
+    const c = (ctx = await setup());
+    const pick = async (o: { provider: string; kind: string; harness: string }, current: { companyId: string; ceoId: string }, grantEnv: string, secretKind: string) => {
+      const value = secretKind === "claude_oauth_token" ? "sk-ant-oat01-example-token-value" : "sk-or-example-key";
+      const { secret } = (await c.req("POST", "/api/secrets", { name: `Picker ${o.provider}`, kind: secretKind, value })).json() as { secret: { id: string } };
+      await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: current.companyId, envName: grantEnv });
+      const source = (await c.req("POST", "/api/funding-sources", { name: `Picker source ${o.provider}`, kind: o.kind, provider: o.provider, secretId: secret.id })).json() as { id: string };
+      const harness = harnessForProvider(o.provider, o.harness, o.kind);
+      const model = modelForProvider(o.provider, harness, null, o.harness);
+      expect(harnessReadsAccount(o.provider, o.kind, harness)).toBe(true);
+      expect((await c.req("PATCH", `/api/agents/${current.ceoId}`, { fundingSourceId: source.id, agentKind: harness, model })).statusCode).toBe(200);
+      const reg = (await c.req("POST", `/api/companies/${current.companyId}/runner`)).json() as { runnerId: string };
+      const sent: RunnerCommand[] = [];
+      c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true));
+      await c.req("POST", `/api/agents/${current.ceoId}/wake`, { note: "Say hello." });
+      await c.scheduler.tick();
+      const start = sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === current.ceoId);
+      expect(start).toMatchObject({ agentKind: harness, fundingSourceId: source.id, model });
+      const checklist = (await c.req("GET", `/api/companies/${current.companyId}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+      expect(checklist.find((i) => i.id === "credential")!.done).toBe(true);
+    };
+    // A new Claude Code CEO picks an OpenRouter key: it moves to OpenCode with the row's model and starts.
+    const first = (await c.req("POST", "/api/companies", { name: "Picker Router Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    await pick({ provider: "openrouter", kind: "api_payg", harness: "claude" }, { companyId: first.company.id, ceoId: first.ceo.id }, "OPENROUTER_API_KEY", "generic");
+    // An OpenCode CEO picks a Claude plan: it moves to Claude Code with its own default model and starts.
+    const second = (await c.req("POST", "/api/companies", { name: "Picker Plan Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
+    await pick({ provider: "anthropic", kind: "subscription", harness: "opencode" }, { companyId: second.company.id, ceoId: second.ceo.id }, "CLAUDE_CODE_OAUTH_TOKEN", "claude_oauth_token");
   });
 
   it("gives a company with no repo a list that can finish: no git token or checks, first task finished", async () => {
@@ -179,10 +526,11 @@ describe("the setup wizard (R56)", () => {
   it("names what keeps agents from starting, and clears it as each must-have is set (BOS-2814)", async () => {
     const c = (ctx = await setup());
     const { company, ceo } = (await c.req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
-    const read = async () => (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string; reason: string }>; noFunding: string[] };
+    const read = async () => (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string; label: string; reason: string }>; noFunding: string[] };
     const first = await read();
     expect(first.items.map((i) => i.id)).toEqual(["claude", "funding", "runner"]);
-    expect(first.items.find((i) => i.id === "funding")!.reason).toBe("the CEO has no Claude account to run on yet");
+    expect(first.items.find((i) => i.id === "claude")!.label).toBe("an account to run on");
+    expect(first.items.find((i) => i.id === "funding")!.reason).toBe("the CEO has no account to run on yet");
     expect(first.items.find((i) => i.id === "runner")!.reason).toBe("the runner isn't connected");
     expect(first.noFunding).toContain(ceo.id);
     const { secret } = (await c.req("POST", "/api/secrets", { name: "Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
