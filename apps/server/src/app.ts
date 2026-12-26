@@ -49,6 +49,7 @@ import { runnerWatchService } from "./services/runner-watch.js";
 import { runnerReportService } from "./services/runner-report.js";
 import { createErrorBuffer, logCompany, logMessage } from "./services/error-buffer.js";
 import { serverStatusService } from "./services/server-status.js";
+import { stoppedChecksNote } from "./services/merge-land.js";
 import { updateImpactService } from "./services/update-impact.js";
 import { WRAP_LINE } from "./services/watch-triggers.js";
 import { failuresForStatus } from "./services/merge-failures.js";
@@ -140,6 +141,7 @@ import { secretScanService } from "./services/secret-scan.js";
 import { CEO_EVERY_MS, PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
 import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus, stallStanding } from "./services/merge-stall.js";
 import { milestoneRiskService } from "./services/milestone-risk.js";
+import { milestoneDateService } from "./services/milestone-date.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
 import { ownerMoveRefusal, watchingSweep } from "./services/watching-state.js";
 import { parkWaitingChecks, splitStuckWatches } from "./services/after-merge-check-tickets.js";
@@ -1397,6 +1399,7 @@ export async function buildApp(opts: AppOptions) {
     branchClash: (ticketId) => review.branchClash(ticketId),
     signoffCovers: (ticketId, signed, head) => review.signoffCovers(ticketId, signed, head),
     signoffWithdraw: (ticketId, cardHead, head, why) => review.withdrawStaleSignoff(ticketId, cardHead, head, why),
+    stuckChangesRequested: (t) => review.sweepStuckChangesRequested(t),
     expireSkills: () => skillProposals.expireOld(),
     // Stalled runs go to the Scrum Master first (BOS-119); `alerts` is built below.
     alert: (input) => alerts.raise(input),
@@ -1450,6 +1453,9 @@ export async function buildApp(opts: AppOptions) {
       throw err;
     }
   });
+  // BOS-3745: the owner's answer to a proposed milestone date changes the date itself (or keeps it) and tells the PM.
+  const milestoneDates = milestoneDateService(db, { wake: (agentId, input) => scheduler.notify(agentId, { ...input, priority: 2 }), now: opts.now });
+  decisionsSvc.setMilestoneDateHook((ctx, companyId, answer, card) => milestoneDates.answered(ctx, companyId, answer, card));
   // A limit or auth failure closes into one card per account (DR-017 B, BOS-469 point 3): the agent's own
   // funding source, or the one the run used when it says so.
   const limitRequeues = limitRequeue(db, { now: opts.now ?? (() => new Date()) });
@@ -1509,12 +1515,15 @@ export async function buildApp(opts: AppOptions) {
   });
   // The stuck-work ledger (DR-085, BOS-3245): deadlines from stored rows, one fault card per key on the ladder, the
   // delivering wake's receipt. main.ts runs its pass every minute on the leader.
+  // BOS-4499: the live merge phases (review.runningMerges, built below); read lazily since review is built after the ledger.
+  let liveMergePhases: () => Promise<Map<string, string>> = async () => new Map();
   const ledger = stuckLedger(db, {
     alerts,
     updateWaits: () => currentUpdateWaits(),
     homeCompany: serverCo,
     // BOS-3247: the merge line's kinds read the train's seated tickets (leader memory) and the owner's sign-off facts.
     trainSeats: () => trainSeatList(db),
+    mergePhases: () => liveMergePhases(),
     ownerHeld: (companyId, projectId) => ownerSignedOffHeld(db, companyId, projectId, (opts.now?.() ?? new Date())),
     // BOS-3248: the free-capacity kinds count free slots as the scheduler does, and the kinds where Boss Man starts the work
     // itself wake the assignee through the scheduler's own notify (so quiet hours, holds and loop limits apply as to any wake).
@@ -1525,6 +1534,8 @@ export async function buildApp(opts: AppOptions) {
     dailyInstallWatch: (companyId) => dailyInstallWatch(db, companyId),
     log: (m) => app.log.warn(m),
     now: opts.now,
+    // BOS-3545: the daily funding readback reads each provider's own figure with the key the source uses.
+    fundingReading: (sourceId, at) => funding.readbackReading(sourceId, at),
   });
   // Cost sanity check (BOS-1866): a run whose cost disagrees with its tokens at list price raises one CEO alert, through
   // the ledger's one fault writer (BOS-3249, design 3.2) so it carries a fault key.
@@ -1688,10 +1699,17 @@ export async function buildApp(opts: AppOptions) {
     githubRateLimit,
     alert: (input) => alerts.raise(input),
     preflightActive: (ticketId) => ciPreflightLate?.isRunning(ticketId) ?? false,
+    // BOS-4575: the move-to-review hook may have died (a restart or a failed open) before a resubmitted ticket's round opened.
+    openReviewRound: (ticketId) => scheduler.onTicketReview(ticketId, null),
     now: opts.now,
     log: (m) => app.log.warn(m),
   });
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
+  // BOS-4499: the merge phase words for a running slot's fault (the same holderPhase wording server_status and the Merges tab use).
+  liveMergePhases = async () =>
+    new Map(
+      await Promise.all(review.runningMerges().map(async (r) => [r.ticketId, (await review.seatPhase(r.ticketId)).phase] as const)),
+    );
   // The main-CI watcher (BOS-1072): a ticket for each distinct failing step of GitHub CI on main.
   const mainCi = mainCiService(db, {
     gitHosts,
@@ -3891,12 +3909,13 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
       if (!t) return reply.code(404).send({ error: "not_found" });
+      let result: Awaited<ReturnType<typeof review.cancelMerge>>;
       try {
-        await review.cancelMerge(id, { by: `the owner (${await ownerName(req)})`, companyId: t.companyId });
+        result = await review.cancelMerge(id, { by: `the owner (${await ownerName(req)})`, companyId: t.companyId });
       } catch (err) {
         return reviewErrors(reply)(err);
       }
-      return { stopped: true, message: "The merge attempt is being stopped: it gives up its place in line within about 30 seconds. The ticket stays approved and in review." };
+      return { stopped: true, stoppedChecks: result.stoppedChecks, message: `The merge attempt is being stopped: it gives up its place in the merge queue within about 30 seconds. ${stoppedChecksNote(result.stoppedChecks)} The ticket stays approved and in review.` };
     });
     // Try the ticket's pull request again now, rather than waiting for the sync (R59).
     owner.post("/api/tickets/:id/pull-request/merge", async (req, reply) => review.mergePullRequest(IdParam.parse(req.params).id).catch(reviewErrors(reply)));

@@ -1314,7 +1314,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (keptEnd && watchUntil) watchNote = `\n\nThe watch keeps its end date, ${watchUntil.toISOString()}. Pass watch_until to change it.`;
       if (watching_for?.trim()) {
         // BOS-3707: a watch with no outside reason any more keeps no daily re-read from the one before.
-        if (!watch_outside?.trim()) await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorAttempts: 0 }).where(and(eq(tickets.id, ticketId), like(tickets.monitorNote, `${DAILY_WATCH_NOTE}%`)));
+        if (!watch_outside?.trim()) await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null, monitorAttempts: 0 }).where(and(eq(tickets.id, ticketId), like(tickets.monitorNote, `${DAILY_WATCH_NOTE}%`)));
         if (watch_trigger) watchNote += `\n\nWatch trigger: ${watch_trigger}. Boss Man wakes you on this ticket when it happens.`;
         else if (watch_outside?.trim()) {
           // BOS-3707: only a watch for what Boss Man can't see is re-read every day.
