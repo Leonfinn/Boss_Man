@@ -3,6 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Runner, SelfDeploy } from "../src/pages/Settings";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -115,6 +116,24 @@ describe("Settings → Runner during a planned swap (BOS-382 slice D)", () => {
     // The release notice (BOS-2713) is there, and the "What happens in an update?" guide link follows the plain line.
     expect(screen.getByTestId("release-notice")).toBeTruthy();
     expect(screen.getByRole("link", { name: /What happens in an update\?/ }).getAttribute("href")).toMatch(/\/guides\/how-updates-work$/);
+  });
+
+  // BOS-4180: "nothing to do now" must not stand under a notice that asks the owner to run a command or fix a setting.
+  it.each([
+    ["a container without a log limit", { composeLogCaps: { uncapped: ["db"], ceilingMb: 30, checkedAt: "2020-01-01T00:00:00Z" } }],
+    ["a watch setting that was ignored", { watch: { version: 1, enabled: true, checkedAt: null, state: "healthy", consecutiveFails: 0, alertChannel: "none", heartbeatConfigured: false, downSince: null, pausedUntil: null, lastIncident: null, configWarnings: ["HEARTBEAT_URL was ignored."] } }],
+  ])("on an image install with %s the plain line points at the notice", async (_what, extra) => {
+    stubFetchByUrl({
+      "/api/runner-report": { live: [live], update: null },
+      "/api/maintenance": { on: false, last: null },
+      "/api/maintenance/history": [],
+      "/api/self-deploy": { enabled: false },
+      "/api/self-deploy/wait": {},
+      "/api/self-deploy/history": [],
+      "/api/release-watch": { active: true, current: "202611280514", channel: "stable", enabled: true, ntfy: false, checkedAt: null, couldntCheck: false, available: null, install: { linked: true, updater: { stage: "idle", version: null, error: null, report: null, ...extra } } },
+    });
+    render(<SelfDeploy go={() => {}} />);
+    expect((await screen.findByTestId("updates-image-line")).textContent).toBe("You run 202611280514. New releases appear here; see the notice above for what to do now.");
   });
 
   it("the fleet list tags a swapping runner Updating and a frozen one Paused", async () => {
