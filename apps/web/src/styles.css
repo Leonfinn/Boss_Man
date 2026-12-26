@@ -225,6 +225,7 @@ p { margin: 0; }
 .field select { min-width: 0; text-overflow: ellipsis; }
 .field label { font-size: 13px; font-weight: 500; }
 .field input, .field select { min-height: 40px; padding: 6px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--field); color: var(--ink); }
+.funding-key-field select { padding: 6px 12px 6px 8px; font-size: 14px; }
 
 /* ---------- Auth ---------- */
 .auth { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
