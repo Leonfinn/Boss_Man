@@ -240,6 +240,24 @@ export function FundingField({ id, model, agentKind, value, onChange, sources, l
   );
 }
 
+/** BOS-3590: the account's name, how it charges beside it, and a "no price known" mark for an unpriced model. */
+export function AgentChargeBeside({ a }: { a: Pick<AgentRow, "id" | "model" | "funding" | "fundingKind" | "fundingProvider"> }) {
+  const charge = fundingChargeBeside(a.fundingKind);
+  const noPrice = unpricedModelWarning(a.fundingKind, a.model, a.fundingProvider);
+  return (
+    <>
+      {a.funding}
+      {charge ? ` · ${charge}` : ""}
+      {noPrice ? (
+        <span className="tag amber" data-testid={`no-price-known-${a.id}`} title={noPrice}>
+          {" "}
+          no price known
+        </span>
+      ) : null}
+    </>
+  );
+}
+
 /** How hard the model thinks; the run skips a level the model doesn't offer and says so in the runner log. */
 function ThinkingField({ id, value, onChange }: { id: string; value: string; onChange: (v: string) => void }) {
   return (
@@ -1134,9 +1152,6 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
     // A subscription shows tokens; otherwise the month's money with its coverage. A month with unpriced runs shows the
     // coverage note even when the counted cost is $0, so a fully unpriced month never reads as "N tokens" (no price known).
     const used = a.fundingKind === "subscription" || (!a.month.costMicros && !(a.month.costCoverage?.unpricedRuns ?? 0)) ? `${compact(a.month.tokens)} tokens` : <MoneyFigure micros={a.month.costMicros} coverage={a.month.costCoverage} />;
-    // BOS-3590: beside the paying account's name, how it charges; and "no price known" when its model has no known price.
-    const charge = fundingChargeBeside(a.fundingKind);
-    const noPrice = unpricedModelWarning(a.fundingKind, a.model, a.fundingProvider);
     return (
       <li key={a.id} className="card agent-card">
         <div
@@ -1229,7 +1244,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
               )}
             </div>
             <div className="muted agent-stats">
-              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ? (<>{a.funding}{charge ? ` · ${charge}` : ""}</>) : (usable.length > 0 ? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <button type="button" className="linkish" onClick={() => setOpen(a.id)}>Choose one</button></span> : <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>)}{noPrice ? (<><span className="tag amber" data-testid={`no-price-known-${a.id}`} title={noPrice}> no price known</span></>) : null} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
+              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ? <AgentChargeBeside a={a} /> : usable.length > 0 ? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <button type="button" className="linkish" onClick={() => setOpen(a.id)}>Choose one</button></span> : <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
             </div>
             {a.offUntil && !a.retiredAt && (
               <div className="muted agent-stats" data-testid={`off-until-${a.id}`}>

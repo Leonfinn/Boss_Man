@@ -1539,7 +1539,7 @@ function AssignedAgents({ s }: { s: FundingStatus }) {
   const list = s.assignedAgents ?? [];
   const manyCompanies = new Set(list.map((a) => a.companyId)).size > 1;
   return (
-    <div className="muted" style={{ fontSize: 13 }} data-testid={`funding-agents-${s.source.id}`}>
+    <div className="muted" style={{ fontSize: 13, overflowWrap: "anywhere" }} data-testid={`funding-agents-${s.source.id}`}>
       {list.length ? (
         <>
           Agents set to this account:{" "}
