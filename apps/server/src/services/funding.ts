@@ -319,6 +319,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
    * server_status: a failed call stores nothing, so without this each load would wait 10s again.
    * shortcut: lost on restart, harmless because a restart is a fresh reason to try once. */
   const lastFailed = new Map<string, number>();
+  /** BOS-4729: bumped when a source's key or provider changes, so a refresh that started on the old account
+   * cannot store its reading or failure backoff after the change.
+   * shortcut: lost on restart, harmless because a restart also clears any refresh still under way. */
+  const readingsVersion = new Map<string, number>();
 
   /** Don't re-ask Synthetic within this window after a failed call (BOS-239, review round 2). */
   const PROVIDER_QUOTA_FAIL_BACKOFF_MS = 60_000;
@@ -328,6 +332,26 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
 
   /** How old a stored account balance may be before it stops being shown as the current balance (BOS-4260). */
   const PROVIDER_ACCOUNT_MAX_AGE_MS = 24 * 60 * 60_000;
+
+  /**
+   * BOS-4729: a source's key or provider changed, so it now points at a different account. Drop every reading saved
+   * from the old one — Ollama/OpenRouter usage, Synthetic's quota readings and warnings, hold samples, window history
+   * and hold records — plus its failure backoffs, and bump the revision so an in-flight refresh can't write an old
+   * account's reading or backoff when it returns.
+   */
+  async function clearAccountReadings(id: string, tx: Db = db) {
+    readingsVersion.set(id, (readingsVersion.get(id) ?? 0) + 1);
+    refreshing.delete(id);
+    lastFailed.delete(id);
+    lastFailed.delete(usageFailedKey(id));
+    lastFailed.delete(accountFailedKey(id));
+    await tx.delete(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, id));
+    await tx.delete(providerQuotaReadings).where(eq(providerQuotaReadings.fundingSourceId, id));
+    await tx.delete(providerQuotaWarnings).where(eq(providerQuotaWarnings.fundingSourceId, id));
+    await tx.delete(quotaSamples).where(eq(quotaSamples.fundingSourceId, id));
+    await tx.delete(fundingWindowSummaries).where(eq(fundingWindowSummaries.fundingSourceId, id));
+    await tx.delete(fundingQuotaHolds).where(eq(fundingQuotaHolds.fundingSourceId, id));
+  }
 
   /** The split between companies, or none when it can't be read: it must not take the card's balances and limits down with it. */
   async function weekByCompany(source: FundingRow, at: Date) {
@@ -432,8 +456,10 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
   /** Reads the provider again when the stored reading is stale, keeping the last good one when a call fails. */
   async function refreshProviderUsage(source: FundingRow): Promise<void> {
     if (source.provider !== "openrouter") return;
+    const version = readingsVersion.get(source.id) ?? 0;
     const takenAt = now();
     const reading = await callProviderUsage(source);
+    if ((readingsVersion.get(source.id) ?? 0) !== version) return;
     if (!reading || reading.usedMicros === null) {
       // Store nothing on failure, so remember the attempt: the next few loads reuse the old reading
       // instead of each waiting on the provider again (BOS-3337, review).
@@ -535,7 +561,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     const failedAt = lastFailed.get(accountFailedKey(source.id));
     const backingOff = failedAt !== undefined && now().getTime() - failedAt < PROVIDER_QUOTA_FAIL_BACKOFF_MS;
     if (stale && !backingOff) {
+      const version = readingsVersion.get(source.id) ?? 0;
       const reading = await callProviderAccount(source);
+      if ((readingsVersion.get(source.id) ?? 0) !== version) return null;
       if (!reading) {
         // Keep the old reading for a failed call, the same rule the other provider figures use.
         lastFailed.set(accountFailedKey(source.id), now().getTime());
@@ -673,9 +701,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     if (source.provider !== "synthetic") return null;
     const running = refreshing.get(source.id);
     if (running) return running;
-    const p = (async () => {
+    const version = readingsVersion.get(source.id) ?? 0;
+    let p!: Promise<ProviderQuota | null>;
+    p = (async () => {
       const takenAt = now();
       const q = await callProviderQuota(source);
+      if ((readingsVersion.get(source.id) ?? 0) !== version) return null;
       // A failure keeps the last good reading: nothing new is stored, so the age shows how old it is.
       if (q.used !== null && q.limit !== null) {
         const previous = await newestReading(source.id);
@@ -693,7 +724,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         lastFailed.set(source.id, takenAt.getTime());
       }
       return q;
-    })().finally(() => refreshing.delete(source.id));
+    })().finally(() => {
+      if (refreshing.get(source.id) === p) refreshing.delete(source.id);
+    });
     refreshing.set(source.id, p);
     return p;
   }
@@ -898,15 +931,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     async update(id: string, patch: Partial<typeof fundingSources.$inferInsert>) {
       const [prev] = await db.select({ secretId: fundingSources.secretId, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));
       const [row] = await db.update(fundingSources).set(patch).where(eq(fundingSources.id, id)).returning();
-      // A changed key or provider belongs to a different account: drop cached provider readings and failure backoffs,
-      // so the old account's balance isn't shown for up to a day or until the 5-minute refresh passes (BOS-4260 review).
+      // A changed key or provider belongs to a different account: drop every reading saved from the old account
+      // and its failure backoffs, so nothing old is shown or used by the quota hold (BOS-4260 review, BOS-4729).
       const keyChanged = patch.secretId !== undefined && patch.secretId !== prev?.secretId;
       const providerChanged = patch.provider !== undefined && patch.provider !== prev?.provider;
-      if (keyChanged || providerChanged) {
-        await db.delete(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, id));
-        lastFailed.delete(usageFailedKey(id));
-        lastFailed.delete(accountFailedKey(id));
-      }
+      if (keyChanged || providerChanged) await clearAccountReadings(id);
       return row!;
     },
 
@@ -928,7 +957,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           const [row] = await tx.insert(fundingSources).values(save.create).returning();
           return { row: row! } as const;
         }
+        const [prev] = await tx.select({ secretId: fundingSources.secretId, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, save.id));
         const [row] = await tx.update(fundingSources).set(save.patch).where(eq(fundingSources.id, save.id)).returning();
+        const keyChanged = save.patch.secretId !== undefined && save.patch.secretId !== prev?.secretId;
+        const providerChanged = save.patch.provider !== undefined && save.patch.provider !== prev?.provider;
+        if (keyChanged || providerChanged) await clearAccountReadings(save.id, tx);
         return { row: row! } as const;
       });
     },

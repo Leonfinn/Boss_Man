@@ -318,6 +318,31 @@ describe("a run placed on a ranked Claude account (BOS-383)", () => {
     expect(JSON.stringify(await t.db.select().from(secretAccessLog))).not.toContain(second);
   });
 
+  // BOS-4729: a ranked Claude account's attached key is that run's login. Changing its provider must never send the
+  // old login to the new provider: a provider change while ranked is refused, and clearing the rank detaches the key.
+  it("never sends an old ranked account's login after its provider changes", async () => {
+    const c = await company("App Co");
+    const second = `${TOKEN.slice(0, -4)}5555`;
+    const defaultId = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude one", kind: "claude_oauth_token", value: TOKEN } })).json().secret.id;
+    await t.app.inject({ method: "POST", url: `/api/secrets/${defaultId}/grants`, headers: { cookie }, payload: { companyId: c, envName: "CLAUDE_CODE_OAUTH_TOKEN" } });
+    const secondId = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude two", kind: "claude_oauth_token", value: second } })).json().secret.id;
+    const src = (await t.app.inject({ method: "POST", url: "/api/funding-sources", headers: { cookie }, payload: { name: "Max two", kind: "subscription", provider: "anthropic", secretId: secondId, fallbackRank: 2 } })).json();
+    const [a] = await t.db.insert(agents).values({ companyId: c, name: "A", role: "worker", agentKind: "claude" }).returning();
+    const [onSecond] = await t.db.insert(runs).values({ companyId: c, agentId: a!.id, fundingSourceId: src.id }).returning();
+    expect(await t.secrets.resolveCompanyEnv(c, "run", onSecond!.id)).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: second });
+
+    // Changing the provider while it is still a ranked Claude account is refused: the old login stays on Anthropic.
+    const refused = await t.app.inject({ method: "PATCH", url: `/api/funding-sources/${src.id}`, headers: { cookie }, payload: { provider: "synthetic" } });
+    expect(refused.statusCode).toBe(400);
+    expect(await t.secrets.resolveCompanyEnv(c, "run", onSecond!.id)).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: second });
+
+    // Clearing the rank and changing provider detaches the old login; the run gets the company default, never second.
+    const moved = await t.app.inject({ method: "PATCH", url: `/api/funding-sources/${src.id}`, headers: { cookie }, payload: { provider: "synthetic", fallbackRank: null } });
+    expect(moved.statusCode).toBe(200);
+    expect(moved.json().secretId).toBeNull();
+    expect(await t.secrets.resolveCompanyEnv(c, "run", onSecond!.id)).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: TOKEN });
+  });
+
   // BOS-3385: runs now record the agent's own account too. An account with no order keeps the company's default
   // token, and so does an infinite-model run on a ranked one, as before.
   it("keeps the company's default login for an unranked account and for an infinite-model run", async () => {

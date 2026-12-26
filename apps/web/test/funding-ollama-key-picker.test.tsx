@@ -128,6 +128,31 @@ describe("Ollama funding source key picker (BOS-4260)", () => {
     await waitFor(() => expect(bodies.patches.at(-1)).toEqual(expect.objectContaining({ secretId: null })));
   });
 
+  it("warns before saving that an edited source's current key belongs to the old provider and will be taken off", async () => {
+    const source = { ...baseSource, id: "f1", name: "Ollama Cloud", kind: "api_payg", provider: "ollama", secretId: "sec-1" };
+    stubFunding([source]);
+    render(<Funding company={company} onChanged={() => {}} />);
+
+    fireEvent.click(await screen.findByLabelText("Edit Ollama Cloud"));
+    await screen.findByLabelText("Ollama account key");
+    expect(screen.queryByTestId("funding-key-removed-warning")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "openrouter" } });
+    const warning = screen.getByTestId("funding-key-removed-warning");
+    expect(warning.textContent).toContain("The current key belongs to Ollama and will be taken off when you save.");
+    expect(warning.textContent).toContain("Choose a key for OpenRouter");
+    // Picking a key for the new provider says the old one still comes off and the new one goes on instead.
+    fireEvent.change(await screen.findByLabelText("OpenRouter account key"), { target: { value: "sec-2" } });
+    expect(screen.getByTestId("funding-key-removed-warning").textContent).toContain(
+      "The current key belongs to Ollama and will be taken off when you save. The OpenRouter key you chose will be attached instead.",
+    );
+    // A provider that doesn't use an attached key still says the old key comes off.
+    fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "openai" } });
+    expect(screen.getByTestId("funding-key-removed-warning").textContent).toContain(
+      "The current key belongs to Ollama and will be taken off when you save. OpenAI sources don't use an attached key.",
+    );
+  });
+
   it("clears the old provider's key when the provider changes: the new key provider asks for one, another sends none", async () => {
     const source = { ...baseSource, id: "f1", name: "Ollama Cloud", kind: "subscription", provider: "ollama", secretId: "sec-1" };
     const bodies = stubFunding([source]);
