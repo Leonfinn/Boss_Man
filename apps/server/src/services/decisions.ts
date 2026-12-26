@@ -2103,22 +2103,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     }
     // An approved plan stays: a later plan from someone else never replaces it.
     if (t && plan && !t.planApprovedAt) await db.update(tickets).set({ plan, lastActivityAt: now() }).where(eq(tickets.id, t.id));
-    const same = t && plan && run?.agentId ? await samePlanCard(runner.companyId, t.id, run.agentId, "permission", plan) : undefined;
-    if (t && run?.agentId && same) {
-      // The card's answer goes to the request that waits now.
-      const [moved] = await db
-        .update(decisions)
-        .set({ dedupeKey: `permission:${event.requestId}`, context: mergeContext({ runnerId: runner.id, runId: event.runId, requestId: event.requestId }) })
-        .where(and(eq(decisions.id, same.id), eq(decisions.status, "open")))
-        .returning({ id: decisions.id });
-      if (moved) {
-        await holdForSamePlan(runner.companyId, t.id, run.agentId, same.id);
-        return { outcome: same.tier === "ceo" ? ("ceo" as const) : ("owner" as const), rule: "Plans are approved before work starts", decisionId: same.id };
-      }
-    }
     // The review policy says who approves a plan: the owner, the CEO, or an agent. A CEO's own plan always goes to the owner.
     let tier: "owner" | "ceo" = "owner";
     let forAgentId: string | null = null;
+    let fallback: string | null | undefined;
     if (t && agent?.role !== "ceo") {
       const ref = ruleFor(await effectivePolicy(db, t), t.risk).planApprover;
       // shortcut: "none" on a plan-first ticket still goes to the CEO (someone must release plan mode); skip only if owners ask for auto-approval.
@@ -2126,22 +2114,38 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       else if (ref !== "owner") {
         tier = "ceo";
         const r = await resolveActor(db, t.companyId, ref, run?.agentId ?? null);
-        if (r.note) await record(db, { companyId: t.companyId, kind: "review_fallback", summary: r.note, ticketId: t.id });
+        fallback = r.note;
         if (ref !== "ceo" && !r.note) forAgentId = r.agent?.id ?? null;
       }
     }
     // A plan put to the CEO (not to a named approver) waits on the ladder too, so it stays off the
     // owner's queue until the CEO passes it on or the 5-minute handover runs out (BOS-119).
-    let ladder: Ladder | undefined;
     let ceoId: string | undefined;
     if (tier === "ceo" && !forAgentId) {
       const [ceo] = await db.select({ id: agents.id, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, runner.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-      if (ceo && !ceo.paused) {
-        ceoId = ceo.id;
-        const since = now().toISOString();
-        ladder = { rung: "ceo", since, minutes: CEO_HANDOVER_MINUTES, ticketId: t?.id ?? null, about: run?.agentId ? [run.agentId] : [], hops: [{ to: "ceo", at: since, why: "the plan is the CEO's to approve" }] };
-      } else tier = "owner";
+      if (ceo && !ceo.paused) ceoId = ceo.id;
+      else tier = "owner";
     }
+    const same = t && plan && run?.agentId ? await samePlanCard(runner.companyId, t.id, run.agentId, "permission", plan) : undefined;
+    // Kept only while it sits with whoever a new card would go to, so a resend never gets past a stricter rule.
+    // A CEO card the ladder has handed to the owner still counts as the CEO's.
+    const fits = same && ((same.tier === tier && same.forAgentId === forAgentId) || (ceoId && same.tier === "owner" && (same.context as { ladder?: Ladder }).ladder?.rung === "owner"));
+    if (t && run?.agentId && same && fits) {
+      const held = same.context as { requestId?: string; earlierRequestIds?: string[] };
+      // The card's answer goes to the request that waits now.
+      const [moved] = await db
+        .update(decisions)
+        .set({ dedupeKey: `permission:${event.requestId}`, context: mergeContext({ runnerId: runner.id, runId: event.runId, requestId: event.requestId, earlierRequestIds: [...(held.earlierRequestIds ?? []), held.requestId] }) })
+        .where(and(eq(decisions.id, same.id), eq(decisions.status, "open")))
+        .returning({ id: decisions.id });
+      if (moved) {
+        await holdForSamePlan(runner.companyId, t.id, run.agentId, same.id);
+        return { outcome: same.tier === "ceo" ? ("ceo" as const) : ("owner" as const), rule: "Plans are approved before work starts", decisionId: same.id };
+      }
+    }
+    if (t && fallback) await record(db, { companyId: t.companyId, kind: "review_fallback", summary: fallback, ticketId: t.id });
+    const since = now().toISOString();
+    const ladder: Ladder | undefined = ceoId ? { rung: "ceo", since, minutes: CEO_HANDOVER_MINUTES, ticketId: t?.id ?? null, about: run?.agentId ? [run.agentId] : [], hops: [{ to: "ceo", at: since, why: "the plan is the CEO's to approve" }] } : undefined;
     const [row] = await db
       .insert(decisions)
       .values({
@@ -2906,6 +2910,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           if (send(runner.id, { type: "permission.decide", runId: p.runId, requestId: p.requestId, verdict: d.answer === ALLOW || d.answer === APPROVE_PLAN ? "allow" : "deny" })) resent++;
           continue;
         }
+        // A plan card that was replaced, or moved to a later send, already stands for this request: raising it again would bring the older plan back.
+        const [planCard] = await db
+          .select({ id: decisions.id })
+          .from(decisions)
+          .where(and(eq(decisions.companyId, runner.companyId), sql`${decisions.context}->>'plan' = 'true'`, sql`(${decisions.context}->>'requestId' = ${p.requestId} or ${decisions.context}->'earlierRequestIds' @> to_jsonb(${p.requestId}::text))`))
+          .limit(1);
+        if (planCard) continue;
         const [ev] = await db
           .select({ payload: runnerEvents.payload })
           .from(runnerEvents)
@@ -4489,7 +4500,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             .values({
               companyId: d.companyId,
               kind: "question",
-              question: `Your answer "${answer}" to "${d.question}" couldn't reach the company's runner, which is offline. It will be sent when the runner reconnects. If the agent waits more than 10 minutes, the request is refused.`,
+              question: `Your answer "${answer}" to "${d.question}" couldn't reach the company's runner, which is offline. It will be sent when the runner reconnects. ${ctx.plan && ctx.ticketId ? "If the agent stops waiting first, your answer still counts." : "If the agent waits more than 10 minutes, the request is refused."}`,
               options: ["Got it"],
               recommendedOption: "Got it",
               dedupeKey: `undelivered:${id}`,

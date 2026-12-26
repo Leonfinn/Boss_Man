@@ -344,6 +344,8 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     mode: z.enum(["plan"]).optional(),
     /** BOS-4818: the ticket's plan is approved, so a reopened session still in plan mode leaves it. An older runner ignores this. */
     leavePlanMode: z.boolean().optional(),
+    /** BOS-4818: a plan answer wakes this run's ticket, so an unanswered plan ends the turn; absent, it is denied. */
+    planWakes: z.boolean().optional(),
     /** Git workspace (R38): the run works in the ticket's worktree instead of cwd. */
     workspace: z.object({ projectId: Uuid, ticketId: Uuid, repoUrl: z.string(), baseRef: z.string(), review: z.boolean().optional() }).optional(),
     /**

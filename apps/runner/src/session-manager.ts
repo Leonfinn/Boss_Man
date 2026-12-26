@@ -2207,7 +2207,7 @@ export class SessionManager {
           settle("lapsed");
         }, this.opts.permissionTimeoutMs ?? 10 * 60_000);
         state.pendingPermissions.set(requestId, settle);
-        if (req.toolCall.kind === "switch_mode") state.planWaits.add(requestId);
+        if (cmd.planWakes && req.toolCall.kind === "switch_mode") state.planWaits.add(requestId);
       });
       emit({
         type: "run.permission_request",

@@ -3,9 +3,10 @@
 // permission request carrying the plan, and approval lets it carry on.
 import { randomUUID } from "node:crypto";
 import http from "node:http";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { SessionManager } from "../src/session-manager.js";
@@ -64,6 +65,45 @@ async function planningModel(seen: { tools: string[][]; systemPlanMode: boolean;
   return `http://127.0.0.1:${(server!.address() as { port: number }).port}`;
 }
 
+/** A scripted agent asks to switch mode and nobody answers. `answer` is what the runner told it. */
+async function unanswered(planWakes: boolean | undefined) {
+  const dir = mkdtempSync(path.join(tmpdir(), "bm-plan-wait-"));
+  const dump = path.join(dir, "answer.json");
+  const events: RunnerEvent[] = [];
+  let done!: () => void;
+  const ended = new Promise<void>((r) => (done = r));
+  const manager: SessionManager = new SessionManager({
+    mcpUrl: "http://127.0.0.1:9/mcp",
+    baseEnv: { PATH: process.env.PATH },
+    adapterBins: { opencode: fileURLToPath(new URL("fake-acp.mjs", import.meta.url)) },
+    resolveEnv: async () => ({ DUMP: dump, FAKE_PERMISSION_KIND: "switch_mode", FAKE_PERMISSION_OPTIONS: JSON.stringify([{ optionId: "yes", name: "Allow", kind: "allow_once" }, { optionId: "no", name: "Reject", kind: "reject_once" }]) }),
+    permissionTimeoutMs: 100,
+    emit: (e) => {
+      events.push(e);
+      if (e.type === "run.ended") done();
+    },
+  });
+  manager.handle({ type: "run.start", runId: "run-plan-wait", agentId: "a1", agentKind: "opencode", model: null, cwd: dir, prompt: "hi", mcpToken: "t", planWakes } as never);
+  await ended;
+  manager.shutdown();
+  const said = events.flatMap((e) => (e.type === "run.update" ? [(e.update as { text?: string }).text ?? ""] : [])).join("");
+  return { answer: JSON.parse(readFileSync(dump, "utf8")), said };
+}
+
+describe("an unanswered plan (BOS-4818)", () => {
+  it("is refused where no answer would wake the run, such as a chat or a run with no ticket", async () => {
+    const { answer, said } = await unanswered(undefined);
+    expect(answer).toEqual({ outcome: { outcome: "selected", optionId: "no" } });
+    expect(said).not.toContain("still waiting for an answer");
+  }, 30_000);
+
+  it("ends the turn, never refused, where the answer wakes the run", async () => {
+    const { answer, said } = await unanswered(true);
+    expect(answer).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(said).toContain("still waiting for an answer");
+  }, 30_000);
+});
+
 describe.skipIf(!claude)("plan-first runs (R40)", () => {
   it("start in plan mode, send the plan for approval, and carry on once it's approved", async () => {
     const seen = { tools: [] as string[][], systemPlanMode: false };
@@ -119,10 +159,11 @@ describe.skipIf(!claude)("plan-first runs (R40)", () => {
         if (e.type === "run.ended") ends.get(e.runId)?.();
       },
     });
-    const run = async (prompt: string, extra: { mode?: "plan"; resumeSessionId?: string; leavePlanMode?: boolean }) => {
+    // planWakes by default, as on a ticket's run; a chat or ticketless run has none.
+    const run = async (prompt: string, extra: { mode?: "plan"; resumeSessionId?: string; leavePlanMode?: boolean; planWakes?: boolean }) => {
       const runId = randomUUID();
       const ended = new Promise<void>((r) => ends.set(runId, r));
-      manager.handle({ type: "run.start", runId, agentId: randomUUID(), agentKind: "claude", model: null, fundingSourceId: null, cwd, prompt, mcpToken: "t", ...extra });
+      manager.handle({ type: "run.start", runId, agentId: randomUUID(), agentKind: "claude", model: null, fundingSourceId: null, cwd, prompt, mcpToken: "t", planWakes: true, ...extra });
       await ended;
       const of = events.filter((e) => "runId" in e && e.runId === runId);
       return {

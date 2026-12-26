@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, runs, tickets, wakes } from "../src/db/schema.js";
+import { decisions, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { closeInvalidCards } from "../src/services/card-validity.js";
 import { ownerActed } from "../src/services/stale-requests.js";
@@ -76,6 +76,19 @@ async function sendPlan(c: S, runId: string, planText: string) {
   await c.decisions.onPermissionRequest({ id: randomUUID(), companyId: c.company.id }, { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "reject_once"], detail: planModeText(planText) } as never);
   return requestId;
 }
+/** A connected runner, whose plan requests are stored as runner events, as a reconnect replays them. */
+async function plugRunner(c: S) {
+  const { runnerId } = (await c.req("POST", `/api/companies/${c.company.id}/runner`)).json() as { runnerId: string };
+  const [runner] = await c.db.select().from(runners).where(eq(runners.id, runnerId));
+  c.runners.connect(runnerId, () => true, []);
+  let seq = 0;
+  const send = async (runId: string, planText: string) => {
+    const requestId = randomUUID();
+    await c.runners.ingest(runner!, { seq: ++seq, at: new Date().toISOString(), event: { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "reject_once"], detail: planModeText(planText) } });
+    return requestId;
+  };
+  return { runner: runner!, send };
+}
 // BOS-1247: Claude's plan-mode card (ExitPlanMode, a permission card carrying the plan) is the path most agents use.
 async function planModeCard(c: S, ticketId: string, planText: string, runId?: string) {
   const requestId = await sendPlan(c, runId ?? (await liveRun(c, ticketId)), planText);
@@ -97,6 +110,58 @@ describe("one plan, one open card (BOS-4818)", () => {
     expect(cards[0]!.dedupeKey).toBe(`permission:${requestId}`);
     expect(cards[0]!.context).toMatchObject({ runId, requestId });
     expect((await ticketRow(c, tk.id)).systemState).toBe("blocked");
+  });
+
+  it("a card the ladder handed to the owner is still the one a resent plan keeps", async () => {
+    const c = (ctx = await setup());
+    const tk = await c.ticket("Handed up");
+    const first = await planModeCard(c, tk.id, "the plan");
+    expect(first.tier).toBe("ceo");
+    const context = first.context as { ladder: object };
+    await c.db.update(decisions).set({ tier: "owner", context: { ...context, ladder: { ...context.ladder, rung: "owner" } } as never }).where(eq(decisions.id, first.id));
+    await sendPlan(c, await liveRun(c, tk.id), "the plan");
+    expect((await planCards(c, tk.id)).map((d) => [d.id, d.status, d.tier])).toEqual([[first.id, "open", "owner"]]);
+  });
+
+  it("a reconnecting runner never brings back a plan that a newer one replaced", async () => {
+    const c = (ctx = await setup());
+    const tk = await c.ticket("Reconnected");
+    const r = await plugRunner(c);
+    const oldRun = await liveRun(c, tk.id);
+    const older = await r.send(oldRun, "older");
+    await r.send(await liveRun(c, tk.id), "newer");
+    const before = (await planCards(c, tk.id)).map((d) => [d.id, d.status]);
+    await c.decisions.resume(r.runner, [{ runId: oldRun, requestId: older }]);
+    expect((await planCards(c, tk.id)).map((d) => [d.id, d.status])).toEqual(before);
+    expect((await ticketRow(c, tk.id)).plan).toBe(planModeText("newer"));
+  });
+
+  it("nor does it move a resent plan's card back to an earlier request, or raise it again once replaced", async () => {
+    const c = (ctx = await setup());
+    const tk = await c.ticket("Moved then replaced");
+    const r = await plugRunner(c);
+    const run0 = await liveRun(c, tk.id);
+    const run1 = await liveRun(c, tk.id);
+    const r0 = await r.send(run0, "same");
+    const r1 = await r.send(run1, "same");
+    const both = [{ runId: run0, requestId: r0 }, { runId: run1, requestId: r1 }];
+    await c.decisions.resume(r.runner, both);
+    expect((await planCards(c, tk.id)).map((d) => d.dedupeKey)).toEqual([`permission:${r1}`]);
+    await r.send(await liveRun(c, tk.id), "changed");
+    const before = (await planCards(c, tk.id)).map((d) => [d.id, d.status]);
+    await c.decisions.resume(r.runner, both);
+    expect((await planCards(c, tk.id)).map((d) => [d.id, d.status])).toEqual(before);
+    expect((await ticketRow(c, tk.id)).plan).toBe(planModeText("changed"));
+  });
+
+  it("an answer that can't reach the runner doesn't say a plan will be refused", async () => {
+    const c = (ctx = await setup());
+    const tk = await c.ticket("Runner away");
+    const card = await exitPlanCard(c, tk.id, false);
+    await c.decisions.answer(card.id, "Approve plan");
+    const [told] = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `undelivered:${card.id}`));
+    expect(told!.question).toContain("your answer still counts");
+    expect(told!.question).not.toContain("refused");
   });
 
   it("the same plan submitted again keeps the open card", async () => {
