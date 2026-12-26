@@ -61,14 +61,31 @@ export function firstLoadProblems(m: FirstLoad, limit: { rawBytes: number; gzipB
 
 /** The Vite plugin: after the bundle is written, fail the build when the first load is over the limit. */
 export function firstLoadLimit(): Plugin {
+  let buildFailed = false;
+  let outDir = path.resolve("dist");
   return {
     name: "boss-man:first-load-limit",
     apply: "build",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    buildStart() {
+      buildFailed = false;
+    },
+    buildEnd(error) {
+      if (error) buildFailed = true;
+    },
+    renderError(error) {
+      if (error) buildFailed = true;
+    },
     closeBundle() {
+      // BOS-4713: Vite still calls closeBundle after a failed build (an unresolved import, a syntax error). Measuring
+      // then reads dist/index.html on a fresh checkout and throws ENOENT, hiding the bundler's real error.
+      if (buildFailed) return;
       // A build under vitest (NODE_ENV=test) bundles React's development build, which is far bigger; only the
       // production build is what the owner downloads, so only it is held to the limit.
       if (process.env.NODE_ENV !== "production") return;
-      const m = measureFirstLoad(path.resolve("dist"));
+      const m = measureFirstLoad(outDir);
       this.info(`first load: ${m.files.length} files, ${(m.raw / 1000).toFixed(1)} kB (${(m.gzip / 1000).toFixed(1)} kB gzipped)`);
       const problems = firstLoadProblems(m);
       if (problems.length > 0) this.error(problems.join("\n"));

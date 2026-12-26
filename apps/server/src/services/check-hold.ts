@@ -134,7 +134,9 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       if (head && head !== last.commit) return (await bounceStale(ticketId, last, head)) ? "bounced" : "none";
       // BOS-2880: a branch that changes CI or image files also waits for GitHub's CI before review, which starts after the quick check.
       const ci = deps.ci ? await deps.ci(ticketId, last.commit).catch(() => ({ state: "none" }) as PreflightHoldState) : ({ state: "none" } as PreflightHoldState);
-      if (ci.state === "waiting") return "waiting";
+      // BOS-4231: GitHub's run could not start for a reason no branch caused (a refused push, an open merge-check fix). The quick
+      // check's pass stands and the ticket stays held; ci-preflight starts the run by itself once the hold clears.
+      if (ci.state === "waiting" || ci.state === "deferred") return "waiting";
       if (ci.state === "failed") return (await bounceCi(ticketId, last, ci.detail)) ? "bounced" : "none";
       return (await release(ticketId, last)) ? "released" : "none";
     }

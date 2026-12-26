@@ -225,6 +225,7 @@ p { margin: 0; }
 .field select { min-width: 0; text-overflow: ellipsis; }
 .field label { font-size: 13px; font-weight: 500; }
 .field input, .field select { min-height: 40px; padding: 6px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--field); color: var(--ink); }
+.funding-key-field select { padding: 6px 12px 6px 8px; font-size: 14px; }
 
 /* ---------- Auth ---------- */
 .auth { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
@@ -265,6 +266,11 @@ p { margin: 0; }
 .decision .rec-tag { margin-left: 6px; }
 /* On the filled button a darker chip keeps white text above 4.5:1 (a lighter one dropped it to about 3.9). */
 .decision .btn.primary .rec-tag { background: rgba(0, 0, 0, 0.28); color: #fff; }
+/* BOS-3849: the "Why: …" line (160 characters at most) directly under the recommended button. Only a card that saved a reason has the wrapper, so every other card is unchanged. */
+.decision .rec-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1 1 100%; min-width: 0; }
+.decision .rec-why { margin: 0; font-size: 14px; line-height: 1.4; color: var(--ink); overflow-wrap: anywhere; max-width: 100%; }
+.decision .actions.stacked .answer .rec-why { grid-column: 1 / -1; }
+.decision .actions.wide .rec-wrap { align-items: stretch; }
 /* A question's own options: full-width rows, left-aligned, long text wrapping inside. */
 .decision .actions.wide { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
 .decision .actions.wide .btn { width: 100%; text-align: left; height: auto; white-space: normal; overflow-wrap: anywhere; }
@@ -277,7 +283,7 @@ p { margin: 0; }
 .decision .advice-row .field { flex: 1 1 240px; min-width: 0; }
 .decision .advice-row .actions { flex: none; }
 @media (max-width: 640px) { .decision .advice-row .field { flex-basis: 100%; } }
-@media (max-width: 520px) { .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .body { padding: 14px 16px 16px; } }
+@media (max-width: 520px) { .decision .rec-wrap { align-items: stretch; } .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .body { padding: 14px 16px 16px; } }
 
 /* (BOS-809) Closed cards fold to one clipped line each inside the "Closed (N)" group, so the full-size
    card (and its narrow "A newer update card covers this one" column that wrapped one word per line) is
@@ -633,6 +639,18 @@ tbody tr { border-top: 1px solid var(--line); }
   table.stack-table td { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: 8px; padding: 2px 0; min-width: 0; overflow-wrap: anywhere; }
   table.stack-table td::before { content: attr(data-label); color: var(--muted); font-size: 13px; }
   table.stack-table td.stack-empty { display: none; }
+}
+
+/* BOS-3726: the wake-model picker table; on a phone the kind and the picker take the whole row so the chosen model and
+   its paying account are readable without scrolling sideways. */
+table.wake-models-table { min-width: 0; }
+.wake-models-table .wake-num { text-align: right; }
+@media (max-width: 640px) {
+  .wake-models-table .wake-num { text-align: left; }
+  table.stack-table.wake-models-table td.wake-kind-cell,
+  table.stack-table.wake-models-table td.wake-model-cell { display: block; }
+  table.stack-table.wake-models-table td.wake-kind-cell::before,
+  table.stack-table.wake-models-table td.wake-model-cell::before { display: block; margin-bottom: 4px; }
 }
 
 /* On a phone the sidebar becomes a compact bar above the page. */
@@ -2446,7 +2464,8 @@ html:has(.shortcuts-tip) { scroll-padding-bottom: 200px; }
 .connect-list { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
 .connect-row { border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
 .connect-pick { all: unset; box-sizing: border-box; display: flex; flex-direction: column; gap: 2px; width: 100%; min-height: 56px; padding: 10px 14px; border-radius: 10px; cursor: pointer; color: var(--ink); }
-.connect-pick:hover { border-color: var(--line-strong); }
+.connect-pick:not(:disabled):hover { border-color: var(--line-strong); }
+.connect-pick:disabled { cursor: default; }
 .connect-pick:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
 .connect-pick[aria-expanded="true"] { border-bottom: 1px solid var(--line); border-radius: 10px 10px 0 0; }
 .connect-name { font-size: 15px; font-weight: 600; }

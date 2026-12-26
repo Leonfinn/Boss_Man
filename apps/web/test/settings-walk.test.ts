@@ -85,6 +85,8 @@ const api = urlStub({
   "/api/companies/c1/chapters": [],
   "/api/companies/c1/agent-approvals": { approvals: "hires" },
   "/api/companies/c1/retro-settings": { agentId: null, runner: null, last: null, doneSince: 0, history: [] },
+  // BOS-3726: the "A cheaper model for look-only wakes" panel under Team and CEO.
+  "/api/companies/c1/wake-models": { harnessesInUse: [], kinds: [], fundingSources: [], models: { runner: {}, byFundingSource: [] } },
   // Permissions.
   "/api/policy-rules/usage": { rules: {} },
   "/api/policy-rules/most-asked": { cards: [] },
@@ -105,7 +107,6 @@ const api = urlStub({
   "/api/wip-limits": { agent: null, company: null, defaultAgent: 2 },
   "/api/settings/check-workers/stats": [],
   "/api/settings/check-workers/line": { days: [], kinds: [], busiestHours: [], waitingNow: 0, oldestWaitSeconds: null, timeZone: "UTC" },
-  "/api/settings/wait-for-ci": { on: false },
   "/api/settings/merge-carry": { on: false, turnMinutes: 30 },
   "/api/settings/main-ci": { on: false, projects: [] },
   "/api/settings/email": { settings: null, configured: false },

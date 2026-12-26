@@ -342,26 +342,8 @@ describe("Boss Man's hold that waits for a date only (BOS-4238, GitHub CI paused
   /** How many merge attempts were started for the ticket (the activity line the release writes, as in the first test here). */
   const started = async (ticketId: string) => (await ctx.db.select({ k: activity.kind, s: activity.summary }).from(activity).where(eq(activity.ticketId, ticketId))).filter((a) => a.k === "merge_line" && a.s.includes("merge attempt started")).length;
 
-  // Reviewers' round 1: the card's own way out ("turn off Wait for GitHub CI") left an already-held merge waiting for the date.
-  it("turning off \"Wait for GitHub CI\" ends the pause date of held merges and starts them, and leaves a reviewer's hold alone", async () => {
-    ctx = await setup();
-    await ctx.review.setWaitForCi(true);
-    const held = await ctx.ticket("Held while GitHub CI is paused");
-    await ctx.slot(held, "approved");
-    await ensurePauseHold(ctx.db, held, new Date(Date.now() + 6 * HOUR), "GitHub CI is paused: made-up words");
-    const { id: reviewed } = await ctx.holdIt("Reviewer's hold");
-    await ctx.sweeps.run();
-    expect(await holdView(ctx.db, held)).not.toBeNull();
-    expect(await started(held)).toBe(0);
-    await ctx.review.setWaitForCi(false);
-    // The release runs in the background (no sweep is run here): wait for the hold to end, with a deadline.
-    const deadline = Date.now() + 10_000;
-    while ((await holdView(ctx.db, held)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
-    expect(await holdView(ctx.db, held)).toBeNull();
-    expect(await started(held)).toBe(1);
-    // The reviewer's hold keeps its own date.
-    expect((await holdView(ctx.db, reviewed))!.releaseAt).not.toBeNull();
-  });
+  // BOS-4370: the company switch "Wait for GitHub CI" was the card's old way out; it is gone. Its replacement, changing the
+  // project's setting away from "Every merge", is tested in github-ci-setting.test.ts ("leaving every merge while GitHub CI is paused").
 
   it("a new token ends the date on every open hold of Boss Man's own, also one that began as a wait on a ticket, and a hold that still waits on a ticket stays held", async () => {
     ctx = await setup();
