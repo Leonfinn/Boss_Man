@@ -233,7 +233,9 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     const t = await c.ticket();
     await c.put(t.id, merged);
     // The words of a watch, even "the next real update", name nothing Boss Man records.
-    expect(await c.watchRaw(agent, t.id, { watching_for: "the next real update" })).toMatch(/A watch names what wakes it/);
+    const refused = await c.watchRaw(agent, t.id, { watching_for: "the next real update" });
+    expect(refused).toMatch(/A watch names what wakes it/);
+    expect(refused).toContain("or with watch_outside");
     // A move into Watching with no watching_for at all is refused the same way.
     expect(await c.watchRaw(agent, t.id)).toMatch(/A watch names what wakes it/);
     expect((await c.row(t.id)).systemState).toBe("in_progress");

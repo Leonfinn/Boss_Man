@@ -1102,7 +1102,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         : <Loader label="Loading decisions" />)}
       {/* (BOS-3070) Cards hidden by a filter are still open: never say "Nothing needs you" over them. */}
       {loaded && queueCards.length === 0 && waitingCards.length === 0 && hiddenByFilter > 0 ? null : loaded && queueCards.length === 0 && waitingCards.length === 0 ? (
-        startBlock && startBlock.items.length > 0 ? (
+        startBlock && startBlock.items.length > 0 && !startBlock.someCanStart ? (
           // BOS-2814: no agent can start yet, so no "Nothing needs you" and no celebration picture.
           <section className="state" data-testid="no-decisions-yet">
             <p>No decisions yet. When an agent needs an answer, an approval or more budget, it appears here.</p>

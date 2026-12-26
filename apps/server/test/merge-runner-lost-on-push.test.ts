@@ -310,6 +310,7 @@ describe("the runner goes away as the head pushes its checked merge (BOS-4360)",
   it("a newer attempt that takes the place meanwhile keeps it: the waiting one pushes nothing (BOS-4336)", async () => {
     const c = await lostUnderPush();
     c.train().join(c.a, { priority: 1, place: 1, attempt: "newer" });
+    expect(c.train().seated(c.a)).toBe(true); // a newer landing takes the seat at once, keeping B behind it
     c.back();
     expect(await c.outcome(c.a)).not.toBe("merged");
     expect(c.train().attemptOf(c.a)).toBe("newer");

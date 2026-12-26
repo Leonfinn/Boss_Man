@@ -67,6 +67,8 @@ export const RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS = 60_000;
 
 export function runnersService(db: Db, funding: ReturnType<typeof fundingService>) {
   let onPermission: PermissionHook | null = null;
+  // BOS-3726: reads a ticket's branch head when a stepped-down run ends, so a commit is noticed at once (run-changes.ts).
+  let branchHead: ((ticketId: string) => Promise<string | null>) | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
   let onGoogleSignin: ((companyId: string, reading: GoogleReading) => Promise<unknown>) | null = null;
@@ -439,7 +441,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         const unpriced = await checkUnpricedRun(tx, event.runId);
         return [
           // Whether the run changed anything (BOS-3441): read after the commit and never able to fail the run's end.
-          async () => recordRunChangeAfterEnd(db, event.runId),
+          async () => recordRunChangeAfterEnd(db, event.runId, branchHead ?? undefined),
           ...(costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : []),
           ...(unpriced && onUnpricedAlert ? [async () => onUnpricedAlert?.(unpriced)] : []),
         ];
@@ -663,7 +665,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       const ended = await db.transaction(async (tx) => markEnded(tx, runId, at, outcome, undefined, storeCounted));
       // Ended by someone else since the read above (BOS-4404): their end already ran the hooks.
       if (!ended) return false;
-      await recordRunChangeAfterEnd(db, runId);
+      await recordRunChangeAfterEnd(db, runId, branchHead ?? undefined);
       const [runner] = await db.select().from(runners).where(eq(runners.companyId, run.companyId));
       const endedRunner = runner ?? ({ companyId: run.companyId } as Runner);
       const event = { type: "run.ended" as const, runId, stopReason: null, error: null, ...(how.interrupted ? { interrupted: true } : {}) };
@@ -911,6 +913,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     setChatgptSigninHook(hook: (companyId: string, lapsed: boolean) => Promise<unknown>) {
       onChatgptSignin = hook;
     },
+    setBranchHead(reader: (ticketId: string) => Promise<string | null>) {
+      branchHead = reader;
+    },
+
     setPermissionHook(hook: PermissionHook) {
       onPermission = hook;
     },
