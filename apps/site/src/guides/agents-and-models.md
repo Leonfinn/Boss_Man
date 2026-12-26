@@ -135,7 +135,7 @@ The sign-in reaches more than Gemini: Google's tool asks for access to the accou
 
 Google uses these conversations to improve its products unless you turn that off in Antigravity's settings. (Where exactly: not yet confirmed.)
 
-**What is left.** The runner reads Google's usage report every 10 minutes. The card shows what is left of the 5-hour and weekly limits, separately for Gemini models and for the other models Google's tool offers. If the runner can't read it, the card says the allowance is unknown. An agent is held only by its own model's limits, as in [When a plan is nearly used up](#when-a-plan-is-nearly-used-up). A Google subscription always holds work at its limit: Boss Man never runs Google agents on Google's paid AI credits, so the card has no extra-usage choice.
+**What is left.** The runner reads Google's usage report every 10 minutes. The card shows what is left of the 5-hour and weekly limits, separately for Gemini models and for the other models Google's tool offers. If the runner can't read it, the card says the allowance is unknown. An agent is held by its own model's limits, as in [When a plan is nearly used up](#when-a-plan-is-nearly-used-up). A model Boss Man can't match to a limit in the report is held by all of them. A Google subscription always holds work at its limit: Boss Man never runs Google agents on Google's paid AI credits, so the card has no extra-usage choice.
 
 **If Google signs you out.** Google agents wait, and you get one card. Press **Sign in to Google** on the Funding page again. The waiting work starts by itself once you are signed in, and the card closes.
 

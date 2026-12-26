@@ -86,7 +86,7 @@ const status: FundingStatus = {
   coverage: "boss_man_runs_only",
 };
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="grid-cards">${renderToStaticMarkup(<SourceCard s={status} />)}</div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="grid-cards">${renderToStaticMarkup(<SourceCard s={status} />)}</div></main></body></html>`;
 
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
@@ -134,7 +134,8 @@ const read = () => {
   // First measure the at-a-glance card with folds in their default closed state (BOS-4144).
   const closedText = card.innerText;
   const closedOverflow = card.scrollWidth - card.clientWidth;
-  const bars = [...card.querySelectorAll(".bar")];
+  // Only the allowance bars: the ones whose row names a model group's limit.
+  const bars = [...card.querySelectorAll(".bar")].filter((b) => /models: (5-hour window|this week)/.test(b.previousElementSibling?.textContent ?? ""));
   const barBoxes = bars.map((b) => b.getBoundingClientRect());
   const barOverlap = barBoxes.some((r, i) => i > 0 && r.top < barBoxes[i - 1]!.bottom - 0.5);
   const barsInside = bars.every(inside);
@@ -152,6 +153,8 @@ const read = () => {
   const holdBoxes = holdRows.map((l) => l.getBoundingClientRect());
   const holdOverlap = holdBoxes.some((r, i) => i > 0 && r.top < holdBoxes[i - 1]!.bottom - 0.5);
   return {
+    pageWidth: innerWidth,
+    pageOverflow: document.documentElement.scrollWidth - innerWidth,
     text: closedText,
     openText: card.innerText,
     overflow: Math.max(closedOverflow, card.scrollWidth - card.clientWidth),
@@ -181,6 +184,9 @@ describe.skipIf(!browser)("Google funding card with Gemini, Claude & GPT, and fu
         await page.setContent(html, { waitUntil: "load" });
         const got = await page.evaluate(read);
 
+        // Laid out at the device's own width, not the 980 px a phone uses for a page with no viewport tag.
+        expect(got.pageWidth).toBe(d.viewport.width);
+        expect(got.pageOverflow).toBeLessThanOrEqual(0);
         expect(got.text).toContain("Gemini models: 5-hour window");
         expect(got.text).toContain("Gemini models: this week");
         expect(got.text).toContain("Claude and GPT models: 5-hour window");

@@ -38,14 +38,21 @@ export function windowLengthMs(key: string, readings: readonly PlanReading[]): n
 
 export const isWeeklyMeter = (key: string, readings: readonly PlanReading[]): boolean => windowLengthMs(key, readings) === WEEK_MS;
 
+const googleGroupOf = (key: string) => /^([a-z0-9_]+)\.(?:five_hour|weekly)$/.exec(key)?.[1];
+
 /**
  * Whether a run on this model counts on this meter: a per-model week counts that model's runs, a Google group its own (a
- * group Google adds later too). A model whose Google group isn't known counts on every group, the rule its hold uses (BOS-4098).
+ * group Google adds later too). The scheduler's hold asks this too, so a page and a hold agree. A model whose Google group
+ * isn't known counts on every group, and so does one whose group is not among `reported`, the limits in the account's latest
+ * report: Google may have renamed it, or an older runner left it out, and a run must never go uncounted (BOS-4098).
  */
-export function countsOnMeter(key: string, model: string | null): boolean {
+export function countsOnMeter(key: string, model: string | null, reported: readonly string[]): boolean {
   if (isInfiniteModel(model)) return false; // spends none of the plan (BOS-279)
-  const group = /^([a-z0-9_]+)\.(?:five_hour|weekly)$/.exec(key)?.[1];
-  if (group) return (antigravityModelGroup(model) ?? group) === group;
+  const group = googleGroupOf(key);
+  if (group) {
+    const own = antigravityModelGroup(model);
+    return own === null || own === group || !reported.some((k) => googleGroupOf(k) === own);
+  }
   const family = /overage_included/.test(key) ? "fable" : /fable|opus|sonnet|haiku/.exec(key)?.[0];
   return !family || !!model?.toLowerCase().includes(family);
 }
@@ -181,6 +188,8 @@ export type MeterInput = {
   /** `use` is complete from here on. */
   since: Date;
   now: Date;
+  /** Every limit in the account's latest report, this one included or not: see `countsOnMeter`. */
+  reported: readonly string[];
 };
 
 /** Synthetic's credits come back a little at a time: no reset, so no weeks to compare. */
@@ -188,7 +197,7 @@ const isRolling = (provider: string | null) => provider === "synthetic";
 
 function prepare(m: MeterInput) {
   const readings = m.readings.filter((r) => !isMadeUpReading({ observedAt: r.at, resetsAt: r.resetsAt }));
-  const use = m.use.filter((u) => u.at <= m.now && countsOnMeter(m.window, u.model));
+  const use = m.use.filter((u) => u.at <= m.now && countsOnMeter(m.window, u.model, m.reported));
   const ledger = ledgerOf(use);
   const windows = isRolling(m.provider)
     ? []
@@ -358,7 +367,7 @@ export function shareMeterWeek(m: MeterInput, how: WeekCase = {}): MeterShareWee
   const slow = 100 * (w.norm?.slowPerMicro ?? 0);
   const from = Math.max(start, w.readAt);
   if (now - w.readAt > OLD_READING_MS) for (const u of w.use) if (u.at.getTime() > from) add(u.at.getTime(), u.companyId, u.weight * slow);
-  for (const g of how.going ?? []) if (countsOnMeter(m.window, g.model)) add(now, g.companyId, Math.max(0, g.weight) * slow);
+  for (const g of how.going ?? []) if (countsOnMeter(m.window, g.model, m.reported)) add(now, g.companyId, Math.max(0, g.weight) * slow);
   return { window: m.window, readPoints: w.reset ? 0 : w.latest.utilization * 100, weekEndsAt: new Date(end), weekLeft: weekLeft(now), steps };
 }
 

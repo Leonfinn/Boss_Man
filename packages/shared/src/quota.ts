@@ -184,6 +184,9 @@ const AGY_STRUCTURAL_KEYS = new Set([
   "entries",
 ]);
 
+const AGY_PARTNER = /claude|gpt|anthropic|openai|(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])|partner/i;
+const AGY_KNOWN_GROUP = new RegExp(`gemini|${AGY_PARTNER.source}`, "i");
+
 /**
  * Canonical group key for a Google Antigravity usage group label (BOS-4098): `"gemini"` for Gemini models,
  * `"partner"` for Claude and GPT models (kept as `"partner"` for wire/DB compatibility with BOS-3379), and a
@@ -193,7 +196,7 @@ export function agyGroupKey(label: string): string {
   const clean = label.trim();
   if (!clean) return "other";
   if (/gemini/i.test(clean)) return "gemini";
-  if (/claude|gpt|(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])|partner/i.test(clean)) return "partner";
+  if (AGY_PARTNER.test(clean)) return "partner";
   const slug = clean
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_")
@@ -214,15 +217,20 @@ const fraction = (v: unknown): number | null => {
   return Math.min(v > 1 ? v / 100 : v, 1);
 };
 
-/** Keep one window per group and window kind: the first one read wins, so a repeat can't flip a figure. */
+/**
+ * Keep one window per group and window kind: the one with the least left, with its own reset time. Google may split a group
+ * ("GPT models", "Claude models") that Boss Man holds as one, and the fuller half must not hide the used-up one (BOS-4098).
+ * On a tie the later reset stands.
+ */
 const dedupeWindows = (ws: AgyWindow[]) => {
-  const seen = new Set<string>();
-  return ws.filter((w) => {
-    const k = `${w.group}.${w.window}`;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
+  const kept = new Map<string, AgyWindow>();
+  for (const w of ws) {
+    const k = agyWindowKey(w);
+    const had = kept.get(k);
+    const less = had ? w.remainingFraction - had.remainingFraction || (had.resetsAt?.getTime() ?? 0) - (w.resetsAt?.getTime() ?? 0) : -1;
+    if (less < 0) kept.set(k, w);
+  }
+  return [...kept.values()];
 };
 
 /** Whether a string is a candidate group label (not empty, not a structural wrapper word, not a window label). */
@@ -281,7 +289,7 @@ export function parseAgyUsageJson(raw: unknown): AgyUsage {
       const window = windowLabelFrom(v, key);
       if (window) {
         const inlineGroup = [v["id"], v["name"], v["label"], v["title"], key].find(
-          (f): f is string => typeof f === "string" && /gemini|claude|gpt|(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])|partner/i.test(f),
+          (f): f is string => typeof f === "string" && AGY_KNOWN_GROUP.test(f),
         );
         const rawGroup = explicitGroup(v) ?? groupStack.at(-1) ?? inlineGroup ?? null;
         found.push({
@@ -324,7 +332,7 @@ export function parseAgyUsageText(text: string): AgyUsage {
     if (!window) continue;
     const when = cells.find((c) => /^\d{4}-\d\d-\d\dT/.test(c));
     const groupCell = cells.find((c) => c !== pct && c !== when && agyWindow(c) === null);
-    const groupText = groupCell ?? (/gemini|claude|gpt|(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])|partner/i.test(line) ? line : null);
+    const groupText = groupCell ?? (AGY_KNOWN_GROUP.test(line) ? line : null);
     found.push({ group: groupText ? agyGroupKey(groupText) : "other", window, remainingFraction: fraction(pct)!, resetsAt: agyReset(when) });
   }
   const windows = dedupeWindows(found);
@@ -365,7 +373,7 @@ export const agyRealResetDate = (v: unknown): Date | null => {
 /** Plain label for an Antigravity group key (`gemini`, `partner`, or any future slug, BOS-4098). */
 export function agyGroupLabel(group: string): string {
   if (group === "gemini") return "Gemini models";
-  if (group === "partner" || group === "claude_gpt") return "Claude and GPT models";
+  if (group === "partner") return "Claude and GPT models";
   if (group === "other") return "Other models";
   const words = group.replace(/_/g, " ").trim();
   return words ? `${words[0]!.toUpperCase()}${words.slice(1)}` : "Other models";
@@ -375,7 +383,7 @@ export function agyGroupLabel(group: string): string {
 export function compareAgyWindowKeys(a: string, b: string): number {
   const rank = (k: string) => {
     const [g = "", w = ""] = k.split(".");
-    const gr = g === "gemini" ? 0 : g === "partner" || g === "claude_gpt" ? 1 : 2;
+    const gr = g === "gemini" ? 0 : g === "partner" ? 1 : 2;
     const wr = w === "five_hour" ? 0 : w === "weekly" ? 1 : 2;
     return [gr, g, wr, w] as const;
   };

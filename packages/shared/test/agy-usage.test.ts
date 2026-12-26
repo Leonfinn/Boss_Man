@@ -182,6 +182,27 @@ describe("parseAgyUsageJson", () => {
   });
 });
 
+describe("a group Google split in two that Boss Man holds as one (BOS-4098)", () => {
+  const RESET = { gpt: "2026-12-15T11:36:49Z", claude: "2026-12-17T09:00:00Z" };
+  const rows = [
+    ["GPT models", "100%", 1, RESET.gpt],
+    ["Claude models", "0%", 0, RESET.claude],
+  ] as const;
+  const left = { signedIn: true, windows: [{ group: "partner", window: "weekly", remainingFraction: 0, resetsAt: new Date(RESET.claude) }] };
+
+  it("keeps the reading with the least left and its own reset, whichever comes first, in both forms", () => {
+    for (const order of [rows, [...rows].reverse()]) {
+      expect(parseAgyUsageText(order.map(([name, pct, , reset]) => `${name}\tWeekly Limit Remaining\t${pct}\t${reset}`).join("\n"))).toEqual(left);
+      expect(parseAgyUsageJson({ command: { data: { groups: order.map(([name, , remaining_fraction, reset_time]) => ({ name, buckets: [{ window: "weekly", remaining_fraction, reset_time }] })) } } })).toEqual(left);
+    }
+  });
+
+  it("on a tie keeps the later reset, and a real one over none", () => {
+    const tie = (a: string, b: string) => parseAgyUsageText(`GPT models\tWeekly Limit Remaining\t0%\t${a}\nClaude models\tWeekly Limit Remaining\t0%\t${b}`);
+    for (const [a, b] of [[RESET.gpt, RESET.claude], [RESET.claude, RESET.gpt], ["1970-01-01T00:00:00Z", RESET.claude]] as const) expect(tie(a, b), `${a} ${b}`).toEqual(left);
+  });
+});
+
 describe("parseAgyUsage (one call as the runner saw it)", () => {
   it("signed-out text wins whatever the exit code", () => {
     expect(parseAgyUsage({ code: 1, stdout: "", stderr: SIGNED_OUT })).toEqual({ signedIn: false });
@@ -201,7 +222,7 @@ describe("windowLabel for Antigravity windows", () => {
   it("names known and future groups and windows in plain words, and orders Gemini then Claude & GPT then others", () => {
     expect(windowLabel("gemini.five_hour").name).toBe("Gemini models: 5-hour window");
     expect(windowLabel("partner.weekly").name).toBe("Claude and GPT models: this week");
-    expect(windowLabel("claude_gpt.five_hour").name).toBe("Claude and GPT models: 5-hour window");
+    for (const label of ["Claude models", "GPT models", "Anthropic models", "OpenAI models"]) expect(agyGroupKey(label), label).toBe("partner");
     expect(windowLabel("mistral_models.weekly").name).toBe("Mistral models: this week");
     expect(agyGroupKey("Claude and GPT models")).toBe("partner");
     expect(agyGroupKey("Mistral Models")).toBe("mistral_models");

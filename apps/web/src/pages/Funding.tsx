@@ -574,7 +574,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
             {s.source.provider === "synthetic"
               ? "These come from Synthetic's own usage reading, checked every 5 minutes. Infinite-mode agents are never held."
               : google
-                ? "These come from Google's own usage report, read on the runner every 10 minutes. An agent is held only by its own model's limits."
+                ? "These come from Google's own usage report, read on the runner every 10 minutes. An agent is held by its own model's limits. A model Boss Man can't match to a limit in the report is held by all of them."
                 : "These names come from Claude Code and aren't documented, so Boss Man doesn't guess what each one means."}
           </span>
         </fieldset>

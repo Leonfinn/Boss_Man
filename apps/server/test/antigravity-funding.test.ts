@@ -5,12 +5,13 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { parseAgyUsageText, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, fundingSources, notifications, quotaSamples, runners, runs, wakes } from "../src/db/schema.js";
+import { weeklyMeters } from "../src/services/plan-share.js";
 
-const CODE = "4/0-made-up-one-time-code";
+const CODE ="4/0-made-up-one-time-code";
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
   await ctx?.app.close();
@@ -545,6 +546,66 @@ describe("holding Google work", () => {
     const unset = await c.agentOn(g.id, null);
     await c.scheduler.tickOnce();
     expect(await c.wake(unset)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/future_models\.five_hour/) });
+  });
+
+  /** What the runner sends for this `agy usage` output, read by the runner's own parser. */
+  const usageRows = async (c: NonNullable<typeof ctx>, rows: Array<[group: string, left: string]>) => {
+    const reset = new Date(Date.now() + 3 * 3_600_000).toISOString();
+    const usage = parseAgyUsageText(rows.map(([group, left]) => `${group}\tFive Hour Limit Remaining\t${left}\t${reset}`).join("\n"));
+    if (usage.signedIn !== true) throw new Error("the made-up report could not be read");
+    await c.emit({ type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: usage.windows.map((w) => ({ ...w, resetsAt: w.resetsAt?.toISOString() ?? null })), readAt: new Date().toISOString() });
+  };
+
+  it("fails safe: a Claude agent whose own group the report leaves out is held by the limits it does have (BOS-4098)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    // An older runner reads Gemini only.
+    await c.reading(true, { "gemini.five_hour": 0.02 });
+    const claude = await c.agentOn(g.id, "claude-sonnet-5-5");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(claude)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/gemini\.five_hour/) });
+    // The owner's notice asks with no model: the source's only agent is that one, so it names the same limit.
+    await c.scheduler.slow();
+    const paused = (await c.db.select().from(notifications)).filter((n) => /^Routine work paused/.test(n.title));
+    expect(paused.map((n) => n.body)).toEqual([expect.stringContaining("Google AI Pro's Gemini models: 5-hour window is at 98%")]);
+    // With room left on every limit it has, the work starts.
+    await c.reading(true, { "gemini.five_hour": 0.9 });
+    await c.scheduler.tickOnce();
+    expect((await c.wake(claude)).status).toBe("launched");
+  });
+
+  it("fails safe: Google renames the Claude and GPT group, and a used-up limit still holds the Claude agent but not the Gemini one (BOS-4098)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    // The old name was reported before; the latest report no longer has it.
+    await usageRows(c, [["Gemini Models", "90%"], ["Claude and GPT models", "80%"]]);
+    await c.db.update(quotaSamples).set({ observedAt: new Date(Date.now() - 600_000) }); // ten minutes ago, as reports come
+    await usageRows(c, [["Gemini Models", "90%"], ["Third-party models", "0%"]]);
+    const claude = await c.agentOn(g.id, "claude-sonnet-5-5");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(claude)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/third_party_models\.five_hour/) });
+    const gemini = await c.agentOn(g.id, "gemini-4-neon");
+    await c.scheduler.tickOnce();
+    expect((await c.wake(gemini)).status).toBe("launched");
+  });
+
+  it("the shares block counts runs by the same latest report as the hold (BOS-4098)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9, "partner.weekly": 0.8 });
+    await c.db.update(quotaSamples).set({ observedAt: new Date(Date.now() - 600_000) });
+    await c.reading(true, { "gemini.weekly": 0.8, "third_party_models.weekly": 0.5 });
+    const meters = await weeklyMeters(c.db, { id: g.id, provider: "google" }, new Date(Date.now() + 1000));
+    expect(meters.map((m) => [m.window, [...m.reported].sort()]).sort()).toEqual(["gemini.weekly", "partner.weekly", "third_party_models.weekly"].map((w) => [w, ["gemini.weekly", "third_party_models.weekly"]]));
+  });
+
+  it("holds the Claude agent when Google splits its group and only the GPT half has room (BOS-4098)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await usageRows(c, [["Gemini Models", "90%"], ["GPT models", "100%"], ["Claude models", "0%"]]);
+    const claude = await c.agentOn(g.id, "claude-sonnet-5-5");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(claude)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/partner\.five_hour/) });
   });
 
   it("reports all groups in order, strips 1970 reset dates, and splits 7-day tokens/runs by model group (BOS-4098)", async () => {

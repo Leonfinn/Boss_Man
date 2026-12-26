@@ -62,6 +62,7 @@ describe("a Google subscription's hold settings", () => {
     expect(g!.textContent).toContain(GOOGLE_NO_CREDITS);
     expect(g!.querySelector('select[aria-label="Extra usage"]')).toBeNull();
     expect(g!.textContent).toContain("These come from Google's own usage report");
+    expect(g!.textContent).toContain("An agent is held by its own model's limits. A model Boss Man can't match to a limit in the report is held by all of them.");
     expect(g!.textContent).not.toContain("Claude Code");
     expect(c!.querySelector('select[aria-label="Extra usage"]')).not.toBeNull();
     expect(c!.textContent).not.toContain(GOOGLE_NO_CREDITS);
@@ -119,7 +120,7 @@ describe("a Google subscription's hold settings", () => {
     expect(card.textContent).toContain("won't run out before then");
     expect(card.textContent).not.toMatch(/not rising at the moment/i);
     // Hold checkboxes exist for every group and are checked (on) by default.
-    const boxes = [...card.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+    const boxes = [...card.querySelectorAll<HTMLInputElement>('label.window-hold input[type="checkbox"]')];
     expect(boxes).toHaveLength(5);
     expect(boxes.every((b) => b.checked)).toBe(true);
     expect(card.textContent).toContain("(partner.five_hour)");
