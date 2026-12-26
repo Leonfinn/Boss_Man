@@ -124,7 +124,7 @@ async function heldBehindFixOf(
   const all = [...new Set([...heldWaits.values()].flatMap((h) => h.ids))];
   if (!all.length) return null;
   const fixes = await db
-    .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, touchesRunner: tickets.touchesRunner, liveMarkedAt: tickets.liveMarkedAt, assignee: tickets.assigneeAgentId })
+    .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, companyId: tickets.companyId, mergeCommit: tickets.mergeCommit, touchesRunner: tickets.touchesRunner, liveMarkedAt: tickets.liveMarkedAt, assignee: tickets.assigneeAgentId, blockedUntil: tickets.blockedUntil })
     .from(tickets)
     .where(and(inArray(tickets.id, all), eq(tickets.fixesMergeCheck, true)));
   if (!fixes.length) return null;
@@ -160,6 +160,16 @@ async function heldBehindFixOf(
       // BOS-2609: "being fixed" only while its assignee has a run going on it; otherwise say who is assigned, or nobody.
       stateText = sentBack ? "sent back for changes" : await fixPickupWords(db, f.id, f.assignee);
       if (sentBack) stalled = { reason: "it was sent back from review, so it is not landing yet" };
+    } else if (f.state === "backlog" && f.blockedUntil && f.blockedUntil.getTime() > Date.now()) {
+      stateText = `parked until ${f.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+      stalled = { reason: `it is ${stateText}, so nobody will start it before then` };
+    } else if ((f.state === "ready" || f.state === "backlog") && f.assignee) {
+      // BOS-4386: marking a ticket as the fix moves it to Ready and wakes its assignee, so the banner names who has it and does not
+      // say nobody is working on it; the line goes on being stalled only until that agent's run starts (then the in_progress branch speaks).
+      const [a] = await db.select({ name: agents.name, paused: agents.paused }).from(agents).where(eq(agents.id, f.assignee));
+      const name = a?.name ?? "its assignee";
+      stateText = `assigned to ${name}, ${a?.paused ? "who is paused" : "not started yet"}`;
+      stalled = { reason: a?.paused ? `${name} has it but is paused, so nobody will start it` : `${name} has it but has not started a run on it yet` };
     } else {
       stateText = f.state === "blocked" ? "blocked" : f.state === "ready" || f.state === "backlog" ? "not started" : f.state;
       stalled = { reason: `it is ${stateText}, so nobody is working on it` };
