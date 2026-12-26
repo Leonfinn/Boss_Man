@@ -3,11 +3,13 @@
 // report card (two pages, over 300 characters): a raw cut at 300 or 600 would land inside a page address.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
+import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, watchdogActions } from "../src/db/schema.js";
+import { activity, decisions, ticketMessages, watchdogActions } from "../src/db/schema.js";
+import { closeOldReportCards, REPORT_CARD_DAYS } from "../src/services/chat-report-back.js";
 import { signedInOwner } from "./helpers/owner-session.js";
-import { REPORT_TITLE, REPORT_TITLE_2, reportCardQuestion } from "./helpers/report-card.js";
+import { REPORT_TITLE, REPORT_TITLE_2, reportCardFixture, reportCardQuestion } from "./helpers/report-card.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -66,5 +68,33 @@ describe("BOS-4167: Decisions' answered and closed rows link words, never half a
       expect(row!.question).toContain(REPORT_TITLE_2);
       noRawLink(row!.question);
     }
+  });
+
+  it("answering the real report card posts whole words on its ticket, never half a wiki address", async () => {
+    ctx = await setup();
+    const at = new Date();
+    const { id, ticketId, question } = await reportCardFixture(ctx.db, ctx.companyId, at);
+    expect(question.length).toBeGreaterThan(300);
+    const res = await ctx.req("POST", `/api/decisions/${id}/answer`, { answer: "Got it" });
+    expect(res.statusCode).toBe(200);
+    const msgs = await ctx.db.select({ text: ticketMessages.text }).from(ticketMessages).where(eq(ticketMessages.ticketId, ticketId));
+    const asked = msgs.map((m) => m.text).find((t) => t.includes("The card asked:"));
+    expect(asked, "the answer is posted on the ticket").toBeTruthy();
+    expect(asked).toContain(REPORT_TITLE);
+    expect(asked).toContain(REPORT_TITLE_2);
+    noRawLink(asked!);
+  });
+
+  it("a report card that closes itself after seven days logs whole words, never half a wiki address", async () => {
+    ctx = await setup();
+    const now = new Date();
+    const at = new Date(now.getTime() - (REPORT_CARD_DAYS + 1) * 86_400_000);
+    await reportCardFixture(ctx.db, ctx.companyId, at);
+    expect(await closeOldReportCards(ctx.db, { now: () => now })).toBe(1);
+    const rows = await ctx.db.select({ summary: activity.summary }).from(activity).where(and(eq(activity.companyId, ctx.companyId), eq(activity.kind, "decision_withdrawn")));
+    const summary = rows.map((r) => r.summary).find((s) => s.includes(REPORT_TITLE));
+    expect(summary, "the self-close activity row names the first page").toBeTruthy();
+    expect(summary).toContain("by itself");
+    noRawLink(summary!);
   });
 });

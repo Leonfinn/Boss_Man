@@ -11,8 +11,8 @@ export const REPORT_SLUG_2 = "engineering/architecture/cock-ups-answer-3-dec-202
 export const REPORT_TITLE = "Where the 253 GB on the data disk goes";
 export const REPORT_TITLE_2 = "Cock-ups answer, 3 Dec 2026";
 
-/** Raises a real report card through the server's builder and returns its question, then removes that card. */
-export async function reportCardQuestion(db: Db, companyId: string, at: Date): Promise<string> {
+/** Raises a real report card through the server's builder and leaves it open, with its ticket and question. */
+export async function reportCardFixture(db: Db, companyId: string, at: Date): Promise<{ id: string; ticketId: string; question: string }> {
   const [project] = await db.insert(projects).values({ companyId, name: "Report project" }).returning();
   const [ticket] = await db
     .insert(tickets)
@@ -34,6 +34,12 @@ export async function reportCardQuestion(db: Db, companyId: string, at: Date): P
   const [id] = await raiseReportCard(db, ticket!.id, at);
   if (!id) throw new Error("report card was not raised");
   const [card] = await db.select().from(decisions).where(eq(decisions.id, id));
+  return { id, ticketId: ticket!.id, question: card!.question };
+}
+
+/** Raises a real report card through the server's builder and returns its question, then removes that card. */
+export async function reportCardQuestion(db: Db, companyId: string, at: Date): Promise<string> {
+  const { id, question } = await reportCardFixture(db, companyId, at);
   await db.delete(decisions).where(eq(decisions.id, id));
-  return card!.question;
+  return question;
 }

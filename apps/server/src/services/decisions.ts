@@ -1469,7 +1469,8 @@ async function postAnswerOnTickets(
   if (!answer) return [];
   const lines = [`${who} answered your card on this ticket: ${answer}`];
   if (note?.trim()) lines.push("", "Their note:", note.trim());
-  lines.push("", `The card asked: ${d.question.replace(/\s+/g, " ").trim().slice(0, 300)}${d.question.length > 300 ? "…" : ""}`);
+  const asked = linkWords(d.question).replace(/\s+/g, " ").trim();
+  lines.push("", `The card asked: ${asked.slice(0, 300)}${asked.length > 300 ? "…" : ""}`);
   const text = lines.join("\n");
   const wrote: string[] = [];
   for (const ticketId of [...new Set(ticketIds)]) {
