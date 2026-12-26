@@ -8,10 +8,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, projects, settings, tickets, wakes } from "../src/db/schema.js";
+import { agents, decisions, projects, settings, tickets, wakes } from "../src/db/schema.js";
+import { clearWhenOf } from "../src/services/alert-clearing.js";
 import { gitHostService } from "../src/services/git-hosts.js";
 import { RELEASE_REASON } from "../src/services/release-log.js";
-import { INSTALL_RESULT_ASSET, NEWS_WINDOW_MS, releaseResultKey, releaseResultWatchService, SITE_TICKET_PREFIX } from "../src/services/release-result-watch.js";
+import { FAILED_ALERT_MS, INSTALL_RESULT_ASSET, NEWS_WINDOW_MS, releaseResultKey, releaseResultWatchService, SITE_TICKET_PREFIX, releaseResultWatchOkReason } from "../src/services/release-result-watch.js";
 import type { PublishedRelease } from "../src/services/git-hosts.js";
 
 let ctx: Awaited<ReturnType<typeof setupApp>> | undefined;
@@ -26,12 +27,20 @@ const T0 = new Date();
 const SHA = "4".repeat(40);
 const resultAt = (at: Date) => ({ name: INSTALL_RESULT_ASSET, updatedAt: at.toISOString() });
 
-async function setupApp() {
+async function setupApp(opts: { fetch?: typeof fetch; now?: () => Date } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "bm-relresult-"));
   await mkdir(path.join(dir, "inbox"));
   await mkdir(path.join(dir, "outbox"));
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, deployerDir: dir });
+  const built = await buildApp({
+    db,
+    master: { version: 1, key: randomBytes(32) },
+    secureCookies: false,
+    tickOnWake: false,
+    deployerDir: dir,
+    ...(opts.fetch ? { fetch: opts.fetch } : {}),
+    ...(opts.now ? { now: opts.now } : {}),
+  });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -348,5 +357,65 @@ describe("the Release Manager is woken when a release's install result lands (BO
     const state = { list: [release("v0.1.0-beta.5")] as PublishedRelease[] | Error, now: T0, reads: 0 };
     expect(await watcher(c, state).run()).toBe(0);
     expect(state.reads).toBe(0);
+  });
+
+  it("after a day of failed reads the CEO is told once, and a good read closes the card (BOS-4769)", async () => {
+    const clock = { at: T0 };
+    let fail = true;
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/releases")) {
+        return fail
+          ? new Response(JSON.stringify({ message: "Not Found" }), { status: 404, headers: { "content-type": "application/json" } })
+          : new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ message: "unexpected request" }), { status: 500, headers: { "content-type": "application/json" } });
+    };
+    const c = (ctx = await setupApp({ fetch: fetchImpl, now: () => clock.at }));
+    const { companyId } = await homeCompany(c);
+    const key = releaseResultKey(companyId, "example-org", "example-repo");
+    const watchCards = async () =>
+      (await c.db.select().from(decisions)).filter((d) => (d.context as { ladder?: { kind?: string } }).ladder?.kind === "release_result_watch_unreadable");
+
+    // The first failed read starts the clock; a day has not passed yet.
+    expect(await c.releaseResultWatch.run()).toBe(0);
+    clock.at = new Date(clock.at.getTime() + 23 * 3_600_000);
+    expect(await c.releaseResultWatch.run()).toBe(0);
+    expect(await watchCards()).toHaveLength(0);
+
+    // A day of failures: one alert naming the repository and the last error.
+    clock.at = new Date(T0.getTime() + FAILED_ALERT_MS + 60_000);
+    expect(await c.releaseResultWatch.run()).toBe(0);
+    expect(await watchCards()).toHaveLength(1);
+    const [card] = await watchCards();
+    expect(card!.status).toBe("open");
+    expect(card!.question).toContain("example-org/example-repo");
+    expect(card!.question).toContain("Couldn't read the releases: Not Found");
+    expect(card!.question).toContain("closes by itself once the list is read again");
+    expect(clearWhenOf(card!.context)).toEqual([{ kind: "releaseResultWatchOk", key }]);
+    expect(await releaseResultWatchOkReason(c.db, key)).toBeNull();
+
+    // Later failed passes while it stays unreadable raise nothing more.
+    clock.at = new Date(clock.at.getTime() + 10 * 60_000);
+    expect(await c.releaseResultWatch.run()).toBe(0);
+    expect(await watchCards()).toHaveLength(1);
+
+    // A good read clears the card by itself.
+    fail = false;
+    clock.at = new Date(clock.at.getTime() + 10 * 60_000);
+    expect(await c.releaseResultWatch.run()).toBe(0);
+    expect(await releaseResultWatchOkReason(c.db, key)).toContain("read successfully");
+    await c.alerts.sweep();
+    const closed = (await watchCards()).find((d) => d.id === card!.id)!;
+    expect(closed.status).toBe("withdrawn");
+    expect((closed.context as { withdrawn?: { note?: string } }).withdrawn?.note).toMatch(/read successfully/);
+
+    // Another failing spell of a day is news again.
+    fail = true;
+    clock.at = new Date(clock.at.getTime() + 10 * 60_000);
+    await c.releaseResultWatch.run();
+    clock.at = new Date(clock.at.getTime() + FAILED_ALERT_MS + 60_000);
+    await c.releaseResultWatch.run();
+    expect(await watchCards()).toHaveLength(2);
   });
 });
