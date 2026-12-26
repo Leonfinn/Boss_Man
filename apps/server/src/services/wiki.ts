@@ -401,7 +401,7 @@ export function linkHealthOf(pages: { slug: string; title: string; body: string 
       linkedTo.add(target);
       if (!exists.has(target)) missing.push({ slug: p.slug, title: p.title, target });
     }
-  const orphans = pages.filter((p) => p.slug !== "index" && !BRIEF_SLUG.test(p.slug) && !linkedTo.has(p.slug)).map((p) => ({ slug: p.slug, title: p.title }));
+  const orphans = pages.filter((p) => p.slug !== "index" && p.slug !== COMPANY_LESSONS_SLUG && !BRIEF_SLUG.test(p.slug) && !linkedTo.has(p.slug)).map((p) => ({ slug: p.slug, title: p.title }));
   return { missing: missing.slice(0, cap), missingTotal: missing.length, orphans: orphans.slice(0, cap), orphansTotal: orphans.length };
 }
 
@@ -435,6 +435,9 @@ export const LESSON_EDIT = "Edit";
 export const LESSON_DROP = "Drop";
 export const LESSON_DONT_ADD = "Don't add it";
 export const LESSON_REPLACE_PREFIX = "Replace: ";
+/** BOS-3462: a company-wide lesson's scope, beside the project default in the lesson card. */
+export const LESSON_SCOPE_PROJECT = "This project";
+export const LESSON_SCOPE_COMPANY = "Every project in this company";
 /** A lesson is one line the owner approves; lines are bullets in the brief's Lessons section. */
 export const lessonLine = (lesson: string) => `- ${lesson}`;
 
@@ -487,6 +490,32 @@ export const BRIEF_SLUG_RE = /^brief-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
  */
 export function withStarterLessons(body: string): string {
   return lessonsSection(body) ? body : STARTER_LESSONS.reduce((b, lesson) => addLesson(b, lesson), body);
+}
+
+/**
+ * BOS-3462: the row that holds a company's company-wide lessons. They are kept once per company, so they
+ * live beside the project pages, not in a page (a company's project count is unbounded). The row's
+ * company_lessons is set only by an answered lesson card, like a brief's Lessons section; no wiki write may change it.
+ */
+export const COMPANY_LESSONS_SLUG = "company-lessons";
+
+/** "" when these lessons are a valid list the owner may keep, else why they are refused: the shape, cap and length checks. */
+export function companyLessonsWriteProblem(after: unknown) {
+  if (!Array.isArray(after) || after.some((x) => typeof x !== "string")) return "A company-wide lesson is one line of text.";
+  if (after.length > LESSONS_CAP) return `A company can keep at most ${LESSONS_CAP} company-wide lessons.`;
+  if (after.some((x) => typeof x === "string" && x.length > LESSON_MAX)) return `A lesson is one line, up to ${LESSON_MAX} characters.`;
+  return "";
+}
+
+/** A lesson appended to a company's lessons list: the section's rules, without the section (BOS-3462). */
+export function addLessonToList(list: string[], lesson: string) {
+  return [...list, lesson];
+}
+
+/** A company lesson's remove, when the owner swaps it for a new one: first match only. */
+export function removeLessonFromList(list: string[], lesson: string) {
+  const i = list.indexOf(lesson);
+  return i === -1 ? list : [...list.slice(0, i), ...list.slice(i + 1)];
 }
 
 /** A lesson's remove, when the owner swaps a full section's line for a new one: first match only. */
@@ -873,6 +902,9 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
      */
     async remove(companyId: string, slug: string, by: string | null = null) {
       const p = await page(companyId, slug);
+      // BOS-3462: the company-wide lessons row is not a page. Deleting it would drop every company-wide lesson
+      // for the whole company (and purge them after the bin), so it can't be deleted at all.
+      if (p.slug === COMPANY_LESSONS_SLUG) throw new WikiError(409, `"${COMPANY_LESSONS_SLUG}" holds the company's company-wide lessons, so it can't be deleted. The owner sets them by answering a lesson card.`);
       await db.update(wikiPages).set({ deletedAt: new Date(), deletedByAgentId: by }).where(eq(wikiPages.id, p.id));
       await record(db, { companyId, agentId: by, kind: "wiki", summary: `Deleted wiki page "${p.title}" (${p.slug}); it can be restored for ${BIN_DAYS} days` });
     },
@@ -1091,6 +1123,13 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
     // BOS-3259: a project brief's first save carries the starter lessons in its Lessons section (an agent can't
     // write that section later, so the server puts it there once, and the owner's lessons add to it).
     if (!existing && BRIEF_SLUG_RE.test(slug)) input = { ...input, body: withStarterLessons(input.body) };
+    // BOS-3462: the company-wide lessons row is not a page, so nobody (owner or agent) edits it as one.
+    // Refusing the write also stops a folder change from moving it to "archive/company-lessons" and silently
+    // dropping every company-wide lesson at once (BOS-3462 security round 1). Lessons are set only by answering
+    // a lesson card; BOS-3517 adds the owner's screen to see and remove them.
+    if (slug === COMPANY_LESSONS_SLUG || existing?.slug === COMPANY_LESSONS_SLUG) {
+      throw new WikiError(409, `"${COMPANY_LESSONS_SLUG}" is where the company's company-wide lessons are kept, so it isn't a wiki page you can edit. Lessons are set by answering a lesson card.`);
+    }
     const changed = !existing || existing.title !== title || existing.body !== input.body;
     // (R-review-lessons) A project brief's Lessons section holds owner-approved lessons; it can
     // only change through a lesson decision, so any other rewrite of the brief passes over it.

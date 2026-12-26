@@ -211,7 +211,10 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
             <p>Claude agents only: Codex runs on OpenAI.</p>
             <p>
               OpenCode agents (pick "OpenCode" when hiring) read <code>OPENROUTER_API_KEY</code>, <code>OLLAMA_API_KEY</code> (Ollama Cloud), <code>SYNTHETIC_API_KEY</code> (Synthetic), <code>OPENAI_API_KEY</code> and <code>ANTHROPIC_API_KEY</code> by themselves; models are named <code>provider/model</code>. A local Ollama has no key: add a credential with "Other" named <code>OPENCODE_CONFIG_CONTENT</code>, whose value is JSON such as{" "}
-              <code>{`{"provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama","options":{"baseURL":"http://host.docker.internal:11434/v1"},"models":{"qwen3:8b":{"name":"Qwen3 8B"}}}}}`}</code>.
+              <code>{`{"provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama","options":{"baseURL":"http://192.168.1.50:11434/v1"},"models":{"qwen3:8b":{"name":"Qwen3 8B"}}}}}`}</code>.
+            </p>
+            <p>
+              That example uses the address of the computer running Ollama on your network, not <code>host.docker.internal</code>: a runner container can't reach that name (Linux doesn't set it up, and on Docker Desktop the network guard blocks it). Make Ollama listen on all network interfaces (its <code>OLLAMA_HOST=0.0.0.0:11434</code> setting) and replace <code>192.168.1.50</code> with that computer's address. Then open the address and port for the company under Settings → Server and runner → This server → Network guard → Extra addresses for a company (here <code>192.168.1.50:11434</code>).
             </p>
           </div>
         </details>

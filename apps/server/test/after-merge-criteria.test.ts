@@ -188,6 +188,9 @@ describe("after-merge criteria: a never-merged ticket holds every unreported cri
     // A ticket with changes waiting to merge, or one already merged, keeps the after-merge rule.
     expect(await holdableUnreported(db, { id: t.id, mergeCommit: t.mergeCommit, criteria: t.acceptanceCriteria, note: t.stateNote }, true)).toBe(false);
     expect(await holdableUnreported(db, { id: t.id, mergeCommit: "a".repeat(40), criteria: t.acceptanceCriteria, note: t.stateNote }, false)).toBe(false);
+    // BOS-4626: a no-code ticket whose approved work landed is landed too, with no merge commit.
+    const noCode = await made({ noCode: true, mergeCommit: null, mergedAt: new Date(), acceptanceCriteria: [BEFORE, LIVE], stateNote: note });
+    expect(await holdableUnreported(db, { id: noCode.id, mergeCommit: noCode.mergeCommit, noCode: noCode.noCode, mergedAt: noCode.mergedAt, criteria: noCode.acceptanceCriteria, note: noCode.stateNote }, false)).toBe(false);
     // Every criterion reported: nothing to hold.
     expect(await holdableUnreported(db, { id: t.id, mergeCommit: null, criteria: [LIVE], note: `${LIVE.text} pass` }, false)).toBe(false);
     // A check ticket tied to it settles that criterion: the close is allowed, as it always was (BOS-2417).

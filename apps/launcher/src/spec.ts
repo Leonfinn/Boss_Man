@@ -105,7 +105,7 @@ export type LauncherConfig = {
   opencodeSessionDays?: number;
   /** BOSSMAN_OPENCODE_MAX_DB_GB: per-database size cap in GB for each OpenCode session database (BOS-4049). Unset = the runner's default (10); 0 = size cap off. */
   opencodeMaxDbGb?: number;
-  /** BOSSMAN_AGENT_HISTORY_DAYS (BOS-3475): the runner deletes Claude transcripts in agents' homes untouched this many days. Unset = the runner's default (14); 0 = never. */
+  /** BOSSMAN_AGENT_HISTORY_DAYS (BOS-3475): the runner deletes Claude transcripts untouched this many days, in agents' homes and its own Claude folder. Unset = the runner's default (14); 0 = never. */
   agentHistoryDays?: number;
   /** BOSSMAN_CHECK_CPU_LANES: "on" gives each queued check on the company runner its own CPUs (BOS-3871). Unset or off = as before. */
   cpuLanes?: "on";
@@ -660,7 +660,7 @@ export function parseOpencodeSessionDays(v: string | undefined): number | undefi
   return parseKeepDays("BOSSMAN_OPENCODE_SESSION_DAYS", v);
 }
 
-/** BOS-3475: BOSSMAN_AGENT_HISTORY_DAYS, how long the runner keeps Claude transcripts in the agents' homes. Unset = the runner's default (14); 0 = never delete. */
+/** BOS-3475: BOSSMAN_AGENT_HISTORY_DAYS, how long the runner keeps Claude transcripts, in the agents' homes and its own Claude folder. Unset = the runner's default (14); 0 = never delete. */
 export function parseAgentHistoryDays(v: string | undefined): number | undefined {
   return parseKeepDays("BOSSMAN_AGENT_HISTORY_DAYS", v);
 }

@@ -66,8 +66,8 @@ async function waitUntil(what: string, check: () => Promise<boolean>, deadlineMs
  * run-ended handling is done: `settled` (default: the run's outcome is stored; pass a stronger one when the
  * handler is expected to leave a held wake or a card).
  */
-async function refuse(c: NonNullable<typeof ctx>, error: string, settled?: () => Promise<boolean>) {
-  await c.scheduler.wake({ agentId: c.ceo.id, reason: "review", note: "Review BOS-1" });
+async function refuse(c: NonNullable<typeof ctx>, error: string, settled?: () => Promise<boolean>, wake: Omit<Parameters<typeof c.scheduler.wake>[0], "agentId"> = { reason: "review", note: "Review BOS-1" }) {
+  await c.scheduler.wake({ agentId: c.ceo.id, ...wake });
   await c.tick();
   const run = c.commands.at(-1)!;
   await c.endRun(run.runId, error);
@@ -146,6 +146,15 @@ describe("a run refused for an account limit (BOS-1438)", () => {
       expect(await c.requeue.afterRun(run.runId), error).toEqual({ outcome: "not_a_limit" });
     }
     expect(await heldWakes(c)).toHaveLength(0);
+  });
+
+  it.each([
+    { waitKind: "time-only", waitOutside: "Apple's review queue" },
+    { waitKind: "event", waitOutside: null },
+  ] as const)("6. keeps a check wake's wait kind ($waitKind) and outside line, so runs wakes still shows them (BOS-4173)", async (wait) => {
+    const c = (ctx = await setup());
+    await refuse(c, "Claude Max: You've hit your weekly limit", async () => (await heldWakes(c)).length === 1, { reason: "check due", note: "Check due", ...wait });
+    expect((await heldWakes(c))[0]).toMatchObject({ status: "deferred", reason: "check due", ...wait });
   });
 });
 
