@@ -17,7 +17,8 @@ import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
 import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import type { OpencodeDatabaseReport } from "@boss-man/shared";
-import { fencedRemover, historyDaysFrom, pruneAgentHistory } from "./agent-history.js";
+import { fencedRemover, historyDaysFrom, pruneAgentHistory, pruneSharedHistory } from "./agent-history.js";
+import { cleanUpFenceLine } from "./remove-folder.js";
 import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
@@ -97,6 +98,7 @@ workspaces.cpuLanes = CpuLanes.create({ slots: Math.max(1, checkSlots), env, log
 // A merge check asked to run fenced gets a home of its own beside the agents', and the shared pnpm store.
 if (sandbox.level !== "unavailable") workspaces.checkFence = { home: path.join(dataDir, "agents", "merge-check"), pnpmStore: storeDir, tmpRoot: path.join(dataDir, "ct") };
 log(`agent fence: ${sandbox.level} (Landlock ABI ${sandbox.landlockAbi}${sandbox.errno ? `, ${sandbox.errno}` : ""}${sandbox.missing.length ? `; missing: ${sandbox.missing.join(", ")}` : ""})`);
+log(cleanUpFenceLine(sandbox.level !== "unavailable"));
 
 let connection: RunnerConnection;
 // BOS-2182: free space on the workspaces volume. Below the floor new runs and checks wait; running ones are left alone.
@@ -285,6 +287,14 @@ const pruneHistory = async () => {
     await pruneAgentHistory({ agentsRoot: path.join(dataDir, "agents"), keepDays: historyKeepDays, liveAgentIds: () => sessions.liveAgentIds(), remove, log });
   } catch (err) {
     log(`Agent history clean-up failed: ${(err as Error).message}`);
+  }
+  // BOS-4102: the runner's own Claude folder too, which runs with no fence share. Only the folder the image names: a runner
+  // started by hand without CLAUDE_CONFIG_DIR would otherwise clean that person's own ~/.claude.
+  if (!env.CLAUDE_CONFIG_DIR) return;
+  try {
+    await pruneSharedHistory({ configDir: env.CLAUDE_CONFIG_DIR, keepDays: historyKeepDays, liveSessionIds: () => sessions.liveSessionIds(), log });
+  } catch (err) {
+    log(`Shared Claude history clean-up failed: ${(err as Error).message}`);
   }
 };
 // While space is low the report is repeated every 5 minutes with fresh free-space figures (no clean-up pass again),

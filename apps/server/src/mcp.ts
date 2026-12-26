@@ -12,13 +12,13 @@ import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_R
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
 import { OTHER_CARD_HELD, otherTicketCardsNamed, ticketHasOpenCard } from "./services/owner-todo.js";
 import { mirrorLaterReply, noteResultReported } from "./services/owner-result.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { boardWatchEnd, goLiveWaitWords, type GoLiveWait, FEATURE_STATUSES, HORIZONS, IMPORTANCE, planFirstByDefault, portalVerdict, RISK_TIERS, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, stateNoteLine, untrusted, UNTRUSTED_NOTE, isTaskSize, SIZE_SCALE, type TaskSize } from "@boss-man/shared";
+import { goLiveWaitWords, type GoLiveWait, FEATURE_STATUSES, HORIZONS, IMPORTANCE, planFirstByDefault, portalVerdict, RISK_TIERS, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, stateNoteLine, untrusted, UNTRUSTED_NOTE, isTaskSize, SIZE_SCALE, type TaskSize } from "@boss-man/shared";
+import { watchEndsFor } from "./services/watch-end.js";
 import { hashToken } from "./auth.js";
 import type { Db } from "./db/client.js";
 import { agents, companies, costEvents, decisions as decisionsTable, engagements as engagementsTable, features, keyResults, milestones, objectives, projects, runs as runsTable, runTokens, ticketDependencies, ticketImages, tickets, wakes, workflowColumns } from "./db/schema.js";
@@ -285,7 +285,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   }
   if (retroAgent) registerRetro(server, services.retro, scope);
   registerRunTools(server, db, services, scope, hooks, undefined, withServerStatus);
-  registerRoadmap(server, db, services.work, services.planning, scope);
+  registerRoadmap(server, db, services.work, services.planning, services.decisions, scope);
   registerTicketMoves(server, db, { review: services.review, work: services.work, feedback: services.feedback, skillProposals: services.skillProposals, hostFacts: services.hostFacts, checkRequests: services.checkRequests }, scope, hooks, false);
   registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents }, scope, hooks.wake);
   registerViewImage(server, services.images, scope);
@@ -771,10 +771,10 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "withdraw_decision",
     {
-      description: "List your own open decision cards with action list (no decisionId needed): each line has the card's id, the ticket, its first line, its age and where it sits (on the owner's queue, with the CEO until a time, or with the plan approver). Check it before you raise a card again. Take back a decision card you raised, once it no longer needs the owner: they have already acted, or the thing resolved itself. Only a card you raised and only while it is open; any ticket it blocked can move again. Say why in reason (at least 10 characters) and what replaces the card in replacedBy, both required: card:<id> (a newer open card), ticket:<ref> with when (what brings the card back), or none (then the reason must say why, 30+ characters). If the card had reached the owner, Boss Man tells them with a note on Decisions and a quiet feed note. A question card or a plan card (once its run has ended) can be withdrawn. When a card was already being re-checked before Boss Man stopped re-checks (nobody is woken for one any more), use action confirm with checked, one line on what you checked against the live state, if it still holds: the flag clears and nothing is written on the card. Boss Man refuses a confirm for a card it can see is dead.",
-      inputSchema: { decisionId: cardIdInput().optional(), reason: z.string().max(500).optional(), action: z.enum(["withdraw", "confirm", "list"]).optional(), checked: z.string().max(300).optional(), replacedBy: z.string().max(80).optional(), when: z.string().max(300).optional() },
+      description: "List your own open decision cards with action list (no decisionId needed): each line has the card's id, the ticket, its first line, its age and where it sits (on the owner's queue, with the CEO until a time, or with the plan approver). Check it before you raise a card again. Take back a decision card you raised, once it no longer needs the owner: they have already acted, or the thing resolved itself. Only a card you raised and only while it is open; any ticket it blocked can move again. Say why in reason (at least 10 characters) and what replaces the card in replacedBy, both required: card:<id> (a newer open card), ticket:<ref> with when (what brings the card back), or none (then the reason must say why, 30+ characters). If the card had reached the owner, Boss Man tells them with a note on Decisions and a quiet feed note. A question card or a plan card (once its run has ended) can be withdrawn.",
+      inputSchema: { decisionId: cardIdInput().optional(), reason: z.string().max(500).optional(), action: z.enum(["withdraw", "list"]).optional(), replacedBy: z.string().max(80).optional(), when: z.string().max(300).optional() },
     },
-    async ({ decisionId: givenId, reason, action, checked, replacedBy: givenReplacedBy, when }) => {
+    async ({ decisionId: givenId, reason, action, replacedBy: givenReplacedBy, when }) => {
       if (!scope.agentId) return fail("Only an agent's run can withdraw a decision.");
       // BOS-3182: action list reads the caller's own open cards (id, ticket, first line, age, where it sits); no id needed.
       if (action === "list") return text(myOpenCardsText(await myOpenCards(db, scope.companyId, scope.agentId), new Date()));
@@ -786,15 +786,6 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       const rb = await resolveReplacedBy(db, scope.companyId, givenReplacedBy);
       if (!rb.ok) return fail(rb.error);
       const replacedBy = rb.value;
-      if (action === "confirm") {
-        try {
-          const r = await decisions.confirmRecheck(decisionId, { agentId: scope.agentId }, checked ?? "");
-          return r ? text(`Confirmed decision ${r.id}: it stays with the owner, and nothing was written on the card.`) : fail("No open decision with that ID being re-checked.");
-        } catch (err) {
-          if (err instanceof AnswerError) return fail(err.message);
-          throw err;
-        }
-      }
       // DR-058 B: a withdraw names why and what replaces the card, so the owner is told when it had reached them.
       try {
         const r = await decisions.withdraw(decisionId, { agentId: scope.agentId }, reason, { replacedBy, when });
@@ -1004,7 +995,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "runs",
     {
       description:
-        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), peak memory in bytes (peakAgentMemoryBytes for the agent program itself and peakChildrenMemoryBytes for programs it started; null when not sampled), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass offset to page through the rest: the next 100 rows start at the offset the list gave. Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price. action cost (CEO and Data & Analytics agent, read-only, BOS-3313): one run's per-turn cost records (runId): its run.cost deltas and final run.ended usage, oldest first, with the run's stored token figures; numbers and a model name only, no prompt text or secrets. History rows also carry wakeReason (why the run was woken, for runs on a ticket too) and changedAnything (true when the run's own records show a ticket move, nudge, card, commit, wiki write, check request or review; false when it only looked, including a run whose only record is a ticket reply or a chat answer (a note, BOS-3705); null when it has no reading) and batchSize (BOS-3703: how many colleagues' notes the run's wake gathered when it was the CEO's batch; null for any other run). action wakes (CEO and Data & Analytics agent, read-only, BOS-3441): the wake rows of the window (reason, status, status reason, agent, ticket, created, run id, batchSize; same from/to as history, default the last 7 days; limit up to 500, offset to page) and summary: per agent and wake reason, the ended runs, how many changed something, how many changed nothing or only posted a note (a ticket reply or a chat answer), the cost in costMicros, nothingShare (look-only over the runs with a reading) and lookOnly (of those, the runs whose only change was a note). looksLikeCheck is true when there are at least 10 readings and 9 in 10 were look-only: such a wake is a check and moves into code. action repeat_watch (CEO and Data & Analytics agent, read-only, BOS-4548): each run_repeat_watch activity row in the window, newest first, with its signals and figures: id, at, ticket, agent, runId, sent (true when the CEO note went out, false when it was only logged over the daily limit), summary, repeat {what, count}, error {text, count} and idle {minutes, spendMicros, crossed}; same from/to window and limit/offset as wakes. repeat.what and error.text are outside text (tool input and output): they come inside <untrusted> blocks, clipped to 120 characters, and notice carries the untrusted-text note; the other fields are Boss Man's own figures. action tools (CEO, read-only, BOS-4522): one run's tool calls from its stored transcript (runId), oldest first, each with tool, target (the path, search or URL of a read, edit, delete, move, search or fetch call, first line, redacted; empty for a command or any other kind, whose title can hold its text), time and result (completed, failed, or \"sent, no result\" when the call was sent and no result arrived: it may have run); titles and status only, no command bodies, tool output or secrets. Works for any run of your company, whichever harness ran it, and for a run that died.",
+        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), peak memory in bytes (peakAgentMemoryBytes for the agent program itself and peakChildrenMemoryBytes for programs it started; null when not sampled), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass offset to page through the rest: the next 100 rows start at the offset the list gave. Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price. action cost (CEO and Data & Analytics agent, read-only, BOS-3313): one run's per-turn cost records (runId): its run.cost deltas and final run.ended usage, oldest first, with the run's stored token figures; numbers and a model name only, no prompt text or secrets. History rows also carry wakeReason (why the run was woken, for runs on a ticket too) and changedAnything (true when the run's own records show a ticket move, nudge, card, commit, wiki write, check request or review; false when it only looked, including a run whose only record is a ticket reply or a chat answer (a note, BOS-3705); null when it has no reading) and batchSize (BOS-3703: how many colleagues' notes the run's wake gathered when it was the CEO's batch; null for any other run). action wakes (CEO and Data & Analytics agent, read-only, BOS-3441): the wake rows of the window (reason, status, status reason, agent, ticket, created, run id, batchSize, waitKind — \"time-only\" or \"event\" on schedule_check/monitor wakes, null on others — and waitOutside — the one-line outside reason on a time-only wake, null when none; same from/to as history, default the last 7 days; limit up to 500, offset to page; optional filters waitKind: \"time-only\" | \"event\" and missingOutside: true to list only time-only wakes with no outside line) and summary: per agent and wake reason, the ended runs, how many changed something, how many changed nothing or only posted a note (a ticket reply or a chat answer), the cost in costMicros, nothingShare (look-only over the runs with a reading) and lookOnly (of those, the runs whose only change was a note). looksLikeCheck is true when there are at least 10 readings and 9 in 10 were look-only: such a wake is a check and moves into code. action repeat_watch (CEO and Data & Analytics agent, read-only, BOS-4548): each run_repeat_watch activity row in the window, newest first, with its signals and figures: id, at, ticket, agent, runId, sent (true when the CEO note went out, false when it was only logged over the daily limit), summary, repeat {what, count}, error {text, count} and idle {minutes, spendMicros, crossed}; same from/to window and limit/offset as wakes. repeat.what and error.text are outside text (tool input and output): they come inside <untrusted> blocks, clipped to 120 characters, and notice carries the untrusted-text note; the other fields are Boss Man's own figures. action tools (CEO, read-only, BOS-4522): one run's tool calls from its stored transcript (runId), oldest first, each with tool, target (the path, search or URL of a read, edit, delete, move, search or fetch call, first line, redacted; empty for a command or any other kind, whose title can hold its text), time and result (completed, failed, or \"sent, no result\" when the call was sent and no result arrived: it may have run); titles and status only, no command bodies, tool output or secrets. Works for any run of your company, whichever harness ran it, and for a run that died.",
       inputSchema: {
         action: z.enum(["list", "message", "stop", "history", "cost", "wakes", "repeat_watch", "tools"]),
         from: z.string().max(40).optional(),
@@ -1012,6 +1003,8 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         limit: z.number().int().min(1).max(500).optional(),
         offset: z.number().int().min(0).optional(),
         costCheck: z.enum(["out_of_band"]).optional(),
+        waitKind: z.enum(["time-only", "event"]).optional(),
+        missingOutside: z.boolean().optional(),
         runId: z.string().uuid().optional(),
         message: z.string().max(20_000).optional(),
         interrupt: z.boolean().optional(),
@@ -1055,8 +1048,12 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         }
         if (input.action === "wakes") {
           // BOS-3441: why agents were woken, and which wakes led to a run that changed something. Read-only.
+          if (input.waitKind === "event" && input.missingOutside) return fail("missingOutside only applies to time-only wakes.");
           const ref = await refsOf(db, scope.companyId);
-          const [lines, summary] = await Promise.all([wakeLines(db, scope.companyId, from, to, input.limit ?? 200, input.offset ?? 0), wakeSummary(db, scope.companyId, from, to)]);
+          const [lines, summary] = await Promise.all([
+            wakeLines(db, scope.companyId, from, to, input.limit ?? 200, input.offset ?? 0, { waitKind: input.waitKind, missingOutside: input.missingOutside }),
+            wakeSummary(db, scope.companyId, from, to),
+          ]);
           return text(JSON.stringify({
             from: from.toISOString(),
             to: to.toISOString(),
@@ -1586,20 +1583,22 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
           if (!named.length) return fail(`No agent called "${who}" in your company. Give the name exactly as the board shows it (any case).`);
         }
         const start = offset ?? 0;
-        const checkedTicket = alias(tickets, "checked_ticket");
         const rows = await db
-          .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, outcome: tickets.outcome, assignee: agents.name, createdAt: tickets.createdAt, finishedAt: sql<Date | null>`case when ${tickets.systemState} = 'done' then ${finishedAtSql} end`, featureId: tickets.featureId, featureTitle: features.title, recurring: tickets.recurring, urgent: tickets.urgent, lastActivityAt: tickets.lastActivityAt, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, stateNoteStaleAt: tickets.stateNoteStaleAt, stateNoteStaleReason: tickets.stateNoteStaleReason, size: tickets.size, milestoneId: milestoneOfTicket, milestoneTitle: milestones.title, mergeCommit: tickets.mergeCommit, goLiveWait: tickets.goLiveWait, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, parentMergeCommit: checkedTicket.mergeCommit, parentWatchUntil: checkedTicket.watchUntil, parentLiveAt: checkedTicket.liveAt, parentMergedAt: checkedTicket.mergedAt })
+          .select({ id: tickets.id, companyId: tickets.companyId, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, outcome: tickets.outcome, assignee: agents.name, createdAt: tickets.createdAt, finishedAt: sql<Date | null>`case when ${tickets.systemState} = 'done' then ${finishedAtSql} end`, featureId: tickets.featureId, featureTitle: features.title, recurring: tickets.recurring, urgent: tickets.urgent, lastActivityAt: tickets.lastActivityAt, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, stateNoteStaleAt: tickets.stateNoteStaleAt, stateNoteStaleReason: tickets.stateNoteStaleReason, size: tickets.size, milestoneId: milestoneOfTicket, milestoneTitle: milestones.title, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, goLiveWait: tickets.goLiveWait, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, acceptanceCriteria: tickets.acceptanceCriteria, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion })
           .from(tickets)
           .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
           .leftJoin(features, eq(features.id, tickets.featureId))
           .leftJoin(milestones, sql`${milestones.id} = ${milestoneOfTicket}`)
-          .leftJoin(checkedTicket, eq(checkedTicket.id, tickets.checksTicketId))
           .where(where)
           .orderBy(desc(tickets.lastActivityAt))
           .limit(40)
           .offset(start);
+        const pageEnds = await watchEndsFor(
+          db,
+          rows.map((r) => ({ id: r.id, companyId: r.companyId, mergeCommit: r.mergeCommit, noCode: r.noCode, mergedAt: r.mergedAt, liveAt: r.liveAt, watchUntil: r.watchUntil, acceptanceCriteria: r.acceptanceCriteria, stateNote: r.stateNote, checksTicketId: r.checksTicketId, checksCriterion: r.checksCriterion, goLiveWait: r.goLiveWait, systemState: r.state, outcome: r.outcome })),
+        );
         const json = JSON.stringify(
-          rows.map(({ featureId, featureTitle, finishedAt, recurring, urgent, size, milestoneId, milestoneTitle, mergeCommit, goLiveWait, watchUntil, liveAt, mergedAt, parentMergeCommit, parentWatchUntil, parentLiveAt, parentMergedAt, ...r }) => {
+          rows.map(({ featureId, featureTitle, finishedAt, recurring, urgent, size, milestoneId, milestoneTitle, mergeCommit, noCode: _nc, goLiveWait, watchUntil, liveAt, mergedAt, acceptanceCriteria: _ac, checksTicketId: _ct, checksCriterion: _cc, companyId: _co, ...r }) => {
             const out = withNote(ref(r));
             const fin = finishedAt ? new Date(finishedAt) : null;
             const madeSince = sinceAt ? [...(r.createdAt >= sinceAt ? ["created"] : []), ...(fin && fin >= sinceAt ? ["finished"] : [])] : undefined;
@@ -1607,10 +1606,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
             const plan = ms ? { ...(mergeCommit && r.state !== "done" ? { merged: true } : {}), countsTowardPointsLeft: notCounted === null, ...(notCounted ? { notCountedBecause: notCounted } : {}) } : {};
             const watch = r.state === "watching"
               ? (() => {
-                  const w = boardWatchEnd(
-                    { mergeCommit, watchUntil, liveAt, mergedAt },
-                    parentMergeCommit ? { mergeCommit: parentMergeCommit, watchUntil: parentWatchUntil, liveAt: parentLiveAt, mergedAt: parentMergedAt } : null,
-                  );
+                  const w = pageEnds.get(r.id) ?? { endsAt: null, explicit: false };
                   return { watchEndsAt: w.endsAt ? w.endsAt.toISOString() : "no end date", ...(w.endsAt && !w.explicit ? { watchEndDefault: true } : {}) };
                 })()
               : {};
@@ -1623,16 +1619,19 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
         let watchLine = "";
         if (state === "watching") {
           const allWatching = await db
-            .select({ mergeCommit: tickets.mergeCommit, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, parentMergeCommit: checkedTicket.mergeCommit, parentWatchUntil: checkedTicket.watchUntil, parentLiveAt: checkedTicket.liveAt, parentMergedAt: checkedTicket.mergedAt })
+            .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, outcome: tickets.outcome, stateNote: tickets.stateNote, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, acceptanceCriteria: tickets.acceptanceCriteria, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion, goLiveWait: tickets.goLiveWait })
             .from(tickets)
             .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
             .leftJoin(features, eq(features.id, tickets.featureId))
-            .leftJoin(checkedTicket, eq(checkedTicket.id, tickets.checksTicketId))
             .where(where);
+          const allEnds = await watchEndsFor(
+            db,
+            allWatching.map((w) => ({ id: w.id, companyId: w.companyId, mergeCommit: w.mergeCommit, noCode: w.noCode, mergedAt: w.mergedAt, liveAt: w.liveAt, watchUntil: w.watchUntil, acceptanceCriteria: w.acceptanceCriteria, stateNote: w.stateNote, checksTicketId: w.checksTicketId, checksCriterion: w.checksCriterion, goLiveWait: w.goLiveWait, systemState: w.state, outcome: w.outcome })),
+          );
           let noDate = 0;
           let defaulted = 0;
           for (const w of allWatching) {
-            const we = boardWatchEnd(w, w.parentMergeCommit ? { mergeCommit: w.parentMergeCommit, watchUntil: w.parentWatchUntil, liveAt: w.parentLiveAt, mergedAt: w.parentMergedAt } : null);
+            const we = allEnds.get(w.id) ?? { endsAt: null, explicit: false };
             if (!we.endsAt) noDate++;
             else if (!we.explicit) defaulted++;
           }
@@ -1686,13 +1685,10 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
       // BOS-2907: GitHub's images job per architecture and how far install-images.test.sh got, for Docker-only criteria.
       const imagesLines = await review.imagesJobLines(ticketId, scope.companyId);
       const liveLine = await goLiveLine(db, t);
-      // BOS-3949: the Board's watch end date (or "no end date"), from the same boardWatchEnd helper work.ts uses.
+      // BOS-3949 / BOS-4626: the Board's watch end date (or "no end date"), from the same look-up work.ts uses.
       const watchLine = t.systemState === "watching"
         ? await (async () => {
-            const [parent] = !t.mergeCommit && t.checksTicketId
-              ? await db.select({ mergeCommit: tickets.mergeCommit, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, t.checksTicketId))
-              : [];
-            const w = boardWatchEnd(t, parent);
+            const w = (await watchEndsFor(db, [t])).get(t.id) ?? { endsAt: null, explicit: false };
             if (!w.endsAt) return "Watch ends: no end date.";
             return `Watch ends: ${w.endsAt.toISOString().slice(0, 16).replace("T", " ")} UTC${w.explicit ? "" : " (14-day default)"}.`;
           })()
@@ -1932,7 +1928,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   };
 
   registerBoard(server, db, scope);
-  registerRoadmap(server, db, work, services.planning, scope);
+  registerRoadmap(server, db, work, services.planning, services.decisions, scope);
   registerTicketMoves(server, db, { review, work, feedback, skillProposals, hostFacts: services.hostFacts, checkRequests: services.checkRequests }, scope, hooks, true);
   registerNotes(server, db, scope, true, { ticketChat });
 

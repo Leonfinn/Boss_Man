@@ -22,6 +22,13 @@ function stub(handler: (url: string, init?: RequestInit) => Response) {
   return calls;
 }
 
+/** A row's buttons are off from a click until its request is answered, and a click on one that is off does nothing (BOS-4884). */
+async function clickOnceOn(name: string) {
+  const button = screen.getByRole("button", { name }) as HTMLButtonElement;
+  await waitFor(() => expect(button.disabled).toBe(false));
+  fireEvent.click(button);
+}
+
 describe("Other places to send alerts", () => {
   it("adds a destination with the two default kinds ticked and sends the address once", async () => {
     let made = false;
@@ -58,7 +65,7 @@ describe("Other places to send alerts", () => {
     expect(failed.textContent).toMatch(/^Last failed \d{1,2}:\d{2}.*: 404$/);
     fireEvent.click(screen.getByRole("button", { name: "Send a test message" }));
     expect(await screen.findByText("Sent. Check the channel.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Send a test message" }));
+    await clickOnceOn("Send a test message");
     expect(await screen.findByText("The other side answered 404.")).toBeTruthy();
   });
 
@@ -72,7 +79,7 @@ describe("Other places to send alerts", () => {
     await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ kinds: ["decision_waiting", "merge_stuck", "spend_alert"], address: "https://hooks.example.com/new1234" }));
     const confirm = vi.fn(() => true);
     vi.stubGlobal("confirm", confirm);
-    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await clickOnceOn("Remove");
     expect(confirm).toHaveBeenCalledWith("Remove the alert destination Team channel? Its saved address is deleted and you would need to paste it again.");
     await waitFor(() => expect(calls.some((c) => c.method === "DELETE" && c.url === "/api/alert-destinations/d1")).toBe(true));
   });

@@ -399,8 +399,8 @@ export const projects = pgTable("projects", {
   archivedAt: timestamp("archived_at", { withTimezone: true }),
   /** True for a project made after BOS-3467: the brief upkeep loop opens its first brief ticket itself. Projects that existed before it are false and keep the owner's button. */
   briefAuto: boolean("brief_auto").notNull().default(true),
-  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge" (the default, as before), "before_release" (never at a merge or before review; the gate runs the full check instead) or "off". */
-  githubCi: text("github_ci").notNull().default("every_merge"),
+  /** BOS-4243, BOS-4370: whether Boss Man sends this project's work to GitHub for CI: "every_merge" (merges wait on a GitHub run), "review_only" (only a branch that changes CI or image files gets a run, before review), "before_release" (no run at a merge or before review; the gate runs the full check instead) or "off" (the default). */
+  githubCi: text("github_ci").notNull().default("off"),
   /** BOS-4241: hourly cap on GitHub writes (push, branch delete, re-run, cancel) per token; null uses the default (40). */
   githubWritesPerHour: integer("github_writes_per_hour"),
   createdAt: createdAt(),
@@ -575,6 +575,8 @@ export const tickets = pgTable(
     monitorMax: integer("monitor_max").notNull().default(5),
     /** When a runner restart happened while this check was waiting (BOS-352, BOS-1075); the wake at its booked time says so, then this is cleared. */
     monitorRestartAt: timestamp("monitor_restart_at", { withTimezone: true }),
+    /** BOS-4173: the one-line `outside` reason given to a time-only `schedule_check`; carried onto the wake when `monitorDue` fires, null for event waits and Boss Man's own timers. */
+    monitorOutside: text("monitor_outside"),
     customFields: jsonb("custom_fields").notNull().default({}),
     /** The ticket's acceptance criteria (1 to 10 non-empty ones); a plain string is checked at review, `{ text, after: "merge" }` once the work is live. Empty means none. */
     acceptanceCriteria: jsonb("acceptance_criteria").$type<Criterion[]>().notNull().default([]),
@@ -728,23 +730,18 @@ export const decisions = pgTable("decisions", {
   context: jsonb("context").notNull().default({}),
   createdAt: createdAt(),
   answeredAt: timestamp("answered_at", { withTimezone: true }),
-  /** An owner action made this open card possibly out of date (BOS-123); the author is woken to confirm or withdraw it. */
+  /**
+   * Retired by BOS-3984: these eight columns belonged to the card re-check (BOS-123, BOS-1193) and no code reads or
+   * writes them. They stay because the release before this one still selects them, and an update can switch back to it
+   * (docs/10-migrations.md, expand/contract); a later migration can drop them.
+   */
   staleAt: timestamp("stale_at", { withTimezone: true }),
   staleReason: text("stale_reason"),
-  /**
-   * Where a flagged card is in its re-check (BOS-1193, DR-054): "author" (the agent that raised it has 30 minutes),
-   * "ceo" (the CEO has a further 30), or "lapsed" (neither confirmed it, so it is back with the owner and says so).
-   * Null when the card is not being re-checked. The card stays `open` throughout, so holds and answers keep working.
-   */
   recheckStage: text("recheck_stage"),
-  /** When the card entered its current re-check stage; the deadline for the stage counts from here. */
   recheckStageAt: timestamp("recheck_stage_at", { withTimezone: true }),
-  /** When the last re-check confirmed the card still holds; events older than this don't flag it again. */
   recheckedAt: timestamp("rechecked_at", { withTimezone: true }),
-  /** The agent that confirmed it, and the one line on what they checked (kept for the card's history, never on its face). */
   recheckedByAgentId: uuid("rechecked_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
   recheckNote: text("recheck_note"),
-  /** How many times a re-check confirmed this card; a card confirmed twice and flagged again within a day goes straight to the CEO. */
   recheckCount: integer("recheck_count").notNull().default(0),
   /**
    * BOS-2555: the answer was information the card asked the owner for (a log, a screenshot, a value), so its
@@ -910,6 +907,10 @@ export const wakes = pgTable(
     launchedAt: timestamp("launched_at", { withTimezone: true }),
     /** BOS-3703: the notes a "ceo batch" wake gathers (ceo-batch.ts BatchItem), oldest first; null on every other wake. Its size is the batch size shown in runs history. */
     batchItems: jsonb("batch_items").$type<Array<{ reason: string; ticketId: string | null; ticketRef: string | null; ticketTitle: string | null; fromAgent: string | null; note: string; at: string }>>(),
+    /** BOS-4173: for a schedule_check / monitor wake, whether it was "time-only" ("check due") or "event" ("event arrived"); null for other wakes and rows written before this. */
+    waitKind: text("wait_kind").$type<"time-only" | "event">(),
+    /** BOS-4173: for a time-only schedule_check wake, the one-line `outside` reason given when booked; null when none was given or on any other wake. */
+    waitOutside: text("wait_outside"),
   },
   (t) => [index("wakes_status_priority").on(t.status, t.priority), index("wakes_run_id").on(t.runId)],
 );
@@ -944,6 +945,13 @@ export const runs = pgTable("runs", {
   /** Peak anonymous resident memory over the run, in bytes (BOS-4036): the agent program itself and separately the programs it started. */
   peakAgentMemoryBytes: bigint("peak_agent_memory_bytes", { mode: "number" }),
   peakChildrenMemoryBytes: bigint("peak_children_memory_bytes", { mode: "number" }),
+  /**
+   * BOS-4618: per-run OpenCode store-counted mark from run.ended. True when every token figure came from OpenCode's
+   * own session store (complete except the one title call), false when a turn fell back to the reply's last-call figure
+   * (store read failed or a reopened session had no starting reading), or the run was cut off before its last turn was
+   * counted (agent died, memory stop, restart, or the server ended it), null when the runner sent none (older runner).
+   */
+  opencodeStoreCounted: boolean("opencode_store_counted"),
   /**
    * The cost sanity check made when the run ended (BOS-1866): its recorded cost against its own tokens at list price.
    * "ok", "out_of_band", or "skipped:<reason>" (no list price for the model, no cost recorded, ...); null = not checked.
@@ -995,6 +1003,23 @@ export const runs = pgTable("runs", {
    */
   firstCallInputTokens: integer("first_call_input_tokens"),
   model: text("model"),
+  /**
+   * BOS-3726: this run was queued on a cheaper model chosen for its wake kind (wake-models.ts) instead of the agent's own
+   * model. If such a run then does work beyond look-and-route on a ticket, the next run on that ticket uses the agent's own
+   * model again. False for an ordinary run (the default: nothing changes until a wake model is set).
+   */
+  steppedDown: boolean("stepped_down").notNull().default(false),
+  /**
+   * BOS-3726 round 4: the chosen step model this run was launched on. `model` is overwritten by the runner's report (for
+   * example OpenCode Infinite ids are rewritten), so failure pauses match this column to the saved choice's model.
+   */
+  stepModel: text("step_model"),
+  /**
+   * BOS-3726 round 3: the ticket branch head when this stepped-down run was launched, so a commit is credited only when
+   * it moved during the run. Null when not recorded (ordinary runs); "?" when the head was unreadable; "" when the ticket
+   * had no branch yet (or the runner said so); "-" when no commit was possible (no repo, or a chat, reply-lane or watch run).
+   */
+  startHead: text("start_head"),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true }),
   /** When the runner last reported anything for this run; a long silence is a stall (R32). */
@@ -1288,6 +1313,30 @@ export const providerUsageReadings = pgTable(
     takenAt: timestamp("taken_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("provider_usage_readings_source_time").on(t.fundingSourceId, t.takenAt)],
+);
+
+/**
+ * The daily readback's result per funding source and UTC day (BOS-3545): Boss Man's own figure beside the provider's for
+ * the same day, and whether they agree. The Funding card shows the newest; the mismatch card's closer reads it, so the
+ * provider is called once a day, not on every sweep. `verdict` is "agree", "gap" or "unread" (no figure could be read
+ * that day: no key, the call failed, the day not yet published). Removed with its source.
+ *
+ * Size: one row a day per source, 365 rows a year each, under 1 KB a row, so under 400 KB a year per source. Never pruned:
+ * ten sources reach 40 MB only after ten years.
+ */
+export const fundingReadbacks = pgTable(
+  "funding_readbacks",
+  {
+    id: id(),
+    fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    /** The UTC day compared, YYYY-MM-DD. */
+    day: text("day").notNull(),
+    verdict: text("verdict").notNull(),
+    /** The two figures in plain words, as the card and the fault show them. */
+    words: text("words").notNull(),
+    checkedAt: timestamp("checked_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("funding_readbacks_source_day").on(t.fundingSourceId, t.day)],
 );
 
 /** A warning the owner already had about a provider's quota, so the same one isn't repeated (BOS-239). */
@@ -2451,6 +2500,8 @@ export const wikiPages = pgTable(
     body: text("body").notNull(),
     /** The ticket the page was first written for, if any. */
     ticketId: uuid("ticket_id").references(() => tickets.id, { onDelete: "set null" }),
+    /** Owner-approved lessons for every project in the company (BOS-3462). Owner-set only, like a brief's Lessons. */
+    companyLessons: jsonb("company_lessons").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
     /** Who last changed it: an agent, or the owner when null. */
     updatedByAgentId: uuid("updated_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     createdAt: createdAt(),
@@ -2631,6 +2682,8 @@ export const activity = pgTable(
     index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
     // BOS-4548: the run repeat watch asks whether a live run was already marked, by the run id inside the detail.
     index("activity_repeat_watch").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_repeat_watch'`),
+    // BOS-4289: undelivered nudges and chain-cut wakes, read by every sweep pass (alertUndeliveredQuestions) and per-run prompts.
+    index("activity_undelivered_message").on(t.companyId, t.at).where(sql`${t.kind} = 'undelivered_message'`),
   ],
 );
 
