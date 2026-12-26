@@ -213,14 +213,18 @@ async function settleOne(db: Db, deps: RetestDeps, h: typeof tickets.$inferSelec
   if (r.tested === "clean" && r.unreadable?.length) return "unreadable";
   // Lifted. A clash that holds nothing is an urgent ticket's: it is never held behind one that isn't (BOS-2968).
   const clashing = new Set(answer.clashes.map((c) => c.ticketId));
-  const named = r.tested === "clean" ? by : r.yielded.length ? by.filter((b) => r.yielded.includes(b.id)) : by.filter((b) => clashing.has(b.id));
+  // BOS-4657: or it is urgent, but the ticket ahead already has its merge check under way and lands first.
+  const first = r.landsFirst ?? [];
+  const named = r.tested === "clean" ? by : r.yielded.length ? by.filter((b) => r.yielded.includes(b.id)) : first.length ? by.filter((b) => first.includes(b.id)) : by.filter((b) => clashing.has(b.id));
   const names = (named.length ? named : by).map((b) => ticketRef(prefix, b.number) ?? `"${b.title}"`).join(", ");
   const lifted =
     r.tested === "clean"
       ? { why: `a trial merge found no real clash with ${names}`, summary: `Same-files hold lifted by the trial-merge re-test: no real clash with ${names}` }
       : r.yielded.length
         ? { why: `a trial merge found a real clash with ${names}, but this ticket is urgent, so it goes first and ${names} now waits for it`, summary: `Same-files hold turned round by the trial-merge re-test: urgent, so it goes before ${names}` }
-        : { why: `this ticket is urgent, and ${names} is back with its author to fix a clash with main, so it doesn't go first`, summary: `Same-files hold lifted by the trial-merge re-test: urgent, and ${names} is not approved now` };
+        : first.length
+          ? { why: `this ticket is urgent, so its reviews don't wait; ${names} still lands first, because its merge check is already under way`, summary: `Same-files hold lifted by the trial-merge re-test: urgent, and ${names} lands first with its merge check under way` }
+          : { why: `this ticket is urgent, and ${names} is back with its author to fix a clash with main, so it doesn't go first`, summary: `Same-files hold lifted by the trial-merge re-test: urgent, and ${names} is not approved now` };
   const text = `No longer held before review: ${lifted.why}. Boss Man opens the reviews if the branch is unchanged, passed and clean with main; otherwise it is woken to merge main and move to review again.`;
   await db.insert(ticketMessages).values({ companyId: h.companyId, ticketId: h.id, author: "system", text });
   await db.update(tickets).set({ lastActivityAt: at }).where(eq(tickets.id, h.id));
