@@ -1540,8 +1540,10 @@ case "$a" in
   "up -d --no-deps --force-recreate server-"*) c=${a##*server-}; [[ -z ${FAKE_NEVER_READY:-} ]] || exit 0; touch "$W/running.$c"; cp "$W/built.$c" "$W/commit.$c"; echo standby >"$W/role.$c" ;; # BOS-3773: FAKE_NEVER_READY: the new copy never starts answering
   "logs --no-color --tail 20 server-"*) echo "boot line one"; echo "boot line two" ;; # BOS-3773: the last lines of a copy's own log
   "up -d --no-deps server-"*) c=${a##*server-}; touch "$W/running.$c"; echo standby >"$W/role.$c" ;;
-  "kill -s USR1 server-"*) c=${a##*server-}; echo "signal USR1 $c" >>"$DL"; [[ -n ${FAKE_NO_DEMOTE:-} ]] || echo standby >"$W/role.$c" ;;
-  "kill -s USR2 server-"*) c=${a##*server-}; echo "signal USR2 $c" >>"$DL"; echo leader >"$W/role.$c" ;;
+  "exec -T server-"*" sh -c kill -USR1 1") c=${a#exec -T server-}; c=${c%% *}; echo "signal USR1 $c" >>"$DL"; [[ -n ${FAKE_NO_DEMOTE:-} ]] || echo standby >"$W/role.$c" ;;
+  "exec -T server-"*" sh -c kill -USR2 1") c=${a#exec -T server-}; c=${c%% *}; echo "signal USR2 $c" >>"$DL"; echo leader >"$W/role.$c" ;;
+  "start server-"*) c=${a##*server-}; echo "start $c" >>"$DL"; [[ -e $W/commit.$c ]] || exit 1; touch "$W/running.$c" ;; # a stopped copy comes back with what it was last told (BOS-4810)
+  "restart -t "*" server-"*) echo "restart ${a##*server-}" >>"$DL" ;;
   "stop server-"*) echo "plain stop without a grace: $a" >>"$DL"; exit 98 ;; # BOS-794: every planned stop names its grace
   "stop -t "*" server-"*) c=${a##*server-}; echo "stop grace ${a#stop -t }" >>"$DL"; rm -f "$W/running.$c"; touch "$W/exists.$c"; echo "stopped $c" >>"$DL" ;;
   "exec -T server-"*)
@@ -1579,7 +1581,7 @@ order() { # log-file pattern...: each pattern must appear after the previous one
 reset_world() {  # live colour = $1, leading at commit $2
   local idle=green; [[ $1 == green ]] && idle=blue
   rm -rf "$W"; mkdir -p "$W"; touch "$W/running.proxy" "$W/running.db" "$W/running.$1"; echo leader >"$W/role.$1"; echo "$2" >"$W/commit.$1"
-  rm -rf "$D/proxy" "$D/state/soak" "$D/state/previous" "$D/state/hold" "$D/state/baseline" "$D/state/stopped-by-plan" "$D/state/last-health-alert" "$D/state/planned-db" "$D/outbox/health.json"; mkdir -p "$D/proxy"; chmod 755 "$D/proxy"
+  rm -rf "$D/proxy" "$D/state/soak" "$D/state/previous" "$D/state/hold" "$D/state/baseline" "$D/state/told-inside" "$D/state/stopped-by-plan" "$D/state/last-health-alert" "$D/state/planned-db" "$D/outbox/health.json"; mkdir -p "$D/proxy"; chmod 755 "$D/proxy"
   printf '# x\n# Written by host-deployer.sh. Live colour: %s\n(active) {\n\treverse_proxy server-%s:{args[0]} {\n\t}\n}\n' "$1" "$1" >"$D/proxy/active.caddy"
   : >"$DL"; : >"$T/hook.out"; : >"$D/deployer.log"; echo "$idle" >/dev/null
 }
@@ -1747,6 +1749,38 @@ has "$D/deployer.log" "Check failed on green"
 [[ $(git -C "$T/src" rev-parse HEAD) == "$P" ]] || fail "checkout not put back to the old commit"
 has "$T/hook.out" '"result": "rolled_back"'
 
+# 17c. A machine restart during the trial (BOS-4810): exactly one copy ends up in charge, and going back is reported.
+reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"
+b2c="$(push apps/server/bg2c)"; bgreq "$b2c"; bg
+[[ $(status result) == deployed ]] || fail "setup swap 17c: $(cat "$D/outbox/status.json")"
+one_leader() { [[ $(cat "$W/role.$1") == leader && $(cat "$W/role.$2") == standby && -e $W/running.$1 ]] || fail "17c: $1 is not the one copy in charge: $1=$(cat "$W/role.$1") $2=$(cat "$W/role.$2")"; }
+# The old copy came back first and took charge; the served one is waiting.
+echo leader >"$W/role.blue"; echo standby >"$W/role.green"; : >"$DL"; : >"$T/hook.out"; bg
+order "$DL" "signal USR1 blue" "signal USR2 green"
+one_leader green blue
+[[ -e $D/state/soak ]] || fail "17c: the trial ended: $(cat "$D/outbox/status.json")"
+[[ $(status result) == deployed ]] || fail "17c: a restart was reported as going back"
+hasnt "$DL" "restart green" # told from inside already: no restart owed
+# The served copy did not come back at all.
+rm -f "$W/running.green"; echo leader >"$W/role.blue"; echo standby >"$W/role.green"; : >"$DL"; bg
+order "$DL" "start green" "signal USR1 blue" "signal USR2 green"
+one_leader green blue
+[[ -e $D/state/soak ]] || fail "17c: the trial ended after a stopped copy"
+# The update before this one told the new copy from outside, so it gets one restart, once.
+rm -f "$D/state/told-inside"; : >"$DL"; bg
+has "$DL" "restart green"
+has "$D/deployer.log" "Restarting server-green once"
+: >"$DL"; bg
+hasnt "$DL" "restart green"
+# The new version cannot serve after the restart: the stopped old copy is started, and the owner is told.
+rm -f "$W/running.blue"; : >"$DL"; : >"$T/hook.out"
+FAKE_VERIFY_FAIL=green bg
+[[ $(status result) == rolled_back ]] || fail "17c going back: $(cat "$D/outbox/status.json")"
+order "$DL" "start blue" "signal USR1 green" "signal USR2 blue" "stopped green"
+live_is blue
+[[ $(cat "$W/role.blue") == leader && -e $W/running.blue && ! -e $W/running.green ]] || fail "17c: world after going back"
+has "$T/hook.out" '"result": "rolled_back"'
+
 # 18. Checks fail right after the flip, during the swap itself: same reversal, same alert.
 reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"
 b3="$(push apps/server/bg3)"; bgreq "$b3"
@@ -1765,11 +1799,11 @@ FAKE_VERIFY_FAIL=green bg
 [[ $(status result) == failed ]] || fail "no old colour: $(cat "$D/outbox/status.json")"
 hasnt "$DL" "stopped green"; [[ -e $W/running.green ]] || fail "the new colour was stopped with nothing to go back to"
 # S6 (BOS-3773): plain words first, then numbered steps; the container names are only in the steps.
-has "$D/outbox/status.json" "docker compose kill -s USR2 server-green"
+has "$D/outbox/status.json" 'docker compose exec -T server-green sh -c \"kill -USR2 1\"'
 word "$D/outbox/status.json" "Going back to the old version also failed, so Boss Man is down. Open the host and run these steps in order:" "S6 going back failed"
 word "$D/outbox/status.json" "2. Start the old version: docker compose up -d --no-deps server-blue" "S6 going back failed"
-word "$D/outbox/status.json" "3. Tell it to take over: docker compose kill -s USR2 server-blue" "S6 going back failed"
-word "$D/outbox/status.json" "4. If server-green is already running, skip steps 2 and 3 and run this instead: docker compose kill -s USR2 server-green" "S6 going back failed"
+word "$D/outbox/status.json" '3. Tell it to take over: docker compose exec -T server-blue sh -c \"kill -USR2 1\"' "S6 going back failed"
+word "$D/outbox/status.json" '4. If server-green is already running, skip steps 2 and 3 and run this instead: docker compose exec -T server-green sh -c \"kill -USR2 1\"' "S6 going back failed"
 gone "$D/outbox/status.json" "Look at the host now" "S6 going back failed"
 gone "$D/outbox/status.json" "make it lead" "S6 going back failed"
 gone "$D/outbox/status.json" "To start the colour" "S6 going back failed"
@@ -2264,7 +2298,7 @@ for f in host-deployer.sh rebuild-live.sh deploy.sh; do
   # `up -d` or `restart` therefore fails here.
   if grep -nE '(compose|docker)[^#]* (up|run|restart|stop|kill|rm|create|down)\b' "$here/$f" \
     | grep -vE '^[0-9]+:\s*#|exec -T |rm -f |^[0-9]+:\s*finish (partial|failed) ' \
-    | grep -vE '(up|run)\b.*--no-deps .*(server|launcher|migrate|backup|\$\{svcs\[@\]\})|(stop|kill)\b.*"?server|restart -t "[$]BG_STOP_SECONDS" "?server.*watch-recover|up -d --no-deps --no-recreate proxy.*watch-recover' ; then
+    | grep -vE '(up|run)\b.*--no-deps .*(server|launcher|migrate|backup|\$\{svcs\[@\]\})|(stop|kill)\b.*"?server|restart -t "[$]BG_STOP_SECONDS" "?server.*(watch-recover|clear-stop-mark)|up -d --no-deps --no-recreate proxy.*watch-recover' ; then
     fail "$f has a compose up/run/restart/stop/kill/rm/create/down that is not limited to the server services"
   fi
   if grep -nE '(compose|docker)[^#]* (up|run|restart|stop|kill|rm|create|down)\b[^#]*\b(db|proxy)\b' "$here/$f" | grep -vE '^[0-9]+:\s*#|exec -T (db|proxy)|--no-deps migrate|up -d --no-deps --no-recreate proxy.*watch-recover'; then

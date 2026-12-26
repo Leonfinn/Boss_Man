@@ -60,13 +60,23 @@ export const HELPER_CFG = {
   UPDATER_FIRST_NETGUARD_DIGEST: `sha256:${"d".repeat(64)}`,
 };
 
+/** `"<container> SIGUSRn"` when the call prepares a signal sent from inside a container (BOS-4814), otherwise null. */
+export function signalOf(c: Call): string | null {
+  const m = /^\/containers\/([^/]+)\/exec$/.exec(c.path);
+  const kill = m && /^sh -c kill -(USR[12]) 1$/.exec((c.body as { Cmd: string[] }).Cmd.join(" "));
+  return kill ? `${m[1]} SIG${kill[1]}` : null;
+}
+
 export class FakeDaemon {
+  private execs = new Map<string, { container: string; cmd: string[] }>();
   containers = new Map<string, Fc>();
   images = new Set<string>();
   /** Image pulls whose reference contains one of these answer "manifest unknown" (BOS-2935: the add-ons image cannot be pulled). */
   pullFails: string[] = [];
   calls: Call[] = [];
   signals: string[] = [];
+  /** Signals are sent and recorded, but the server does nothing with them. */
+  deafSignals = false;
   nextId = 1;
   /** Test hooks. */
   execExit = 0;
@@ -239,13 +249,6 @@ export class FakeDaemon {
       c.running = false;
       return empty(204);
     }
-    if (method === "POST" && (m = /^\/containers\/([^/]+)\/kill\?signal=(SIGUSR[12])$/.exec(path))) {
-      const c = this.find(m[1]!);
-      if (!c || !c.running) return j(409, { message: "not running" });
-      this.signals.push(`${c.name} ${m[2]}`);
-      c.role = m[2] === "SIGUSR1" ? "standby" : "leader";
-      return empty(204);
-    }
     if (method === "POST" && (m = /^\/containers\/([^/]+)\/rename\?name=(.+)$/.exec(path))) {
       const c = this.find(m[1]!);
       if (!c) return j(404, { message: "no such container" });
@@ -279,17 +282,29 @@ export class FakeDaemon {
       }
       return j(200, {});
     }
-    if (method === "POST" && /^\/containers\/[^/]+\/exec$/.test(path)) return j(201, { Id: "e".repeat(64) });
-    if (method === "POST" && /^\/exec\/[0-9a-f]{64}\/start$/.test(path)) {
-      const cmd = this.calls.filter((c) => c.path.endsWith("/exec")).at(-1)!.body as { Cmd: string[] };
-      const file = /(bossman-[0-9]{8}-[0-9]{6}\.sql\.gz)/.exec(cmd.Cmd.join(" "))?.[1];
+    if (method === "POST" && (m = /^\/containers\/([^/]+)\/exec$/.exec(path))) {
+      const id = (this.execs.size + 1).toString(16).padStart(64, "0");
+      this.execs.set(id, { container: m[1]!, cmd: (body as { Cmd: string[] }).Cmd });
+      return j(201, { Id: id });
+    }
+    if (method === "POST" && (m = /^\/exec\/([0-9a-f]{64})\/start$/.exec(path))) {
+      const { container, cmd } = this.execs.get(m[1]!)!;
+      const signal = signalOf({ method, path: `/containers/${container}/exec`, body: { Cmd: cmd } })?.split(" ")[1];
+      if (signal) {
+        const c = this.find(container);
+        if (!c || !c.running) return j(409, { message: "not running" });
+        this.signals.push(`${c.name} ${signal}`);
+        if (!this.deafSignals) c.role = signal === "SIGUSR1" ? "standby" : "leader";
+        return { status: 200, body: Buffer.alloc(0) };
+      }
+      const file = /(bossman-[0-9]{8}-[0-9]{6}\.sql\.gz)/.exec(cmd.join(" "))?.[1];
       const out = Buffer.from(this.execExit === 0 ? `saved ${file}\n` : "pg_dump: error\n");
       const head = Buffer.alloc(8);
       head[0] = 1;
       head.writeUInt32BE(out.length, 4);
       return { status: 200, body: Buffer.concat([head, out]) };
     }
-    if (method === "GET" && /^\/exec\/[0-9a-f]{64}\/json$/.test(path)) return j(200, { ExitCode: this.execExit });
+    if (method === "GET" && (m = /^\/exec\/([0-9a-f]{64})\/json$/.exec(path))) return j(200, { ExitCode: this.execs.get(m[1]!)!.cmd[0] === "sh" && this.execs.get(m[1]!)!.cmd[2]!.startsWith("kill ") ? 0 : this.execExit });
     if (method === "POST" && path.startsWith("/images/create")) {
       const want = decodeURIComponent(path.split("fromImage=")[1]!);
       if (this.pullFails.some((f) => want.includes(f))) return j(404, { message: "manifest unknown" });

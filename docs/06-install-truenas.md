@@ -265,8 +265,9 @@ docker compose up -d --no-deps --force-recreate server-blue
 ```
    **If the live colour is green**, also tell it to take charge. Green starts as a standby (`BOSSMAN_ROLE: standby`) and only contests the leader lock after SIGUSR2, which the deployer normally sends; without it no server is in charge, writes answer "standby" and the runner can't connect:
 ```sh
-docker compose kill -s SIGUSR2 server-green
+docker compose exec -T server-green sh -c 'kill -USR2 1'
 ```
+   Give it a few seconds after step 3 first; if the check below still says `standby`, run the same line again.
 4. Check. Blue's start command should be `node dist/main.js`, and `/api/ready` should show `"role":"leader"` with the new commit:
 ```sh
 docker compose exec -T server-blue cat /proc/1/cmdline | tr '\0' ' '; echo; curl -s http://192.168.1.50:3101/api/ready; echo

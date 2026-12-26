@@ -1,6 +1,7 @@
 // The updater's Docker client (design section 9). It speaks to the Docker socket through ONE function that refuses any
-// method+path not in ALLOWED_CALLS, so the updater cannot exec, build, run a privileged container, bind a host folder or
-// touch another install's containers, whatever a bug or a bad instruction asks. Every call on an existing container first
+// method+path not in ALLOWED_CALLS, so the updater cannot build, run a privileged container, bind a host folder or
+// touch another install's containers, whatever a bug or a bad instruction asks. It runs only commands written here, inside
+// this install's containers. Every call on an existing container first
 // reads its labels and refuses a container that does not carry this install's label.
 // 941a lists the calls the pull and the pack install need; 941b adds the swap's calls here on purpose, and the allow-list
 // test (test/docker.test.ts) fails until the new line is added to it too.
@@ -28,12 +29,11 @@ export const ALLOWED_CALLS: readonly Allowed[] = [
   // 941b: the swap.
   { method: "GET", pattern: /^\/containers\/json\?all=1&filters=[A-Za-z0-9%._=-]{1,300}$/, what: "list this install's containers by label (colours, standby)" },
   { method: "POST", pattern: new RegExp(`^/containers/${ID}/stop\\?t=[0-9]{1,4}$`), what: "stop a container of this install (the old colour becomes the standby)" },
-  { method: "POST", pattern: new RegExp(`^/containers/${ID}/kill\\?signal=SIG(USR1|USR2)$`), what: "demote (USR1) or promote (USR2) a server colour, as the host deployer does" },
   { method: "POST", pattern: new RegExp(`^/containers/${ID}/rename\\?name=${ID}$`), what: "name the new updater after the hand-over" },
   { method: "POST", pattern: new RegExp(`^/containers/${ID}/update$`), what: "set the old updater's restart policy to no at the hand-over" },
   { method: "POST", pattern: new RegExp(`^/networks/${ID}/connect$`), what: "attach a colour to a network with its aliases (flip: new colour first)" },
   { method: "POST", pattern: new RegExp(`^/networks/${ID}/disconnect$`), what: "detach a colour from a network (flip)" },
-  { method: "POST", pattern: new RegExp(`^/containers/${ID}/exec$`), what: "create the fixed pg_dump command in the database container" },
+  { method: "POST", pattern: new RegExp(`^/containers/${ID}/exec$`), what: "create a fixed command: pg_dump in the database container, or demote/promote inside a server colour" },
   { method: "POST", pattern: /^\/exec\/[0-9a-f]{64}\/start$/, what: "run that command" },
   { method: "GET", pattern: /^\/exec\/[0-9a-f]{64}\/json$/, what: "read that command's exit code" },
 ];
@@ -186,6 +186,18 @@ export function dockerClient(transport: Transport, opts: DockerOptions) {
     if (!info) throw new DockerError(404, "No such container");
     return info;
   };
+  /** Runs one fixed command in a container of this install. The command is built by the updater, never from input. */
+  async function exec(id: string, cmd: string[], user: string): Promise<{ exitCode: number; output: string }> {
+    await ours(id);
+    const c = await call("POST", `/containers/${encodeURIComponent(id)}/exec`, { AttachStdout: true, AttachStderr: true, Tty: false, User: user, Cmd: cmd });
+    const execId = c.status === 201 ? json<{ Id: string }>(c)?.Id : undefined;
+    if (!execId) return fail(c, "Preparing the command failed");
+    const s = await call("POST", `/exec/${execId}/start`, { Detach: false, Tty: false });
+    if (s.status !== 200) fail(s, "Running the command failed");
+    const i = await call("GET", `/exec/${execId}/json`);
+    const code = i.status === 200 ? json<{ ExitCode?: number }>(i)?.ExitCode : undefined;
+    return { exitCode: typeof code === "number" ? code : -1, output: demux(s.body) };
+  }
 
   return {
     /** The daemon's CPU architecture as the releases name it, or null if it will not say. */
@@ -225,10 +237,13 @@ export function dockerClient(transport: Transport, opts: DockerOptions) {
       const r = await call("POST", `/containers/${encodeURIComponent(id)}/stop?t=${Math.min(Math.max(Math.trunc(graceSeconds), 0), 9999)}`);
       if (r.status !== 204 && r.status !== 304) fail(r, "Stopping the container failed");
     },
+    /**
+     * Demote (USR1) or promote (USR2) a server colour, sent from inside it (BOS-4814): Docker's own kill call, whatever the
+     * signal, marks the container as stopped by hand, and Docker then never restarts it after a crash or a reboot.
+     */
     async signal(id: string, sig: "SIGUSR1" | "SIGUSR2") {
-      await ours(id);
-      const r = await call("POST", `/containers/${encodeURIComponent(id)}/kill?signal=${sig}`);
-      if (r.status !== 204) fail(r, "Signalling the container failed");
+      const r = await exec(id, ["sh", "-c", `kill -${sig.slice(3)} 1`], "");
+      if (r.exitCode !== 0) throw new DockerError(500, `Signalling the container failed: ${r.output.trim() || `exit ${r.exitCode}`}`);
     },
     async rename(id: string, name: string) {
       await ours(id);
@@ -265,18 +280,7 @@ export function dockerClient(transport: Transport, opts: DockerOptions) {
       // "is not connected" (a retry after a restart) is the state we wanted.
       if (r.status !== 200 && !/is not connected/i.test(r.body.toString("utf8"))) fail(r, "Detaching the container from the network failed");
     },
-    /** Runs one fixed command in a container of this install (the backup). The command is built by the updater, never from input. */
-    async exec(id: string, cmd: string[], user: string): Promise<{ exitCode: number; output: string }> {
-      await ours(id);
-      const c = await call("POST", `/containers/${encodeURIComponent(id)}/exec`, { AttachStdout: true, AttachStderr: true, Tty: false, User: user, Cmd: cmd });
-      const execId = c.status === 201 ? json<{ Id: string }>(c)?.Id : undefined;
-      if (!execId) return fail(c, "Preparing the command failed");
-      const s = await call("POST", `/exec/${execId}/start`, { Detach: false, Tty: false });
-      if (s.status !== 200) fail(s, "Running the command failed");
-      const i = await call("GET", `/exec/${execId}/json`);
-      const code = i.status === 200 ? json<{ ExitCode?: number }>(i)?.ExitCode : undefined;
-      return { exitCode: typeof code === "number" ? code : -1, output: demux(s.body) };
-    },
+    exec,
     async start(id: string) {
       await ours(id);
       const r = await call("POST", `/containers/${encodeURIComponent(id)}/start`);

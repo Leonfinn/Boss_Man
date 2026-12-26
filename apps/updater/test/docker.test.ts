@@ -36,12 +36,11 @@ test("the allow-list is exactly these calls (941a)", () => {
     "POST tag a pulled release image `:current` so the prune keeps it (BOS-2925)",
     "GET list this install's containers by label (colours, standby)",
     "POST stop a container of this install (the old colour becomes the standby)",
-    "POST demote (USR1) or promote (USR2) a server colour, as the host deployer does",
     "POST name the new updater after the hand-over",
     "POST set the old updater's restart policy to no at the hand-over",
     "POST attach a colour to a network with its aliases (flip: new colour first)",
     "POST detach a colour from a network (flip)",
-    "POST create the fixed pg_dump command in the database container",
+    "POST create a fixed command: pg_dump in the database container, or demote/promote inside a server colour",
     "POST run that command",
     "GET read that command's exit code",
   ]);
@@ -56,7 +55,9 @@ describe("calls outside the list never reach the socket", () => {
     for (const [m, p] of [
       ["POST", "/containers/abc/kill"],
       ["POST", "/containers/abc/kill?signal=SIGKILL"],
-      ["POST", "/containers/abc/kill?signal=SIGUSR1;x"],
+      // BOS-4814: Docker counts any kill call as a manual stop and no longer restarts the container.
+      ["POST", "/containers/abc/kill?signal=SIGUSR1"],
+      ["POST", "/containers/abc/kill?signal=SIGUSR2"],
       ["POST", "/build"],
       ["GET", "/containers/json"],
       ["GET", "/containers/json?all=1"],

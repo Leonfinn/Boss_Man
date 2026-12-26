@@ -7,7 +7,7 @@ import { recover, runMove } from "../src/move.js";
 import { ensureSelfNetwork, healSelfNetwork } from "../src/selfupdate.js";
 import { createServer } from "../src/server.js";
 import { stateStore } from "../src/state.js";
-import { OLD_COMMIT, swapConfig } from "./fake-daemon.js";
+import { OLD_COMMIT, signalOf, swapConfig } from "./fake-daemon.js";
 import { closeAll, closers, rel, setup } from "./swap-helpers.js";
 import { sha } from "./helpers.js";
 
@@ -59,7 +59,8 @@ describe("test 10: the downgrade defence, and the standby exception", () => {
     const s = await withStandby();
     await runMove(s.deps, { version: "0.1.0", serverDigest: sha("5") });
     expect(s.state.get()).toMatchObject({ stage: "done", error: null, restore: true });
-    const writes = s.daemon.calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${c.path}`);
+    // Telling a copy who is in charge is an exec too (BOS-4814): only the others count as work on the database.
+    const writes = s.daemon.calls.filter((c) => c.method !== "GET" && !signalOf(c) && !c.path.startsWith("/exec/")).map((c) => `${c.method} ${c.path}`);
     expect(writes.some((w) => w.includes("/images/create") || w.includes("/exec") || w.includes("migrate") || w.includes("create?name"))).toBe(false);
     expect(writes).toContain("POST /containers/server-green/start");
     expect(s.daemon.holder("server-live")?.name).toBe("server-green");

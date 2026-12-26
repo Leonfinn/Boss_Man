@@ -253,16 +253,17 @@ case "${1:-}" in
           echo single >"$W/ready.mode"
         fi
         exit 0 ;;
-      kill)
-        # compose kill -s USR2 server-green
-        svc="${!#}"
-        if [[ -f $W/recover.fail ]]; then exit 0; fi
-        echo leader >"$W/role.$svc"
-        echo leader >"$W/ready.mode"
-        exit 0 ;;
       exec)
         # compose exec -T <svc> ...
         svc="$3"
+        if [[ $4 == sh ]]; then # sh -c "kill -USRn 1": take charge or stand down
+          if [[ -f $W/recover.fail ]]; then exit 0; fi
+          case "$6" in
+            *USR1*) echo standby >"$W/role.$svc" ;;
+            *USR2*) echo leader >"$W/role.$svc"; echo leader >"$W/ready.mode" ;;
+          esac
+          exit 0
+        fi
         role="$(rd "$W/role.$svc")"
         if [[ $role == held ]]; then
           printf '%s\n' '{"ok":true,"role":"standby","standbyReason":"this copy was moved away: run the \"Clearing the mark\" command"}'
@@ -401,7 +402,7 @@ tick; tick; tick
 [[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S3 green standby did not promote"
 [[ $(jget "$D/outbox/watch.json" lastIncident.cause) == stuck_in_standby ]] || fail "S3 cause"
 [[ $(jget "$D/outbox/watch.json" lastIncident.action) == promote_standby ]] || fail "S3 action"
-has "$DL" "docker compose kill -s USR2 server-green"
+has "$DL" "docker compose exec -T server-green sh -c kill -USR2 1"
 
 # Green exited -> starts in standby -> watchman waits and promotes with SIGUSR2
 reset_state
@@ -412,20 +413,26 @@ echo false >"$W/run.server-green"; echo 502 >"$W/ready.mode"
 tick; tick; tick
 [[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S3b green exited did not start+promote"
 has "$DL" "docker compose up -d --no-deps server-green"
-has "$DL" "docker compose kill -s USR2 server-green"
+has "$DL" "docker compose exec -T server-green sh -c kill -USR2 1"
 
-# Split-brain guard: if server-blue IS leader while active.caddy points at green standby, refuse to promote and alert!
+# BOS-4810: a host restart in the middle of a switch leaves the copy that is not served in charge. It is stood down
+# first, then the served one takes charge, and the owner is told.
 reset_state
 set_bluegreen green
 write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'"
 echo true >"$W/run.server-blue"; echo leader >"$W/role.server-blue"
 echo true >"$W/run.server-green"; echo standby >"$W/role.server-green"; echo standby >"$W/ready.mode"
 tick; tick; tick
-[[ $(jget "$D/outbox/watch.json" state) == down ]] || fail "S3c split-brain guard should alert, not promote"
+[[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S3c the served copy was not put back in charge: $(cat "$D/outbox/watch.json")"
 [[ $(jget "$D/outbox/watch.json" lastIncident.cause) == wrong_colour_leading ]] || fail "S3c cause"
-hasnt "$DL" "kill -s USR2 server-green"
-has "$W/hook.log" "watch_down"
-echo "ok: S3 server-green standby promotion + split-brain guard"
+[[ $(cat "$W/role.server-blue") == standby && $(cat "$W/role.server-green") == leader ]] || fail "S3c blue=$(cat "$W/role.server-blue") green=$(cat "$W/role.server-green")"
+demoted=$(grep -n -m1 -F "server-blue sh -c kill -USR1 1" "$DL" | cut -d: -f1)
+promoted=$(grep -n -m1 -F "server-green sh -c kill -USR2 1" "$DL" | cut -d: -f1)
+((demoted < promoted)) || fail "S3c the other copy must stand down before the served one takes charge"
+[[ $(jget "$D/outbox/status.json" result) == rolled_back ]] || fail "S3c no status for the owner: $(cat "$D/outbox/status.json")"
+has "$D/outbox/status.json" "back in charge"
+has "$W/hook.log" '"result": "rolled_back"'
+echo "ok: S3 server-green standby promotion + wrong copy in charge put right"
 
 # ==============================================================================
 # Scenario 4: Deploy & soak stand-aside + independent watch.lock + stuck deploy alert
@@ -893,27 +900,26 @@ tick
 has "$DL" "docker compose up -d --no-deps server-blue"
 [[ $(grep -c '"watch_recovered"' "$W/hook.log") == 1 ]] || fail "S15b expected 1 back-up notice"
 
-# 15c: wrong_colour_leading on threshold tick -> pages once, refuses promote; once old leader exits -> promotes standby & sends back-up notice
+# 15c: a missing proxy include on the threshold tick -> pages once and touches nothing; once it is back -> recovers & sends back-up notice
 reset_state
 set_bluegreen green
 write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'"
-echo true >"$W/run.server-blue"; echo leader >"$W/role.server-blue"
+rm -f "$D/proxy/active.caddy"
+echo false >"$W/run.server-blue"; echo "" >"$W/role.server-blue"
 echo true >"$W/run.server-green"; echo standby >"$W/role.server-green"; echo standby >"$W/ready.mode"
 tick; tick; tick
-[[ $(jget "$D/outbox/watch.json" lastIncident.cause) == wrong_colour_leading ]] || fail "S15c tick3 cause"
+[[ $(jget "$D/outbox/watch.json" lastIncident.cause) == proxy_include_missing ]] || fail "S15c tick3 cause"
 [[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15c tick3 expected 1 alert"
-hasnt "$DL" "kill -s USR2 server-green"
-# Tick 4: still wrong_colour_leading -> stays quiet, still refuses
+hasnt "$DL" "kill -USR2 1"
 tick
 [[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15c tick4 duplicate alert"
-hasnt "$DL" "kill -s USR2 server-green"
-# Tick 5: server-blue exits -> server-green promoted with SIGUSR2 and back-up notice sent
-echo false >"$W/run.server-blue"; echo "" >"$W/role.server-blue"
+hasnt "$DL" "kill -USR2 1"
+set_bluegreen green
 tick
 [[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S15c tick5 did not recover: $(cat "$D/outbox/watch.json")"
 [[ $(jget "$D/outbox/watch.json" lastIncident.outcome) == recovered ]] || fail "S15c tick5 outcome"
 [[ $(jget "$D/outbox/watch.json" lastIncident.action) == promote_standby ]] || fail "S15c tick5 action"
-has "$DL" "docker compose kill -s USR2 server-green"
+has "$DL" "docker compose exec -T server-green sh -c kill -USR2 1"
 [[ $(grep -c '"watch_recovered"' "$W/hook.log") == 1 ]] || fail "S15c expected 1 back-up notice"
 
 # 15d: Docker recovers after paging, but server recovery fails -> respects WATCH_MAX_ATTEMPTS and never double-pages
@@ -956,7 +962,7 @@ quiet() { # label: nothing was done to the host and nothing was sent
   [[ ! -s $W/heartbeat.log ]] || fail "$1 pinged the heartbeat"
   [[ ! -e $D/state/watch-evidence.log ]] || fail "$1 captured evidence"
   hasnt "$DL" "compose restart"
-  hasnt "$DL" "compose kill"
+  hasnt "$DL" "kill -USR"
 }
 held_log_lines() { grep -cF "Watch: This copy was moved away and is held on purpose" "$D/deployer.log"; }
 
@@ -1000,7 +1006,7 @@ for reason in standby held-null held-empty; do
   touch "$W/recover.fail"
   tick; tick; tick
   [[ $(jget "$D/outbox/watch.json" lastIncident.cause) == stuck_in_standby ]] || fail "S17 $reason cause: $(cat "$D/outbox/watch.json")"
-  has "$DL" "docker compose kill -s USR2 server-blue"
+  has "$DL" "docker compose exec -T server-blue sh -c kill -USR2 1"
   [[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S17 $reason expected 1 alert"
   [[ ! -s $W/heartbeat.log ]] || fail "S17 $reason pinged the heartbeat"
   hasnt "$D/outbox/watch.json" "heldOnPurpose"

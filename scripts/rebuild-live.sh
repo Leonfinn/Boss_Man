@@ -124,7 +124,8 @@ while :; do
   fi
   if [[ $role == standby ]] && { ((sent < 0)) || ((SECONDS - sent >= 30)); }; then
     echo "server-$colour is waiting; telling it to take charge."
-    docker compose kill -s SIGUSR2 "server-$colour" >/dev/null 2>&1 || true; sent=$SECONDS
+    # Sent from inside (BOS-4814): after `compose kill` Docker no longer restarts the container, on a crash or a reboot.
+    docker compose exec -T "server-$colour" sh -c 'kill -USR2 1' >/dev/null 2>&1 || true; sent=$SECONDS
   fi
   ((SECONDS < end)) || break
   sleep "$POLL_SECONDS"
@@ -138,4 +139,4 @@ else
 fi
 docker compose logs --tail 200 "server-$colour" 2>&1 | grep LEADER | tail -5 || true
 logtail="$(docker compose logs --no-color --tail 20 "server-$colour" 2>&1 | cut -c1-300 || true)"
-die "server-$colour didn't take charge at ${commit:0:7} within ${WAIT_SECONDS}s. Last state seen: $last_role. To tell it to take charge by hand: docker compose kill -s SIGUSR2 server-$colour. If the other copy of the server is running, it may still be in charge: docker compose ps. Backup: $backup"$'\n\nLast 20 lines of the server-'"$colour"$' log:\n'"$logtail"
+die "server-$colour didn't take charge at ${commit:0:7} within ${WAIT_SECONDS}s. Last state seen: $last_role. To tell it to take charge by hand: docker compose exec -T server-$colour sh -c 'kill -USR2 1'. If the other copy of the server is running, it may still be in charge: docker compose ps. Backup: $backup"$'\n\nLast 20 lines of the server-'"$colour"$' log:\n'"$logtail"

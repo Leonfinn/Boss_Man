@@ -12,7 +12,7 @@ import { ADDONS_IMAGE, compareVersions, REQUIRED_IMAGE_NAMES, type Instruction }
 import { healSelfNetwork, NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
-import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
+import { type Colours, colourRef, colourRefOf, digestOf, ensureLeader, findColours, flipAlias,isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, runSwap,type Clock, type Probe, type SwapDeps } from "./swap.js";
 import type { ComposeLogCaps } from "./log-caps.js";
 import type { Watchman } from "./watch.js";
 
@@ -165,21 +165,29 @@ export async function recover(deps: MoveDeps, opts: { skipSelfNetwork?: boolean 
   const idle = s.idle;
   if (s.stage === "backing-up" || s.stage === "migrating" || s.stage === "starting-colour" || s.stage === "handing-over") {
     const cols = await findColours(docker);
-    if (s.restore) await docker.stop(colourRef(d.cfg, cols, idle), d.cfg.swap.stopGraceSeconds).catch(() => undefined);
-    else if (s.stage === "backing-up" || s.stage === "migrating") {
+    if (s.restore) {
+      // It may already have been told to take charge, and it keeps that (BOS-4810): tell it otherwise before stopping it.
+      await docker.signal(colourRef(d.cfg, cols, idle), "SIGUSR1").catch(() => undefined);
+      await docker.stop(colourRef(d.cfg, cols, idle), d.cfg.swap.stopGraceSeconds).catch(() => undefined);
+    } else if (s.stage === "backing-up" || s.stage === "migrating") {
       // The idle colour here is still the previous release's stopped standby (the rollback target): only the migrate one-shot is ours.
       await docker.remove(`${cfg.namePrefix}-migrate`).catch(() => undefined);
     } else if (cols[idle] && releaseOf(cols[idle]) === s.version) await removeNewColour(d, idle);
     else await docker.remove(`${cfg.namePrefix}-migrate`).catch(() => undefined);
     const liveInfo = cols[live];
-    if (liveInfo?.State.Running) await docker.signal(colourRef(d.cfg, cols, live), "SIGUSR2").catch(() => undefined);
+    if (liveInfo) {
+      if (!liveInfo.State.Running) await docker.start(colourRef(d.cfg, cols, live)).catch(() => undefined);
+      await ensureLeader(d, live, idle);
+    }
     interrupted();
     return null;
   }
   const commit = s.commit;
   if (s.stage === "flipping") {
     const cols = await findColours(docker);
-    const newOk = !!cols[idle]?.State.Running && !!commit && (await waitReady(d, frontAlias(idle), "leader", commit, 5));
+    const made = cols[idle];
+    if (made && !made.State.Running) await docker.start(colourRef(d.cfg, cols, idle)).catch(() => undefined);
+    const newOk = !!made && !!commit && (await ensureLeader(d, idle, live, commit));
     if (newOk) {
       await flipAlias(d, idle, live).catch(() => undefined);
       state.update({ stage: "soaking", soakUntil: new Date((d.clock?.now() ?? Date.now()) + d.cfg.swap.soakSeconds * 1000).toISOString() });
@@ -190,8 +198,14 @@ export async function recover(deps: MoveDeps, opts: { skipSelfNetwork?: boolean 
     state.finish("rolled-back", back ? "The updater was restarted while switching, and the new version was not answering, so the previous version is serving again. Nothing is needed from you." : `The updater was restarted while switching and going back failed. ${PLAIN_MESSAGES.goingBackFailed(liveName)}`, "problem");
     return null;
   }
-  if (s.stage === "soaking") return soakAndFinish(d, live, idle, commit ?? "", s.version ?? "the new version").then(() => undefined);
+  if (s.stage === "soaking") {
+    // The deadline may have passed while the machine was off: the new version is still judged before the old one is stopped.
+    const judged = (d.clock?.now() ?? Date.now()) + (d.cfg.swap.soakCheckSeconds + 2 * d.cfg.swap.soakPollSeconds) * 1000;
+    if ((Date.parse(s.soakUntil ?? "") || 0) < judged) state.update({ soakUntil: new Date(judged).toISOString() });
+    return ensureLeader(d, idle, live, commit).then(() => soakAndFinish(d, live, idle, commit ?? "", s.version ?? "the new version")).then(() => undefined);
+  }
   if (s.stage === "stopping-old") {
+    await ensureLeader(d, idle, live);
     await docker.stop(await colourRefOf(d, live), d.cfg.swap.stopGraceSeconds).catch(() => undefined);
     state.finish("done", `Updated to ${s.version ?? "the new version"}. The previous version is kept stopped, ready to go back to.`, "info", { currentVersion: s.version, live: idle, idle: live, soakUntil: null });
     return null;

@@ -5,7 +5,7 @@ import { ALLOWED_CALLS } from "../src/docker.js";
 import { currentVersion, recover, runMove } from "../src/move.js";
 import { colourNetworks, colourSpec, migrateSpec, type SwapReady } from "../src/spec.js";
 import { stateStore, type State } from "../src/state.js";
-import { FakeDaemon, HELPER_CFG, LABEL, NEW_COMMIT, OLD_COMMIT, swapConfig } from "./fake-daemon.js";
+import { FakeDaemon, HELPER_CFG, LABEL, NEW_COMMIT, OLD_COMMIT, signalOf, swapConfig } from "./fake-daemon.js";
 import { closeAll, D_SERVER, ins, rel, setup } from "./swap-helpers.js";
 
 afterEach(closeAll);
@@ -32,8 +32,10 @@ describe("test 5: the swap's order, and nothing outside the allow-list", () => {
       "POST /networks/test_updater/connect",
       "POST /networks/test_front/connect",
       "POST /containers/server-green/start",
-      "POST /containers/server-blue/kill?signal=SIGUSR1",
-      "POST /containers/server-green/kill?signal=SIGUSR2",
+      "POST /containers/server-blue/exec",
+      "POST /exec/ID/start",
+      "POST /containers/server-green/exec",
+      "POST /exec/ID/start",
       "POST /networks/test_front/disconnect",
       "POST /networks/test_front/connect",
       "POST /networks/test_front/disconnect",
@@ -276,7 +278,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
 
   test("the live colour will not step down: it leads again and the new colour is removed", async () => {
     const s = await setup();
-    s.daemon.failCall = (c) => (c.path === "/containers/server-blue/kill?signal=SIGUSR1" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
+    s.daemon.failCall = (c) => (signalOf(c) === "server-blue SIGUSR1" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
     await runMove(s.deps, ins());
     told(s, "handover_failed", /old version carries on/);
     liveUntouched(s);
@@ -285,7 +287,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
 
   test("the new colour never takes over: the old one is promoted again", async () => {
     const s = await setup();
-    s.daemon.failCall = (c) => (c.path === "/containers/server-green/kill?signal=SIGUSR2" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
+    s.daemon.failCall = (c) => (signalOf(c) === "server-green SIGUSR2" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
     await runMove(s.deps, ins());
     told(s, "handover_failed", /could not be told to start serving/);
     liveUntouched(s);
@@ -305,7 +307,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
       if (flipped && host === "server-live") return null;
       return probe(host);
     };
-    s.daemon.failCall = (c) => (c.path === "/containers/server-blue/kill?signal=SIGUSR2" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
+    s.daemon.failCall = (c) => (signalOf(c) === "server-blue SIGUSR2" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
     await runMove(s.deps, ins());
     const st = s.state.get();
     expect(st.stage).toBe("rolled-back");
@@ -321,7 +323,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
     await runMove(s.deps, ins());
     expect(s.state.get().stage).toBe("failed");
     liveUntouched(s);
-    expect(s.daemon.calls.some((c) => c.path.includes("/networks/") || c.path.includes("/exec") || c.path.includes("kill"))).toBe(false);
+    expect(s.daemon.calls.some((c) => c.path.includes("/networks/") || c.path.includes("/exec"))).toBe(false);
   });
 
   test("the running version is unhealthy before the move: it is not started", async () => {
@@ -459,6 +461,37 @@ describe("test 9: a restart in the middle of a move resumes or cleans up", () =>
     // test-lines-ok: fake daemon clock (no wall time); it checks the soak ends at its saved deadline, not a full 900 s soak
     expect(s.daemon.time).toBeLessThan(1_000_000 + 400_000);
     expect(s.daemon.find("server-blue")).toMatchObject({ running: false });
+  });
+
+  /** A machine restart during the trial: the older copy came back first and took charge, the served one is waiting (BOS-4810). */
+  const rebootedInTrial = async () => {
+    const s = await setup();
+    const g = withGreen(s, "standby", ["server-green-front", "server-live"]);
+    const blue = s.daemon.find("server-blue")!;
+    blue.networks["test_front"] = ["server-blue-front"];
+    blue.role = "leader";
+    s.daemon.time = 1_000_000;
+    put(s, { stage: "soaking", soakUntil: new Date(1_000_000 + 120_000).toISOString() });
+    return { s, blue, g };
+  };
+  const inCharge = (s: Awaited<ReturnType<typeof setup>>) => ["server-blue", "server-green"].filter((n) => s.daemon.find(n)!.running && s.daemon.find(n)!.role === "leader");
+
+  test("soaking, after a machine restart with the old copy in charge: the served copy takes charge and the trial carries on", async () => {
+    const { s } = await rebootedInTrial();
+    await (await recover(s.deps));
+    expect(s.state.get().stage).toBe("done");
+    expect(s.daemon.signals.slice(0, 2)).toEqual(["server-blue SIGUSR1", "server-green SIGUSR2"]); // stand down first
+    expect(inCharge(s)).toEqual(["server-green"]);
+  });
+
+  test("soaking, after a machine restart that leaves the new version unable to answer: gone back, one copy in charge, and the owner is told", async () => {
+    const { s, g } = await rebootedInTrial();
+    g.healthy = false;
+    await (await recover(s.deps));
+    expect(s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(s.state.get().report?.text).toMatch(/previous version/);
+    expect(inCharge(s)).toEqual(["server-blue"]);
+    expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
   });
 
   test("stopping-old: the old colour is stopped and the move is done", async () => {

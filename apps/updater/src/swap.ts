@@ -146,13 +146,23 @@ export async function flipAlias(d: SwapDeps, to: Colour, from: Colour): Promise<
   await docker.connect(front, fromName, [frontAlias(from)]);
 }
 
-/** Leaves the live colour leading again after a failed handover or a restart in the middle of one. */
-async function ensureLeader(d: SwapDeps, colour: Colour): Promise<boolean> {
-  const host = frontAlias(colour);
-  const r = await probeOf(d)(host);
-  if (r?.ok && r.role === "leader") return true;
-  await d.docker.signal(await colourRefOf(d, colour), "SIGUSR2").catch(() => undefined);
-  return waitReady(d, host, "leader", null, sw(d).handoverSeconds);
+/**
+ * Says who does what until it holds (BOS-4810): `other` stands down, then `served` takes charge, resent until it answers as
+ * leader, since after a reboot Docker may still be starting either copy. Only a copy that answers is told: a server listens
+ * for the two signals before it listens on its port, and one sent earlier is lost.
+ */
+export async function ensureLeader(d: SwapDeps, served: Colour, other: Colour, commit: string | null = null): Promise<boolean> {
+  const clock = clockOf(d);
+  const cols = await findColours(d.docker);
+  const end = clock.now() + sw(d).handoverSeconds * 1000;
+  for (;;) {
+    if (await probeOf(d)(frontAlias(other))) await d.docker.signal(colourRef(d.cfg, cols, other), "SIGUSR1").catch(() => undefined);
+    const r = await probeOf(d)(frontAlias(served));
+    if (r?.ok && r.role === "leader" && (commit === null || r.commit === commit)) return true;
+    if (r) await d.docker.signal(colourRef(d.cfg, cols, served), "SIGUSR2").catch(() => undefined);
+    if (clock.now() >= end) return false;
+    await clock.sleep(sw(d).pollSeconds * 1000);
+  }
 }
 
 /** Removes the colour the move made (and the migrate one-shot). Never touches the live colour. */
@@ -172,9 +182,9 @@ export async function switchBack(d: SwapDeps, to: Colour, from: Colour): Promise
     const toName = colourRef(d.cfg, cols, to);
     const fromName = colourRef(d.cfg, cols, from);
     if (!cols[to]?.State.Running) await docker.start(toName);
+    // A hung copy holds the lock without answering, and `ensureLeader` only tells one that answers.
     await docker.signal(fromName, "SIGUSR1").catch(() => undefined);
-    await docker.signal(toName, "SIGUSR2");
-    if (!(await waitReady(d, frontAlias(to), "leader", null, sw(d).handoverSeconds))) return false;
+    if (!(await ensureLeader(d, to, from))) return false;
     await flipAlias(d, to, from);
     await docker.stop(fromName, sw(d).stopGraceSeconds).catch(() => undefined);
     return true;
@@ -261,7 +271,7 @@ export async function bringUp(d: SwapDeps, live: Colour, idle: Colour, release: 
   if (!why) await docker.signal(idleName, "SIGUSR2").catch(() => (why = PLAIN_MESSAGES.notToldToTakeOver));
   if (!why && !(await waitReady(d, frontAlias(idle), "leader", commit, sw(d).handoverSeconds))) why = PLAIN_MESSAGES.didNotTakeOver;
   if (why) {
-    await ensureLeader(d, live);
+    await ensureLeader(d, live, idle);
     await removeOrStopNew(d, idle, restore);
     return fail("handover_failed", PLAIN_MESSAGES.handoverFailed(why));
   }

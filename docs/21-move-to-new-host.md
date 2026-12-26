@@ -252,7 +252,7 @@ docker compose up -d --no-deps server-blue
 If the live colour is green, green starts as a standby and needs the leader signal:
 
 ```sh
-docker compose kill -s SIGUSR2 server-green
+docker compose exec -T server-green sh -c 'kill -USR2 1'
 ```
 
 Then start the proxy and the other services except Tailscale (name them: for example `docker compose up -d --no-deps proxy launcher`; the service names are in your compose files). **Do not start Tailscale yet**: it starts in stage 5, after these checks.

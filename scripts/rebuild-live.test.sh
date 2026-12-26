@@ -24,7 +24,7 @@ case "$*" in
   *"builder prune"*) echo "Total: 1GB"; exit "${PRUNE_RC:-0}" ;;
   *"image prune"*) echo "Total reclaimed space: 1GB"; exit "${IMAGE_PRUNE_RC:-0}" ;;
   *"compose logs"*"server-"*) echo "Error: EACCES: permission denied, open /app/host-facts.ts" ;;
-  *"kill -s SIGUSR2"*) echo "$(($(cat "$FAKE_DIR/signals" 2>/dev/null || echo 0) + 1))" >"$FAKE_DIR/signals" ;;
+  *"sh -c kill -USR2 1"*) echo "$(($(cat "$FAKE_DIR/signals" 2>/dev/null || echo 0) + 1))" >"$FAKE_DIR/signals" ;;
   *"exec -T server-"*"api/ready"*)
     # Prints what the in-container probe prints: "ok role commit", or nothing while the server isn't listening yet.
     n=$(($(cat "$FAKE_DIR/polls" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FAKE_DIR/polls"
@@ -57,11 +57,11 @@ b=$(grep -n "compose build server-green" "$FAKE_LOG" | head -1 | cut -d: -f1); p
 # BOS-2925: old untagged images are pruned once, only after the new colour leads (the signal comes first), never with --all.
 [[ $(grep -c "image prune --force --filter until=72h" "$FAKE_LOG") == 1 ]] || fail "didn't prune images once"
 ! grep -Eq "image prune.* (-a|--all)( |$)" "$FAKE_LOG" || fail "the image prune removes tagged images"
-s=$(grep -n "kill -s SIGUSR2" "$FAKE_LOG" | head -1 | cut -d: -f1); i=$(grep -n "image prune" "$FAKE_LOG" | head -1 | cut -d: -f1)
+s=$(grep -n "kill -USR2 1" "$FAKE_LOG" | head -1 | cut -d: -f1); i=$(grep -n "image prune" "$FAKE_LOG" | head -1 | cut -d: -f1)
 ((s < i)) || fail "the image prune ran before the hand-over ($s, $i)"
 # Every logged compose up/run must carry --no-deps, so a rebuild can never recreate the database.
 ! grep -E "compose (up|run) " "$FAKE_LOG" | grep -v -- "--no-deps" | grep -q . || fail "a compose up/run without --no-deps"
-logged "compose kill -s SIGUSR2 server-green" || fail "didn't tell it to take charge"
+logged "compose exec -T server-green sh -c kill -USR2 1" || fail "didn't tell it to take charge"
 plain_out "good rebuild"
 grep -q "server-green is in charge at" "$T/out" || fail "didn't confirm the new server is in charge"
 grep -q "Rebuilding the live copy of the server, green," "$T/out" || fail "didn't say which copy it rebuilds"
@@ -111,7 +111,7 @@ plain_out "a server needing two signals"
 grep -q "server-green is waiting; telling it to take charge." "$T/out" || fail "didn't say it was telling the waiting server to take charge"
 grep -q "server-green is in charge at" "$T/out" || fail "didn't confirm the new server is in charge after resending"
 [[ $(cat "$T/signals") == 2 ]] || fail "expected exactly two signals, got $(cat "$T/signals")"
-first_kill=$(grep -n 'kill -s' "$FAKE_LOG" | head -1 | cut -d: -f1)
+first_kill=$(grep -n 'kill -USR2 1' "$FAKE_LOG" | head -1 | cut -d: -f1)
 fourth_poll=$(grep -n 'api/ready' "$FAKE_LOG" | sed -n 4p | cut -d: -f1)
 ((first_kill > fourth_poll)) || fail "signalled before the server answered"
 
@@ -120,7 +120,7 @@ LEADER_AFTER=999 REBUILD_WAIT_SECONDS=1 run && fail "a standby server reported s
 plain_out "a timeout"
 grep -q "Last state seen: waiting" "$T/out" || fail "didn't print the last state in plain words"
 grep -q "Last answer from the server's readiness check: ready: true, state: waiting, commit: old" "$T/out" || fail "didn't print the last answer in plain words"
-grep -q "docker compose kill -s SIGUSR2 server-green" "$T/out" || fail "didn't print the recovery command"
+grep -q "docker compose exec -T server-green sh -c 'kill -USR2 1'" "$T/out" || fail "didn't print the recovery command"
 
 # The front-network form of the include names the same colour.
 printf '(active) {\n\treverse_proxy server-blue-front:{args[0]} {\n\t\theader_up X-Forwarded-For {client_ip}\n\t}\n}\n' >"$T/deployer/proxy/active.caddy"

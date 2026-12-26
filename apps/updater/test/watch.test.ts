@@ -865,13 +865,9 @@ describe("updater watchman (BOS-4040)", () => {
     const blue = t.fake.addLive("blue", "0.1.0", { running: true, live: true });
     blue.role = "standby";
     // The signal arrives and changes nothing.
-    t.fake.failCall = (c) => {
-      if (!c.path.includes("/kill?")) return undefined;
-      t.fake.signals.push(c.path);
-      return { status: 204, body: Buffer.alloc(0) };
-    };
+    t.fake.deafSignals = true;
     expect((await t.watch.tick()).lastIncident).toMatchObject({ cause: "stuck_in_standby", action: "promote_standby" });
-    expect(t.fake.signals).toEqual(["/containers/server-blue/kill?signal=SIGUSR2"]);
+    expect(t.fake.signals).toEqual(["server-blue SIGUSR2"]);
   });
 
   test("BOS-4180: a hung server is given less time to stop than the updater waits for Docker, so it is always started again", async () => {
@@ -955,7 +951,7 @@ describe("updater watchman (BOS-4040)", () => {
     const afterStart = await watch.tick();
     expect(afterStart.state).toBe("degraded");
     expect(t.sent).toHaveLength(0);
-    expect(t.fake.calls.filter((c) => c.path.includes("/start"))).toHaveLength(1);
+    expect(t.fake.calls.filter((c) => c.path === "/containers/server-blue/start")).toHaveLength(1);
     expect(t.fake.calls.filter((c) => c.path.includes("/stop"))).toHaveLength(0);
 
     // Tick 2 (15 s later, T=60s): waits remaining boot time, at T=75s port opens in standby -> promotes via SIGUSR2 -> healthy!
@@ -963,7 +959,7 @@ describe("updater watchman (BOS-4040)", () => {
     const recovered = await watch.tick();
     expect(recovered.state).toBe("healthy");
     expect(t.fake.calls.filter((c) => c.path.includes("/stop"))).toHaveLength(0);
-    expect(t.fake.calls.filter((c) => c.path.includes("/start"))).toHaveLength(1);
+    expect(t.fake.calls.filter((c) => c.path === "/containers/server-blue/start")).toHaveLength(1);
     expect(t.fake.signals).toEqual(["server-blue SIGUSR2"]);
     expect(t.sent).toHaveLength(0);
   });
@@ -1180,13 +1176,13 @@ describe("a moved-away copy is held on purpose (BOS-4711)", () => {
     const blue = t.fake.addLive("blue", "0.1.0");
     blue.role = "standby";
     blue.standbyReason = reason;
-    // The promote signal is refused, so the outage lasts.
-    t.fake.failCall = (c) => (c.path.includes("/kill?") ? { status: 204, body: Buffer.alloc(0) } : undefined);
+    // The promote signal changes nothing, so the outage lasts.
+    t.fake.deafSignals = true;
 
     const st = await ticks(t, 4);
     expect(st.state).toBe("down");
     expect(st.heldOnPurpose).toBeUndefined();
-    expect(t.fake.calls.filter((c) => c.path.includes("server-blue/kill?signal=SIGUSR2"))).toHaveLength(2);
+    expect(t.fake.signals).toEqual(["server-blue SIGUSR2", "server-blue SIGUSR2"]);
     expect(t.sent.map((r) => r.headers?.["Title"])).toEqual(["Boss Man is down (recovery failed)"]);
   });
 
