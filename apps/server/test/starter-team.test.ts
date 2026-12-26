@@ -168,6 +168,22 @@ describe("starter team at setup (BOS-3258)", () => {
     }
   });
 
+  it("BOS-4794: refuses a CEO setup whose account and program don't fit, naming what to fix and hiring nobody", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Code Co");
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    // Stored as an older save could leave it: an OpenAI source saved onto a Claude Code CEO directly (bypassing the
+    // save check, as older rows could be).
+    const openai = (await c.req("POST", "/api/funding-sources", { name: "OpenAI", kind: "api_payg", provider: "openai" })).json() as { id: string };
+    await c.db.update(agents).set({ agentKind: "claude", fundingSourceId: openai.id }).where(eq(agents.id, co.ceoId));
+    const before = (await c.live(co.id)).length;
+    const res = await c.hirePost(co.id, ["scrum-master", "product-manager"]);
+    expect(res.statusCode).toBe(409);
+    expect(res.json().message).toContain("Claude Code can't run on OpenAI");
+    expect((await c.live(co.id)).length).toBe(before);
+    expect((await c.live(co.id)).some((a) => a.template === "scrum-master" || a.template === "product-manager")).toBe(false);
+  });
+
   it("refuses to hire before what pays for the CEO is set, so no role runs on an unknown account", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Code Co");

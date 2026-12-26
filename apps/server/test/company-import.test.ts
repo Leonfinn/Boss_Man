@@ -138,6 +138,20 @@ describe("company import (docs/11, step 2)", () => {
     }
   });
 
+  // BOS-4794: a named account must fit every imported agent's program, the same rule the agent form saves with.
+  it("refuses a named account that can't run the imported agents' programs (BOS-4794)", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Mismatch Source" })).json() as { company: { id: string } };
+    await req("POST", `/api/companies/${company.id}/agents`, { name: "Celebrimbor", template: "engineer" });
+    const zip = Buffer.from((await req("GET", `/api/companies/${company.id}/export`)).rawPayload).toString("base64");
+    const openai = (await req("POST", "/api/funding-sources", { name: "OpenAI key", kind: "api_payg", provider: "openai" })).json() as { id: string };
+    const res = await req("POST", "/api/companies/import", { zip, name: "Mismatch Copy", fundingSourceId: openai.id });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().message).toContain("Celebrimbor");
+    expect(res.json().message).toContain("Claude Code can't run on OpenAI");
+    expect((await db.select().from(companies).where(eq(companies.name, "Mismatch Copy"))).length).toBe(0);
+  });
+
   // BOS-763: standing rules travel as plain text and the checklist lists them.
   it("carries standing rules through export and import as plain text", async () => {
     const { req } = await setup();

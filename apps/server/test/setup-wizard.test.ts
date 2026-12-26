@@ -4,7 +4,7 @@ import { CONNECT_OPTIONS, harnessProviders, modelFitProblem, type RunnerCommand 
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, runners as runnersTable, tickets } from "../src/db/schema.js";
+import { agents, companies, deployTargets, fundingSources, runners as runnersTable, secretGrants, tickets } from "../src/db/schema.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -172,7 +172,7 @@ describe("the setup wizard (R56)", () => {
         const [row] = await c.db.select().from(agents).where(eq(agents.id, made.ceo.id));
         expect(row, o.id).toMatchObject({ agentKind: o.harness, model: o.model, fundingSourceId: source.id });
         expect(harnessProviders(row!.agentKind), o.id).toContain(o.provider);
-        expect(modelFitProblem(row!.agentKind, o.provider, row!.model!), o.id).toBeNull();
+        expect(modelFitProblem(row!.agentKind, o.provider, row!.model ?? ""), o.id).toBeNull();
         const reg = (await c.req("POST", `/api/companies/${made.company.id}/runner`)).json() as { runnerId: string };
         const sent: RunnerCommand[] = [];
         c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true), o.provider === "google" ? ["antigravity"] : undefined);
@@ -212,7 +212,7 @@ describe("the setup wizard (R56)", () => {
     expect(hired.json().message).toContain("Claude Code can't run on OpenAI");
   });
 
-  it("BOS-4794: the checklist counts a working non-Claude account once it pays for the CEO", async () => {
+  it("BOS-4794: a Google account counts only while its runner sign-in is good, and the start block says where to sign in", async () => {
     const c = (ctx = await setup());
     const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Google Setup Co" })).json() as { company: { id: string }; ceo: { id: string } };
     const checklist = async () => (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; label: string; done: boolean }>;
@@ -223,11 +223,69 @@ describe("the setup wizard (R56)", () => {
     expect((await block()).items.map((i) => i.id)).toEqual(["claude", "funding", "runner"]);
     // Google AI plan: a subscription with no pasted key, signed in through Google's own tool on the runner.
     const google = (await c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" })).json() as { id: string };
-    expect((await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: google.id, agentKind: "antigravity", model: "gemini-3-pro" })).statusCode).toBe(200);
-    const after = await checklist();
-    expect(after.find((i) => i.id === "credential")!.done).toBe(true);
-    expect(after.find((i) => i.id === "funding")!.done).toBe(true);
-    expect((await block()).items.map((i) => i.id)).toEqual(["runner"]);
+    expect((await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: google.id, agentKind: "antigravity", model: null })).statusCode).toBe(200);
+    // Never signed in yet: not working, and the start block names the Google sign-in and where to do it.
+    expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(false);
+    let item = (await block()).items.find((i) => i.id === "claude")!;
+    expect(item.label).toContain("Google sign-in");
+    expect(item.reason).toContain("Settings → Funding");
+    const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+    const [runnerRow] = await c.db.select().from(runnersTable).where(eq(runnersTable.id, reg.runnerId));
+    const report = async (seq: number, event: Record<string, unknown>) =>
+      c.runners.ingest(runnerRow!, { seq, at: new Date(Date.now() + seq * 1000).toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn: false, windows: [], readAt: new Date().toISOString(), ...event } as never });
+    await report(1, { signedIn: false });
+    expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(false);
+    item = (await block()).items.find((i) => i.id === "claude")!;
+    expect(item.reason).toContain("signed out");
+    await report(2, { signedIn: true });
+    expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(true);
+    expect((await block()).items.some((i) => i.id === "claude")).toBe(false);
+    await report(3, { signedIn: false });
+    expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(false);
+    // A runner where agy can't start is not ready either, and says why.
+    await report(4, { signedIn: "unknown", stopped: { reason: "agy can't start on this runner", sure: true } });
+    expect((await checklist()).find((i) => i.id === "credential")!.done).toBe(false);
+    item = (await block()).items.find((i) => i.id === "claude")!;
+    expect(item.reason).toContain("agy can't start on this runner");
+  });
+
+  it("BOS-4794: counts a shared ranked Claude subscription from another company as a working account", async () => {
+    const c = (ctx = await setup());
+    const first = (await c.req("POST", "/api/companies", { name: "First Co" })).json() as { company: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Shared Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: first.company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN" });
+    const shared = (await c.req("POST", "/api/funding-sources", { name: "Claude Max shared", kind: "subscription", provider: "anthropic", secretId: secret.id })).json() as { id: string };
+    await c.db.update(fundingSources).set({ fallbackRank: 1 }).where(eq(fundingSources.id, shared.id));
+    const second = (await c.req("POST", "/api/companies", { name: "Second Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    expect((await c.req("PATCH", `/api/agents/${second.ceo.id}`, { fundingSourceId: shared.id, agentKind: "claude", model: "claude-sonnet-4-5" })).statusCode).toBe(200);
+    const checklist = (await c.req("GET", `/api/companies/${second.company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(checklist.find((i) => i.id === "credential")!.done).toBe(true);
+    const block = (await c.req("GET", `/api/companies/${second.company.id}/start-block`)).json() as { items: Array<{ id: string }> };
+    expect(block.items.some((i) => i.id === "claude")).toBe(false);
+  });
+
+  it("BOS-4794: a key granted only to a deploy target is not a working account", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Deploy Grant Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "Deploy Claude", kind: "claude_oauth_token", value: "sk-ant-oat01-example-token-value" })).json();
+    const [target] = await c.db.insert(deployTargets).values({ companyId: company.id, name: "prod", kind: "ssh", endpoint: "deploy@example.com" }).returning();
+    await c.db.insert(secretGrants).values({ secretId: secret.id, companyId: company.id, envName: "CLAUDE_CODE_OAUTH_TOKEN", deployTargetId: target!.id });
+    const source = (await c.req("POST", "/api/funding-sources", { name: "Deploy Claude", kind: "api_payg", provider: "anthropic", secretId: secret.id })).json() as { id: string };
+    // Stored on the CEO (as an older save could): still not working because the grant is deploy-only.
+    await c.db.update(agents).set({ fundingSourceId: source.id }).where(eq(agents.id, ceo.id));
+    const checklist = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(checklist.find((i) => i.id === "credential")!.done).toBe(false);
+    const block = (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string }> };
+    expect(block.items.some((i) => i.id === "claude")).toBe(true);
+  });
+
+  it("BOS-4794: a granted key the CEO's program can't use does not count as a working account", async () => {
+    const c = (ctx = await setup());
+    const { company } = (await c.req("POST", "/api/companies", { name: "Wrong Key Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret } = (await c.req("POST", "/api/secrets", { name: "OpenAI key", kind: "openai_api_key", value: "sk-example-openai-key" })).json();
+    await c.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "OPENAI_API_KEY" });
+    const checklist = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(checklist.find((i) => i.id === "credential")!.done).toBe(false);
   });
 
   it("gives a company with no repo a list that can finish: no git token or checks, first task finished", async () => {
