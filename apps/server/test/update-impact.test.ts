@@ -3,29 +3,39 @@
 // 30 daily entries per company. All rows here are made up; no real clocks or hosts.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
-import { activity, companies, settings, updateHolds } from "../src/db/schema.js";
+import { activity, companies, projects, settings, tickets, updateHolds } from "../src/db/schema.js";
 import { eq } from "drizzle-orm";
-import { CAP_RELEASED_EVENT, heldMinutesOnDay, REFRESH_EVERY_MS, RESTARTED_ATTEMPT_PREFIX, UPDATE_IMPACT_KEEP_DAYS, UPDATE_IMPACT_KEY, updateImpactService } from "../src/services/update-impact.js";
+import { CAP_RELEASED_EVENT, heldMinutesOnDay, REFRESH_EVERY_MS, UPDATE_IMPACT_KEEP_DAYS, UPDATE_IMPACT_KEY, UPDATE_IMPACT_RULE_VERSION, updateImpactService } from "../src/services/update-impact.js";
 import { serverStatusService } from "../src/services/server-status.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
 let close: () => Promise<void>;
 let companyId: string;
+let projectId: string;
 
 beforeEach(async () => {
   ({ db, close } = await openPglite());
   const [c] = await db.insert(companies).values({ name: "Co" }).returning();
   companyId = c!.id;
+  const [p] = await db.insert(projects).values({ companyId, name: "Project" }).returning();
+  projectId = p!.id;
 });
 afterEach(async () => {
   await close();
 });
 
-const RESTARTED = `${RESTARTED_ATTEMPT_PREFIX} during this merge; starting it again)`;
+async function ticket(title = "Ticket"): Promise<string> {
+  const [t] = await db.insert(tickets).values({ companyId, projectId, title }).returning();
+  return t!.id;
+}
 
-/** One merge-line row: a takeover (a server took charge) or an attempt (a merge started). */
-async function line(at: string, event: "takeover" | "attempt", by?: string) {
-  await db.insert(activity).values({ companyId, at: new Date(at), kind: "merge_line", summary: `${event} row`, detail: event === "takeover" ? { event, by: "deploy", commit: null } : { event, by } });
+/** One merge-line row: a takeover (a server took charge) or a ticket event. */
+async function line(at: string, event: string, opts: { ticketId?: string; by?: string; passed?: boolean | null } = {}) {
+  const detail: Record<string, unknown> = { event };
+  if (event === "takeover") Object.assign(detail, { by: opts.by ?? "deploy", commit: null });
+  else if (opts.by !== undefined) detail.by = opts.by;
+  if (opts.passed !== undefined) detail.passed = opts.passed;
+  await db.insert(activity).values({ companyId, ticketId: opts.ticketId ?? null, at: new Date(at), kind: "merge_line", summary: `${event} row`, detail });
 }
 
 /** One update hold row; an update hold (kind "update") is what holds new run starts for an update. */
@@ -53,10 +63,12 @@ describe("update impact per day (BOS-3729)", () => {
   const svc = () => updateImpactService(db, () => now);
 
   it("reads updates, held minutes and restarted merges back for each of two days", async () => {
-    // 4 Dec: two server takeovers, one merge restarted by a switch, two overlapping update holds (60m together).
+    // 4 Dec: two server takeovers, one merge check restarted by the first switch, two overlapping update holds (60m together).
+    const a = await ticket("Restarted on 4 Dec");
+    await line("2026-12-04T07:50:00Z", "check_started", { ticketId: a });
     await line("2026-12-04T08:00:00Z", "takeover");
+    await line("2026-12-04T08:05:00Z", "check_queued", { ticketId: a });
     await line("2026-12-04T12:00:00Z", "takeover");
-    await line("2026-12-04T09:00:00Z", "attempt", RESTARTED);
     await hold("2026-12-04T10:00:00Z", "2026-12-04T10:40:00Z");
     await hold("2026-12-04T10:20:00Z", "2026-12-04T11:00:00Z");
     // A standalone owner wrap-up keeps starts out too, but it is not the price of an update, so it is left out.
@@ -64,18 +76,81 @@ describe("update impact per day (BOS-3729)", () => {
       reason: "asking agents to wrap up",
       events: [{ at: "2026-12-04T10:05:00Z", text: "Wrap-up tied to: nothing (no update was waiting)" }],
     });
-    // An ordinary merge attempt (not restarted by a switch) is not counted.
-    await line("2026-12-04T09:30:00Z", "attempt", "Rex - Code Reviewer");
+    // An ordinary merge attempt (not interrupted by a switch) is not counted.
+    const ordinary = await ticket("Ordinary merge");
+    await line("2026-12-04T09:30:00Z", "attempt", { ticketId: ordinary, by: "Rex - Code Reviewer" });
+    await line("2026-12-04T09:31:00Z", "check_started", { ticketId: ordinary });
+    await line("2026-12-04T09:45:00Z", "check_ended", { ticketId: ordinary, passed: true });
     // 5 Dec: one takeover, two restarted merges, one update hold spilling 30 minutes into 6 Dec.
+    const b = await ticket("Restarted on 5 Dec (1)");
+    const c = await ticket("Restarted on 5 Dec (2)");
+    await line("2026-12-05T07:40:00Z", "check_started", { ticketId: b });
+    await line("2026-12-05T07:45:00Z", "check_started", { ticketId: c });
     await line("2026-12-05T08:00:00Z", "takeover");
-    await line("2026-12-05T09:00:00Z", "attempt", RESTARTED);
-    await line("2026-12-05T10:00:00Z", "attempt", RESTARTED);
+    await line("2026-12-05T08:10:00Z", "check_started", { ticketId: b });
+    await line("2026-12-05T08:15:00Z", "check_started", { ticketId: c });
     await hold("2026-12-05T23:30:00Z", "2026-12-06T00:30:00Z");
 
     const days = await svc().sourceDays(companyId, "2026-12-04", "2026-12-06");
     expect(days.find((d) => d.day === "2026-12-04")).toMatchObject({ serverUpdates: 2, runnerUpdates: 2, heldMinutes: 60, restartedMerges: 1 });
     expect(days.find((d) => d.day === "2026-12-05")).toMatchObject({ serverUpdates: 1, runnerUpdates: 1, heldMinutes: 30, restartedMerges: 2 });
     expect(days.find((d) => d.day === "2026-12-06")).toMatchObject({ serverUpdates: 0, runnerUpdates: 0, heldMinutes: 30, restartedMerges: 0 });
+  });
+
+  it("does not count an approved merge only waiting for a place in the merge queue at the switch", async () => {
+    const t = await ticket("Waiting in the queue");
+    await line("2026-12-25T20:30:00Z", "approved", { ticketId: t, by: "Rex - Code Reviewer" });
+    await line("2026-12-25T20:30:01Z", "attempt", { ticketId: t, by: "Rex - Code Reviewer" });
+    await line("2026-12-25T20:30:02Z", "hold_started", { ticketId: t });
+    await line("2026-12-25T20:59:56Z", "takeover");
+    // The resume pass starts it again, even though it had no check running.
+    await line("2026-12-25T21:00:30Z", "attempt", { ticketId: t, by: "Boss Man (the server restarted during this merge; starting it again)" });
+    await line("2026-12-25T21:00:31Z", "hold_started", { ticketId: t });
+    const days = await svc().sourceDays(companyId, "2026-12-25", "2026-12-25");
+    expect(days[0]).toMatchObject({ serverUpdates: 1, restartedMerges: 0 });
+  });
+
+  it("counts once a merge whose check was running at the switch and had to be run again", async () => {
+    const t = await ticket("Mid-check at switch");
+    await line("2026-12-25T19:57:29Z", "check_started", { ticketId: t });
+    await line("2026-12-25T20:59:56Z", "takeover");
+    await line("2026-12-25T21:03:05Z", "check_queued", { ticketId: t });
+    await line("2026-12-25T21:03:06Z", "check_started", { ticketId: t });
+    await line("2026-12-25T21:04:00Z", "check_ended", { ticketId: t, passed: null });
+    await line("2026-12-25T21:05:00Z", "check_queued", { ticketId: t });
+    await line("2026-12-25T21:05:01Z", "check_started", { ticketId: t });
+    // A merge whose running check simply carried on (finished with a result) is not counted.
+    const carried = await ticket("Carried on");
+    await line("2026-12-25T20:50:00Z", "check_started", { ticketId: carried });
+    await line("2026-12-25T21:10:00Z", "check_ended", { ticketId: carried, passed: true });
+    const days = await svc().sourceDays(companyId, "2026-12-25", "2026-12-25");
+    expect(days[0]).toMatchObject({ serverUpdates: 1, restartedMerges: 1 });
+  });
+
+  it("recounts days stored under the old rule instead of comparing them with new days", async () => {
+    await line("2026-12-25T20:59:56Z", "takeover");
+    const t = await ticket("Mid-check at switch");
+    await line("2026-12-25T19:57:29Z", "check_started", { ticketId: t });
+    await line("2026-12-25T21:03:05Z", "check_queued", { ticketId: t });
+    const oldDay = {
+      day: "2026-12-25",
+      serverUpdates: 1,
+      runnerUpdates: 0,
+      heldMinutes: 0,
+      restartedMerges: 29,
+    };
+    const now25 = new Date("2026-12-25T23:00:00Z");
+    // Stored just now (so not stale by time), with no rule version: it was counted the old way.
+    await db.insert(settings).values({
+      key: `${UPDATE_IMPACT_KEY}${companyId}`,
+      value: { refreshedAt: now25.toISOString(), days: [oldDay] },
+    });
+
+    const days = await updateImpactService(db, () => now25).recent(companyId);
+    const got = days.find((d) => d.day === "2026-12-25");
+    expect(got).toMatchObject({ serverUpdates: 1, restartedMerges: 1 });
+    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, `${UPDATE_IMPACT_KEY}${companyId}`));
+    expect(row!.value).toMatchObject({ ruleVersion: UPDATE_IMPACT_RULE_VERSION });
   });
 
   it("counts building holds and wrap-up holds tied to an update, without double counting a taken-over wrap-up", async () => {
