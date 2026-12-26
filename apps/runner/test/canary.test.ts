@@ -20,7 +20,7 @@ const hasClaude = !!claudeAdapterBin() && !!process.env.CLAUDE_CODE_EXECUTABLE;
 describe("image canary (R52)", () => {
   it.skipIf(!hasClaude)("runs a Claude session with a tool call against the stand-in model", async () => {
     const result = await runCanary({ baseEnv: { PATH: process.env.PATH } });
-    expect(result.detail).toBe("all checks passed");
+    expect(result.detail, result.report?.join(" | ")).toBe("all checks passed");
     expect(result.checks).toEqual(PLAIN.claude);
   }, 150_000);
 
@@ -42,13 +42,13 @@ describe("image canary (R52)", () => {
 
   it("runs a Codex session through its own approval, against a Responses-API stand-in", async () => {
     const result = await runCanary({ agentKind: "codex", baseEnv: { PATH: process.env.PATH } });
-    expect(result.detail).toBe("all checks passed");
+    expect(result.detail, result.report?.join(" | ")).toBe("all checks passed");
     expect(result.checks).toEqual(PLAIN.codex);
   }, 150_000);
 
   it.skipIf(!hasOpencode)("runs an OpenCode session against the stand-in model", async () => {
     const result = await runCanary({ agentKind: "opencode", baseEnv: { PATH: process.env.PATH } });
-    expect(result.detail).toBe("all checks passed");
+    expect(result.detail, result.report?.join(" | ")).toBe("all checks passed");
     expect(result.checks).toEqual(PLAIN.opencode);
   }, 150_000);
 });
@@ -57,7 +57,7 @@ const fencedKinds: Array<"claude" | "codex" | "opencode"> = (["claude", "codex",
 describe.skipIf(level === "unavailable")("image canary inside the agent fence (BOS-321)", () => {
   it.each(fencedKinds)("%s works fenced, and its command can't write outside its folder", async (agentKind) => {
     const result = await runCanary({ agentKind, fence: level, baseEnv: { PATH: process.env.PATH, CLAUDE_CODE_EXECUTABLE: process.env.CLAUDE_CODE_EXECUTABLE, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX } });
-    expect(result.detail).toBe("all checks passed");
+    expect(result.detail, result.report?.join(" | ")).toBe("all checks passed");
     expect(result.checks).toEqual(FENCED[agentKind]);
   }, 150_000);
 });
