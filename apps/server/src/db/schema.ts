@@ -951,6 +951,13 @@ export const runs = pgTable("runs", {
   peakAgentMemoryBytes: bigint("peak_agent_memory_bytes", { mode: "number" }),
   peakChildrenMemoryBytes: bigint("peak_children_memory_bytes", { mode: "number" }),
   /**
+   * BOS-4618: per-run OpenCode store-counted mark from run.ended. True when every token figure came from OpenCode's
+   * own session store (complete except the one title call), false when a turn fell back to the reply's last-call figure
+   * (store read failed or a reopened session had no starting reading), or the run was cut off before its last turn was
+   * counted (agent died, memory stop, restart, or the server ended it), null when the runner sent none (older runner).
+   */
+  opencodeStoreCounted: boolean("opencode_store_counted"),
+  /**
    * The cost sanity check made when the run ended (BOS-1866): its recorded cost against its own tokens at list price.
    * "ok", "out_of_band", or "skipped:<reason>" (no list price for the model, no cost recorded, ...); null = not checked.
    */
@@ -1001,6 +1008,23 @@ export const runs = pgTable("runs", {
    */
   firstCallInputTokens: integer("first_call_input_tokens"),
   model: text("model"),
+  /**
+   * BOS-3726: this run was queued on a cheaper model chosen for its wake kind (wake-models.ts) instead of the agent's own
+   * model. If such a run then does work beyond look-and-route on a ticket, the next run on that ticket uses the agent's own
+   * model again. False for an ordinary run (the default: nothing changes until a wake model is set).
+   */
+  steppedDown: boolean("stepped_down").notNull().default(false),
+  /**
+   * BOS-3726 round 4: the chosen step model this run was launched on. `model` is overwritten by the runner's report (for
+   * example OpenCode Infinite ids are rewritten), so failure pauses match this column to the saved choice's model.
+   */
+  stepModel: text("step_model"),
+  /**
+   * BOS-3726 round 3: the ticket branch head when this stepped-down run was launched, so a commit is credited only when
+   * it moved during the run. Null when not recorded (ordinary runs); "?" when the head was unreadable; "" when the ticket
+   * had no branch yet (or the runner said so); "-" when no commit was possible (no repo, or a chat, reply-lane or watch run).
+   */
+  startHead: text("start_head"),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true }),
   /** When the runner last reported anything for this run; a long silence is a stall (R32). */
@@ -2438,6 +2462,8 @@ export const wikiPages = pgTable(
     body: text("body").notNull(),
     /** The ticket the page was first written for, if any. */
     ticketId: uuid("ticket_id").references(() => tickets.id, { onDelete: "set null" }),
+    /** Owner-approved lessons for every project in the company (BOS-3462). Owner-set only, like a brief's Lessons. */
+    companyLessons: jsonb("company_lessons").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
     /** Who last changed it: an agent, or the owner when null. */
     updatedByAgentId: uuid("updated_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     createdAt: createdAt(),

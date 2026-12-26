@@ -847,13 +847,26 @@ export class SessionManager {
     const file = this.opts.stateFile;
     if (!file || !existsSync(file)) return [];
     let leftover: string[] = [];
+    let kinds: Record<string, string> = {};
     try {
-      leftover = (JSON.parse(readFileSync(file, "utf8")) as { runs?: string[] }).runs ?? [];
+      const saved = JSON.parse(readFileSync(file, "utf8")) as { runs?: string[]; kinds?: Record<string, string> };
+      leftover = saved.runs ?? [];
+      kinds = saved.kinds ?? {};
     } catch {
       this.opts.log?.("couldn't read the active-runs file; starting clean");
     }
     for (const runId of leftover) {
-      this.opts.emit({ type: "run.ended", runId, stopReason: null, error: "The runner restarted while this run was going.", interrupted: true });
+      // BOS-4618: an OpenCode run cut off by a restart may have lost the turn it was in, so its tokens were not read
+      // from the store; mark it not store-counted unless it is known not to be OpenCode.
+      const storeCounted = kinds[runId] === "opencode" ? false : undefined;
+      this.opts.emit({
+        type: "run.ended",
+        runId,
+        stopReason: null,
+        error: "The runner restarted while this run was going.",
+        interrupted: true,
+        ...(storeCounted !== undefined ? { storeCounted } : {}),
+      });
     }
     this.saveState();
     return leftover;
@@ -907,8 +920,12 @@ export class SessionManager {
   private saveState() {
     const file = this.opts.stateFile;
     if (!file) return;
+    // BOS-4618: keep each live run's agent kind beside its id, so a restart can mark a cut-off OpenCode run not store-counted.
+    // The `kinds` map is left out when empty, so an older reader that only knows `runs` is unaffected.
+    const kinds: Record<string, string> = {};
+    for (const [runId, state] of this.runs) kinds[runId] = state.agentKind;
     // Write-then-rename so a crash mid-write can't leave a torn file.
-    writeFileSync(`${file}.tmp`, JSON.stringify({ runs: [...this.runs.keys()] }));
+    writeFileSync(`${file}.tmp`, JSON.stringify({ runs: [...this.runs.keys()], ...(Object.keys(kinds).length ? { kinds } : {}) }));
     renameSync(`${file}.tmp`, file);
   }
 
@@ -2299,6 +2316,14 @@ export class SessionManager {
     // covers those turns, so they count only if the run ends without one.
     let storeTokens: OpencodeTokens | null = null;
     let unreadUsage: RunUsage | undefined;
+    // BOS-4618: per-run mark for the server's Funding note. True only while every token figure came from the store's
+    // growth; false once a turn used the reply's last-call figure (no starting reading), the store stayed unread, or
+    // the run was cut off with a turn still open. `promptSent` keeps a run that never sent a turn (session/new refused)
+    // from being marked as reading low, and `turnOpen` covers a turn the run ended before its store reading was taken.
+    let storeComplete = cmd.agentKind === "opencode";
+    let unreadTurns = false;
+    let promptSent = false;
+    let turnOpen = false;
     const readStore = async () => {
       if (cmd.agentKind !== "opencode" || !state.sessionId) return null;
       const dataHome = opencodeDataHomeOf(env);
@@ -2316,14 +2341,28 @@ export class SessionManager {
         if (reply) usage = addUsage(usage, reply);
         return;
       }
+      // No prompt was ever sent (e.g. session/new was refused): there is no turn to read and nothing to fall back for.
+      if (!promptSent) {
+        turnOpen = false;
+        return;
+      }
       const now = await readStore();
       if (!now) {
+        unreadTurns = true;
+        turnOpen = false;
         if (reply) unreadUsage = addUsage(unreadUsage, reply);
         return;
       }
       unreadUsage = undefined;
-      if (storeTokens) usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
-      else if (reply) usage = addUsage(usage, reply);
+      if (storeTokens) {
+        usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
+      } else {
+        // No starting reading: this total is only a baseline, so the turn falls back to the reply's last-call figure.
+        storeComplete = false;
+        if (reply) usage = addUsage(usage, reply);
+      }
+      unreadTurns = false;
+      turnOpen = false;
       storeTokens = now;
       if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
@@ -2354,7 +2393,16 @@ export class SessionManager {
       const reply = message.update();
       if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
       const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}), ...(memory ? { memory } : {}) });
+      const storeCounted = cmd.agentKind === "opencode" ? storeComplete && !unreadTurns && !turnOpen : undefined;
+      emit({
+        type: "run.ended",
+        runId: cmd.runId,
+        stopReason,
+        error,
+        ...(counted ? { usage: counted } : {}),
+        ...(storeCounted !== undefined ? { storeCounted } : {}),
+        ...(memory ? { memory } : {}),
+      });
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();
@@ -2617,6 +2665,8 @@ export class SessionManager {
         if (state.nextStepPoll) clearInterval(state.nextStepPoll);
         state.nextStepPoll = undefined;
       };
+      promptSent = true;
+      turnOpen = true;
       let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: first }] });
       turnEnded();
       await countTokens(result);
@@ -2630,6 +2680,8 @@ export class SessionManager {
         // One report per message (BOS-3656): a joined one is cut, and the chat would answer a message past the cut again.
         for (const m of held) emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: m.slice(0, 4000), fullLength: m.length } });
         message.split();
+        promptSent = true;
+        turnOpen = true;
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
         turnEnded();
         await countTokens(result);

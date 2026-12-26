@@ -1,5 +1,5 @@
 {
-  "id": "d8c1b2a4-6f3e-4b9a-9c7d-2e5a1f0b3c84",
+  "id": "fb64fed7-f211-40bc-bac0-f98ecb04301c",
   "prevId": "c22f8c98-5054-4849-b790-31642ab2f964",
   "version": "7",
   "dialect": "postgresql",
@@ -11261,6 +11261,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "opencode_store_counted": {
+          "name": "opencode_store_counted",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": false
+        },
         "cost_check": {
           "name": "cost_check",
           "type": "text",
@@ -14174,12 +14180,6 @@
         },
         "review_held_at": {
           "name": "review_held_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "needs_main_merged_at": {
-          "name": "needs_main_merged_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false

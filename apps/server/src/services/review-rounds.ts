@@ -20,6 +20,7 @@ import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
 import { conflictNote } from "./merge-line-conflicts.js";
 import { openHold } from "./review-holds.js";
+import { overlappingFiles, quoteFileList } from "./review-diff-page.js";
 import { ReviewError, ReviewHeldError, SignoffPendingError, when, type HoldInput } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -181,6 +182,29 @@ export async function unsyncedReason(this: ReviewSelf, ctx: ReviewCtx, ticketId:
   return d?.unsynced ?? null;
 }
 
+/**
+ * BOS-4619: the ticket's copy has files that aren't on its branch, or null. The runner lists them with the merge's own
+ * rule (foreign files split out by BOS-1231), so the move to review and the merge never disagree. Foreign files are
+ * never the author's to commit, so they don't cause a refusal; a no-code ticket is unchecked, and an older runner sends
+ * no list, so the move goes ahead as before.
+ */
+export async function uncommittedRefusal(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
+  const { ticketWithRepo } = ctx;
+  const { t, repoUrl } = await ticketWithRepo(ticketId, companyId);
+  if (!repoUrl || t.noCode || !t.branch) return null;
+  const d = await this.diff(ticketId, companyId).catch(() => null);
+  const files = d?.uncommitted?.files ?? [];
+  const foreign = d?.uncommitted?.foreign ?? [];
+  if (!files.length) return null;
+  if (overlappingFiles({ files, foreign }).length) {
+    return `Not moved to review: the ticket's copy is at an older commit: it may have fallen behind its branch, or hold a staged undo of recent commits. These files in it aren't on the branch: ${quoteFileList(files)}. Don't commit them unless you staged an undo on purpose (then commit it); otherwise restore the copy to its branch head (or ask the CEO if you're unsure how), and look before restoring, since restoring discards an intended undo. Then move the ticket to review again.`;
+  }
+  if (foreign.length) {
+    return `Not moved to review: the ticket's copy has fallen behind its branch (its index is at an older commit), and these files in it aren't on its branch: ${quoteFileList(files)}. Don't commit them: committing would undo newer commits on the branch. Get the copy back to its branch head (or ask the CEO if you're unsure how), then move the ticket to review again.`;
+  }
+  return `Not moved to review: these files in the ticket's copy aren't on its branch because they aren't committed: ${quoteFileList(files)}. Commit them or remove them, then move the ticket to review again.`;
+}
+
 /** One file of a ticket's work, from the runner that holds its repo (R77). */
 export async function readFile(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, file: string, companyId?: string): Promise<{ text: string; truncated: boolean; from: "worktree" | "branch" }> {
   const { db, deps, ticketWithRepo } = ctx;
@@ -261,7 +285,8 @@ export async function submit(
   }
   // Each lesson becomes exactly one CEO decision (BOS-105): nothing reaches the brief without it, and the owner is told the outcome.
   if (lesson) {
-    const question = `Add this lesson to ${projectName}'s brief? "${lesson}"\n\nIt came from the review of ticket "${t.title}" (${ticketId}).\n\n${await lessonsForCeo(db, t.companyId, t.projectId)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note.`;
+    // BOS-3462: the CEO judges it for this project by default, or passes company: true to keep it once for every project in the company.
+    const question = `Add this lesson to ${projectName}'s brief? "${lesson}"\n\nIt came from the review of ticket "${t.title}" (${ticketId}).\n\n${await lessonsForCeo(db, t.companyId, t.projectId)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note. Pass company: true when answering to keep it once for every project in this company ("Every project in this company"); otherwise it stays in this project's brief only.`;
     const [row] = await db
       .insert(decisions)
       .values({
