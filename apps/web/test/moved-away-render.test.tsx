@@ -201,11 +201,10 @@ describe.skipIf(!browser)("Settings → Server: one copy stopped after a finishe
         await p.setContent(afterUpdate, { waitUntil: "load" });
         const got = await p.evaluate(readNote);
         expect(got.note).toMatch(/^One of the two server copies is not running/);
-        expect(got.note).toContain("previous version is kept stopped on purpose");
+        expect(got.note).toContain("previous version is stopped on purpose and replaced at the next update");
         expect(got.note).toContain("15-minute watch");
         expect(got.note).toContain("no switch back in the app");
-        expect(got.note).toContain("restore a backup");
-        expect(got.note).toContain("images guide");
+        expect(got.note).toContain("The install guide you followed says how to return to an earlier version");
         expect(got.note).not.toContain("nothing to switch back to");
         expect(got.note).not.toContain("ready to go back to");
         expect(got.noteInside).toBe(true);

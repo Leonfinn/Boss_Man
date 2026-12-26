@@ -75,13 +75,13 @@ describe("the message after the 15-minute watch (BOS-4811)", () => {
       expect(text).not.toMatch(BANNED_WORDS);
       expect(text).toContain("15-minute watch");
       expect(text).toMatch(/there is no switch back in the app/i);
-      expect(text).toContain("restore a backup");
-      expect(text).toContain("images guide");
+      expect(text).toContain("restoring a backup, which loses everything recorded since");
+      expect(text).toContain('see "Going back after an update" in "35 — Install from ready-made images"');
     });
   }
 
-  it("the old copy is named as kept stopped and removed at the next update only when it stopped", () => {
-    expect(updatedMessage("0.1.0-beta.7", true)).toContain("previous version is kept stopped and will be removed at the next update");
-    expect(updatedMessage("0.1.0-beta.7", false)).toContain("previous version could not be stopped");
+  it("the old copy is named as kept stopped until the next update removes it only when it stopped", () => {
+    expect(updatedMessage("0.1.0-beta.7", true)).toContain("previous version is kept stopped until the next update removes it");
+    expect(updatedMessage("0.1.0-beta.7", false)).toMatch(/previous version could not be stopped; it no longer serves and the next update will remove it/);
   });
 });

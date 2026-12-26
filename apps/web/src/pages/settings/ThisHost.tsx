@@ -521,7 +521,7 @@ export function ServerCopies({ b, movedAway }: { b: Extract<BlueGreen, { enabled
             {movedAway
               ? "This copy was moved to another machine and is held back on purpose, so it is not in charge here. That is right when the live copy now runs on the new machine. To bring this copy back, follow \"Clearing the mark\" in the move guide."
               : b.colours.find((c) => c.colour === b.self)?.role === "leader"
-                ? "One of the two server copies is not running. This is normal after a finished update: the previous version is kept stopped on purpose and will be removed at the next update. Boss Man only switches back by itself during the 15-minute watch just after an update; once that has finished there is no switch back in the app. To return to an earlier version, restore a backup (see the images guide). If this is not just after an update, check the last update's result."
+                ? "One of the two server copies is not running. This is normal after a finished update: the previous version is stopped on purpose and replaced at the next update. Boss Man only switches back by itself during the 15-minute watch just after an update, and there is no switch back in the app after that. The install guide you followed says how to return to an earlier version. If this is not just after an update, check the last update's result."
                 : "This copy is not in charge and the other copy is not running, so nothing is in charge. Start the live copy on the host; the update's alert lists the exact steps. If both copies are stopped this page cannot load at all, so use that alert."}
           </dd>
         </>
