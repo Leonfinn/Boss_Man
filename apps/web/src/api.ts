@@ -754,7 +754,7 @@ export type PlanNode = {
 };
 export type Plan = { nodes: PlanNode[]; edges: Array<{ id: string; from: string; to: string }>; columns: string[][]; startHold?: { reason: string; tickets: Array<{ id: string; title: string; link: string }> } | null };
 /** One link of a ticket's whole wait chain (BOS-3715): a ticket with its state and assignee, or a card/engagement. */
-export type WaitChainLink = { kind: "ticket" | "engagement" | "decision"; id: string; ref: string | null; title: string; state: string; assignee: string | null; open: boolean; /** BOS-1193: a card being re-checked, so not back with the owner yet. */ rechecking?: boolean; until?: "merged" | "done"; depth: number; link: string };
+export type WaitChainLink = { kind: "ticket" | "engagement" | "decision"; id: string; ref: string | null; title: string; state: string; assignee: string | null; open: boolean; until?: "merged" | "done"; depth: number; link: string };
 export type TicketLinks = {
   waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the line names its lane ("approved, waiting to merge"), not its stored state. Absent from an older server. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string }>;
   blocks: Array<{ dependencyId: string; id: string; title: string; state: string; link: string }>;

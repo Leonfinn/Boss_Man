@@ -104,20 +104,19 @@ describe("waitChain (BOS-3715 criterion 1)", () => {
     expect(links.every((l) => l.kind === "ticket" && l.ref && l.assignee === "Engineer")).toBe(true);
   });
 
-  it("includes a hold's decision wait, and marks a card being re-checked instead of waiting on the owner", async () => {
+  it("includes a hold's decision waits as waiting on the owner", async () => {
     const c = await setup();
     const a = await c.ticket({ title: "Held on cards" });
     const openCard = await c.card({ question: "Choose the retention rule" });
-    const hiddenCard = await c.card({ question: "Old question", staleAt: new Date(), recheckStage: "author", raisedByAgentId: c.worker.id, context: {} });
+    const oldCard = await c.card({ question: "Old question", staleAt: new Date(), recheckStage: "author", raisedByAgentId: c.worker.id, context: {} });
     await c.put(a.id, { systemState: "review" });
-    await createHold(c.db, { ticketId: a.id, reviewRequestId: null, reviewerAgentId: c.worker.id, reason: "waiting on cards", releaseAt: null, waits: [{ decisionId: openCard.id }, { decisionId: hiddenCard.id }] });
+    await createHold(c.db, { ticketId: a.id, reviewRequestId: null, reviewerAgentId: c.worker.id, reason: "waiting on cards", releaseAt: null, waits: [{ decisionId: openCard.id }, { decisionId: oldCard.id }] });
 
     const { links } = await waitChain(c.db, a.id);
     const open = links.find((l) => l.id === openCard.id)!;
     expect(open).toMatchObject({ kind: "decision", state: "open", open: true, assignee: "The owner" });
-    expect(open.rechecking).toBeUndefined();
-    const hidden = links.find((l) => l.id === hiddenCard.id)!;
-    expect(hidden).toMatchObject({ kind: "decision", open: false, rechecking: true, assignee: null });
+    const old = links.find((l) => l.id === oldCard.id)!;
+    expect(old).toMatchObject({ kind: "decision", state: "open", open: true, assignee: "The owner" });
   });
 
   it("follows a Boss Man hold on a merge-check fix until the merged fix is live", async () => {

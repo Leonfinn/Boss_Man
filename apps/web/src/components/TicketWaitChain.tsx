@@ -21,7 +21,7 @@ function stateWord(l: WaitChainLink): string {
 
 /** How a link reads in one line: "BOS-12 Build the card (in review, with X)". */
 export function linkWords(l: WaitChainLink): string {
-  if (l.kind === "decision") return `${refOf(l)} ${l.title} (${l.rechecking ? "being re-checked" : stateWord(l)})`;
+  if (l.kind === "decision") return `${refOf(l)} ${l.title} (${stateWord(l)})`;
   const state = stateWord(l);
   const who = l.assignee ? `, with ${l.assignee}` : "";
   return `${refOf(l)} ${l.title} (${state}${who})`;
@@ -29,7 +29,7 @@ export function linkWords(l: WaitChainLink): string {
 
 function stateAndWho(l: WaitChainLink): string {
   const state = stateWord(l);
-  if (l.kind === "decision") return l.rechecking ? "being re-checked" : state;
+  if (l.kind === "decision") return state;
   const who = l.assignee ? ` with ${l.assignee}` : ", with nobody assigned";
   return `${state}${who}`;
 }
@@ -80,7 +80,7 @@ export function TicketWaitChain({ t, chain, approved }: { t: TicketDetail; chain
         {links.map((l, i) => (
           <li key={`${l.kind}:${l.id}:${i}`} style={{ marginBottom: 2 }}>
             <a href={l.link}>{linkWords(l)}</a>
-            {l.rechecking ? <span className="muted"> — being re-checked, so the list stops here</span> : !l.open ? <span className="muted"> — {l.kind === "ticket" && l.state !== "done" ? "merged" : "done"}, so the list stops here</span> : null}
+            {!l.open ? <span className="muted"> — {l.kind === "ticket" && l.state !== "done" ? "merged" : "done"}, so the list stops here</span> : null}
           </li>
         ))}
       </ol>

@@ -12,7 +12,6 @@ import { activity, agents, companies, decisions, engagements, reviewHolds, revie
 import { linkFinished, remergingBlockers } from "./ticket-links.js";
 import { heldTicketIds, ticketInForce } from "./review-holds.js";
 import { passedReviewTickets } from "./review-kinds.js";
-import { hiddenWhileRechecked } from "./card-validity.js";
 import { record } from "./activity.js";
 import { tellOnce, type Told } from "./tell-once.js";
 import { retierWaiting } from "./merge-train.js";
@@ -27,8 +26,6 @@ export type WaitChainLink = {
   /** The agent on the ticket (its name), or the owner on a card; null when nobody is assigned or it isn't a ticket. */
   assignee: string | null;
   open: boolean;
-  /** BOS-1193: the card is open but being re-checked, so it is not back with the owner yet. */
-  rechecking?: boolean;
   until?: "merged" | "done";
   /** How many links from the ticket the owner is looking at (1 is the direct blocker). */
   depth: number;
@@ -167,10 +164,9 @@ export async function waitChain(db: Db, ticketId: string): Promise<{ links: Wait
     const dIds = [...new Set([...waits.values()].flatMap((w) => (w.kind === "decision" ? [w.id] : [])))];
     const [engagementRows, decisionRows, blockerRows] = await Promise.all([
       eIds.length ? db.select({ id: engagements.id, title: engagements.title, status: engagements.status }).from(engagements).where(inArray(engagements.id, eIds)) : [],
-      dIds.length ? db.select({ id: decisions.id, question: decisions.question, status: decisions.status, staleAt: decisions.staleAt, recheckStage: decisions.recheckStage, context: decisions.context }).from(decisions).where(inArray(decisions.id, dIds)) : [],
+      dIds.length ? db.select({ id: decisions.id, question: decisions.question, status: decisions.status }).from(decisions).where(inArray(decisions.id, dIds)) : [],
       loadBlockerTickets(db, tIds),
     ]);
-    const hiddenCards = await hiddenWhileRechecked(db, decisionRows);
     const waitedUntilMerged = new Set([...waits.values()].filter((w) => w.kind === "ticket" && w.until === "merged").map((w) => w.id));
     const remerging = await remergingBlockers(
       db,
@@ -193,7 +189,6 @@ export async function waitChain(db: Db, ticketId: string): Promise<{ links: Wait
         links.push({ kind: "engagement", id: w.id, ref: null, title: e?.title ?? "Another company's work", state: e?.status ?? "open", assignee: null, open: (e?.status ?? "open") !== "signed_off", depth, link: `#/engagements/${w.id}` });
       } else {
         const q = decisionRows.find((r) => r.id === w.id);
-        const rechecking = hiddenCards.has(w.id);
         seenLinks.add(key);
         links.push({
           kind: "decision",
@@ -201,9 +196,8 @@ export async function waitChain(db: Db, ticketId: string): Promise<{ links: Wait
           ref: null,
           title: q?.question ?? "Your decision",
           state: q?.status ?? "open",
-          assignee: rechecking ? null : "The owner",
-          open: (q?.status ?? "open") === "open" && !rechecking,
-          ...(rechecking ? { rechecking: true } : {}),
+          assignee: "The owner",
+          open: (q?.status ?? "open") === "open",
           depth,
           link: `#/decisions/${w.id}`,
         });
