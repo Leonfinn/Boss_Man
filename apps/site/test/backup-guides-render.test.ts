@@ -299,7 +299,9 @@ describeInBrowsers("Backup guide commands render on laptop and phone (BOS-4375)"
           expect(goBack.text).toContain("The backup holds the database only.");
           expect(goBack.text).toContain("Agents' working files");
           expect(goBack.text).toContain("scripts/deploy.sh --rollback");
-          expect(goBack.text).toContain("$D/host-deployer.sh --rollback");
+          expect(goBack.text).toContain("Go back to the previous release after the 15 minutes");
+          expect(goBack.text).toContain("run them there as root");
+          expect(goBack.text).not.toContain("$D/host-deployer.sh");
           expect(goBack.text).toContain("not yet confirmed");
           expect(goBack.links).toEqual(
             expect.arrayContaining([

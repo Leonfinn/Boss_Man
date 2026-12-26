@@ -64,7 +64,7 @@ The restore steps were confirmed on a Debian 12 machine with Docker on 20 Decemb
 
 ### Build from source
 
-If only the code is wrong, put the previous code back; your data stays as it is. On a single-server install, run `scripts/deploy.sh --rollback` from the `src` folder as root. On a blue/green install, run `$D/host-deployer.sh --rollback --dry-run` to check first and then `$D/host-deployer.sh --rollback` from the deployer folder (`$D`), as [docs/06-install-truenas.md](@repo/blob/main/docs/06-install-truenas.md) describes (not yet confirmed on a real host): it starts the old colour, hands over and checks, puts itself back if the checks fail, and never touches the database.
+If only the code is wrong, put the previous code back; your data stays as it is. On a single-server install, run `scripts/deploy.sh --rollback` from the `src` folder as root. On a blue/green install, the rollback steps are under "Go back to the previous release after the 15 minutes" in [docs/06-install-truenas.md](@repo/blob/main/docs/06-install-truenas.md); run them there as root (not yet confirmed on a real host). They start the old colour, hand over and check, put themselves back if the checks fail, and never touch the database.
 
 If the data itself is damaged, that is a database restore, not a code rollback: see [Restore the live database](#restore-the-live-database) below. It replaces the live data and loses everything written after the backup.
 
