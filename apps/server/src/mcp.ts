@@ -61,6 +61,7 @@ import { staleVersionMessage, startRefusal, WorkError, type workService } from "
 import { effectiveSize, notInPointsLeft, type planningService } from "./services/planning.js";
 import { findMilestone, milestoneOfTicket, milestoneOut, sizeOut } from "./mcp-ticket-plan.js";
 import { FeedbackError, type feedbackService } from "./services/feedback.js";
+import { isSupportAgent } from "./services/feedback-wake.js";
 import { acceptanceCriteriaSchema, afterMergeLint, criteriaForCard, criterionOverlap, criteriaText, criterionText, failedAfterMerge, isAfterMerge, missingVerdicts, optionVerdictsRefusal, pageClauseRefusal, readCriteria, runnerBlindRefusal, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
 import { TicketChatError, type ticketChatService } from "./services/ticket-chat.js";
 import { findSection, HISTORY_PAGE_MAX, missingPageNote, splitSections, WikiError, type wikiService } from "./services/wiki.js";
@@ -98,6 +99,8 @@ import { registerMergeLineExport } from "./mcp-merge-line.js";
 import { registerSecurityAlert } from "./mcp-security-alert.js";
 import { registerGithubReply } from "./mcp-github-reply.js";
 import type { githubWatchService } from "./services/github-watch.js";
+import type { fundingService } from "./services/funding.js";
+import { registerFiguresReading } from "./mcp-figures.js";
 import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
 import { registerAgentSetup } from "./mcp-agent-setup.js";
@@ -207,6 +210,10 @@ export type Services = {
   alerts: ReturnType<typeof alertLadder>;
   retro: ReturnType<typeof retroService>;
   serverStatus: ReturnType<typeof serverStatusService>;
+  /** The funding service, for figures_reading (BOS-4579). */
+  funding: ReturnType<typeof fundingService>;
+  /** The server clock, for readings that pin a window (BOS-4579); absent: the real clock. */
+  now?: () => Date;
   /** request_check (DR-003, BOS-316); absent where the queue is not wired. */
   checkRequests?: ReturnType<typeof checkRequestService>;
   /** What each host recorded about itself (BOS-427), for the owner-card lint's R6. */
@@ -288,6 +295,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerCompanySettings(server, db, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   registerAgentSetup(server, db, scope);
+  registerFiguresReading(server, db, { funding: services.funding, now: services.now, readDiff: (ticketId, companyId) => services.review.diff(ticketId, companyId) }, scope);
   return server;
 }
 
@@ -758,10 +766,10 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "withdraw_decision",
     {
-      description: "List your own open decision cards with action list (no decisionId needed): each line has the card's id, the ticket, its first line, its age and where it sits (on the owner's queue, with the CEO until a time, or with the plan approver). Check it before you raise a card again. Take back a decision card you raised, once it no longer needs the owner: they have already acted, or the thing resolved itself. Only a card you raised and only while it is open; any ticket it blocked can move again. Say why in reason (at least 10 characters) and what replaces the card in replacedBy, both required: card:<id> (a newer open card), ticket:<ref> with when (what brings the card back), or none (then the reason must say why, 30+ characters). If the card had reached the owner, Boss Man tells them with a note on Decisions and a quiet feed note. A question card or a plan card (once its run has ended) can be withdrawn. When a card was already being re-checked before Boss Man stopped re-checks (nobody is woken for one any more), use action confirm with checked, one line on what you checked against the live state, if it still holds: the flag clears and nothing is written on the card. Boss Man refuses a confirm for a card it can see is dead.",
-      inputSchema: { decisionId: cardIdInput().optional(), reason: z.string().max(500).optional(), action: z.enum(["withdraw", "confirm", "list"]).optional(), checked: z.string().max(300).optional(), replacedBy: z.string().max(80).optional(), when: z.string().max(300).optional() },
+      description: "List your own open decision cards with action list (no decisionId needed): each line has the card's id, the ticket, its first line, its age and where it sits (on the owner's queue, with the CEO until a time, or with the plan approver). Check it before you raise a card again. Take back a decision card you raised, once it no longer needs the owner: they have already acted, or the thing resolved itself. Only a card you raised and only while it is open; any ticket it blocked can move again. Say why in reason (at least 10 characters) and what replaces the card in replacedBy, both required: card:<id> (a newer open card), ticket:<ref> with when (what brings the card back), or none (then the reason must say why, 30+ characters). If the card had reached the owner, Boss Man tells them with a note on Decisions and a quiet feed note. A question card or a plan card (once its run has ended) can be withdrawn.",
+      inputSchema: { decisionId: cardIdInput().optional(), reason: z.string().max(500).optional(), action: z.enum(["withdraw", "list"]).optional(), replacedBy: z.string().max(80).optional(), when: z.string().max(300).optional() },
     },
-    async ({ decisionId: givenId, reason, action, checked, replacedBy: givenReplacedBy, when }) => {
+    async ({ decisionId: givenId, reason, action, replacedBy: givenReplacedBy, when }) => {
       if (!scope.agentId) return fail("Only an agent's run can withdraw a decision.");
       // BOS-3182: action list reads the caller's own open cards (id, ticket, first line, age, where it sits); no id needed.
       if (action === "list") return text(myOpenCardsText(await myOpenCards(db, scope.companyId, scope.agentId), new Date()));
@@ -773,15 +781,6 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       const rb = await resolveReplacedBy(db, scope.companyId, givenReplacedBy);
       if (!rb.ok) return fail(rb.error);
       const replacedBy = rb.value;
-      if (action === "confirm") {
-        try {
-          const r = await decisions.confirmRecheck(decisionId, { agentId: scope.agentId }, checked ?? "");
-          return r ? text(`Confirmed decision ${r.id}: it stays with the owner, and nothing was written on the card.`) : fail("No open decision with that ID being re-checked.");
-        } catch (err) {
-          if (err instanceof AnswerError) return fail(err.message);
-          throw err;
-        }
-      }
       // DR-058 B: a withdraw names why and what replaces the card, so the owner is told when it had reached them.
       try {
         const r = await decisions.withdraw(decisionId, { agentId: scope.agentId }, reason, { replacedBy, when });
@@ -852,9 +851,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "engagement",
     {
       description:
-        "Work on an engagement between your company and another. action: list (your company's engagements, newest first, 50 at a time; before: an id from the list for older ones), view (status, terms and the last 20 thread messages; all: true for the whole thread), message, and the lifecycle steps. As the provider: accept, reject, counter (with changed terms), deliver (summary plus refs). As the requester: accept_counter, withdraw, sign_off, request_revision. Never put credentials in an engagement.",
+        "Work on an engagement between your company and another. action: list (your company's engagements, newest first, 50 at a time; before: an id from the list for older ones), view (status, terms and the last 20 thread messages; all: true for the whole thread), message, and the lifecycle steps. As the provider: accept, reject, counter (with changed terms), deliver (summary plus refs). As the requester: accept_counter, withdraw, sign_off, request_revision. Either side: quiet (quietUntil, a YYYY-MM-DD day at most 30 days ahead; both sides agree the engagement needs nothing until then, so the idle-engagement check stays quiet on it). Never put credentials in an engagement.",
       inputSchema: {
-        action: z.enum(["list", "view", "accept", "reject", "counter", "accept_counter", "withdraw", "message", "deliver", "sign_off", "request_revision"]),
+        action: z.enum(["list", "view", "accept", "reject", "counter", "accept_counter", "withdraw", "message", "deliver", "sign_off", "request_revision", "quiet"]),
         engagementId: z.string().uuid().optional(),
         before: z.string().uuid().optional(),
         all: z.boolean().optional(),
@@ -865,6 +864,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         deliverables: z.string().max(2000).optional(),
         acceptanceCriteria: z.array(z.string().min(1)).max(10).optional(),
         budgetCapUsd: z.number().positive().optional(),
+        quietUntil: z.string().optional(),
       },
     },
     async (input) => {
@@ -877,9 +877,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         }
         if (!input.engagementId) return fail("Give the engagementId.");
         if (input.action === "view") return text(JSON.stringify(await engagements.view(input.engagementId, scope.companyId, input.all)));
-        const needs = (field: "message" | "summary") => (input[field] ? null : fail(`The ${input.action.replace("_", " ")} action needs a ${field}.`));
+        const needs = (field: "message" | "summary" | "quietUntil") => (input[field] ? null : fail(`The ${input.action.replace("_", " ")} action needs a ${field}.`));
         const missing =
-          input.action === "counter" || input.action === "message" || input.action === "request_revision" ? needs("message") : input.action === "deliver" ? needs("summary") : null;
+          input.action === "counter" || input.action === "message" || input.action === "request_revision" ? needs("message") : input.action === "deliver" ? needs("summary") : input.action === "quiet" ? needs("quietUntil") : null;
         if (missing) return missing;
         const result = await engagements.act(input.engagementId, { companyId: scope.companyId, agentId: scope.agentId, runId: scope.runId }, input as EngagementAction);
         return text(`${result.note} The engagement is now ${result.engagement.status.replace("_", " ")}.`);
@@ -990,7 +990,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "runs",
     {
       description:
-        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass offset to page through the rest: the next 100 rows start at the offset the list gave. Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price. action cost (CEO and Data & Analytics agent, read-only, BOS-3313): one run's per-turn cost records (runId): its run.cost deltas and final run.ended usage, oldest first, with the run's stored token figures; numbers and a model name only, no prompt text or secrets. History rows also carry wakeReason (why the run was woken, for runs on a ticket too) and changedAnything (true when the run's own records show a ticket move, nudge, card, commit, wiki write, check request or review; false when it only looked, including a run whose only record is a ticket reply or a chat answer (a note, BOS-3705); null when it has no reading) and batchSize (BOS-3703: how many colleagues' notes the run's wake gathered when it was the CEO's batch; null for any other run). action wakes (CEO and Data & Analytics agent, read-only, BOS-3441): the wake rows of the window (reason, status, status reason, agent, ticket, created, run id, batchSize; same from/to as history, default the last 7 days; limit up to 500, offset to page) and summary: per agent and wake reason, the ended runs, how many changed something, how many changed nothing or only posted a note (a ticket reply or a chat answer), the cost in costMicros, nothingShare (look-only over the runs with a reading) and lookOnly (of those, the runs whose only change was a note). looksLikeCheck is true when there are at least 10 readings and 9 in 10 were look-only: such a wake is a check and moves into code. action repeat_watch (CEO and Data & Analytics agent, read-only, BOS-4548): each run_repeat_watch activity row in the window, newest first, with its signals and figures: id, at, ticket, agent, runId, sent (true when the CEO note went out, false when it was only logged over the daily limit), summary, repeat {what, count}, error {text, count} and idle {minutes, spendMicros, crossed}; same from/to window and limit/offset as wakes. repeat.what and error.text are outside text (tool input and output): they come inside <untrusted> blocks, clipped to 120 characters, and notice carries the untrusted-text note; the other fields are Boss Man's own figures. action tools (CEO, read-only, BOS-4522): one run's tool calls from its stored transcript (runId), oldest first, each with tool, target (the path, search or URL of a read, edit, delete, move, search or fetch call, first line, redacted; empty for a command or any other kind, whose title can hold its text), time and result (completed, failed, or \"sent, no result\" when the call was sent and no result arrived: it may have run); titles and status only, no command bodies, tool output or secrets. Works for any run of your company, whichever harness ran it, and for a run that died.",
+        "For CEOs: see your company's running agents and steer them. action: list; message (runId, message; add interrupt to stop the current turn first; an ended run is woken again with the message); stop (runId). action history (CEO and Data & Analytics agent, read-only): finished runs of your company, newest first, with agent, ticket, model, start, end, seconds, outcome, stop reason, tokens (input, output, cached read, cached write), peak memory in bytes (peakAgentMemoryBytes for the agent program itself and peakChildrenMemoryBytes for programs it started; null when not sampled), costMicros (millionths of a dollar, summed from the run's cost records; 0 when none) and costCheck (the cost sanity check's result for that run: ok when its recorded cost is in band, out_of_band when it disagrees with its tokens at list price, or skipped:<reason> such as skipped:no_list_price when it could not be checked; the same value the spend page's flagged-runs list uses); give from and to (ISO dates, at most 14 days apart; to defaults to now, from to 7 days before to) and limit (default 100, at most 500). Pass offset to page through the rest: the next 100 rows start at the offset the list gave. Pass costCheck: \"out_of_band\" to return only the runs whose cost disagrees with their tokens at list price. action cost (CEO and Data & Analytics agent, read-only, BOS-3313): one run's per-turn cost records (runId): its run.cost deltas and final run.ended usage, oldest first, with the run's stored token figures; numbers and a model name only, no prompt text or secrets. History rows also carry wakeReason (why the run was woken, for runs on a ticket too) and changedAnything (true when the run's own records show a ticket move, nudge, card, commit, wiki write, check request or review; false when it only looked, including a run whose only record is a ticket reply or a chat answer (a note, BOS-3705); null when it has no reading) and batchSize (BOS-3703: how many colleagues' notes the run's wake gathered when it was the CEO's batch; null for any other run). action wakes (CEO and Data & Analytics agent, read-only, BOS-3441): the wake rows of the window (reason, status, status reason, agent, ticket, created, run id, batchSize; same from/to as history, default the last 7 days; limit up to 500, offset to page) and summary: per agent and wake reason, the ended runs, how many changed something, how many changed nothing or only posted a note (a ticket reply or a chat answer), the cost in costMicros, nothingShare (look-only over the runs with a reading) and lookOnly (of those, the runs whose only change was a note). looksLikeCheck is true when there are at least 10 readings and 9 in 10 were look-only: such a wake is a check and moves into code. action repeat_watch (CEO and Data & Analytics agent, read-only, BOS-4548): each run_repeat_watch activity row in the window, newest first, with its signals and figures: id, at, ticket, agent, runId, sent (true when the CEO note went out, false when it was only logged over the daily limit), summary, repeat {what, count}, error {text, count} and idle {minutes, spendMicros, crossed}; same from/to window and limit/offset as wakes. repeat.what and error.text are outside text (tool input and output): they come inside <untrusted> blocks, clipped to 120 characters, and notice carries the untrusted-text note; the other fields are Boss Man's own figures. action tools (CEO, read-only, BOS-4522): one run's tool calls from its stored transcript (runId), oldest first, each with tool, target (the path, search or URL of a read, edit, delete, move, search or fetch call, first line, redacted; empty for a command or any other kind, whose title can hold its text), time and result (completed, failed, or \"sent, no result\" when the call was sent and no result arrived: it may have run); titles and status only, no command bodies, tool output or secrets. Works for any run of your company, whichever harness ran it, and for a run that died.",
       inputSchema: {
         action: z.enum(["list", "message", "stop", "history", "cost", "wakes", "repeat_watch", "tools"]),
         from: z.string().max(40).optional(),
@@ -1051,7 +1051,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           }));
         }
         const rows = await db
-          .select({ id: runsTable.id, agent: agents.name, role: agents.role, harness: agents.agentKind, number: tickets.number, origin: runsTable.origin, wakeReason: wakeReasonOf(), changedAnything: runsTable.changedAnything, batchSize: batchSizeOfRun(), model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens, firstCallInputTokens: runsTable.firstCallInputTokens, costCheck: runsTable.costCheck })
+          .select({ id: runsTable.id, agent: agents.name, role: agents.role, harness: agents.agentKind, number: tickets.number, origin: runsTable.origin, wakeReason: wakeReasonOf(), changedAnything: runsTable.changedAnything, batchSize: batchSizeOfRun(), model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens, firstCallInputTokens: runsTable.firstCallInputTokens, peakAgentMemoryBytes: runsTable.peakAgentMemoryBytes, peakChildrenMemoryBytes: runsTable.peakChildrenMemoryBytes, costCheck: runsTable.costCheck })
           .from(runsTable)
           .leftJoin(agents, eq(agents.id, runsTable.agentId))
           .leftJoin(tickets, eq(tickets.id, runsTable.ticketId))
@@ -1172,7 +1172,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "feedback",
     {
       description:
-        "Your company's feature requests. Anyone can: inbox (unprocessed feedback, oldest first; long notes are cut, note noteId reads one in full), features (each feature's id, status, rank, column, demand, priority and whether it is on the portal, kept off it or has a public summary; 60 a page, the answer gives total, from, to and a more note: pass q to search title and description, offset to continue; pass status open (not released or declined), one exact status, or all (the default, declined left out) to filter before paging, and tickets count to get each feature's ticket totals only, without the ticket list, which keeps the answer short), log (feedback you heard: text, optional from and title; set fromOutside when it came from outside the company). The CEO and product managers also triage (a product manager gives a reason, kept in the activity log): link (noteId, featureId, importance nice_to_have|important|critical, optional highlight copied exactly from the note), create_feature (title, optional description, optional objectiveId or milestoneId from board when the feature serves one), mark (noteId, state processed|archived). The CEO, managers and product managers size features (size: featureId, effort 1 tiny to 5 huge, optional scores by the company's criteria, each 0 to 5, from features' criteria list, and a reason) and place them on the roadmap (update_feature: featureId plus any of objectiveId or milestoneId, rank 1 to 5, horizon now|next|later, status, publicSummary, publicTitle, portalVisible, keepOffPortal (true only: marking a feature sensitive; clearing that mark is the owner's job in the app), and a reason). Priority is value divided by effort, so an unsized feature can't be ranked: size the ones features lists with effort null. Rank is a person's own 1 to 5 ordering; horizon is the Now / Next / Later column. publicSummary is the feature's public roadmap blurb (up to 2000 plain characters): visitors see it, so use plain words with no internal names or secrets. portalVisible is the one switch that publishes a feature (the feedback portal and its public roadmap); showPublicly is retired and is only accepted as another name for portalVisible. Write the publicSummary first. On the feedback portal visitors see the public summary and, as its title, the public title (publicTitle, up to 200 plain characters) or the public summary's first line; portalVisible cannot be turned on for a feature that reads as security work (only the owner can do that in the app).",
+        "Your company's feature requests. Anyone can: inbox (unprocessed feedback, oldest first; long notes are cut, note noteId reads one in full), features (each feature's id, status, rank, column, demand, priority and whether it is on the portal, kept off it or has a public summary; 60 a page, the answer gives total, from, to and a more note: pass q to search title and description, offset to continue; pass status open (not released or declined), one exact status, or all (the default, declined left out) to filter before paging, and tickets count to get each feature's ticket totals only, without the ticket list, which keeps the answer short), log (feedback you heard: text, optional from and title; set fromOutside when it came from outside the company). The CEO, product managers and Support agents also triage (a product manager or Support agent gives a reason, kept in the activity log): link (noteId, featureId, importance nice_to_have|important|critical, optional highlight copied exactly from the note), create_feature (title, optional description, optional objectiveId or milestoneId from board when the feature serves one), mark (noteId, state processed|archived). Support agents link notes to existing features and mark them processed or archived, but cannot create features: when no feature fits, hand the note to a product manager, or the CEO if there isn't one. The CEO, managers and product managers size features (size: featureId, effort 1 tiny to 5 huge, optional scores by the company's criteria, each 0 to 5, from features' criteria list, and a reason) and place them on the roadmap (update_feature: featureId plus any of objectiveId or milestoneId, rank 1 to 5, horizon now|next|later, status, publicSummary, publicTitle, portalVisible, keepOffPortal (true only: marking a feature sensitive; clearing that mark is the owner's job in the app), and a reason). Priority is value divided by effort, so an unsized feature can't be ranked: size the ones features lists with effort null. Rank is a person's own 1 to 5 ordering; horizon is the Now / Next / Later column. publicSummary is the feature's public roadmap blurb (up to 2000 plain characters): visitors see it, so use plain words with no internal names or secrets. portalVisible is the one switch that publishes a feature (the feedback portal and its public roadmap); showPublicly is retired and is only accepted as another name for portalVisible. Write the publicSummary first. On the feedback portal visitors see the public summary and, as its title, the public title (publicTitle, up to 200 plain characters) or the public summary's first line; portalVisible cannot be turned on for a feature that reads as security work (only the owner can do that in the app).",
       inputSchema: {
         action: z.enum(["inbox", "note", "features", "log", "link", "create_feature", "mark", "size", "update_feature"]),
         q: z.string().trim().max(200).optional(),
@@ -1213,10 +1213,13 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           return text(
             rows
               .map(({ note: n, customer }) => {
-                // A title from outside is a stranger's text too (BOS-1393): it goes inside the block with the body.
-                const head = `Note ${n.id} from ${customer ?? "someone anonymous"} via ${n.source}, ${n.createdAt.toISOString().slice(0, 10)}${n.title && !n.untrusted ? `: ${n.title}` : ""}`;
+                // A visitor's name and title are untrusted too (BOS-1393, BOS-4261): for an untrusted note they go inside the block with the body.
+                const from = customer ?? "someone anonymous";
+                const head = n.untrusted
+                  ? `Note ${n.id} via ${n.source}, ${n.createdAt.toISOString().slice(0, 10)}`
+                  : `Note ${n.id} from ${from} via ${n.source}, ${n.createdAt.toISOString().slice(0, 10)}${n.title ? `: ${n.title}` : ""}`;
                 const body = cut(n.text, 2000, () => `read it all with feedback note noteId=${n.id}`);
-                return `${head}\n${n.untrusted ? untrusted(`feedback via ${n.source}`, `${n.title ? `Title: ${n.title}\n` : ""}${body}`) : body}`;
+                return `${head}\n${n.untrusted ? untrusted(`feedback via ${n.source}`, `From: ${from}\n${n.title ? `Title: ${n.title}\n` : ""}${body}`) : body}`;
               })
               .join("\n\n"),
           );
@@ -1342,9 +1345,11 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           });
           return text(`Logged as note ${n.id}.`);
         }
-        // The CEO and product managers triage (BOS-1359); every change is logged below.
-        const [me] = scope.agentId ? await db.select({ role: agents.role, template: agents.template, name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-        if (me?.role !== "ceo" && me?.template !== "product-manager") return fail("Only your company's CEO or a product manager triages feedback. You can log it and read it.");
+        // The CEO and product managers triage (BOS-1359); Support also links and marks, but never creates features.
+        const [me] = scope.agentId ? await db.select({ role: agents.role, template: agents.template, name: agents.name }).from(agents).where(and(eq(agents.id, scope.agentId), eq(agents.companyId, scope.companyId))) : [];
+        const support = !!me && isSupportAgent(me);
+        if (!me || (me.role !== "ceo" && me.template !== "product-manager" && !support)) return fail("Only your company's CEO, a product manager or a Support agent triages feedback. You can log it and read it.");
+        if (input.action === "create_feature" && support) return fail("Support agents link notes to existing features and mark them processed or archived, but can't create features. Hand the note to your company's product manager, or the CEO if there isn't one, to create one.");
         const by = me.name ?? "the CEO";
         if (me.role !== "ceo" && !input.reason) return fail("Say why in reason (up to 240 characters); it goes in the activity log.");
         const logTriage = (summary: string) => record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId: null, kind: "feedback_triaged", summary: `${by} ${summary}${input.reason ? `: ${input.reason}` : ""}` });
@@ -1905,6 +1910,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   registerViewImage(server, images, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   registerAgentSetup(server, db, scope);
+  registerFiguresReading(server, db, { funding: services.funding, now: services.now, readDiff: (ticketId, companyId) => services.review.diff(ticketId, companyId) }, scope);
   const ownTicket = async (id: string) => (await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, id), eq(tickets.companyId, scope.companyId))))[0] ?? null;
   const workFail = (err: unknown) => {
     if (err instanceof WorkError) return fail(err.message);
