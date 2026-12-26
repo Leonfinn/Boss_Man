@@ -13,7 +13,6 @@
 // - Items that block over the limit today are listed in KNOWN_SLOW with the follow-up ticket and skipped.
 //
 // Set BOSSMAN_HOT_PATH_REPORT=1 to print each item's median block and median wall time.
-import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { openSync, readSync } from "node:fs";
 import { sql } from "drizzle-orm";
@@ -174,9 +173,14 @@ const SETTLE_MS = 5;
 // BOS-4698: a stall used to be timed by the wall clock, so on a full check machine (14 tasks on 4 cores) it also counted the
 // time this thread was ready to run and another task had the CPU. The two longest items then read 106 to 122% of their limit
 // on every attempt, with their code unchanged. Linux keeps that queuing time per thread, exact to the nanosecond, so it is
-// taken off each stall. What still counts: all the work the item does, and any time it holds the loop asleep (a synchronous
-// file read or child process), because a sleeping thread is not queuing for a CPU. Where the figure can't be read (macOS),
-// nothing is taken off.
+// taken off each stall. What still counts: all the work the item does, and time it holds the loop asleep (a synchronous
+// file read or child process). Where the figure can't be read (macOS), nothing is taken off.
+//
+// BOS-4800: one reading of a SLEEP can be far too short, so never judge on one blockOf; use measure(), whose median needs 4
+// of 7 readings to be wrong. Since kernel 6.12 a thread that has just gone to sleep may stay on the CPU's queue for a
+// moment, and if the kernel moves it to another CPU then, its whole sleep is booked as queuing: a 250 ms sleep read 0.6 ms
+// when moved on purpose, and 63 and 27 ms in two merge checks. CPU work is never booked that way. No other per-thread
+// figure tells the two apart, and not taking queuing off would bring back the BOS-4698 failures.
 const schedstat = (() => {
   try {
     return openSync("/proc/thread-self/schedstat", "r");
@@ -409,9 +413,14 @@ describe("hot-path budget (BOS-653)", () => {
       }
     });
     expect(yielding.block).toBeLessThan(LIMIT_MS);
-    // BOS-4698: a loop held asleep (a synchronous child process) uses no CPU but is still a block, so it must read as one.
-    const asleep = await blockOf(async () => execFileSync("sleep", [String((LIMIT_MS * 2.5) / 1000)]));
-    expect(asleep.block).toBeGreaterThan(LIMIT_MS * 2);
+  });
+
+  // BOS-4698: a loop held asleep uses no CPU but is still a block, so it must read as one. BOS-4800: judged on the median, like
+  // every item (see queuedMs). The thread sleeps by itself: a child's `sleep` runs on while this thread really queues.
+  it("the meter catches a loop held asleep", async () => {
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    const asleep = await measure(async () => Atomics.wait(cell, 0, 0, LIMIT_MS * 2.5));
+    expect(asleep.block, `readings: ${asleep.blocks.map((b) => b.toFixed(0)).join(", ")} ms`).toBeGreaterThan(LIMIT_MS * 2);
   });
 
   // BOS-1801: proves the re-measure on fake items. The limit here is a fifth of LIMIT_MS so the spins stay short; the
