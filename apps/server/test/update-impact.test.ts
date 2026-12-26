@@ -30,11 +30,13 @@ async function ticket(title = "Ticket"): Promise<string> {
 }
 
 /** One merge-line row: a takeover (a server took charge) or a ticket event. */
-async function line(at: string, event: string, opts: { ticketId?: string; by?: string; passed?: boolean | null } = {}) {
+async function line(at: string, event: string, opts: { ticketId?: string; by?: string; passed?: boolean | null; jobId?: string; reused?: boolean } = {}) {
   const detail: Record<string, unknown> = { event };
   if (event === "takeover") Object.assign(detail, { by: opts.by ?? "deploy", commit: null });
   else if (opts.by !== undefined) detail.by = opts.by;
   if (opts.passed !== undefined) detail.passed = opts.passed;
+  if (opts.jobId !== undefined) detail.jobId = opts.jobId;
+  if (opts.reused) detail.reused = true;
   await db.insert(activity).values({ companyId, ticketId: opts.ticketId ?? null, at: new Date(at), kind: "merge_line", summary: `${event} row`, detail });
 }
 
@@ -112,19 +114,47 @@ describe("update impact per day (BOS-3729)", () => {
 
   it("counts once a merge whose check was running at the switch and had to be run again", async () => {
     const t = await ticket("Mid-check at switch");
-    await line("2026-12-25T19:57:29Z", "check_started", { ticketId: t });
+    await line("2026-12-25T19:57:29Z", "check_started", { ticketId: t, jobId: "job-old" });
     await line("2026-12-25T20:59:56Z", "takeover");
-    await line("2026-12-25T21:03:05Z", "check_queued", { ticketId: t });
-    await line("2026-12-25T21:03:06Z", "check_started", { ticketId: t });
-    await line("2026-12-25T21:04:00Z", "check_ended", { ticketId: t, passed: null });
-    await line("2026-12-25T21:05:00Z", "check_queued", { ticketId: t });
-    await line("2026-12-25T21:05:01Z", "check_started", { ticketId: t });
-    // A merge whose running check simply carried on (finished with a result) is not counted.
+    await line("2026-12-25T21:03:05Z", "check_queued", { ticketId: t, jobId: "job-new" });
+    await line("2026-12-25T21:03:06Z", "check_started", { ticketId: t, jobId: "job-new" });
+    await line("2026-12-25T21:04:00Z", "check_ended", { ticketId: t, passed: null, jobId: "job-new" });
+    await line("2026-12-25T21:05:00Z", "check_queued", { ticketId: t, jobId: "job-new2" });
+    await line("2026-12-25T21:05:01Z", "check_started", { ticketId: t, jobId: "job-new2" });
+    // A merge whose running check carried on (same job, reused: true, then finished with a result) is not counted.
     const carried = await ticket("Carried on");
-    await line("2026-12-25T20:50:00Z", "check_started", { ticketId: carried });
-    await line("2026-12-25T21:10:00Z", "check_ended", { ticketId: carried, passed: true });
+    await line("2026-12-25T20:50:00Z", "check_started", { ticketId: carried, jobId: "job-carry" });
+    await line("2026-12-25T21:00:30Z", "check_queued", { ticketId: carried, jobId: "job-carry", reused: true });
+    await line("2026-12-25T21:00:31Z", "check_started", { ticketId: carried, jobId: "job-carry" });
+    await line("2026-12-25T21:10:00Z", "check_ended", { ticketId: carried, passed: true, jobId: "job-carry" });
     const days = await svc().sourceDays(companyId, "2026-12-25", "2026-12-25");
     expect(days[0]).toMatchObject({ serverUpdates: 1, restartedMerges: 1 });
+  });
+
+  it("does not count a re-run that ended with no verdict before a later switch", async () => {
+    const t = await ticket("Ended rerun, later retry");
+    await line("2026-12-25T08:00:00Z", "check_started", { ticketId: t, jobId: "job-1" });
+    await line("2026-12-25T08:30:00Z", "check_ended", { ticketId: t, passed: false, jobId: "job-1" });
+    // `rerun` is written after the re-run ended; passed null means it ended without a verdict.
+    await line("2026-12-25T09:00:00Z", "rerun", { ticketId: t, passed: null });
+    await line("2026-12-25T20:59:56Z", "takeover");
+    // An ordinary retry much later, with a different job.
+    await line("2026-12-25T22:00:00Z", "check_queued", { ticketId: t, jobId: "job-2" });
+    await line("2026-12-25T22:00:01Z", "check_started", { ticketId: t, jobId: "job-2" });
+    const days = await svc().sourceDays(companyId, "2026-12-25", "2026-12-25");
+    expect(days[0]).toMatchObject({ serverUpdates: 1, restartedMerges: 0 });
+  });
+
+  it("does not count a carried-on check when a null rerun is written after the takeover", async () => {
+    const t = await ticket("Carried on with rerun row");
+    await line("2026-12-25T20:50:00Z", "check_started", { ticketId: t, jobId: "job-carry" });
+    await line("2026-12-25T20:59:56Z", "takeover");
+    await line("2026-12-25T21:00:30Z", "check_queued", { ticketId: t, jobId: "job-carry", reused: true });
+    await line("2026-12-25T21:00:31Z", "rerun", { ticketId: t, passed: null });
+    await line("2026-12-25T21:00:32Z", "check_started", { ticketId: t, jobId: "job-carry" });
+    await line("2026-12-25T21:10:00Z", "check_ended", { ticketId: t, passed: true, jobId: "job-carry" });
+    const days = await svc().sourceDays(companyId, "2026-12-25", "2026-12-25");
+    expect(days[0]).toMatchObject({ serverUpdates: 1, restartedMerges: 0 });
   });
 
   it("recounts days stored under the old rule instead of comparing them with new days", async () => {
