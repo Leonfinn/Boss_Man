@@ -10,6 +10,7 @@ describe("Thinking trace kinds (BOS-1368)", () => {
     expect(traceKindOf("think", "plan")).toBe("reasoning");
     // MCP tools carry no protocol kind: their name decides.
     expect(traceKindOf(null, "mcp__bossman__tickets")).toBe("look");
+    expect(traceKindOf(null, "mcp__bossman__figures_reading")).toBe("look");
     expect(traceKindOf(null, "mcp__bossman__create_ticket")).toBe("action");
     expect(traceKindOf(null, "mcp__bossman__notify_owner")).toBe("action");
     expect(traceKindOf(undefined, "mcp__other__thing")).toBe("other");

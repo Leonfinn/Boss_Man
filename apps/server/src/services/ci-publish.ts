@@ -86,7 +86,7 @@ export const timedOutJobs = (jobs: CiRun[]) =>
  */
 export type CiStop = {
   stopped: boolean;
-  /** BOS-4325: "Wait for GitHub CI before merging" was turned off while waiting (no cancel/delete calls to GitHub). */
+  /** BOS-4325: the project's GitHub CI setting was changed away from "Every merge" while waiting (no cancel/delete calls to GitHub). */
   disabled?: boolean;
   undecided?: boolean;
   why?: string;

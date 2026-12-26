@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { commandRisks, isUncheckedInlineRisk, matchesDestructive } from "../src/destructive.js";
+import { charactersReread, commandRisks, isUncheckedInlineRisk, matchesDestructive, MAX_REREAD_CHARS } from "../src/destructive.js";
 import { ENV_PRINT_HINT, ENV_PRINT_RULE } from "../src/env-print.js";
 import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
 
@@ -1964,6 +1964,197 @@ describe("inline code hidden execution, secret reads and outside writes go to th
   });
 });
 
+describe("tsx and ts-node inline code is judged like node while script files stay allowed (BOS-4568)", () => {
+  // Criterion 1 & 2: deletes outside checkout and process.env reads via tsx, ts-node,
+  // other ts-node bin names, eval/print/preload flags, stdin, and wrappers (npx, pnpm exec, node_modules/.bin).
+  it.each([
+    // Direct tsx -e and ts-node -e: delete outside checkout & process.env read
+    `tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `ts-node -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `ts-node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    // Through npx, pnpm exec, pnpm dlx, direct pnpm bin, pnpx, and node_modules/.bin
+    `npx tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npx -y tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npx ts-node -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx ts-node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm exec tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm exec tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --filter server exec tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm -C apps/server tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpx tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `node_modules/.bin/tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `node_modules/.bin/tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `./node_modules/.bin/tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `node_modules/.bin/ts-node -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `node_modules/.bin/ts-node -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    // Flags (-p, --eval, --print, -p -e, --print -e, -r/--import) and other ts-node bin names
+    `tsx -p 'process.env'`,
+    `tsx --eval 'require("fs").rmSync("/etc/x")'`,
+    `tsx --eval='console.log(process.env)'`,
+    `tsx --print 'process.env'`,
+    `ts-node -p 'process.env'`,
+    `ts-node -p -e 'process.env'`,
+    `ts-node -p -e "$CODE"`,
+    `ts-node -p -T -e "$CODE"`,
+    `ts-node --print -e "$CODE"`,
+    "ts-node -p -e 'zx.$`id`'",
+    "ts-node --print -e 'zx.$`id`'",
+    `ts-node --eval 'require("fs").rmSync("/etc/x")'`,
+    `ts-node --print 'process.env'`,
+    `ts-node-esm -e 'require("fs").rmSync("/etc/x")'`,
+    `ts-node-esm -e 'console.log(process.env)'`,
+    `ts-node-script -e 'require("fs").rmSync("/etc/x")'`,
+    `ts-node-cwd -e 'console.log(process.env)'`,
+    `ts-node-transpile-only -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx -r 'data:text/javascript,eval(1)' app.ts`,
+    `ts-node -r 'data:text/javascript,eval(1)' app.ts`,
+    `tsx --import 'data:text/javascript,console.log(\`x\`)' app.ts`,
+    `tsx --import='data:text/javascript,require("fs").rmSync("/etc/x")' app.ts`,
+    `tsx watch -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx --no-cache watch -e 'console.log(process.env)'`,
+    `tsx watch --import 'data:text/javascript,console.log(process.env)' app.ts`,
+    `tsx --tsconfig tsconfig.json -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx --tsconfig tsconfig.json -e 'console.log(process.env)'`,
+    `tsx --tsconfig -e 'console.log(process.env)'`,
+    `tsx -r -e 'console.log(process.env)'`,
+    `ts-node -r tsconfig-paths/register -e 'require("fs").rmSync("/etc/x")'`,
+    `ts-node -P tsconfig.json -e 'console.log(process.env)'`,
+    `ts-node -TP tsconfig.json -e 'console.log(process.env)'`,
+    `tsx --unknown-flag foo -e 'require("fs").rmSync("/etc/x")'`,
+    `tsx -- -e 'console.log(process.env)'`,
+    // Stdin / pipe / unknown option (including after flags/watch and alongside preload)
+    `echo 'require("fs").rmSync("/etc/x")' | tsx`,
+    `echo 'require("fs").rmSync("/etc/x")' | tsx -r tsconfig-paths/register`,
+    `ts-node <<< 'console.log(process.env)'`,
+    `tsx -r tsconfig-paths/register <<< 'console.log(process.env)'`,
+    `x=-e; tsx $x 'require("fs").rmSync("/etc/x")'`,
+    `x=-e; tsx watch $x 'require("fs").rmSync("/etc/x")'`,
+    `x=-e; tsx --tsconfig tsconfig.json $x 'require("fs").rmSync("/etc/x")'`,
+  ])("routes %j to the owner", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 3: every node inline check in destructive.ts also applies to tsx, ts-node and ts-node-esm.
+  const nodeOwnerSuffixes = [
+    `-e 'require("fs").rmSync("/etc/passwd")'`,
+    `-e 'fs.unlinkSync("/etc/hosts")'`,
+    `-e 'const c = "git push origin main"'`,
+    `-e 'const c = "git branch -D main"'`,
+    `-e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `-e 'fs.readFileSync("/run/secrets/db")'`,
+    `-e 'const {env}=process; console.log(env.GH)'`,
+    `-e 'const p=process; console.log(p.env)'`,
+    `-e 'console.log(Reflect.get(process, "en"+"v"))'`,
+    `-e 'console.log({...process}.env)'`,
+    `-e 'console.log(this.process.env)'`,
+    `-e 'const g=globalThis; console.log(g.process)'`,
+    `-e 'console.log(globalThis["pro"+"cess"])'`,
+    `-e 'console.log(\\u0070rocess.env)'`,
+    `-e "$CODE"`,
+    `--eval="$CODE"`,
+    `-e 'require("child" + "_process")'`,
+    `-e 'require(mod)'`,
+    `-e 'import(\`child_\${"process"}\`)'`,
+    `-e 'require("fs")["r"+"m"+"Sync"]("/etc/x")'`,
+    `-e 'require("vm").runInNewContext("1")'`,
+    `-e 'require("module")._load("child_"+"process")'`,
+    `-e 'new (Object.getPrototypeOf(async()=>{}).constructor)("console.log(1)")()'`,
+    `-e 'require("fs").writeFileSync("/etc/x", "y")'`,
+    `-e 'require("fs").renameSync("/home/node/other", "/tmp/x")'`,
+    // BOS-4567's linear scan: a call name before a newline whose `(` follows it, inside an unclosed outer call.
+    `-e 'fs.writeFileSync(a ?? fs.writeFileSync\n("/etc/passwd","x"))'`,
+    `-e 'f(rename(rename\n("/etc/a","/etc/b")))'`,
+    `-e 'mkdirSync(mkdirSync\n("/etc/b"))'`,
+    // BOS-4525's checks: a name built from pieces through any object, and a write to a path that is not one plain literal.
+    `-e 'const f=require("fs"); f["r"+"mSync"](path)'`,
+    `-e 'const o={ab:1}; console.log(o["a"+"b"])'`,
+    `-e 'new Map([["a","b"]]).get("a"+"b")'`,
+    `-e 'require("fs").writeFileSync("/et"+"c/x", "y")'`,
+    `-e 'const p="/tmp/x"; require("fs").writeFileSync(p, "y")'`,
+    `-e 'require("fs").renameSync("/tmp/a", "/et"+"c/b")'`,
+    `-e 'const r=/"/; require("fs").writeFileSync("/et"+"c/x","y")'`,
+    `-e 'zx.$\`rm -rf /\`'`,
+    `-e 'console.log(\`unclosed)'`,
+    `-e 'eval(atob("YQ=="))'`,
+    `--import 'data:text/javascript,console.log(\`x\`)' app.ts`,
+  ];
+
+  it.each(
+    ["tsx", "ts-node", "ts-node-esm"].flatMap((bin) => nodeOwnerSuffixes.map((suffix) => `${bin} ${suffix}`)),
+  )("applies every node owner check to %j", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Benign template-literal inline code matches node's CEO-first unchecked-inline routing.
+  it.each([
+    "tsx -e 'console.log(`ok`)'",
+    "tsx -p '`ok`'",
+    "ts-node -e 'console.log(`ok`)'",
+    "ts-node -p -e 'console.log(`ok`)'",
+    "ts-node-esm -e 'console.log(`ok`)'",
+  ])("routes benign template-literal inline %j to CEO-first like node", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(true);
+    expect(evaluatePermission(exec(c), []), c).toEqual({ outcome: "ceo", rule: INLINE_CODE_RULE, position: 3 });
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 4: safe one-liners and running script files keep the same allow outcome with no new card.
+  it.each([
+    "tsx -e 'console.log(1)'",
+    "ts-node -e 'console.log(1)'",
+    `tsx -e 'require("fs").writeFileSync("notes.txt", "y")'`,
+    `ts-node -e 'require("fs").writeFileSync("/tmp/out", String(1).replace(/"/g, ""))'`,
+    "tsx -e 'console.log(process.version)'",
+    "ts-node -e 'console.log(process.platform, process.argv.length)'",
+    "tsx src/main.ts",
+    "tsx watch src/main.ts",
+    "tsx --tsconfig tsconfig.json src/main.ts",
+    "node_modules/.bin/tsx script.mts",
+    "node_modules/.bin/tsx src/main.ts",
+    "ts-node script.ts",
+    "ts-node -T -P tsconfig.json script.ts",
+    "ts-node-esm script.mts",
+    "npx tsx src/main.ts",
+    "pnpm exec tsx src/main.ts",
+    "pnpm tsx src/main.ts",
+    "tsx $BOSSMAN_SCRATCH/probe.ts",
+    "tsx --version",
+    "ts-node -r dotenv/config src/index.ts",
+    // Script arguments and preload flags beside script files (Freddy B1 / Criterion 4).
+    `tsx src/cli.ts -p "$PORT"`,
+    `tsx scripts/seed.ts -e "$NODE_ENV"`,
+    `npx tsx scripts/compile.ts -e prod`,
+    `tsx src/tools/exec-report.ts -p weekly`,
+    `ts-node -r tsconfig-paths/register src/scripts/remove-orphans.ts`,
+    `tsx --import ./src/instrument.ts src/workers/spawner.ts`,
+    `tsx --env-file=.env -r tsconfig-paths/register src/main.ts`,
+    `tsx watch src/cli.ts -p "$PORT"`,
+    `tsx --tsconfig tsconfig.json src/cli.ts -p "$PORT"`,
+    `ts-node -T -P tsconfig.json src/scripts/remove-orphans.ts -e prod`,
+    `pnpm --reporter silent tsx src/cli.ts -p "$PORT"`,
+    `yarn workspace server tsx src/cli.ts -p "$PORT"`,
+    `yarn run tsx src/main.ts`,
+    `pnpm run tsx src/main.ts`,
+  ])("allows %j with no new card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
 describe("sed scripts that run a program, however they are spelled (BOS-4601)", () => {
   // GNU sed 4.9 hands every script down to "Handed over in other ways" to a shell.
   it.each([
@@ -2141,6 +2332,83 @@ describe("sed scripts that run a program, however they are spelled (BOS-4601)", 
   });
 });
 
+describe("tsx and ts-node reached through a package runner, pinned or not (BOS-4568)", () => {
+  // Criterion 5: version-pinned runners, pnpm/yarn run, yarn workspace, and pnpm --reporter silent (each fails on 396309f0).
+  it.each([
+    `npx tsx@latest -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx tsx@latest -e 'console.log(process.env.HOME)'`,
+    `npx -y tsx@4 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx -y tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx tsx@4 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm dlx tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx tsx@4.19.0 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm dlx tsx@4.19.0 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx --package tsx@4 tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bunx ts-node@10 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `bunx ts-node@10 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npm exec tsx@4 -- -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npm exec tsx@4 -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn dlx tsx@4 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn dlx tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm run tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm run tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm run tsx -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn run tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn run tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn run tsx -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn workspace x tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn workspace x tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn workspace server tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `yarn workspace server tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn workspace x run tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --reporter silent tsx -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `pnpm --reporter silent tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --reporter=silent tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm --loglevel error tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+  ])("routes version-pinned and pnpm/yarn runner form %j to the owner (Criterion 5)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  // Criterion 6: version pin stripped once when unwrapping any package runner (works for any program, harmless pinned commands stay allowed).
+  it.each([
+    `npx node@22 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `npx node@22 -e 'require("fs").rmSync("/etc/x", { recursive: true })'`,
+    `npx rimraf@5 /etc/x`,
+    `pnpm dlx node@22 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpm dlx rimraf@5 /etc/x`,
+    `yarn dlx rimraf@5 /etc/x`,
+    `bunx node@22 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bunx rimraf@5 /etc/x`,
+    `npm exec rimraf@5 -- /etc/x`,
+    `pnpx rimraf@5 /etc/x`,
+    `npx @scope/rimraf@5 /etc/x`,
+  ])("strips package version pin and routes %j to the owner (Criterion 6)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    `npx prettier@3 --check .`,
+    `npx typescript@5 --version`,
+    `pnpm dlx prettier@3 --check .`,
+    `bunx prettier@3 --check .`,
+    `npx tsx@latest src/main.ts`,
+    `npx tsx@4 src/cli.ts -p "$PORT"`,
+    `npx @biomejs/biome@1.9.0 check .`,
+    `npx @scope/tool --help`,
+  ])("strips package version pin and still allows harmless %j (Criterion 6)", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
 describe("inline computed names, Python vars()/__dict__ and non-literal write targets go to the owner (BOS-4525)", () => {
   it.each([
     // Kind A: computed name reached through a local alias or any other object.
@@ -2295,6 +2563,246 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
   });
 });
 
+describe("tsx and ts-node flag spellings and package-runner forms (BOS-4568)", () => {
+  // Round 3 B1: tsx's flag reader (type-flag) takes a value after `:` or `.` and the aliases written long (`--e`), and
+  // runs the code (Freddy, tsx 4.23.15). Each row is allow with no risk on 1c9c5dd7d.
+  it.each([
+    `tsx --eval:'require("fs").rmSync("/etc/x",{recursive:true})'`,
+    `tsx --eval.'require("fs").rmSync("/etc/x",{recursive:true})'`,
+    `tsx --e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `tsx --e='console.log(process.env.GITHUB_TOKEN)'`,
+    `tsx --p 'process.env'`,
+    `tsx --print:'process.env'`,
+    `tsx -e:'console.log(process.env.GITHUB_TOKEN)'`,
+    `tsx -e.'require("fs").rmSync("/etc/x")'`,
+    `npx tsx --eval:'const t=process.env.GITHUB_TOKEN; console.log(t)'`,
+    `tsx --eval:'const x=1; require("fs").rmSync("/etc/x")'`,
+    `tsx --tsconfig tsconfig.json --e 'console.log(process.env)'`,
+    `tsx --unknown-flag foo --e 'require("fs").rmSync("/etc/x")'`,
+    `tsx --unknown-flag foo --eval:'require("fs").rmSync("/etc/x")'`,
+    `tsx --unknown-flag foo -e:'console.log(process.env)'`,
+    `tsx --import:'data:text/javascript,console.log(process.env)' app.ts`,
+    `tsx --e "$CODE"`,
+  ])("routes tsx's other eval spelling %j to the owner (round 3 B1)", (c) => {
+    const risks = commandRisks(c);
+    expect(risks.length, c).toBeGreaterThan(0);
+    expect(risks.every(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Round 3 B2a/b: ts-node's camelCase flags, tsx watch --exclude and plain node switches before a script file.
+  // Each row raises a card on 1c9c5dd7d and is allow on main (2af840f25).
+  it.each([
+    `ts-node --transpileOnly -r tsconfig-paths/register src/scripts/remove-orphans.ts`,
+    `ts-node --typeCheck src/scripts/remove-orphans.ts`,
+    `ts-node --cwdMode -r tsconfig-paths/register src/scripts/remove-orphans.ts`,
+    `ts-node --transpileOnly src/cli.ts -p "$PORT"`,
+    `ts-node --transpiler sucrase/ts-node-plugin src/cli.ts -p "$PORT"`,
+    `ts-node --compilerOptions '{"module":"commonjs"}' src/cli.ts -p "$PORT"`,
+    `ts-node -s src/cli.ts -p "$PORT"`,
+    `ts-node --skipProject --preferTsExts src/cli.ts -p "$PORT"`,
+    `tsx watch --exclude dist src/cli.ts -p "$PORT"`,
+    `tsx --trace-gc src/cli.ts -p "$PORT"`,
+    `tsx --no-warnings src/cli.ts -p "$PORT"`,
+    `tsx --noCache src/cli.ts -p "$PORT"`,
+  ])("allows script run %j with no new card (round 3 B2)", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // B2c is not taken: a word that starts with a variable can start with `-e:`, which tsx runs as code
+  // (`X="-e:require('fs').rmSync('/x')//"` makes `"$X/seed.ts"` one eval flag), so it asks like `node "$PWD/seed.js"`.
+  it.each([
+    `tsx "$PWD/scripts/seed.ts"`,
+    `tsx "$REPO/scripts/seed.ts"`,
+    `node "$PWD/scripts/seed.js"`,
+  ])("still asks for %j, whose first word may become an option", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).not.toBe("allow");
+  });
+
+  // Main cards these; 1c9c5dd7d lost the card because it took `node` as the program (Jane; pnpm reads --prefix as --dir).
+  it.each([
+    `pnpm --prefix node exec rm -rf /etc/x`,
+    `pnpm --prefix tsx exec rm -rf /etc/x`,
+    `pnpm --prefix=node exec rm -rf /etc/x`,
+  ])("keeps main's card on %j", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Round 4 (Jane, yarn 1.22.22): an option that takes the next word hides `exec` when that word is `node` or `tsx`.
+  // Main refuses or cards each of these; f503d944f allowed them. `--some-new-flag` stands for any option not yet listed.
+  it.each([
+    `yarn --otp node exec env`,
+    `yarn --otp node exec printenv GITHUB_TOKEN`,
+    `yarn --otp tsx exec env`,
+    `yarn --otp run node exec env`,
+    `yarn --link-folder node exec env`,
+    `yarn --emoji node exec env`,
+    `yarn --scripts-prepend-node-path node exec env`,
+    `yarn --some-new-flag node exec env`,
+    `yarn --some-new-flag run tsx exec printenv GITHUB_TOKEN`,
+    `yarn workspace web --some-new-flag node exec env`,
+    `pnpm --some-new-flag node exec printenv GITHUB_TOKEN`,
+    `pnpm --some-new-flag tsx dlx env`,
+    // A chain is followed as far as main follows one, without using up the nesting limit for `bash -c`.
+    `${"yarn --some-new-flag node exec ".repeat(11)}env`,
+    `${"yarn --some-new-flag node exec ".repeat(11)}bash -c env`,
+  ])("refuses %j, which prints the environment", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("deny");
+  });
+
+  it("asks about a chain of package runners too long to follow", () => {
+    expect(evaluatePermission(exec(`${"yarn --some-new-flag node exec ".repeat(40)}true`), []).outcome).toBe("owner");
+  });
+
+  // Round 5 (Jane): an option listed as taking a value is a plain switch in that runner, so the word after it is the program.
+  // Main refuses or cards each of these; 580cf7f6d allowed them.
+  it.each([
+    `pnpm dlx -p env`,
+    `pnpm dlx --package env`,
+    `pnpm --silent dlx -p printenv GITHUB_TOKEN`,
+    `yarn dlx -p env`,
+    `bunx --cache env`,
+    `bunx -w env`,
+    `bunx --workspace env`,
+    `bunx --prefix env`,
+    `bunx --registry env`,
+    `bunx --loglevel env`,
+    `bun x --cache env`,
+    `bun x --registry env`,
+    `npx --cache env`,
+    `npx --prefix env`,
+    `npm exec --loglevel env`,
+    // The word after -c is read as a script, as on main.
+    `npx -c 'printenv GITHUB_TOKEN'`,
+    `bun x -c 'printenv GITHUB_TOKEN'`,
+    // The other reading, where -p does take the next word (580cf7f6d refused this one too).
+    `bunx -p x env`,
+  ])("refuses %j, whose switch comes right before a program that prints the environment", (c) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("deny");
+  });
+
+  it.each([
+    `pnpm dlx -p rimraf /etc/x`,
+    `pnpm dlx -p rimraf@5 /etc/x`,
+    `pnpm dlx --allow-build rimraf /etc/x`,
+    `pnpm dlx -p node -e 'console.log(process.env)'`,
+    `pnpm dlx -p tsx@4 -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `pnpx -p rimraf /etc/x`,
+    `bunx --registry rimraf /etc/x`,
+    `bunx --cache tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bun x --cache rm -rf /etc/x`,
+    `npx --cache rm -rf /etc/x`,
+    // The other reading, where the option does take the next word, still counts.
+    `pnpm dlx --package tsx@4 tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `yarn dlx -p tsx tsx -e 'console.log(process.env.GITHUB_TOKEN)'`,
+    `bunx -p x rimraf /etc/x`,
+    `npx --cache /tmp/c rimraf /etc/x`,
+    // A -c after the program is the program's own option: the program is judged as well as the word after -c.
+    `npx tsx -e 'console.log(process.env.GITHUB_TOKEN)' -c true`,
+    `npx rimraf /etc/x -c true`,
+    // The extra reading keeps what the command itself was given: variables in front of it, and that a runner starts it.
+    `GIT_DIR=/etc/x npx --cache git gc`,
+    `npx --cache sed -i s/a/b/ src/a.ts`,
+  ])("sends %j to the owner", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  it.each([
+    `pnpm dlx -p prettier --check .`,
+    `pnpm dlx --package typescript tsc --noEmit`,
+    `bunx --bun prettier --check .`,
+    `bunx -p typescript tsc --noEmit`,
+    `npx --cache /tmp/npm-cache tsc --noEmit`,
+    `npx --registry https://registry.example.com prettier --check .`,
+    `npx --prefix apps/web tsx src/main.ts`,
+    `npx vitest run -c vitest.config.ts`,
+    `npx -c 'eslint .'`,
+  ])("gives no new card for %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // Round 5 (Freddy): a `--` after `dlx` belongs to the program. e73365de8 dropped it and allowed each of these but the last
+  // two. Main asks about all but three: the `-p git` one, the pnpx one (it doesn't know pnpx, which is `pnpm dlx`) and the last.
+  it.each([
+    `pnpm dlx git checkout -- src/a.ts`,
+    `yarn dlx git checkout -- src/a.ts`,
+    `pnpm dlx -p git git checkout -- src/a.ts`,
+    `pnpm dlx kubectl exec pod -i -- $X`,
+    `yarn dlx kubectl exec pod -i -- $X`,
+    `pnpx git checkout -- src/a.ts`,
+    `pnpm dlx rimraf -- /etc/x`,
+    // A `--` right after the program may be the runner's own, so that reading counts too.
+    `pnpm dlx tsx -- -e 'console.log(process.env.GITHUB_TOKEN)'`,
+  ])("keeps the -- of %j and asks", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // Round 5 (Freddy): with -c first there is no program, only a script. e73365de8 took the script's last path part for the
+  // program (`src/env` for env) and refused each of these; main allows them.
+  it.each([
+    `npx -c 'tsx src/cli.ts test/env'`,
+    `npx -c 'eslint@9 src/env'`,
+    `npx -c 'eslint src/env'`,
+    `npx -c 'vitest run test/env@2'`,
+    `npx -c 'vitest run test/env'`,
+    `npx --call 'eslint src/env'`,
+    `npx --call='eslint src/env' src/env`,
+    `npx -p eslint -c 'eslint src/env'`,
+    `npx --cache /tmp/npm-cache -c 'eslint src/env'`,
+    `npm exec -c 'tsc --noEmit -p config/env'`,
+    `bun x -c 'ls /usr/bin/env'`,
+    `npx -c 'echo see docs/set'`,
+  ])("reads only the script of %j, so it gets no card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it.each([
+    [`npx -c 'env'`, "deny"],
+    [`npx -c 'rimraf /etc/x'`, "owner"],
+    [`npx -p rimraf -c 'rimraf /etc/x'`, "owner"],
+    [`npm exec -c "$X"`, "owner"],
+    [`npx cat /proc/self/environ -c true`, "deny"],
+    // bunx has no -c, so only its program counts, as on main.
+    [`bunx -c env`, "deny"],
+    [`bunx eslint . -c "$CONFIG"`, "allow"],
+    // pnpx is `pnpm dlx`, whose -c only means "in a shell", so the word after it is a program unless it holds a whole command.
+    [`pnpx -c bash -c env`, "deny"],
+    [`pnpx -c node -e "$X"`, "owner"],
+    [`pnpx -c eslint src/env`, "allow"],
+    [`pnpx -c 'eslint src/env'`, "allow"],
+  ] as const)("still reads the script and the program: %j is %s", (c, outcome) => {
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe(outcome);
+  });
+
+  it.each([
+    `yarn --otp node exec rm -rf /etc/x`,
+    `yarn --otp node exec git push origin main`,
+    `yarn --some-new-flag node exec rm -rf /etc/x`,
+    `yarn --some-new-flag run node exec rm -rf /etc/x`,
+    `pnpm --some-new-flag tsx exec rm -rf /etc/x`,
+  ])("keeps main's reason on %j", (c) => {
+    expect(commandRisks(c).length, c).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  // The extra reading only adds what follows a later `exec`/`dlx`: script runs with no such word stay allowed.
+  it.each([
+    `pnpm tsx src/cli.ts -p "$PORT"`,
+    `pnpm --silent tsx src/cli.ts -p "$PORT"`,
+    `yarn --otp 123456 node scripts/build.mjs`,
+    `yarn --some-new-flag node scripts/build.mjs`,
+  ])("still allows %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
 describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
   // No wall-clock ratio assertions (which flake on busy runners): if any quadratic regex or scan
   // returns, these 100,000-character commands blow past vitest's timeout.
@@ -2315,6 +2823,30 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["glob [ repeated", "echo " + "[".repeat(100_000), "allow", 0],
     ["env prefix repeated", "a=1 ".repeat(25_000) + "echo hi", "allow", 0],
     ["node { env repeated", `node -e '{${" env".repeat(25_000)}'`, "allow", 0],
+    // The same scans under tsx and ts-node, and the option readers added for them and for pnpm/yarn (BOS-4568).
+    ["tsx rename(", `tsx -e '${"rename(".repeat(14_300)}'`, "owner", 1],
+    ["tsx // rename(", `tsx -e '// ${"rename(".repeat(14_300)}'`, "allow", 0],
+    ["ts-node mkdir(", `ts-node -e '${"mkdir(".repeat(16_700)}'`, "owner", 1],
+    ["ts-node // mkdir(", `ts-node -e '// ${"mkdir(".repeat(16_700)}'`, "allow", 0],
+    ["tsx { env repeated", `tsx -e '{${" env".repeat(25_000)}'`, "allow", 0],
+    ["tsx switches repeated", "tsx " + "--no-warnings ".repeat(7_200) + "src/main.ts", "allow", 0],
+    ["ts-node -p repeated", "ts-node " + "-p ".repeat(33_400) + "-e 1", "allow", 0],
+    ["pnpm options repeated", "pnpm " + "--silent ".repeat(11_200) + "tsx src/main.ts", "allow", 0],
+    ["yarn --x node exec repeated", "yarn --x node exec ".repeat(5_300) + "true", "owner", 2],
+    // Two readings at every link, so the number of ways to read it doubles: the cap on readings holds. A reading made
+    // before the cap reports its own chain as too long, hence the count.
+    ["npx --cache npx repeated", "npx --cache npx ".repeat(6_300) + "true", "owner", 3],
+    ["npx --cache npx npx repeated", "npx --cache npx npx ".repeat(5_000) + "true", "owner", 2],
+    // With -c first only the script is read (the word `npx`), as on main.
+    ["npx -c npx repeated", "npx -c npx ".repeat(9_000) + "true", "allow", 0],
+    // One long quoted word at the end of a chain: every reading of the chain ends in it (Freddy, round 5).
+    ["npx chain, python3 open(", `${"npx --cache npx ".repeat(11)}python3 -c '${"open(".repeat(20_000)}'`, "owner", 1],
+    ["npx chain, node rename(", `${"npx --cache npx ".repeat(11)}node -e '${"rename(".repeat(14_300)}'`, "owner", 3],
+    // The -c script of python3 was read again from every npx in front of it (over 10 s, on main too). Both rows give two
+    // reasons: the chain is too long, and python3's unclosed open( may write anywhere (BOS-4525).
+    ["docker exec, npx chain, python3 open(", `docker exec c ${"npx --cache npx ".repeat(60)}python3 -c '${"open(".repeat(20_000)}'`, "owner", 2],
+    ["pnpm dlx chain, python3 open(", `${"pnpm dlx -p pnpm dlx ".repeat(6)}python3 -c '${"open(".repeat(20_000)}'`, "owner", 2],
+    ["docker exec, runners repeated", "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600) + "true", "owner", 1],
     // Not a script sed accepts (`s/s/s/` followed by an unknown flag), so it can't be read as plain editing (BOS-4601).
     ["sed s/ repeated", `sed '${"s/".repeat(50_000)}'`, "owner", 1],
     ["sed newlines repeated", `sed '${"\n".repeat(100_000)}'`, "allow", 0],
@@ -2332,6 +2864,63 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(commandRisks(cmd).length).toBe(expectedRisks);
     expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
     expect(["allow", "deny"]).toContain(recommendedVerdict(exec(cmd)));
+  });
+
+  // A container's program, or what find hands to xargs, is first read only to see whether it prints the environment
+  // (BOS-4614). That trial must not count as having read it: the -c script and the "too deeply" limit were lost (BOS-4568).
+  it.each([
+    "find /proc/self -name environ | xargs npx -c 'rm -rf /srv/data'",
+  ])("asks the owner for a delete in a -c script that xargs runs: %s", (cmd) => {
+    expect(commandRisks(cmd).some((r) => r.why.includes("rm"))).toBe(true);
+    expect(evaluatePermission(exec(cmd), []).outcome).not.toBe("allow");
+  });
+
+  it.each([
+    "docker exec c npx -c 'rm -rf /srv/data'",
+    "docker run img npm exec -c 'rm -rf /srv/data'",
+    "docker compose exec web npx -c 'rm -rf /srv/data'",
+    "kubectl exec p -- npx -c 'rm -rf /srv/data'",
+    "lxc exec c -- npx -c 'rm -rf /srv/data'",
+    "lxc-attach -n c -- npx -c 'rm -rf /srv/data'",
+  ])("asks the owner for a delete in a -c script inside a container: %s", (cmd) => {
+    expect(commandRisks(cmd).length).toBeGreaterThan(0);
+    expect(evaluatePermission(exec(cmd), []).outcome).toBe("owner");
+  });
+
+
+  // Freddy's round 5 command: about 2,000 readings of the last word before each reading was judged once and the limit
+  // counted characters (536 s at 100,000 characters). The judge asks at both sizes.
+  it.each([2_000, 100_000])("reads a %i-character word behind 11 package runners again no more than the limit allows (BOS-4568)", (chars) => {
+    const c = `${"npx --cache npx ".repeat(11)}python3 -c '${"open(".repeat(chars / 5)}'`;
+    expect(MAX_REREAD_CHARS).toBe(200_000);
+    expect(charactersReread(c)).toBeGreaterThan(chars);
+    expect(charactersReread(c)).toBeLessThanOrEqual(MAX_REREAD_CHARS);
+    // 11 links have 21 places to start reading from, so far fewer readings than the limit allows for a short command.
+    expect(charactersReread(c)).toBeLessThanOrEqual(40 * c.length);
+    expect(evaluatePermission(exec(c), []).outcome).toBe("owner");
+  });
+
+  it("asks when one word is too long to read again (BOS-4568)", () => {
+    const c = `npx --cache x eslint '${"a".repeat(MAX_REREAD_CHARS)}'`;
+    expect(charactersReread(c)).toBe(0);
+    expect(commandRisks(c).map((r) => r.why)).toEqual(["commands nested too deeply to read"]);
+    expect(evaluatePermission(exec(c), []).outcome).toBe("owner");
+  });
+
+  it("reads no more than the limit when each program is a script that starts another (BOS-4568)", () => {
+    let script = `python3 -c "${"open(".repeat(10_000)}"`;
+    for (let i = 0; i < 4; i++) script = "npx bash -c '" + script.replaceAll("'", "'\\''") + "'";
+    expect(charactersReread(script)).toBeLessThanOrEqual(MAX_REREAD_CHARS);
+    expect(evaluatePermission(exec(script), []).outcome).toBe("owner");
+  });
+
+  it("still refuses what the first reading refuses once the limit on re-read characters is used up (BOS-4568)", () => {
+    const filler = "npx --cache npx ".repeat(6_300) + "true; ";
+    for (const c of ["bunx --cache env", "npx -p x env", "bun x --cache env"]) {
+      expect(evaluatePermission(exec(filler + c), []).outcome, c).toBe("deny");
+    }
+    // One long command is read every way without meeting the limit, so it gets no card.
+    expect(evaluatePermission(exec("npx --cache x eslint " + "a.ts ".repeat(20_000)), []).outcome).toBe("allow");
   });
 
   it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {

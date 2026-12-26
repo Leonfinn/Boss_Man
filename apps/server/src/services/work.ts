@@ -20,6 +20,7 @@ import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
 import { liveRuns } from "./runs.js";
+import { unchosenGithubCi } from "./github-ci-setting.js";
 import { REVIEW_REASON, reviewWaits } from "./review-kinds.js";
 import { factsOf, ticketLaneFacts } from "./ticket-lane.js";
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
@@ -28,6 +29,7 @@ import { reviewTicketWriteRefusal } from "./skill-proposals.js";
 import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
+import { activeDeferredFor } from "./ci-preflight.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
 import { closeWaits, describeWait, type ResolvedWait } from "./event-waits.js";
@@ -211,7 +213,7 @@ export function editConflicts(t: typeof tickets.$inferSelect, patch: TicketPatch
 
 export type WorkHooks = {
   onAssigned?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
-  onDone?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
+  onDone?: (ticket: typeof tickets.$inferSelect, opts?: { deferDependents?: boolean }) => Promise<unknown>;
   /** A move into review that asks for a round (the owner's): request the reviews and wake the reviewers. */
   onReview?: (ticket: typeof tickets.$inferSelect) => Promise<unknown>;
   /** A task of this feature started, finished, reopened, moved or was added: its status may need to follow. */
@@ -309,8 +311,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const columns = withWatchingColumn(given);
       const problems = columnProblems(columns);
       if (problems.length) throw new WorkError(422, problems.join(" "));
+      const githubCi = await unchosenGithubCi(db, companyId);
       const created = await db.transaction(async (tx) => {
-        const [p] = await tx.insert(projects).values({ companyId, name }).returning();
+        const [p] = await tx.insert(projects).values({ companyId, name, githubCi }).returning();
         await tx.insert(workflowColumns).values(columns.map((c, i) => ({ projectId: p!.id, name: c.name.trim(), systemState: c.systemState, wipLimit: c.wipLimit ?? null, position: i })));
         return p!;
       });
@@ -380,6 +383,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const inReviewAny = [...inReview, ...offBoardReview];
       // BOS-1906: a ticket "Being checked" has no review open on purpose; it is not the owner's until its check has passed.
       const beingChecked = new Set([...rows.filter((r) => r.t.systemState === "review" && r.t.checkHoldAt).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.checkHoldAt)]);
+      // BOS-4231: a held ticket whose quick check passed and whose GitHub CI is deferred (a refused push or an open fix).
+      const deferredCi = await activeDeferredFor(db, [...beingChecked]);
       // BOS-1910: the watchdog's open flag per ticket is the "Looks stuck" verdict (the same flag that goes to the Scrum Master).
       const flagIds = rows.filter((r) => r.t.systemState !== "done" && r.t.systemState !== "backlog").map((r) => r.t.id);
       const stuckFlags = new Map<string, StuckFlag>();
@@ -568,7 +573,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // label and the lane its own card sits in cannot disagree with the Dashboard or the ticket page.
       const laneSignals = (t: typeof tickets.$inferSelect) => factsOf(laneFacts, t.id);
       const cards = rows.map(({ t, milestoneTarget }) => {
-        const { waitingDecisionId, askedId, waitingOnOwner, reviewStage, heldBeforeReview, ownerQuestion, recheckingBy, noReviewer, approvedBy } = laneSignals(t);
+        const { waitingDecisionId, askedId, waitingOnOwner, reviewStage, heldBeforeReview, ownerQuestion, noReviewer, approvedBy } = laneSignals(t);
         return {
         ...boardCardFields(t),
         // The description only for the search box, which asks for it while it has words (BOS-2497).
@@ -577,14 +582,13 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         waitingOnOwner,
         reviewStage,
         checkLine: reviewStage === "checking" ? (checkLines.get(t.id) ?? "waiting for its check") : null,
+        checkDeferred: reviewStage === "checking" ? (deferredCi.get(t.id) ?? null) : null,
         heldBeforeReview: reviewStage === "held_before_review" ? heldBeforeReview : null,
         hold: holds.get(t.id) ?? null,
         mergeNote: reviewStage === "merging" ? mergeNote(t) : null,
         ownerQuestion,
         // The card itself, so "Answer in Decisions" opens that exact card (BOS-1159).
         ownerQuestionId: askedId,
-        // The agent re-checking a card this ticket waits on (BOS-1193): the board says so instead of asking the owner to answer it.
-        recheckingBy,
         noReviewer,
         // BOS-4017: its project has no code repo, so there is nothing to merge; the card says "approve", not "merge".
         ...(!p.repoUrl ? { noRepo: true } : {}),
@@ -868,7 +872,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       return true;
     },
 
-    async updateTicket(ticketId: string, patch: TicketPatch) {
+    async updateTicket(ticketId: string, patch: TicketPatch, doneOpts?: { deferDependents?: boolean }) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) throw new WorkError(404, "No such ticket.");
       const expected = patch.expectedVersion;
@@ -985,7 +989,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         columnId: patch.columnId,
         projectId: dest?.id,
         fields: { ...fields, ...(patch.stateNote ? { stateNoteAt: at, stateNoteStaleAt: null } : {}) },
-        hooks,
+        hooks: doneOpts ? { ...hooks, onDone: (u) => hooks.onDone?.(u, doneOpts) } : hooks,
         now: at,
       });
       // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.

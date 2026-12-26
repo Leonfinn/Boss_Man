@@ -140,8 +140,8 @@ export type Project = {
   landing: "merge" | "pull_request";
   gitHost: "github" | "gitea" | null;
   gitApiBase: string | null;
-  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge", "before_release" or "off". */
-  githubCi?: "every_merge" | "before_release" | "off";
+  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge", "review_only", "before_release" or "off". */
+  githubCi?: "every_merge" | "review_only" | "before_release" | "off";
   starred: boolean;
   ticketCostCapMicros: number | null;
   monthlyCapMicros: number | null;
@@ -236,14 +236,6 @@ export type Decision = {
   recommendedWhy?: string | null;
   tier: "ceo" | "owner";
   createdAt: string;
-  /** An owner action made this card possibly out of date; the raising agent is checking it (BOS-123). */
-  staleAt?: string | null;
-  staleReason?: string | null;
-  /** BOS-1193: set while the card is being re-checked but still shown (urgent, a live run, a merge card): who is checking it. */
-  /** BOS-1691: `hidden` when it is off the main list for the re-check (a line shows in its place); `backBy` is the latest it returns. */
-  rechecking?: { by: string; stage: "author" | "ceo"; backBy?: string; hidden?: boolean } | null;
-  /** BOS-1193: set when nobody re-checked the card in an hour; says plainly who failed to. */
-  notRechecked?: string | null;
   companyName: string;
   agentName: string | null;
   /** The agent a CEO-tier decision is put to instead of the CEO (review policy). */
@@ -384,6 +376,8 @@ export type Ticket = {
   heldBeforeReview?: string | null;
   /** BOS-1906: with reviewStage "checking", where its quick check stands ("running now", "no. 3 in line"). */
   checkLine?: string | null;
+  /** BOS-4231: with reviewStage "checking", its quick check has passed and GitHub's CI before review is held: on a merge-check fix, or because the git host refused the push or was unreachable. */
+  checkDeferred?: { why: "push" | "fix"; fixes: string[] } | null;
   /** BOS-2435: the git host's build result for a card in Review; null with no git host or no branch. */
   build?: { state: "passed" | "failed" | "running" | "none" | "unavailable"; failing: string[] } | null;
   /** A reviewer passed it but holds the merge (BOS-808). */
@@ -394,8 +388,6 @@ export type Ticket = {
   ownerQuestion?: string | null;
   /** The open card behind `ownerQuestion`, so the Board's button opens that exact card. */
   ownerQuestionId?: string | null;
-  /** The agent re-checking a card this ticket waits on (BOS-1193); the board says so instead of asking the owner to answer. */
-  recheckingBy?: string | null;
   approvedBy?: string | null;
 };
 /** A reviewer's "Passed, hold merge" (BOS-808): why, what it waits on, and the line the badge shows. */

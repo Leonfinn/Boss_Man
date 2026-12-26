@@ -5,8 +5,7 @@
 import type { ReviewStage } from "@boss-man/shared";
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, reviewRequests, ticketDependencies, tickets } from "../db/schema.js";
-import { hiddenWhileRechecked } from "./card-validity.js";
+import { companies, decisions, reviewRequests, ticketDependencies, tickets } from "../db/schema.js";
 import { heldBeforeReviewLine } from "./overlap-hold.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { heldTicketIds } from "./review-holds.js";
@@ -32,8 +31,6 @@ export type TicketLaneFacts = {
   approvedBy: string | null;
   /** The owner card's question when it waits on one. */
   ownerQuestion: string | null;
-  /** The agent re-checking a card the ticket waits on (BOS-1193), or null. */
-  recheckingBy: string | null;
   /** Its quick check is queued or running, so no reviewer is asked yet. */
   beingChecked: boolean;
   /** A reviewer's open hold (BOS-808). */
@@ -49,7 +46,6 @@ const EMPTY: TicketLaneFacts = {
   heldBeforeReview: null,
   approvedBy: null,
   ownerQuestion: null,
-  recheckingBy: null,
   beingChecked: false,
   hasOpenHold: false,
 };
@@ -81,20 +77,13 @@ export async function ticketLaneFacts(
   const decisionIds = [...new Set(decisionDeps.map((d) => d.blockerDecisionId!))];
   const openDecisions = decisionIds.length
     ? await db
-        .select({ id: decisions.id, question: decisions.question, tier: decisions.tier, staleAt: decisions.staleAt, recheckStage: decisions.recheckStage, context: decisions.context, raisedByAgentId: decisions.raisedByAgentId })
+        .select({ id: decisions.id, question: decisions.question, tier: decisions.tier, context: decisions.context })
         .from(decisions)
         .where(and(inArray(decisions.id, decisionIds), eq(decisions.status, "open")))
     : [];
   const signoffs = new Map(openDecisions.filter((d) => (d.context as { type?: string }).type === "risk_review").map((d) => [d.id, (d.context as { reviewer?: string }).reviewer ?? null] as const));
   const openOwnerCards = openDecisions.filter((d) => d.tier === "owner");
-  const hiddenCards = await hiddenWhileRechecked(db, openOwnerCards);
-  const rechecking = new Map<string, string>(); // not state: built and returned for this call only
-  if (hiddenCards.size) {
-    const idsRaised = openOwnerCards.filter((d) => hiddenCards.has(d.id) && d.raisedByAgentId).map((d) => d.raisedByAgentId!);
-    const names = new Map((idsRaised.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, idsRaised)) : []).map((a) => [a.id, a.name] as const));
-    for (const d of openOwnerCards) if (hiddenCards.has(d.id)) rechecking.set(d.id, (d.raisedByAgentId && names.get(d.raisedByAgentId)) || "the agent");
-  }
-  const questions = new Map(openOwnerCards.filter((d) => !signoffs.has(d.id) && !hiddenCards.has(d.id)).map((d) => [d.id, d.question] as const));
+  const questions = new Map(openOwnerCards.filter((d) => !signoffs.has(d.id)).map((d) => [d.id, d.question] as const));
 
   // Review rows: who can take it, who has passed it, what holds it.
   const requestRows = reviewIds.length
@@ -155,7 +144,6 @@ export async function ticketLaneFacts(
               : passed.has(id) || withPr.has(id) || !!opts.mergingIds?.has(id)
                 ? "merging"
                 : "awaiting_review";
-    const recheckId = deps.find((d) => d.blockerDecisionId && rechecking.has(d.blockerDecisionId))?.blockerDecisionId ?? null;
     out.set(id, {
       waitingOnOwner,
       reviewStage,
@@ -165,7 +153,6 @@ export async function ticketLaneFacts(
       heldBeforeReview: heldBeforeReview.get(id) ?? null,
       approvedBy: waitingDecisionId ? (signoffs.get(waitingDecisionId) ?? null) : (signoffWaiting.get(id) ?? null),
       ownerQuestion: askedId ? (questions.get(askedId) ?? "Waiting for your sign-off.") : null,
-      recheckingBy: recheckId ? (rechecking.get(recheckId) ?? null) : null,
       beingChecked: beingChecked.has(id),
       hasOpenHold,
     });

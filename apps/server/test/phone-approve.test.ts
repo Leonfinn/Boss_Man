@@ -199,7 +199,7 @@ describe("rule 1: a fail-closed allowlist, checked at mint and at redeem", () =>
     }
   });
 
-  it("stores ownerMustDo, so the rule can see it, and refuses advice, other tiers and out-of-date cards", async () => {
+  it("stores ownerMustDo, so the rule can see it, and refuses advice, other tiers and answered cards", async () => {
     const c = await setup();
     const d = await c.ask({ ownerMustDo: true, steps: ["Click it"] });
     expect(d.context).toMatchObject({ ownerMustDo: true, steps: ["Click it"] });
@@ -214,7 +214,6 @@ describe("rule 1: a fail-closed allowlist, checked at mint and at redeem", () =>
     expect(phoneApprovable({ ...base, context: { ...(base.context as object), type: "owner_todo" } }, false)).toBe(false);
     expect(phoneApprovable({ ...base, tier: "ceo" }, false)).toBe(false);
     expect(phoneApprovable({ ...base, forAgentId: c.worker.id }, false)).toBe(false);
-    expect(phoneApprovable({ ...base, staleAt: new Date() }, false)).toBe(false);
     expect(phoneApprovable({ ...base, status: "answered" }, false)).toBe(false);
     expect(phoneApprovable({ ...base, recommendedOption: "Maybe" }, false)).toBe(false);
     expect(phoneApprovable({ ...base, context: { ...(base.context as object), approveSummary: "two\nlines" } }, false)).toBe(false);
