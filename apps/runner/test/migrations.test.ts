@@ -1,11 +1,11 @@
 // BOS-219: two branches that both add 0075 can't both land, so a ticket checks its migration
 // numbers against the default branch and the other open branches. Read-only on the bare clone.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { parseNameStatus, numberOf } from "../src/migrations.js";
+import { checkMigrations, parseNameStatus, numberOf } from "../src/migrations.js";
 import { Workspaces } from "../src/workspace.js";
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
@@ -152,6 +152,69 @@ describe("checking a ticket's migration numbers (BOS-219)", () => {
     expect(noBranch).toMatchObject({ needed: null });
     const noRepo = await ws.migrations({ ...spec, projectId: "00000000-0000-4000-8000-000000000000" }, "main", []);
     expect(noRepo).toMatchObject({ needed: null });
+  });
+});
+
+describe("the ticket branch's fresh head vs an older pushed copy (BOS-4705)", () => {
+  const branch = "bossman/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+  function repoWithMain() {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-mig-tip-"));
+    git(dir, "init", "-q", "-b", "main");
+    writeMigration(dir, 1, "init", 1000);
+    writeMigration(dir, 2, "add_user", 2000);
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "init");
+    return dir;
+  }
+
+  /** A branch with 0003_mine as its first commit, then a second commit renumbering it to 0004_mine. */
+  function branchWithRenumberedMigration() {
+    const dir = repoWithMain();
+    git(dir, "checkout", "-q", "-b", branch);
+    writeMigration(dir, 3, "mine", 3000);
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "old number");
+    const oldHead = git(dir, "rev-parse", "HEAD");
+    rmSync(path.join(dir, DR, "0003_mine.sql"));
+    const jp = path.join(dir, DR, "meta", "_journal.json");
+    const journal = JSON.parse(readFileSync(jp, "utf8"));
+    journal.entries = journal.entries.filter((e: { tag: string }) => e.tag !== "0003_mine");
+    writeFileSync(jp, JSON.stringify(journal));
+    writeMigration(dir, 4, "mine", 3100);
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "fresh number");
+    const newHead = git(dir, "rev-parse", "HEAD");
+    git(dir, "checkout", "-q", "main");
+    writeMigration(dir, 3, "theirs", 3200);
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "main took 0003");
+    return { dir, oldHead, newHead };
+  }
+
+  const gitCode = (dir: string) => async (args: string[]) => {
+    try {
+      return { code: 0, stdout: execFileSync("git", args, { cwd: dir, encoding: "utf8", env: ENV }) };
+    } catch (e) {
+      const err = e as { status?: number; stdout?: string | Buffer };
+      return { code: err.status ?? 1, stdout: String(err.stdout ?? "") };
+    }
+  };
+
+  it("reads the fresh local head, not the stale pushed copy that still owns a taken number", async () => {
+    const { dir, oldHead, newHead } = branchWithRenumberedMigration();
+    git(dir, "update-ref", `refs/remotes/origin/${branch}`, oldHead);
+    expect(git(dir, "rev-parse", `refs/heads/${branch}`)).toBe(newHead);
+    const r = await checkMigrations(gitCode(dir), dir, { branch, target: "main", others: [] });
+    expect(r).toEqual({ needed: false, reason: "No other branch uses this ticket's migration numbers." });
+  });
+
+  it("uses origin's copy when it is ahead of the local head", async () => {
+    const { dir, oldHead, newHead } = branchWithRenumberedMigration();
+    git(dir, "update-ref", `refs/heads/${branch}`, oldHead);
+    git(dir, "update-ref", `refs/remotes/origin/${branch}`, newHead);
+    const r = await checkMigrations(gitCode(dir), dir, { branch, target: "main", others: [] });
+    expect(r).toEqual({ needed: false, reason: "No other branch uses this ticket's migration numbers." });
   });
 });
 
