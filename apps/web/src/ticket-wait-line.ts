@@ -16,15 +16,16 @@ export type WaitLineTicket = {
   recurring?: boolean | null;
   checkHoldAt?: string | null;
   /** BOS-4231: its quick check has passed and GitHub's CI before review is held (a refused push or an open merge-check fix). */
-  checkDeferred?: { why: "push" | "fix"; fixes: string[] } | null;
+  checkDeferred?: { why: "push" | "fix"; fixes: string[]; hostWords?: string } | null;
   /** The event (WATCH_TRIGGERS) a blocked ticket waits for (BOS-3163). */
   watchTrigger?: string | null;
 };
 
 /** BOS-4231: why a held ticket's GitHub CI before review is deferred, in plain words (one clause, no full stop). */
-export function checkDeferredReason(d: { why: "push" | "fix"; fixes: string[] }): string {
+export function checkDeferredReason(d: { why: "push" | "fix"; fixes: string[]; hostWords?: string }): string {
   if (d.why === "fix") return `it waits on ${d.fixes.length ? d.fixes.join(", ") : "a merge-check fix"} (which fixes the merge check) to be merged and live`;
-  return "GitHub refused Boss Man's push or could not be reached";
+  const host = d.hostWords?.trim();
+  return `GitHub refused Boss Man's push or could not be reached${host ? ` (${host})` : ""}`;
 }
 
 /** BOS-4231: the next step for a deferred ticket, in plain words (one sentence). */

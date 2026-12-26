@@ -958,8 +958,8 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     const [a] = await db.insert(agents).values({ companyId: co!.id, name: "A", role: "worker", agentKind: "claude" } as never).returning();
     const [mine] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Mine", number: 1, assigneeAgentId: a!.id, systemState: "review" } as never).returning();
     const now = Date.now();
-    await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_deferred", passed: false, detail: `${a!.id}||push|${now}|GitHub refused the push` });
-    expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toEqual({ why: "push", fixes: [] });
+    await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_deferred", passed: false, detail: `${a!.id}||push|${now}|GitHub refused Boss Man's git account or could not be reached (Your account is suspended). That is the account or the host, not your code.` });
+    expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toEqual({ why: "push", fixes: [], hostWords: "Your account is suspended" });
     // A newer start means a retry is running, so it is no longer described as held.
     await db.insert(checkResults).values({ companyId: co!.id, ticketId: mine!.id, sha: "head1", kind: "ci_preflight_started", passed: false, detail: a!.id, at: new Date(now + 1000) });
     expect((await activeDeferredFor(db, [mine!.id])).get(mine!.id)).toBeUndefined();

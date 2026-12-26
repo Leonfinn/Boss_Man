@@ -152,7 +152,7 @@ export function homeCompanyOnly<T>(db: Db, context: (t: { id: string; companyId:
 export type PreflightHoldState = { state: "none" | "passed" | "waiting" } | { state: "failed"; detail: string } | { state: "deferred"; detail: string };
 
 /** BOS-4231: a current deferral, for the screens that describe a held ticket ("waits on BOS-n" or the git host refused/unreachable). */
-export type PreflightDeferred = { why: "push" | "fix"; fixes: string[] };
+export type PreflightDeferred = { why: "push" | "fix"; fixes: string[]; /** BOS-4621: the host's own words for a refused push, when kept. */ hostWords?: string };
 
 /** A deferred row's detail ("<agent>|<mark>|<why>|<since ms>|<words>"; the words may hold "|"). Older rows lack the since. */
 const parseDeferred = (detail: string) => {
@@ -198,7 +198,9 @@ export async function activeDeferredFor(db: Db, ticketIds: string[]): Promise<Ma
     if (jobs.some((j) => j.ticketId === ticketId && j.commit !== r.sha && (j.queuedAt > r.at || (j.endedAt !== null && j.endedAt > r.at)))) continue;
     const d = parseDeferred(r.detail);
     const fixes = d.why === "fix" ? (/^Waits on (.*?)(?:, which fixes the merge check|$)/.exec(d.words)?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean) : [];
-    out.set(ticketId, { why: d.why, fixes });
+    // BOS-4621: the host's own words are the parenthetical deferredPushWords keeps for a refused push.
+    const hostWords = d.why === "push" ? (/could not be reached \(([\s\S]*?)\)\./.exec(d.words)?.[1] ?? "").replace(/\s+/g, " ").trim().slice(0, 200) : "";
+    out.set(ticketId, { why: d.why, fixes, ...(hostWords ? { hostWords } : {}) });
   }
   return out;
 }
