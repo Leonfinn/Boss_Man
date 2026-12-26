@@ -14,6 +14,7 @@ import type { AddonFacts } from "./addons.js";
 import type { HostFactsRecord } from "./host-facts.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { checkQueue } from "./check-queue.js";
+import { dataHealthService, type BackupsReport, type DiskCardView, type DockerDf } from "./data-health.js";
 import type { ErrorBuffer } from "./error-buffer.js";
 import type { MemorySampler } from "./memory-sampler.js";
 import type { NetguardAllowReport } from "./netguard-allow.js";
@@ -98,6 +99,12 @@ export type ServerStatusDeps = {
   landingTurns?: (companyId: string) => Promise<unknown>;
   /** R46: free check slots not taking a queued job, each with its reason ("free, not taking X because …"). */
   idleCheckSlots?: (companyId: string) => unknown[] | Promise<unknown[]>;
+  /** BOS-4721: the stored host reports the Server health disk card reads (Docker disk use and backup folder sizes). */
+  dockerDf?: () => Promise<DockerDf | null>;
+  backupsReport?: () => Promise<BackupsReport | null>;
+  /** BOS-4721: test overrides for the disk card's stored-reading view (the same deps data-health.ts takes). */
+  statfs?: (dir: string) => { bavail: number; blocks: number; bsize: number; bfree?: number };
+  dataDir?: string;
   commit: string;
   startedAt: Date;
   now?: () => Date;
@@ -474,6 +481,16 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
           : null,
         // BOS-4498: the runner's last stored workspace disk report, the same stored figure Settings → Runner "Workspaces" reads. Nothing is measured here.
         workspaceDisk: workspaceDiskView(runner, at),
+        // BOS-4721: the Server health disk card's last stored figures, from the same service and stored reports the card reads.
+        diskCard: await dataHealthService(db, {
+          now,
+          dockerDf: deps.dockerDf,
+          backupsReport: deps.backupsReport,
+          ...(deps.statfs ? { statfs: deps.statfs } : {}),
+          ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
+        })
+          .diskCard()
+          .catch((): DiskCardView => ({ reported: false, note: "The Server health disk card could not be read just now." })),
         wakes: {
           waiting: waiting.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, ticketId: w.ticketId, urgent: !!w.ticketUrgent, held: w.statusReason, waitingSeconds: ageSeconds(w.createdAt, at) })),
           failed: failedWakes.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, why: w.statusReason, at: w.createdAt.toISOString(), ageSeconds: ageSeconds(w.createdAt, at) })),

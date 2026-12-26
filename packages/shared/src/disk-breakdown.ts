@@ -34,7 +34,8 @@ export function topParts(parts: readonly InsidePart[]): InsidePart[] {
 /** BOS-3475: summary of a runner's OpenCode databases as of its last clean-up pass (derived from BOS-4049's per-database report). */
 export type OpencodeDatabases = { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
 // BOS-3603: `insideKey` is the folder whose figure already holds this one (the runner judges it by path), so the card can say "of which".
-export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey; inside?: InsidePart[] }[]; opencodeDatabases?: OpencodeDatabases };
+// BOS-4721: `reportedAt` is when the runner's disk report was read, when the stored row carries it.
+export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey; inside?: InsidePart[] }[]; opencodeDatabases?: OpencodeDatabases; reportedAt?: string };
 /** `runners`: how many runners' folders are added up in `bytes`, when more than one (each keeps to the folder's ceiling on its own). */
 export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey; inside?: InsidePart[]; runners?: number };
 /** The Docker figures the card adds (the server's DockerCategory carries more, such as reclaimableBytes; only these are read). */
@@ -195,6 +196,7 @@ export function diskBreakdown(input: DiskBreakdownInput): DiskBreakdown {
       weekAgo: input.weekAgoParts?.[f.key] ?? null,
       ceiling: ceilingFor(f.key, f.runners),
       ...(holder ? { insideKey: holder } : {}),
+      ...(f.inside?.length ? { inside: f.inside } : {}),
       note: f.inDockerVolume
         ? `${detail}; this host keeps it in a Docker volume, so it is inside Docker volumes above`
         : holder
