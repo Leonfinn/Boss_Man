@@ -13,6 +13,7 @@ import { activity, agents, decisions, deviceProfiles, engagements, features, mil
 import { runOriginQuery } from "./runs.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
 import { CHECK_REUSED_KIND } from "./check-request.js";
+import { UNDELIVERED_MESSAGE_KIND } from "./undelivered-messages.js";
 import { ownerSetupFacts, ownerSetupLines, workerSetupLines } from "./owner-record.js";
 import { getStandingRules, standingRulesSection } from "./standing-rules.js";
 
@@ -82,21 +83,49 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
   };
 
   const from = since ?? new Date(now.getTime() - 24 * 3_600_000);
-  const notMe = agentId ? sql`${activity.agentId} is distinct from ${agentId}` : undefined;
+  // BOS-4289: undelivered nudges / chain-cut wakes addressed to this agent (or chain-cut wakes they sent)
+  // always appear in Changes even if the ticket isn't in their open list or has no ticket.
+  const undeliveredToMe = agentId
+    ? sql`${activity.kind} = ${UNDELIVERED_MESSAGE_KIND} and ${activity.detail}->>'toAgentId' = ${agentId}`
+    : undefined;
+  const undeliveredForMe = agentId
+    ? sql`${activity.kind} = ${UNDELIVERED_MESSAGE_KIND} and (${activity.detail}->>'toAgentId' = ${agentId} or (${activity.detail}->>'fromAgentId' = ${agentId} and ${activity.detail}->>'dropKind' = 'chain_guard'))`
+    : undefined;
+  const notMe = agentId
+    ? undeliveredForMe
+      ? or(sql`${activity.agentId} is distinct from ${agentId}`, undeliveredForMe)
+      : sql`${activity.agentId} is distinct from ${agentId}`
+    : undefined;
 
-  const changeLine = (c: { at: Date; agent: string | null; summary: string; title: string | null }) =>
-    `- ${age(c.at)} ${c.agent ?? "owner"}${c.title ? `, "${one(c.title, 40)}"` : ""}: ${one(c.summary, 100)}`;
-  const changes = (relevant: string[] | null) =>
-    relevant && !relevant.length
-      ? Promise.resolve([])
-      : db
-          .select({ at: activity.at, agent: agents.name, summary: activity.summary, title: tickets.title })
-          .from(activity)
-          .leftJoin(agents, eq(agents.id, activity.agentId))
-          .leftJoin(tickets, eq(tickets.id, activity.ticketId))
-          // The merge-line timeline (BOS-769) is a record for measuring jams, not news: the "state" rows already say it moved.
-          .where(and(eq(activity.companyId, companyId), gt(activity.at, from), notInArray(activity.kind, [MERGE_LINE_KIND, CHECK_REUSED_KIND]), notMe, relevant ? inArray(activity.ticketId, relevant) : undefined))
-          .orderBy(desc(activity.at));
+  const changeLine = (c: { at: Date; agent: string | null; fromCompanyName?: string | null; kind: string; summary: string; title: string | null }) =>
+    `- ${age(c.at)} ${c.agent ?? (c.fromCompanyName ? `company ${c.fromCompanyName}` : "owner")}${c.title ? `, "${one(c.title, 40)}"` : ""}: ${one(c.summary, c.kind === UNDELIVERED_MESSAGE_KIND ? 220 : 100)}`;
+  const changes = async (relevant: string[] | null) => {
+    if (relevant && !relevant.length && !undeliveredForMe) return [];
+    const scope = relevant === null ? undefined : relevant.length ? (undeliveredForMe ? or(inArray(activity.ticketId, relevant), undeliveredForMe) : inArray(activity.ticketId, relevant)) : undeliveredForMe;
+    // BOS-4289: an agent that has never run (since null) can still have an old message held by a guard.
+    // Lift the 24-hour limit for undelivered messages addressed to that agent; ordinary changes keep it.
+    const timeScope = !since && undeliveredToMe ? or(gt(activity.at, from), undeliveredToMe) : gt(activity.at, from);
+    const rows = await db
+      .select({
+        at: activity.at,
+        agent: agents.name,
+        kind: activity.kind,
+        toAgentId: sql<string | null>`${activity.detail}->>'toAgentId'`,
+        fromCompanyName: sql<string | null>`${activity.detail}->>'fromCompanyName'`,
+        summary: activity.summary,
+        title: tickets.title,
+      })
+      .from(activity)
+      .leftJoin(agents, eq(agents.id, activity.agentId))
+      .leftJoin(tickets, eq(tickets.id, activity.ticketId))
+      // The merge-line timeline (BOS-769) is a record for measuring jams, not news: the "state" rows already say it moved.
+      .where(and(eq(activity.companyId, companyId), timeScope, notInArray(activity.kind, [MERGE_LINE_KIND, CHECK_REUSED_KIND]), notMe, scope))
+      .orderBy(desc(activity.at));
+    if (!agentId) return rows;
+    // Prioritise undelivered messages addressed to this agent ahead of the Changes cap so busy activity cannot hide them.
+    const forMe = (r: (typeof rows)[number]) => r.kind === UNDELIVERED_MESSAGE_KIND && r.toAgentId === agentId;
+    return [...rows.filter(forMe), ...rows.filter((r) => !forMe(r))];
+  };
 
   /** Other agents' live runs that aren't owner chat: what each is doing, in the same words the dashboard uses (BOS-118). */
   const flightLines = async () => {
