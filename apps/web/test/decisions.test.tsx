@@ -716,7 +716,7 @@ describe("model change cards (BOS-128)", () => {
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
     });
     vi.stubGlobal("fetch", fetch);
-    const warning = "Boss Man has no price for this model: its cost won't be counted.";
+    const warning = "Your provider still charges for this model, but Boss Man has no price for this model: its cost won't be counted, so spending limits cannot count it.";
     const card = modelChange({ context: { type: "model_change", before: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: "f1" }, proposed: { harness: "opencode", provider: "synthetic", model: "synthetic/kimi-k3.1-pro", fundingSourceId: "f2" } } });
     render(<Decisions decisions={[card]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     await waitFor(() => expect(screen.getByText(warning)).toBeTruthy());

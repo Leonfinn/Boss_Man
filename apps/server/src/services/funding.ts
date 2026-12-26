@@ -1110,6 +1110,13 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         daily: await this.daily(id, now, timeZone),
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,
+        /** BOS-3590: agents currently set to be paid from this account, by name with a link, before any run has been charged. */
+        assignedAgents: await db
+          .select({ id: agents.id, name: agents.name, companyId: agents.companyId, companyName: companies.name })
+          .from(agents)
+          .innerJoin(companies, eq(companies.id, agents.companyId))
+          .where(and(eq(agents.fundingSourceId, id), isNull(agents.retiredAt)))
+          .orderBy(agents.name),
         /** Runs of the last 7 days that no record ties to an account and whose agents are set to this source: shown apart, never in the bars (BOS-3385). */
         notRecorded: await notRecordedRuns(id, usageWindow(now, timeZone).start, now),
         weeks: await this.weeklyHistory(id, now),

@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { AddToShortcuts } from "../pinned-pages";
 import { NoCompany } from "../components/NoCompany";
 import { Star } from "lucide-react";
-import { DAY_NAMES, describeRoles, fitsFundingSources, fundingPickLine, HARNESSES, isInfiniteModel, movesToPayAsYouGo, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, unpricedModelWarning, type FundingFit, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
+import { DAY_NAMES, describeRoles, fitsFundingSources, fundingChargeBeside, fundingChargeText, fundingPickLine, HARNESSES, isInfiniteModel, movesToPayAsYouGo, reviewRolesOf, SENIOR_DEV_TEMPLATE, THINKING_LEVELS, unpricedModelWarning, type FundingFit, type ReviewPolicy as SharedPolicy } from "@boss-man/shared";
 import { api, usd, type Company, type FundingSource, type PricedCoverage, type ReviewPolicy } from "../api";
 import { MoneyFigure } from "../components/MoneyFigure";
 import { Avatar } from "../components/Avatar";
@@ -36,6 +36,8 @@ export type AgentRow = {
   fundingSourceId: string | null;
   funding: string | null;
   fundingKind: string | null;
+  /** The paying account's provider, used to judge whether its model has a known price (BOS-3590); missing from an older server. */
+  fundingProvider?: string | null;
   paused: boolean;
   starred: boolean;
   /** BOS-2200: working hours (null: always available), and while outside them, when they open. */
@@ -206,6 +208,7 @@ export function FundingField({ id, model, agentKind, value, onChange, sources, l
   const shownBefore = before ? (fits.find((f) => f.id === before) ?? null) : null;
   const line = fundingPickLine(fitting, picked, shownBefore, model);
   const payg = movesToPayAsYouGo(shownBefore, picked);
+  const charge = picked ? fundingChargeText(picked.kind) : null;
   return (
     <div className="field">
       <label htmlFor={id}>Paid from</label>
@@ -225,7 +228,12 @@ export function FundingField({ id, model, agentKind, value, onChange, sources, l
       {line && (
         <small className={fitting.length ? "muted" : "error"} role="status">
           {line}
-          {payg && " This moves from a fixed monthly plan to pay as you go: you pay for the time it works. Send it again to confirm."}
+          {payg && " This moves from a fixed monthly plan to pay as you go: you pay for the time it works."}
+        </small>
+      )}
+      {charge && (
+        <small className="muted" data-testid={`${id}-charge`}>
+          {charge}
         </small>
       )}
     </div>
@@ -669,6 +677,12 @@ function Edit({ a, sources, currentSource, lists, refresh, onSaved, template, po
   // The shown account can differ from the stored one (e.g. "Choose one" opened an unpaid agent's Paid from), so
   // saving it is a real change even when the form fields match what loaded.
   const fundingDirty = (picked?.id ?? null) !== (a.fundingSourceId ?? null);
+  // BOS-3589: while a run is in hand, a change of model or paying account applies only from the next run.
+  const runGoing = a.status === "working";
+  const currentModelText = (a.model ?? "").trim() || "its default model";
+  const currentAccountText = a.funding ?? "no account";
+  const modelDirty = (form.model ?? "").trim() !== (a.model ?? "").trim();
+  const changeAppliesNextRun = runGoing && (modelDirty || fundingDirty);
   // No source can pay for a named model: only when the company has sources to judge by (BOS-3335). A blank model
   // is the harness's default (BOS-3586): with no account that can run the harness the agent still saves on the
   // company's own login, so only a named model is blocked here.
@@ -704,7 +718,10 @@ function Edit({ a, sources, currentSource, lists, refresh, onSaved, template, po
     }
     setBusy(true);
     // The second press on a move from a plan to pay-as-you-go carries the owner's confirmation (BOS-3335).
-    const ok = await run(() => api(`/api/agents/${a.id}`, { method: "PATCH", body: { ...body, ...(confirmPayg ? { confirmFunding: true } : {}) } }), "Saved.");
+    const savedNote = changeAppliesNextRun
+      ? `Saved. ${a.name} still has a run in progress on ${currentModelText}, paid from ${currentAccountText}; the change applies from the next run, and the work in hand finishes on ${currentModelText} and ${currentAccountText}.`
+      : "Saved.";
+    const ok = await run(() => api(`/api/agents/${a.id}`, { method: "PATCH", body: { ...body, ...(confirmPayg ? { confirmFunding: true } : {}) } }), savedNote);
     setBusy(false);
     if (ok) {
       setConfirmPayg(false);
@@ -764,6 +781,11 @@ function Edit({ a, sources, currentSource, lists, refresh, onSaved, template, po
               </button>
             )}
           </div>
+          {changeAppliesNextRun && (
+            <p className="muted" role="status" data-testid={`run-in-hand-${a.id}`} style={{ margin: 0 }}>
+              {a.name} has a run in progress on {currentModelText}, paid from {currentAccountText}. A change of model or paying account applies from the next run: the work in hand finishes on {currentModelText} and {currentAccountText}.
+            </p>
+          )}
           <SaveButton {...sv} dirty={sv.dirty || fundingDirty} busy={busy} disabled={noSource} style={{ alignSelf: "flex-start" }} />
         </form>
       )}
@@ -1112,6 +1134,9 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
     // A subscription shows tokens; otherwise the month's money with its coverage. A month with unpriced runs shows the
     // coverage note even when the counted cost is $0, so a fully unpriced month never reads as "N tokens" (no price known).
     const used = a.fundingKind === "subscription" || (!a.month.costMicros && !(a.month.costCoverage?.unpricedRuns ?? 0)) ? `${compact(a.month.tokens)} tokens` : <MoneyFigure micros={a.month.costMicros} coverage={a.month.costCoverage} />;
+    // BOS-3590: beside the paying account's name, how it charges; and "no price known" when its model has no known price.
+    const charge = fundingChargeBeside(a.fundingKind);
+    const noPrice = unpricedModelWarning(a.fundingKind, a.model, a.fundingProvider);
     return (
       <li key={a.id} className="card agent-card">
         <div
@@ -1204,7 +1229,7 @@ export function Agents({ company, agentId, onChanged }: { company: Company | und
               )}
             </div>
             <div className="muted agent-stats">
-              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ?? (usable.length > 0 ? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <button type="button" className="linkish" onClick={() => setOpen(a.id)}>Choose one</button></span> : <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>)} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
+              <span className="mono">{a.model ?? "default model"}</span>{a.thinking ? `, ${a.thinking} thinking` : ""} · {a.funding ? (<>{a.funding}{charge ? ` · ${charge}` : ""}</>) : (usable.length > 0 ? <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <button type="button" className="linkish" onClick={() => setOpen(a.id)}>Choose one</button></span> : <span className="error" data-testid={`no-account-${a.id}`}>⚠ No account to run on yet. <a href="#/setup">Connect one</a></span>)}{noPrice ? (<><span className="tag amber" data-testid={`no-price-known-${a.id}`} title={noPrice}> no price known</span></>) : null} · this month {a.month.runs} run{a.month.runs === 1 ? "" : "s"}, {used}
             </div>
             {a.offUntil && !a.retiredAt && (
               <div className="muted agent-stats" data-testid={`off-until-${a.id}`}>

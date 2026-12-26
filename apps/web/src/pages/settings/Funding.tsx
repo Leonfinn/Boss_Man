@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api, type Company, type FundingSource, type Project } from "../../api";
+import { fundingKindLabel, providerLabel } from "@boss-man/shared";
 import { usePoll } from "../../hooks";
 import { ProjectBudget } from "../ProjectBudget";
 import { Section, useAction } from "./shared";
@@ -135,7 +136,7 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
         <ul style={{ margin: 0, paddingLeft: 18 }}>
           {sources.data.map((s) => (
             <li key={s.id}>
-              {s.name} <span className="muted">· {s.kind.replace(/_/g, " ")} · {s.provider}</span>{" "}
+              {s.name} <span className="muted">· {fundingKindLabel(s.kind)} · {providerLabel(s.provider)}</span>{" "}
               <button type="button" className="btn small" aria-label={`Edit ${s.name}`} onClick={() => edit(s)}>
                 Edit
               </button>{" "}

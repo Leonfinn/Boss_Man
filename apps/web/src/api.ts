@@ -436,6 +436,8 @@ export type FundingSharesView = {
 };
 export type FundingStatus = {
   source: FundingSource;
+  /** BOS-3590: agents currently set to be paid from this account, listed by name with a link on its card. */
+  assignedAgents?: Array<{ id: string; name: string; companyId: string; companyName: string }>;
   credit: { grantMicros: number; spentMicros: number; remainingMicros: number; fractionUsed: number; cycleStart: string; cycleEnd: string } | null;
   quota: Array<{ window: string; utilization: number; resetsAt: string | null; status: string | null; overageInUse: boolean; observedAt: string }>;
   /** Every window name the adapter has reported for this source, for the hold switches. */
