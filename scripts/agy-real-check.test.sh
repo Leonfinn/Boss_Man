@@ -73,7 +73,9 @@ check_env() { # <name> <expected exit> <expected line> <env>...
   shift 3
   : >"$t/urls"
   out=$(env "$@" PATH="$t/bin:$PATH" STUB_DIR="$t" STUB_JSON="$(json 5 5 0 0 '')" STUB_RC=0 bash "$here/agy-real-check.sh" arm64 "$ref" 2>&1) || rc=$?
-  if [ "$rc" = "$want" ] && grep -qF -- "$line" <<<"$out"; then
+  local block
+  block=$(sed -n '/PASTE BACK FROM HERE/,/TO HERE/p' <<<"$out")
+  if [ "$rc" = "$want" ] && grep -qxF -- "$line" <<<"$block"; then
     echo "ok   $name"
   else
     echo "FAIL $name (exit $rc, wanted $want and '$line')"
