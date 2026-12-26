@@ -75,7 +75,7 @@ echo "The new files are in place. The updater now installs $V by itself."
 
 Never run `docker compose down -v`: `-v` deletes the volumes that hold your database and keys.
 
-**Where this has been run:** not yet confirmed.
+**Where this has been run:** plain Linux (Debian 12, x86_64, Docker 29.1.2) on 26 December 2026, on new test installs of 0.1.0-beta.5 and 0.1.0-beta.6. Both moved to 0.1.0-beta.7, with the fixed updater added for the test because no release had it yet, and kept their owner account. Not yet confirmed: starting from 0.1.0-beta.7, ARM machines, TrueNAS and Proxmox.
 
 If your install is from before 0.1.0-beta.5 and the Updates page says "This server was made before the Install button existed", follow [Install a release by hand](/guides/install-a-release-by-hand) instead.
 

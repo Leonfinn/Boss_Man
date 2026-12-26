@@ -73,17 +73,24 @@ remove() {
       echo "     | --- $c"; docker logs --tail 40 "$c" 2>&1 | cut -c1-300 | sed 's/^/     | /'
     done
   fi
+  # Docker gives a container an unnamed volume for each folder its image declares and nothing is mounted on (the backup service has one:
+  # Postgres's data folder, which it never uses). No name shows whose they are, so they are listed while the containers still exist,
+  # and -v below takes them away with their container.
+  local volumes left v
+  volumes="$({ docker ps -aq --filter "label=com.bossman.install=$P"; docker ps -aq --filter "name=^$P-registry\$"; } \
+    | xargs -r docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' | sort -u)"
   {
     # The updater and the launcher first (they make containers), then everything of this install twice, then compose's own.
-    docker rm -f "$UP" "$UP-next" "$P-launcher"
-    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f
-    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f
+    docker rm -f -v "$UP" "$UP-next" "$P-launcher"
+    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f -v
+    docker ps -aq --filter "label=com.bossman.install=$P" | xargs -r docker rm -f -v
     [ "${#files[@]}" -eq 0 ] || dc down -v --remove-orphans
     docker ps -aq --filter "name=^$P-registry\$" | xargs -r docker rm -f -v
     docker volume ls -q --filter "name=^${P}_" | xargs -r docker volume rm
   } >"$T/remove.log" 2>&1
-  local left
-  left="$(docker ps -aq --filter "label=com.bossman.install=$P"; docker volume ls -q --filter "name=^${P}_"; docker network ls -q --filter "name=^${P}_")"
+  docker volume ls -q >"$T/volumes.log"
+  left="$(docker ps -aq --filter "label=com.bossman.install=$P"; docker volume ls -q --filter "name=^${P}_"; docker network ls -q --filter "name=^${P}_"
+    for v in $volumes; do grep -xF -- "$v" "$T/volumes.log"; done)"
   [ -z "$left" ] || { cat "$T/remove.log"; echo "FAIL this test left containers, volumes or networks of $P behind"; fail=1; }
   rm -rf "$T"
 }
@@ -299,7 +306,9 @@ done
 jq -e '.result == "verified"' <<<"$again" >"$T/again.log" 2>&1 \
   && ok "the updater running now downloads and verifies a release too, so the next press works: $again" || bad "the updater running now cannot verify a release: ${again:0:400}"
 
-# BOS-4820: after an update the start command stops on the updater's name. Reported, not a failure, until that is fixed.
-if dc up -d >"$T/up2.log" 2>&1; then say "NOTE: the start command after the update works"
+# BOS-4820: after an update the start command can stop on the updater's name. Reported, not a failure, until that is fixed. This first
+# one is expected to work: compose still finds the updater it made, stopped and called <name>-old, and starts that one, which removes
+# itself (apps/updater/src/main.ts). With it gone, the next start command is the one that should stop, so a pass here is not a fix.
+if dc up -d >"$T/up2.log" 2>&1; then say "NOTE: the first start command after the update works (a later one may still fail: BOS-4820)"
 else say "NOTE: the start command after the update fails (BOS-4820): $(tail -n 1 "$T/up2.log" | cut -c1-300)"; fi
 exit "$fail"
