@@ -325,7 +325,7 @@ describe("marking a ticket as the merge-check fix starts it (BOS-4386)", () => {
       expect((await wakesFor(ctx.dev.id)).filter((w) => w.ticketId === t.id)).toHaveLength(0);
       const ceo = (await wakesFor(ctx.co.ceo.id)).filter((w) => w.ticketId === t.id);
       expect(ceo).toHaveLength(1);
-      expect(ceo[0]!.note).toMatch(/work-in-hand limit holds it.*Your own mark gives it a kept place\./s);
+      expect(ceo[0]!.note).toMatch(/work-in-hand limit holds it.*If you mark it urgent yourself, it may take a kept place\./s);
       // The CEO's own mark then starts it.
       expect(await markAs(ctx.co.ceo.id, t.id)).toMatch(/Kit was woken to start it now/);
     });

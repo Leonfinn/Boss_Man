@@ -1,20 +1,47 @@
 -- BOS-4466: one count of work in hand. A ticket counts from its first start until it is merged or done, whatever its state.
 -- first_started_at is set by the trigger below on every write path (never by the caller) and cleared when the ticket is done.
 -- kept_mark_by / kept_mark_at say who marked it urgent, as fixing a live fault or the merge check ("owner", "ceo" or "system"); only those marks may take a kept place.
+-- kept_place says the ticket took one of those places when it started.
 ALTER TABLE "tickets" ADD COLUMN "first_started_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "tickets" ADD COLUMN "kept_mark_by" text;--> statement-breakpoint
 ALTER TABLE "tickets" ADD COLUMN "kept_mark_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "tickets" ADD COLUMN "kept_place" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 CREATE INDEX "tickets_in_hand" ON "tickets" USING btree ("company_id","assignee_agent_id") WHERE "tickets"."first_started_at" is not null and "tickets"."merged_at" is null and "tickets"."system_state" <> 'done';--> statement-breakpoint
+-- Marks made before this update, on open tickets: the owner's (urgent_by_owner), the CEO's (the last history line that set the mark, or the CEO made the ticket) and the urgent ticket Boss Man opened because main is failing (its own "main_ci_failure" history line, never its title). Any other stays an agent's. Runs before the trigger exists.
+UPDATE "tickets" k SET "kept_mark_by" = m.mark_by, "kept_mark_at" = now()
+FROM (
+	SELECT c.id, CASE
+		WHEN c.urgent AND c.urgent_by_owner THEN 'owner'
+		WHEN COALESCE(l.role, maker.role) = 'ceo' THEN 'ceo'
+		WHEN c.urgent AND l.role IS NULL AND EXISTS (SELECT 1 FROM "activity" o WHERE o.ticket_id = c.id AND o.kind = 'main_ci_failure' AND o.summary LIKE 'Opened for %') THEN 'system'
+	END AS mark_by
+	FROM "tickets" c
+	LEFT JOIN "agents" maker ON maker.id = c.created_by_agent_id
+	LEFT JOIN (
+		SELECT DISTINCT ON (a.ticket_id) a.ticket_id, g.role FROM "activity" a JOIN "agents" g ON g.id = a.agent_id
+		WHERE a.kind = 'reorganised' AND (a.summary LIKE '%(marked urgent)%' OR a.summary LIKE '%(fixes live: %' OR a.summary LIKE '% marked it as fixing a live problem: %' OR a.summary LIKE '%(marked as fixing the merge check%')
+		ORDER BY a.ticket_id, a."at" DESC
+	) l ON l.ticket_id = c.id
+	WHERE c.system_state <> 'done' AND c.merged_at IS NULL AND (c.urgent OR btrim(coalesce(c.fixes_live, '')) <> '' OR c.fixes_merge_check)
+) m
+WHERE k.id = m.id AND m.mark_by IS NOT NULL;--> statement-breakpoint
 CREATE FUNCTION "tickets_first_start"() RETURNS trigger AS $$
 BEGIN
 	IF NEW.system_state = 'done' THEN
 		NEW.first_started_at = NULL;
+		NEW.kept_place = false;
 	ELSIF NEW.first_started_at IS NULL AND NEW.system_state IN ('in_progress', 'review') THEN
 		NEW.first_started_at = now();
 	END IF;
-	-- A change of the urgent or fixes-live mark that did not stamp kept_mark_at (an agent's write, or a writer that forgot) loses the kept mark.
+	-- A write that did not stamp kept_mark_at (an agent's, or a writer that forgot) and took away or changed what the kept mark may rest on loses it.
+	-- Adding another mark does not: an agent's urgent or live-fix note never removes the owner's.
 	IF TG_OP = 'UPDATE' THEN
-		IF (NEW.urgent, NEW.fixes_live) IS DISTINCT FROM (OLD.urgent, OLD.fixes_live) AND NEW.kept_mark_at IS NOT DISTINCT FROM OLD.kept_mark_at THEN
+		IF NEW.kept_mark_at IS NOT DISTINCT FROM OLD.kept_mark_at AND (
+			(OLD.urgent AND NOT NEW.urgent)
+			OR (OLD.fixes_merge_check AND NOT NEW.fixes_merge_check AND NOT (NEW.urgent AND NEW.urgent_by_owner))
+			OR(NEW.fixes_live IS DISTINCT FROM OLD.fixes_live AND btrim(coalesce(OLD.fixes_live, '')) <> ''
+				AND NOT (OLD.urgent AND NEW.urgent AND (NEW.urgent_by_owner OR btrim(coalesce(NEW.fixes_live, '')) <> '')))
+		) THEN
 			NEW.kept_mark_by = NULL;
 			NEW.kept_mark_at = NULL;
 		END IF;

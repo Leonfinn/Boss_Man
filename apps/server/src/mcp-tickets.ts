@@ -33,7 +33,7 @@ import { figuresCardFiles, FIGURES_READING_MAX, figuresReadingProblem, figuresRe
 import { termsOnBranch } from "./services/branch-owner-terms.js";
 import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem } from "./services/list-guard-move.js";
 import { reviewTicketWriteRefusal } from "./services/skill-proposals.js";
-import { wipQueuedNote } from "./services/agent-wip.js";
+import { unstartedReviewRefusal, wipQueuedNote } from "./services/agent-wip.js";
 import { forgetMergeFix, startMergeCheckFix } from "./services/merge-check-fix.js";
 import { moveTicket } from "./services/ticket-moves.js";
 import { keptMarkColumns } from "./services/kept-mark.js";
@@ -1001,6 +1001,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
               : `This ticket's work is merged, and its after-merge acceptance criteria aren't reported yet. Not reported: ${missing.map((m) => `"${m}"`).join(", ")}. Say whether each one passes or fails, then move it again. If one can only be checked by the owner, put a card in front of them (raise_decision with blocksTicketId set to this ticket, and criterion set to that check's number): their answer records the check's pass or fail, so you can close it once they have. If one needs a later event (a week of use, a future run), split it out to a check ticket (create_ticket checksCriterion): a criterion tied to an open check ticket doesn't hold the close, and the check reports here when it is done. A fail still closes this ticket: Boss Man opens the follow-up for it, assigned to this ticket's assignee.`
             : `This ticket has acceptance criteria to report before it merges, and the summary must give pass or fail for each of them. Not reported: ${missing.map((m) => `"${m}"`).join(", ")}. Say whether each one passes or fails, then move it again. Numbered verdicts in criteria order work too and are shorter, e.g. "1 pass; 2 pass; 3 fail: reason".${withCriteria.criteria.some(isAfterMerge) ? " The after-merge criteria don't need a verdict at review." : ""}${gateAdded ? ` The last one, "Usability gate", is built in for feature tickets and tickets with owner setup steps (criterion ${withCriteria.criteria.length}): ${REAL_USE_ASK}` : ""}`,
         );
+      // BOS-4466: going to Review without ever starting is a start; refused before the runner is asked or a check is queued.
+      const overInHand = state === "review" && !sameState ? await unstartedReviewRefusal(db, ticketId) : null;
+      if (overInHand) return fail(overInHand);
       // A code ticket with nothing changed in the repository can't be reviewed; research and wiki
       // tickets are marked "no code" and are not held to this.
       if (state === "review" && (await review.needsChanges(ticketId, scope.companyId).catch(() => false))) return fail(NOTHING_CHANGED);
@@ -1166,7 +1169,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           note: summary,
           blockedUntil: state === "blocked" || state === "backlog" ? until : undefined,
           blockedUntilReason: blocked_reason?.trim() || null,
-          fields: { ...(watching_for?.trim() ? { watchingFor: watching_for.trim(), watchUntil, watchTrigger: watch_trigger ?? null, watchOutside: watch_outside?.trim() || null } : {}), ...(beingChecked.held ? { checkHoldAt: at } : {}), ...(gateAdded ? { acceptanceCriteria: withCriteria.criteria } : {}), ...(summary?.trim() ? { stateNote: summary.trim(), stateNoteAt: at, stateNoteStaleAt: null, lastPostAt: at } : {}), ...(carried?.length ? { stateNote: reported, stateNoteAt: at, stateNoteStaleAt: null } : {}), ...(ownerSetup !== undefined ? { ownerSetup: ownerSetup.trim() || null, ownerSetupOverride: setup?.error === null && ownerSetup.trim() ? setup.override : null } : {}), ...(ownerSetupWhy !== undefined ? { ownerSetupWhy: ownerSetupWhy.trim() || null } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped: ownerSetupIfSkipped.trim() || null } : {}), ...(fixesLive !== undefined ? { fixesLive: fixesLive.trim() || null, ...(await keptMarkColumns(db, { agentId: scope.agentId }, at)) } : {}) },
+          fields: { ...(watching_for?.trim() ? { watchingFor: watching_for.trim(), watchUntil, watchTrigger: watch_trigger ?? null, watchOutside: watch_outside?.trim() || null } : {}), ...(beingChecked.held ? { checkHoldAt: at } : {}), ...(gateAdded ? { acceptanceCriteria: withCriteria.criteria } : {}), ...(summary?.trim() ? { stateNote: summary.trim(), stateNoteAt: at, stateNoteStaleAt: null, lastPostAt: at } : {}), ...(carried?.length ? { stateNote: reported, stateNoteAt: at, stateNoteStaleAt: null } : {}), ...(ownerSetup !== undefined ? { ownerSetup: ownerSetup.trim() || null, ownerSetupOverride: setup?.error === null && ownerSetup.trim() ? setup.override : null } : {}), ...(ownerSetupWhy !== undefined ? { ownerSetupWhy: ownerSetupWhy.trim() || null } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped: ownerSetupIfSkipped.trim() || null } : {}), ...(fixesLive !== undefined ? { fixesLive: fixesLive.trim() || null, ...(fixesLive.trim() ? await keptMarkColumns(db, { agentId: scope.agentId }, at) : {}) } : {}) },
           hooks: {
             onDone: () => hooks.onTicketDone?.(ticketId, scope.runId),
             onReview: beingChecked.held ? undefined : () => hooks.onTicketReview?.(ticketId, scope.agentId, scope.runId),
@@ -1296,7 +1299,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       const setupHint = state === "review" && !sameState && !setupNow?.ownerSetup?.trim() ? "\n\nIf the owner has to do anything once this is live (a setting, a secret, a button), add the steps in plain words by button path with set_ticket_state ownerSetup." : "";
       // BOS-734: a head that moves after the owner's sign-off card is raised can void it.
       const signoffHint = state === "review" && !sameState ? "\n\nWhile this waits on review or the owner's sign-off, don't merge main into the branch unless the merge gate says it clashes. Boss Man carries a sign-off over only when main was merged in automatically with no clashes and no new code; a hand-fixed merge or a new commit means the owner must sign off again." : "";
-      if (moved.held) return text(`Ticket ${ticketId} did not start: ${moved.held} It is in Ready, assigned to you. Finish or hand over one of your in-progress tickets first, and it starts by itself.`);
+      if (moved.held) return text(`Ticket ${ticketId} did not start: ${moved.held} It is in Ready and starts by itself when there is room.`);
       // BOS-1958: still in review, so no new round opens; the reviewers who asked for changes and haven't seen the new code are asked again.
       const reAsked = state === "review" && sameState ? await review.reAskChangesRequested(ticketId, scope.companyId, scope.runId).catch(() => []) : [];
       // BOS-1509: the CEO's plan and urgent tickets. The move stands; the mover is told, and so is the CEO, once per move.

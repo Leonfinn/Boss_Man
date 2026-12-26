@@ -641,6 +641,8 @@ export const tickets = pgTable(
     keptMarkBy: text("kept_mark_by"),
     /** BOS-4466: when the owner or CEO made the mark `keptMarkBy` names; every such write stamps it (the trigger reads it). */
     keptMarkAt: timestamp("kept_mark_at", { withTimezone: true }),
+    /** BOS-4466: this ticket took a kept place when it started. Written by the start move and cleared by the trigger when the ticket is done. */
+    keptPlace: boolean("kept_place").notNull().default(false),
     /** When the agent's WIP limit first held this ticket in Ready (BOS-1180). A field, not note text, so a state note can't erase it; cleared when the ticket leaves Ready. */
     wipHeldAt: timestamp("wip_held_at", { withTimezone: true }),
     /**

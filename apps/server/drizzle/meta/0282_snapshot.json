@@ -14284,6 +14284,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "kept_place": {
+          "name": "kept_place",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "wip_held_at": {
           "name": "wip_held_at",
           "type": "timestamp with time zone",

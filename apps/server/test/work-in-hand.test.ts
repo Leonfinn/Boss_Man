@@ -13,7 +13,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { issueRunToken } from "../src/mcp.js";
-import { activity, agents, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, features, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { moveTicket } from "../src/services/ticket-moves.js";
 import { canStartNow, DEFAULT_IN_HAND_LIMITS, readInHandLimits, workInHandCount } from "../src/services/agent-wip.js";
 
@@ -208,7 +208,7 @@ describe("the kept places", () => {
     expect((await c.start(b.id)).held).toBeNull();
   });
 
-  it("an agent's own live-fix mark, a manager's urgent mark and an agent's write over the owner's mark take no kept place", async () => {
+  it("an agent's own live-fix mark and a manager's urgent mark take no kept place; an agent's note never takes the owner's away", async () => {
     const c = (ctx = await setup());
     await c.four();
     // The assignee marks its own ticket as fixing a live fault, through its own tool.
@@ -224,14 +224,23 @@ describe("the kept places", () => {
     expect((await c.row(byManager.id)).urgent).toBe(true);
     expect((await c.row(byManager.id)).keptMarkBy).toBeNull();
     expect((await c.start(byManager.id)).held).toMatch(HELD);
-    // The owner marks it urgent, then an agent writes a live-fix text on it: the marks are no longer only the owner's, so the kept place goes.
-    const rewritten = await c.ticket("ready");
-    await c.req("PATCH", `/api/tickets/${rewritten.id}`, { urgent: true });
-    expect((await c.row(rewritten.id)).keptMarkBy).toBe("owner");
-    await c.work.updateTicket(rewritten.id, { byAgentId: c.worker.id, fixesLive: "checkout is down for everyone" });
-    expect((await c.row(rewritten.id)).urgent).toBe(true);
-    expect((await c.row(rewritten.id)).keptMarkBy).toBeNull();
-    expect((await c.start(rewritten.id)).held).toMatch(HELD);
+    // The owner's only mark is a live-fix text and an agent removes it: nothing is left to rest a kept place on.
+    const removed = await c.ticket("ready");
+    await c.work.updateTicket(removed.id, { markedByOwner: true, fixesLive: "sign-in is down" });
+    expect((await c.row(removed.id)).keptMarkBy).toBe("owner");
+    await c.work.updateTicket(removed.id, { byAgentId: c.worker.id, fixesLive: "" });
+    expect((await c.row(removed.id)).keptMarkBy).toBeNull();
+    expect((await c.start(removed.id)).held).toMatch(HELD);
+    // The owner marks it urgent, then an agent writes a live-fix text on it: the owner's mark stands.
+    const noted = await c.ticket("ready");
+    await c.req("PATCH", `/api/tickets/${noted.id}`, { urgent: true });
+    await c.work.updateTicket(noted.id, { byAgentId: c.worker.id, fixesLive: "checkout is down for everyone" });
+    expect(await c.row(noted.id)).toMatchObject({ urgent: true, keptMarkBy: "owner" });
+    expect((await c.start(noted.id)).held).toBeNull();
+    expect((await c.row(noted.id)).keptPlace).toBe(true);
+    // The place is given back when the ticket is done.
+    await c.db.update(tickets).set({ systemState: "done", outcome: "completed" }).where(eq(tickets.id, noted.id));
+    expect((await c.row(noted.id)).keptPlace).toBe(false);
   });
 
   it("clearing the mark clears the kept mark, and a kept mark with nothing to rest on passes nothing", async () => {
@@ -248,13 +257,144 @@ describe("the kept places", () => {
     expect((await c.start(t.id)).held).toMatch(HELD);
   });
 
-  it("an urgent mark written without the owner's or the CEO's stamp loses it in the database", async () => {
+  it("a write with no stamp that takes away or changes what the mark rests on loses it in the database; one that only adds keeps it", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("ready");
     await c.req("PATCH", `/api/tickets/${t.id}`, { urgent: true });
-    // Some writer that forgot the helper changes the mark: the stamp does not move, so the kept mark goes.
+    // Some writer that forgot the helper adds a live-fix text, then takes urgent off and puts it back.
     await c.db.update(tickets).set({ fixesLive: "a new claim" }).where(eq(tickets.id, t.id));
+    expect(await c.row(t.id)).toMatchObject({ urgent: true, keptMarkBy: "owner" });
+    await c.db.update(tickets).set({ urgent: false }).where(eq(tickets.id, t.id));
+    await c.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, t.id));
     expect(await c.row(t.id)).toMatchObject({ urgent: true, keptMarkBy: null });
+    const live = await c.ticket("ready");
+    await c.work.updateTicket(live.id, { markedByOwner: true, fixesLive: "sign-in is down" });
+    await c.db.update(tickets).set({ fixesLive: "another claim" }).where(eq(tickets.id, live.id));
+    expect(await c.row(live.id)).toMatchObject({ keptMarkBy: null });
+  });
+
+  it("a mark switched on and then off leaves nothing behind, whoever set it and whatever an agent added", async () => {
+    const c = (ctx = await setup());
+    await c.four();
+    const owners = await c.ticket("ready");
+    await c.req("PATCH", `/api/tickets/${owners.id}`, { urgent: true });
+    await c.work.updateTicket(owners.id, { byAgentId: c.worker.id, fixesLive: "checkout is down" });
+    await c.req("PATCH", `/api/tickets/${owners.id}`, { urgent: false });
+    expect(await c.row(owners.id)).toMatchObject({ keptMarkBy: null, keptMarkAt: null });
+    expect((await c.start(owners.id)).held).toMatch(HELD);
+    const ceo = (await c.mcp(c.ceo.id)).client;
+    const t = await c.ticket("ready");
+    const update = async (patch: Record<string, unknown>) => c.reply(await ceo.callTool({ name: "update_ticket", arguments: { ticketId: t.id, reason: "owner asked", ...patch } }));
+    for (const [on, off] of [[{ urgent: true }, { urgent: false }], [{ fixesLive: "sign-in is down" }, { fixesLive: "" }]] as const) {
+      await update(on);
+      expect((await c.row(t.id)).keptMarkBy, JSON.stringify(on)).toBe("ceo");
+      await update(off);
+      expect((await c.row(t.id)).keptMarkBy, JSON.stringify(off)).toBeNull();
+    }
+    expect((await c.start(t.id)).held).toMatch(HELD);
+  });
+
+  it("a ticket an agent files in the owner's Priority 1 feature carries the owner's mark", async () => {
+    const c = (ctx = await setup());
+    await c.four();
+    const [f] = await c.db.insert(features).values({ companyId: c.company.id, title: "Sign-in" }).returning();
+    expect((await c.req("PUT", `/api/features/${f!.id}/priority-one`, { on: true })).statusCode).toBe(200);
+    const made = await c.work.createTicket(c.project.id, { title: "Part of it", assigneeAgentId: c.worker.id, featureId: f!.id, createdByAgentId: c.worker.id, state: "ready" });
+    expect(await c.row(made.id)).toMatchObject({ urgent: true, keptMarkBy: "owner" });
+    expect((await c.start(made.id)).held).toBeNull();
+  });
+
+  it("a company already over its limit (switch-on day) still gives the kept places, and pauses every other start", async () => {
+    const c = (ctx = await setup());
+    await c.limits({ agent: 50, company: 5, kept: 2 });
+    for (let i = 0; i < 7; i++) await c.parked("blocked");
+    const marked = async () => {
+      const t = await c.ticket("ready");
+      await c.req("PATCH", `/api/tickets/${t.id}`, { urgent: true });
+      return t;
+    };
+    expect((await c.start((await c.ticket("ready")).id)).held).toMatch(/the company has 7 tickets in hand \(limit 3; the last 2 places are kept/);
+    for (const t of [await marked(), await marked()]) {
+      expect((await c.start(t.id)).held).toBeNull();
+      expect((await c.row(t.id)).keptPlace).toBe(true);
+    }
+    expect((await c.start((await marked()).id)).held).toMatch(/the company has 9 tickets in hand \(limit 3; all 2 kept places are in use\)/);
+  });
+
+  it("with 60 in hand against 40, one kept start of each kind goes through, the fourth is refused and an ordinary start waits", async () => {
+    const c = (ctx = await setup());
+    const parked = [];
+    for (let i = 0; i < 60; i++) parked.push(await c.parked("blocked", { assigneeAgentId: c.other.id }));
+    const owners = await c.ticket("ready");
+    await c.req("PATCH", `/api/tickets/${owners.id}`, { urgent: true });
+    const ceos = await c.ticket("ready");
+    await (await c.mcp(c.ceo.id)).client.callTool({ name: "update_ticket", arguments: { ticketId: ceos.id, urgent: true, reason: "owner asked" } });
+    const root = await c.ticket("ready");
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: parked[0]!.id, blockerTicketId: root.id, until: "done" });
+    const mainRed = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, mainFailing: true, state: "ready" });
+    expect((await c.start((await c.ticket("ready")).id)).held).toMatch(/the company has 60 tickets in hand \(limit 37; the last 3 places are kept/);
+    for (const t of [owners, ceos, root]) {
+      expect((await c.start(t.id)).held).toBeNull();
+      expect((await c.row(t.id)).keptPlace).toBe(true);
+      await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, t.id));
+    }
+    expect((await c.start(mainRed.id)).held).toMatch(/the company has 63 tickets in hand \(limit 37; all 3 kept places are in use\)/);
+    // A merge frees a kept place, and the fourth goes through.
+    await c.db.update(tickets).set({ mergedAt: new Date() }).where(eq(tickets.id, owners.id));
+    expect((await c.start(mainRed.id)).held).toBeNull();
+  });
+
+  it("an agent cannot get round it with its own tool: Ready to Blocked to In progress is held, and Ready straight to Review is refused", async () => {
+    const c = (ctx = await setup());
+    await c.four();
+    const mine = (await c.mcp(c.worker.id)).client;
+    const t = await c.ticket("ready");
+    const move = async (args: Record<string, unknown>) => c.reply(await mine.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, ...args } }));
+    await move({ state: "blocked", summary: "waiting on a date", blocked_until: new Date(Date.now() + 86_400_000).toISOString() });
+    expect((await c.row(t.id)).systemState).toBe("blocked");
+    expect(await move({ state: "in_progress" })).toContain("did not start: Waiting: Engineer has 4 tickets in hand (limit 4)");
+    expect(await c.row(t.id)).toMatchObject({ systemState: "ready", firstStartedAt: null });
+    expect(await move({ state: "review", summary: "finished" })).toContain("Engineer has 4 tickets in hand (limit 4)");
+    expect(await c.row(t.id)).toMatchObject({ systemState: "ready", firstStartedAt: null });
+  });
+
+  it("a ticket with no assignee is held by the company's limit", async () => {
+    const c = (ctx = await setup());
+    await c.limits({ agent: 50, company: 2, kept: 0 });
+    for (let i = 0; i < 2; i++) await c.parked("blocked");
+    const t = await c.ticket("ready", { assigneeAgentId: null });
+    expect((await c.start(t.id)).held).toMatch(/the company has 2 tickets in hand \(limit 2\)/);
+    expect((await c.row(t.id)).systemState).toBe("ready");
+  });
+
+  it("the update keeps the mark of open tickets marked before it: the owner's, the CEO's and Boss Man's, never an agent's or a manager's", async () => {
+    const c = (ctx = await setup());
+    const ceo = (await c.mcp(c.ceo.id)).client;
+    const mine = (await c.mcp(c.worker.id)).client;
+    const boss = (await c.mcp(c.manager.id)).client;
+    const owners = await c.ticket("ready");
+    await c.req("PATCH", `/api/tickets/${owners.id}`, { urgent: true });
+    const ceoUrgent = await c.ticket("ready");
+    await ceo.callTool({ name: "update_ticket", arguments: { ticketId: ceoUrgent.id, urgent: true, reason: "owner asked" } });
+    const ceoLive = await c.ticket("ready");
+    await ceo.callTool({ name: "update_ticket", arguments: { ticketId: ceoLive.id, fixesLive: "login is down", reason: "live fault" } });
+    // Before this update no ticket carried the mark: Boss Man's history line is what says it opened one for main failing.
+    const system = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, state: "ready" });
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: system.id, kind: "main_ci_failure", summary: "Opened for a failing step on main" });
+    const otherOwn = await c.work.createTicket(c.project.id, { title: "Leaked secret", assigneeAgentId: c.worker.id, urgent: true, state: "ready" });
+    const ownLive = await c.ticket("ready");
+    await mine.callTool({ name: "set_ticket_state", arguments: { ticketId: ownLive.id, state: "ready", fixesLive: "checkout is down", summary: "this one is urgent" } });
+    const managers = await c.ticket("ready");
+    await boss.callTool({ name: "update_ticket", arguments: { ticketId: managers.id, urgent: true, reason: "needed soon" } });
+    expect((await c.row(managers.id)).urgent).toBe(true);
+    const drizzle = join(dirname(fileURLToPath(import.meta.url)), "..", "drizzle");
+    const sqlText = readFileSync(join(drizzle, readdirSync(drizzle).find((f) => f.endsWith("_work_in_hand.sql"))!), "utf8");
+    const backfill = sqlText.slice(sqlText.indexOf("-- Marks made before this update"), sqlText.indexOf("CREATE FUNCTION"));
+    expect(backfill).toContain("UPDATE \"tickets\" k SET");
+    await c.db.execute(sql.raw("UPDATE tickets SET kept_mark_by = NULL, kept_mark_at = NULL"));
+    await c.db.execute(sql.raw(backfill));
+    const by = async (id: string) => (await c.row(id)).keptMarkBy;
+    expect([await by(owners.id), await by(ceoUrgent.id), await by(ceoLive.id), await by(system.id), await by(otherOwn.id), await by(ownLive.id), await by(managers.id)]).toEqual(["owner", "ceo", "ceo", "system", null, null, null]);
   });
 
   describe("the unstarted root of a wait", () => {
@@ -273,6 +413,27 @@ describe("the kept places", () => {
       const second = await c.ticket("ready");
       await waits(c, second, blocked!);
       expect((await c.start(second.id)).held).toMatch(/has 5 tickets in hand \(limit 5/);
+    });
+
+    it("is the root through a chain: started work waits on a ticket that waits on it", async () => {
+      const c = (ctx = await setup());
+      const [, blocked] = await c.four();
+      const root = await c.ticket("ready");
+      const middle = await c.ticket("backlog", { assigneeAgentId: c.other.id });
+      await waits(c, middle, blocked!);
+      await waits(c, root, middle);
+      expect((await c.start(root.id)).held).toBeNull();
+    });
+
+    it("does not pass the in-progress limit", async () => {
+      const c = (ctx = await setup());
+      await c.parked("in_progress");
+      await c.parked("in_progress");
+      const blocked = await c.parked("blocked");
+      await c.parked("blocked");
+      const root = await c.ticket("ready");
+      await waits(c, root, blocked);
+      expect((await c.start(root.id)).held).toMatch(/at the limit of 2 in-progress tickets/);
     });
 
     it("is not a root when it waits on something itself", async () => {
@@ -330,14 +491,17 @@ describe("the kept places", () => {
     await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, k2.id));
     const k3 = await marked();
     const r = await c.start(k3.id);
-    expect(r.held).toMatch(/the company has 5 tickets in hand \(limit 5, every kept place is used\)/);
+    expect(r.held).toMatch(/the company has 5 tickets in hand \(limit 3; all 2 kept places are in use\)/);
     expect(r.ticket.systemState).toBe("ready");
   });
 
-  it("Boss Man's own urgent ticket (no agent behind it) takes a kept place", async () => {
+  it("the ticket Boss Man opens because main is failing takes a kept place; its other urgent tickets do not", async () => {
     const c = (ctx = await setup());
     await c.four();
-    const made = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, state: "ready" });
+    const other = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, state: "ready" });
+    expect((await c.row(other.id)).keptMarkBy).toBeNull();
+    expect((await c.start(other.id)).held).toMatch(HELD);
+    const made = await c.work.createTicket(c.project.id, { title: "Main CI is red", assigneeAgentId: c.worker.id, urgent: true, mainFailing: true, state: "ready" });
     expect((await c.row(made.id)).keptMarkBy).toBe("system");
     expect((await c.start(made.id)).held).toBeNull();
   });
@@ -479,6 +643,12 @@ describe("the limits are the owner's", () => {
     expect(await c.db.select().from(settings).where(eq(settings.key, "work_in_hand_limits"))).toHaveLength(0);
   });
 
+  it("with nothing saved, the limit per agent is never below an in-progress limit the owner had raised", async () => {
+    const c = (ctx = await setup());
+    expect((await c.req("PUT", "/api/wip-limits", { agent: 6, company: null })).statusCode).toBe(200);
+    expect(await readInHandLimits(c.db)).toEqual({ agent: 6, company: 40, kept: 3 });
+  });
+
   it("a bad stored value never loosens the limit: the defaults apply", async () => {
     const c = (ctx = await setup());
     for (const value of [{ agent: 0, company: 40, kept: 3 }, { agent: 4, company: 3, kept: 5 }, { agent: "9", company: 40, kept: 3 }, [], "no limit"]) {
@@ -547,8 +717,8 @@ describe("the first-start time", () => {
   it("the backfill finds the first start in the history, and a ticket now in review or progress with no such line from its last change", async () => {
     const c = (ctx = await setup());
     const withLine = await c.ticket("ready");
-    const at1 = new Date("2020-01-02T03:04:05Z");
-    const at2 = new Date("2020-02-03T04:05:06Z");
+    const at1 = new Date(Date.now() - 60 * 86_400_000);
+    const at2 = new Date(Date.now() - 30 * 86_400_000);
     await c.db.insert(activity).values([
       { companyId: c.company.id, ticketId: withLine.id, kind: "state", summary: "ready -> in_progress: Boss Man: started", at: at2 },
       { companyId: c.company.id, ticketId: withLine.id, kind: "state", summary: "backlog -> in_progress", at: at1 },

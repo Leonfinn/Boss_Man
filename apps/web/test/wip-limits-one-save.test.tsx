@@ -82,6 +82,20 @@ describe("Work in hand and in progress section", () => {
     expect(screen.queryByLabelText(/merges are waiting/)).toBeNull();
   });
 
+  it("won't save a work-in-hand limit below the in-progress one, and says why", async () => {
+    const calls: Call[] = [];
+    stubFetchByUrl(routes(calls));
+    render(<WipLimits company={company} onChanged={() => {}} />);
+    const agent = (await screen.findByLabelText("Work in hand per agent")) as HTMLInputElement;
+    const save = screen.getAllByRole("button", { name: /^Save/ })[0] as HTMLButtonElement;
+    fireEvent.change(agent, { target: { value: "1" } });
+    expect(save.disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("Work in hand per agent (1) can't be below the tickets in progress per agent (2)");
+    fireEvent.change(agent, { target: { value: "2" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(save.disabled).toBe(false);
+  });
+
   it("saves the work-in-hand limits to their own endpoint with the kept places unchanged, and there is no way to leave them empty", async () => {
     const calls: Call[] = [];
     stubFetchByUrl(routes(calls));

@@ -192,11 +192,12 @@ export async function readInHandLimits(db: Db): Promise<InHandLimits> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, WORK_IN_HAND_KEY));
   const v = row?.value as Partial<InHandLimits> | undefined;
   const ok = (n: unknown, min: number) => typeof n === "number" && Number.isInteger(n) && n >= min;
-  if (!v || !ok(v.agent, 1) || !ok(v.company, 1) || !ok(v.kept, 0) || v.kept! > v.company!) return { ...DEFAULT_IN_HAND_LIMITS };
+  // With nothing saved, the per-agent default is never below an in-progress limit the owner had already raised.
+  if (!v || !ok(v.agent, 1) || !ok(v.company, 1) || !ok(v.kept, 0) || v.kept! > v.company!) return { ...DEFAULT_IN_HAND_LIMITS, agent: Math.max(DEFAULT_IN_HAND_LIMITS.agent, (await readWipLimits(db)).agent ?? 0) };
   return { agent: v.agent!, company: v.company!, kept: v.kept! };
 }
 
-/** An agent's kept start may be its agent's fifth: one place over the agent limit (the design's "its agent's fifth"). */
+/** How many kept places one agent may hold at once: a kept start may be its agent's fifth (the design's "its agent's fifth"). */
 export const KEPT_AGENT_EXTRA = 1;
 
 /**
@@ -218,6 +219,9 @@ const inHandWhere = (scope: { agentId?: string; companyId: string; exceptId?: st
 
 export const workInHandCount = (db: Db, scope: { agentId?: string; companyId: string; exceptId?: string }) => countWip(db, inHandWhere(scope));
 
+/** The tickets in hand that took a kept place when they started (`kept_place`, written by the move). */
+const keptPlacesInUse = (db: Db, scope: { agentId?: string; companyId: string; exceptId?: string }) => countWip(db, and(inHandWhere(scope), eq(tickets.keptPlace, true)));
+
 /** The tickets behind the count, oldest first, as "BOS-4" refs: the reason a held start names. */
 export async function workInHandRefs(db: Db, scope: { agentId?: string; companyId: string; exceptId?: string }): Promise<string[]> {
   const rows = await db.select({ number: tickets.number, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(inHandWhere(scope)).orderBy(asc(tickets.number));
@@ -231,23 +235,31 @@ export const hasKeptMark = (t: Marks): boolean =>
   (t.keptMarkBy === "owner" || t.keptMarkBy === "ceo" || t.keptMarkBy === "system") && (t.urgent || !!t.fixesLive?.trim() || !!t.fixesMergeCheck);
 
 /**
- * BOS-4466: the unstarted root of a wait: not started, nothing of its own open that it waits on, and a started, unfinished ticket
- * waits on it through a link still open. Starting it is what lets that waiting work move, so it may be its agent's fifth.
+ * BOS-4466: the unstarted root of a wait: not started, nothing of its own open that it waits on, and started, unfinished work
+ * waits on it through links still open, directly or through a chain. Starting it is what lets that work move.
  */
 export async function isRootOfWait(db: Db, t: Pick<typeof tickets.$inferSelect, "id" | "firstStartedAt">): Promise<boolean> {
   if (t.firstStartedAt) return false;
   if (await ticketIsBlocked(db, t.id)) return false;
-  const [r] = await db
-    .select({
-      n: sql<number>`(select count(*) from ticket_dependencies d
-        join tickets w on w.id = d.blocked_ticket_id
-        join tickets b on b.id = d.blocker_ticket_id
-        where d.blocker_ticket_id = ${t.id} and ${ticketBlockerOpenSql("d", "b")}
-          and w.first_started_at is not null and w.merged_at is null and w.system_state <> 'done' and w.assigned_to_owner = false)::int`,
-    })
-    .from(tickets)
-    .where(eq(tickets.id, t.id));
-  return (r?.n ?? 0) > 0;
+  const seen = new Set([t.id]);
+  let below = [t.id];
+  while (below.length) {
+    const waiting = await db
+      .select({ id: tickets.id, firstStartedAt: tickets.firstStartedAt, assignedToOwner: tickets.assignedToOwner })
+      .from(tickets)
+      .where(
+        and(
+          ne(tickets.systemState, "done"),
+          isNull(tickets.mergedAt),
+          sql`exists (select 1 from ticket_dependencies d join tickets b on b.id = d.blocker_ticket_id
+            where d.blocked_ticket_id = ${tickets.id} and ${inArray(sql`b.id`, below)} and ${ticketBlockerOpenSql("d", "b")})`,
+        ),
+      );
+    if (waiting.some((w) => w.firstStartedAt && !w.assignedToOwner)) return true;
+    below = waiting.map((w) => w.id).filter((id) => !seen.has(id));
+    for (const id of below) seen.add(id);
+  }
+  return false;
 }
 
 /** A kept place: the owner's or the CEO's urgent or live-fix mark, or the unstarted root of a wait. */
@@ -380,48 +392,66 @@ export async function agentLimitHold(db: Db, t: Marks & Pick<typeof tickets.$inf
 }
 
 /**
- * Whether a move of `t` into in_progress is a new start that the limit holds. Only backlog or ready tickets
- * are held, and never one that was in progress before, except a ticket a failed quick check sent back to Ready because its agent was
- * at the limit (`wipHeldAt` set, BOS-4062): it waits for the agent's limit alone, not for the merge line or a run.
- *
- * BOS-4466: every start is first checked against the one count of work in hand (`workInHandCount`: started, not merged or done,
- * whatever the column), per agent and per company. A kept start (`keptStart`: the owner's or the CEO's urgent or live-fix mark, or the
- * unstarted root of a wait) may go one over the agent limit and into the company's last `kept` places; nothing else passes. An
- * agent's own mark is no way round. `urgentOver` says a kept start went over a limit an ordinary one would have met (the caller
- * says so on the ticket).
+ * BOS-4466: every start is checked against the one count of work in hand (`workInHandCount`: started, not merged or done, whatever
+ * the column), per agent and per company. A kept start (`keptStart`: the owner's or the CEO's urgent or live-fix mark, or the
+ * unstarted root of a wait) that finds no ordinary room takes a kept place: at most `kept` in use in the company, and an agent at
+ * its own limit holds only one, however far the count already is over the limit. `keptPlace` says so, for the move to write on the ticket.
  */
-export async function agentWipHold(db: Db, t: typeof tickets.$inferSelect, opts: { by?: string | null } = {}): Promise<{ hold: WipHold | null; urgentOver: boolean }> {
-  const none = { hold: null, urgentOver: false };
-  if (!t.assigneeAgentId || (t.systemState !== "backlog" && t.systemState !== "ready")) return none;
-  if (await wasStarted(db, t.id)) return t.wipHeldAt ? { hold: await agentLimitHold(db, t), urgentOver: false } : none;
-  const limits = await readWipLimits(db);
+export async function inHandHold(db: Db, t: typeof tickets.$inferSelect): Promise<{ hold: WipHold | null; keptPlace: boolean }> {
+  const none = { hold: null, keptPlace: false };
+  if (t.assignedToOwner) return none;
   const hand = await readInHandLimits(db);
+  const company = { companyId: t.companyId, exceptId: t.id };
+  const own = t.assigneeAgentId ? { ...company, agentId: t.assigneeAgentId } : null;
+  const mine = own ? await workInHandCount(db, own) : 0;
+  const all = await workInHandCount(db, company);
+  const agentFull = !!own && mine >= hand.agent;
+  const companyFull = all >= hand.company - hand.kept;
+  if (!agentFull && !companyFull) return none;
   const kept = await keptStart(db, t);
+  if (agentFull && !(kept && (await keptPlacesInUse(db, own)) < KEPT_AGENT_EXTRA)) {
+    const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, own.agentId));
+    const limit = kept && mine > hand.agent ? hand.agent + KEPT_AGENT_EXTRA : hand.agent;
+    const why = !kept ? "" : mine > hand.agent ? `, a kept place is one more than the usual ${hand.agent}` : ", and its one kept place is taken";
+    const refs = await workInHandRefs(db, own);
+    return { hold: { scope: "in_hand", limit, reason: `Waiting: ${a?.name ?? "the agent"} has ${plural(mine, "ticket", "tickets")} in hand (limit ${limit}${why}): ${refs.join(", ")}; this starts when one is merged, done or cancelled.` }, keptPlace: false };
+  }
+  if (companyFull && !(kept && (await keptPlacesInUse(db, company)) < hand.kept)) {
+    const limit = hand.company - hand.kept;
+    const why = !hand.kept ? "" : kept ? `; all ${hand.kept} kept places are in use` : `; the last ${hand.kept} places are kept for work the owner or the CEO marks urgent and for the root of a wait`;
+    return { hold: { scope: "in_hand", limit, reason: `Waiting: the company has ${plural(all, "ticket", "tickets")} in hand (limit ${limit}${why}); this starts when one is merged, done or cancelled.` }, keptPlace: false };
+  }
+  return { hold: null, keptPlace: true };
+}
+
+/** Why a ticket never started may not go to Review now (that would start it past the limit), or null. */
+export async function unstartedReviewRefusal(db: Db, ticketId: string): Promise<string | null> {
+  const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+  if (!t || t.systemState === "review" || (await wasStarted(db, t.id))) return null;
+  return (await inHandHold(db, t)).hold?.reason ?? null;
+}
+
+/**
+ * Whether a move of `t` into in_progress is a new start that a limit holds. A ticket never started is held; one that was in progress
+ * before is not, except a ticket a failed quick check sent back to Ready because its agent was at the limit (`wipHeldAt` set,
+ * BOS-4062): it waits for the agent's limit alone, not for the merge line or a run. Readers ask about Backlog and Ready tickets
+ * only; `starting` is the move itself, which holds a never-started ticket whichever column it comes from (BOS-4466).
+ *
+ * The work-in-hand limit (`inHandHold`) comes first. `urgentOver` says a start went over a limit an ordinary one would have met
+ * (the caller says so on the ticket).
+ */
+export async function agentWipHold(db: Db, t: typeof tickets.$inferSelect, opts: { by?: string | null; starting?: boolean } = {}): Promise<{ hold: WipHold | null; urgentOver: boolean; keptPlace: boolean }> {
+  const none = { hold: null, urgentOver: false, keptPlace: false };
+  if (!opts.starting && t.systemState !== "backlog" && t.systemState !== "ready") return none;
+  if (await wasStarted(db, t.id)) return t.wipHeldAt ? { ...none, hold: await agentLimitHold(db, t) } : none;
+  const inHand = await inHandHold(db, t);
+  if (inHand.hold || !t.assigneeAgentId) return { ...inHand, urgentOver: !inHand.hold && inHand.keptPlace };
+  const limits = await readWipLimits(db);
   let hold: WipHold | null = null;
-  let over = false; // a kept start went past a limit an ordinary start would have met
-  // One count of work in hand, per agent and per company (BOS-4466). The kept start is allowed one more for its agent and the last `kept` places of the company.
+  let over = inHand.keptPlace; // a start went past a limit an ordinary one would have met
   const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, t.assigneeAgentId));
   const name = a?.name ?? "the agent";
-  const agentCap = hand.agent + (kept ? KEPT_AGENT_EXTRA : 0);
-  const mine = await workInHandCount(db, { agentId: t.assigneeAgentId, companyId: t.companyId, exceptId: t.id });
-  if (mine >= agentCap) {
-    const refs = await workInHandRefs(db, { agentId: t.assigneeAgentId, companyId: t.companyId, exceptId: t.id });
-    hold = { scope: "in_hand", limit: agentCap, reason: `Waiting: ${name} has ${plural(mine, "ticket", "tickets")} in hand (limit ${agentCap}${kept ? ", a kept place is one more than the usual " + hand.agent : ""}): ${refs.join(", ")}; this starts when one is merged, done or cancelled.` };
-  } else {
-    if (kept && mine >= hand.agent) over = true;
-    const all = await workInHandCount(db, { companyId: t.companyId, exceptId: t.id });
-    const companyCap = kept ? hand.company : hand.company - hand.kept;
-    if (all >= companyCap) {
-      const full = all >= hand.company;
-      hold = {
-        scope: "in_hand",
-        limit: companyCap,
-        reason: `Waiting: the company has ${plural(all, "ticket", "tickets")} in hand (limit ${companyCap}${kept || !hand.kept ? "" : `; the last ${hand.kept} places are kept for work the owner or the CEO marks urgent and for the root of a wait`}${full && kept ? ", every kept place is used" : ""}); this starts when one is merged, done or cancelled.`,
-      };
-    } else if (kept && all >= hand.company - hand.kept) over = true;
-  }
-  if (hold) return { hold, urgentOver: false };
-  // The in-progress limits stay beside it (at most 2 of the 4 in progress, as before). A kept start passes them too, as an urgent one did.
+  // The in-progress limits stay beside it (at most 2 of the 4 in progress, as before). An owner's or CEO's mark passes them; a root of a wait does not.
   if (limits.agent != null) {
     const n = await agentWipCount(db, t.assigneeAgentId, t.id);
     if (n >= limits.agent) {
@@ -433,18 +463,18 @@ export async function agentWipHold(db: Db, t: typeof tickets.$inferSelect, opts:
     const n = await countInProgress(db, eq(tickets.companyId, t.companyId), t.id, "company");
     if (n >= limits.company) hold = { limit: limits.company, scope: "company", reason: `Waiting: the company is at the limit of ${limits.company} in-progress tickets; starts when one finishes.` };
   }
-  if (hold && (kept || jumpsLimits(t))) {
+  if (hold && jumpsLimits(t)) {
     hold = null;
     over = true;
   }
   // The queue hold (BOS-1489) is checked first and named first: a long queue of checks is why nothing starts, whatever the agent's own room.
   // BOS-2201: queueStartHold lets a ticket that `jumpsLimits` and the CEO's own tickets past both of its limits (startHoldExempt).
   const queue = await queueStartHold(db, t);
-  if (queue) return { hold: queue, urgentOver: false };
+  if (queue) return { ...none, hold: queue };
   // BOS-1908: the agent is running another ticket, so a start for it waits as its Next up. A limit's own hold above wins; a ticket
   // that `jumpsLimits` and the agent's own move of its own ticket start as before (parked in progress).
   if (!hold && !jumpsLimits(t) && !(opts.by && opts.by === t.assigneeAgentId)) hold = await nextUpHold(db, t);
-  return { hold, urgentOver: !hold && over };
+  return { hold, urgentOver: !hold && over, keptPlace: !hold && inHand.keptPlace };
 }
 
 /** Ready tickets whose start a WIP limit has refused (`wip_held_at` set), with the limit that refuses each one now (BOS-1479). */
@@ -462,7 +492,7 @@ export async function heldReadyTickets(db: Db, companyId: string): Promise<{ tic
 export async function wipQueuedNote(db: Db, ticketId: string | null | undefined): Promise<string> {
   if (!ticketId) return "";
   const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
-  if (!t) return "";
+  if (!t?.assigneeAgentId) return "";
   const { hold } = await agentWipHold(db, t);
   if (hold?.scope === "queue" || hold?.scope === "next_up" || hold?.scope === "in_hand") return ` Queued in Ready, not started. ${hold.reason}`;
   return hold ? ` Queued in Ready: the agent is at its WIP limit (${hold.limit} in-progress ticket${hold.limit === 1 ? "" : "s"}), so this has not started; it starts when one of their tickets finishes.` : "";

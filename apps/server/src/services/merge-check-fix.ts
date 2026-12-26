@@ -126,7 +126,7 @@ async function start(db: Db, wake: Wake | undefined, input: Start): Promise<{ sa
   const [marked] = await db.select().from(tickets).where(eq(tickets.id, t.id));
   const { hold } = await agentWipHold(db, marked!, { by: input.byAgentId });
   if (hold?.scope === "in_hand") {
-    const kept = hasKeptMark(marked!) ? "" : " Your own mark gives it a kept place.";
+    const kept = hasKeptMark(marked!) ? "" : " If you mark it urgent yourself, it may take a kept place.";
     await tellCeo("in hand", `, but the work-in-hand limit holds it, so ${who} was not woken. ${hold.reason}${kept}`);
     return done(`It is marked as the fix, ${moved}but ${who} was not woken. ${hold.reason}`);
   }

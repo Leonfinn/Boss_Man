@@ -7,7 +7,7 @@ import type { SystemState } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, tickets, workflowColumns } from "../db/schema.js";
 import { record } from "./activity.js";
-import { agentWipHold, cantMoveSql, countWip } from "./agent-wip.js";
+import { agentWipHold, cantMoveSql, countWip, inHandHold, wasStarted } from "./agent-wip.js";
 import { lineEvent } from "./merge-line.js";
 import { clearCeoCheckWatch, clearLiveFixTrusted } from "./ceo-check-watch.js";
 import { WorkError } from "./ticket-links.js";
@@ -116,9 +116,20 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
   let held: string | null = null;
   let urgentOver = false;
   let nextUp = false;
-  if (target === "in_progress" && (t.systemState === "backlog" || t.systemState === "ready") && !(opts.overLimit && !opts.internal) && !opts.projectId) {
-    const r = await agentWipHold(db, t, { by: opts.by });
+  // BOS-4466: a ticket never started is a new start whichever column it comes from, and going straight to Review starts it too.
+  const fromQueue = t.systemState === "backlog" || t.systemState === "ready";
+  const unstarted = target !== t.systemState && (target === "in_progress" || target === "review") && !(await wasStarted(db, t.id));
+  const gated = !(opts.overLimit && !opts.internal) && !opts.projectId;
+  let keptPlace = false;
+  if (gated && target === "review" && unstarted) {
+    const r = await inHandHold(db, t);
+    if (r.hold) throw new WorkError(409, r.hold.reason);
+    keptPlace = r.keptPlace;
+  }
+  if (gated && target === "in_progress" && (fromQueue || unstarted)) {
+    const r = await agentWipHold(db, t, { by: opts.by, starting: true });
     urgentOver = r.urgentOver;
+    keptPlace = r.keptPlace;
     if (r.hold) {
       nextUp = r.hold.scope === "next_up" && !r.hold.second;
       const ready = t.systemState === "ready" ? { id: t.columnId } : (await db.select().from(workflowColumns).where(and(eq(workflowColumns.projectId, boardId), eq(workflowColumns.systemState, "ready"))).orderBy(asc(workflowColumns.position)))[0];
@@ -140,6 +151,7 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
   // The field rules.
   const changed = target !== t.systemState;
   const fields: Partial<typeof tickets.$inferInsert> = { ...opts.fields };
+  if (keptPlace) fields.keptPlace = true;
   if (held) Object.assign(fields, { stateNote: held, stateNoteAt: at, stateNoteStaleAt: null });
   else if (target === "in_progress" && fields.stateNote === undefined && t.wipHeldAt) fields.stateNote = null;
   // The hold is a field, so a later state note can't erase it (BOS-1180): set when held, kept while the ticket stays in Ready, cleared on leaving it.

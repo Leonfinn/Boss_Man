@@ -1400,7 +1400,9 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
   const [ha, hc, a, c, q, o] = [parse(v.handAgent), parse(v.handCompany), parse(v.agent), parse(v.company), parse(v.checks), parse(v.owner)];
   const okHold = (n: number | null) => n === null || (Number.isInteger(n) && n >= 1 && n <= 1000);
   const okHand = (n: number | null, max: number) => n !== null && Number.isInteger(n) && n >= 1 && n <= max;
-  const valid = okHand(ha, 50) && okHand(hc, 1000) && hc! >= h.kept && (a === null || (Number.isInteger(a) && a >= 1 && a <= 50)) && (c === null || (Number.isInteger(c) && c >= 1 && c <= 1000)) && (!company || (okHold(q) && okHold(o)));
+  // The server refuses this pair; say so before Save writes the first half of the form.
+  const handBelowProgress = a !== null && ha !== null && ha < a;
+  const valid = !handBelowProgress && okHand(ha, 50) && okHand(hc, 1000) && hc! >= h.kept && (a === null || (Number.isInteger(a) && a >= 1 && a <= 50)) && (c === null || (Number.isInteger(c) && c >= 1 && c <= 1000)) && (!company || (okHold(q) && okHold(o)));
   const dirty = !!edit && (v.handAgent !== base.handAgent || v.handCompany !== base.handCompany || v.agent !== base.agent || v.company !== base.company || (!!company && (v.checks !== base.checks || v.owner !== base.owner)));
   return (
     <Section id="wip-limits-h" title="Work in hand and in progress">
@@ -1415,7 +1417,7 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
         <label htmlFor="hand-company">Work in hand, whole company</label>
         <input id="hand-company" type="number" min={1} max={1000} value={v.handCompany} onChange={(e) => setEdit({ ...v, handCompany: e.target.value })} style={{ width: 100 }} />
         <p className="muted" style={{ fontSize: 14 }} data-testid="kept-places">
-          Default {h.defaults.company}. The last {h.kept} places are kept: only a ticket you or the CEO marked urgent or as fixing a live fault, and the first ticket of a chain that started work is waiting on, may use them; a kept ticket may be its agent's one over the limit. An agent's own urgent or live-fix mark does not take one. Only you can change these limits; each change is written in the company's history.
+          Default {h.defaults.company}. The last {h.kept} places are kept, so at most {h.kept} tickets hold one at a time. They stay open even when the company is already over its number. A ticket may take one if you or the CEO marked it urgent or as fixing a live fault, if it is the urgent ticket Boss Man opens itself when the main branch is failing, or if it is the first ticket of a chain that started work is waiting on. An agent already at its limit may go one over this way, one ticket at a time. An agent's own urgent or live-fix mark does not take one. Only you can change these limits; each change is written in the company's history.
         </p>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -1432,6 +1434,11 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
       </div>
       {company ? <HoldStarts v={v} onChange={(next) => setEdit({ ...v, ...next })} /> : null}
       <div>
+        {handBelowProgress ? (
+          <p role="alert" style={{ fontSize: 14 }}>
+            Work in hand per agent ({ha}) can't be below the tickets in progress per agent ({a}). Change one of them to save.
+          </p>
+        ) : null}
         <SaveButton
           dirty={dirty}
           saved={saved}
