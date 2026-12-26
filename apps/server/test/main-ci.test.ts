@@ -586,6 +586,25 @@ describe("the main-CI watcher", () => {
     expect(DAILY_INSTALL_STEP).toBe(INSTALL);
   });
 
+  it("BOS-4225: a gate-only daily install run stores no result but records when the workflow was first seen", async () => {
+    ctx = await setup();
+    const c = ctx;
+    // Ordinary CI says nothing about the daily install workflow.
+    c.gh.runs = [run(94, "success", sha("a"))];
+    await c.service.run();
+    const [before] = await c.db.select().from(settings).where(eq(settings.key, `main_ci:${c.project.id}`));
+    expect((before!.value as { dailyInstallSeenAt?: string }).dailyInstallSeenAt).toBeUndefined();
+
+    // A gate-only daily run tests nothing, so no result is stored, but the workflow has now been seen.
+    c.gh.runs = [dailyRun(95, "success"), ...c.gh.runs];
+    c.gh.jobs[95] = [gateJob("success"), skippedMachines];
+    await c.service.run();
+    expect(await latestDailyInstall(c.db, c.company.id)).toBeNull();
+    const [after] = await c.db.select().from(settings).where(eq(settings.key, `main_ci:${c.project.id}`));
+    const seenAt = (after!.value as { dailyInstallSeenAt?: string }).dailyInstallSeenAt;
+    expect(Number.isFinite(Date.parse(seenAt ?? ""))).toBe(true);
+  });
+
   it("BOS-4139: a red gate after a pass keeps the pass, opens a quiet could-not-run ticket, and the next gate clears it", async () => {
     ctx = await setup();
     const c = ctx;
