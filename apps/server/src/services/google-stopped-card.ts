@@ -79,20 +79,23 @@ const reword = async (db: Db, id: string, was: string, question: string) => {
 
 /**
  * The owner's card of the stop that is on, if it has one: reworded while open, opened again when Boss Man closed it because the
- * CEO could work, left alone once answered. The row keeps its notice, so the owner isn't told twice. False: this stop has no card yet.
+ * CEO could work. The row keeps its notice, so the owner isn't told twice. False: there is no card yet, or a person dealt with it;
+ * the raise then follows the rule for every answered alert (card-keys.ts, BOS-4788: quiet for a day, then a new card).
  */
 export async function ownerCardAgain(db: Db, companyId: string, question: string): Promise<boolean> {
   const [card] = await db.select({ id: decisions.id, status: decisions.status, question: decisions.question }).from(decisions).where(eq(decisions.dedupeKey, stoppedOwnerKey(companyId))).limit(1);
   if (!card) return false;
-  if (card.status === "open") await reword(db, card.id, card.question, question);
-  if (card.status === "withdrawn") {
-    const [back] = await db
-      .update(decisions)
-      .set({ status: "open", answeredAt: null, question, context: sql`${mergeContext({})} - 'withdrawn'` })
-      .where(and(eq(decisions.id, card.id), eq(decisions.status, "withdrawn"), sql`${decisions.context}->'withdrawn'->>'by' = 'system'`))
-      .returning({ id: decisions.id });
-    if (back) await record(db, { companyId, kind: "decision_reopened", summary: `Boss Man opened "${question.slice(0, 120)}" again: the CEO can't deal with it after all` });
+  if (card.status === "open") {
+    await reword(db, card.id, card.question, question);
+    return true;
   }
+  const [back] = await db
+    .update(decisions)
+    .set({ status: "open", answeredAt: null, question, context: sql`${mergeContext({})} - 'withdrawn'` })
+    .where(and(eq(decisions.id, card.id), eq(decisions.status, "withdrawn"), sql`${decisions.context}->'withdrawn'->>'by' = 'system'`))
+    .returning({ id: decisions.id });
+  if (!back) return false;
+  await record(db, { companyId, kind: "decision_reopened", summary: `Boss Man opened "${question.slice(0, 120)}" again: the CEO can't deal with it after all` });
   return true;
 }
 

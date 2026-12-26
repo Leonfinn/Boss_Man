@@ -493,7 +493,7 @@ describe("a runner that isn't starting agy", () => {
     expect(await notices(c)).toBe(2);
   });
 
-  it("a card the owner answered stays answered for the rest of the stop, whatever the CEO does", async () => {
+  it("a card the owner answered stays quiet for a day, whatever the CEO does; still stopped and stuck after that is a new card (BOS-4788)", async () => {
     const c = (ctx = await setup());
     const g = await c.google();
     await c.agentOn(g.id, "gemini-3-pro");
@@ -501,12 +501,15 @@ describe("a runner that isn't starting agy", () => {
     await limit(true);
     await stopped(c, OPEN, true);
     const [card] = await ownerCards(c);
-    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, card!.id));
+    await c.db.update(decisions).set({ status: "answered", answeredAt: new Date() }).where(eq(decisions.id, card!.id));
     await limit(false);
     await c.alerts.sweep();
     await limit(true);
     await stopped(c, OPEN, true);
     expect((await ownerCards(c)).map((d) => d.status)).toEqual(["answered"]);
+    await c.db.update(decisions).set({ answeredAt: new Date(Date.now() - 25 * 3_600_000) }).where(eq(decisions.id, card!.id));
+    await stopped(c, OPEN, true);
+    expect((await ownerCards(c)).map((d) => d.status).sort()).toEqual(["answered", "open"]);
   });
 
   it("a CEO both paused and on Google: the card has the steps for both, and drops each once it is done, with no second notice", async () => {
