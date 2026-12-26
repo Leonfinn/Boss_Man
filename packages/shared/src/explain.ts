@@ -604,6 +604,9 @@ function plainPaths(s: string): string {
  * that points at a reserved entry isn't followed, and a bare name is judged only after a `cd /tmp` (cwd is unknown).
  */
 export function removesReservedTmpEntry(command: string): boolean {
+  // Every REMOVER word holds one of these, and reading the segments only drops quotes and backslashes from inside a word:
+  // without one there is nothing to split up (BOS-4780). Keep in step with REMOVER.
+  if (!/rm|unlink|remove/.test(command.replace(/["'\\]/g, ""))) return false;
   const segs = segments(command).map(plainPaths);
   const cdTmp = CD_TMP.test(plainPaths(command));
   const reservedNamed = (s: string) => [...s.matchAll(TMP_CHILD)].some((m) => mayBeReservedName(m[1] ?? ""));

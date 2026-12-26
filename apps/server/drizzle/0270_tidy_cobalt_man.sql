@@ -1,0 +1,1 @@
+ALTER TABLE "provider_usage_readings" ADD COLUMN "detail" jsonb;

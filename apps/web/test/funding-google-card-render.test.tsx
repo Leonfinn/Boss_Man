@@ -56,7 +56,7 @@ const base: FundingSource = { id: "11111111-2222-4333-8444-555555555555", name: 
 const waiting = renderToStaticMarkup(<GoogleAccount source={{ ...base, signinState: "signed_out" }} startLink={{ url: "https://accounts.google.com/o/oauth2/v2/auth?state=made-up", expiresAt: "2026-12-03T19:00:00Z" }} />);
 const signedIn = renderToStaticMarkup(<GoogleAccount source={{ ...base, id: "22222222-2222-4333-8444-555555555555", signinState: "signed_in" }} />);
 // BOS-4616: signed in, but the runner isn't starting Google's tool. The longest reason the runner sends.
-const STOP = "Google agents are waiting because Boss Man couldn't confirm that Google's agy tool 1.5.24 keeps other programs on this machine away from its sign-in: it stopped before its local ports could be checked. It is checked again within 10 minutes. Other agents are not affected.";
+const STOP = "Google agents are waiting because Boss Man couldn't confirm that Google's agy tool 1.5.24 keeps other programs on this machine away from its sign-in: this machine can't check which programs that tool starts (prctl(PR_SET_NO_NEW_PRIVS): Operation not permitted); it needs Linux 5.5 or newer. It is checked again within 10 minutes. Other agents are not affected.";
 const stopped = renderToStaticMarkup(<GoogleAccount source={{ ...base, id: "33333333-2222-4333-8444-555555555555", signinState: "signed_in", signinStopReason: STOP }} />);
 const neverRead = renderToStaticMarkup(<GoogleAccount source={{ ...base, id: "44444444-2222-4333-8444-555555555555", signinState: "unknown", signinStopReason: STOP }} />);
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card source-card" data-state="waiting">${waiting}</section><section class="card source-card" data-state="signed-in">${signedIn}</section><section class="card source-card" data-state="stopped">${stopped}</section><section class="card source-card" data-state="never-read">${neverRead}</section></main></body></html>`;
@@ -110,10 +110,12 @@ describe.skipIf(!browser)("the Google subscription card in a real browser (BOS-3
         expect(wait.buttons).toEqual(["Get a new link", "Check now", "Send code"]);
         expect(wait.text).toMatch(/personal Google Account \(not Workspace\)/);
         expect(wait.text).toMatch(/never reaches Boss Man's server/);
-        // Security round 1 (B2): before the owner picks an account, the card says agents can read the sign-in and
-        // that it reaches the account's Cloud projects, in both states, and the warning fits the card.
+        // Security round 1 (B2): before the owner picks an account, the card says when agents can read the sign-in (BOS-4549:
+        // with the fence off, and that the fence is not a full answer) and that it reaches the account's Cloud projects, in
+        // both states, and the warning fits the card.
         for (const c of [wait, done]) {
-          expect(c.text).toContain("Agents on Google models can read this sign-in.");
+          expect(c.text).toContain("With the agent fence off, agents on Google models can read this sign-in.");
+          expect(c.text).toMatch(/With the agent fence on .* an agent that tried on purpose might still find a way/);
           expect(c.text).toMatch(/Google Cloud projects/);
           expect(c.text).toMatch(/Google Account you keep only for this/);
         }

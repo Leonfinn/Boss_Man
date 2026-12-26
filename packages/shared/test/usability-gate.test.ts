@@ -92,6 +92,23 @@ describe("a reviewer's real-use walk-through", () => {
     // The one-line form the refusal offers for a change the owner never sees is long enough.
     expect(realUseWalkthrough("Real use: tests only; nothing the owner runs, sees or repeats changes.")).not.toBeNull();
   });
+
+  it("BOS-4617: is also the section under a Real use heading with no colon", () => {
+    const bullets = "- Day 1: nothing to set up.\n- After routine updates and restarts: it carries on.\n- A week on: nothing to repeat.";
+    for (const heading of ["## Real use", "### Real use walk-through", "## 7. Real use", "## Real use (day 1, a week on)", "## Real use — the owner's week", "## REAL USE ##"])
+      expect(realUseWalkthrough(`## Files\nOne.\n\n${heading}\n\n${bullets}\n`), heading).toBe(bullets);
+    expect(realUseWalkthrough(`## Real use\r\n${bullets}`)).toBe(bullets);
+    expect(realUseWalkthrough(`## Real use\n### Day 1\n${bullets}`)).toBe(`### Day 1\n${bullets}`);
+  });
+
+  it("BOS-4617: a Real use heading ends at the next heading, and other words are not one", () => {
+    const later = "## Files\nA long list of the files this plan will change, well over forty characters.";
+    expect(realUseWalkthrough(`## Real use\n\n${later}`)).toBeNull();
+    expect(realUseWalkthrough(`## Real use\nfine\n# Tests\n${later}`)).toBeNull();
+    expect(realUseWalkthrough(`## Real user accounts\n${later}`)).toBeNull();
+    expect(realUseWalkthrough(`## Real use-cases we skip\n${later}`)).toBeNull();
+    expect(realUseWalkthrough(`The plan needs a real use walk-through, which comes later.\n${later}`)).toBeNull();
+  });
 });
 
 describe("the recurring-duty tripwire", () => {
