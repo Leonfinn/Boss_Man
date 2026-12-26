@@ -216,6 +216,43 @@ describe("the ticket branch's fresh head vs an older pushed copy (BOS-4705)", ()
     const r = await checkMigrations(gitCode(dir), dir, { branch, target: "main", others: [] });
     expect(r).toEqual({ needed: false, reason: "No other branch uses this ticket's migration numbers." });
   });
+
+  it("reports a clash on the newer local head when the older pushed copy was clean", async () => {
+    const dir = repoWithMain();
+    git(dir, "checkout", "-q", "-b", branch);
+    writeFileSync(path.join(dir, "docs.md"), "old copy with no migration\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "older clean copy");
+    const oldHead = git(dir, "rev-parse", "HEAD");
+    writeMigration(dir, 3, "mine", 3000);
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "fresh number taken on main");
+    const newHead = git(dir, "rev-parse", "HEAD");
+    git(dir, "update-ref", `refs/remotes/origin/${branch}`, oldHead);
+    expect(git(dir, "rev-parse", `refs/heads/${branch}`)).toBe(newHead);
+    git(dir, "checkout", "-q", "main");
+    writeMigration(dir, 3, "theirs", 3200);
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "main took 0003");
+    const r = await checkMigrations(gitCode(dir), dir, { branch, target: "main", others: [] });
+    expect(r).toMatchObject({ needed: true, number: 3 });
+  });
+
+  it("reads the default branch from origin first even when the local copy is older", async () => {
+    const dir = repoWithMain();
+    git(dir, "checkout", "-q", "-b", branch);
+    writeMigration(dir, 3, "mine", 3000);
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "ticket adds 0003");
+    git(dir, "checkout", "-q", "-b", "upstream-main", "main");
+    writeMigration(dir, 3, "theirs", 3200);
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "origin main took 0003");
+    const originMain = git(dir, "rev-parse", "HEAD");
+    git(dir, "update-ref", "refs/remotes/origin/main", originMain);
+    const r = await checkMigrations(gitCode(dir), dir, { branch, target: "main", others: [] });
+    expect(r).toMatchObject({ needed: true, number: 3 });
+  });
 });
 
 describe("reading git's name-status output", () => {
