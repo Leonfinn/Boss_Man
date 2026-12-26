@@ -534,32 +534,33 @@ export const WATCHED_CHECK_FAILED_REASON = "watched check failed";
  * ticket is already done. Keyed so a later pass over the same ticket does not wake anyone again.
  */
 async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, numbers: number[], failed: Map<number, string>, now: Date, opts: { due: Date; unresolved?: readonly number[] }): Promise<Date> {
-  // BOS-4626: the alert belongs to this end date and carries its grace, so an alert for an older end (or a legacy
-  // row from before this change) never starts the 12 hours at a moved date. One key per end; the criteria are in
-  // the detail so a part report reuses the same alert and its grace.
-  const key = `watch-needs-reading:${t.id}:${opts.due.getTime()}`;
+  // BOS-4626: an alert row from this change carries the end it was sent for and the grace length; a legacy row (from
+  // before this change, with no end or grace) never starts a close. Reuse a prior alert that already named every
+  // remaining criterion when the watch's current due is not later than that alert's end: settling a criterion can
+  // make `due` earlier (the next criterion's own end), which is not a moved watch end, so the first alert and its 12
+  // hours stand. Only a later end (or no valid earlier alert) sends a new alert and restarts the grace.
+  const prefix = `watch-needs-reading:${t.id}:`;
   const end = opts.due.toISOString();
+  const dueMs = opts.due.getTime();
   const rows = await db
     .select({ at: activity.at, detail: activity.detail })
     .from(activity)
-    .where(and(eq(activity.ticketId, t.id), eq(activity.kind, "after_merge_check"), sql`${activity.detail}->>'key' = ${key}`))
+    .where(and(eq(activity.ticketId, t.id), eq(activity.kind, "after_merge_check"), sql`${activity.detail}->>'key' like ${`${prefix}%`}`))
     .orderBy(asc(activity.at));
-  const valid = rows.filter((r) => {
-    const d = r.detail as { end?: unknown; graceHours?: unknown } | null;
-    return d?.end === end && d?.graceHours === WATCH_READING_GRACE_HOURS;
+  const alerts = rows.flatMap((r) => {
+    const d = r.detail as { key?: unknown; criteria?: unknown; end?: unknown; graceHours?: unknown } | null;
+    if (typeof d?.key !== "string" || !d.key.startsWith(prefix)) return [];
+    if (typeof d.end !== "string" || d.graceHours !== WATCH_READING_GRACE_HOURS) return [];
+    const endMs = Date.parse(d.end);
+    if (!Number.isFinite(endMs)) return [];
+    return [{ at: r.at, end: d.end, endMs, named: Array.isArray(d.criteria) ? d.criteria.map(Number) : [] }];
   });
-  const told = valid.find((r) => {
-    const d = r.detail as { criteria?: unknown } | null;
-    const named = Array.isArray(d?.criteria) ? d.criteria.map(Number) : [];
-    return numbers.every((n) => named.includes(n));
-  });
+  const told = alerts.find((a) => a.endMs >= dueMs && numbers.every((n) => a.named.includes(n)));
   if (told) return told.at;
+  const key = `${prefix}${dueMs}`;
   // not state: locals built from this end's own alert rows on every call.
   const already = new Set<number>();
-  for (const r of valid) {
-    const d = r.detail as { criteria?: unknown } | null;
-    for (const n of Array.isArray(d?.criteria) ? d.criteria : []) already.add(Number(n));
-  }
+  for (const a of alerts) if (a.end === end) for (const n of a.named) already.add(n);
   const criteria = [...new Set([...already, ...numbers])].sort((a, b) => a - b);
   const which = numbers.length > 1 ? `criteria ${numbers.join(" and ")}` : `criterion ${numbers[0]}`;
   const failedNumbers = numbers.filter((n) => failed.has(n));

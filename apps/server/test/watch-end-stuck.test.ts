@@ -557,4 +557,63 @@ describe("BOS-4626 round 3: hand-cancelled checks, moved ends, and part reports"
     expect([after.systemState, after.outcome]).toEqual(["done", "completed"]);
     expect((await c.row(check.id)).systemState).toBe("watching");
   });
+
+  it("reuses the alert when a later-ending criterion passes and the remaining end is earlier", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const duration = "Over 3 days live, nothing fails";
+    const t = await c.ticket({
+      systemState: "watching",
+      mergeCommit: "b".repeat(40),
+      mergedAt: live,
+      liveAt: live,
+      acceptanceCriteria: [{ text: READING, after: "merge" }, { text: duration, after: "merge" }],
+      stateNote: null,
+    });
+    // Ends at day 7 (reading) and day 14 (duration); no watchUntil set.
+    await sweepAt(c, new Date(live.getTime() + 13 * DAY));
+    c.woken.length = 0;
+    const alertAtDate = new Date(live.getTime() + 14 * DAY + HOUR);
+    await sweepAt(c, alertAtDate);
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: t.id }]);
+    c.woken.length = 0;
+    await sweepAt(c, new Date(alertAtDate.getTime() + 2 * HOUR));
+    expect(c.woken).toEqual([]);
+    await sweepAt(c, new Date(alertAtDate.getTime() + 11 * HOUR));
+    expect((await c.row(t.id)).systemState).toBe("watching");
+    await sweepAt(c, new Date(alertAtDate.getTime() + 13 * HOUR));
+    const after = await c.row(t.id);
+    expect([after.systemState, after.outcome]).toEqual(["done", "completed"]);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null, "pass"]);
+  });
+
+  it("reuses the alert when the later-ending reading criterion is reported and the remaining end is earlier", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const longer = "Over 3 days live, the owner's paste of the readout is quoted on the ticket";
+    const t = await c.ticket({
+      systemState: "watching",
+      mergeCommit: "b".repeat(40),
+      mergedAt: live,
+      liveAt: live,
+      acceptanceCriteria: [{ text: READING, after: "merge" }, { text: longer, after: "merge" }],
+      stateNote: null,
+    });
+    // Ends at day 7 (reading) and day 14 (duration reading); no watchUntil set.
+    await sweepAt(c, new Date(live.getTime() + 13 * DAY));
+    c.woken.length = 0;
+    const alertAtDate = new Date(live.getTime() + 14 * DAY + HOUR);
+    await sweepAt(c, alertAtDate);
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: t.id }]);
+    c.woken.length = 0;
+    await c.db.update(tickets).set({ stateNote: "2 pass: quoted the readout" }).where(eq(tickets.id, t.id));
+    await sweepAt(c, new Date(alertAtDate.getTime() + 2 * HOUR));
+    expect(c.woken).toEqual([]);
+    await sweepAt(c, new Date(alertAtDate.getTime() + 11 * HOUR));
+    expect((await c.row(t.id)).systemState).toBe("watching");
+    await sweepAt(c, new Date(alertAtDate.getTime() + 13 * HOUR));
+    const after = await c.row(t.id);
+    expect([after.systemState, after.outcome]).toEqual(["done", "completed"]);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null, "pass"]);
+  });
 });
