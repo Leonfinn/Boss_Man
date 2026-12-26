@@ -29,7 +29,7 @@ A plan must compare at least two designs, except for one-line fixes, tasks that 
 
 Before an agent can ask for review, it must report pass or fail against each Done when line. The reviewer reads the change, the line-by-line diff and the Done when results. Then it approves or sends the ticket back with comments.
 
-If a finished ticket clashes with approved work in the merge queue, its reviews wait until that work merges. Boss Man tries the merge to find out: changing the same file is not enough on its own. The board marks the ticket **Held** and names the file (see [Held in review](/guides/board-and-decisions#held-in-review)).
+A finished ticket that changes the same files as approved work in the merge queue may have to wait until that work merges before its reviews open. The board marks it **Held** and names the other ticket (see [Held in review](/guides/board-and-decisions#held-in-review)).
 
 If you review a ticket yourself, open it and choose **Approve and merge** (or **Approve and open a pull request**), or **Request changes**. With changes requested, you can add a one-line lesson. The CEO decides whether it goes into the project's brief, and you are told the outcome.
 
