@@ -186,7 +186,7 @@ async function leaveSystemNotice(db: Db, id: string, note: string, deps: CloseDe
   try {
     const newerId = deps.newer?.id ?? /^superseded by ([0-9a-f-]{36})/i.exec(note)?.[1];
     const [n] = newerId && UUID_RE.test(newerId) ? await db.select({ question: decisions.question }).from(decisions).where(eq(decisions.id, newerId)) : [];
-    const label = n?.question.split("\n")[0]?.slice(0, 120);
+    const label = n ? linkWords(n.question).split("\n")[0]?.slice(0, 120) : undefined;
     const notice = systemClosedNotice({ note, ...(newerId ? { newer: { id: newerId, author: deps.newer?.author ?? null, ...(label ? { label } : {}) } } : {}), now: at });
     await leaveClosedNotice(db, id, notice, { notify: deps.notify ?? (async () => undefined), now: () => at, title: notice.why === "newer" ? "A card you had open was replaced" : "A card you had open was closed" });
   } catch {
