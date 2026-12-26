@@ -59,7 +59,7 @@ import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
-import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
+import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, FAIR_TURN_REVIEWS_IN_A_ROW, FAIR_TURN_WAIT_MS, fairTurnDue, isOwnWorkWake, OWN_WORK_FAIR_TURN, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
 import { recordUndeliveredMessage, undeliveredPromptLines, UNDELIVERED_MESSAGE_KIND } from "./undelivered-messages.js";
@@ -2553,11 +2553,14 @@ export function schedulerService(
       // A wake for an urgent ticket gains 1 more, within its class (BOS-346): the ticket's flag counts, not only the reason.
       const queuedTicketIds = [...new Set(queue.flatMap((w) => (w.ticketId ? [w.ticketId] : [])))];
       // BOS-2088: the same read gives what the update hold needs (urgent or fixes-live, and still open and unmerged).
-      const ticketFacts = new Map<string, HoldTicketFacts>(
-        queuedTicketIds.length
-          ? (await db.select({ id: tickets.id, urgent: tickets.urgent, fixesLive: tickets.fixesLive, systemState: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, queuedTicketIds))).map(({ id, ...f }) => [id, f])
-          : [],
-      );
+      const ticketRows = queuedTicketIds.length
+        ? await db
+            .select({ id: tickets.id, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent, fixesLive: tickets.fixesLive, systemState: tickets.systemState, mergeCommit: tickets.mergeCommit })
+            .from(tickets)
+            .where(inArray(tickets.id, queuedTicketIds))
+        : [];
+      const ticketFacts = new Map<string, HoldTicketFacts>(ticketRows.map(({ id, assigneeAgentId: _assignee, ...f }) => [id, f]));
+      const ticketAssignee = new Map<string, string | null>(ticketRows.map((r) => [r.id, r.assigneeAgentId]));
       const urgentIds = new Set([...ticketFacts].filter(([, f]) => f.urgent).map(([id]) => id));
       // BOS-3133: a resume of a cut-off run on a ticket goes ahead of fresh work, however long that has aged: the agent was
       // told it would be woken, and a newly assigned ticket must not take its slot. Still behind the someone-is-waiting class.
@@ -2565,6 +2568,48 @@ export function schedulerService(
         Math.max(agedRank(w.priority, wakeClassOf(w), t.getTime() - w.createdAt.getTime()) + (w.ticketId && urgentIds.has(w.ticketId) ? 1 : 0), w.reason === "resume" && w.ticketId ? AGE_RANK_CAP + 2 : 0);
       const first = (w: (typeof queue)[number]) => (wakeClassOf(w) === "waiting" ? 1 : 0);
       queue.sort((a, b) => first(b) - first(a) || rank(b) - rank(a) || a.createdAt.getTime() - b.createdAt.getTime());
+
+      // BOS-4706: a review request is class waiting, so it always sorted ahead of the agent's own work wakes and an
+      // agent who also reviews never got to work that had waited hours. Once an own-work wake has waited long enough,
+      // or the agent has run a set number of reviews in a row, the oldest own-work wake moves ahead of ordinary
+      // review requests. It stops at an urgent or fixes-live wake (those keep their place) and at any non-review wake.
+      if (OWN_WORK_FAIR_TURN) {
+        const protectedTicket = (w: (typeof queue)[number]) => !!w.ticketId && passesForTicket(ticketFacts.get(w.ticketId));
+        const ordinaryReview = (w: (typeof queue)[number]) => w.reason === REVIEW_REASON && !protectedTicket(w);
+        if (queue.some(ordinaryReview)) {
+          const workByAgent = new Map<string, (typeof queue)[number][]>();
+          for (const w of queue) {
+            if (!isOwnWorkWake(w, w.ticketId ? ticketAssignee.get(w.ticketId) : null)) continue;
+            const mine = workByAgent.get(w.agentId);
+            if (mine) mine.push(w);
+            else workByAgent.set(w.agentId, [w]);
+          }
+          const promoted: (typeof queue)[number][] = [];
+          for (const [agentId, mine] of workByAgent) {
+            const oldest = mine.reduce((a, b) => (b.createdAt.getTime() < a.createdAt.getTime() || (b.createdAt.getTime() === a.createdAt.getTime() && b.id < a.id) ? b : a));
+            const waited = t.getTime() - oldest.createdAt.getTime();
+            let reviewsInARow = 0;
+            if (waited < FAIR_TURN_WAIT_MS) {
+              const recent = await db.select({ origin: runs.origin }).from(runs).where(eq(runs.agentId, agentId)).orderBy(desc(runs.startedAt)).limit(FAIR_TURN_REVIEWS_IN_A_ROW);
+              for (const r of recent) {
+                if (r.origin === REVIEW_REASON) reviewsInARow++;
+                else break;
+              }
+            }
+            if (fairTurnDue(waited, reviewsInARow)) promoted.push(oldest);
+          }
+          promoted.sort((a, b) => queue.indexOf(a) - queue.indexOf(b));
+          for (const w of promoted) {
+            const i = queue.indexOf(w);
+            let j = i;
+            while (j > 0 && ordinaryReview(queue[j - 1]!)) j--;
+            if (j < i) {
+              queue.splice(i, 1);
+              queue.splice(j, 0, w);
+            }
+          }
+        }
+      }
 
       // BOS-1555: of several unstarted wakes of one reason for the same agent and ticket (a check result, a
       // "check due", a "checking an old card"), only the newest is worth a run: it says what is true now. The older
