@@ -36,8 +36,9 @@ async function setup(opts: { ceoTriage?: boolean; support?: boolean } = {}) {
     return c;
   };
   const wakeRows = (agentId?: string) => db.select().from(wakes).where(agentId ? eq(wakes.agentId, agentId) : undefined);
+  const feedbackWakes = (agentId: string) => db.select().from(wakes).where(and(eq(wakes.agentId, agentId), eq(wakes.reason, "feedback note")));
   const noteCount = () => db.select().from(wakes).where(eq(wakes.reason, "feedback note")).then((r) => r.length);
-  return { ...built, db, close: async () => (await built.app.close(), await close()), req, company, ceo, support, mcp, wakeRows, noteCount, setClock: (d: Date) => (clock = d), clock: () => clock };
+  return { ...built, db, close: async () => (await built.app.close(), await close()), req, company, ceo, support, mcp, wakeRows, feedbackWakes, noteCount, setClock: (d: Date) => (clock = d), clock: () => clock };
 }
 
 describe("feedback note wakes (BOS-4261)", () => {
@@ -178,20 +179,20 @@ describe("feedback note wakes (BOS-4261)", () => {
     ctx = await setup({ support: false, ceoTriage: true });
     const c = ctx;
     await c.feedback.portalIdea(c.company.id, "visitor-1", { title: "First", text: "First idea." });
-    const [first] = await c.wakeRows(c.ceo.id);
+    const [first] = await c.feedbackWakes(c.ceo.id);
     expect(first).toBeTruthy();
     expect(first!.reason).toBe("feedback note");
     const launchedAt = new Date(c.clock().getTime() + 10_000);
     await c.db.update(wakes).set({ status: "launched", launchedAt }).where(eq(wakes.id, first!.id));
     c.setClock(new Date(launchedAt.getTime() + 60_000));
     await c.feedback.portalIdea(c.company.id, "visitor-2", { title: "Second", text: "Second idea." });
-    const afterSecond = (await c.wakeRows(c.ceo.id)).filter((w) => w.id !== first!.id);
+    const afterSecond = (await c.feedbackWakes(c.ceo.id)).filter((w) => w.id !== first!.id);
     expect(afterSecond).toHaveLength(1);
     expect(afterSecond[0]).toMatchObject({ reason: "feedback note", status: "deferred" });
     expect(afterSecond[0]!.notBefore!.getTime()).toBe(launchedAt.getTime() + 10 * 60_000);
     c.setClock(new Date(launchedAt.getTime() + 2 * 60_000));
     await c.feedback.portalIdea(c.company.id, "visitor-3", { title: "Third", text: "Third idea." });
-    const merged = (await c.wakeRows(c.ceo.id)).filter((w) => w.id !== first!.id);
+    const merged = (await c.feedbackWakes(c.ceo.id)).filter((w) => w.id !== first!.id);
     expect(merged).toHaveLength(1);
     expect(merged[0]!.notBefore!.getTime()).toBe(launchedAt.getTime() + 10 * 60_000);
     const notes = await c.db.select().from(feedbackNotes);
@@ -226,7 +227,7 @@ describe("feedback note wakes (BOS-4261)", () => {
       const c = ctx;
       const ids: string[] = [];
       for (let i = 0; i < 25; i++) ids.push(((await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: `Note number ${i}` })).json() as { id: string }).id);
-      const rows = await c.wakeRows(c.ceo.id);
+      const rows = await c.feedbackWakes(c.ceo.id);
       expect(rows).toHaveLength(1);
       const note = rows[0]!.note!;
       for (const id of ids.slice(0, 10)) expect(note).toContain(id);
@@ -296,7 +297,7 @@ describe("feedback note wakes (BOS-4261)", () => {
     const c = ctx;
     for (let i = 0; i < 10; i++) await c.req("POST", `/api/companies/${c.company.id}/feedback`, { text: `Agent note ${i}` });
     await c.feedback.portalIdea(c.company.id, "visitor-1", { title: "Late portal idea", text: "Portal body." });
-    const [started] = await c.wakeRows(c.ceo.id);
+    const [started] = await c.feedbackWakes(c.ceo.id);
     expect(started).toBeTruthy();
     expect(started!.note).toContain("and 1 more in the inbox (via portal)");
     const notes = await c.db.select().from(feedbackNotes);
@@ -305,7 +306,7 @@ describe("feedback note wakes (BOS-4261)", () => {
     await c.db.update(wakes).set({ status: "launched", launchedAt }).where(eq(wakes.id, started!.id));
     c.setClock(new Date(launchedAt.getTime() + 60_000));
     await c.feedback.portalIdea(c.company.id, "visitor-2", { title: "Next portal idea", text: "Next body." });
-    const after = (await c.wakeRows(c.ceo.id)).filter((w) => w.id !== started!.id);
+    const after = (await c.feedbackWakes(c.ceo.id)).filter((w) => w.id !== started!.id);
     expect(after).toHaveLength(1);
     expect(after[0]).toMatchObject({ reason: "feedback note", status: "deferred" });
     expect(after[0]!.notBefore!.getTime()).toBe(launchedAt.getTime() + 10 * 60_000);
