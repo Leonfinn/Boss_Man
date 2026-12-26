@@ -83,6 +83,62 @@ async function company(c: Ctx, name: string) {
 const grant = (c: Ctx, secretId: string, companyId: string, envName: string, deployTargetId?: string) =>
   c.req("POST", `/api/secrets/${secretId}/grants`, { companyId, envName, ...(deployTargetId ? { deployTargetId } : {}) });
 
+async function seedOldAccount(c: Ctx, sourceId: string, at: Date) {
+  const resetsAt = new Date(at.getTime() + 3_600_000);
+  await c.db.insert(providerUsageReadings).values({ fundingSourceId: sourceId, scope: "key", usedMicros: 500, takenAt: at });
+  await c.db.insert(fundingWindowSummaries).values({ fundingSourceId: sourceId, window: "seven_day", resetsAt, peakUtilization: 0.5 });
+  await c.db.insert(quotaSamples).values({ fundingSourceId: sourceId, window: "seven_day", utilization: 0.5, resetsAt });
+  await c.db.insert(fundingQuotaHolds).values({ fundingSourceId: sourceId, window: "seven_day" });
+  await c.db.update(fundingSources).set({ ...oldHold(), accountChangedAt: null }).where(eq(fundingSources.id, sourceId));
+}
+
+async function expectOldAccountCleared(c: Ctx, sourceId: string) {
+  const [row] = await rowsFor.source(c, sourceId);
+  expect(row).toMatchObject({
+    usedUpUntil: null,
+    usedUpSince: null,
+    usedUpResetKnown: false,
+    usedUpWindow: null,
+    quotaHeldNotified: false,
+    quotaOverageNotified: false,
+  });
+  expect(row!.accountChangedAt).not.toBeNull();
+  expect(await c.db.select().from(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, sourceId))).toHaveLength(0);
+  expect(await rowsFor.samples(c, sourceId)).toHaveLength(0);
+  expect(await rowsFor.summaries(c, sourceId)).toHaveLength(0);
+  expect(await rowsFor.holds(c, sourceId)).toHaveLength(0);
+}
+
+async function expectOldAccountKept(c: Ctx, sourceId: string) {
+  const [row] = await rowsFor.source(c, sourceId);
+  expect(row).toMatchObject({
+    usedUpUntil: expect.any(Date),
+    usedUpSince: expect.any(Date),
+    usedUpResetKnown: true,
+    usedUpWindow: "the weekly limit",
+    quotaHeldNotified: true,
+    quotaOverageNotified: true,
+    accountChangedAt: null,
+  });
+  expect(await c.db.select().from(providerUsageReadings).where(eq(providerUsageReadings.fundingSourceId, sourceId))).toHaveLength(1);
+  expect(await rowsFor.samples(c, sourceId)).toHaveLength(1);
+  expect(await rowsFor.summaries(c, sourceId)).toHaveLength(1);
+  expect(await rowsFor.holds(c, sourceId)).toHaveLength(1);
+}
+
+async function idleOllamaSource(c: Ctx) {
+  const a = await company(c, "App Co");
+  const b = await company(c, "Other Co");
+  const one = await secret(c, "Ollama key", "sk-ollama-one");
+  const source = await c.req("POST", "/api/funding-sources", { name: "Ollama idle", kind: "subscription", provider: "ollama" }).then((r) => r.json() as { id: string });
+  const granted = await grant(c, one.id, a.id, "OLLAMA_API_KEY");
+  expect(granted.statusCode).toBe(201);
+  await c.db.insert(costEvents).values({ fundingSourceId: source.id, companyId: a.id, costMicros: 1, occurredAt: new Date(c.clock.at) });
+  await seedOldAccount(c, source.id, new Date(c.clock.at));
+  c.advance(8 * 86_400_000);
+  return { a, b, one, source, grantId: granted.json().id as string };
+}
+
 describe("a funding source's account change drops the old account's readings (BOS-4729)", () => {
   it("clears Synthetic's quota readings, hold samples, warnings, window history, holds, backoff, used-up hold and notified flags on a key change", async () => {
     const c = (ctx = await setup());
@@ -414,5 +470,85 @@ describe("a funding source's account change drops the old account's readings (BO
     expect(await rowsFor.samples(c, source.id)).toHaveLength(0);
     expect(await rowsFor.summaries(c, source.id)).toHaveLength(0);
     expect(await rowsFor.holds(c, source.id)).toHaveLength(0);
+  });
+
+  it("clears a no-key Ollama source's hold and history when its granted key is rotated after a run-free week", async () => {
+    const c = (ctx = await setup());
+    const { one, source } = await idleOllamaSource(c);
+    await expectOldAccountKept(c, source.id);
+    expect((await c.req("PUT", `/api/secrets/${one.id}/value`, { value: "sk-ollama-two" })).statusCode).toBe(200);
+    await expectOldAccountCleared(c, source.id);
+  });
+
+  it("clears a no-key Ollama source's hold and history when its granted key is deleted after a run-free week", async () => {
+    const c = (ctx = await setup());
+    const { one, source } = await idleOllamaSource(c);
+    expect((await c.req("DELETE", `/api/secrets/${one.id}`)).statusCode).toBe(204);
+    await expectOldAccountCleared(c, source.id);
+  });
+
+  it("clears a no-key Ollama source's hold and history when its key is revoked and another granted after a run-free week", async () => {
+    const c = (ctx = await setup());
+    const { a, one, source, grantId } = await idleOllamaSource(c);
+    const three = await secret(c, "Ollama third", "sk-ollama-three");
+    expect((await c.req("DELETE", `/api/grants/${grantId}`)).statusCode).toBe(204);
+    expect((await grant(c, three.id, a.id, "OLLAMA_API_KEY")).statusCode).toBe(201);
+    await expectOldAccountCleared(c, source.id);
+  });
+
+  it("keeps a no-key Ollama source's hold and history when the same idle key is granted to a second company", async () => {
+    const c = (ctx = await setup());
+    const { b, one, source } = await idleOllamaSource(c);
+    const same = await grant(c, one.id, b.id, "OLLAMA_API_KEY");
+    expect(same.statusCode).toBe(201);
+    await expectOldAccountKept(c, source.id);
+    expect((await c.req("DELETE", `/api/grants/${same.json().id}`)).statusCode).toBe(204);
+    await expectOldAccountKept(c, source.id);
+  });
+
+  it("keeps a no-key Ollama source's hold and history when an unrelated company's key is granted or rotated", async () => {
+    const c = (ctx = await setup());
+    const { b, source } = await idleOllamaSource(c);
+    const two = await secret(c, "Unrelated key", "sk-ollama-unrelated");
+    expect((await grant(c, two.id, b.id, "OLLAMA_API_KEY")).statusCode).toBe(201);
+    await expectOldAccountKept(c, source.id);
+    expect((await c.req("PUT", `/api/secrets/${two.id}/value`, { value: "sk-ollama-unrelated-new" })).statusCode).toBe(200);
+    await expectOldAccountKept(c, source.id);
+  });
+
+  it("clears a no-key Ollama source's hold and history when one of two companies' keys is rotated", async () => {
+    const c = (ctx = await setup());
+    const a = await company(c, "App Co");
+    const b = await company(c, "Other Co");
+    const one = await secret(c, "Ollama one", "sk-ollama-one");
+    const two = await secret(c, "Ollama two", "sk-ollama-two");
+    const source = await c.req("POST", "/api/funding-sources", { name: "Ollama two keys", kind: "subscription", provider: "ollama" }).then((r) => r.json() as { id: string });
+    expect((await grant(c, one.id, a.id, "OLLAMA_API_KEY")).statusCode).toBe(201);
+    expect((await grant(c, two.id, b.id, "OLLAMA_API_KEY")).statusCode).toBe(201);
+    await c.db.insert(costEvents).values([
+      { fundingSourceId: source.id, companyId: a.id, costMicros: 1, occurredAt: new Date(c.clock.at) },
+      { fundingSourceId: source.id, companyId: b.id, costMicros: 1, occurredAt: new Date(c.clock.at) },
+    ]);
+    await seedOldAccount(c, source.id, new Date(c.clock.at));
+    expect((await c.req("PUT", `/api/secrets/${one.id}/value`, { value: "sk-ollama-one-new" })).statusCode).toBe(200);
+    await expectOldAccountCleared(c, source.id);
+  });
+
+  it("clears a no-key Synthetic source's hold and history when one of two companies' keys is rotated", async () => {
+    const c = (ctx = await setup());
+    const a = await company(c, "App Co");
+    const b = await company(c, "Other Co");
+    const one = await secret(c, "Synthetic one", "sk-syn-one");
+    const two = await secret(c, "Synthetic two", "sk-syn-two");
+    const source = await c.req("POST", "/api/funding-sources", { name: "Synthetic two keys", kind: "subscription", provider: "synthetic" }).then((r) => r.json() as { id: string });
+    expect((await grant(c, one.id, a.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
+    expect((await grant(c, two.id, b.id, "SYNTHETIC_API_KEY")).statusCode).toBe(201);
+    await c.db.insert(costEvents).values([
+      { fundingSourceId: source.id, companyId: a.id, costMicros: 1, occurredAt: new Date(c.clock.at) },
+      { fundingSourceId: source.id, companyId: b.id, costMicros: 1, occurredAt: new Date(c.clock.at) },
+    ]);
+    await seedOldAccount(c, source.id, new Date(c.clock.at));
+    expect((await c.req("PUT", `/api/secrets/${one.id}/value`, { value: "sk-syn-one-new" })).statusCode).toBe(200);
+    await expectOldAccountCleared(c, source.id);
   });
 });

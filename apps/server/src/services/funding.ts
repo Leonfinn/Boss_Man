@@ -518,19 +518,33 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     return id ? deps.reveal(id) : null;
   }
 
-  /**
-   * Which account a no-key source reads through company grants, as a secret id (null when it has none or no single one).
-   * Used to compare what a source resolved to before and after a grant or secret change, so a change that leaves the same
-   * key in place does not wipe its history or lift its hold (BOS-4729 code review).
-   */
-  async function resolvedKeyId(source: FundingRow, at: Date, grants: ProviderGrant[]): Promise<string | null> {
-    if (source.secretId) return source.secretId;
-    if (source.provider === "synthetic") return syntheticSecretId(source, grants);
-    const envName = PROVIDER_USAGE_ENV[source.provider];
-    if (!envName) return null;
-    const found = await providerSecret(source, at, grants);
-    return "secretId" in found ? found.secretId : null;
+  /** Every company whose runs or cost events ever used this source, without the 7-day usage window. */
+  async function companiesThatUsed(sourceId: string): Promise<Set<string>> {
+    const booked = await db.selectDistinct({ id: costEvents.companyId }).from(costEvents).where(eq(costEvents.fundingSourceId, sourceId));
+    const ran = await db.selectDistinct({ id: runs.companyId }).from(runs).where(eq(runs.fundingSourceId, sourceId));
+    return new Set([...booked, ...ran].map((r) => r.id));
   }
+
+  /**
+   * The distinct company-wide secret ids a no-key source's provider key can come from, for a before/after comparison.
+   * Synthetic resolves globally across all grants under its env name; Ollama and OpenRouter resolve only from
+   * companies that ever used the source (BOS-4729 review). Comparing these sets detects real key changes even when a
+   * source has no single resolved key, while a same-key second-company, deploy-target or unrelated-company change leaves
+   * the set unchanged (and keeps the source's history and hold).
+   */
+  async function resolvedKeyIds(source: FundingRow, grants: ProviderGrant[], users?: Set<string>): Promise<Set<string>> {
+    if (source.secretId) return new Set([source.secretId]);
+    const envName = PROVIDER_KEY_ENV[source.provider];
+    if (!envName) return new Set();
+    const eligible = source.provider === "synthetic" ? undefined : (users ?? (await companiesThatUsed(source.id)));
+    return new Set(
+      grants
+        .filter((g) => g.envName === envName && !g.deployTargetId && (eligible === undefined || eligible.has(g.companyId)))
+        .map((g) => g.secretId),
+    );
+  }
+
+  const sameKeyIds = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every((id) => b.has(id));
 
   /**
    * One read-only call to the provider's own usage endpoint (BOS-3337). Only OpenRouter has a read-only
@@ -1243,8 +1257,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * env name — now points at a different account, so clear its readings, holds and backoffs. Returns their ids
      * so callers can also forget cached model lists. `sourceIds` and `grants` are for a delete: the FK has already
      * nulled `secretId` and cascaded the grants away, so the caller passes what it read before deleting.
-     * A grant-resolved source is cleared only when the key it resolved to actually changed (or is this replaced key),
-     * so replacing one company's secret leaves a source on another company's key alone.
+     * A grant-resolved source is cleared only when its set of granted keys changed (or holds this replaced key), so
+     * replacing one company's secret leaves a source on another company's key alone.
      */
     async secretChanged(
       secretId: string,
@@ -1267,7 +1281,6 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       const providers = Object.entries(PROVIDER_KEY_ENV)
         .filter(([, env]) => envNames.has(env))
         .map(([provider]) => provider) as FundingRow["provider"][];
-      const at = now();
       for (const provider of providers) {
         const envName = PROVIDER_KEY_ENV[provider]!;
         const current = await grantsForEnv(envName);
@@ -1283,10 +1296,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           .from(fundingSources)
           .where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
         for (const source of rows) {
-          const beforeId = await resolvedKeyId(source, at, before);
-          const afterId = await resolvedKeyId(source, at, current);
-          // Clear when the resolved key changed, or when this replaced secret itself is the key the source uses.
-          if (beforeId === afterId && beforeId !== secretId) continue;
+          const users = source.provider === "synthetic" ? undefined : await companiesThatUsed(source.id);
+          const beforeIds = await resolvedKeyIds(source, before, users);
+          const afterIds = await resolvedKeyIds(source, current, users);
+          // Clear when the set of keys changed, or when this replaced or deleted secret is one of the source's keys.
+          if (sameKeyIds(beforeIds, afterIds) && !beforeIds.has(secretId) && !afterIds.has(secretId)) continue;
           ids.add(source.id);
         }
       }
@@ -1301,9 +1315,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
 
     /**
      * A provider grant under a usage env name changed (granted or revoked). Clear a no-key source of that provider only
-     * when the key it resolves to is different before and after, so granting the same key to another company or adding a
-     * deploy-target grant keeps its readings, history and hold (BOS-4729 code review). Rotation and deletion are handled
-     * by `secretChanged`, where the value change is known.
+     * when its set of granted keys is different before and after, so granting the same key to another company, adding a
+     * deploy-target grant or changing an unrelated company's key keeps its readings, history and hold (BOS-4729
+     * reviews). Rotation and deletion are handled by `secretChanged`, where the value change is known.
      */
     async providerGrantChanged(change: {
       companyId?: string;
@@ -1330,12 +1344,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         .select()
         .from(fundingSources)
         .where(and(isNull(fundingSources.secretId), eq(fundingSources.provider, provider)));
-      const at = now();
       const changed: string[] = [];
       for (const source of rows) {
-        const beforeId = await resolvedKeyId(source, at, before);
-        const afterId = await resolvedKeyId(source, at, current);
-        if (beforeId === afterId) continue;
+        const users = source.provider === "synthetic" ? undefined : await companiesThatUsed(source.id);
+        const beforeIds = await resolvedKeyIds(source, before, users);
+        const afterIds = await resolvedKeyIds(source, current, users);
+        if (sameKeyIds(beforeIds, afterIds)) continue;
         changed.push(source.id);
         bumpReadings(source.id);
         const changedAt = now();
