@@ -25,6 +25,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { ciStep } from "./merge-ci-step.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
+import { overlappingFiles } from "./review-diff-page.js";
 import { ensureSystemHold, failedQuickCheck } from "./review-holds.js";
 import { agentLimitHold } from "./agent-wip.js";
 import { holdInReady } from "./ready-hold-send-back.js";
@@ -517,6 +518,17 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // code on this branch and reset its approvals. The ticket stays in review with the reason; the CEO hears once per reason,
   // and the sweep's merge-stuck card carries it after its one retry.
   if (m.status === "uncommitted" && m.foreign?.length) {
+    const overlap = overlappingFiles(m);
+    if (overlap.length) {
+      const all = [...new Set([...m.files, ...m.foreign])];
+      const note = `Not merged: the ticket's copy on the runner is at an older commit: it may have fallen behind its branch, or hold a staged undo of recent commits. These files in it aren't on the branch: ${all.slice(0, 10).join(", ")}${all.length > 10 ? ", …" : ""}. Don't commit them unless the author staged an undo on purpose (then commit it); otherwise have them restore the copy to its branch head without committing, and look before restoring, since restoring discards an intended undo. The branch itself is unchanged.`;
+      if (note !== t.pullRequestNote) {
+        await db.update(tickets).set({ pullRequestNote: note }).where(eq(tickets.id, ticketId));
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_failed", summary: note });
+        await tellCeo(t, "copy not clean", `${note} Have the author commit the undo if they meant it, or put the copy back to its branch head; look before restoring, since restoring discards an intended undo. Then retry the merge.`).catch(() => undefined);
+      }
+      return { outcome: "uncommitted", delivered: null, detail: m };
+    }
     const note = `Not merged: the ticket's copy on the runner has changes to ${m.foreign.length} file${m.foreign.length > 1 ? "s" : ""} that ${defaultBranch} changed and this branch never touched (${m.foreign.slice(0, 10).join(", ")}${m.foreign.length > 10 ? ", …" : ""})${m.files.length ? `, besides its own uncommitted ${m.files.join(", ")}` : ""}. They aren't this ticket's work, so the author wasn't asked to commit them. The branch itself is unchanged.`;
     if (note !== t.pullRequestNote) {
       await db.update(tickets).set({ pullRequestNote: note }).where(eq(tickets.id, ticketId));
@@ -587,10 +599,11 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // (landVisible / startLanding) asks after the riders are updated and the marker is no longer "running"; the pass then runs
   // as soon as its window opens (or is queued for the next minute sweep once the window does). Its deletes go through the
   // hourly write limiter and are recorded by git-hosts.deleteCiBranch (BOS-4241 & BOS-4245) from the project's target config.
-  // BOS-4325: when "Wait for GitHub CI before merging" is off, no delete pass is asked for.
   // BOS-4388: a branch this attempt did push is asked for even when the project's own setting changed away from "Every merge"
-  // meanwhile (leaving it to the sweep keeps a live branch on GitHub for hours); only the company switch stops it.
-  const askCiBranchPass = m.status === "merged" && ciParts.hasPushedCi() && (await ciParts.branchCleanupWanted());
+  // meanwhile (leaving it to the sweep keeps a live branch on GitHub for hours). A merge that never pushed one (hasPushedCi false:
+  // the project was not on "Every merge") asks for nothing, so no GitHub write happens for it (BOS-4325). BOS-4370: the company
+  // switch that used to stop this is gone.
+  const askCiBranchPass = m.status === "merged" && ciParts.hasPushedCi();
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
     const names = m.renamed.map((r) => `${r.from} landed as ${r.to}`).join("; ");

@@ -9,7 +9,7 @@ import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
 import { linked } from "../components/MessageText";
 import type { LinkContext } from "../links";
 import { art } from "../brand";
-import { watchingWords } from "../ticket-wait-line";
+import { checkDeferredReason, checkDeferredStarts, watchingWords } from "../ticket-wait-line";
 import { dayWords } from "../dates";
 import { RiskHelp, useRiskTiers, type RiskTiers } from "../components/RiskHelp";
 import { State } from "../components/State";
@@ -48,7 +48,11 @@ const PARKED_SHOWN = 4;
 /** A merged ticket whose watch has run past its end date (the agent's date, or the 14-day default): it sorts first in the Merged lane. */
 const watchPastEnd = (t: { watchEndsAt?: string | null }) => !!t.watchEndsAt && Date.parse(t.watchEndsAt) < Date.now();
 /** Past the 14-day default with no date from the agent: the amber "No date" tag; whole days since the watch began. */
-const watchNoDateDays = (t: { watchEndsAt?: string | null; watchUntil?: string | null }) => (t.watchEndsAt && !t.watchUntil && watchPastEnd(t) ? 14 + Math.floor((Date.now() - Date.parse(t.watchEndsAt)) / 86_400_000) : null);
+const watchNoDateDays = (t: { watchEndsAt?: string | null; watchEndDefault?: boolean; watchStartedAt?: string | null }, now = Date.now()) => {
+  if (!t.watchEndDefault || !t.watchEndsAt || Date.parse(t.watchEndsAt) >= now) return null;
+  const start = t.watchStartedAt ? Date.parse(t.watchStartedAt) : Date.parse(t.watchEndsAt) - 14 * 86_400_000;
+  return Math.floor((now - start) / 86_400_000);
+};
 /** "3 days", or hours when it has been less than a day. */
 const stuckFor = (ms: number) => {
   const days = Math.floor(ms / 86_400_000);
@@ -759,7 +763,13 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         )}
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
-        {t.reviewStage === "checking" && <span className="tag" title={reviewStageWords("checking")}>Being checked</span>}
+        {t.reviewStage === "checking" && (t.checkDeferred ? (
+          <span className="tag" title={`${checkDeferredReason(t.checkDeferred)}. ${checkDeferredStarts(t.checkDeferred)}`}>
+            {t.checkDeferred.why === "fix" ? `Held · waits on ${t.checkDeferred.fixes.length ? t.checkDeferred.fixes.join(", ") : "a fix"}` : "Held · GitHub CI"}
+          </span>
+        ) : (
+          <span className="tag" title={reviewStageWords("checking")}>Being checked</span>
+        ))}
         {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
           <span className="tag amber wraps" title={heldTitle(t.heldBeforeReview)}>
             Held · {heldWords(t.heldBeforeReview)}
@@ -893,7 +903,11 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       {t.reviewStage === "checking" && (
         <span className="state-line" data-testid="board-being-checked-note">
           <span className="ico" aria-hidden="true">⧗</span>
-          <span>Quick check: {t.checkLine ?? "waiting"}. Reviewers are woken when it passes.</span>
+          {t.checkDeferred ? (
+            <span>Quick check passed, held for GitHub CI: {checkDeferredReason(t.checkDeferred)}. {checkDeferredStarts(t.checkDeferred)}</span>
+          ) : (
+            <span>Quick check: {t.checkLine ?? "waiting"}. Reviewers are woken when it passes.</span>
+          )}
         </span>
       )}
       {mergeLine && <span className="note" data-testid="board-merge-line">{statusLineText(mergeLine)}</span>}
@@ -918,7 +932,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
                 Merged and live. Waiting for your answer on a card. <a href={`#/decisions/${t.ownerQuestionId}`}>Open the card</a>
               </>
             ) : (
-              `${watchingWords(t)}.${watchNoDateDays(t) !== null ? " Past 14 days with no date. The watchdog and then the CEO are told, not you." : ""}`
+              `${watchingWords(t)}.${watchNoDateDays(t) !== null ? " Past the watch end with no date from the agent. The watchdog and then the CEO are told, not you." : ""}`
             )}
           </span>
         </span>
@@ -1733,7 +1747,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <h2 id="lane-being-checked" tabIndex={-1}>Being checked</h2>
                       <span className="mono">{shown.length}</span>
                     </div>
-                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.</span>
+                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.{shown.some((t) => t.checkDeferred) ? " A task held for GitHub CI has passed its quick check and starts by itself once the hold clears." : ""}</span>
                   </header>
                 ) : liveCheck ? (
                   <WatchLaneHead tickets={shown} />
