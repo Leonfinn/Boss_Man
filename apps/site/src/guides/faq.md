@@ -22,7 +22,7 @@ Boss Man is free to self-host. It is source-available under the [PolyForm Shield
 
 ## Which AI does it use?
 
-The accounts you choose. Agents run Claude Code, Codex or OpenCode, so you can use a Claude Pro or Max plan, a ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. You can mix them in one company.
+The accounts you choose. Agents run Claude Code, Codex or OpenCode, so you can use a Claude Pro or Max plan, a ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. For Gemini models, agents run Google's Antigravity on your Google AI subscription ([how to set it up](/guides/agents-and-models#google-ai-subscription-antigravity)). You can mix them all in one company.
 
 ## What happens when my Claude plan runs out?
 

@@ -1,7 +1,7 @@
 ---
 title: Your first company and task
 seoTitle: Your first AI agent company and task in Boss Man
-description: Name your company, choose documents or code, connect Claude and give the CEO agent its first task.
+description: Name your company, pick what your team will work on, connect Claude and give the CEO agent its first task.
 group: Start here
 order: 3
 lead: This guide uses the setup wizard to create a company, connect your Claude account and start a first task. A team that works on documents and research sees seven steps. A team that works on code sees two more, nine in all. You can skip any step.
@@ -17,7 +17,9 @@ The top of each wizard page says which step you are on, for example "Setting up 
 
 ## Your company
 
-Type a **Company name** and a sentence or two under **What it's for**, for example "We write market research reports for small shops". The CEO, the agent in charge of your company, plans the work from this. See [The CEO](/guides/the-ceo). Choose **Create the company**. The step then shows **Longest an agent may work in one go (minutes)**, set to 480. Leave it, change it, or empty it for no limit. You can change it later in **Settings → Team and CEO**. Then choose **Next**.
+Type a **Company name** and a sentence or two under **What it's for**, for example "We write market research reports for small shops". The CEO, the agent in charge of your company, plans the work from this. See [The CEO](/guides/the-ceo). Choose **Create the company**, then **Next**.
+
+To stop any run that goes on too long, set a **Run time limit** in minutes in **Settings → Team and CEO**. An empty box means no limit. From 0.1.0-beta.8, a new company starts with 480 minutes (8 hours), and this step shows the setting as **Longest an agent may work in one go (minutes)** once the company is created.
 
 Boss Man creates the company's CEO agent and a paused Wiki Maintainer. The runner is your agents' workspace. If Boss Man's runner starter (the launcher) is on, Boss Man also starts the company's runner for you. The image install always turns the launcher on. The build install turns it on with one line, `BOSSMAN_LAUNCHER=1` in `.env`, as [Install Boss Man](/guides/install-boss-man#build-from-source) shows. If it is off, you start the runner yourself at the workspace step.
 
@@ -130,7 +132,7 @@ The CEO needs someone to hand work to.
 
 1. Open **Team → Agents** in the sidebar and choose **Hire**.
 2. Under **Start from**, pick a role. For documents, Researcher or Writer. For code, Engineer.
-3. Give it a **Name**. Under **Agent**, choose Claude Code, Codex or OpenCode.
+3. Give it a **Name**. Under **Agent**, choose Claude Code, Codex, OpenCode or Antigravity (Google).
 4. Leave **Model** on Default, or pick one. Under **Paid from**, pick your funding source.
 5. Read the **Instructions** and change them to fit your company.
 6. Choose **Hire**. The button shows the name you typed, for example **Hire Sam**.

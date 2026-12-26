@@ -126,6 +126,32 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 5e5e9512f75636fe0d82b01221b38d5e82a62cc3 -->
 
+## 26 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Settings → Secrets: a new key now goes only to the agents you choose. Pick **Every agent in this company** or **Only the agents I tick** when you add it. The Penpot form asks the same. An agent you hire later doesn't get a key that is limited to ticked agents until you tick it. In the setup wizard, your AI account still goes to every agent, and the git token goes to none until you choose; the wizard says so.
+- Agents → Hire: an agent on Claude Code, Codex or Antigravity that is left on the default model is now paid from a plan you have connected. Lists of accounts show only those the company can use. If there is nothing to pay from, **No account to run on yet** comes with a button that fixes it: **Choose one** or **Connect one**.
+- Settings → Funding: each account's card now has a daily check that compares the provider's own usage figure with Boss Man's count. If they don't match, the CEO is told. Where the provider gives no figure to compare, the card says so and why. This covers Claude, Synthetic and Google plans, OpenRouter and Ollama Cloud.
+- Settings → Funding: the example for your own Ollama server now uses the address of the computer it runs on, and lists the two settings it needs. Before, it used an address that agents can't reach.
+- Settings → Server and runner → Updates: **Server health** now shows how much memory each part of Boss Man is using, and names any container whose log has no size limit. On a ready-made images install, it says these aren't measured there yet.
+- Projects → **Edit settings** → **GitHub CI**: whether to wait for GitHub CI (GitHub's own automatic checks) is now set for each project, in one place. There is a new choice, **Only before review of CI and image changes**. The company-wide switch **Wait for GitHub CI before merging** is gone. Your projects keep working as they did.
+- Roadmap: when a milestone's date no longer fits, the product manager or the CEO can suggest a new one, with a reason. You get a card with **Approve** and **Keep the old date**. If you approve, Boss Man changes the date for you.
+- Projects with their own Codex or OpenCode settings: agents no longer load those settings from the project's folder, so a project can't add a tool or let one run without asking. Notes for agents in AGENTS.md are still read. Boss Man won't start an agent on a project that has its own OpenCode add-on, and the message names the file. The run says which settings were not loaded. This takes effect after you update the runners.
+- Agents' commands: code that an agent runs directly with `tsx -e` or `ts-node -e` is now read by the safety check. If it deletes files or reads the runner's environment settings, it needs permission first.
+- Stopping a merge now stops its check too, so the next task can use the merge slot and a runner update no longer waits for it.
+- Merged tasks: a task no longer shows as merging long after it has merged.
+- GitHub CI before review: if GitHub refuses the check or can't be reached, the finished task now stays in Review, marked **Held**, and carries on by itself. Before, it was sent back to its agent.
+- Failing merge checks: when a task is marked as the fix, its agent now starts on it at once, and the red banner says what is being done.
+- "Nothing merged" alert: it no longer appears while merge checks are still running.
+- "No agent can review" card: it is no longer raised when a reviewer has just asked for changes.
+- Failing background jobs: when one of Boss Man's own background jobs keeps failing, the CEO is now told first, with the reason. A few that the alerts themselves depend on still come to you.
+- Finished-task reports: a report card you haven't answered now closes by itself after 7 days, unless you asked the CEO for advice on it. You can still read it in the chat and on the task.
+- Messages between agents: a message stopped by a limit is no longer lost. The other agent gets it on its next run, and the sender is told.
+- Plan cards: a plan with its walk-through under a "Real use" heading no longer gets a warning that the walk-through is missing. A very long plan is now shortened in the middle, so you still see how it ends. The second part takes effect after you update the runners.
+- Disk space: when the agent fence is off, records of past Claude runs that nobody has touched for 14 days are now deleted. A session in use and agents' memory notes are always kept. This takes effect after you update the runners.
+- Moving Boss Man to another machine: the old copy is now left alone once it is marked as moved. Boss Man no longer restarts it or sends a false "Boss Man is down" alert about it.
+
 ## 25 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
