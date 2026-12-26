@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, like } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { notifications, tickets, watchdogActions, watchdogFlags } from "../src/db/schema.js";
@@ -53,7 +53,7 @@ async function setup() {
   const companyId = ((await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } }).company.id;
   const project = (await req("POST", `/api/companies/${companyId}/projects`, { name: "Site" })).json() as { id: string };
   const ticket = async (title: string, patch: Partial<typeof tickets.$inferInsert> = {}) => (await db.insert(tickets).values({ companyId, projectId: project.id, title, systemState: "in_progress", ...patch }).returning())[0]!;
-  const pages = () => db.select().from(notifications).where(eq(notifications.level, "page"));
+  const pages = () => db.select().from(notifications).where(like(notifications.title, "Your decision is holding up%"));
   return { ...built, db, close, companyId, ticket, pages, advance: (h: number) => (clock = new Date(clock.getTime() + h * H)) };
 }
 beforeEach(async () => {

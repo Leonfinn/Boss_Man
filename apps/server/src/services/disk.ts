@@ -6,6 +6,8 @@ import { and, eq, inArray, isNull, like } from "drizzle-orm";
 import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
+import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
+import { closeClearedCard } from "./card-validity.js";
 import { dataHealthService, scratchNames, type BackupsReport, type DockerDf } from "./data-health.js";
 
 /**
@@ -147,7 +149,18 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       let lowSpaceAlerted = false;
       if (company && report.freeBytes !== undefined && report.totalBytes !== undefined && report.totalBytes > 0) {
         const warnAt = Math.max(report.totalBytes * limits.warnPercent, limits.warnBytes);
+        // BOS-4788: one key per runner, not per day, so space that is freed and runs out again the same day is news.
+        const low = `diskfree:${runner.companyId}:${runner.id}`;
+        // Runs being held is worse news than low space, so an open "low" card must not swallow it.
+        const held = `${low}:held`;
+        const key = report.holding ? held : low;
+        // A margin above the level, so free space hovering on it doesn't raise a card each time it crosses.
+        if (report.freeBytes >= warnAt * 1.1) {
+          await closeClearedCard(db, low, "the runner's disk has space again", { now });
+          await closeClearedCard(db, held, "the runner's disk has space again", { now });
+        }
         if (report.freeBytes < warnAt) {
+          await releaseAnsweredKey(db, key, REPEAT_AFTER_MS, at);
           const users: { label: string; bytes: number }[] = [
             ...report.tickets.map((t) => ({ label: `ticket workspace ${t.ticketId.slice(0, 8)}`, bytes: t.bytes })),
             ...report.repos.map((r) => ({ label: `shared repo ${r.projectId.slice(0, 8)}`, bytes: r.bytes })),
@@ -168,7 +181,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 ` Free space on the host's disk (old Docker images, logs or other files) and it recovers with nothing to press.`,
               options: ["Got it"],
               recommendedOption: "Got it",
-              dedupeKey: `diskfree:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
+              dedupeKey: key,
               context: { type: "question" },
             })
             .onConflictDoNothing()

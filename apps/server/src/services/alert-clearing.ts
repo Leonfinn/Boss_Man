@@ -4,7 +4,9 @@
 // its own card, not overruling a person. Agent-raised questions have no conditions and are left to
 // a person, except an add-on's setup card (raise_decision with setsUp, DR-023 D, BOS-522), which goes
 // once that add-on is seen working.
-import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { releaseClearedKey } from "./card-keys.js";
+import { isAlertKind, kindRow } from "./alert-kinds.js";
 import { mergeContext } from "./decision-context.js";
 import type { Db } from "../db/client.js";
 import { DEFAULT_LOGIN_ID } from "./account-used-up.js";
@@ -120,8 +122,8 @@ export type ClearWhen =
   | { kind: "hostWarningGone"; key: string }
   /** BOS-3397: an owner follow-up notice ("the CEO has not answered"): the CEO's card it follows is no longer open. */
   | { kind: "ceoCardAnswered"; decisionId: string }
-  /** A token-expiry card (BOS-2825): that secret now has a newer version, so a new value was saved. */
-  | { kind: "secretReplaced"; secretId: string; version: number }
+  /** A token-expiry card (BOS-2825): that secret now has a newer version (a new value was saved), or its end date changed (BOS-4012). */
+  | { kind: "secretReplaced"; secretId: string; version: number; expiresAt?: string | null }
   /** BOS-2870: the card about a review hold left unreleased: the hold was released or cancelled. */
   | { kind: "holdClosed"; holdId: string }
   /** DR-085 (BOS-3245): a stuck-work fault from the ledger's table: its rule's `met` is now true (stuck-ledger.ts). */
@@ -163,6 +165,13 @@ type Card = { id: string; companyId: string; status: string; createdAt: Date; qu
 export function clearWhenOf(context: unknown): ClearWhen[] {
   const raw = (context as { clearWhen?: unknown } | null)?.clearWhen;
   if (!Array.isArray(raw)) return [];
+  // Cards raised before BOS-4012 keep the token's date only in tokenExpiry.expiresAt; fall back to it so clearing or
+  // moving the stored date still closes them.
+  const tokenExpiry = (context as { tokenExpiry?: unknown } | null)?.tokenExpiry;
+  const raisedExpiresAt =
+    tokenExpiry && typeof tokenExpiry === "object" && typeof (tokenExpiry as Record<string, unknown>).expiresAt === "string"
+      ? ((tokenExpiry as Record<string, unknown>).expiresAt as string)
+      : undefined;
   const out: ClearWhen[] = [];
   for (const x of raw) {
     if (!x || typeof x !== "object") continue;
@@ -259,7 +268,15 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         if (typeof c.decisionId === "string") out.push({ kind: "ceoCardAnswered", decisionId: c.decisionId });
         break;
       case "secretReplaced":
-        if (typeof c.secretId === "string" && typeof c.version === "number") out.push({ kind: "secretReplaced", secretId: c.secretId, version: c.version });
+        if (typeof c.secretId === "string" && typeof c.version === "number") {
+          const expiresAt = typeof c.expiresAt === "string" || c.expiresAt === null ? c.expiresAt : raisedExpiresAt;
+          out.push({
+            kind: "secretReplaced",
+            secretId: c.secretId,
+            version: c.version,
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+          });
+        }
         break;
       case "sweepStepOk":
         if (typeof c.step === "string") out.push({ kind: "sweepStepOk", step: c.step });
@@ -373,6 +390,19 @@ export type AlertClearingDeps = {
 };
 
 const hhmm = (d: Date) => d.toISOString().slice(11, 16);
+
+/**
+ * BOS-4788: the conditions that mean the problem itself is over, so an answered card may let go of its key.
+ * Left out: a card raised once ever (spend reconcile, held cost repair, stalled run), one whose answered key
+ * is read back (held-off portal), and one that only hands the news to someone else (ceoCanAct).
+ */
+const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
+  "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "checkFailureQuiet", "companyRanOk", "costBackInBand",
+  "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
+  "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
+  "queueGrowthOver", "quickChecksWithinCeiling", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
+  "stuckTrendCalm", "sweepStepOk", "unpricedModelGone",
+]);
 
 export function alertClearing(db: Db, deps: AlertClearingDeps) {
   const now = deps.now ?? (() => new Date());
@@ -542,9 +572,12 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "ceoCardAnswered":
         return ceoCardAnsweredReason(db, c.decisionId);
       case "secretReplaced": {
-        const [s] = await db.select({ version: secrets.version, name: secrets.name }).from(secrets).where(eq(secrets.id, c.secretId));
+        const [s] = await db.select({ version: secrets.version, name: secrets.name, expiresAt: secrets.expiresAt }).from(secrets).where(eq(secrets.id, c.secretId));
         if (!s) return "the secret is no longer on record";
-        return s.version > c.version ? `a new value was saved for ${s.name}` : null;
+        if (s.version > c.version) return `a new value was saved for ${s.name}`;
+        if (c.expiresAt !== undefined && (s.expiresAt ?? null) !== (c.expiresAt ?? null))
+          return s.expiresAt ? `the end date for ${s.name} was changed` : `the end date was removed from ${s.name}`;
+        return null;
       }
       case "holdClosed": {
         const [h] = await db.select({ status: reviewHolds.status, closedBy: reviewHolds.closedBy }).from(reviewHolds).where(eq(reviewHolds.id, c.holdId));
@@ -750,7 +783,28 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       await record(db, { companyId: row.companyId, ...(ticketId ? { ticketId } : {}), kind: "decision_withdrawn", summary: `Boss Man closed "${done.question.slice(0, 120)}" by itself: ${note}`, at: t });
       await notifyCeoPlansCardClosed(db, row.companyId, row.id, { how: "closed by Boss Man", detail: note });
     }
+    if (!cards) await releaseAnswered(addonFacts);
     return closed;
+  }
+
+  /** BOS-4788: an answered card whose problem is now gone lets go of its key, so the problem's return is news. */
+  async function releaseAnswered(addonFacts: () => Promise<AddonFacts | null>): Promise<void> {
+    const rows = await db
+      .select({ id: decisions.id, companyId: decisions.companyId, status: decisions.status, createdAt: decisions.createdAt, question: decisions.question, context: decisions.context, key: decisions.dedupeKey })
+      .from(decisions)
+      .where(and(ne(decisions.status, "open"), isNotNull(decisions.dedupeKey), sql`jsonb_typeof(${decisions.context}->'clearWhen') = 'array'`));
+    for (const row of rows) {
+      // A kind with a quiet time of its own keeps it: a looping agent's runs end cleanly, so one is no proof the loop is over.
+      const kind = (row.context as { ladder?: { kind?: unknown } } | null)?.ladder?.kind;
+      if (isAlertKind(kind) && kindRow(kind, undefined).repeat !== undefined) continue;
+      // Room in the quota figures is no proof that an account has stopped refusing runs.
+      if (kind === "account_limit") continue;
+      for (const c of clearWhenOf(row.context)) {
+        if (!SAYS_PROBLEM_GONE.has(c.kind) || !(await reasonIfCleared(c, row, addonFacts))) continue;
+        await releaseClearedKey(db, row.key!);
+        break;
+      }
+    }
   }
 
   /**

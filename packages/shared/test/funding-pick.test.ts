@@ -1,7 +1,7 @@
 // BOS-3335: the automatic "Paid from" pick. A model is served by some funding sources; one is set, several
 // are ordered for the owner, and none is a plain refusal. The same rule runs in the forms and on the server.
 import { describe, expect, it } from "vitest";
-import { fitsFundingSources, fundingPickLine, movesToPayAsYouGo, type FundingFit } from "../src/funding.js";
+import { fitsFundingSources, fittingSubscriptionFor, fundingPickLine, movesToPayAsYouGo, type FundingFit } from "../src/funding.js";
 
 const source = (id: string, over: Partial<FundingFit> = {}): FundingFit => ({ id, name: id, kind: "api_payg", provider: "anthropic", ...over });
 
@@ -80,6 +80,44 @@ describe("fitsFundingSources (BOS-3335)", () => {
     // A bare Ollama name on an Ollama account is still offered, and not on OpenAI.
     const ollamaFits = fitsFundingSources("opencode", "qwen3:8b", [openai, ollama]);
     expect(ollamaFits.map((s) => s.id)).toEqual(["ollama-plan"]);
+  });
+
+  it("fits a blank model to the account that can run the harness, so a Default hire is never unpaid (BOS-3586)", () => {
+    // A Claude plan and an OpenAI plan are both connected; a Default (blank model) agent on Claude runs on the
+    // Claude account, and the form says so instead of offering nothing.
+    const claude = source("claude-max", { name: "Claude Max", kind: "subscription", provider: "anthropic" });
+    const openai = source("openai-plan", { name: "OpenAI", provider: "openai", kind: "subscription" });
+    const claudeFits = fitsFundingSources("claude", "", [claude, openai]);
+    expect(claudeFits.map((s) => s.id)).toEqual(["claude-max"]);
+    expect(fundingPickLine(claudeFits, claudeFits[0]!, null, "")).toBe("Paid from: Claude Max, the only source for this agent's default model.");
+    // Codex on the default model fits the OpenAI plan.
+    const codexFits = fitsFundingSources("codex", "", [claude, openai]);
+    expect(codexFits.map((s) => s.id)).toEqual(["openai-plan"]);
+  });
+
+  it("offers every account that can run the harness for a blank model, current first (BOS-3586)", () => {
+    const a = source("max-1", { name: "Claude Max", kind: "subscription", provider: "anthropic", fallbackRank: 1 });
+    const b = source("max-2", { name: "Claude Max 2", kind: "subscription", provider: "anthropic", fallbackRank: 2 });
+    const openai = source("openai-plan", { name: "OpenAI", provider: "openai", kind: "subscription" });
+    expect(fitsFundingSources("claude", "", [openai, a, b]).map((s) => s.id)).toEqual(["max-1", "max-2"]);
+    expect(fitsFundingSources("claude", "", [openai, a, b], "max-2").map((s) => s.id)).toEqual(["max-2", "max-1"]);
+  });
+
+  it("says no account can run the harness when none of the connected ones can, even for a blank model (BOS-3586)", () => {
+    const openai = source("openai-plan", { name: "OpenAI", provider: "openai", kind: "subscription" });
+    // No Claude-capable account, so a blank Claude Code agent has nothing that can run it.
+    const fits = fitsFundingSources("claude", "", [openai]);
+    expect(fits).toEqual([]);
+    expect(fundingPickLine(fits, null, null, "")).toContain("No funding source can pay for this agent's default model");
+  });
+
+  it("auto-links a blank default model only for a harness with a fixed default, never OpenCode (BOS-3586 review)", () => {
+    const claude = source("claude-max", { name: "Claude Max", kind: "subscription", provider: "anthropic" });
+    const ollama = source("ollama-plan", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" });
+    expect(fittingSubscriptionFor("opencode", [ollama, claude], "")).toBeNull();
+    expect(fittingSubscriptionFor("claude", [ollama, claude], "")?.id).toBe("claude-max");
+    // A named model still links to a plan that serves it, OpenCode included.
+    expect(fittingSubscriptionFor("opencode", [claude, ollama], "ollama-cloud/mistral-large-4")?.id).toBe("ollama-plan");
   });
 });
 

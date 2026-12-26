@@ -18,6 +18,7 @@ import type { ErrorBuffer } from "./error-buffer.js";
 import type { MemorySampler } from "./memory-sampler.js";
 import type { NetguardAllowReport } from "./netguard-allow.js";
 import { lastRestart } from "./runner-restarts.js";
+import { readRunnerEventsGrowth } from "./housekeeping.js";
 import { dryRunEventWatches } from "./event-subscriptions.js";
 import { ownerSetupFacts } from "./owner-record.js";
 import { companyReleaseWindows } from "./release-window.js";
@@ -451,6 +452,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // The check queue (DR-003): what runs, who waits and at which place, the last results, and whether main is red.
         checks: { ...(await checkQueue(db).status(companyId, at)), idleSlots: (await deps.idleCheckSlots?.(companyId)) ?? [] },
         migration: await latestMigration(db),
+        // BOS-4755: the latest daily runner_events growth breakdown (day, type, kind, rows, bytes only; no payload text).
+        runnerEventsGrowth: await readRunnerEventsGrowth(db).catch(() => null),
         runner: runner
           ? {
               connected: deps.isConnected(runner.id),
