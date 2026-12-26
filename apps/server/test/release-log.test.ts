@@ -672,6 +672,31 @@ describe("one setup card per go-live: identical steps grouped (BOS-741, DR-039 f
     expect(runnerCard!.question).toBe(`Update the runners to ${C.slice(0, 8)}?`);
   });
 
+  it("BOS-4666: a new setup card carries only the steps its own tickets still need, not steps of an answered bigger card", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    const extra = "Settings → Funding → Add funding source";
+    const shared = "Agents → Refresh models";
+    // The bigger ticket went live first and its card was answered; its two steps stay on record.
+    await doneTicket(c, projectId, { title: "Add the new model", mergeCommit: B, ownerSetup: `${extra}\n${shared}`, at: new Date("2026-11-03T12:00:00Z") });
+    await c.releaseLog.note(companyId, A);
+    await c.releaseLog.note(companyId, B);
+    await c.releaseLog.releaseManagerWakes("deployed");
+    const [answered] = await openCards(c);
+    expect(answered).toBeDefined();
+    expect((await c.req("POST", `/api/decisions/${answered!.id}/answer`, { answer: "Done, it's applied" })).statusCode).toBe(200);
+    // A later ticket needs only one of those steps: its new card must not copy the bigger ticket's other step.
+    const fresh = await doneTicket(c, projectId, { title: "Refresh the models again", mergeCommit: C, ownerSetup: shared, at: new Date("2026-11-04T12:00:00Z") });
+    await c.releaseLog.note(companyId, C);
+    await c.releaseLog.releaseManagerWakes("deployed");
+    const [card] = await openCards(c);
+    expect(card).toBeDefined();
+    expect(card!.question).toContain(shared);
+    expect(card!.question).not.toContain(extra);
+    expect((card!.context as { steps: string[] }).steps).toEqual([shared]);
+    expect((card!.context as { tickets: { ticketId: string }[] }).tickets.map((t) => t.ticketId)).toEqual([fresh.id]);
+  });
+
   it("steps that differ still get their own card", async () => {
     const c = (ctx = await setupApp());
     const { companyId, projectId } = await withReleaseManager(c);
@@ -978,6 +1003,37 @@ describe("runner-update asks close themselves when the live runner image already
     expect(row.question.match(/Already done for you/g)).toHaveLength(1);
     // A later pass doesn't add the done note again.
     expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 0 });
+  });
+
+  it("BOS-4666: a copied step no ticket on the open card asks for is dropped, so a runner-only card closes", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, C);
+    const [, b] = await merged(c, projectId);
+    await c.db.update(tickets).set({ ownerSetup: RUNNER_UPDATE_STEP }).where(eq(tickets.id, b!.id));
+    // As the old grouping bug raised it: the runner step plus "Refresh models" from a bigger answered ticket.
+    const card = await setupCard(c, companyId, [b!.id], [RUNNER_UPDATE_STEP, "Agents → Refresh models"]);
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 1, marked: 0 });
+    const row = await cardRow(c, card.id);
+    expect(row.status).toBe("withdrawn");
+    expect((row.context as { withdrawn: { note: string } }).withdrawn.note).toMatch(/runners already have this change/i);
+  });
+
+  it("BOS-4666: on a mixed card, the other step its ticket does ask for stays while the runner step is marked done", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, C);
+    const [, b] = await merged(c, projectId);
+    const other = "Settings → Funding → Add funding source";
+    await c.db.update(tickets).set({ ownerSetup: `${RUNNER_UPDATE_STEP}\n${other}` }).where(eq(tickets.id, b!.id));
+    const card = await setupCard(c, companyId, [b!.id], [RUNNER_UPDATE_STEP, other]);
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 1 });
+    const row = await cardRow(c, card.id);
+    expect(row.status).toBe("open");
+    expect((row.context as { steps: string[] }).steps).toEqual([other]);
+    expect(row.question).toContain(`1. ${other}`);
+    expect(row.question).toContain(`Already done for you: ${RUNNER_UPDATE_STEP}`);
+    expect(row.question).not.toContain("Agents → Refresh models");
   });
 
   it("a runner-only ticket the image already has is not named", async () => {

@@ -1,7 +1,8 @@
 // BOS-4666: a go-live setup card's runner-update step is met by the live runner image, not by the owner.
-// On each sync pass beside closeBuiltRunnerCards, close an open setup card whose only steps are the runner update
-// once the live runner image contains the merge of every ticket on the card; on a card with other steps too, take
-// the runner step off the owner's list and show it as already done.
+// On each sync pass beside closeBuiltRunnerCards, close an open setup card whose only needed steps are the runner
+// update once the live runner image contains the merge of every ticket on the card; on a card with other needed
+// steps too, take the runner step off the owner's list and show it as already done. A step copied from another
+// ticket's bigger step set that none of the card's own tickets asks for is dropped first.
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { decisions, tickets } from "../db/schema.js";
@@ -9,7 +10,8 @@ import { closeCardBySystem } from "./card-validity.js";
 import { mergeContext } from "./decision-context.js";
 import { commitIsLive } from "./go-live-wait.js";
 import type { NotifyInput } from "./notifications.js";
-import { isRunnerOnlyStep, runnerImageCommit } from "./runner-image.js";
+import { plainSetupStep } from "@boss-man/shared";
+import { isRunnerOnlyStep, runnerImageCommit, splitSteps, stepKey } from "./runner-image.js";
 
 type SetupCtx = {
   type?: string;
@@ -21,6 +23,9 @@ type SetupCtx = {
 };
 
 const numbered = (steps: string[]) => steps.map((s, i) => `${i + 1}. ${s}`).join("\n");
+const plainKey = (step: string) => stepKey(plainSetupStep(step));
+/** A ticket step we can compare with the card's shown step: no host/company token or [when]/[reread] marker to fill or drop. */
+const comparableStep = (step: string) => !step.includes("{{") && !/\[(?:when|reread)\b/i.test(step);
 
 export async function syncRunnerSetupCards(
   db: Db,
@@ -44,7 +49,7 @@ export async function syncRunnerSetupCards(
     const ticketIds = [...new Set([...(ctx.tickets?.map((t) => t.ticketId) ?? []), ...(ctx.ticketId ? [ctx.ticketId] : [])])];
     if (!ticketIds.length) continue;
     const rows = await db
-      .select({ id: tickets.id, mergeCommit: tickets.mergeCommit })
+      .select({ id: tickets.id, mergeCommit: tickets.mergeCommit, ownerSetup: tickets.ownerSetup })
       .from(tickets)
       .where(and(eq(tickets.companyId, companyId), inArray(tickets.id, ticketIds)));
     if (rows.length !== ticketIds.length) continue;
@@ -57,8 +62,15 @@ export async function syncRunnerSetupCards(
     }
     if (!live) continue;
     const runnerSteps = steps.filter(isRunnerOnlyStep);
-    const otherSteps = steps.filter((s) => !isRunnerOnlyStep(s));
     if (!runnerSteps.length) continue;
+    const otherStepsAll = steps.filter((s) => !isRunnerOnlyStep(s));
+    // BOS-4666: an older grouping bug could copy a step from a bigger card's ticket onto this one. Drop any
+    // other step none of this card's own tickets asks for, but only when the ticket text matches the shown
+    // step exactly (no tokens or markers that change its wording).
+    const ownedSteps = rows.map((r) => splitSteps(r.ownerSetup ?? ""));
+    const canPrune = ownedSteps.every((list) => list.length > 0 && list.every(comparableStep));
+    const needed = new Set(canPrune ? ownedSteps.flat().map(plainKey) : []);
+    const otherSteps = canPrune ? otherStepsAll.filter((s) => needed.has(plainKey(s))) : otherStepsAll;
     if (!otherSteps.length) {
       const note = `The runners already have this change: their image was built from ${short} (or a later merge), which includes every ticket on this card, so there is nothing left for you to press.`;
       const closed = await closeCardBySystem(db, card, note, { ...(deps.notify ? { notify: deps.notify } : {}), now: () => now });
@@ -82,7 +94,7 @@ export async function syncRunnerSetupCards(
       : `${card.question}\n\n${doneNote}`;
     const kept = new Map<number, number>();
     let n = 0;
-    steps.forEach((s, i) => { if (!isRunnerOnlyStep(s)) kept.set(i, n++); });
+    steps.forEach((s, i) => { if (!isRunnerOnlyStep(s) && otherSteps.includes(s)) kept.set(i, n++); });
     const readbacks = ctx.readbacks
       ? ctx.readbacks.flatMap((r) => {
           const next = kept.get(r.step - 1);
