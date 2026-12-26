@@ -4,7 +4,7 @@
 import { and, asc, eq, gt, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, carriedCriteria as criteriaToCarry, addsUsabilityCriterion, hasLanded, holdEarlyAfterMergePasses, WATCH_DAILY_CHECKS, WATCH_TRIGGERS, WATCH_DEFAULT_DAYS, WATCH_MAX_DAYS, watchEndsAt, REAL_USE_ASK, USABILITY_ADDED_NOTE, withUsabilityCriterion, goLiveWaitWords, type GoLiveWait, acceptanceCriteriaSchema, criterionText, pageClauseRefusal, pageClauses, runnerBlindRefusal, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_DATE_MAX_DAYS, BLOCKED_DATE_MAX_MS, BLOCKED_UNTIL_REASON_MAX, criteriaText, isAfterMerge, isTaskSize, latestAfterMergeFails, readCriteria, missingVerdicts, planFirstByDefault, RISK_TIERS, SIZE_SCALE, ticketRef } from "@boss-man/shared";
+import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, carriedCriteria as criteriaToCarry, addsUsabilityCriterion, hasLanded, holdEarlyAfterMergePasses, WATCH_DAILY_CHECKS, WATCH_TRIGGERS, WATCH_DEFAULT_DAYS, WATCH_MAX_DAYS, watchEndFor, watchEndsAt, REAL_USE_ASK, USABILITY_ADDED_NOTE, withUsabilityCriterion, goLiveWaitWords, type GoLiveWait, acceptanceCriteriaSchema, criterionText, pageClauseRefusal, pageClauses, runnerBlindRefusal, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_DATE_MAX_DAYS, BLOCKED_DATE_MAX_MS, BLOCKED_UNTIL_REASON_MAX, criteriaText, isAfterMerge, isTaskSize, latestAfterMergeFails, readCriteria, missingVerdicts, planFirstByDefault, RISK_TIERS, SIZE_SCALE, ticketRef } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { agents, companies, decisions as decisionsTable, engagements as engagementsTable, features, projects, reviewRequests, runs as runsTable, ticketDependencies, ticketImages, tickets, workflowColumns } from "./db/schema.js";
 import { record } from "./services/activity.js";
@@ -826,7 +826,17 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         }
         if (!m || !hasLanded(m)) return fail("A watch is for a merged ticket whose after-merge checks wait for a later event. This ticket has not merged.");
         // BOS-3707: naming the event or outside reason of a watch that is already on keeps the end date it has.
-        const held = !watchUntil && withCriteria.prev === "watching" && withCriteria.watchingFor ? watchEndsAt({ watchUntil: withCriteria.watchUntil, liveAt: m.liveAt, mergedAt: m.mergedAt }) : null;
+        // BOS-4626: use the ticket's criteria-aware end (7-day event, 14-day duration floor) when it has landed.
+        const held =
+          !watchUntil && withCriteria.prev === "watching" && withCriteria.watchingFor
+            ? await (async () => {
+                const [own] = await db
+                  .select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, mergedAt: tickets.mergedAt, liveAt: tickets.liveAt, watchUntil: tickets.watchUntil, acceptanceCriteria: tickets.acceptanceCriteria, stateNote: tickets.stateNote })
+                  .from(tickets)
+                  .where(eq(tickets.id, ticketId));
+                return own && hasLanded(own) ? watchEndFor(own).endsAt : watchEndsAt({ watchUntil: withCriteria.watchUntil, liveAt: m.liveAt, mergedAt: m.mergedAt });
+              })()
+            : null;
         if (held && held.getTime() > Date.now()) {
           watchUntil = held;
           keptEnd = true;

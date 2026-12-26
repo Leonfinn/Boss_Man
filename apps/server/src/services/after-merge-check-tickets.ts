@@ -6,7 +6,7 @@
 // BOS-2417: a merged parent whose only unreported criteria are tied to open check tickets may close at go-live (the
 // tie is not a reason to sit Blocked for a week); its watch moves to the check tickets, and the result still lands here.
 import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, failedAfterMerge, isAfterMerge, longWatchIndexes, longWatchPhrase, mentionsCriterion, readCriteria, readNumberedVerdicts, readVerdicts, ticketRef, unreportedAfterMerge, WATCH_DAILY_CHECKS, watchPhrase, type Criterion } from "@boss-man/shared";
+import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTicketLine, criterionText, eventKey, failedAfterMerge, hasLanded, isAfterMerge, longWatchIndexes, longWatchPhrase, mentionsCriterion, readCriteria, readNumberedVerdicts, readVerdicts, ticketRef, unreportedAfterMerge, WATCH_DAILY_CHECKS, watchPhrase, type Criterion } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, checkTicketLinks, companies, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -605,9 +605,12 @@ export async function noteSkippedFollowUps(db: Db, sourceId: string, byAgentId: 
 /** The wake reason; "waiting" class in wake-classes.ts, so it is never dropped. */
 export const CHECK_REPORTED_REASON = "after-merge check reported";
 
-/** What the check ticket's own verdicts say: any fail is a fail, all pass is a pass, anything else says nothing. */
+/**
+ * What the check ticket's own verdicts say: any fail is a fail, all pass is a pass, anything else says nothing.
+ * BOS-4626: a check closed as cancelled by a watch end still reports verdicts already written on its criteria, so a
+ * reported fail is not lost; criteria with no verdict still say nothing. A cancelled check with no verdict records nothing.
+ */
 export function checkTicketVerdict(t: { outcome: string | null; acceptanceCriteria: unknown; stateNote: string | null }, only?: (index: number) => boolean): "pass" | "fail" | null {
-  if (t.outcome === "cancelled") return null;
   // BOS-2855: `only` picks the criteria one tie reads (0-based); a folded criterion settles its own build only.
   const verdicts = readVerdicts(readCriteria(t.acceptanceCriteria), t.stateNote)
     .map((r) => r.verdict)
@@ -793,7 +796,7 @@ async function reportOne(db: Db, c: { t: typeof tickets.$inferSelect; prefix: st
     const line = `${checkTicketLine(ref, n, verdict, criterionText(criterion), check.title)}${unobserved ? ` — ${EVENT_WATCH_NOT_OBSERVED}` : ""}`;
     const nextNote = appendLine(parent.stateNote, line);
     await db.update(tickets).set({ stateNote: nextNote, stateNoteAt: now }).where(eq(tickets.id, parent.id));
-    const left = parent.mergeCommit ? unreportedAfterMerge(criteria, nextNote) : null;
+    const left = hasLanded(parent) ? unreportedAfterMerge(criteria, nextNote) : null;
     summary = `${ref} reported criterion ${n}: ${verdict}. Recorded on the state note.`;
     const status =
       left === null

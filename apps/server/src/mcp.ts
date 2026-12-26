@@ -1573,7 +1573,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
         }
         const start = offset ?? 0;
         const rows = await db
-          .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, outcome: tickets.outcome, assignee: agents.name, createdAt: tickets.createdAt, finishedAt: sql<Date | null>`case when ${tickets.systemState} = 'done' then ${finishedAtSql} end`, featureId: tickets.featureId, featureTitle: features.title, recurring: tickets.recurring, urgent: tickets.urgent, lastActivityAt: tickets.lastActivityAt, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, stateNoteStaleAt: tickets.stateNoteStaleAt, stateNoteStaleReason: tickets.stateNoteStaleReason, size: tickets.size, milestoneId: milestoneOfTicket, milestoneTitle: milestones.title, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, goLiveWait: tickets.goLiveWait, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, acceptanceCriteria: tickets.acceptanceCriteria, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion })
+          .select({ id: tickets.id, companyId: tickets.companyId, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, outcome: tickets.outcome, assignee: agents.name, createdAt: tickets.createdAt, finishedAt: sql<Date | null>`case when ${tickets.systemState} = 'done' then ${finishedAtSql} end`, featureId: tickets.featureId, featureTitle: features.title, recurring: tickets.recurring, urgent: tickets.urgent, lastActivityAt: tickets.lastActivityAt, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, stateNoteStaleAt: tickets.stateNoteStaleAt, stateNoteStaleReason: tickets.stateNoteStaleReason, size: tickets.size, milestoneId: milestoneOfTicket, milestoneTitle: milestones.title, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, goLiveWait: tickets.goLiveWait, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, acceptanceCriteria: tickets.acceptanceCriteria, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion })
           .from(tickets)
           .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
           .leftJoin(features, eq(features.id, tickets.featureId))
@@ -1584,10 +1584,10 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
           .offset(start);
         const pageEnds = await watchEndsFor(
           db,
-          rows.map((r) => ({ id: r.id, mergeCommit: r.mergeCommit, noCode: r.noCode, mergedAt: r.mergedAt, liveAt: r.liveAt, watchUntil: r.watchUntil, acceptanceCriteria: r.acceptanceCriteria, checksTicketId: r.checksTicketId, checksCriterion: r.checksCriterion, goLiveWait: r.goLiveWait, systemState: r.state, outcome: r.outcome })),
+          rows.map((r) => ({ id: r.id, companyId: r.companyId, mergeCommit: r.mergeCommit, noCode: r.noCode, mergedAt: r.mergedAt, liveAt: r.liveAt, watchUntil: r.watchUntil, acceptanceCriteria: r.acceptanceCriteria, stateNote: r.stateNote, checksTicketId: r.checksTicketId, checksCriterion: r.checksCriterion, goLiveWait: r.goLiveWait, systemState: r.state, outcome: r.outcome })),
         );
         const json = JSON.stringify(
-          rows.map(({ featureId, featureTitle, finishedAt, recurring, urgent, size, milestoneId, milestoneTitle, mergeCommit, noCode: _nc, goLiveWait, watchUntil, liveAt, mergedAt, acceptanceCriteria: _ac, checksTicketId: _ct, checksCriterion: _cc, ...r }) => {
+          rows.map(({ featureId, featureTitle, finishedAt, recurring, urgent, size, milestoneId, milestoneTitle, mergeCommit, noCode: _nc, goLiveWait, watchUntil, liveAt, mergedAt, acceptanceCriteria: _ac, checksTicketId: _ct, checksCriterion: _cc, companyId: _co, ...r }) => {
             const out = withNote(ref(r));
             const fin = finishedAt ? new Date(finishedAt) : null;
             const madeSince = sinceAt ? [...(r.createdAt >= sinceAt ? ["created"] : []), ...(fin && fin >= sinceAt ? ["finished"] : [])] : undefined;
@@ -1608,14 +1608,14 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
         let watchLine = "";
         if (state === "watching") {
           const allWatching = await db
-            .select({ id: tickets.id, state: tickets.systemState, outcome: tickets.outcome, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, acceptanceCriteria: tickets.acceptanceCriteria, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion, goLiveWait: tickets.goLiveWait })
+            .select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, outcome: tickets.outcome, stateNote: tickets.stateNote, mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, acceptanceCriteria: tickets.acceptanceCriteria, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion, goLiveWait: tickets.goLiveWait })
             .from(tickets)
             .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
             .leftJoin(features, eq(features.id, tickets.featureId))
             .where(where);
           const allEnds = await watchEndsFor(
             db,
-            allWatching.map((w) => ({ id: w.id, mergeCommit: w.mergeCommit, noCode: w.noCode, mergedAt: w.mergedAt, liveAt: w.liveAt, watchUntil: w.watchUntil, acceptanceCriteria: w.acceptanceCriteria, checksTicketId: w.checksTicketId, checksCriterion: w.checksCriterion, goLiveWait: w.goLiveWait, systemState: w.state, outcome: w.outcome })),
+            allWatching.map((w) => ({ id: w.id, companyId: w.companyId, mergeCommit: w.mergeCommit, noCode: w.noCode, mergedAt: w.mergedAt, liveAt: w.liveAt, watchUntil: w.watchUntil, acceptanceCriteria: w.acceptanceCriteria, stateNote: w.stateNote, checksTicketId: w.checksTicketId, checksCriterion: w.checksCriterion, goLiveWait: w.goLiveWait, systemState: w.state, outcome: w.outcome })),
           );
           let noDate = 0;
           let defaulted = 0;

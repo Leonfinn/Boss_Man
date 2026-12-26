@@ -1309,7 +1309,7 @@ export async function buildApp(opts: AppOptions) {
       await splitStuckWatches(db, work, { log: (line) => app.log.info(line) });
       await parkWaitingChecks(db, { log: (line) => app.log.info(line) }); // BOS-3886
       await watchingSweep(db, { now: opts.now, log: (line) => app.log.info(line) });
-      return watchEndSweeps(db, { now: opts.now, notify: (agentId, input) => scheduler.notify(agentId, input), close: (ticketId, outcome) => work.updateTicket(ticketId, { state: "done", outcome: outcome ?? "completed", overLimit: true }) });
+      return watchEndSweeps(db, { now: opts.now, notify: (agentId, input) => scheduler.notify(agentId, input), close: (ticketId, outcome) => work.updateTicket(ticketId, { state: "done", outcome: outcome ?? "completed", overLimit: true }), log: (line) => app.log.warn(line) });
     },
     mergeStall: async () => {
       await landingTurnAlert.run(); // BOS-2359

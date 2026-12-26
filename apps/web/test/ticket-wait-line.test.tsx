@@ -118,11 +118,12 @@ describe("page and Board card use the same words (BOS-3077)", () => {
     const facts = { watchingFor: "No spam reaches the inbox", watchEndsAt: dec1, watchEndDefault: false };
     const page = waitLine({ systemState: "watching", ...facts }, false)!;
     expect(page.text).toContain(watchingWords(facts));
-    const defaultEnd = new Date(Date.parse("2026-11-20T00:00:00Z") + 14 * 86_400_000).toISOString();
+    const base = Date.now() - 20 * 86_400_000;
+    const defaultEnd = new Date(base + 14 * 86_400_000).toISOString();
     const noDate = waitLine({ systemState: "watching", watchingFor: "x", watchEndsAt: defaultEnd, watchEndDefault: true }, false)!;
     expect(noDate.text).toMatch(/\(14-day default\)/);
     // BOS-4626: an event watch's 7-day date is a real rule date, not the 14-day default.
-    const eventEnd = new Date(Date.parse("2026-11-20T00:00:00Z") + 7 * 86_400_000).toISOString();
+    const eventEnd = new Date(base + 7 * 86_400_000).toISOString();
     const event = waitLine({ systemState: "watching", watchingFor: "x", watchEndsAt: eventEnd, watchEndDefault: false }, false)!;
     expect(event.text).not.toMatch(/14-day default/);
     expect(event.text).toContain(watchingWords({ watchingFor: "x", watchEndsAt: eventEnd, watchEndDefault: false }));

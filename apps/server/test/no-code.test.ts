@@ -8,6 +8,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, reviewRequests, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { reportCheckTicket } from "../src/services/after-merge-check-tickets.js";
 import { NOTHING_CHANGED } from "../src/services/review.js";
 import { approveAndWait } from "./helpers.js";
 
@@ -305,6 +306,18 @@ describe("a no-code ticket in review", () => {
     expect(r.mergedAt).toBeTruthy();
     const card = (await ctx.work.board(ctx.withRepo.id)).columns.flatMap((c) => c.tickets).find((x) => x.id === t.id);
     expect(card?.watchEndsAt).toBe(new Date(r.mergedAt!.getTime() + 14 * 86_400_000).toISOString());
+  });
+
+  it("a check reported on a landed no-code build says the remaining criteria are still not reported, not that it has not merged", async () => {
+    const first = { text: "A week after go-live, the disk stays small", after: "merge" as const };
+    const second = { text: "On the next release, the guide shows the release date", after: "merge" as const };
+    const third = { text: "Over 3 days live, nothing fails", after: "merge" as const };
+    const landed = new Date(Date.now() - 3 * 86_400_000);
+    const parent = await ctx.ticket(ctx.withRepo.id, { noCode: true, systemState: "watching", mergeCommit: null, mergedAt: landed, liveAt: landed, acceptanceCriteria: [first, second, third], stateNote: "1 pass: saw it" });
+    const check = await ctx.ticket(ctx.withRepo.id, { noCode: true, systemState: "done", outcome: "completed", checksTicketId: parent.id, checksCriterion: 2, acceptanceCriteria: [second.text], stateNote: "1 pass: saw it" });
+    const wake = await reportCheckTicket(ctx.db, check.id);
+    expect(wake?.note).toContain("Still not reported");
+    expect(wake?.note).not.toContain("hasn't merged yet");
   });
 
   it("does not show a ticket that is already approved and landing, or has a pull request", async () => {

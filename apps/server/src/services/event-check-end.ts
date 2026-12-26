@@ -61,8 +61,9 @@ export const EVENT_CHECK_ENDING_REASON = "event check ending";
 export const WATCH_NEEDS_READING_REASON = "watch needs a reading";
 /**
  * BOS-4626: a watch whose end leaves criteria unreported (a reading, a failed card or a folded build not live) gets one
- * alert, then this long to report before Boss Man closes it as not observed (cancelled, no result recorded). Under a
- * day, so no Watching ticket sits more than a day past its end date.
+ * alert, then this long to report before Boss Man closes it as not observed: a check ticket as cancelled with no
+ * result, a landed build as completed with the criterion left not reported. Under a day, so no Watching ticket sits
+ * more than a day past its end date.
  */
 export const WATCH_READING_GRACE_HOURS = 12;
 
@@ -176,8 +177,18 @@ async function warnOnce(db: Db, deps: EventCheckDeps, t: { id: string; companyId
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Told the assignee this watch ends at ${ends.toISOString()}.${moved}`, detail: { key, criteria: x.numbers, ends: ends.toISOString() }, at: x.now });
   const which = x.numbers.length > 1 ? `criteria ${x.numbers.join(" and ")}` : `criterion ${x.numbers[0]}`;
   const form = x.numbers.map((n) => `"${n} pass: <what you saw>"`).join(", ");
-  await deps.notify(t.assigneeAgentId, { ticketId: t.id, reason: EVENT_CHECK_ENDING_REASON, priority: 2, note: `${x.ref} ends at ${ends.toISOString()} (${EVENT_WATCH_WARN_HOURS} hours from now or less). If you have a real reading, report ${which} now (${form}, or "N fail: <why>") and close the ticket. ${x.reading ? `This check needs a real reading, so it is never marked passed just because the watch ran out: if nothing is reported, Boss Man leaves ${which} not reported and wakes you to take it.` : `If not, do nothing: Boss Man then writes "${x.line}", which is not a fail and reopens nothing.`}` }).catch(() => null);
+  await deps.notify(t.assigneeAgentId, { ticketId: t.id, reason: EVENT_CHECK_ENDING_REASON, priority: 2, note: `${x.ref} ends at ${ends.toISOString()} (${EVENT_WATCH_WARN_HOURS} hours from now or less). If you have a real reading, report ${which} now (${form}, or "N fail: <why>") and close the ticket. ${x.reading ? `This check needs a real reading, so it is never marked passed just because the watch ran out: if nothing is reported, Boss Man leaves ${which} not reported and wakes you to take it; if still nothing is reported ${WATCH_READING_GRACE_HOURS} hours after that wake, the watch closes as not observed.` : `If not, do nothing: Boss Man then writes "${x.line}", which is not a fail and reopens nothing.`}` }).catch(() => null);
   return { ends, warned: true };
+}
+
+/** BOS-4626: writes the "Watch ended" note and activity row once per ticket and criteria, so a failed close never repeats them. */
+async function noteWatchClosedOnce(db: Db, x: { companyId: string; ticketId: string; numbers: number[]; now: Date; line: string; key: string; summary: string }): Promise<void> {
+  const [done] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, x.ticketId), eq(activity.kind, "after_merge_check"), sql`${activity.detail}->>'key' = ${x.key}`)).limit(1);
+  if (done) return;
+  const [cur] = await db.select({ note: tickets.stateNote }).from(tickets).where(eq(tickets.id, x.ticketId));
+  const note = appendLine(cur?.note ?? null, x.line);
+  await db.update(tickets).set({ stateNote: note, stateNoteAt: x.now }).where(eq(tickets.id, x.ticketId));
+  await record(db, { companyId: x.companyId, ticketId: x.ticketId, kind: "after_merge_check", summary: x.summary, detail: { key: x.key }, at: x.now });
 }
 
 export type EventCheckDeps = {
@@ -186,6 +197,8 @@ export type EventCheckDeps = {
   notify: (agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>;
   /** Closes a ticket (the done hook writes the result on the parent); cancelled when a watch ends with no result. */
   close: (ticketId: string, outcome?: "completed" | "cancelled") => Promise<unknown>;
+  /** BOS-4626: logs a ticket whose sweep step threw, so one bad row does not stop the rest of the pass. */
+  log?: (line: string) => void;
 };
 
 /** One pass: warns the checks ending within a day, closes the ones past their end. Returns how many of each. */
@@ -199,6 +212,7 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
   let warned = 0;
   let closed = 0;
   for (const { t: check, prefix } of rows) {
+    try {
     const old = check.createdAt < EVENT_CHECK_END_FROM;
     const [parent] = await db.select().from(tickets).where(and(eq(tickets.id, check.checksTicketId!), eq(tickets.companyId, check.companyId)));
     // The watch starts at go-live: a build not landed yet, or landed and still waiting for the update, has no end.
@@ -206,6 +220,9 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     const n = check.checksCriterion!;
     const criterion = readCriteria(parent.acceptanceCriteria)[n - 1];
     if (!criterion || !isAfterMerge(criterion)) continue;
+    // BOS-4626: a check ticket with an open owner card (the owner's answer is its reading) is left to its assignee,
+    // as buildWatchSweep does, so a card is never left open for a ticket Boss Man just closed.
+    if ((await openCardIds(db, check.id)).length) continue;
     // BOS-2962: every criterion but a duration watch ends; an old one the runner could never observe has its own line.
     // DR-080: a duration watch ends too, at its own length (durationWatchEndsAt), with its own line.
     const kind = watchKind(criterionText(criterion), check.createdAt);
@@ -295,14 +312,21 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     if (w.ends.getTime() > now.getTime()) continue;
     if (stopped) {
       const numbers = [...new Set([...readingNumbers, ...unresolvedNumbers])].sort((a, b) => a - b);
-      await wakeNeedsReading(db, deps, check, ref, numbers, failed, now, { unresolved: unresolvedNumbers });
-      // BOS-4626: one alert, then a short grace to report; after that the watch closes as not observed with the
-      // criterion left unreported, so it never sits in Watching for ever or writes a false pass.
-      if (now.getTime() < due.getTime() + WATCH_READING_GRACE_HOURS * HOUR) continue;
+      const alertAt = await wakeNeedsReading(db, deps, check, ref, numbers, failed, now, { unresolved: unresolvedNumbers });
+      // BOS-4626: one alert, then a short grace to report counted from the alert itself (not the end date, so a server
+      // off past the end still gives 12 hours); after that the watch closes as not observed with the criterion left
+      // unreported, so it never sits in Watching for ever or writes a false pass.
+      if (now.getTime() < alertAt.getTime() + WATCH_READING_GRACE_HOURS * HOUR) continue;
       const which = numbers.length > 1 ? `criteria ${numbers.join(" and ")}` : `criterion ${numbers[0]}`;
-      const note = appendLine(check.stateNote, `Watch ended: ${which} not reported. Boss Man closed the watch as not observed and recorded no result for ${numbers.length > 1 ? "them" : "it"}.`);
-      await db.update(tickets).set({ stateNote: note, stateNoteAt: now }).where(eq(tickets.id, check.id));
-      await record(db, { companyId: check.companyId, ticketId: check.id, kind: "after_merge_check", summary: `Watch ended and closed as not observed: ${which} left not reported.`, detail: { key: `event-check-closed-unobserved:${check.id}` }, at: now });
+      await noteWatchClosedOnce(db, {
+        companyId: check.companyId,
+        ticketId: check.id,
+        numbers,
+        now,
+        line: `Watch ended: ${which} not reported. Boss Man closed the watch as not observed and recorded no result for ${numbers.length > 1 ? "them" : "it"}.`,
+        key: `event-check-closed-unobserved:${check.id}:${numbers.join(",")}`,
+        summary: `Watch ended and closed as not observed: ${which} left not reported.`,
+      });
       await deps.close(check.id, "cancelled");
       closed++;
       continue;
@@ -316,6 +340,9 @@ export async function eventCheckEndSweep(db: Db, deps: EventCheckDeps): Promise<
     await record(db, { companyId: check.companyId, ticketId: check.id, kind: "after_merge_check", summary: `Event check ended: ${line}.`, detail: { key: `event-check-ended:${check.id}` }, at: now });
     await deps.close(check.id);
     closed++;
+    } catch (e) {
+      deps.log?.(`watch-end sweep: check ${check.id}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   return { warned, closed };
 }
@@ -396,6 +423,7 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
   let ended = 0;
   let closed = 0;
   for (const { t, prefix } of rows) {
+    try {
     const criteria = readCriteria(t.acceptanceCriteria);
     if (!criteria.some(isAfterMerge)) continue;
     const ref = ticketRef(prefix, t.number) ?? t.id.slice(0, 8);
@@ -451,17 +479,29 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
       }
       if (readings.length) {
         const numbers = readings.map((x) => x.n);
-        await wakeNeedsReading(db, deps, t, ref, numbers, failed, now);
-        // BOS-4626: one alert, then a short grace; after that the watch closes as not observed with the reading
-        // criteria left unreported, so a watch nobody can answer never sits in Watching for ever.
-        if (now.getTime() >= due.getTime() + WATCH_READING_GRACE_HOURS * HOUR) {
-          const which = numbers.length > 1 ? `criteria ${numbers.join(" and ")}` : `criterion ${numbers[0]}`;
-          const ended = appendLine(note, `Watch ended: ${which} not reported. Boss Man closed the watch as not observed and recorded no result for ${numbers.length > 1 ? "them" : "it"}.`);
-          await db.update(tickets).set({ stateNote: ended, stateNoteAt: now }).where(eq(tickets.id, t.id));
-          await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended and closed as not observed: ${which} left not reported.`, detail: { key: `watch-closed-unobserved:${t.id}:${numbers.join(",")}` }, at: now });
-          await deps.close(t.id, "cancelled");
-          closed++;
-          continue;
+        const alertAt = await wakeNeedsReading(db, deps, t, ref, numbers, failed, now);
+        // BOS-4626: one alert, then a short grace counted from the alert itself. After it the watch closes as not
+        // observed with the reading criteria left unreported, so a watch nobody answers never sits in Watching for ever.
+        // A merged, live build closes as completed (never cancelled: it shipped), and only from Watching with nothing
+        // else open (no open check tie, no unread fact or page clause). Otherwise it is left open and alerted only.
+        if (now.getTime() >= alertAt.getTime() + WATCH_READING_GRACE_HOURS * HOUR) {
+          const unread = criteria.flatMap((c, i) => (isAfterMerge(c) && verdicts[i]!.verdict === null ? [{ n: i + 1, text: criterionText(c) }] : []));
+          const clauses = unread.filter((x) => factClauses(x.text).length || pageClauses(x.text).length);
+          if (t.systemState === "watching" && tiedNumbers.size === 0 && clauses.length === 0) {
+            const which = numbers.length > 1 ? `criteria ${numbers.join(" and ")}` : `criterion ${numbers[0]}`;
+            await noteWatchClosedOnce(db, {
+              companyId: t.companyId,
+              ticketId: t.id,
+              numbers,
+              now,
+              line: `Watch ended: ${which} not reported. Boss Man closed the watch as not observed and recorded no result for ${numbers.length > 1 ? "them" : "it"}.`,
+              key: `watch-closed-unobserved:${t.id}:${numbers.join(",")}`,
+              summary: `Watch ended and closed as not observed: ${which} left not reported.`,
+            });
+            await deps.close(t.id);
+            closed++;
+            continue;
+          }
         }
       }
     }
@@ -477,6 +517,9 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
     await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: left.length ? `Live, and every after-merge check left is on its own check ticket (${[...new Set(left)].join(", ")}), so Boss Man closed this ticket: the watch is counted once, on the check, which still reports here.` : "Every after-merge check is now reported, so Boss Man closed this ticket.", detail: { key: `watch-closed:${t.id}` }, at: now });
     await deps.close(t.id);
     closed++;
+    } catch (e) {
+      deps.log?.(`watch-end sweep: build ${t.id}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   return { warned, ended, closed };
 }
@@ -489,10 +532,10 @@ export const WATCHED_CHECK_FAILED_REASON = "watched check failed";
  * "not reported": Boss Man records why and wakes the assignee to take the reading and report it, or the CEO when the
  * ticket is already done. Keyed so a later pass over the same ticket does not wake anyone again.
  */
-async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, numbers: number[], failed: Map<number, string>, now: Date, opts: { unresolved?: readonly number[] } = {}): Promise<void> {
+async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, numbers: number[], failed: Map<number, string>, now: Date, opts: { unresolved?: readonly number[] } = {}): Promise<Date> {
   const key = `watch-needs-reading:${t.id}:${numbers.join(",")}`;
-  const [told] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "after_merge_check"), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
-  if (told) return;
+  const [told] = await db.select({ id: activity.id, at: activity.at }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "after_merge_check"), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
+  if (told) return told.at;
   const which = numbers.length > 1 ? `criteria ${numbers.join(" and ")}` : `criterion ${numbers[0]}`;
   const failedNumbers = numbers.filter((n) => failed.has(n));
   const unresolved = new Set(opts.unresolved ?? []);
@@ -500,14 +543,15 @@ async function wakeNeedsReading(db: Db, deps: EventCheckDeps, t: typeof tickets.
   const whyFailed = failedNumbers.length ? ` The owner card covering ${failedNumbers.length > 1 ? "these criteria" : "this criterion"} said it did not work ("${[...new Set(failedNumbers.map((n) => failed.get(n)!))].join("; ")}").` : "";
   const whyNotLive = notLiveNumbers.length ? ` ${notLiveNumbers.length > 1 ? "These criteria check" : "This criterion checks"} work that has not merged or gone live yet, so it could not be observed.` : "";
   const needReading = numbers.some((n) => failed.has(n)) || numbers.some((n) => !unresolved.has(n));
-  const line = `The watch on ${ref} ended with ${which} not reported.${whyFailed}${whyNotLive} Boss Man did not mark ${numbers.length > 1 ? "them" : "it"} as passed, because ${needReading ? `${numbers.length > 1 ? "they need" : "it needs"} a real reading (a paste, a screenshot, a measured figure)` : "the work it checks is not live"}. Report it: "${numbers[0]} pass: <what you saw>" or "${numbers[0]} fail: <why>".`;
+  const line = `The watch on ${ref} ended with ${which} not reported.${whyFailed}${whyNotLive} Boss Man did not mark ${numbers.length > 1 ? "them" : "it"} as passed, because ${needReading ? `${numbers.length > 1 ? "they need" : "it needs"} a real reading (a paste, a screenshot, a measured figure)` : "the work it checks is not live"}. Report it: "${numbers[0]} pass: <what you saw>" or "${numbers[0]} fail: <why>". If nothing is reported within ${WATCH_READING_GRACE_HOURS} hours of this alert, Boss Man closes the watch as not observed and records no result.`;
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended on ${which}, which ${numbers.length > 1 ? "were" : "was"} left not reported${failedNumbers.length ? " and whose owner card said it did not work" : ""}${notLiveNumbers.length ? " because the work had not merged or gone live" : ""}: not a pass.`, detail: { key, criteria: numbers }, at: now });
   if (t.assigneeAgentId) {
     await deps.notify(t.assigneeAgentId, { ticketId: t.id, reason: WATCH_NEEDS_READING_REASON, priority: 2, note: line }).catch(() => null);
-    return;
+    return now;
   }
   const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
   if (ceo) await deps.notify(ceo.id, { ticketId: t.id, reason: WATCH_NEEDS_READING_REASON, priority: 2, note: `${ref} has no assignee. ${line}` }).catch(() => null);
+  return now;
 }
 
 /**

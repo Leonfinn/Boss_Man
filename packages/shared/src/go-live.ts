@@ -1,6 +1,6 @@
 // When an after-merge check can be made (BOS-1021): not at merge, but once the merged commit is live on the
 // server and, for runner code, once the runners are on an image built from it.
-import { criterionText, isAfterMerge, longWatchDays, readCriteria } from "./acceptance.js";
+import { criterionText, isAfterMerge, longWatchDays, readCriteria, readVerdicts } from "./acceptance.js";
 
 /**
  * What "Build and update runners" builds from (BOS-1648): the Dockerfiles of the three images it builds (runner,
@@ -257,6 +257,10 @@ export type WatchEndTicket = {
   mergedAt?: Date | string | null;
   /** BOS-4626: the criteria let the Board use the same watch-end rule as the sweep (7-day event, 14-day duration floor). */
   acceptanceCriteria?: unknown;
+  /** BOS-4626: reported verdicts let the Board skip criteria the sweep no longer watches. */
+  stateNote?: string | null;
+  /** BOS-4626: 0-based indexes of after-merge criteria tied to an open check ticket, which the build sweep skips. */
+  skipCriteria?: ReadonlySet<number>;
 };
 
 export type WatchEnd = { endsAt: Date | null; explicit: boolean };
@@ -281,8 +285,13 @@ const landedWatch = (t: WatchEndTicket): boolean => hasLanded(t);
 export function watchEndFor(t: WatchEndTicket, watchUntilOverride?: Date | string | null): WatchEnd {
   const watchUntil = watchUntilOverride ?? t.watchUntil ?? null;
   const criteria = readCriteria(t.acceptanceCriteria);
-  const after = criteria.filter(isAfterMerge);
-  const texts = (after.length ? after : criteria).map(criterionText);
+  const allAfter = criteria.flatMap((c, i) => (isAfterMerge(c) ? [{ c, i }] : []));
+  const verdicts = t.stateNote !== undefined ? readVerdicts(criteria, t.stateNote) : null;
+  // BOS-4626: skip criteria already reported; a criterion tied to an open check is skipped while the build has own
+  // watch targets, and otherwise its end is the one the check shares with the build.
+  const unreported = allAfter.filter(({ i }) => !(verdicts && verdicts[i]?.verdict !== null));
+  const own = unreported.filter(({ i }) => !t.skipCriteria?.has(i));
+  const texts = (allAfter.length ? (own.length ? own : unreported).map((x) => x.c) : criteria).map(criterionText);
   if (!texts.length) return { endsAt: watchEndsAt({ ...t, watchUntil }), explicit: !!watchUntil };
   const ends: Date[] = [];
   for (const text of texts) {

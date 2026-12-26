@@ -703,9 +703,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // BOS-3119 / BOS-3949 / BOS-4626: also on a split-out check ticket, from the same look-up the tickets MCP tool uses.
         watchEndsAt: watchingEnds.get(t.id)?.endsAt?.toISOString() ?? null,
         // BOS-4626: true when the date fell back to a default (no agent date and no criteria rule); the Board marks that.
-        watchEndDefault: !!(watchingEnds.get(t.id)?.endsAt && !watchingEnds.get(t.id)!.explicit),
+        ...(watchingEnds.get(t.id)?.endsAt && !watchingEnds.get(t.id)!.explicit ? { watchEndDefault: true } : {}),
         // BOS-4626: when the watch began (go-live or merge), so the Board counts days from the real start.
-        watchStartedAt: (t.liveAt ?? t.mergedAt)?.toISOString() ?? null,
+        ...((t.liveAt ?? t.mergedAt) ? { watchStartedAt: (t.liveAt ?? t.mergedAt)!.toISOString() } : {}),
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),

@@ -38,12 +38,14 @@ describe("check ticket results: the rules", () => {
     expect(readVerdicts([BEFORE, LIVE], checkTicketLine("BOS-12", 2, "pass", LIVE.text, "Health check returns 200 fail")).map((r) => r.verdict)).toEqual([null, "pass"]);
   });
 
-  it("the check ticket's verdict: any fail fails, all pass passes, cancelled or unreported says nothing", () => {
+  it("the check ticket's verdict: any fail fails, all pass passes, unreported says nothing; cancelled still reports a written verdict", () => {
     const crit = ["Banner waits", "Wording matches"];
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: crit, stateNote: "1 pass; 2 pass" })).toBe("pass");
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: crit, stateNote: "1 pass; 2 fail: old text" })).toBe("fail");
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: crit, stateNote: "1 pass" })).toBeNull();
-    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass; 2 pass" })).toBeNull();
+    // BOS-4626: a watch-ended check closed cancelled keeps the verdicts already reported, so a fail is not lost.
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: "1 pass; 2 pass" })).toBe("pass");
+    expect(checkTicketVerdict({ outcome: "cancelled", acceptanceCriteria: crit, stateNote: null })).toBeNull();
     expect(checkTicketVerdict({ outcome: "completed", acceptanceCriteria: [], stateNote: "all pass" })).toBeNull();
   });
 

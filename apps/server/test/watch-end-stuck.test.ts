@@ -7,7 +7,7 @@ import { eq } from "drizzle-orm";
 import { readVerdicts } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkTicketLinks, tickets } from "../src/db/schema.js";
+import { checkTicketLinks, decisions, tickets } from "../src/db/schema.js";
 import { WATCH_NEEDS_READING_REASON, watchEndSweeps } from "../src/services/event-check-end.js";
 import { watchingRule } from "../src/services/watching-state.js";
 
@@ -194,7 +194,7 @@ describe("BOS-4626: a no-code ticket or check in Watching always has an end date
 describe("BOS-4626: Board and ticket page show the same watch end", () => {
   it("shows the same date for an event watch and a duration watch on the Board and ticket page", async () => {
     const c = await setup();
-    const live = new Date("2026-12-01T12:00:00.000Z");
+    const live = new Date(Date.now() - 2 * DAY);
     const eventText = "On the next real server update, the update card closes by itself";
     const durationText = "Over 3 days live, nothing fails";
     const event = await c.ticket({ systemState: "watching", mergeCommit: "a".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: eventText, after: "merge" }], stateNote: null });
@@ -202,10 +202,10 @@ describe("BOS-4626: Board and ticket page show the same watch end", () => {
     const eventEnd = new Date(live.getTime() + 7 * DAY).toISOString();
     const durationEnd = new Date(live.getTime() + 14 * DAY).toISOString();
     expect((await c.card(event.id))?.watchEndsAt).toBe(eventEnd);
-    expect((await c.card(event.id))?.watchEndDefault).toBe(false);
+    expect((await c.card(event.id))?.watchEndDefault).toBeUndefined();
     expect((await c.card(event.id))?.watchStartedAt).toBe(live.toISOString());
     expect((await c.card(duration.id))?.watchEndsAt).toBe(durationEnd);
-    expect((await c.card(duration.id))?.watchEndDefault).toBe(false);
+    expect((await c.card(duration.id))?.watchEndDefault).toBeUndefined();
     const eventPage = (await c.get(`/api/tickets/${event.id}`)).json() as { watchEndsAt: string | null; watchEndDefault: boolean; watchStartedAt: string | null };
     const durationPage = (await c.get(`/api/tickets/${duration.id}`)).json() as { watchEndsAt: string | null; watchEndDefault: boolean };
     expect(eventPage.watchEndsAt).toBe(eventEnd);
@@ -217,7 +217,7 @@ describe("BOS-4626: Board and ticket page show the same watch end", () => {
 
   it("keeps the 14-day default flag for a watch with no criteria, so the Board and ticket page agree on its label", async () => {
     const c = await setup();
-    const live = new Date("2026-12-01T12:00:00.000Z");
+    const live = new Date(Date.now() - 2 * DAY);
     const t = await c.ticket({ systemState: "watching", mergeCommit: "a".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [] as never, stateNote: null });
     const end = new Date(live.getTime() + 14 * DAY).toISOString();
     expect((await c.card(t.id))?.watchEndsAt).toBe(end);
@@ -225,5 +225,165 @@ describe("BOS-4626: Board and ticket page show the same watch end", () => {
     const page = (await c.get(`/api/tickets/${t.id}`)).json() as { watchEndsAt: string | null; watchEndDefault: boolean };
     expect(page.watchEndsAt).toBe(end);
     expect(page.watchEndDefault).toBe(true);
+  });
+
+  it("ignores a reported duration criterion when showing the watch end, as the sweep does", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const t = await c.ticket({
+      systemState: "watching",
+      mergeCommit: "a".repeat(40),
+      mergedAt: live,
+      liveAt: live,
+      acceptanceCriteria: [{ text: "Over 3 days live, nothing fails", after: "merge" }, { text: "On the next real server update, the update card closes by itself", after: "merge" }],
+      stateNote: "1 pass: saw it",
+    });
+    const expected = new Date(live.getTime() + 7 * DAY).toISOString();
+    expect((await c.card(t.id))?.watchEndsAt).toBe(expected);
+    const page = (await c.get(`/api/tickets/${t.id}`)).json() as { watchEndsAt: string | null };
+    expect(page.watchEndsAt).toBe(expected);
+  });
+});
+
+describe("BOS-4626: the grace counts from the alert, never cancels shipped work, and cannot repeat a note", () => {
+  const READING = "On the live server the owner's paste of the readout is quoted on the ticket";
+  const EVENT = "On the next real server update, the update card closes by itself";
+  const sweepAt = (c: Awaited<ReturnType<typeof setup>>, at: Date, close?: (id: string, outcome?: "completed" | "cancelled") => Promise<unknown>) =>
+    watchEndSweeps(c.db, {
+      now: () => at,
+      notify: async (agentId, i) => void c.woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }),
+      close: close ?? ((id, outcome) => c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true })),
+    });
+
+  it("keeps a merged build Watching through the alert and closes it completed 12 hours after the alert, never cancelled", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const t = await c.ticket({ systemState: "watching", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: READING, after: "merge" }], stateNote: null });
+    await sweepAt(c, new Date(live.getTime() + 6 * DAY));
+    expect(c.woken).toHaveLength(1);
+    c.woken.length = 0;
+    // 13 hours past the end: the alert goes out, but the watch must not close in the same pass.
+    const alertPass = new Date(live.getTime() + 7 * DAY + 13 * HOUR);
+    await sweepAt(c, alertPass);
+    expect(c.woken.map((w) => w.reason)).toEqual([WATCH_NEEDS_READING_REASON]);
+    expect((await c.row(t.id)).systemState).toBe("watching");
+    c.woken.length = 0;
+    await sweepAt(c, new Date(alertPass.getTime() + 11 * HOUR));
+    expect((await c.row(t.id)).systemState).toBe("watching");
+    await sweepAt(c, new Date(alertPass.getTime() + 13 * HOUR));
+    const after = await c.row(t.id);
+    expect(after.systemState).toBe("done");
+    expect(after.outcome).toBe("completed");
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null]);
+    expect(after.stateNote ?? "").not.toMatch(/\bpass\b/i);
+  });
+
+  it("leaves merged builds in In progress or Blocked open after the alert grace", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const base = { mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: READING, after: "merge" as const }], stateNote: null };
+    const inProgress = await c.ticket({ systemState: "in_progress", ...base });
+    const blocked = await c.ticket({ systemState: "blocked", ...base });
+    await sweepAt(c, new Date(live.getTime() + 6 * DAY));
+    await sweepAt(c, new Date(live.getTime() + 7 * DAY + HOUR));
+    await sweepAt(c, new Date(live.getTime() + 7 * DAY + 14 * HOUR));
+    for (const [t, state] of [[inProgress, "in_progress"], [blocked, "blocked"]] as const) {
+      const after = await c.row(t.id);
+      expect(after.systemState).toBe(state);
+      expect(after.outcome).toBeNull();
+      expect(after.stateNote ?? "").not.toMatch(/\bpass\b/i);
+    }
+  });
+
+  it("keeps a Watching build open while an open check ticket or an unread fact clause is still left", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const tiedBuild = await c.ticket({ systemState: "watching", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: READING, after: "merge" }, { text: EVENT, after: "merge" }], stateNote: null });
+    await c.ticket({ systemState: "ready", checksTicketId: tiedBuild.id, checksCriterion: 2, acceptanceCriteria: [EVENT], watchUntil: new Date(Date.now() + 30 * DAY), createdAt: new Date() });
+    const clauseBuild = await c.ticket({
+      systemState: "watching",
+      mergeCommit: "c".repeat(40),
+      mergedAt: live,
+      liveAt: live,
+      acceptanceCriteria: [{ text: READING, after: "merge" }, { text: "The live server reports the version (fact: repo.probe = ok)", after: "merge" }],
+      stateNote: null,
+    });
+    await sweepAt(c, new Date(live.getTime() + 6 * DAY));
+    await sweepAt(c, new Date(live.getTime() + 7 * DAY + HOUR));
+    await sweepAt(c, new Date(live.getTime() + 7 * DAY + 14 * HOUR));
+    for (const id of [tiedBuild.id, clauseBuild.id]) {
+      const after = await c.row(id);
+      expect(after.systemState).toBe("watching");
+      expect(after.outcome).toBeNull();
+    }
+  });
+
+  it("does not cancel a check ticket while an owner card asking for its reading is open", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const parent = await c.ticket({ systemState: "done", outcome: "completed", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: READING, after: "merge" }], stateNote: null });
+    const check = await c.ticket({ systemState: "watching", checksTicketId: parent.id, checksCriterion: 1, acceptanceCriteria: [READING], createdAt: new Date() });
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Paste the readout?", options: ["Done", "No"], recommendedOption: "Done", status: "open", context: { type: "question", ticketId: check.id } });
+    await sweepAt(c, new Date(live.getTime() + 6 * DAY));
+    await sweepAt(c, new Date(live.getTime() + 7 * DAY + 13 * HOUR));
+    await sweepAt(c, new Date(live.getTime() + 8 * DAY));
+    const after = await c.row(check.id);
+    expect(after.systemState).toBe("watching");
+    expect(after.outcome).toBeNull();
+  });
+
+  it("writes the Watch ended line once when a close fails, and still reaches the tickets after it", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 20 * DAY);
+    const mk = async () => {
+      const parent = await c.ticket({ systemState: "done", outcome: "completed", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: READING, after: "merge" }], stateNote: null });
+      return c.ticket({ systemState: "watching", checksTicketId: parent.id, checksCriterion: 1, acceptanceCriteria: [READING], createdAt: new Date() });
+    };
+    const first = await mk();
+    const second = await mk();
+    await sweepAt(c, new Date(live.getTime() + 6 * DAY));
+    await sweepAt(c, new Date(live.getTime() + 7 * DAY + HOUR));
+    const closeAt = new Date(live.getTime() + 7 * DAY + 14 * HOUR);
+    let failures = 0;
+    const flaky = async (id: string, outcome?: "completed" | "cancelled") => {
+      if (id === first.id && failures < 4) {
+        failures++;
+        throw new Error("refused");
+      }
+      return c.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true });
+    };
+    for (let i = 0; i < 4; i++) await sweepAt(c, closeAt, flaky);
+    expect(failures).toBe(4);
+    const firstRow = await c.row(first.id);
+    expect((firstRow.stateNote ?? "").split("Watch ended:").length - 1).toBe(1);
+    const secondRow = await c.row(second.id);
+    expect([secondRow.systemState, secondRow.outcome]).toEqual(["done", "cancelled"]);
+  });
+
+  it("keeps a reported fail when a check with an unreported folded criterion closes as not observed, and never turns it into a pass", async () => {
+    const c = await setup();
+    const live = new Date(Date.now() - 2 * DAY);
+    const parent = await c.ticket({ systemState: "watching", mergeCommit: "b".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: EVENT, after: "merge" }], stateNote: null });
+    const folded = await c.ticket({ systemState: "watching", mergeCommit: "c".repeat(40), mergedAt: live, liveAt: live, acceptanceCriteria: [{ text: READING, after: "merge" }], stateNote: null });
+    const check = await c.ticket({
+      systemState: "watching",
+      checksTicketId: parent.id,
+      checksCriterion: 1,
+      acceptanceCriteria: [EVENT, READING],
+      stateNote: "1 fail: the removal left a folder behind",
+      createdAt: new Date(),
+    });
+    await c.db.insert(checkTicketLinks).values({ checkTicketId: check.id, ownCriterion: 2, ticketId: folded.id, criterion: 1, appended: true });
+    await sweepAt(c, new Date(live.getTime() + 6 * DAY));
+    await sweepAt(c, new Date(live.getTime() + 7 * DAY + HOUR));
+    await sweepAt(c, new Date(live.getTime() + 7 * DAY + 14 * HOUR));
+    const checkRow = await c.row(check.id);
+    expect([checkRow.systemState, checkRow.outcome]).toEqual(["done", "cancelled"]);
+    const parentRow = await c.row(parent.id);
+    expect(readVerdicts(parentRow.acceptanceCriteria as never, parentRow.stateNote).map((r) => r.verdict)).toEqual(["fail"]);
+    expect(parentRow.stateNote ?? "").not.toMatch(/\b1 pass\b/);
+    const foldedRow = await c.row(folded.id);
+    expect(readVerdicts(foldedRow.acceptanceCriteria as never, foldedRow.stateNote).map((r) => r.verdict)).toEqual([null]);
+    expect(foldedRow.stateNote ?? "").not.toMatch(/\bpass\b/i);
   });
 });
