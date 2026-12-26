@@ -397,7 +397,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     const since = new Date(at.getTime() - 7 * 86_400_000);
     const booked = await db.selectDistinct({ id: costEvents.companyId }).from(costEvents).where(and(eq(costEvents.fundingSourceId, source.id), gte(costEvents.occurredAt, since)));
     const ran = await db.selectDistinct({ id: runs.companyId }).from(runs).where(and(eq(runs.fundingSourceId, source.id), gte(runs.endedAt, since)));
-    const users = [...new Set([...booked, ...ran].map((r) => r.id))];
+    const users = [...new Set([...booked, ...ran].map((r) => r.id).filter((id): id is string => id !== null))];
     if (!users.length) return { why: `no run has used this source in the last 7 days, so there is no ${label} key to read its usage with` };
     const grants = await db.select({ secretId: secretGrants.secretId }).from(secretGrants).where(and(eq(secretGrants.envName, envName), inArray(secretGrants.companyId, users), isNull(secretGrants.deployTargetId)));
     if (!grants.length) return { why: `no company using this source has an ${label} API key (add it as ${envName} in Settings → Secrets)` };
