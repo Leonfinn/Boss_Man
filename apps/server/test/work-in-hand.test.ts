@@ -339,6 +339,10 @@ describe("the kept places", () => {
       await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, t.id));
     }
     expect((await c.start(mainRed.id)).held).toMatch(/the company has 63 tickets in hand \(limit 37; all 3 kept places are in use\)/);
+    // Clearing a mark after the start does not give its place back.
+    await c.req("PATCH", `/api/tickets/${owners.id}`, { urgent: false });
+    expect(await c.row(owners.id)).toMatchObject({ keptMarkBy: null, keptPlace: true });
+    expect((await c.start(mainRed.id)).held).toMatch(/all 3 kept places are in use/);
     // A merge frees a kept place, and the fourth goes through.
     await c.db.update(tickets).set({ mergedAt: new Date() }).where(eq(tickets.id, owners.id));
     expect((await c.start(mainRed.id)).held).toBeNull();
