@@ -128,6 +128,6 @@ describe.skipIf(!browser || !server)("BOS-4167 wiki page links on decision cards
       } finally {
         await page.close();
       }
-    });
+    }, 60_000);
   }
 });

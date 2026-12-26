@@ -15,4 +15,11 @@ describe("linkWords", () => {
   it("leaves plain text and ticket references alone", () => {
     expect(linkWords("BOS-3455 is done.")).toBe("BOS-3455 is done.");
   });
+
+  it("keeps an ordinary web link's address, reducing only in-app routes and ticket images", () => {
+    expect(linkWords("See [the docs](https://example.com/docs) and [the report](#/wiki/c1/reports/x).")).toBe(
+      "See [the docs](https://example.com/docs) and the report.",
+    );
+    expect(linkWords("![shot](/api/ticket-images/abc) and [file](/api/ticket-images/def)")).toBe("shot and file");
+  });
 });

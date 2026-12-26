@@ -2373,7 +2373,7 @@ export function teamAlertNeedsOwner(a: Pick<TeamAlert, "ownerLine">): boolean {
 
 export function teamAlertLine(a: Pick<TeamAlert, "question" | "ownerLine">): string {
   if (a.ownerLine?.trim()) return a.ownerLine.trim();
-  const first = a.question.replace(/\s+/g, " ").trim();
+  const first = plainText(a.question).replace(/\s+/g, " ").trim();
   const sentence = first.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? first;
   const matter = !sentence || /\bowner\b/i.test(sentence) ? "Boss Man raised a matter for the team." : sentence;
   return `${matter} Nothing for you to do yet.`;
