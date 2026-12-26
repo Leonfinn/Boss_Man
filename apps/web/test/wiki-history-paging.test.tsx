@@ -49,9 +49,8 @@ describe("wiki history paging (BOS-496)", () => {
     expect(await screen.findByRole("button", { name: /Show older versions \(2 more\)/ }, wait)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /Show older versions/ }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: /Show older versions/ })).toBeNull(), wait);
-    // All four versions are listed, oldest included.
-    const items = screen.getByLabelText("History").querySelectorAll("li");
-    expect(items).toHaveLength(4);
+    // The button briefly reads "Loading versions" while the request runs, so wait for the rows themselves.
+    await waitFor(() => expect(screen.getByLabelText("History").querySelectorAll("li")).toHaveLength(4), wait);
+    expect(screen.queryByRole("button", { name: /Show older versions/ })).toBeNull();
   }, 45_000); // vitest's own 5 s test limit would cut the waits above short
 });
