@@ -6,6 +6,7 @@ import { RUNNER_FEATURES } from "../src/protocol.js";
 // BOS-3379 adds "antigravity" (22): the runner can sign in to and run Google's agy.
 // BOS-4470 adds "trial-merge" (23): the runner answers workspace.trialMerge.
 // BOS-4508 adds "opencode-store-usage" (24): the runner counts OpenCode runs from OpenCode's own store.
+// BOS-4700 adds "verify-commit" (25): the runner runs workspace.verify in a fresh clone of its commit.
 const KNOWN_FEATURES = [
   "review-copy",
   "addons",
@@ -31,10 +32,11 @@ const KNOWN_FEATURES = [
   "antigravity",
   "trial-merge",
   "opencode-store-usage",
+  "verify-commit",
 ] as const;
 
 describe("RUNNER_FEATURES", () => {
-  it("lists exactly the 24 capability names the server and runner agree on", () => {
+  it("lists exactly the 25 capability names the server and runner agree on", () => {
     expect(RUNNER_FEATURES).toEqual([...KNOWN_FEATURES]);
   });
 

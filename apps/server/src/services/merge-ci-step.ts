@@ -48,7 +48,7 @@ export const CI_GAVE_UP_WINDOW_MS = 3 * 60 * 60_000;
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
   const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciBudgetWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, holdForWaits, holdForSharedFailure } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, stopped, runnerBack, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the project's GitHub CI setting on "Every merge", a GitHub project's merge also waits for GitHub CI on the
   // exact merge commit. The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only
   // on green. BOS-4370: the project setting is the only input (the company switch "Wait for GitHub CI before merging" is gone).
@@ -879,8 +879,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
 
   // The project's checks on the branch, through the in-process gate, for a merge the check queue doesn't take: a pull-request
   // landing (BOS-1503 retired legacy check mode, so every other merge with checks is a queued job). Without CI they run here,
-  // before the merge; with CI they run inside the split merge, beside the CI wait.
+  // before the merge; with CI they run inside the split merge, beside the CI wait. BOS-4700: the runner checks a.checkCommit in a
+  // fresh clone, fenced where it can fence, as a queued job. A runner without "verify-commit" would run the check in the
+  // ticket's own copy, which the agent writes, so it is never asked: the merge waits for the runner update.
   const unqueuedChecks = async (stop: CiStop): Promise<LandOnceResult | null> => {
+  let tooOld = false;
   for (const command of serverChecks ? [] : checks) {
     await touch();
     // Through the gate: at most N checks run at once. A runner that doesn't answer counts as an infra failure too.
@@ -891,7 +894,10 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
           phases.set(ticketId, "checking");
           return (async () => {
             const scanList = await scanListWarning.forScan();
-            return ask<VerifyResult>((requestId) => ({ type: "workspace.verify", requestId, projectId: t.projectId, ticketId, command, ...(scanList ? { scanList } : {}) }), VERIFY_ASK_TIMEOUT_MS);
+            await runnerBack(); // what it can do is only known once it is connected
+            tooOld = !deps.runners.can(runner.id, "verify-commit");
+            if (tooOld) throw new Error("the runner is too old to run this check safely");
+            return ask<VerifyResult>((requestId) => ({ type: "workspace.verify", requestId, projectId: t.projectId, ticketId, command, ...(a.checkCommit ? { commit: a.checkCommit } : {}), ...(scanList ? { scanList } : {}) }), VERIFY_ASK_TIMEOUT_MS);
           })().catch((err: Error): VerifyResult & { noAnswer: true } => {
             // The runner went away mid-check: land() runs the merge again once it is back, without using the check retries.
             if (err instanceof RunnerGone) throw err;
@@ -904,7 +910,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     if (stop.stopped) return null;
     // Killed, out of memory, timed out or no answer: the host was cut off, not the work. Run it again by itself,
     // keeping the ticket's place, before any card appears (BOS-446). The lock wait has its own retries in land().
-    for (let retry = 1; !v.ok && !checkWaitedForLock(v); retry++) {
+    for (let retry = 1; !v.ok && !tooOld && !checkWaitedForLock(v); retry++) {
       const why: InfraCause | null = (v as { noAnswer?: boolean }).noAnswer ? "no_answer" : checkNeverFinished(v);
       if (!why || retry > INFRA_RETRY_ATTEMPTS) break;
       const pause = INFRA_RETRY_BASE_MS * 2 ** (retry - 1);
@@ -915,7 +921,15 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       v = await runCheck(retry === INFRA_RETRY_ATTEMPTS);
       if (stop.stopped) return null;
     }
-    await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: t.pullRequestHead, kind: kindOf(command), passed: v.ok, detail: v.ok ? null : v.output.slice(-500) });
+    if (tooOld) {
+      const update = "Settings → Server and runner → Updates → Build and update runners";
+      await checkStuck(t, named(command), `was not started: the runner is older than the safe way to check a pull request. Update it (${update}), then run the check again`, "", {
+        question: `"${t.title}": its pull request waits for a runner update. The runner in use is too old to check a pull request's code in a clean copy, so the check \`${named(command)}\` was not started and nothing was merged. Update the runner (${update}), then choose "${CHECK_AGAIN}". The agent's work is not at fault.`,
+      });
+      return { outcome: "check_stuck", delivered: null, detail: { note: "The runner is too old to check a pull request's code in a clean copy, so the check was not started. Update the runner, then run the check again." } };
+    }
+    a.checkCommit = v.commit ?? a.checkCommit;
+    await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: a.checkCommit, kind: kindOf(command), passed: v.ok, detail: v.ok ? null : v.output.slice(-500) });
     if (!v.ok) return checkFailed(named(command), v);
   }
   return null;

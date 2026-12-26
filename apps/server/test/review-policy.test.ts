@@ -61,7 +61,7 @@ async function setup(opts: { pr?: boolean } = {}) {
     if (c.type === "workspace.carried") ok({ carried: [] });
     if (c.type === "workspace.migrations") ok({ needed: false, reason: "No other branch uses this ticket's migration numbers." });
     return true;
-  }, ["carried-check"]);
+  }, ["carried-check", "verify-commit"]);
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runner!, { seq: ++seq, at: new Date().toISOString(), event });
   const ticket = async (fields: Record<string, unknown> = {}) => {
