@@ -162,3 +162,58 @@ describe.skipIf(!browser)("Settings → Server: a copy held back after a move, i
     }
   });
 });
+
+// BOS-4811: after a finished update the old copy is stopped. The note must not contradict the finished message by saying there is
+// "nothing to switch back to"; it says what is true and where the way back is.
+describe.skipIf(!browser)("Settings → Server: one copy stopped after a finished update (BOS-4811)", () => {
+  const readNote = () => {
+    const dl = document.querySelector('[data-testid="server-role"]') as HTMLElement;
+    const note = document.querySelector('[data-testid="copy-down-note"]') as HTMLElement;
+    const r = (e: Element) => e.getBoundingClientRect();
+    return { text: dl.innerText, note: note.innerText, noteInside: r(note).right <= r(dl).right + 0.5 && r(note).height > 0, pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+  };
+  const afterUpdate = page(
+    renderToStaticMarkup(
+      <>
+        <RoleFact role="leader" />
+        <ServerCopies
+          b={{
+            enabled: true,
+            self: "blue",
+            colours: [
+              { colour: "blue", up: true, role: "leader", commit: "abcdef0123", startedAt: "2026-12-25T10:00:00Z" },
+              { colour: "green", up: false, role: "standby", commit: null, startedAt: null },
+            ],
+          }}
+          movedAway={false}
+        />
+      </>,
+    ),
+  );
+  for (const dev of [
+    { name: "safari-1550", viewport: { width: 1550, height: 1611 } },
+    { name: "brave-1667", viewport: { width: 1667, height: 724 } },
+    { name: "phone-380", viewport: { width: 380, height: 844 } },
+  ]) {
+    it(`${dev.name}: the note agrees with the finished message and the images guide, inside the box`, async () => {
+      const p = await browser!.newPage({ viewport: dev.viewport, deviceScaleFactor: 2 });
+      try {
+        await p.setContent(afterUpdate, { waitUntil: "load" });
+        const got = await p.evaluate(readNote);
+        expect(got.note).toMatch(/^One of the two server copies is not running/);
+        expect(got.note).toContain("previous version is kept stopped on purpose");
+        expect(got.note).toContain("15-minute watch");
+        expect(got.note).toContain("no switch back in the app");
+        expect(got.note).toContain("restore a backup");
+        expect(got.note).toContain("images guide");
+        expect(got.note).not.toContain("nothing to switch back to");
+        expect(got.note).not.toContain("ready to go back to");
+        expect(got.noteInside).toBe(true);
+        expect(got.pageOverflow).toBeLessThanOrEqual(1);
+        if (scratch) await p.screenshot({ path: `${scratch}/bos4811-server-note-${dev.name}.png`, fullPage: true });
+      } finally {
+        await p.close();
+      }
+    });
+  }
+});

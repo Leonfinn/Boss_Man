@@ -147,6 +147,10 @@ describe("Settings → This server: the two server copies (BOS-3647)", () => {
     render(<ServerPanel />);
     const note = await screen.findByTestId("copy-down-note");
     expect(note.textContent).toMatch(/^One of the two server copies is not running/);
+    expect(note.textContent).toContain("15-minute watch");
+    expect(note.textContent).toContain("no switch back in the app");
+    expect(note.textContent).toContain("restore a backup");
+    expect(note.textContent).not.toContain("nothing to switch back to");
     expect(note.textContent).not.toMatch(/colour|SIGUSR2/i);
   });
 

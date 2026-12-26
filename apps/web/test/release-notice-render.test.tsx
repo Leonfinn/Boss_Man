@@ -102,7 +102,7 @@ const idleEndOfRelease: Active = {
       error: null,
       report: {
         level: "problem",
-        text: "Updated to 0.9.0-beta.4. The previous version is kept stopped, ready to go back to. Runner add-ons are on, but the runner image with them could not be prepared, so the runners use the plain image without the browser tools. The updater itself was updated to 0.9.0-beta.4.",
+        text: "Updated to 0.9.0-beta.4. The 15-minute watch is over, so Boss Man stays on this version. The previous version is kept stopped and will be removed at the next update; there is no switch back in the app. To return to an earlier version, restore a backup (see the images guide). Runner add-ons are on, but the runner image with them could not be prepared, so the runners use the plain image without the browser tools. The updater itself was updated to 0.9.0-beta.4.",
         acknowledged: false,
       },
     },
@@ -237,6 +237,8 @@ describe.skipIf(!browser)("idle updater notice (BOS-4610)", () => {
         await p.setContent(page(idleEndOfRelease), { waitUntil: "load" });
         const c = await p.evaluate(read);
         expect(c.text).toContain("Updated to 0.9.0-beta.4.");
+        expect(c.text).toContain("The 15-minute watch is over");
+        expect(c.text).not.toContain("ready to go back to");
         expect(c.text).toContain("Runner add-ons are on, but the runner image with them could not be prepared");
         expect(c.text).toContain("The updater itself was updated to 0.9.0-beta.4.");
         expect(c.buttons.map((x) => x.text)).toEqual(["Got it"]);

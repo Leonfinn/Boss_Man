@@ -272,6 +272,16 @@ async function removeOrStopNew(d: SwapDeps, idle: Colour, restore: boolean) {
   else await removeNewColour(d, idle);
 }
 
+/**
+ * BOS-4811: the words after the 15-minute watch ends. The updater only switches back by itself during that watch; once it is over
+ * the old copy is kept stopped for the next update to replace, and there is no switch back in the app. The images guide says how
+ * to return to an earlier release (restore a backup).
+ */
+export const updatedMessage = (version: string, stopped = true) =>
+  stopped
+    ? `Updated to ${version}. The 15-minute watch is over, so Boss Man stays on this version. The previous version is kept stopped and will be removed at the next update; there is no switch back in the app. To return to an earlier version, restore a backup (see the images guide).`
+    : `Updated to ${version}. The 15-minute watch is over, so Boss Man stays on this version. The previous version could not be stopped; it no longer serves and the next update will remove it. There is no switch back in the app. To return to an earlier version, restore a backup (see the images guide).`;
+
 /** Step 6 to 8 after the alias moved: soak, switch back by itself on a sustained failure, then stop the old colour. */
 export async function soakAndFinish(d: SwapDeps, live: Colour, idle: Colour, commit: string, version: string): Promise<"done" | "rolled-back"> {
   const { state } = d;
@@ -296,7 +306,7 @@ export async function soakAndFinish(d: SwapDeps, live: Colour, idle: Colour, com
   }
   state.update({ stage: "stopping-old" });
   const stopped = await d.docker.stop(await colourRefOf(d, live), sw(d).stopGraceSeconds).then(() => true, () => false);
-  state.finish("done", stopped ? `Updated to ${version}. The previous version is kept stopped, ready to go back to.` : `Updated to ${version}. The previous version could not be stopped; it no longer serves and the next update will remove it.`, "info", { currentVersion: version, soakUntil: null, live: idle, idle: live });
+  state.finish("done", updatedMessage(version, stopped), "info", { currentVersion: version, soakUntil: null, live: idle, idle: live });
   return "done";
 }
 
