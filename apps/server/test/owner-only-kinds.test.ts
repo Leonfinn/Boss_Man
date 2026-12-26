@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { parseAst } from "vitest/node";
 import { ALERT_KIND_NAMES, ALERT_KINDS, type AlertKind } from "../src/services/alert-kinds.js";
 import { CHECK_AGAIN, ceoAnswerRefusal, OWNER_ONLY_ANSWER_TYPES, OWNER_ONLY_KINDS, routeAgentCard, type OwnerOnlyKind } from "../src/services/card-check.js";
 
@@ -90,42 +91,89 @@ const OWNER_BY_TIER: Record<string, Reason | "per card"> = {
 /** Team cards and alert contexts the CEO may settle. */
 const TEAM = ["stale_blocker", "stalled_run", "review_loop", "review_stall", "check_stuck", "hung_run", "hung_drain_command"];
 
+/** A place is named `file function-or-key`, so one that is swapped for another in the same file is seen. */
+type Listed = Array<[site: string, reason: Reason | null]>;
+
 /**
  * Cards written straight into the table that can land on the owner's tier and whose type above doesn't already
  * say why. One entry per insert.
  */
-const DIRECT_INSERTS: Record<string, Array<Reason | null>> = {
-  "services/data-health.ts": ["host step"],
-  // In order: the permission card for a stored request; the CEO's rewording of a card (null: it takes the place
-  // of the card it rewords); "your answer couldn't reach the runner" (null).
-  "services/decisions.ts": ["permission", null, null],
-  "services/disk.ts": ["host step", "host step", "host step", "host step", "host step"],
-  // The review-loop and repeated-failure fallbacks (null) and the account-limit one: used only with no alert ladder.
-  "services/loop-guards.ts": [null, "secret", null],
-  // The stuck merge check: the CEO may answer it wherever it sits (null).
-  "services/review-common.ts": [null],
-  "services/runners.ts": ["money"],
-  "services/self-deploy.ts": ["host step"],
-};
+const DIRECT_INSERTS: Listed = [
+  ["services/data-health.ts checkWarnings", "host step"],
+  ["services/decisions.ts onPermissionRequest", "permission"],
+  // The CEO's rewording of a card: it takes the place of the card it rewords.
+  ["services/decisions.ts advise", null],
+  // "Your answer couldn't reach the runner".
+  ["services/decisions.ts answer", null],
+  ...Array<Listed[number]>(5).fill(["services/disk.ts onReport", "host step"]),
+  // The repeated-failure and review-loop fallbacks (null) and the account-limit one: used only with no alert ladder.
+  ["services/loop-guards.ts failure", "secret"],
+  ["services/loop-guards.ts failure", null],
+  ["services/loop-guards.ts reviewRound", null],
+  // The stuck merge check: the CEO may answer it wherever it sits.
+  ["services/review-common.ts raiseCheckStuck", null],
+  ["services/runners.ts apply", "money"],
+  ["services/self-deploy.ts raise", "host step"],
+];
 
 /**
- * Alerts raised with `from: "owner"` reach the owner whatever their row says, so each such place names its
- * kinds. A start rung passed in a variable is not seen here.
+ * Alerts that start with the owner, whatever their row says: each `from: "owner"` and each kind passed to
+ * ownerFollowUp, with the kind read from the code. A kind here must be in ALERTS above.
  */
-const OWNER_STARTS: Record<string, { places: number; kinds: AlertKind[] }> = {
-  "app.ts": { places: 2, kinds: ["google_agy_stopped_owner", "google_signin"] },
-  "services/account-used-up.ts": { places: 1, kinds: ["account_used_up_owner"] },
-  "services/daily-backup.ts": { places: 1, kinds: ["daily_backup_stale"] },
-  // A wait for the owner's reply, not an alert.
-  "services/event-waits.ts": { places: 1, kinds: [] },
-  "services/owner-follow-up.ts": { places: 1, kinds: ["idle_slots_owner", "host_warning_owner"] },
-  "services/run-time-limit.ts": { places: 1, kinds: ["run_time_limit"] },
-  "services/server-health.ts": { places: 1, kinds: ["server_freezes"] },
-  "services/spend-rate.ts": { places: 1, kinds: ["spend_rate"] },
-  "services/stuck-ledger.ts": { places: 1, kinds: ["fault_owner"] },
-  "services/sweep-step-guard.ts": { places: 1, kinds: ["sweep_step_failing"] },
-  "services/token-expiry.ts": { places: 1, kinds: ["token_expiry"] },
-};
+const OWNER_STARTS: string[] = [
+  "app.ts google_agy_stopped_owner",
+  "app.ts google_signin",
+  "services/account-used-up.ts account_used_up_owner",
+  "services/daily-backup.ts daily_backup_stale",
+  "services/host-warnings.ts host_warning_owner",
+  "services/idle-slots-alert.ts idle_slots_owner",
+  "services/run-time-limit.ts run_time_limit",
+  "services/server-health.ts server_freezes",
+  "services/spend-rate.ts spend_rate",
+  "services/stuck-ledger.ts fault_owner",
+  "services/sweep-step-guard.ts sweep_step_failing",
+  "services/token-expiry.ts token_expiry",
+  // Not alerts of their own: a wait for the owner's reply, and the helper that raises its callers' kinds (read above).
+  "services/event-waits.ts spec (no kind)",
+  "services/owner-follow-up.ts ownerFollowUp (no kind)",
+  // standInFor answers "scrum_master" or "ceo"; an "owner" added there is read as a start of its own.
+  "services/owner-replies.ts standIn (from can't be read)",
+  // Ticket moves, where `from` is a ticket state.
+  ...Array<string>(3).fill("services/watching-state.ts watchingPlan (from can't be read)"),
+];
+
+/**
+ * Every other place that can make a card the owner's: a stuck-work fault that goes to the owner (`toOwner`,
+ * `blocksOwner`), a ladder lifted to the owner (`topRung`), and each use of a kind that has no reason or of the
+ * catch-all `owner`.
+ */
+const OWNER_ROUTES: Array<[site: string, reason: Reason | null | "passes on" | "not a card"]> = [
+  // A fault becomes the owner's kind, or keeps to the fixer.
+  ["services/stuck-ledger.ts raiseFault kind fault_owner", "passes on"],
+  ["services/idle-slots-alert.ts raise toOwner", null], // BOS-4872 takes this one out
+  ["services/review-holds.ts chaseReadyHolds toOwner", null],
+  ["services/stuck-ledger-handover.ts signed-off-not-in-review blocksOwner", null],
+  ["services/stuck-ledger-runs.ts plan-approved-no-run blocksOwner", null],
+  ["services/stuck-ledger-runs.ts owner-answer-no-result blocksOwner", null],
+  ["services/stuck-ledger.ts blocker-done-not-moved blocksOwner", null],
+  ["services/stuck-ledger.ts regular-job-not-started blocksOwner", null],
+  ["services/stuck-line-rules.ts eventRule blocksOwner", "passes on"],
+  ["services/stuck-line-rules.ts shared-check-failure owner", null],
+  ["services/stuck-line-rules.ts no-landing blocksOwner", null],
+  ["services/stuck-line-rules.ts queue-growing blocksOwner", null],
+  // The ledger's own cards about itself.
+  ...Array<[string, null]>(3).fill(["services/stuck-ledger.ts ladder kind fault_owner", null]),
+  ...Array<[string, null]>(3).fill(["services/stuck-ledger.ts ladder topRung", null]),
+  // The CEO hands a card up.
+  ["services/alert-ladder.ts escalate topRung", "passes on"],
+  ["app.ts googleSignin kind google_agy_stopped_owner", null],
+  ["services/idle-slots-alert.ts alert kind idle_slots_owner", null],
+  ...Array<[string, null]>(2).fill(["services/no-progress.ts raise kind no_progress", null]),
+  // A spending cap Boss Man can't measure.
+  ["services/scheduler.ts budgetCoverageNotices kind owner", "money"],
+  ["services/permission-store.ts mostAskedCards toOwner", "not a card"],
+  ["services/skill-proposals.ts skillProposalsService toOwner", "not a card"],
+];
 
 /** Owner-only today for none of the five reasons (named on BOS-4558). This list must not grow. */
 const NO_REASON = [
@@ -135,12 +183,28 @@ const NO_REASON = [
   "alert no_progress",
   "alert review_hold_unreleased_owner",
   "card report_ready",
-  "insert services/decisions.ts",
-  "insert services/decisions.ts",
-  "insert services/loop-guards.ts",
-  "insert services/loop-guards.ts",
-  "insert services/review-common.ts",
+  "insert services/decisions.ts advise",
+  "insert services/decisions.ts answer",
+  "insert services/loop-guards.ts failure",
+  "insert services/loop-guards.ts reviewRound",
+  "insert services/review-common.ts raiseCheckStuck",
   "mark owner_choice",
+  "route app.ts googleSignin kind google_agy_stopped_owner",
+  "route services/idle-slots-alert.ts alert kind idle_slots_owner",
+  "route services/idle-slots-alert.ts raise toOwner",
+  "route services/no-progress.ts raise kind no_progress",
+  "route services/no-progress.ts raise kind no_progress",
+  "route services/review-holds.ts chaseReadyHolds toOwner",
+  "route services/stuck-ledger-handover.ts signed-off-not-in-review blocksOwner",
+  "route services/stuck-ledger-runs.ts owner-answer-no-result blocksOwner",
+  "route services/stuck-ledger-runs.ts plan-approved-no-run blocksOwner",
+  "route services/stuck-ledger.ts blocker-done-not-moved blocksOwner",
+  ...Array<string>(3).fill("route services/stuck-ledger.ts ladder kind fault_owner"),
+  ...Array<string>(3).fill("route services/stuck-ledger.ts ladder topRung"),
+  "route services/stuck-ledger.ts regular-job-not-started blocksOwner",
+  "route services/stuck-line-rules.ts no-landing blocksOwner",
+  "route services/stuck-line-rules.ts queue-growing blocksOwner",
+  "route services/stuck-line-rules.ts shared-check-failure owner",
 ];
 
 const SRC = join(import.meta.dirname, "..", "src");
@@ -153,7 +217,144 @@ function files(dir: string): string[] {
 }
 
 const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
-const sources = files(SRC).map((file) => ({ rel: file.slice(SRC.length + 1), text: code(readFileSync(file, "utf8")) }));
+const sources = files(SRC).map((file) => {
+  const raw = readFileSync(file, "utf8");
+  return { rel: file.slice(SRC.length + 1), raw, text: code(raw) };
+});
+
+type Node = { type: string; start: number; end: number; [key: string]: any };
+type Seen = { rel: string; raw: string; node: Node; up: Node[] };
+
+const isNode = (x: unknown): x is Node => !!x && typeof (x as Node).type === "string";
+function visit(rel: string, raw: string, node: Node, up: Node[], out: Seen[]) {
+  out.push({ rel, raw, node, up });
+  const next = [node, ...up];
+  for (const value of Object.values(node)) {
+    for (const child of Array.isArray(value) ? value : [value]) if (isNode(child)) visit(rel, raw, child, next, out);
+  }
+}
+const nodes: Seen[] = [];
+for (const { rel, raw } of sources) visit(rel, raw, parseAst(raw, { lang: "ts" }) as unknown as Node, [], nodes);
+
+const WRAPPERS = ["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "ParenthesizedExpression"];
+const unwrap = (e: Node): Node => (WRAPPERS.includes(e.type) ? unwrap(e.expression) : e);
+const keyOf = (p: Node): string | undefined => (p.computed ? undefined : (p.key?.name ?? p.key?.value));
+const prop = (object: Node, name: string): Node | undefined => object.properties.find((p: Node) => p.type === "Property" && keyOf(p) === name);
+
+/** The strings an expression can be; null when any branch can't be read. */
+function values(expression: Node): string[] | null {
+  const e = unwrap(expression);
+  if (e.type === "Literal") return typeof e.value === "string" ? [e.value] : [];
+  if (e.type !== "ConditionalExpression") return null;
+  const a = values(e.consequent);
+  const b = values(e.alternate);
+  return a && b ? [...a, ...b] : null;
+}
+function mayBeOwner(expression: Node): boolean {
+  const e = unwrap(expression);
+  if (e.type === "ConditionalExpression") return mayBeOwner(e.consequent) || mayBeOwner(e.alternate);
+  if (e.type === "LogicalExpression") return mayBeOwner(e.left) || mayBeOwner(e.right);
+  return e.type === "Literal" && e.value === "owner";
+}
+
+/** The nearest function, method, variable or object key around a node. */
+function nameOf(up: Node[]): string {
+  for (const n of up) {
+    if (n.type === "FunctionDeclaration") return n.id.name;
+    if (n.type === "MethodDefinition" || n.type === "Property") return keyOf(n) ?? "?";
+    if (n.type === "VariableDeclarator" && ["ArrowFunctionExpression", "FunctionExpression", "ObjectExpression"].includes(n.init?.type)) return n.id.name;
+  }
+  return "(top)";
+}
+
+/** The kinds a `from` that can be "owner" goes with: when both turn on the same test, only the owner's branch. */
+function ownerKinds(raw: string, object: Node, from: Node): string[] | null {
+  const kind = prop(object, "kind");
+  if (!kind) return null;
+  const src = (n: Node) => raw.slice(n.start, n.end);
+  const either = (n: Node): string[] => (n.type === "LogicalExpression" && n.operator === "||" ? [...either(n.left), ...either(n.right)] : [src(n)]);
+  let k = unwrap(kind.value);
+  const f = unwrap(from);
+  if (k.type === "ConditionalExpression" && f.type === "ConditionalExpression") {
+    if (!mayBeOwner(f.alternate) && either(k.test).includes(src(f.test))) k = k.consequent;
+    else if (!mayBeOwner(f.consequent) && src(k.test) === src(f.test)) k = k.alternate;
+  }
+  return values(k);
+}
+
+/** A value that can never send a fault to the owner: false, or a rule's own answer handed on. */
+function neverOwner(expression: Node): boolean {
+  const e = unwrap(expression);
+  if (e.type === "Literal") return e.value === false;
+  if (e.type === "ArrowFunctionExpression") return neverOwner(e.body);
+  return e.type === "AwaitExpression" && e.argument.type === "CallExpression" && e.argument.callee.property?.name === "blocksOwner";
+}
+
+/** An object with an alert's fields, or one handed to something that raises. */
+const isAlert = (object: Node, parent: Node | undefined) =>
+  object.properties.some((p: Node) => p.type === "Property" && ["question", "why", "dedupeKey"].includes(keyOf(p)!)) ||
+  (parent?.type === "CallExpression" && ["raise", "raiseFault", "alert", "fault"].includes(parent.callee.property?.name ?? parent.callee.name));
+
+/** Each `from` that is, or may be, "owner", and the ones in an alert that can't be read. */
+function ownerStarts(): string[] {
+  const found: string[] = [];
+  for (const { rel, raw, node, up } of nodes) {
+    if (node.type !== "Property" || keyOf(node) !== "from" || up[0]!.type !== "ObjectExpression") continue;
+    const object = up[0]!;
+    if (mayBeOwner(node.value)) {
+      const kinds = ownerKinds(raw, object, node.value);
+      found.push(...(kinds ? kinds.map((k) => `${rel} ${k}`) : [`${rel} ${nameOf(up)} (no kind)`]));
+    } else if (values(node.value) === null && isAlert(object, up[1])) {
+      found.push(`${rel} ${nameOf(up)} (from can't be read)`);
+    }
+  }
+  return [...found, ...followUps()];
+}
+
+/** The kind each caller of ownerFollowUp passes. Any use whose kind can't be read is listed as such. */
+function followUps(): string[] {
+  const calls = (rel: string, name: string) => nodes.filter((s) => s.rel === rel && s.node.type === "Identifier" && s.node.name === name && s.up[0]!.type !== "VariableDeclarator");
+  const kindsOf = (rel: string, call: Node | undefined): string[] => {
+    const spec = call?.arguments[0];
+    const alert = spec?.type === "ObjectExpression" ? prop(spec, "alert")?.value : undefined;
+    const kind = alert?.type === "ObjectExpression" && !alert.properties.some((p: Node) => p.type === "SpreadElement") ? prop(alert, "kind") : undefined;
+    const read = kind ? values(kind.value) : null;
+    return read ? read.map((k) => `${rel} ${k}`) : [`${rel} (a follow-up whose kind can't be read)`];
+  };
+  return nodes
+    .filter((s) => s.node.type === "Identifier" && s.node.name === "ownerFollowUp" && !["ImportSpecifier", "FunctionDeclaration"].includes(s.up[0]!.type))
+    .flatMap(({ rel, node, up }) => {
+      const [made, holder] = up;
+      if (made!.type !== "CallExpression" || made!.callee !== node) return kindsOf(rel, undefined);
+      if (holder!.type === "CallExpression" && holder!.callee === made) return kindsOf(rel, holder);
+      if (holder!.type !== "VariableDeclarator") return kindsOf(rel, undefined);
+      const uses = calls(rel, holder!.id.name);
+      return uses.length ? uses.flatMap((u) => kindsOf(rel, u.up[0]!.type === "CallExpression" && u.up[0]!.callee === u.node ? u.up[0] : undefined)) : kindsOf(rel, undefined);
+    });
+}
+
+function ownerRoutes(): string[] {
+  const pinned = ["owner", ...Object.entries(ALERTS).flatMap(([kind, reason]) => (reason === null ? [kind] : []))];
+  const found: string[] = [];
+  for (const { rel, node, up } of nodes) {
+    const site = (what: string) => `${rel} ${nameOf(up)} ${what}`;
+    if (node.type === "AssignmentExpression" && ["toOwner", "blocksOwner", "topRung"].includes(node.left.property?.name)) found.push(site(`${node.left.property.name} =`));
+    if (node.type !== "Property" || up[0]!.type !== "ObjectExpression") continue;
+    const key = keyOf(node);
+    if ((key === "toOwner" || key === "blocksOwner") && !neverOwner(node.value)) found.push(site(key));
+    // alert-kinds.ts is the table itself, covered by the first test.
+    if (key === "topRung" && rel !== "services/alert-kinds.ts" && mayBeOwner(node.value)) found.push(site(key));
+    // stuck-line-rules: eventRule's `owner` option is what its blocksOwner answers with.
+    if (key === "owner" && up[1]?.type === "CallExpression" && up[1].callee.name === "eventRule") found.push(site(key));
+    // `{ kind: "owner" }` and `{ kind: "owner", by }` name who did something; they raise nothing.
+    if (key === "kind" && !up[0]!.properties.every((p: Node) => ["kind", "by"].includes(keyOf(p)!))) {
+      for (const kind of values(node.value) ?? []) if (pinned.includes(kind)) found.push(site(`kind ${kind}`));
+    }
+  }
+  return found;
+}
+
+const sites = (listed: ReadonlyArray<readonly [string, unknown]>) => listed.map(([site]) => site).sort();
 
 /** The `type` of every member of the DecisionContext union. Throws on a member it can't read. */
 function unionTypes(): string[] {
@@ -188,28 +389,18 @@ function cardTypes(): string[] {
 }
 
 /** Inserts into `decisions` that don't name the CEO's tier and aren't a type whose reason is listed above. */
-function directInserts(): Record<string, number> {
-  const found: Record<string, number> = {};
-  for (const { rel, text } of sources) {
-    for (const m of text.matchAll(/insert\(decisions\)/g)) {
-      const rest = text.slice(m.index, m.index + 5000);
-      const end = rest.search(/\.onConflict|\.returning\(|\n\s*\);?\n/);
-      const body = end > 0 ? rest.slice(0, end) : rest;
-      // An agent's own card (routeAgentCard) and the alert ladder name "ceo" here; both are covered above.
-      if (/\btier:\s*"ceo"/.test(body)) continue;
-      const type = /context:\s*\{\s*type:\s*"([a-z_]+)"/.exec(body)?.[1];
-      if (type && type !== "question" && (type in ALWAYS_OWNER || type in OWNER_BY_TIER)) continue;
-      found[rel] = (found[rel] ?? 0) + 1;
-    }
-  }
-  return found;
-}
-
-function ownerStarts(): Record<string, number> {
-  const found: Record<string, number> = {};
-  for (const { rel, text } of sources) {
-    const n = [...text.matchAll(/\bfrom:[^,\n}]*"owner"/g)].length;
-    if (n) found[rel] = n;
+function directInserts(): string[] {
+  const found: string[] = [];
+  for (const { rel, raw, node, up } of nodes) {
+    if (node.type !== "CallExpression" || node.callee.property?.name !== "insert" || node.arguments[0]?.name !== "decisions") continue;
+    const rest = code(raw.slice(node.end - "insert(decisions)".length, node.end + 6000));
+    const end = rest.search(/\.onConflict|\.returning\(|\n\s*\);?\n/);
+    const body = end > 0 ? rest.slice(0, end) : rest;
+    // An agent's own card (routeAgentCard) and the alert ladder name "ceo" here; both are covered above.
+    if (/\btier:\s*"ceo"/.test(body)) continue;
+    const type = /context:\s*\{\s*type:\s*"([a-z_]+)"/.exec(body)?.[1];
+    if (type && type !== "question" && (type in ALWAYS_OWNER || type in OWNER_BY_TIER)) continue;
+    found.push(`${rel} ${nameOf(up)}`);
   }
   return found;
 }
@@ -220,16 +411,14 @@ describe("only a card that needs the owner's own hands is owner-only (BOS-4558)"
     expect(Object.keys(ALERTS).sort()).toEqual([...ownerKinds].sort());
   });
 
-  it("every place that starts an alert with the owner names owner-only kinds", () => {
-    expect(ownerStarts()).toEqual(Object.fromEntries(Object.entries(OWNER_STARTS).map(([file, s]) => [file, s.places])));
-    for (const [file, { kinds }] of Object.entries(OWNER_STARTS)) {
-      for (const kind of kinds) expect(Object.keys(ALERTS), `${file} starts "${kind}" with the owner`).toContain(kind);
-    }
+  it("every alert that starts with the owner is of a kind listed with its reason", () => {
+    const starts = ownerStarts();
+    for (const start of starts.filter((s) => !s.endsWith(")"))) expect(Object.keys(ALERTS), start).toContain(start.split(" ")[1]);
+    expect(starts.sort()).toEqual([...OWNER_STARTS].sort());
   });
 
-  it("the catch-all owner alert has no new user", () => {
-    const users = sources.flatMap((s) => [...s.text.matchAll(/\bkind:\s*"owner"(?!\s*\}|,\s*by:)/g)].map(() => s.rel));
-    expect(users).toEqual(["services/scheduler.ts"]);
+  it("every other route to the owner is listed", () => {
+    expect(ownerRoutes().sort()).toEqual(sites(OWNER_ROUTES));
   });
 
   it("every ownerOnly mark is listed with its reason", () => {
@@ -242,7 +431,7 @@ describe("only a card that needs the owner's own hands is owner-only (BOS-4558)"
   });
 
   it("every card written straight onto the owner's tier is listed with its reason", () => {
-    expect(directInserts()).toEqual(Object.fromEntries(Object.entries(DIRECT_INSERTS).map(([file, reasons]) => [file, reasons.length])));
+    expect(directInserts().sort()).toEqual(sites(DIRECT_INSERTS));
   });
 
   it("nothing new is owner-only without one of the five reasons", () => {
@@ -250,9 +439,10 @@ describe("only a card that needs the owner's own hands is owner-only (BOS-4558)"
       ...Object.entries(ALERTS).filter(([, r]) => r === null).map(([k]) => `alert ${k}`),
       ...Object.entries(MARKS).filter(([, r]) => r === null).map(([k]) => `mark ${k}`),
       ...Object.entries(ALWAYS_OWNER).filter(([, r]) => r === null).map(([k]) => `card ${k}`),
-      ...Object.entries(DIRECT_INSERTS).flatMap(([file, reasons]) => reasons.filter((r) => r === null).map(() => `insert ${file}`)),
+      ...DIRECT_INSERTS.filter(([, r]) => r === null).map(([site]) => `insert ${site}`),
+      ...OWNER_ROUTES.filter(([, r]) => r === null).map(([site]) => `route ${site}`),
     ];
-    expect(without.sort()).toEqual(NO_REASON);
+    expect(without.sort()).toEqual([...NO_REASON].sort());
   });
 });
 
