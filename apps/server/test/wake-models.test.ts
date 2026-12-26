@@ -467,7 +467,17 @@ describe("review round 4 fixes (BOS-3726)", () => {
     await ctx.req("PUT", `/api/companies/${ctx.company.id}/wake-models`, { kind: "nudge", choice: { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } });
     await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this" });
     expect(await ctx.tick()).toMatchObject({ launched: 1 });
-    await ctx.endRunError(commandFor(ctx, ctx.worker.id)!.runId, "API Error: 529 overloaded_error");
+    const firstRun = commandFor(ctx, ctx.worker.id)!.runId;
+    await ctx.endRunError(firstRun, "API Error: 529 overloaded_error");
+    // The passing error's end hook queues and starts its own "resume" run on the agent's own model. Wait for it to
+    // appear and end it, as run-error-retry.test.ts waits for the wake, so the nudge below does not race the resume.
+    let resumed: string | undefined;
+    for (let i = 0; i < 500 && !resumed; i++) {
+      resumed = ctx.commands.find((cmd) => cmd.agentId === ctx.worker.id && cmd.runId !== firstRun)?.runId;
+      if (!resumed) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(resumed, "the passing error's resume run started").toBeDefined();
+    await ctx.endRun(resumed!);
     await ctx.db.delete(wakes);
     ctx.commands.length = 0;
     await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: null, reason: "nudge", note: "look at this again" });
