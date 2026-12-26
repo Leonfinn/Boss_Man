@@ -13,7 +13,8 @@ import { sweepNoReviewerCards } from "../src/services/signoff.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
 import { attributeLegacyHoldLinks, OVERLAP_HOLD_KIND, overlapBlockedAheadNote, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
-import { createHold } from "../src/services/review-holds.js";
+import { CI_PAUSED } from "../src/services/ci-publish.js";
+import { createHold, ensurePauseHold } from "../src/services/review-holds.js";
 import { REMERGE_PENDING_MS, endRemergePending, markRemergePending } from "../src/services/remerge-pending.js";
 import { addTicketDependency } from "../src/services/ticket-links.js";
 import { clashOnSharedFiles, fakeTrialRunner } from "./helpers/trial-runner.js";
@@ -891,11 +892,55 @@ describe("BOS-4383: blocked ticket ahead, and hand-made links", () => {
     await ctx.db.update(projects).set({ githubCi: "every_merge" }).where(eq(projects.id, ctx.project.id));
     const now = Date.now();
     await ctx.db.insert(settings).values({ key: `ci_token_pause:${ctx.co.company.id}`, value: { episodeAt: new Date(now).toISOString(), until: new Date(now + 3_600_000).toISOString(), said: "GitHub refused the second account", at: new Date(now).toISOString() } });
+    // The hold the real pause puts on an approved ticket (no reviewer, no review row, a date, reason starting CI_PAUSED).
+    await ensurePauseHold(ctx.db, a.id, new Date(now + 3_600_000), `${CI_PAUSED}: GitHub refused the second account's token, so this merge starts again by itself when the pause ends.`);
 
     await ctx.sweeps.run();
 
     expect(await origins(b.id)).toEqual([[a.id, "overlap_hold"]]);
     expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect((await row(b.id)).systemState).toBe("review");
+    expect(await reviews(b.id)).toEqual([]);
+  });
+
+  it("a hand link added to a held B while the clash is live leaves B held after a sweep (not Ready)", async () => {
+    const files = ["src/held-hand-live.ts"];
+    const a = await mk("Approved A live hand link", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B live hand link", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect(await origins(b.id)).toEqual([[a.id, "overlap_hold"]]);
+
+    await ctx.work.addDependency(b.id, { ticketId: a.id, until: "merged" }, null);
+    expect(await origins(b.id)).toEqual([[a.id, "manual"]]);
+
+    await ctx.sweeps.run();
+
+    expect(await origins(b.id)).toEqual([[a.id, "manual"]]);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect((await row(b.id)).systemState).toBe("review");
+    expect(await reviews(b.id)).toEqual([]);
+  });
+
+  it("a hand link added to a held B after a clean trial merge leaves B held after a sweep (not Ready)", async () => {
+    const files = ["src/held-hand-clean-sweep.ts"];
+    const a = await mk("Approved A clean hand sweep", { diffFiles: files, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Held B clean hand sweep", { diffFiles: files });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+
+    await ctx.work.addDependency(b.id, { ticketId: a.id, until: "merged" }, null);
+    expect(await origins(b.id)).toEqual([[a.id, "manual"]]);
+    ctx.trial.setRule(() => []);
+
+    await ctx.sweeps.run();
+
+    expect(ctx.trial.calls.some((c) => c.held === b.id)).toBe(true);
+    expect(await origins(b.id)).toEqual([[a.id, "manual"]]);
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
+    expect((await row(b.id)).systemState).toBe("review");
     expect(await reviews(b.id)).toEqual([]);
   });
 });

@@ -42,6 +42,7 @@ import type { Db } from "../db/client.js";
 import { activity, checkJobs, companies, decisions, reviewHoldWaits, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets, type BranchOverlap } from "./branch-overlaps.js";
+import { CI_PAUSED } from "./ci-publish.js";
 import { closeWaits } from "./event-waits.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
 import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
@@ -197,7 +198,11 @@ export async function aheadBlockedReason(db: Db, ticketId: string, now: Date = n
       const hold = await openHold(db, ticketId);
       if (!hold) continue;
       if (hold.reviewerAgentId || hold.reviewRequestId) return "its merge is held by a reviewer";
-      if (hold.releaseAt && hold.releaseAt.getTime() > now.getTime()) return "its merge is paused";
+      // BOS-4383 review: a company-wide GitHub CI pause holds every merge, so it does not make one ticket ahead "blocked"
+      // while another can move: releasing same-files holds on it would open reviews for tickets that still cannot merge.
+      const paused = !!hold.releaseAt && hold.releaseAt.getTime() > now.getTime();
+      const ciPause = paused && !hold.reviewerAgentId && !hold.reviewRequestId && hold.reason.startsWith(CI_PAUSED);
+      if (paused && !ciPause) return "its merge is paused";
       const holdWaits = await db
         .select({ ticketId: reviewHoldWaits.blockerTicketId, decisionId: reviewHoldWaits.blockerDecisionId })
         .from(reviewHoldWaits)
@@ -212,8 +217,6 @@ export async function aheadBlockedReason(db: Db, ticketId: string, now: Date = n
     }
   }
 
-  // A company-wide GitHub CI pause holds every merge, so it does not make one ticket ahead "blocked" while another can
-  // move: releasing same-files holds on it would open reviews for tickets that still cannot merge (BOS-4383 review).
   if (t.blockedUntil && t.blockedUntil.getTime() > now.getTime()) return "is blocked until a later time";
 
   return null;
@@ -690,19 +693,19 @@ export async function attributeLegacyHoldLinks(db: Db, ticketId?: string): Promi
 
 /**
  * BOS-3884: the tickets a "held before review" ticket still waits on through its same-files hold: its overlap-hold blockers
- * whose hold-owned link is still there and not finished (the same test openBlockers uses, a re-merge still pending included).
+ * whose link is still there and not finished (the same test openBlockers uses, a re-merge still pending included).
  * Empty: the hold has lifted. Sorted by number, so the label reads the same on every pass.
  */
 export async function heldBeforeReviewBy(db: Db, ticketId: string): Promise<Array<{ id: string; number: number | null; title: string }>> {
   const overlap = await overlapHoldBlockers(db, ticketId);
   if (!overlap.size) return [];
   // Two reads, not a join: the move-rules ratchet (DR-061) allows no new dependency→blocker joins; "finished" is still
-  // decided by the canonical linkFinished below. BOS-4383: only a link the hold made itself keeps the reviews shut; a null
-  // origin named by its hold record counts as its own until attributed, so an upgrade never releases a live hold.
+  // decided by the canonical linkFinished below. BOS-4383: origin decides only which links a hold cleanup removes; any
+  // open link to a blocker named by the hold record keeps this ticket held (a hand link must not end a live hold).
   const deps = await db
     .select({ blockerId: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
     .from(ticketDependencies)
-    .where(and(eq(ticketDependencies.blockedTicketId, ticketId), inArray(ticketDependencies.blockerTicketId, [...overlap]), or(eq(ticketDependencies.origin, LINK_ORIGIN_OVERLAP_HOLD), isNull(ticketDependencies.origin))));
+    .where(and(eq(ticketDependencies.blockedTicketId, ticketId), inArray(ticketDependencies.blockerTicketId, [...overlap])));
   if (!deps.length) return [];
   const blockers = await db
     .select({ id: tickets.id, number: tickets.number, title: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt })
