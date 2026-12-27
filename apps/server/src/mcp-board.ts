@@ -6,7 +6,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { dateIn, describeRoles, HORIZONS, reviewRolesOf, SENIOR_DEV_TEMPLATE } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
-import { agents, companies, features, milestones, objectives, projects, tickets } from "./db/schema.js";
+import { agents, companies, features, milestones, objectives, projects, tickets, wakes } from "./db/schema.js";
 import { milestoneOfTicket, milestoneOut, sizeOut } from "./mcp-ticket-plan.js";
 import { record } from "./services/activity.js";
 import { currentAgents } from "./services/agents.js";
@@ -15,6 +15,7 @@ import { planSaveCheck } from "./services/plan-refs.js";
 import { ageText, describeNote, MIN_QUOTE, NOTE_LIMITS, NoteError, notesService, originOf, REQUEST_LIMITS, requestLines } from "./services/agent-notes.js";
 import { DateStr } from "./routes/roadmap.js";
 import { fail, planningIn, refsOf, text, withNote, type Scope } from "./mcp-common.js";
+import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import type { McpHooks, Services } from "./mcp.js";
 
 /** The roadmap tool, in ticket runs and the owner chat alike. */
@@ -39,7 +40,7 @@ export function registerRoadmap(server: McpServer, db: Db, work: Services["work"
       },
     },
     async ({ action, title, priority, project, objectiveId, targetDate, horizon, ticketId, milestoneId, plan, reason }) => {
-      if (!(await planningIn(db, scope))) return fail("Only your company's CEO, a manager or a product manager can change the roadmap.");
+      if (!(await planningIn(db, scope))) return fail(TOOL_AUDIENCE.roadmap!.refusal);
       if (action === "list") {
         const tree = await work.objectivesTree(scope.companyId);
         // BOS-2627: the same status and plan the owner's Roadmap shows, so the CEO can see which managed milestones need a plan.
@@ -143,7 +144,7 @@ export function registerNotes(server: Pick<McpServer, "registerTool">, db: Db, s
       },
     },
     async (input) => {
-      if (!(await isCeo()) || !scope.agentId) return fail("Notes are only for your company's CEO for now. To suggest one, use request_note.");
+      if (!(await isCeo()) || !scope.agentId) return fail(TOOL_AUDIENCE.notes!.refusal);
       const agentId = scope.agentId;
       const tell = (t: string) => notes.tellOwner(scope.companyId, agentId, scope.runId, `${t} You can see, change or delete your CEO's notes on the Agents page.`);
       try {
@@ -273,15 +274,33 @@ export function registerBoard(server: Pick<McpServer, "registerTool">, db: Db, s
 export function registerListMyWork(server: Pick<McpServer, "registerTool">, db: Db, scope: Scope) {
   server.registerTool(
     "list_my_work",
-    { description: "List the open tickets assigned to you.", inputSchema: {} },
+    {
+      description: "List the open tickets assigned to you. A ticket with a queued or deferred wake for a run of yours shows it in queuedWakes (reason, status, why it is held, and when it was queued), so you can see work that is already waiting for a run instead of asking for another.",
+      inputSchema: {},
+    },
     async () => {
       if (!scope.agentId) return text("[]");
       const rows = await db
         .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, due: tickets.dueDate, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, lastActivityAt: tickets.lastActivityAt })
         .from(tickets)
         .where(and(eq(tickets.assigneeAgentId, scope.agentId), ne(tickets.systemState, "done")));
+      const ids = rows.map((r) => r.id);
+      const queued = ids.length
+        ? await db
+            .select({ ticketId: wakes.ticketId, reason: wakes.reason, status: wakes.status, statusReason: wakes.statusReason, createdAt: wakes.createdAt })
+            .from(wakes)
+            .where(and(eq(wakes.agentId, scope.agentId), inArray(wakes.ticketId, ids), inArray(wakes.status, ["queued", "deferred"])))
+            .orderBy(asc(wakes.createdAt))
+        : [];
+      const queuedByTicket = new Map<string, Array<{ reason: string; status: string; held: string | null; queuedAt: string }>>();
+      for (const w of queued) {
+        if (!w.ticketId) continue;
+        const list = queuedByTicket.get(w.ticketId) ?? [];
+        list.push({ reason: w.reason, status: w.status, held: w.statusReason, queuedAt: w.createdAt.toISOString() });
+        queuedByTicket.set(w.ticketId, list);
+      }
       const ref = await refsOf(db, scope.companyId);
-      return text(JSON.stringify(rows.map((r) => withNote(ref(r)))));
+      return text(JSON.stringify(rows.map((r) => ({ ...withNote(ref(r)), ...(queuedByTicket.has(r.id) ? { queuedWakes: queuedByTicket.get(r.id) } : {}) }))));
     },
   );
 }

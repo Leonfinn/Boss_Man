@@ -14,6 +14,7 @@ import { numbered, PROPOSAL_FILE_PAGE } from "./services/skill-proposals.js";
 import { AgentError, currentAgents } from "./services/agents.js";
 import { securityReviewers } from "./services/review-policy.js";
 import { CAP, cut, fail, text, type Scope } from "./mcp-common.js";
+import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import type { Services } from "./mcp.js";
 
 export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skills, skillProposals, agents: team }: Pick<Services, "notes" | "skills" | "skillProposals" | "agents">, scope: Scope) {
@@ -168,7 +169,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
   server.registerTool(
     "model_options",
     {
-      description: "The valid model setups for hiring or changing an agent (CEO only): harnesses, providers, funding sources (paid from), the models each harness and funding source offers, and `current` — what every live agent runs on now (harness, provider, model and paid from), so a change across the team can be checked agent by agent. Uses the same names the Agents page shows. Call this before propose_hire, propose_team or propose_model_change so you pick real values. A provider must match its funding source's provider, some harnesses cannot run on some providers, and a funding source serves only its own models (Claude models on a Claude account, not a DeepSeek one). " +
+      description: "The valid model setups for hiring or changing an agent (CEO only): harnesses, providers, funding sources (paid from), the models each harness and funding source offers, and `current` — what every live agent runs on now (harness, provider, model, thinking level and paid from), so a change across the team can be checked agent by agent. Uses the same names the Agents page shows. Call this before propose_hire, propose_team or propose_model_change so you pick real values. Each agent's thinking level is shown (\"default\" when none is set). This is the level that is set. If a model doesn't offer it, the run uses the model's default. A provider must match its funding source's provider, some harnesses cannot run on some providers, and a funding source serves only its own models (Claude models on a Claude account, not a DeepSeek one). " +
         "With no inputs the whole answer is large (about 65,000 characters for 30 agents) and can overflow a chat's result limit, so narrow it: agent (name or id) returns only that agent's `current` entry plus the choices that fit it (harnesses, providers, funding sources, and the models its harness offers); paidFrom (a funding source id) returns only the agents paid from that source and the source itself; section (current, harnesses, providers, fundingSources, models or note) returns only that part. section can be combined with either (agent wins over fundingSourceId).",
       inputSchema: {
         agent: z.string().trim().min(1).max(80).optional(),
@@ -179,7 +180,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async ({ agent, paidFrom: fundingSourceId, section }) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can read the model choices.");
+      if (!ceo) return fail(TOOL_AUDIENCE.model_options!.refusal);
       const all = await team.modelOptions(scope.companyId);
       let out: Record<string, unknown> = all;
       if (agent) {
@@ -225,7 +226,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async (input) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can hire.");
+      if (!ceo) return fail(TOOL_AUDIENCE.propose_hire!.refusal);
       if (input.forTickets?.length) {
         const found = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.companyId, scope.companyId), inArray(tickets.id, input.forTickets)));
         if (found.length !== new Set(input.forTickets).size) return fail("One of forTickets is not a ticket in your company.");
@@ -266,7 +267,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async (input) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can propose a team.");
+      if (!ceo) return fail(TOOL_AUDIENCE.propose_team!.refusal);
       try {
         const r = await team.proposeTeam(scope.companyId, ceo, input);
         return text(`The team plan is waiting for the owner (decision ${r.decisionId}). They tick the hires they want; each is hired with its skills.`);
@@ -279,7 +280,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
   server.registerTool(
     "propose_model_change",
     {
-      description: `Propose a change to an existing agent's harness, provider, model and/or paid from (CEO only). Call model_options first for valid values. It never applies directly: the owner gets a decision card showing the current and proposed values for all four fields, and can approve, edit or reject it. It takes effect between runs, after the agent's current run ends if one is running. fundingSourceId may be left out: it is then picked from the chosen model (the current source when it still fits, else one that can pay for it), and the card shows the source. Say why.`,
+      description: `Propose a change to an existing agent's harness, provider, model and/or paid from (CEO only). Call model_options first for valid values. It never applies directly: the owner gets a decision card showing the current and proposed values for all four fields, and can approve, edit or reject it. The card says the agent's thinking level stays as it is. It takes effect between runs, after the agent's current run ends if one is running. fundingSourceId may be left out: it is then picked from the chosen model (the current source when it still fits, else one that can pay for it), and the card shows the source. Say why.`,
       inputSchema: {
         agent: z.string().trim().min(1).max(80),
         harness: z.enum(HARNESSES.map((h) => h.value) as [string, ...string[]]).optional(),
@@ -291,7 +292,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async ({ agent, ...input }) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can propose a model change.");
+      if (!ceo) return fail(TOOL_AUDIENCE.propose_model_change!.refusal);
       const [who] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) = lower(${agent})`, isNull(agents.retiredAt)));
       if (!who) return fail(`No active agent called ${agent}. Use board to see who there is.`);
       try {
@@ -317,7 +318,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async (input) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can propose rules.");
+      if (!ceo) return fail(TOOL_AUDIENCE.propose_rule!.refusal);
       try {
         const id = await policyRulesService(db).propose(scope.companyId, ceo, input);
         return text(`The rule is waiting for the owner's answer (decision ${id}).`);
@@ -334,7 +335,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
       inputSchema: { agent: z.string().trim().min(1).max(80), offset: z.number().int().min(0).optional() },
     },
     async ({ agent, offset }) => {
-      if (!(await ceoOnly())) return fail("Only your company's CEO can read other agents' instructions.");
+      if (!(await ceoOnly())) return fail(TOOL_AUDIENCE.agent_instructions!.refusal);
       const [who] = await db.select({ name: agents.name, title: agents.title, role: agents.role, template: agents.template, instructions: agents.instructions }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) = lower(${agent})`, isNull(agents.retiredAt)));
       if (!who) return fail(`No agent called ${agent}. Use board to see who there is.`);
       return text(`# ${who.name}: ${who.title ?? who.role}${who.template ? ` (hired from the ${who.template} template)` : ""}\n\n${who.instructions ? cut(who.instructions, CAP, (m) => `continue with agent_instructions agent="${who.name}" offset=${m}`, offset) : "(no instructions yet)"}`);
@@ -349,7 +350,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async ({ agent, instructions, reason }) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can change instructions.");
+      if (!ceo) return fail(TOOL_AUDIENCE.update_instructions!.refusal);
       const [who] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) = lower(${agent})`, isNull(agents.retiredAt)));
       if (!who) return fail(`No agent called ${agent}. Use board to see who there is.`);
       try {
@@ -375,7 +376,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async ({ agent, newName, reason }) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can rename an agent.");
+      if (!ceo) return fail(TOOL_AUDIENCE.rename_agent!.refusal);
       const [who] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, scope.companyId), or(sql`lower(${agents.name}) = lower(${agent})`, sql`${agents.id}::text = ${agent}`)));
       if (!who) return fail(`No agent called ${agent}. Use board to see who there is.`);
       try {
@@ -409,7 +410,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async ({ agent, imageId, clear, reason }) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can set an agent's picture.");
+      if (!ceo) return fail(TOOL_AUDIENCE.set_agent_picture!.refusal);
       if (!imageId && !clear) return fail("Give an imageId (an image on one of your tickets) or set clear to go back to the default picture.");
       const [who] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, scope.companyId), or(sql`lower(${agents.name}) = lower(${agent})`, sql`${agents.id}::text = ${agent}`)));
       if (!who) return fail(`No agent called ${agent}. Use board to see who there is.`);

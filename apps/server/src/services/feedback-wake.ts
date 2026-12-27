@@ -8,7 +8,7 @@ import { currentAgents } from "./agents.js";
 
 /** Wake reason for a new feedback note handed to whoever triages it (wake-classes.ts). */
 export const FEEDBACK_NOTE_REASON = "feedback note";
-/** The quiet gap after a portal feedback wake starts, so public posts cannot start Support back to back. */
+/** The quiet gap after a portal feedback wake starts, so public posts cannot start triage (Support, or the CEO fallback) back to back. */
 export const PORTAL_FEEDBACK_WAKE_GAP_MS = 10 * 60_000;
 /** How many note ids a merged feedback wake names before it summarises the rest. */
 export const FEEDBACK_WAKE_MAX_LISTED = 10;
@@ -39,8 +39,9 @@ export async function ceoAgentFor(db: Db, companyId: string): Promise<{ id: stri
 }
 
 /**
- * When Support was recently started for a portal feedback note, the next portal note waits until the gap
- * ends. Event-driven: the deferral is computed from the last wake's launch time, never a clock-based wake.
+ * When triage (Support, or the CEO fallback) was recently started for a portal feedback note, the next portal
+ * note waits until the gap ends. Event-driven: the deferral is computed from the last wake's launch time,
+ * never a clock-based wake. Both paths use the same wake reason, so the agent id finds the right one.
  */
 export async function portalFeedbackWakeDeferral(db: Db, agentId: string, now: Date): Promise<{ until: Date; why: string } | undefined> {
   const started = sql`coalesce(${wakes.launchedAt}, ${wakes.createdAt})`;

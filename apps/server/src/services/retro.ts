@@ -628,7 +628,8 @@ export function retroService(
         const c = parse<Record<string, string>>(lever === "model" ? z.object({ model: Str(200) }).strict() : z.object({ thinking: z.enum(THINKING_LEVELS) }).strict());
         const field = lever;
         if (c[field] === a[field]) bad(`${a.name} already has that ${field}.`);
-        return { agentId: a.id, before: { [field]: a[field] }, after: { [field]: c[field] }, summary: `Set ${a.name}'s ${field} to ${c[field]}`, effect: `${a.name}'s ${field} goes from ${a[field] ?? "the default"} to ${c[field]}, from their next run.` };
+        const thinkingLine = lever === "model" ? ` Thinking stays at ${a.thinking || "default"}.` : "";
+        return { agentId: a.id, before: { [field]: a[field] }, after: { [field]: c[field] }, summary: `Set ${a.name}'s ${field} to ${c[field]}`, effect: `${a.name}'s ${field} goes from ${a[field] ?? "the default"} to ${c[field]}, from their next run.${thinkingLine}` };
       }
       if (lever === "review_policy") {
         const tier = RISK_TIERS.find((t) => t === target) ?? bad(`The target is a risk tier: ${RISK_TIERS.join(", ")}.`);

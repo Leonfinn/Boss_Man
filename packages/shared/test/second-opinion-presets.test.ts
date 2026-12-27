@@ -52,9 +52,12 @@ describe("SECOND_OPINION_PRESETS", () => {
     expect(new Set(SECOND_OPINION_PRESETS.map((p) => p.model)).size).toBe(SECOND_OPINION_PRESETS.length);
   });
 
-  it("keeps the local Ollama fill on the owner's own network", () => {
-    const local = SECOND_OPINION_PRESETS.find((p) => p.baseUrl.includes("localhost"));
-    expect(local?.baseUrl).toBe("http://localhost:11434/v1");
+  it("keeps the local Ollama fill on the owner's own network, not inside the server container (BOS-4799)", () => {
+    const local = SECOND_OPINION_PRESETS.find((p) => p.label.includes("Ollama"));
+    expect(local?.baseUrl).toBe("http://192.168.1.50:11434/v1");
+    expect(local?.baseUrl).not.toMatch(/localhost|127\.0\.0\.1|host\.docker\.internal/);
     expect(local?.model).toBe("gpt-oss-safeguard:20b");
+    expect(local?.note).toContain("OLLAMA_HOST=0.0.0.0:11434");
+    expect(local?.note).toContain("replace 192.168.1.50");
   });
 });
