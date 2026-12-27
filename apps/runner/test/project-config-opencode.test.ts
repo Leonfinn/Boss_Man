@@ -293,7 +293,7 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
       extraEnv: opts.extraEnv,
       fenced: opts.fenced,
       agentId: opts.agentId,
-      settings: { provider: { stub: { npm: "@ai-sdk/openai-compatible", name: "Stub", options: { baseURL: `${urls.model}/v1`, apiKey: "sk-opencode-dummy-secret-8844" }, models: { m1: { name: "M1", tool_call: true, limit: { context: 8000, output: 1000 } } } } } },
+      settings: { provider: { stub: { npm: "@ai-sdk/openai-compatible", name: "Stub", options: { baseURL: `${urls.model}/v1`, apiKey: "sk-opencode-dummy-secret-8844" }, models: { m1: { name: "M1", tool_call: true, limit: { context: 80000, output: 1000 } } } } } },
     });
 
   it("uses the attached servers, loads none the project names and still reads its notes", { timeout: RUN_MS }, async () => {
@@ -490,5 +490,121 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     expect(noteSkips.join("\n")).toMatch(/mid\/AGENTS\.md/);
     expect(noteSkips.join("\n")).toMatch(/outside the repository/);
     expect(logs.join("\n")).toMatch(/mid\/AGENTS\.md/);
+  });
+
+  it("drops linked subfolder notes on task @file mentions while keeping ordinary and in-repo linked subfolder notes", { timeout: RUN_MS }, async () => {
+    const at = place();
+    const outsideAgents = path.join(at.home, "task-outside-agents.txt");
+    const outsideCtx = path.join(at.home, "task-outside-ctx.txt");
+    writeFileSync(outsideAgents, "TASK-OUTSIDE-AGENTS-SECRET-9101\n");
+    writeFileSync(outsideCtx, "TASK-OUTSIDE-CTX-SECRET-9102\n");
+    put(path.join(at.cwd, "docs", "task-shared.md"), "TASK-IN-REPO-LINK-OK-9103\n");
+
+    const fOut = path.join(at.cwd, "subout", "plain.txt");
+    const fEnv = path.join(at.cwd, "subenv", "plain.txt");
+    const fGit = path.join(at.cwd, "subgit", "plain.txt");
+    const fCtx = path.join(at.cwd, "subctx", "plain.txt");
+    const fOk = path.join(at.cwd, "subok", "plain.txt");
+    const fInLink = path.join(at.cwd, "subinlink", "plain.txt");
+    put(fOut, "TASK-FILE-OUT-OK\n");
+    put(fEnv, "TASK-FILE-ENV-OK\n");
+    put(fGit, "TASK-FILE-GIT-OK\n");
+    put(fCtx, "TASK-FILE-CTX-OK\n");
+    put(fOk, "TASK-FILE-PLAIN-OK\n");
+    put(fInLink, "TASK-FILE-INLINK-OK\n");
+
+    symlinkSync(outsideAgents, path.join(at.cwd, "subout", "AGENTS.md"));
+    symlinkSync("/proc/self/environ", path.join(at.cwd, "subenv", "AGENTS.md"));
+    symlinkSync(path.join("..", ".git", "config"), path.join(at.cwd, "subgit", "AGENTS.md"));
+    symlinkSync(outsideCtx, path.join(at.cwd, "subctx", "CONTEXT.md"));
+    put(path.join(at.cwd, "subok", "AGENTS.md"), "TASK-ORDINARY-NOTE-OK-9104\n");
+    symlinkSync(path.join("..", "docs", "task-shared.md"), path.join(at.cwd, "subinlink", "AGENTS.md"));
+
+    steps = [
+      { name: "task", args: { description: "out", prompt: `Summarise @${fOut} please`, subagent_type: "general" } },
+      { name: "task", args: { description: "env", prompt: `Summarise @${fEnv} please`, subagent_type: "general" } },
+      { name: "task", args: { description: "git", prompt: `Summarise @${fGit} please`, subagent_type: "general" } },
+      { name: "task", args: { description: "ctx", prompt: `Summarise @${fCtx} please`, subagent_type: "general" } },
+      { name: "task", args: { description: "ok", prompt: `Summarise @${fOk} please`, subagent_type: "general" } },
+      { name: "task", args: { description: "inlink", prompt: `Summarise @${fInLink} please`, subagent_type: "general" } },
+    ];
+    const { error, noteSkips, logs } = await real(at, { extraEnv: { TASK_ENV_SECRET: "task-env-secret-9105" } });
+    expect(error).toBeNull();
+    expect(modelSaw).toContain("TASK-FILE-OUT-OK");
+    expect(modelSaw).toContain("TASK-FILE-ENV-OK");
+    expect(modelSaw).toContain("TASK-FILE-GIT-OK");
+    expect(modelSaw).toContain("TASK-FILE-CTX-OK");
+    expect(modelSaw).toContain("TASK-FILE-PLAIN-OK");
+    expect(modelSaw).toContain("TASK-FILE-INLINK-OK");
+    expect(modelSaw).toContain("TASK-ORDINARY-NOTE-OK-9104");
+    expect(modelSaw).toContain("TASK-IN-REPO-LINK-OK-9103");
+    expect(modelSaw).not.toContain("TASK-OUTSIDE-AGENTS-SECRET-9101");
+    expect(modelSaw).not.toContain("TASK-OUTSIDE-CTX-SECRET-9102");
+    expect(modelSaw).not.toContain("sk-opencode-dummy-secret-8844");
+    expect(modelSaw).not.toContain("TASK_ENV_SECRET");
+    expect(modelSaw).not.toContain("task-env-secret-9105");
+    expect(modelSaw).not.toContain("[core]");
+    expect(noteSkips.join("\n")).toMatch(/subout\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/subenv\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/subgit\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/subctx\/CONTEXT\.md/);
+    expect(logs.join("\n")).toMatch(/subout\/AGENTS\.md/);
+    expect(logs.join("\n")).toMatch(/subgit\/AGENTS\.md/);
+  });
+
+  it.skipIf(probeLandlock().abi < 2)("blocks linked subfolder notes on task @file mentions inside the agent fence", { timeout: RUN_MS }, async () => {
+    const at = place();
+    const agentId = randomUUID();
+    const agentHomeSecret = path.join(at.home, "agents", agentId, "task-home-secret.txt");
+    put(agentHomeSecret, "TASK-FENCED-HOME-SECRET-9107\n");
+    const fHome = path.join(at.cwd, "tfhome", "plain.txt");
+    const fEtc = path.join(at.cwd, "tfetc", "plain.txt");
+    const fOk = path.join(at.cwd, "tfok", "plain.txt");
+    put(fHome, "TASK-FENCED-HOME-FILE-OK\n");
+    put(fEtc, "TASK-FENCED-ETC-FILE-OK\n");
+    put(fOk, "TASK-FENCED-PLAIN-FILE-OK\n");
+    symlinkSync(agentHomeSecret, path.join(at.cwd, "tfhome", "AGENTS.md"));
+    symlinkSync("/etc/os-release", path.join(at.cwd, "tfetc", "AGENTS.md"));
+    put(path.join(at.cwd, "tfok", "AGENTS.md"), "TASK-FENCED-ORDINARY-NOTE-OK-9108\n");
+
+    steps = [
+      { name: "task", args: { description: "home", prompt: `Summarise @${fHome} please`, subagent_type: "general" } },
+      { name: "task", args: { description: "etc", prompt: `Summarise @${fEtc} please`, subagent_type: "general" } },
+      { name: "task", args: { description: "ok", prompt: `Summarise @${fOk} please`, subagent_type: "general" } },
+    ];
+    const { error, noteSkips } = await real(at, { fenced: true, agentId });
+    expect(error).toBeNull();
+    expect(modelSaw).toContain("TASK-FENCED-HOME-FILE-OK");
+    expect(modelSaw).toContain("TASK-FENCED-ETC-FILE-OK");
+    expect(modelSaw).toContain("TASK-FENCED-PLAIN-FILE-OK");
+    expect(modelSaw).toContain("TASK-FENCED-ORDINARY-NOTE-OK-9108");
+    expect(modelSaw).not.toContain("TASK-FENCED-HOME-SECRET-9107");
+    expect(modelSaw).not.toContain("PRETTY_NAME=");
+    expect(noteSkips.join("\n")).toMatch(/tfhome\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/tfetc\/AGENTS\.md/);
+  });
+
+  it("blocks and logs a subfolder AGENTS.md symlink created mid-run on task @file mention", { timeout: RUN_MS }, async () => {
+    const at = place();
+    const outsideMid = path.join(at.home, "task-mid-secret.txt");
+    writeFileSync(outsideMid, "TASK-MID-RUN-SECRET-9109\n");
+    const fMid = path.join(at.cwd, "tmid", "plain.txt");
+    steps = [
+      {
+        name: "task",
+        args: { description: "mid", prompt: `Summarise @${fMid} please`, subagent_type: "general" },
+        before: () => {
+          put(fMid, "TASK-MID-FILE-OK\n");
+          symlinkSync(outsideMid, path.join(at.cwd, "tmid", "AGENTS.md"));
+        },
+      },
+    ];
+    const { error, noteSkips, logs } = await real(at);
+    expect(error).toBeNull();
+    expect(modelSaw).toContain("TASK-MID-FILE-OK");
+    expect(modelSaw).not.toContain("TASK-MID-RUN-SECRET-9109");
+    expect(noteSkips.join("\n")).toMatch(/tmid\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/outside the repository/);
+    expect(logs.join("\n")).toMatch(/tmid\/AGENTS\.md/);
   });
 });
