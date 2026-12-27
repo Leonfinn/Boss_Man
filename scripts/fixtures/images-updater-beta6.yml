@@ -1,0 +1,108 @@
+# BOS-4805: the updater exactly as release 0.1.0-beta.6's docker-compose.images.yml set it up (beta.5's is the same), without
+# its comments and `depends_on`. Never edit it to match a newer file: it is the proof that the checks in install-images.test.sh
+# and updater-fetch.test.sh catch the fault it has. All three of its networks are internal, so it has no way out to the internet.
+services:
+  updater:
+    container_name: ${COMPOSE_PROJECT_NAME:-boss-man}-updater
+    image: ${BOSSMAN_REGISTRY:?Use --env-file images.env (see docs/35-install-from-images.md)}/boss-man-updater@${BOSSMAN_UPDATER_DIGEST:?Use --env-file images.env (this release needs boss-man-updater published)}
+    restart: unless-stopped
+    labels:
+      com.bossman.install: ${COMPOSE_PROJECT_NAME:-boss-man}
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 128
+    environment:
+      UPDATER_REPO: ${BOSSMAN_UPDATER_REPO:?Use --env-file images.env (it names the GitHub repository that signed the release)}
+      UPDATER_REGISTRY: ${BOSSMAN_REGISTRY}
+      UPDATER_INSTALL_LABEL: com.bossman.install=${COMPOSE_PROJECT_NAME:-boss-man}
+      UPDATER_CURRENT_VERSION: ${BOSSMAN_VERSION:-0.0.0}
+      UPDATER_PACK_VOLUME: ${COMPOSE_PROJECT_NAME:-boss-man}_claude-pack
+      UPDATER_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_default
+      UPDATER_NAME_PREFIX: updater-job
+      UPDATER_NAME_PROJECT: ${COMPOSE_PROJECT_NAME:-boss-man}
+      UPDATER_SELF_NAME: ${COMPOSE_PROJECT_NAME:-boss-man}-updater
+      UPDATER_FRONT_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_front
+      UPDATER_LAUNCHER_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_launcher
+      UPDATER_SELF_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_updater
+      UPDATER_DB_CONTAINER: ${COMPOSE_PROJECT_NAME:-boss-man}-db-1
+      UPDATER_DOCKER_SOCK_HOST: ${BOSSMAN_DOCKER_SOCK:-/var/run/docker.sock}
+      UPDATER_SERVER_MEMORY_RESERVED: "536870912"
+      UPDATER_FIRST_SERVER_DIGEST: ${BOSSMAN_SERVER_DIGEST:?Use --env-file images.env}
+      UPDATER_FIRST_LAUNCHER_DIGEST: ${BOSSMAN_LAUNCHER_DIGEST:?Use --env-file images.env}
+      UPDATER_FIRST_RUNNER_DIGEST: ${BOSSMAN_RUNNER_DIGEST:?Use --env-file images.env}
+      UPDATER_FIRST_NETGUARD_DIGEST: ${BOSSMAN_NETGUARD_DIGEST:?Use --env-file images.env}
+      UPDATER_SPEC_ENV: |
+        DATABASE_URL=postgres://bossman@db:5432/bossman
+        BOSSMAN_DATABASE_PASSWORD_FILE=/run/db/db_password
+        BOSSMAN_MASTER_KEY_FILE=/run/config/master.key
+        BOSSMAN_LAUNCHER=1
+        BOSSMAN_DRAIN_MINUTES=${BOSSMAN_DRAIN_MINUTES:-30}
+        BOSSMAN_LAUNCHER_URL=http://launcher:3105
+        BOSSMAN_LAUNCHER_KEY_FILE=/run/launcher/key
+        BOSSMAN_INSECURE_COOKIES=${BOSSMAN_INSECURE_COOKIES:-0}
+        BOSSMAN_TRUSTED_PROXIES=${BOSSMAN_FRONT_PROXY_IP:-172.30.0.18}
+        BOSSMAN_PORTAL_PORT=3101
+        BOSSMAN_PORTAL_URL=${BOSSMAN_PORTAL_URL:-}
+        BOSSMAN_PORTAL_CLIENT_HEADER=${BOSSMAN_PORTAL_CLIENT_HEADER:-}
+        BOSSMAN_PORTAL_TRUSTED_PROXY=${BOSSMAN_PORTAL_TRUSTED_PROXY:-}
+        NODE_OPTIONS=--max-old-space-size=${BOSSMAN_SERVER_HEAP_MB:-1536}
+        BOSSMAN_STALL_PROFILE=${BOSSMAN_STALL_PROFILE:-}
+      UPDATER_SPEC_MOUNTS: |
+        ${COMPOSE_PROJECT_NAME:-boss-man}_config:/run/config:ro
+        ${COMPOSE_PROJECT_NAME:-boss-man}_db-secret:/run/db:ro
+        ${COMPOSE_PROJECT_NAME:-boss-man}_launcher-key:/run/launcher:ro
+      UPDATER_SELF_MOUNTS: |
+        ${COMPOSE_PROJECT_NAME:-boss-man}_updater-state:/state
+        ${COMPOSE_PROJECT_NAME:-boss-man}_updater-key:/run/updater
+        ${COMPOSE_PROJECT_NAME:-boss-man}_launcher-key:/run/launcher:ro
+      UPDATER_LAUNCHER_ENV: |
+        BOSSMAN_DATA=/data
+        BOSSMAN_DATA_HOST=auto
+        BOSSMAN_INSTALL_LABEL=com.bossman.install=${COMPOSE_PROJECT_NAME:-boss-man}
+        BOSSMAN_RUNNER_NETWORK=${BOSSMAN_RUNNER_NETWORK:-${COMPOSE_PROJECT_NAME:-boss-man}_default}
+        BOSSMAN_RUNNER_URL=ws://server:3100/api/runner/connect
+        BOSSMAN_RUNNER_MEMORY=${BOSSMAN_RUNNER_MEMORY:-}
+        BOSSMAN_HOST_RESERVE=${BOSSMAN_HOST_RESERVE:-}
+        BOSSMAN_AGENT_MEMORY=${BOSSMAN_AGENT_MEMORY:-}
+        BOSSMAN_RUNNER_PIDS=${BOSSMAN_RUNNER_PIDS:-4096}
+        BOSSMAN_RUNNER_CPU_SHARES=${BOSSMAN_RUNNER_CPU_SHARES:-512}
+        BOSSMAN_RUNNER_CPUS=${BOSSMAN_RUNNER_CPUS:-}
+        BOSSMAN_RESERVED_THREADS=${BOSSMAN_RESERVED_THREADS:-off}
+        BOSSMAN_CHECK_SLOTS=${BOSSMAN_CHECK_SLOTS:-}
+        BOSSMAN_OPENCODE_SESSION_DAYS=${BOSSMAN_OPENCODE_SESSION_DAYS:-}
+        BOSSMAN_CHECK_CPU_LANES=${BOSSMAN_CHECK_CPU_LANES:-}
+        PNPM_STORE_DIR=${PNPM_STORE_DIR:-}
+        BOSSMAN_NETGUARD=${BOSSMAN_NETGUARD:-auto}
+        BOSSMAN_NETGUARD_ALLOW=${BOSSMAN_NETGUARD_ALLOW:-}
+        BOSSMAN_LAUNCHER_KEY_FILE=/run/launcher/key
+      UPDATER_LAUNCHER_MOUNTS: |
+        ${COMPOSE_PROJECT_NAME:-boss-man}_data:/data
+        ${COMPOSE_PROJECT_NAME:-boss-man}_launcher-key:/run/launcher
+        ${COMPOSE_PROJECT_NAME:-boss-man}_updater-state:/run/release:ro
+    volumes:
+      - ${BOSSMAN_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+      - updater-state:/state
+      - updater-key:/run/updater
+      - launcher-key:/run/launcher:ro
+    networks: [updater, front, launcher]
+
+networks:
+  launcher:
+    internal: true
+  updater:
+    internal: true
+  front:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${BOSSMAN_FRONT_SUBNET:-172.30.0.16/28}
+          ip_range: ${BOSSMAN_FRONT_RANGE:-172.30.0.24/29}
+
+volumes:
+  launcher-key:
+  updater-state:
+  updater-key:

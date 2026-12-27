@@ -2463,6 +2463,33 @@ describe("after a failed update the next card is held while it is diagnosed (BOS
     expect(JSON.parse(await readFile(path.join(c.dir, "inbox", "request.json"), "utf8"))).toMatchObject({ target: "runner", commit: B });
   });
 
+  // BOS-4751: the "Runner update is waiting" notice is told once per press and blocker kind, not once per change to the
+  // live pickup sentence the failed-update hold includes (who started on the diagnosis, and when).
+  it("the waiting notice is told once per hold even as the pickup sentence changes (BOS-4751)", async () => {
+    const c = (ctx = await setup());
+    await c.available({ deployed: B, tip: B });
+    await c.status({ id: randomUUID(), target: "runner", result: "failed", message: "The runner image build failed.", from_commit: B, to_commit: B, ended: "2026-10-20T12:10:00Z" });
+    await c.selfDeploy.sync();
+    expect(await c.selfDeploy.updateRunners()).toMatchObject({ queued: true });
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    const notices = async () => (await c.db.select().from(notifications)).filter((n) => n.title === "Runner update is waiting");
+    expect(await notices()).toHaveLength(1);
+    expect((await notices())[0]!.body).toContain("The last runner update failed and the runners can't be updated until we know a retry is safe");
+    // The diagnosis picks up: a ticket is linked and its assignee's run starts, so pickupWords' sentence changes.
+    const [co] = await c.db.select().from(companies).limit(1);
+    const [agent] = await c.db.insert(agents).values({ companyId: co!.id, name: "Dougal", role: "worker", agentKind: "claude" }).returning();
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Diagnose the runner build", number: 1, assigneeAgentId: agent!.id }).returning();
+    const hold = (await currentHold(c.db, "runner_update"))!;
+    await c.db.update(ownerHolds).set({ ticketId: t!.id }).where(eq(ownerHolds.id, hold.id));
+    await c.db.insert(runs).values({ companyId: co!.id, agentId: agent!.id, ticketId: t!.id, purpose: "ticket", startedAt: new Date(Date.now() + 1000) });
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect((await c.selfDeploy.overview()).runnerQueue!.blocked).toContain("Dougal started work on it");
+    expect(await notices()).toHaveLength(1);
+  });
+
   // BOS-2616 (25 Nov): 51c5b40a went live by hand (rebuild-live.sh writes no deployer status), its runner build failed,
   // and the kept retry was dropped on the next pass because the last server deploy on record named an older version.
   // The release then had nothing to bring back, yet said the card would come back.
@@ -4545,6 +4572,85 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     await c.selfDeploy.sync();
     expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
     expect(await runnerOpen()).toHaveLength(0);
+  });
+
+  // BOS-4751: the deploy card's "then update runners" queued a runner update that could not start because a merged
+  // scripts/update-runner.sh change was newer than the live server commit. Work must not be held for it and the owner
+  // must be told once, with the same reason the Updates panel shows.
+  it("with a merged update-runner.sh change newer than the live server: no wrap-up hold, and one plain notice with the ticket the panel names", async () => {
+    const { c, d } = await approved();
+    const [co] = await c.db.select().from(companies);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Earlier merge", number: 1700, mergeCommit: B, mergedAt: new Date("2026-11-10T16:50:00Z") });
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Fix update-runner.sh", number: 1701, mergeCommit: C, mergedAt: new Date("2026-11-10T16:55:00Z"), touchesRunnerUpdate: true });
+    await c.db.insert(settings).values({ key: `live_release:${co!.id}`, value: { old: B, new: B } }).onConflictDoUpdate({ target: settings.key, set: { value: { old: B, new: B } } });
+    await c.status({ id: d.id, target: "server", result: "deployed", from_commit: A, to_commit: B, ended: "2026-11-10T17:01:00Z", runner_changed: "true" });
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    const q = (await c.selfDeploy.overview()).runnerQueue!;
+    expect(q.blocked).toContain("BOS-1701 to go live");
+    expect(q.why).toBe(q.blocked);
+    const notices = async () => (await c.db.select().from(notifications)).filter((n) => n.title === "Runner update is waiting");
+    expect(await notices()).toHaveLength(1);
+    const body = (await notices())[0]!.body;
+    expect(body).toContain("BOS-1701 to go live");
+    expect(body).toContain("You don't need to do anything for the runner update");
+    expect(body).toContain("you may be asked to approve it");
+    await c.maintenance.step();
+    expect((await c.req("GET", "/api/maintenance")).json()).toMatchObject({ on: false });
+    vi.setSystemTime(new Date("2026-11-10T17:17:00Z"));
+    await hostTicks(c, "2026-11-10T17:17:00Z");
+    await c.selfDeploy.sync();
+    expect(await notices()).toHaveLength(1);
+  });
+
+  // BOS-4751: approving the server update that brings the runner-update fix live (C) must not deadlock behind the queued
+  // runner update that is waiting for that very server update. It is sent, not parked in HELD_SERVER; once C is live
+  // the queued press carries over to C and starts by itself after C's trial.
+  it("approving the server update that brings the fix live is sent, not held behind the blocked queued runner update, and the runner update starts by itself after the new trial", async () => {
+    const { c, d } = await approved();
+    // B goes live and the owner's runner update is queued for the end of its trial.
+    await c.status({ id: d.id, target: "server", result: "deployed", from_commit: A, to_commit: B, ended: "2026-11-10T17:01:00Z", runner_changed: "true" });
+    await c.available({ deployed: B, tip: B });
+    await c.selfDeploy.sync();
+    expect((await c.selfDeploy.overview()).runnerQueue).toMatchObject({ pressedAt: expect.any(String) });
+    // A merged fix to scripts/update-runner.sh (C) is newer than what runs (B), so the queued update is blocked until C is live.
+    vi.setSystemTime(new Date("2026-11-10T17:02:00Z"));
+    await hostTicks(c, "2026-11-10T17:02:00Z");
+    const [co] = await c.db.select().from(companies);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Earlier merge", number: 1700, mergeCommit: B, mergedAt: new Date("2026-11-10T16:50:00Z") });
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Fix update-runner.sh", number: 1701, mergeCommit: C, mergedAt: new Date("2026-11-10T17:01:30Z"), touchesRunnerUpdate: true });
+    await c.db.insert(settings).values({ key: `live_release:${co!.id}`, value: { old: B, new: B } }).onConflictDoUpdate({ target: settings.key, set: { value: { old: B, new: B } } });
+    expect((await c.selfDeploy.overview()).runnerQueue!.blocked).toContain("BOS-1701 to go live");
+    // The trial ends; main moves to C and the owner approves the server update that brings the fix live.
+    vi.setSystemTime(new Date("2026-11-10T17:17:00Z"));
+    await hostTicks(c, "2026-11-10T17:17:00Z");
+    await c.available({ deployed: B, tip: C, commits: [{ sha: C, subject: "Fix update-runner.sh" }] });
+    await c.db.delete(settings).where(eq(settings.key, "deploy_wait")); // the trial is over and the wait has ended
+    await c.selfDeploy.sync();
+    const [server] = (await c.open()).filter((x) => (x.context as { target?: string }).target === "server");
+    const answer = await c.req("POST", `/api/decisions/${server!.id}/answer`, { answer: "Deploy" });
+    expect(answer.statusCode, answer.body).toBe(200);
+    // Sent to the host, not parked in HELD_SERVER: holding it behind the runner update would deadlock both.
+    expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ id: server!.id, target: "server", commit: C });
+    expect((await c.selfDeploy.overview()).heldDeploy).toBeNull();
+    await rm(inbox(c));
+    // C goes live with the fix; the runner update carries over to C and starts after its trial.
+    await c.status({ id: server!.id, target: "server", result: "deployed", from_commit: B, to_commit: C, ended: "2026-11-10T17:20:00Z", runner_changed: "false" });
+    await c.available({ deployed: C, tip: C });
+    await c.db.update(settings).set({ value: { old: B, new: C } }).where(eq(settings.key, `live_release:${co!.id}`));
+    await c.selfDeploy.sync();
+    const queued = (await c.selfDeploy.overview()).runnerQueue!;
+    expect(queued).toMatchObject({ startsAt: "2026-11-10T17:35:00.000Z" });
+    expect(queued.blocked).toBeNull();
+    await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+    vi.setSystemTime(new Date("2026-11-10T17:35:30Z"));
+    await hostTicks(c, "2026-11-10T17:35:30Z");
+    await c.selfDeploy.sync();
+    expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: C });
   });
 
   it("is cancelled, with the reason, when the deploy is switched back", async () => {
