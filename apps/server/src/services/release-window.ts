@@ -4,10 +4,11 @@
 // the weekly run would still be refused about 2 weeks in 3.
 //
 // The window opens when main's CHANGELOG.md names a new docs-check sha, and closes when a Release run that started after
-// it has ended (any conclusion: a refusal, a release and "nothing to release" all end it), or RELEASE_WINDOW_LIMIT_MS after
-// it opened, whichever comes first. BOS-4157: a run that failed after adding the version tags leaves a half-made release,
-// which keeps the window open until a later Release run succeeds with its release job actually run or the limit passes
-// (a new docs record carries it too; a green run that skipped the release says nothing and leaves it open).
+// it has ended (a refusal before tagging or a release that really ran end it), or RELEASE_WINDOW_LIMIT_MS after it opened,
+// whichever comes first. BOS-4157: a run that failed after adding the version tags leaves a half-made release, which keeps
+// the window open until a later Release run succeeds with its release job actually run or the limit passes (a new docs
+// record carries it too). BOS-4737: a scheduled run that skips its release job ends green without releasing, so it never
+// closes an open window (ordinary or half-made).
 // A run still going at the limit keeps it open until that run ends: its release step would be refused by a workflow change
 // that lands mid-run. While it is open the merge gate holds approved tickets whose diff touches the workflow folder or
 // changes the "Docs checked up to" line in CHANGELOG.md (mergeHolds, kind "release_window"), with their approvals kept;
@@ -56,7 +57,7 @@ export type ReleaseWindowOpen = {
   closesBy: string;
   /** A Release run still going at the limit kept it open. */
   runGoing?: { id: number; url: string };
-  /** A Release run failed after tagging images: stays open until a Release run succeeds (or the 36-hour limit passes). */
+  /** A Release run failed after tagging images: stays open until a Release run finishes the release (or the 36-hour limit passes). */
   halfMade?: ReleaseWindowHalfMade;
 };
 export type ReleaseWindowClosed = {
@@ -152,8 +153,8 @@ export function runTaggedImages(jobs: WorkflowJob[] | null): boolean | null {
 
 /**
  * BOS-4157: whether a successful Release run really ran its "release" job. A scheduled run that skips (released too
- * recently, no green commit, nothing new) ends green with the release job skipped, so it does not finish a half-made
- * release. Returns null when jobs couldn't be read (fail-safe: keep the window open).
+ * recently, no green commit, nothing new) ends green with the release job skipped, so it does not close an open window
+ * (ordinary or half-made, BOS-4737). Returns null when jobs couldn't be read (fail-safe: keep the window open).
  */
 export function runReleased(jobs: WorkflowJob[] | null): boolean | null {
   if (!jobs) return null;
@@ -171,7 +172,8 @@ const versionOfRun = (r: WorkflowRun, fallback?: string | null): string | null =
  * `taggedRuns` maps each completed non-success run id to whether its tagging step ran (true = half-made release, keeps the
  * window open; false = refused before tagging, closes as today unless a half-made release is already open; null = unreadable,
  * fail-safe keep open). `releaseRuns` maps each completed successful run id to whether its "release" job ran (true = it
- * finished the release; false = skipped, so it does not close a half-made window; null/missing = unreadable, fail-safe keep open).
+ * finished the release and closes the window; false = skipped, so it never closes an open window; null/missing = unreadable,
+ * fail-safe keep open).
  */
 export function stepWindow(
   prev: ReleaseWindowState | null,
@@ -190,7 +192,7 @@ export function stepWindow(
   // The first reading only sets the baseline: when that line landed, and whether a Release has run since, can't be told.
   if (input.record && prev?.seen && input.record !== prev.record) {
     // A half-made release is not forgotten when a new docs record lands: resuming it still needs the old record's
-    // workflows and docs to stay as they are until a Release run succeeds (or the limit passes).
+    // workflows and docs to stay as they are until a Release run finishes the release (or the limit passes).
     opened = { record: input.record, openedAt: stamp, closesBy: new Date(now.getTime() + limit).toISOString(), ...(prev.open?.halfMade ? { halfMade: prev.open.halfMade } : {}) };
     open = opened;
   }
@@ -204,9 +206,9 @@ export function stepWindow(
     let halfMade = open.halfMade;
     for (const r of completed) {
       if (r.conclusion === "success") {
-        // While a half-made release waits, only a success whose release job really ran finishes it: a scheduled run that
-        // skipped the release ends green and says nothing. A window that is not half-made closes as today.
-        const ran = halfMade ? (input.releaseRuns?.[r.id] ?? null) : true;
+        // Only a success whose "release" job really ran closes the window (BOS-4737): a scheduled run that skipped the
+        // release ends green and says nothing, so it neither closes an ordinary window nor finishes a half-made release.
+        const ran = input.releaseRuns?.[r.id] ?? null;
         if (ran === true) {
           closed = { record: open.record, openedAt: open.openedAt, closedAt: stamp, why: "release_ended", run: { id: r.id, url: r.url, conclusion: r.conclusion } };
           break;
@@ -297,29 +299,29 @@ const hhmm = (iso: string) => {
   return `${d.getUTCDate()} ${d.toLocaleString("en-GB", { month: "short", timeZone: "UTC" })} ${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")} UTC`;
 };
 
-/** The one wording every screen uses for an open window, e.g. "release window (closes when the next Release run ends, or at 3 Dec 22:00 UTC)". */
+/** The one wording every screen uses for an open window, e.g. "release window (closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC)". */
 export function windowLabel(w: ReleaseWindowOpen): string {
   return `release window (${windowCloses(w)})`;
 }
 
-/** When it closes, in words: "closes when the next Release run ends, or at 3 Dec 22:00 UTC". */
+/** When it closes, in words: "closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC". A skipped green run leaves it open; a half-made release waits for a Release run to finish the release. */
 export function windowCloses(w: ReleaseWindowOpen): string {
   if (w.halfMade) {
     const ofVersion = w.halfMade.version ? ` of ${w.halfMade.version}` : "";
     const going = w.runGoing ? " (a Release run is going now)" : "";
-    return `a half-made release${ofVersion} is waiting to be finished${going}; closes when a Release run succeeds, or at ${hhmm(w.closesBy)}`;
+    return `a half-made release${ofVersion} is waiting to be finished${going}; closes when a Release run finishes the release, or at ${hhmm(w.closesBy)}`;
   }
-  if (w.runGoing) return "closes when the Release run going now ends";
-  return `closes when the next Release run ends, or at ${hhmm(w.closesBy)}`;
+  if (w.runGoing) return `closes when the Release run going now releases or is refused, or at ${hhmm(w.closesBy)}`;
+  return `closes when a Release run releases or is refused, or at ${hhmm(w.closesBy)}`;
 }
 
 /** Why it is open, for the Merges tab and server_status. */
 export function windowWhy(w: ReleaseWindowOpen): string {
   if (w.halfMade) {
     const ofVersion = w.halfMade.version ? ` of ${w.halfMade.version}` : "";
-    return `A half-made release${ofVersion} is waiting to be finished: its Release run failed after adding the version tags to the images, so approved changes to ${WORKFLOW_DIR} and the docs-check line in ${CHANGELOG_PATH} wait until a Release run succeeds (record ${w.record.slice(0, 12)}).`;
+    return `A half-made release${ofVersion} is waiting to be finished: its Release run failed after adding the version tags to the images, so approved changes to ${WORKFLOW_DIR} and the docs-check line in ${CHANGELOG_PATH} wait until a Release run finishes the release (record ${w.record.slice(0, 12)}).`;
   }
-  return `The docs check up to ${w.record.slice(0, 12)} reached main at ${hhmm(w.openedAt)}. A Release can only use it while main's workflow files and the docs-check line in ${CHANGELOG_PATH} stay as they are, so approved changes to ${WORKFLOW_DIR} and that line wait until the next Release run ends.`;
+  return `The docs check up to ${w.record.slice(0, 12)} reached main at ${hhmm(w.openedAt)}. A Release can only use it while main's workflow files and the docs-check line in ${CHANGELOG_PATH} stay as they are, so approved changes to ${WORKFLOW_DIR} and that line wait until a Release run releases or is refused.`;
 }
 
 export type WindowHold = {
@@ -421,11 +423,11 @@ export function releaseWindowService(
     const step = stepWindow(prev, { record: rec, runs, now: now(), ...(taggedRuns ? { taggedRuns } : {}), ...(releaseRuns ? { releaseRuns } : {}), version });
     await db.insert(settings).values({ key: releaseWindowKey(p.id), value: step.state }).onConflictDoUpdate({ target: settings.key, set: { value: step.state } });
     if (step.opened) {
-      await record(db, { companyId: p.companyId, kind: "release_window_opened", summary: `Release window opened in ${p.name}: the docs check up to ${step.opened.record.slice(0, 12)} is on main, so approved changes to ${WORKFLOW_DIR} and the docs-check line in ${CHANGELOG_PATH} wait until the next Release run ends (at the latest ${hhmm(step.opened.closesBy)}).`, detail: { projectId: p.id, ...step.opened } });
+      await record(db, { companyId: p.companyId, kind: "release_window_opened", summary: `Release window opened in ${p.name}: the docs check up to ${step.opened.record.slice(0, 12)} is on main, so approved changes to ${WORKFLOW_DIR} and the docs-check line in ${CHANGELOG_PATH} wait until a Release run releases or is refused (at the latest ${hhmm(step.opened.closesBy)}).`, detail: { projectId: p.id, ...step.opened } });
     }
     if (step.halfMade) {
       const ofVersion = step.halfMade.version ? ` of ${step.halfMade.version}` : "";
-      await record(db, { companyId: p.companyId, kind: "release_window_half_made", summary: `Release window kept open in ${p.name}: a half-made release${ofVersion} is waiting to be finished (run ${step.halfMade.url} failed after adding the version tags). Approved changes to ${WORKFLOW_DIR} and the docs-check line in ${CHANGELOG_PATH} stay held until a Release run succeeds.`, detail: { projectId: p.id, ...step.halfMade } });
+      await record(db, { companyId: p.companyId, kind: "release_window_half_made", summary: `Release window kept open in ${p.name}: a half-made release${ofVersion} is waiting to be finished (run ${step.halfMade.url} failed after adding the version tags). Approved changes to ${WORKFLOW_DIR} and the docs-check line in ${CHANGELOG_PATH} stay held until a Release run finishes the release.`, detail: { projectId: p.id, ...step.halfMade } });
     }
     if (step.closed) {
       const hours = Math.round(RELEASE_WINDOW_LIMIT_MS / 3_600_000);
