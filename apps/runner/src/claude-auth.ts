@@ -1,4 +1,5 @@
-// BOS-4627 (Design B2): keep all four paid Claude API-key logins strictly inside the runner process.
+// BOS-4627 (Design B2): keep all four paid Claude API-key logins strictly inside the runner process, and keep the
+// per-run relay caller secret out of commands and hooks for ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN.
 //
 // Why: Claude Code 2.1.316 passes API-key env vars to commands, shell snapshots, env probes, hooks (including separate-`args`
 // hooks and command-line hooks' parent `/bin/sh`), local tool servers, and git; and a project's `SessionStart` hook runs ~70 ms
@@ -11,14 +12,21 @@
 //     never inlined on Claude's command line, and removed right after `session/new` (matching `mcp.json`, BOS-553).
 //   - For `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`, Claude authenticates to the relay with a random 32-byte per-run
 //     ephemeral relay token `R` fetched from a one-shot `127.0.0.1:0` helper endpoint during `session/new` (or `session/load`).
-//     The helper starts under `env -i` so inherited `NODE_OPTIONS`/`LD_PRELOAD` cannot hook it. The relay starts DISARMED
-//     (returning 403 to authenticated inference routes) until `session/new` finishes. Any second hit on the one-shot endpoint,
-//     any attempt to use `R` while disarmed, or zero hits (Claude never fetched the token) fails closed and aborts the run before
-//     any work begins. The one-shot helper closes unconditionally right after `session/new`.
-//   - For `AWS_BEARER_TOKEN_BEDROCK` and `ANTHROPIC_FOUNDRY_API_KEY`, Claude uses `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` /
+//     Because `R` never enters Claude's environment, no Bash command or PreToolUse hook can read `R` (by name or value) or
+//     spend through the relay. The helper starts under `env -i` so inherited `NODE_OPTIONS`/`LD_PRELOAD` cannot hook it. The
+//     relay starts DISARMED (returning 403 to authenticated inference routes) until `session/new` finishes. Any second hit on
+//     the one-shot endpoint, any attempt to use `R` while disarmed, or zero hits (Claude never fetched the token) fails closed
+//     and aborts the run before any work begins. The one-shot helper closes unconditionally right after `session/new`.
+//     (Residual SessionStart kill-helper race tracked in BOS-5004.)
+//   - Known limitation — `AWS_BEARER_TOKEN_BEDROCK` and `ANTHROPIC_FOUNDRY_API_KEY` (tracked in BOS-5009): Claude Code
+//     2.1.316 has no bearer-token or Foundry-key credential helper, so these two modes use `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` /
 //     `CLAUDE_CODE_SKIP_FOUNDRY_AUTH=1` with a per-run random 32-byte secret path prefix on `ANTHROPIC_BEDROCK_BASE_URL` /
-//     `ANTHROPIC_FOUNDRY_BASE_URL`, delivered via the `0600` settings file. The relay checks the path secret in constant time,
-//     strips it before route matching, and rejects any local caller without it (401).
+//     `ANTHROPIC_FOUNDRY_BASE_URL` delivered via `settings.env`. The relay checks the path secret in constant time, strips it
+//     before route matching, and rejects unauthenticated local callers (401). However, Claude applies `settings.env` to its own
+//     `process.env`, which every Bash command and hook inherits for the whole run: while the real Bedrock/Foundry key itself
+//     never enters any run process and cannot be extracted or reused after the run ends, a command or hook in that run (and,
+//     with Fence Off, another process on the host reading a command's `/proc/<pid>/environ` for the whole run) can read the
+//     relay's secret path prefix and make inference calls through the per-run relay until the run ends.
 //   - Subscription runs (`CLAUDE_CODE_OAUTH_TOKEN` without explicit Bedrock/Foundry flags) bypass this relay completely while
 //     still stripping any unused company-wide paid API-key names from Claude's launch environment.
 //
@@ -726,7 +734,8 @@ export async function startClaudeAuthRelay(
     let effectivePathname = parsed.pathname;
     if (!usesHelper) {
       // Bedrock and Foundry authenticate callers with a per-run 256-bit secret path prefix delivered via the run's
-      // private 0600 settings file, stripped before route classification and never logged.
+      // private 0600 settings file, stripped before route classification and never logged. Note (BOS-5009): Claude
+      // applies settings.env to its own process.env, so commands/hooks in that run inherit the URL until BOS-5009.
       const m = /^\/([^/]+)(\/.*)$/.exec(parsed.pathname);
       if (!m || !relayPathToken || !safeEqual(m[1]!, relayPathToken)) {
         opts.log?.(`claude-auth: refused unauthenticated ${plan.mode} relay request (${method})`);

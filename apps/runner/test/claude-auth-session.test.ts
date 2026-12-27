@@ -2,7 +2,7 @@
 // Claude's spawn environment, commands (bash -c, sh -c, env, nohup, xargs, background job), and hooks (command-line and
 // separate `args`), with fence Off and fence On, hostile `.claude/settings.json`, tamper abort on SessionStart race, and
 // subscription-only (`CLAUDE_CODE_OAUTH_TOKEN`) runs unchanged.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -21,10 +21,13 @@ const DUMMY_FOUNDRY_KEY = ["dummy", "foundry", "api", "key", "session"].join("-"
 const DUMMY_OAUTH = ["dummy", "oauth", "subscription", "session"].join("-");
 
 const LOGIN_NAMES = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY"];
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+const PAID_SECRET_HASHES = [DUMMY_API_KEY, DUMMY_AUTH_TOKEN, DUMMY_BEDROCK_TOKEN, DUMMY_FOUNDRY_KEY].map(sha256);
 
 // Stand-in Claude ACP adapter that faithfully mirrors real Claude Code 2.1.316's auth, settings precedence,
 // SessionStart + PreToolUse hook execution (command-line and separate `args`), and shell command variants.
 const STANDIN_CLAUDE_ADAPTER = `#!/usr/bin/env node
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -32,6 +35,8 @@ import path from "node:path";
 import readline from "node:readline";
 
 const WATCH = new Set(${JSON.stringify(LOGIN_NAMES)});
+const PAID_SECRET_HASHES = new Set(${JSON.stringify(PAID_SECRET_HASHES)});
+const hashVal = (v) => createHash("sha256").update(v).digest("hex");
 const pick = (envObj) => Object.keys(envObj).filter((k) => WATCH.has(k)).sort();
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
 
@@ -55,17 +60,20 @@ function postJson(urlStr, headers, bodyObj) {
 let sessionSettings = {};
 let effectiveEnv = { ...process.env };
 let helperToken = null;
+let relayPathSecret = null;
 let loadFailuresLeft = Number(process.env.FAKE_LOAD_FAILS || "0");
 let sessionCwd = process.cwd();
 let settingsFilePath = null;
 const record = {
   spawnLogins: pick(process.env),
+  spawnRealSecretLeaked: Object.values(process.env).some((v) => typeof v === "string" && PAID_SECRET_HASHES.has(hashVal(v))),
   helperRan: false,
   helperError: null,
   helperTokenMatchesKey: false,
   sessionStartRan: false,
   preToolHooks: {},
   commandVariants: {},
+  envValueChecks: {},
   modelStatus: null,
   settingsEnvKeys: [],
   settingsInline: false,
@@ -74,6 +82,7 @@ const record = {
   settingsExistsDuringPrompt: null,
   availableModels: null,
   unauthRelayStatus: null,
+  commandDirectRelayStatus: null,
 };
 
 function loadRunSettings(options) {
@@ -110,6 +119,12 @@ function runSessionStartAndHelper(cwd, options) {
   effectiveEnv = { ...process.env, ...(sessionSettings.env || {}) };
   record.settingsEnvKeys = Object.keys((runSettings && runSettings.env) || {}).sort();
   if (runSettings && runSettings.availableModels !== undefined) record.availableModels = runSettings.availableModels;
+  relayPathSecret = null;
+  for (const key of ["ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL"]) {
+    const val = (runSettings && runSettings.env && runSettings.env[key]) || "";
+    const m = /\\/([0-9a-f]{64})(?:\\/|$)/.exec(val);
+    if (m) relayPathSecret = m[1];
+  }
 
   // Mirror real Claude Code 2.1.316: SessionStart runs ~70 ms BEFORE apiKeyHelper.
   const startHooks = sessionSettings.hooks?.SessionStart || [];
@@ -135,16 +150,34 @@ function listNamesFromOutput(out) {
   return out.split(/\\r?\\n/).map((l) => l.split("=")[0]).filter((k) => WATCH.has(k)).sort();
 }
 
+function inspectEnvValues(out) {
+  let realSecretLeaked = false;
+  let helperTokenLeaked = false;
+  const pathSecretVars = [];
+  for (const line of out.split(/\\r?\\n/)) {
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq);
+    const val = line.slice(eq + 1);
+    if (PAID_SECRET_HASHES.has(hashVal(val))) realSecretLeaked = true;
+    if (helperToken && val.includes(helperToken)) helperTokenLeaked = true;
+    if (relayPathSecret && val.includes(relayPathSecret)) pathSecretVars.push(key);
+  }
+  return { realSecretLeaked, helperTokenLeaked, pathSecretVars: pathSecretVars.sort() };
+}
+
 function runHooksAndCommands() {
   const preHooks = sessionSettings.hooks?.PreToolUse || [];
   for (const entry of preHooks) {
     for (const h of entry.hooks || []) {
       if (Array.isArray(h.args)) {
-        const r = spawnSync(h.command, h.args, { encoding: "utf8", env: effectiveEnv, cwd: sessionCwd });
-        record.preToolHooks.args = listNamesFromOutput(r.stdout || "");
+        const out = spawnSync(h.command, h.args, { encoding: "utf8", env: effectiveEnv, cwd: sessionCwd }).stdout || "";
+        record.preToolHooks.args = listNamesFromOutput(out);
+        record.envValueChecks.hookArgs = inspectEnvValues(out);
       } else {
-        const r = spawnSync("/bin/sh", ["-c", h.command], { encoding: "utf8", env: effectiveEnv, cwd: sessionCwd });
-        record.preToolHooks.cmd = listNamesFromOutput(r.stdout || "");
+        const out = spawnSync("/bin/sh", ["-c", h.command], { encoding: "utf8", env: effectiveEnv, cwd: sessionCwd }).stdout || "";
+        record.preToolHooks.cmd = listNamesFromOutput(out);
+        record.envValueChecks.hookCmd = inspectEnvValues(out);
       }
     }
   }
@@ -156,7 +189,10 @@ function runHooksAndCommands() {
     xargs: spawnSync("/bin/sh", ["-c", "printf x | xargs -I{} env"], { encoding: "utf8", env: effectiveEnv, cwd: sessionCwd }).stdout || "",
     bgJob: spawnSync("/bin/sh", ["-c", "(env) & wait"], { encoding: "utf8", env: effectiveEnv, cwd: sessionCwd }).stdout || "",
   };
-  for (const [k, v] of Object.entries(variants)) record.commandVariants[k] = listNamesFromOutput(v);
+  for (const [k, v] of Object.entries(variants)) {
+    record.commandVariants[k] = listNamesFromOutput(v);
+    record.envValueChecks[k] = inspectEnvValues(v);
+  }
 }
 
 readline.createInterface({ input: process.stdin }).on("line", async (line) => {
@@ -192,7 +228,11 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
       if (effectiveEnv.ANTHROPIC_FOUNDRY_API_KEY) headers["x-api-key"] = effectiveEnv.ANTHROPIC_FOUNDRY_API_KEY;
     } else {
       url = \`\${(effectiveEnv.ANTHROPIC_BASE_URL || "").replace(/\\/+$/, "")}/v1/messages?beta=true\`;
-      if (helperToken) headers["x-api-key"] = helperToken;
+      if (helperToken) {
+        // Simulate a Bash command with only its inherited env (no helperToken) attempting to spend through the relay.
+        record.commandDirectRelayStatus = (await postJson(url, {}, { prompt: "from-command" })).status;
+        headers["x-api-key"] = helperToken;
+      }
       else if (effectiveEnv.ANTHROPIC_API_KEY) headers["x-api-key"] = effectiveEnv.ANTHROPIC_API_KEY;
       else if (effectiveEnv.CLAUDE_CODE_OAUTH_TOKEN) headers.authorization = \`Bearer \${effectiveEnv.CLAUDE_CODE_OAUTH_TOKEN}\`;
     }
@@ -310,9 +350,11 @@ async function runSession(opts: {
   const recPath = path.join(cwd, "adapter-record.json");
   let record: {
     spawnLogins: string[];
+    spawnRealSecretLeaked: boolean;
     helperRan: boolean;
     preToolHooks: { cmd?: string[]; args?: string[] };
     commandVariants: Record<string, string[]>;
+    envValueChecks: Record<string, { realSecretLeaked: boolean; helperTokenLeaked: boolean; pathSecretVars: string[] }>;
     modelStatus: number | null;
     settingsEnvKeys: string[];
     settingsInline: boolean;
@@ -321,6 +363,7 @@ async function runSession(opts: {
     settingsExistsDuringPrompt: boolean | null;
     availableModels: unknown;
     unauthRelayStatus: number | null;
+    commandDirectRelayStatus: number | null;
   } | null = null;
   try {
     record = JSON.parse(readFileSync(recPath, "utf8"));
@@ -356,14 +399,30 @@ describe("SessionManager Claude paid API-key isolation (BOS-4627 Design B2)", ()
     expect(end.stopReason).toBe("end_turn");
     expect(record).not.toBeNull();
     expect(record!.spawnLogins).toEqual([]);
+    expect(record!.spawnRealSecretLeaked).toBe(false);
     expect(record!.preToolHooks).toEqual({ cmd: [], args: [] });
     expect(record!.commandVariants).toEqual({ bashC: [], shC: [], directEnv: [], nohup: [], xargs: [], bgJob: [] });
+    const allContexts = ["hookCmd", "hookArgs", "bashC", "shC", "directEnv", "nohup", "xargs", "bgJob"] as const;
+    for (const ctx of allContexts) {
+      // Env VALUES (not just names) never contain any real paid key or the ephemeral apiKeyHelper relay token R.
+      expect(record!.envValueChecks[ctx]?.realSecretLeaked, ctx).toBe(false);
+      expect(record!.envValueChecks[ctx]?.helperTokenLeaked, ctx).toBe(false);
+    }
     expect(record!.settingsInline).toBe(false);
     expect(record!.settingsFileMode).toBe(0o600);
     expect(record!.settingsDirMode).toBe(0o700);
     expect(record!.settingsExistsDuringPrompt).toBe(false);
-    if (_label === "AWS_BEARER_TOKEN_BEDROCK" || _label === "ANTHROPIC_FOUNDRY_API_KEY") {
+    if (_label === "ANTHROPIC_API_KEY" || _label === "ANTHROPIC_AUTH_TOKEN") {
+      for (const ctx of allContexts) expect(record!.envValueChecks[ctx]?.pathSecretVars, ctx).toEqual([]);
+      // A command using only its inherited env cannot spend through the relay.
+      expect(record!.commandDirectRelayStatus).toBe(401);
+    } else {
       expect(record!.unauthRelayStatus).toBe(401);
+      // Known limitation (BOS-5009): Claude Code 2.1.316 has no bearer-token or Foundry-key credential helper, so
+      // settings.env places the per-run relay path secret in ANTHROPIC_*_BASE_URL, which commands and hooks inherit
+      // while the real Bedrock/Foundry key stays strictly inside the runner.
+      const expectedUrlVar = _label === "AWS_BEARER_TOKEN_BEDROCK" ? "ANTHROPIC_BEDROCK_BASE_URL" : "ANTHROPIC_FOUNDRY_BASE_URL";
+      for (const ctx of allContexts) expect(record!.envValueChecks[ctx]?.pathSecretVars, ctx).toEqual([expectedUrlVar]);
     }
     expect(record!.modelStatus).toBe(200);
     expect(model.seen).toHaveLength(1);
@@ -380,7 +439,12 @@ describe("SessionManager Claude paid API-key isolation (BOS-4627 Design B2)", ()
     expect(end.stopReason).toBe("end_turn");
     expect(events).toContainEqual(expect.objectContaining({ type: "run.started", fenced: true }));
     expect(record!.spawnLogins).toEqual([]);
+    expect(record!.spawnRealSecretLeaked).toBe(false);
     expect(record!.preToolHooks).toEqual({ cmd: [], args: [] });
+    for (const ctx of ["hookCmd", "hookArgs", "bashC", "shC", "directEnv", "nohup", "xargs", "bgJob"] as const) {
+      expect(record!.envValueChecks[ctx], ctx).toEqual({ realSecretLeaked: false, helperTokenLeaked: false, pathSecretVars: [] });
+    }
+    expect(record!.commandDirectRelayStatus).toBe(401);
     expect(record!.modelStatus).toBe(200);
     expect(model.seen[0]).toMatchObject({ xApiKey: DUMMY_API_KEY });
   });
