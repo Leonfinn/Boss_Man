@@ -1235,6 +1235,8 @@ export const providerQuotaReadings = pgTable(
   {
     id: id(),
     fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
+    /** The secret it was read with, so another account's reading is never shown (BOS-4715); null on an older row whose key isn't known. */
+    secretId: uuid("secret_id").references(() => secrets.id, { onDelete: "cascade" }),
     used: integer("used").notNull(),
     limit: integer("limit_limit").notNull(),
     renewsAt: timestamp("renews_at", { withTimezone: true }),
