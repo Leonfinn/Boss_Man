@@ -69,13 +69,26 @@ const read = () => {
   const line = document.querySelector('[data-testid="health-docker"]') as HTMLElement | null;
   const card = document.querySelector('[data-testid="card"]') as HTMLElement;
   const table = line?.querySelector("table") as HTMLElement | null;
+  const cells = [...(table?.querySelectorAll("td") ?? [])].map((td) => {
+    const el = td as HTMLElement;
+    const box = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    const lineHeight = parseFloat(style.lineHeight) || 21;
+    const verticalPadding = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+    return {
+      text: el.innerText.trim(),
+      lines: Math.max(1, Math.round((box.height - verticalPadding) / lineHeight)),
+    };
+  });
   return {
     hasLine: !!line,
     text: line?.innerText ?? "",
     tableRight: table?.getBoundingClientRect().right ?? 0,
     cardRight: card.getBoundingClientRect().right,
     pageWidth: document.documentElement.clientWidth,
+    innerWidth: window.innerWidth,
     scrollOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    cells,
   };
 };
 
@@ -92,11 +105,14 @@ describe.skipIf(!browser)("server health Docker line in a real browser (BOS-2919
       try {
         await page.setContent(html(docker), { waitUntil: "load" });
         const got = await page.evaluate(read);
+        expect(got.innerWidth).toBe(d.viewport.width);
         expect(got.hasLine).toBe(true);
         for (const part of ["Images", "Rebuild leftovers", "Volumes", "Containers"]) expect(got.text).toContain(part);
         expect(got.text).toContain("70.0 GB"); // build cache size
         expect(got.text).toContain("+40.0 GB in 7 days"); // build cache 30 -> 70
         expect(got.text).toContain("68.0 GB that can be freed");
+        // Each figure stays readable: a cell may wrap at word boundaries (at most two lines), never into slivers.
+        for (const cell of got.cells.filter((c) => c.text)) expect(cell.lines, cell.text).toBeLessThanOrEqual(2);
         expect(got.tableRight).toBeLessThanOrEqual(got.cardRight + 0.5);
         expect(got.cardRight).toBeLessThanOrEqual(got.pageWidth + 0.5);
         expect(got.scrollOverflow).toBeLessThanOrEqual(1);
