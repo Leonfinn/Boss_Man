@@ -2458,8 +2458,8 @@ export const wikiPages = pgTable(
     body: text("body").notNull(),
     /** The ticket the page was first written for, if any. */
     ticketId: uuid("ticket_id").references(() => tickets.id, { onDelete: "set null" }),
-    /** Owner-approved lessons for every project in the company (BOS-3462). Owner-set only, like a brief's Lessons. */
-    companyLessons: jsonb("company_lessons").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+    /** Owner-approved lessons for every project in the company (BOS-3462), with the date each was approved (BOS-3517). Owner-set only, like a brief's Lessons. */
+    companyLessons: jsonb("company_lessons").$type<Array<string | { text: string; approvedAt: string }>>().notNull().default(sql`'[]'::jsonb`),
     /** Who last changed it: an agent, or the owner when null. */
     updatedByAgentId: uuid("updated_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     createdAt: createdAt(),

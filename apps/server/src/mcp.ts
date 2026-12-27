@@ -64,7 +64,7 @@ import { FeedbackError, type feedbackService } from "./services/feedback.js";
 import { isSupportAgent } from "./services/feedback-wake.js";
 import { acceptanceCriteriaSchema, afterMergeLint, criteriaForCard, criterionOverlap, criteriaText, criterionText, failedAfterMerge, isAfterMerge, missingVerdicts, optionVerdictsRefusal, pageClauseRefusal, readCriteria, runnerBlindRefusal, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
 import { TicketChatError, type ticketChatService } from "./services/ticket-chat.js";
-import { findSection, HISTORY_PAGE_MAX, missingPageNote, splitSections, WikiError, type wikiService } from "./services/wiki.js";
+import { COMPANY_LESSONS_SLUG, findSection, HISTORY_PAGE_MAX, missingPageNote, normalSlug, splitSections, WikiError, type wikiService } from "./services/wiki.js";
 import { conversationLines } from "./services/ticket-chat.js";
 import type { skillsService } from "./services/skills.js";
 import { reviewTicketWriteRefusal, type skillProposalsService } from "./services/skill-proposals.js";
@@ -1779,16 +1779,20 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
     },
     async (input) => {
       const by = { agentId: scope.agentId, runId: scope.runId };
+      // BOS-3517: the reserved company-lessons row is hidden from agents: they can't list, read or change it.
+      const reserved = (slug?: string) => !!slug && normalSlug(slug) === COMPANY_LESSONS_SLUG;
+      const reservedRefusal = () => fail("The company's company-wide lessons are kept by the owner only: agents cannot read, add, change or delete them. Ask the owner to remove one on the Decisions page under Company-wide lessons.");
       try {
         switch (input.action) {
           case "list": {
-            const hits = input.q?.trim() ? await wiki.search(scope.companyId, input.q) : [];
+            const hits = (input.q?.trim() ? await wiki.search(scope.companyId, input.q) : []).filter((h) => h.slug !== COMPANY_LESSONS_SLUG);
             if (hits.length)
               return text(hits.map((h) => `${h.slug} — ${h.title} › ${h.path}\n  ${h.snippet}\n  read: wiki read slug="${h.slug}" section="${h.path}"`).join("\n\n"));
-            return text(JSON.stringify((await wiki.list(scope.companyId, input.q)).map((p) => ({ slug: p.slug, folder: p.folder, title: p.title, updatedAt: p.updatedAt }))));
+            return text(JSON.stringify((await wiki.list(scope.companyId, input.q)).filter((p) => p.slug !== COMPANY_LESSONS_SLUG).map((p) => ({ slug: p.slug, folder: p.folder, title: p.title, updatedAt: p.updatedAt }))));
           }
           case "read": {
             if (!input.slug) return fail("Give the page's slug.");
+            if (reserved(input.slug)) return reservedRefusal();
             const p = await wiki.get(scope.companyId, input.slug);
             // The exact app link, so an agent (or the CEO) pastes it rather than guessing the format (BOS-356).
             const link = `#/wiki/${scope.companyId}/${p.slug}`;
@@ -1818,6 +1822,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
             return text([body, ...(l.links.length ? [`Links: ${l.links.join(", ")}`] : []), ...(l.linkedFrom.length ? [`Linked from: ${l.linkedFrom.join(", ")}`] : []), `Link: ${link}`].join("\n\n"));
           }
           case "write": {
+            if (reserved(input.slug)) return reservedRefusal();
             if (!input.title || input.body === undefined) return fail("Give a title and a body.");
             // section and offset are for read: write always sets the whole page, so ignore them at your peril (BOS-430).
             if (input.section !== undefined) return fail("write has no section argument: it replaces the whole page. To add an entry under a heading, use append; to read one section, use read with section.");
@@ -1833,6 +1838,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
           }
           case "append": {
             if (!input.slug) return fail("Give the page's slug.");
+            if (reserved(input.slug)) return reservedRefusal();
             if (input.entry === undefined) return fail("Give the entry to add.");
             if (input.section !== undefined) return fail("append has no section argument: give the heading to add under as heading.");
             if (input.replace !== undefined) return fail("append adds an entry and never replaces the page; to replace it, use write with the whole body.");
@@ -1844,6 +1850,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
             // Every saved version, newest first; offset pages further back (BOS-496), so a page with a
             // long history still shows the version from before a wipe.
             if (!input.slug) return fail("Give the page's slug.");
+            if (reserved(input.slug)) return reservedRefusal();
             const p = await wiki.get(scope.companyId, input.slug);
             const offset = input.offset ?? 0;
             const rows = await wiki.versions(scope.companyId, p.slug, { offset, limit: input.limit });
@@ -1858,6 +1865,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
           }
           case "restore": {
             if (!input.slug) return fail("Give the page's slug.");
+            if (reserved(input.slug)) return reservedRefusal();
             if (!input.revisionId) return fail("Give the version id (from history).");
             const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
             const r = await wiki.restore(scope.companyId, { slug: input.slug, revisionId: input.revisionId, agentId: scope.agentId, runId: scope.runId, isCeo: me?.role === "ceo" });

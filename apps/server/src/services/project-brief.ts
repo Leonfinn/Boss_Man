@@ -4,9 +4,10 @@ import { and, eq, isNull, ne, inArray, sql } from "drizzle-orm";
 import { parseRepoUrl } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, projects, settings, tickets, wikiPages, wikiRevisions } from "../db/schema.js";
+import { record } from "./activity.js";
 import type { gitHostService } from "./git-hosts.js";
 import type { workService } from "./work.js";
-import { COMPANY_LESSONS_SLUG, LESSONS_CAP, LESSONS_HEADING, addLesson, addLessonToList, liveWikiPage, lessonsFrom, removeLessonFromList, removeLessonLine, serialiseWrite, splitSections, withStarterLessons } from "./wiki.js";
+import { COMPANY_LESSONS_BODY, COMPANY_LESSONS_SLUG, COMPANY_LESSONS_TITLE, LESSONS_CAP, LESSONS_HEADING, addLesson, displaceForeignCompanyLessonsRow, isCanonicalCompanyLessonsRow, liveWikiPage, lessonsFrom, parseCompanyLessonEntries, removeLessonLine, serialiseWrite, splitSections, withStarterLessons, type CompanyLessonEntry } from "./wiki.js";
 
 // The lessons helpers and their decision answers live in wiki.ts beside the section parsing
 // (the brief-write guard needs them there); re-exported so callers find them at the brief.
@@ -30,10 +31,12 @@ export {
   removeLessonLine,
   normalizeLesson,
   companyLessonsWriteProblem,
+  parseCompanyLessonEntries,
 } from "./wiki.js";
 
 /** The address of the company's company-wide lessons row (BOS-3462); re-exported so callers share its one name. */
 export { COMPANY_LESSONS_SLUG } from "./wiki.js";
+export type { CompanyLessonEntry } from "./wiki.js";
 
 // A stub brief keeps its parse-off first line ("unknown" is no hex commit), so the upkeep loop
 // doesn't open refresh tickets for a page nobody has mapped yet.
@@ -79,26 +82,41 @@ export async function writeLesson(db: Db, ctx: { companyId: string; projectId: s
   });
 }
 
-/** The row holding a company's company-wide lessons, or null when it has none yet (BOS-3462). */
+/**
+ * The row holding a company's company-wide lessons, or null when it has none yet (BOS-3462). Each entry carries
+ * the date it was approved (BOS-3517); old plain-string entries take the row's last-change date. An ordinary page
+ * a company already had at the reserved address is moved aside first (Dougal's review case).
+ */
 export async function companyLessonsRow(db: Db, companyId: string) {
   // Read the list as text and parse it here: a fresh connection hands a just-added jsonb array back unparsed
   // the first time a table is read, so a plain select can see it as absent (PGlite in the tests).
-  const [p] = await db
-    .select({ id: wikiPages.id, lessons: sql<string | null>`${wikiPages.companyLessons}::text` })
-    .from(wikiPages)
-    .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG), isNull(wikiPages.deletedAt)));
-  return p ? { id: p.id, companyLessons: parseLessonList(p.lessons) } : null;
+  const read = async () => {
+    const [p] = await db
+      .select({
+        id: wikiPages.id,
+        title: wikiPages.title,
+        body: wikiPages.body,
+        folder: wikiPages.folder,
+        lessons: sql<string | null>`${wikiPages.companyLessons}::text`,
+        updatedAt: wikiPages.updatedAt,
+      })
+      .from(wikiPages)
+      .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG), isNull(wikiPages.deletedAt)));
+    return p ?? null;
+  };
+  let p = await read();
+  if (p && !isCanonicalCompanyLessonsRow(p)) {
+    await displaceForeignCompanyLessonsRow(db, companyId);
+    p = await read();
+  }
+  if (!p) return null;
+  const entries = parseCompanyLessonEntries(p.lessons, p.updatedAt.toISOString());
+  return { id: p.id, entries, companyLessons: entries.map((e) => e.text) };
 }
 
-/** A stored JSON array of lessons, as text, back as a list (never throws on a bad row: it reads as empty). */
-function parseLessonList(text: string | null): string[] {
-  if (!text) return [];
-  try {
-    const v = JSON.parse(text);
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
+/** The company's company-wide lessons as entries with approval dates, for the owner's screen (BOS-3517). */
+export async function companyLessonEntries(db: Db, companyId: string): Promise<CompanyLessonEntry[]> {
+  return (await companyLessonsRow(db, companyId))?.entries ?? [];
 }
 
 /** The company's company-wide lessons, in the order they were added (BOS-3462). */
@@ -111,27 +129,53 @@ export async function companyLessons(db: Db, companyId: string) {
  * cap is the caller's; `replaced` swaps out the line the owner chose to drop. Kept in the lessons row, not a
  * page, so two projects can't each hold a copy. Its own row, not a wiki revision: it is set only by a lesson card.
  */
-export async function writeCompanyLesson(db: Db, companyId: string, lesson: string, replaced?: string) {
+export async function writeCompanyLesson(db: Db, companyId: string, lesson: string, replaced?: string, at: Date = new Date()) {
   await serialiseWrite(async () => {
+    // BOS-3517 (Dougal's review case): an ordinary page already at the reserved address is moved aside, so the
+    // lesson lands on Boss Man's own row and the company's text stays editable and deletable.
+    await displaceForeignCompanyLessonsRow(db, companyId);
     // Include a binned row (one deleted before this row was reserved): reuse and restore it rather than letting
     // onConflictDoNothing lose the lesson while the feed says it was added (BOS-3462 review round 3).
     const [row] = await db
-      .select({ id: wikiPages.id, deletedAt: wikiPages.deletedAt, lessons: sql<string | null>`${wikiPages.companyLessons}::text` })
+      .select({ id: wikiPages.id, deletedAt: wikiPages.deletedAt, lessons: sql<string | null>`${wikiPages.companyLessons}::text`, updatedAt: wikiPages.updatedAt })
       .from(wikiPages)
       .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
+    const entry: CompanyLessonEntry = { text: lesson, approvedAt: at.toISOString() };
     if (!row) {
-      await db.insert(wikiPages).values({ companyId, slug: COMPANY_LESSONS_SLUG, folder: "", title: "Company-wide lessons", body: "Owner-approved lessons that apply to every project in this company.", companyLessons: addLessonToList([], lesson) });
+      await db.insert(wikiPages).values({ companyId, slug: COMPANY_LESSONS_SLUG, folder: "", title: COMPANY_LESSONS_TITLE, body: COMPANY_LESSONS_BODY, companyLessons: [entry] });
       return;
     }
-    const before = parseLessonList(row.lessons);
-    const after = addLessonToList(replaced ? removeLessonFromList(before, replaced) : before, lesson);
-    if (row.deletedAt || JSON.stringify(after) !== JSON.stringify(before)) {
+    const before = parseCompanyLessonEntries(row.lessons, row.updatedAt.toISOString());
+    const kept = replaced ? removeEntryByText(before, replaced) : before;
+    // Keep every kept lesson's own approval date; the replacement (or new lesson) gets this one's date.
+    const next = [...kept, entry];
+    if (row.deletedAt || JSON.stringify(next) !== JSON.stringify(before)) {
       await db
         .update(wikiPages)
-        .set({ companyLessons: after, ...(row.deletedAt ? { deletedAt: null, deletedByAgentId: null } : {}), updatedAt: new Date() })
+        .set({ companyLessons: next, ...(row.deletedAt ? { deletedAt: null, deletedByAgentId: null } : {}), updatedAt: new Date() })
         .where(eq(wikiPages.id, row.id));
     }
   });
+}
+
+/** Removes one company-wide lesson (first match) by the owner's Remove control, returning whether it was there (BOS-3517). */
+export async function removeCompanyLesson(db: Db, companyId: string, lesson: string): Promise<boolean> {
+  let removed = false;
+  await serialiseWrite(async () => {
+    const row = await companyLessonsRow(db, companyId);
+    if (!row) return;
+    const kept = removeEntryByText(row.entries, lesson);
+    if (kept.length === row.entries.length) return;
+    await db.update(wikiPages).set({ companyLessons: kept, updatedAt: new Date() }).where(eq(wikiPages.id, row.id));
+    removed = true;
+  });
+  if (removed) await record(db, { companyId, kind: "lesson_outcome", summary: `Lessons, every project: removed "${lesson}" by the owner.` });
+  return removed;
+}
+
+function removeEntryByText(entries: CompanyLessonEntry[], lesson: string): CompanyLessonEntry[] {
+  const i = entries.findIndex((e) => e.text === lesson);
+  return i === -1 ? entries : [...entries.slice(0, i), ...entries.slice(i + 1)];
 }
 
 /**

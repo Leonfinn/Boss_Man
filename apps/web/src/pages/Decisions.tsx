@@ -29,6 +29,7 @@ import { StartBlockBar, type StartBlock } from "../components/StartBlock";
 import { LoadError } from "../components/LoadError";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { GuideLink } from "../guide-links";
+import { CompanyLessons } from "../components/CompanyLessons";
 
 // A card's note and own-word answer are kept in this browser as they are typed (BOS-637): a
 // freeze or a reload must not cost the owner what they wrote. The cards arrive one at a time, so
@@ -871,6 +872,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     if (kindChoice) window.location.hash = queueViewHref({ kind: null, oldestFirst: queueView.oldestFirst });
   };
   const waitingCards = shown.filter((d) => !!d.waiting);
+  const lessonsCompany = filter ?? companies[0]?.id ?? null;
   // (BOS-1691) Cards that left the list in the last 2 hours say why in plain sight, not only inside the "Closed" fold.
   const recentNotices = shownNotices.filter((n) => Date.parse(n.notice.until) > Date.now());
   // (BOS-969, BOS-996) The heading takes both numbers from the server tally, the same figure the menu
@@ -1984,6 +1986,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
         </section>
       )}
       <ClosedGroup notices={shownNotices} advised={advised} />
+      {lessonsCompany && <CompanyLessons companyId={lessonsCompany} />}
       <AnsweredList companyId={filter} companies={companies.map((c) => c.id)} linkedId={loaded && linkedId && !decisions.some((d) => d.id === linkedId) ? linkedId : null} />
     </>
   );

@@ -36,7 +36,7 @@ import type { Db } from "../db/client.js";
 import { activity, agentSkills, agents, companies, costEvents, decisions, projects, retros, reviewRequests, runs, settings, skillProposals, skills as skillsTable, ticketReviews, tickets, watchdogFlags, wikiPages, wikiRevisions, workflowChanges } from "../db/schema.js";
 import { record } from "./activity.js";
 import { checkPolicy, legacyMarks } from "./review-policy.js";
-import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, companyLessons, companyLessonsRow, lessonsForCeo, lessonsFrom, lessonsPageRow, normalizeLesson, removeLessonFromList, removeLessonLine } from "./project-brief.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, companyLessons, lessonsForCeo, lessonsFrom, lessonsPageRow, normalizeLesson, removeCompanyLesson, removeLessonLine } from "./project-brief.js";
 import { serialiseWrite } from "./wiki.js";
 import { hashFiles, skillChangeEntry, skillSide } from "./skill-files.js";
 import { skillMarkdown, skillName, type skillsService } from "./skills.js";
@@ -1022,11 +1022,7 @@ export function retroService(
         const company = !!d && (d.context as { type?: string; company?: boolean }).type === "lesson" && (d.context as { company?: boolean }).company;
         if (company) {
           // A company-wide lesson is a list on the company's row, not page text; drop it there, under the same queue.
-          await serialiseWrite(async () => {
-            const row = await companyLessonsRow(db, c.companyId);
-            if (!row) return;
-            await db.update(wikiPages).set({ companyLessons: removeLessonFromList(row.companyLessons, after.lesson), updatedAt: now() }).where(eq(wikiPages.id, row.id));
-          });
+          await removeCompanyLesson(db, c.companyId, after.lesson);
           return;
         }
         // Queued with every wiki write, so the version saved below matches what the page held (BOS-496).

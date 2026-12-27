@@ -2522,3 +2522,17 @@ html:has(.shortcuts-tip) { scroll-padding-bottom: 200px; }
   .chat-find-toggle { display: inline-block; min-height: 44px; min-width: 44px; padding: 0 8px; }
   .messenger .chat-find[data-open="no"] { display: none; }
 }
+
+/* BOS-3517: the owner's company-wide lessons list, on Decisions and the reserved wiki screen. */
+.company-lessons-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.company-lessons-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.company-lessons-row:first-child { border-top: 0; padding-top: 0; }
+.company-lessons-row:last-child { padding-bottom: 0; }
+.company-lessons-text { min-width: 0; flex: 1 1 auto; }
+.company-lessons-line { display: block; overflow-wrap: anywhere; }
+.company-lessons-meta { margin-top: 4px; font-size: 13px; }
+.company-lessons-row .btn { flex: none; }
+@media (max-width: 640px) {
+  .company-lessons-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .company-lessons-row .btn { min-height: 44px; }
+}

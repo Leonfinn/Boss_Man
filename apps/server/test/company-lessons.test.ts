@@ -9,9 +9,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, runners, tickets, wakes, wikiPages } from "../src/db/schema.js";
+import { activity, decisions, runners, tickets, wakes, wikiPages, wikiRevisions } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { COMPANY_LESSONS_SLUG, briefSlug, companyLessons, findBrief, lessonsFrom } from "../src/services/project-brief.js";
+import { COMPANY_LESSONS_SLUG, briefSlug, companyLessons, findBrief, lessonsFrom, writeCompanyLesson } from "../src/services/project-brief.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -28,7 +28,7 @@ async function setup() {
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const req = (method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string; name: string };
@@ -62,7 +62,7 @@ async function setup() {
     const start = sent.filter((c): c is Extract<RunnerCommand, { type: "run.start" }> => c.type === "run.start").at(-1)!;
     return start.prompt;
   };
-  return { ...built, db, close, req, company, ceo, worker, project, ticket, sendBack, open, ceoAnswer, lessonDecision, sent, wakePromptFor, clients };
+  return { ...built, db, close, req, base, company, ceo, worker, project, ticket, sendBack, open, ceoAnswer, ceoClient, mcp, lessonDecision, sent, wakePromptFor, clients };
 }
 
 const sendBackDecision = async () => (await ctx!.open())!.find((d) => (d.context as { type: string }).type === "lesson")!;
@@ -264,5 +264,130 @@ describe("company-wide lessons (BOS-3462)", () => {
     const [row] = await c.db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.company.id), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
     expect(row!.deletedAt).toBeNull();
     expect(await companyLessons(c.db, c.company.id)).toEqual(["Earlier lesson.", "Bring the row back."]);
+  });
+
+  it("the owner sees each company-wide lesson with its approval date, and an empty company gets a plain empty list and page", async () => {
+    const c = (ctx = await setup());
+    expect((await c.req("GET", `/api/companies/${c.company.id}/company-lessons`)).json()).toEqual({ lessons: [] });
+    const emptyPage = await c.req("GET", `/api/companies/${c.company.id}/wiki/company-lessons`);
+    expect(emptyPage.statusCode).toBe(200);
+    expect((emptyPage.json() as { companyLessons: unknown[] }).companyLessons).toEqual([]);
+    const before = Date.now();
+    await c.sendBack("Read the config from the environment.");
+    await c.ceoAnswer((await sendBackDecision())!.id, "Add", { company: true });
+    const listed = (await c.req("GET", `/api/companies/${c.company.id}/company-lessons`)).json() as { lessons: Array<{ text: string; approvedAt: string }> };
+    expect(listed.lessons).toHaveLength(1);
+    expect(listed.lessons[0]!.text).toBe("Read the config from the environment.");
+    expect(Date.parse(listed.lessons[0]!.approvedAt)).toBeGreaterThanOrEqual(before - 1000);
+    const page = (await c.req("GET", `/api/companies/${c.company.id}/wiki/company-lessons`)).json() as { companyLessons: Array<{ text: string; approvedAt: string }> };
+    expect(page.companyLessons).toEqual(listed.lessons);
+  });
+
+  it("the owner removes a lesson, and a run started after the removal no longer sees it", async () => {
+    const c = (ctx = await setup());
+    await c.sendBack("Keep secrets out of logs.");
+    await c.ceoAnswer((await sendBackDecision())!.id, "Add", { company: true });
+    // A run before the removal gets the lesson in its prompt.
+    expect(await c.wakePromptFor(c.worker.id, c.ticket.id)).toContain("- Keep secrets out of logs.");
+    const afterWorker = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer after" })).json() as { id: string };
+    const afterTicket = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Work after removal", assigneeAgentId: afterWorker.id })).json() as { id: string };
+    const removed = await c.req("DELETE", `/api/companies/${c.company.id}/company-lessons`, { text: "Keep secrets out of logs." });
+    expect(removed.statusCode).toBe(200);
+    expect((removed.json() as { lessons: unknown[] }).lessons).toEqual([]);
+    expect(await companyLessons(c.db, c.company.id)).toEqual([]);
+    // The run woken after the removal does not get the removed lesson.
+    const prompt = await c.wakePromptFor(afterWorker.id, afterTicket.id);
+    expect(prompt).not.toContain("Keep secrets out of logs.");
+    expect(prompt).not.toContain("Company-wide lessons");
+  });
+
+  it("only the owner can remove or change the list: agent wiki calls and direct API calls are refused", async () => {
+    const c = (ctx = await setup());
+    await c.sendBack("Keep secrets out of logs.");
+    await c.ceoAnswer((await sendBackDecision())!.id, "Add", { company: true });
+    const list = await c.ceoClient.callTool({ name: "wiki", arguments: { action: "list" } });
+    expect((list as { content: Array<{ text: string }> }).content[0]!.text).not.toContain("company-lessons");
+    for (const args of [
+      { action: "read", slug: COMPANY_LESSONS_SLUG },
+      { action: "write", slug: COMPANY_LESSONS_SLUG, title: "Hijack", body: "x" },
+      { action: "append", slug: COMPANY_LESSONS_SLUG, entry: "More" },
+      { action: "restore", slug: COMPANY_LESSONS_SLUG, revisionId: randomUUID() },
+    ]) {
+      const r = await c.ceoClient.callTool({ name: "wiki", arguments: args as never });
+      expect((r as { isError?: boolean }).isError, JSON.stringify(args)).toBe(true);
+    }
+    // An agent run token cannot reach the owner's Remove route.
+    const token = await issueRunToken(c.db, { companyId: c.company.id, agentId: c.worker.id, runId: randomUUID() });
+    const direct = await c.app.inject({ method: "DELETE", url: `/api/companies/${c.company.id}/company-lessons`, headers: { authorization: `Bearer ${token}` }, payload: { text: "Keep secrets out of logs." } });
+    expect(direct.statusCode).toBe(401);
+    expect(await companyLessons(c.db, c.company.id)).toEqual(["Keep secrets out of logs."]);
+  });
+
+  it("another company never sees, changes or loses its own lessons when this company removes one", async () => {
+    const c = (ctx = await setup());
+    await c.sendBack("This company's lesson.");
+    await c.ceoAnswer((await sendBackDecision())!.id, "Add", { company: true });
+    const other = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    await writeCompanyLesson(c.db, other.company.id, "Other company's lesson.");
+    expect(await companyLessons(c.db, other.company.id)).toEqual(["Other company's lesson."]);
+    const otherProject = ((await c.req("POST", `/api/companies/${other.company.id}/projects`, { name: "Other app" })).json() as { id: string }).id;
+    const otherWorker = (await c.req("POST", `/api/companies/${other.company.id}/agents`, { name: "Other engineer" })).json() as { id: string };
+    await c.req("POST", `/api/companies/${other.company.id}/runner`);
+    const [otherRunner] = await c.db.select().from(runners).where(eq(runners.companyId, other.company.id));
+    c.sent.length = 0;
+    c.runners.connect(otherRunner!.id, (cmd) => (c.sent.push(cmd), true));
+    const otherTicket = (await c.req("POST", `/api/projects/${otherProject}/tickets`, { title: "Other work", assigneeAgentId: otherWorker.id })).json() as { id: string };
+    // Remove this company's lesson; the other company keeps its own and never sees this one.
+    expect((await c.req("DELETE", `/api/companies/${c.company.id}/company-lessons`, { text: "This company's lesson." })).statusCode).toBe(200);
+    expect(await companyLessons(c.db, c.company.id)).toEqual([]);
+    expect(await companyLessons(c.db, other.company.id)).toEqual(["Other company's lesson."]);
+    const otherList = (await c.req("GET", `/api/companies/${other.company.id}/company-lessons`)).json() as { lessons: Array<{ text: string }> };
+    expect(otherList.lessons.map((l) => l.text)).toEqual(["Other company's lesson."]);
+    const prompt = await c.wakePromptFor(otherWorker.id, otherTicket.id);
+    expect(prompt).toContain("Other company's lesson.");
+    expect(prompt).not.toContain("This company's lesson.");
+  });
+
+  it("Dougal's review case: a page a company already had at company-lessons is moved aside, with its text and versions, and lessons stay on the reserved row", async () => {
+    const c = (ctx = await setup());
+    const [legacy] = await c.db
+      .insert(wikiPages)
+      .values({ companyId: c.company.id, slug: COMPANY_LESSONS_SLUG, folder: "", title: "Company lessons", body: "Our team's own notes.", companyLessons: [{ text: "Earlier lesson.", approvedAt: "2026-12-01T10:00:00.000Z" }] })
+      .returning();
+    await c.db.insert(wikiRevisions).values({ pageId: legacy!.id, title: legacy!.title, body: legacy!.body });
+    // Reading the lessons moves the ordinary page aside and keeps the lesson on Boss Man's canonical row.
+    const listed = (await c.req("GET", `/api/companies/${c.company.id}/company-lessons`)).json() as { lessons: Array<{ text: string; approvedAt: string }> };
+    expect(listed.lessons).toEqual([{ text: "Earlier lesson.", approvedAt: "2026-12-01T10:00:00.000Z" }]);
+    const rows = await c.db.select().from(wikiPages).where(eq(wikiPages.companyId, c.company.id));
+    const moved = rows.find((r) => r.slug === "company-lessons-page")!;
+    expect(moved.title).toBe("Company lessons");
+    expect(moved.body).toBe("Our team's own notes.");
+    expect(moved.companyLessons).toEqual([]);
+    expect(await c.db.select().from(wikiRevisions).where(eq(wikiRevisions.pageId, moved!.id))).toHaveLength(1);
+    const reserved = rows.find((r) => r.slug === COMPANY_LESSONS_SLUG)!;
+    expect(reserved.title).toBe("Company-wide lessons");
+    expect(reserved.body).toContain("Owner-approved lessons");
+    expect(await companyLessons(c.db, c.company.id)).toEqual(["Earlier lesson."]);
+    // The moved page stays editable and deletable at its new address.
+    const edit = await c.req("PUT", `/api/companies/${c.company.id}/wiki/company-lessons-page`, { title: "Company lessons", body: "Owner updated notes.", folder: "" });
+    expect(edit.statusCode).toBe(200);
+    expect((await c.req("DELETE", `/api/companies/${c.company.id}/wiki/company-lessons-page`)).statusCode).toBe(204);
+  });
+
+  it("Dougal's review case: editing an ordinary company-lessons page works, moves it to a free address and keeps any existing page there", async () => {
+    const c = (ctx = await setup());
+    await c.db.insert(wikiPages).values([
+      { companyId: c.company.id, slug: COMPANY_LESSONS_SLUG, folder: "", title: "Company lessons", body: "Our own notes." },
+      { companyId: c.company.id, slug: "company-lessons-page", folder: "", title: "Already here", body: "Occupied." },
+    ]);
+    const edit = await c.req("PUT", `/api/companies/${c.company.id}/wiki/company-lessons`, { title: "Company lessons", body: "Owner edit.", folder: "" });
+    expect(edit.statusCode).toBe(200);
+    expect((edit.json() as { slug: string }).slug).toBe("company-lessons-page-2");
+    const rows = await c.db.select().from(wikiPages).where(eq(wikiPages.companyId, c.company.id));
+    expect(rows.find((r) => r.slug === "company-lessons-page-2")!.body).toBe("Owner edit.");
+    expect(rows.find((r) => r.slug === "company-lessons-page")!.body).toBe("Occupied.");
+    // The reserved address now opens the lessons screen, not the old text.
+    const screen = (await c.req("GET", `/api/companies/${c.company.id}/wiki/company-lessons`)).json() as { companyLessons: unknown[] };
+    expect(screen.companyLessons).toEqual([]);
   });
 });

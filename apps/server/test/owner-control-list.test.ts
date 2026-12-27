@@ -120,6 +120,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "components/WatchdogHealth.tsx": "Any screen",
   // The weekly email switch on Settings → Notifications (BOS-2195).
   "components/WeeklySummaryForm.tsx": "Notifications",
+  // BOS-3517: the company-wide lessons list with its Remove control; shown on Decisions and at the reserved wiki address.
+  "components/CompanyLessons.tsx": "Decisions",
   "components/TicketActivity.tsx": "Ticket",
   "components/ReviewHold.tsx": "Ticket",
   "components/TicketLinks.tsx": "Ticket",

@@ -2,7 +2,7 @@
 // or by agents through the wiki tool, and every save keeps a revision. A page written for a
 // ticket shows on that ticket as something it produced, next to repo files and links an
 // agent attaches, so "see the evidence" opens the work itself.
-import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, like, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, like, lt, ne, or, sql } from "drizzle-orm";
 import { STARTER_LESSONS, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, runs, ticketArtifacts, tickets, wikiPages, wikiRevisions } from "../db/schema.js";
@@ -498,6 +498,83 @@ export function withStarterLessons(body: string): string {
  * company_lessons is set only by an answered lesson card, like a brief's Lessons section; no wiki write may change it.
  */
 export const COMPANY_LESSONS_SLUG = "company-lessons";
+/** Boss Man's own wording for the reserved company-lessons row, so an ordinary page that happened to use the address can be told apart and moved aside (BOS-3517). */
+export const COMPANY_LESSONS_TITLE = "Company-wide lessons";
+export const COMPANY_LESSONS_BODY = "Owner-approved lessons that apply to every project in this company.";
+/** The first free address a company's own page at the reserved address is moved to (BOS-3517). */
+const COMPANY_LESSONS_PAGE_BASE = "company-lessons-page";
+
+/** One company-wide lesson and the date the owner approved it (BOS-3517). */
+export type CompanyLessonEntry = { text: string; approvedAt: string };
+
+/** Whether a row at the reserved address is Boss Man's own lessons row, not an ordinary page from before BOS-3462. */
+export function isCanonicalCompanyLessonsRow(row: { title: string; body: string; folder: string }) {
+  return row.title === COMPANY_LESSONS_TITLE && row.body === COMPANY_LESSONS_BODY && row.folder === "";
+}
+
+/**
+ * Reads the stored company-lessons list: objects with their approval date (BOS-3517), or plain strings saved by
+ * BOS-3462 before dates were kept, which take the row's last-change date. A raw JSON string from the driver is
+ * accepted too. Anything malformed reads as empty.
+ */
+export function parseCompanyLessonEntries(raw: unknown, fallbackAt: string): CompanyLessonEntry[] {
+  let value: unknown = raw;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(value)) return [];
+  const out: CompanyLessonEntry[] = [];
+  for (const item of value) {
+    if (typeof item === "string") out.push({ text: item, approvedAt: fallbackAt });
+    else if (item && typeof item === "object") {
+      const e = item as { text?: unknown; approvedAt?: unknown };
+      if (typeof e.text === "string") out.push({ text: e.text, approvedAt: typeof e.approvedAt === "string" ? e.approvedAt : fallbackAt });
+    }
+  }
+  return out;
+}
+
+async function freeCompanyLessonsPageSlug(conn: Db, companyId: string) {
+  const rows = await conn.select({ slug: wikiPages.slug }).from(wikiPages).where(eq(wikiPages.companyId, companyId));
+  const taken = new Set(rows.map((r) => r.slug));
+  let slug = COMPANY_LESSONS_PAGE_BASE;
+  for (let n = 2; taken.has(slug); n++) slug = `${COMPANY_LESSONS_PAGE_BASE}-${n}`;
+  return slug;
+}
+
+/**
+ * BOS-3517 (Dougal's review case): a company that already had an ordinary wiki page at COMPANY_LESSONS_SLUG before
+ * BOS-3462 reserved that address must not find its page locked. Move that page to a free address, keeping its title,
+ * text and versions; if a company-wide lesson was already stored on the row, copy it onto a fresh canonical lessons row.
+ * Returns the new address when a page was moved.
+ */
+export async function displaceForeignCompanyLessonsRow(conn: Db, companyId: string): Promise<{ moved: string | null }> {
+  const [row] = await conn
+    .select({
+      id: wikiPages.id,
+      folder: wikiPages.folder,
+      title: wikiPages.title,
+      body: wikiPages.body,
+      lessons: sql<string | null>`${wikiPages.companyLessons}::text`,
+      updatedAt: wikiPages.updatedAt,
+    })
+    .from(wikiPages)
+    .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
+  if (!row || isCanonicalCompanyLessonsRow(row)) return { moved: null };
+  const moved = await freeCompanyLessonsPageSlug(conn, companyId);
+  const entries = parseCompanyLessonEntries(row.lessons, row.updatedAt.toISOString());
+  await conn.update(wikiPages).set({ slug: moved, companyLessons: [] }).where(eq(wikiPages.id, row.id));
+  if (entries.length) {
+    await conn
+      .insert(wikiPages)
+      .values({ companyId, slug: COMPANY_LESSONS_SLUG, folder: "", title: COMPANY_LESSONS_TITLE, body: COMPANY_LESSONS_BODY, companyLessons: entries });
+  }
+  return { moved };
+}
 
 /** "" when these lessons are a valid list the owner may keep, else why they are refused: the shape, cap and length checks. */
 export function companyLessonsWriteProblem(after: unknown) {
@@ -612,7 +689,7 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
     db
       .select({ id: wikiPages.id, slug: wikiPages.slug, title: wikiPages.title, body: wikiPages.body })
       .from(wikiPages)
-      .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, ftsMatch(q)))
+      .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, ne(wikiPages.slug, COMPANY_LESSONS_SLUG), ftsMatch(q)))
       .orderBy(sql`ts_rank(${ftsExpr}, websearch_to_tsquery('english', ${q})) desc`)
       .limit(limit);
 
@@ -646,7 +723,7 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
           .select({ id: wikiPages.id, slug: wikiPages.slug, folder: wikiPages.folder, title: wikiPages.title, body: wikiPages.body, ticketId: wikiPages.ticketId, updatedAt: wikiPages.updatedAt, updatedBy: agents.name })
           .from(wikiPages)
           .leftJoin(agents, eq(agents.id, wikiPages.updatedByAgentId))
-          .where(and(eq(wikiPages.companyId, companyId), liveWikiPage))
+          .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, ne(wikiPages.slug, COMPANY_LESSONS_SLUG)))
           .orderBy(desc(wikiPages.updatedAt))
           .limit(2000);
         return rows.map(({ body: _body, ...r }) => r);
@@ -674,7 +751,7 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
         .select({ id: wikiPages.id, slug: wikiPages.slug, folder: wikiPages.folder, title: wikiPages.title, body: wikiPages.body, ticketId: wikiPages.ticketId, updatedAt: wikiPages.updatedAt, updatedBy: agents.name })
         .from(wikiPages)
         .leftJoin(agents, eq(agents.id, wikiPages.updatedByAgentId))
-        .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, or(ilike(wikiPages.title, pattern), ilike(wikiPages.body, pattern), ftsMatch(term), ticketPages.size ? inArray(wikiPages.id, [...ticketPages]) : undefined)))
+        .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, ne(wikiPages.slug, COMPANY_LESSONS_SLUG), or(ilike(wikiPages.title, pattern), ilike(wikiPages.body, pattern), ftsMatch(term), ticketPages.size ? inArray(wikiPages.id, [...ticketPages]) : undefined)))
         .orderBy(desc(wikiPages.updatedAt))
         .limit(2000);
       const ftsRank = new Map((await ftsPages(companyId, term, 2000)).map((p, i) => [p.id, i]));
@@ -708,6 +785,7 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
       const fused = new Map<string, SectionHit>();
       for (const [list, isFts] of [[fts, true], [similar, false]] as const)
         list.forEach((h, rank) => {
+          if (h.slug === COMPANY_LESSONS_SLUG) return;
           const key = `${h.slug}\n${h.path}`;
           const add = 1 / (60 + rank + 1);
           const have = fused.get(key);
@@ -809,6 +887,22 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
     },
 
     /**
+     * BOS-3517: the owner's screen for the company's company-wide lessons, at the reserved address. Makes the row
+     * when the company has none yet, so the screen opens with its plain empty line, and moves an ordinary page a
+     * company already had at that address aside first (Dougal's review case).
+     */
+    async companyLessonsPage(companyId: string) {
+      await serialiseWrite(async () => {
+        await displaceForeignCompanyLessonsRow(db, companyId);
+        await db
+          .insert(wikiPages)
+          .values({ companyId, slug: COMPANY_LESSONS_SLUG, folder: "", title: COMPANY_LESSONS_TITLE, body: COMPANY_LESSONS_BODY })
+          .onConflictDoNothing();
+      });
+      return this.get(companyId, COMPANY_LESSONS_SLUG);
+    },
+
+    /**
      * A page's saved versions, newest first, in pages of `limit`. The history screen and the wiki
      * tool read every version this way, so the oldest (the last good one before a wipe) is never
      * hidden behind a cap (BOS-496).
@@ -901,10 +995,17 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
      * agent who deleted it, or null for the owner.
      */
     async remove(companyId: string, slug: string, by: string | null = null) {
-      const p = await page(companyId, slug);
+      let target = slug;
+      // BOS-3517: an ordinary page a company already had at the reserved address is moved aside and deleted there;
+      // Boss Man's own lessons row still can't be deleted.
+      if (normalSlug(slug.trim()) === COMPANY_LESSONS_SLUG) {
+        const displaced = await displaceForeignCompanyLessonsRow(db, companyId);
+        if (displaced.moved) target = displaced.moved;
+      }
+      const p = await page(companyId, target);
       // BOS-3462: the company-wide lessons row is not a page. Deleting it would drop every company-wide lesson
       // for the whole company (and purge them after the bin), so it can't be deleted at all.
-      if (p.slug === COMPANY_LESSONS_SLUG) throw new WikiError(409, `"${COMPANY_LESSONS_SLUG}" holds the company's company-wide lessons, so it can't be deleted. The owner sets them by answering a lesson card.`);
+      if (p.slug === COMPANY_LESSONS_SLUG) throw new WikiError(409, `"${COMPANY_LESSONS_SLUG}" holds the company's company-wide lessons, so it can't be deleted. The owner removes individual lessons on the Decisions page, under Company-wide lessons.`);
       await db.update(wikiPages).set({ deletedAt: new Date(), deletedByAgentId: by }).where(eq(wikiPages.id, p.id));
       await record(db, { companyId, agentId: by, kind: "wiki", summary: `Deleted wiki page "${p.title}" (${p.slug}); it can be restored for ${BIN_DAYS} days` });
     },
@@ -1099,6 +1200,12 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
       if (refusal) throw new WikiError(403, refusal);
     }
     const bySlug = async (slug: string) => (await conn.select().from(wikiPages).where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, slug))))[0];
+    // BOS-3517 (Dougal's review case): a company's ordinary page left at the reserved address before BOS-3462 is
+    // moved to a free address, and this edit lands on the moved page instead of refusing it.
+    if (input.slug?.trim() && normalSlug(input.slug) === COMPANY_LESSONS_SLUG) {
+      const displaced = await displaceForeignCompanyLessonsRow(conn, companyId);
+      if (displaced.moved) input = { ...input, slug: displaced.moved };
+    }
     let existing = input.slug?.trim() ? await findPage(conn, companyId, input.slug) : undefined;
     // A deleted page still holds its address for BIN_DAYS days; writing to it says so instead of reviving or duplicating it (BOS-2197).
     if (existing?.deletedAt) throw binRefusal({ slug: existing.slug, deletedAt: existing.deletedAt });
@@ -1128,7 +1235,7 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
     // dropping every company-wide lesson at once (BOS-3462 security round 1). Lessons are set only by answering
     // a lesson card; BOS-3517 adds the owner's screen to see and remove them.
     if (slug === COMPANY_LESSONS_SLUG || existing?.slug === COMPANY_LESSONS_SLUG) {
-      throw new WikiError(409, `"${COMPANY_LESSONS_SLUG}" is where the company's company-wide lessons are kept, so it isn't a wiki page you can edit. Lessons are set by answering a lesson card.`);
+      throw new WikiError(409, `"${COMPANY_LESSONS_SLUG}" is where the company's company-wide lessons are kept, so it isn't a wiki page you can edit. Lessons are set by answering a lesson card. Remove one on the Decisions page under Company-wide lessons.`);
     }
     const changed = !existing || existing.title !== title || existing.body !== input.body;
     // (R-review-lessons) A project brief's Lessons section holds owner-approved lessons; it can

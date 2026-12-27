@@ -116,7 +116,7 @@ import { branchOverlapView } from "./services/branch-overlaps.js";
 import { chooseFence, chooseGuard, closeFenceCard, closeFenceUnavailableCard, featureStates } from "./services/fence-default.js";
 import { workService, WorkError } from "./services/work.js";
 import { workingHoursNotes } from "./services/working-hours-note.js";
-import { refreshBriefs } from "./services/project-brief.js";
+import { companyLessonEntries, refreshBriefs, removeCompanyLesson } from "./services/project-brief.js";
 import { planningService } from "./services/planning.js";
 import { planShown, setPlanWakeHook } from "./services/plan-refs.js";
 import { chaptersService } from "./services/chapters.js";
@@ -3360,7 +3360,14 @@ export async function buildApp(opts: AppOptions) {
       return { markdown: await buildBrief(db, { companyId: id, agentId: null, role: "ceo", since: null, now: opts.now?.() ?? new Date(), plain: true }) };
     });
     // The company wiki, semantic search settings and what each ticket produced (R69): routes/wiki.ts.
-    wikiRoutes(owner, { wiki, semantic, ownerAnswersNow: () => ownerAnswerEmbeds.run(), ticketMeaningNow: () => ticketMeaningEmbeds.run() });
+    wikiRoutes(owner, {
+      wiki,
+      semantic,
+      companyLessons: (companyId) => companyLessonEntries(db, companyId),
+      removeCompanyLesson: (companyId, text) => removeCompanyLesson(db, companyId, text),
+      ownerAnswersNow: () => ownerAnswerEmbeds.run(),
+      ticketMeaningNow: () => ticketMeaningEmbeds.run(),
+    });
     // The model second opinion on permission cards (BOS-338). The key is picked from Secrets, never sent back.
     owner.get("/api/companies/:id/second-opinion", async (req) => secondOpinion.settings(IdParam.parse(req.params).id));
     owner.put("/api/companies/:id/second-opinion", async (req, reply) => {

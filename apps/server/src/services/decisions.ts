@@ -1782,11 +1782,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   /** Tells the owner what happened to a lesson and why, in the activity feed (BOS-105). */
   async function lessonOutcome(d: typeof decisions.$inferSelect, projectName: string, what: string, note?: string, company?: boolean, added = false) {
     const reason = note?.trim().replace(/\s+/g, " ").slice(0, 300);
-    // A company-wide lesson isn't in any project brief's Lessons section, and there's no screen to edit it yet:
-    // say only what is true (BOS-3462 review round 1). Only say a lesson now applies when it was actually added.
+    // A company-wide lesson isn't in any project brief's Lessons section: it is removed on the Decisions page's
+    // Company-wide lessons list (BOS-3517). Only say a lesson now applies when it was actually added.
     const undo = added
       ? company
-        ? "It applies to every project from now on; there is no screen to remove it yet."
+        ? "It applies to every project from now on. You can remove it on the Decisions page, under Company-wide lessons."
         : "You can edit the brief's Lessons section to undo this."
       : company
         ? "The company's company-wide lessons were not changed."

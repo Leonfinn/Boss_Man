@@ -90,6 +90,8 @@ export const OWNER_CONTROLS = {
     "Show older",
     // (BOS-3513) An answer the owner gave by mistake is taken back within 30 minutes from the Answered list.
     "Take back this answer", "Taking it back",
+    // (BOS-3517) Removing one company-wide lesson from the Company-wide lessons list.
+    "Remove",
     // Under each command in a step (the label is set in code, so the test can't read it).
     "Copy",
   ],
@@ -189,6 +191,8 @@ export const OWNER_CONTROLS = {
     "Turn it on",
     // A page's "Copy link", "Copied" for a moment after a copy (BOS-2259).
     "Copy link", "Copied",
+    // (BOS-3517) Removing one company-wide lesson from the reserved company-lessons screen.
+    "Remove",
   ],
   Features: [
     "Remove", "Add", "Add feature", "Criteria and areas", "Create task", "Save", "Cancel", "Edit title and description",

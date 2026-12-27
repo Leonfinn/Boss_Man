@@ -16,6 +16,7 @@ import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
 import { DeletedNotice, DeletedPages } from "../components/DeletedPages";
 import { WikiCompare } from "../components/WikiCompare";
+import { CompanyLessons } from "../components/CompanyLessons";
 import { download } from "../csv";
 import { COPIED_MS, CopyLinkButton } from "../components/CopyLinkButton";
 import { copyText } from "../clipboard";
@@ -27,7 +28,7 @@ type Revision = { id: string; createdAt: string; agent: string | null; runId: st
 // revisionCount is every version, which can be more than the first page the page carries (BOS-496).
 /** BOS-3684: a ticket named in the page header, from the saved versions. */
 type TicketRef = { id: string; ref: string | null; title: string };
-type PageDetail = { id: string; slug: string; folder: string; title: string; body: string; updatedAt: string; updatedBy: string | null; createdAt?: string; createdBy?: string | null; createdByTicket?: TicketRef | null; createdIn?: { kind: "chat" | "outside_ticket" | "owner"; by: string | null } | null; updatedByTickets?: TicketRef[]; updatedByMore?: number; editors?: number; revisions: Revision[]; revisionCount?: number; tickets: Array<{ id: string; title: string }>; links?: string[]; missingLinks?: string[]; linkedFrom?: string[] };
+type PageDetail = { id: string; slug: string; folder: string; title: string; body: string; updatedAt: string; updatedBy: string | null; createdAt?: string; createdBy?: string | null; createdByTicket?: TicketRef | null; createdIn?: { kind: "chat" | "outside_ticket" | "owner"; by: string | null } | null; updatedByTickets?: TicketRef[]; updatedByMore?: number; editors?: number; revisions: Revision[]; revisionCount?: number; tickets: Array<{ id: string; title: string }>; links?: string[]; missingLinks?: string[]; linkedFrom?: string[]; /** BOS-3517: present on the reserved company-lessons screen. */ companyLessons?: Array<{ text: string; approvedAt: string }> };
 
 /** Under the page body: the pages it links to, its [[slug]]s to no page, and the pages that link to it (BOS-2366). */
 /** "12 versions, 4 people"; just the count when the server did not say how many people edited. */
@@ -356,6 +357,7 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
 
   if (page.error) return page.error.status === 404 ? <NotFound companyId={companyId} slug={slug} /> : away(page.error) ? null : <LoadError what="the page" message={page.error.message} onRetry={page.reload} />;
   if (!p) return <Loader label="Loading the page" />;
+  if (p.companyLessons) return <CompanyLessons companyId={companyId} />;
   if ("deleted" in p) return <DeletedNotice companyId={companyId} slug={slug} stub={p as never} onRestored={() => (onChanged(), page.reload())} />;
   if (editing) return <Editor draftKey={`wiki/${companyId}/${slug}`} initial={{ title: p.title, body: p.body, folder: p.folder }} folders={folders} onSave={save} onCancel={() => setEditing(false)} saveLabel="Save page" />;
   return (
