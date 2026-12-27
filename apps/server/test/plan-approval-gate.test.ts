@@ -330,7 +330,7 @@ describe("plan-first hand-in refusal (BOS-4900)", () => {
     // 2. overlap-hold settleHeldBeforeReview: legacy blocked unapproved plan-first ticket tells once and does not repeat.
     const blocker = await c.ticket({ state: "review" });
     const held = await c.ticket({ planFirst: true, state: "blocked" });
-    await c.db.insert(ticketDependencies).values({ companyId: c.company.id, blockedTicketId: held.id, blockerTicketId: blocker.id, until: "merged" });
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: held.id, blockerTicketId: blocker.id, until: "merged" });
     await c.db.insert(activity).values({ companyId: c.company.id, ticketId: held.id, kind: OVERLAP_HOLD_KIND, summary: "Held behind blocker", detail: { blockerIds: [blocker.id], files: ["src/a.ts"] } });
     const overlapWake = vi.fn(async () => ({ id: randomUUID(), outcome: "queued" }));
     expect(await settleHeldBeforeReview(c.db, async () => false, () => new Date(), { wake: overlapWake })).toEqual({ moved: 0, released: 0 });
