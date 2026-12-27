@@ -27,7 +27,7 @@ import { raiseDueGoalChecks } from "./goal-check.js";
 import { raiseHeldPortalCards } from "./feature-portal.js";
 import { record } from "./activity.js";
 import { planLiveNote, notifyCeoPlansCardClosed } from "./plan-refs.js";
-import { agentWipHold, awaitingPlanApprovalSql, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, nothingToDoFor, readWipLimits, ticketIsBlocked, wasStarted, WIP_REFUSED_REASON } from "./agent-wip.js";
+import { agentWipHold, anyCandidateStartOpen, awaitingPlanApprovalSql, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, nothingToDoFor, readWipLimits, ticketIsBlocked, wasStarted, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { startIdleMergeFixes } from "./merge-check-fix.js";
 import { blockedHolds, notOwnCheck, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
 import { checkPriority } from "./check-gate.js";
@@ -56,7 +56,7 @@ import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_ENGAGEMENTS_REASON, IDLE_SLOT_R
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { PLAN_GRACE_MS, planHoldsAlerts } from "./ceo-plan.js";
 import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
-import { checkPassedSince, lastAttemptCancelled } from "./merge-line.js";
+import { checkPassedSince, lastAttemptCancelled, lineEvent } from "./merge-line.js";
 import { STALE_BLOCKER_CLEANUP_NOTE } from "./queue-cleanup.js";
 import { BANNER_FAULT_KINDS } from "./line-faults.js";
 import { waitingForSeat } from "./merge-train.js";
@@ -112,7 +112,7 @@ export type SweepLimits = {
   planGraceMs: number;
   /** One "agents are idle, hand out work" wake to the CEO per company per this long (BOS-615). */
   idleAskEveryMs: number;
-  /** BOS-4206: re-ask the CEO about idle agents this long after the last prompt even when the idle, held and unassigned lists have not changed (the safety net). */
+  /** BOS-4206: re-ask the CEO about idle agents this long after the last prompt even when nothing has changed since it (the safety net). */
   idleAskFloorMs: number;
   /** BOS-4301: an open engagement with no message, state change, delivery or sign-off for this long is idle. */
   engagementIdleAfterMs: number;
@@ -196,7 +196,7 @@ const HELD_START_REASON = "assigned";
 const HELD_LISTED_AFTER_MS = 30 * 60_000;
 /** The settings row, per company, holding when "slots free, agents idle, nothing can start" began (BOS-1662). */
 const NOTHING_STARTABLE_KEY = "nothing_startable_since:";
-/** BOS-4206: the last idle-agents prompt's list fingerprint and when it was sent, per company. */
+/** BOS-4206 / BOS-4594: the last idle-agents prompt's work-list fingerprint, when it was sent, whether starts could open and the idle set it named, per company. */
 const IDLE_ASK_KEY = "idle_agents_last:";
 /** BOS-4301: when the idle-engagement check last ran, so it runs at most once a day. */
 const IDLE_ENGAGEMENTS_SINCE_KEY = "idle_engagements_since";
@@ -252,13 +252,13 @@ const CHECK_SCRIPT_SQL = "scripts/check-(quick|all)\\.sh";
 const endedByItself = (outcome: string | null) => !!outcome && endedNormally(outcome) && outcome !== "cancelled" && !outcome.startsWith("stopped") && !outcome.startsWith("error");
 const ago = (ms: number) => ageWords(ms);
 /**
- * BOS-4206: what the CEO's idle-agents prompt is about: the idle agent ids, the unassigned ticket ids, the WIP-held
- * ticket ids and the parked ticket ids. While this is unchanged the same prompt is not sent again (bar the floor),
- * so a pass where only the free-slot count moves (the CEO's own run taking one) does not repeat it.
+ * BOS-4206 / BOS-4594: what the CEO's idle-agents prompt is about: the unassigned ticket ids, the WIP-held ticket ids
+ * and the parked ticket ids. While this is unchanged and nothing could start, the same prompt is not sent again
+ * (bar the floor), so a pass where only the idle set or the free-slot count moves does not repeat it.
  */
-function idleAskFingerprint(lists: { idle: string[]; unassigned: string[]; held: string[]; parked: string[] }): string {
+function idleAskFingerprint(lists: { unassigned: string[]; held: string[]; parked: string[] }): string {
   const sorted = (xs: string[]) => [...xs].sort();
-  return JSON.stringify({ idle: sorted(lists.idle), unassigned: sorted(lists.unassigned), held: sorted(lists.held), parked: sorted(lists.parked) });
+  return JSON.stringify({ unassigned: sorted(lists.unassigned), held: sorted(lists.held), parked: sorted(lists.parked) });
 }
 const later = (a: Date | null | undefined, b: Date | null | undefined) => (!a ? (b ?? null) : !b || a > b ? a : b);
 
@@ -1357,6 +1357,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         const since = heldSince ?? t;
         capClock.set(ticket.id, since);
         heldByCap.set(ticket.id, since);
+        // BOS-4217: record the wait on the merge line with its reason, so the reading can tell the restart cap from a full
+        // merge queue. Starting again writes a newer passive "attempt" row (so it is no longer read as waiting), and the hold
+        // ends at the next state change: a new seat hold, a check queued, or the ticket leaving or merging.
+        await lineEvent(db, { id: ticket.id, companyId: ticket.companyId }, { event: "hold_started", hold: "train", why: "interrupted", note: "waiting to restart after the server restart, a few restarts at a time" });
         continue;
       }
       // BOS-4010: held for the limit (an hour). The card is raised before the start, so a start that fails below still reports
@@ -2195,8 +2199,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    * no ready or in-progress ticket, no review they owe; the stalled-review sweep handles reviewers). The
    * server doesn't pick unassigned work itself, as the fit (role, plan first, risk) is the CEO's call, so the
    * CEO gets one batched wake listing the idle agents and the top unassigned tickets. It is sent again only when
-   * the fingerprint of the idle, held and unassigned lists changes, or after `idleAskFloorMs` as a safety net, so
-   * an agent the CEO leaves idle on purpose, or a pass where only the free-slot count moved, doesn't start a CEO run.
+   * the fingerprint of the held, parked and unassigned lists changes, when starts open again, when an idle agent
+   * could really take a waiting ticket, or after `idleAskFloorMs` as a safety net (BOS-4206, BOS-4594). While no
+   * new start can open, a change in the idle set or the free-slot count alone does not start a CEO run.
    */
   async function askCeoForWork(t: Date, busy: Set<string | null>, roomIn: (companyId: string) => Promise<number>) {
     const mine = alias(tickets, "mine");
@@ -2317,9 +2322,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       );
       const top: string[] = [];
       const unassignedIds: string[] = [];
+      const unassignedTickets: Array<typeof tickets.$inferSelect> = [];
       for (const { ticket, prefix } of open) {
         if (await isBlocked(ticket.id)) continue;
         unassignedIds.push(ticket.id);
+        unassignedTickets.push(ticket);
         if (top.length >= IDLE_ASK_TICKETS) continue;
         const marks = [ticket.systemState, ticket.urgent ? "urgent" : null, ticket.noCode ? "no code, needs no check slot" : null, ticket.planFirst ? "plan first" : null, ticket.risk ? `${ticket.risk} risk` : null].filter(Boolean).join(", ");
         top.push(`- ${ticketRef(prefix, ticket.number) ?? ticket.id} "${ticket.title}" (${marks})`);
@@ -2352,22 +2359,34 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         ...(top.length ? [`Unassigned tickets, most important first${lineLong ? ` (no-code first: ${waiting} tickets wait to merge)` : ""}:`, ...top, ``] : []),
         ...(heldLines.length ? [`Assigned, but held by a WIP limit for over 30 minutes (each line names the limit; Boss Man doesn't move these; move one to an idle agent with assign_ticket if it fits: check its plan, branch and risk first):`, ...heldLines, ``] : []),
         ...(parkedLines.length ? [`Parked in Backlog and assigned to these idle agents, longest parked first (Boss Man moves nothing: check whether what each waited for has happened; if so, move it to ready for its agent):`, ...parkedLines, ``] : []),
-        `Give an idle agent its next ticket with assign_ticket and move it to ready; Boss Man then starts it in a free slot. Match the role, keep plan-first and risky work for agents who can carry it, and leave an agent idle if nothing fits. You are asked again only when these lists change, or after a couple of hours if they stay the same.`,
+        `Give an idle agent its next ticket with assign_ticket and move it to ready; Boss Man then starts it in a free slot. Match the role, keep plan-first and risky work for agents who can carry it, and leave an agent idle if nothing fits. You are asked again when these lists change, when new starts open, or after a couple of hours if they stay the same.`,
       ].join("\n");
-      // BOS-4206: ask again only when the idle, held or unassigned lists change, or after the floor. The slot count is
-      // deliberately not part of this: the CEO's own run takes a slot, and that used to end the stretch and repeat the
-      // same prompt every few minutes.
-      const fingerprint = idleAskFingerprint({ idle: people.map((p) => p.id), unassigned: unassignedIds, held: heldRows.map((r) => r.ticket.id), parked: parkedIds });
+      // BOS-4206 / BOS-4594: ask again when the work lists change, when starts open again, when an idle agent could
+      // really take a waiting ticket, or after the floor. While no start can open, the idle set and slot count are
+      // deliberately left out: they change every time any agent's run starts or ends, which repeated the same prompt
+      // every minute or two on a busy day while a start hold blocked all new work.
+      const startsOpen = await anyCandidateStartOpen(db, companyId, unassignedTickets, t);
+      const idleIds = people.map((p) => p.id).sort();
+      const fingerprint = idleAskFingerprint({ unassigned: unassignedIds, held: heldRows.map((r) => r.ticket.id), parked: parkedIds });
       const [last] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, `${IDLE_ASK_KEY}${companyId}`));
-      const lastAsk = last?.value as { fingerprint?: string; at?: string } | undefined;
+      const lastAsk = last?.value as { fingerprint?: string; at?: string; open?: boolean; idle?: string[] } | undefined;
       const lastAt = Date.parse(lastAsk?.at ?? "");
       const floorPassed = Number.isFinite(lastAt) && t.getTime() - lastAt >= limits.idleAskFloorMs;
-      if (lastAsk?.fingerprint === fingerprint && !floorPassed) {
+      const workChanged = lastAsk?.fingerprint !== fingerprint;
+      const idleChanged = JSON.stringify([...(lastAsk?.idle ?? [])].sort()) !== JSON.stringify(idleIds);
+      const reopened = startsOpen && (!lastAsk?.open || idleChanged);
+      if (lastAsk && !workChanged && !reopened && !floorPassed) {
+        // Remember that starts were closed (keeping the last prompt's time), so opening them again is a fresh prompt
+        // even when the idle set has not changed since that prompt.
+        if (!startsOpen && lastAsk.open) {
+          await db.update(settings).set({ value: { fingerprint, at: lastAsk.at ?? t.toISOString(), open: false, idle: [] } }).where(eq(settings.key, `${IDLE_ASK_KEY}${companyId}`));
+        }
         stuckOrUnjudged.add(companyId);
         continue;
       }
+      const stored = { fingerprint, at: t.toISOString(), open: startsOpen, idle: startsOpen ? idleIds : [] };
       await opts.wake({ agentId: ceo.id, reason: IDLE_AGENTS_REASON, priority: 1, note: `${free} run slot${free === 1 ? " is" : "s are"} free and ${people.length === 1 ? "an agent has" : `${people.length} agents have`} nothing to work on, and nothing assigned can start.\n${body}` });
-      await db.insert(settings).values({ key: `${IDLE_ASK_KEY}${companyId}`, value: { fingerprint, at: t.toISOString() } }).onConflictDoUpdate({ target: settings.key, set: { value: { fingerprint, at: t.toISOString() } } });
+      await db.insert(settings).values({ key: `${IDLE_ASK_KEY}${companyId}`, value: stored }).onConflictDoUpdate({ target: settings.key, set: { value: stored } });
       asked++;
     }
     // The condition ended (or never held) everywhere else: its clock starts afresh next time.

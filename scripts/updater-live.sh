@@ -323,10 +323,13 @@ else
 fi
 
 # Criterion 17 bonus: check new self-updated updater container matches compose's updater security & mount spec.
-u2_parity_err="$(jq -rn --argjson spec "$SPEC_JSON" --argjson u "$u2_inspect" '
+u2_parity_err="$(jq -rn --argjson spec "$SPEC_JSON" --argjson u "$u2_inspect" --argjson cfg "$COMPOSE_JSON" '
   $u[0] as $u0 | $spec.updater as $s |
   [
     (if $u0.HostConfig.ReadonlyRootfs == true and ($u0.HostConfig.CapDrop // []) == ["ALL"] and (($u0.HostConfig.CapAdd // []) | sort) == ["SETGID","SETUID"] and $u0.HostConfig.Privileged == false and ($u0.HostConfig.SecurityOpt // []) == ["no-new-privileges:true"] then empty else "updater security HostConfig differs" end),
+    # BOS-4805: the same one temporary folder with the same size limit as compose gives the first updater ("/tmp:size=16m,mode=1777").
+    (([$cfg.services.updater.tmpfs[]? | capture("^(?<k>[^:]+):(?<v>.*)$") | {key: .k, value: .v}] | from_entries) as $wt |
+      if ($wt | length) == 1 and ($u0.HostConfig.Tmpfs // {}) == $wt then empty else "updater temporary folder differs: have=\($u0.HostConfig.Tmpfs // {}) want=\($wt)" end),
     (if $u0.HostConfig.Memory == $s.HostConfig.Memory and $u0.HostConfig.PidsLimit == $s.HostConfig.PidsLimit and $u0.HostConfig.Binds == $s.HostConfig.Binds then empty else "updater memory/pids/binds differ" end),
     (
       ([$s.HostConfig.Mounts[] | {Type, Source, Target, ReadOnly}] | sort_by(.Target)) as $wm |

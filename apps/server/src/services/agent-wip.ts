@@ -3,7 +3,7 @@
 // tickets whose state is in_progress (a ticket that only waits on a queued check still counts;
 // review, blocked and done don't). moveTicket asks `agentWipHold` on every move into in_progress.
 import { and, asc, eq, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
-import { figureText, ticketRef } from "@boss-man/shared";
+import { figureText, parkedOnPurpose, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { openBlockers } from "./ticket-links.js";
 import { ticketBlockerOpenSql } from "./blocker-sql.js";
@@ -286,6 +286,39 @@ export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect
   if (!parts.length) return null;
   const when = ownerOver && parts.length === 1 ? "when fewer need you" : "when the line is shorter";
   return { scope: "queue", limit, reason: `Held: ${parts.join("; ")}. It starts by itself ${when}.` };
+}
+
+/**
+ * BOS-4594: whether at least one of these unassigned candidates could start now if handed to an ordinary worker: not
+ * parked on purpose, and held by neither the company WIP limit nor a queue start limit (BOS-1489). Reads the start-hold
+ * counts once for all candidates. Used by the idle-agents prompt to tell "no unassigned work that could start" from
+ * "an idle agent could really take a waiting ticket".
+ */
+export async function anyCandidateStartOpen(db: Db, companyId: string, candidates: Array<typeof tickets.$inferSelect>, at: Date): Promise<boolean> {
+  if (!candidates.length) return false;
+  const [c] = await db.select({ merges: companies.holdStartsMergesWaiting, checks: companies.holdStartsQuickChecksQueued, owner: companies.holdStartsOwnerWaiting }).from(companies).where(eq(companies.id, companyId));
+  let mergesHeld = false;
+  let checksHeld = false;
+  let ownerHeld = false;
+  if (c && startHoldCounts && (c.merges != null || c.checks != null || c.owner != null)) {
+    const counts = await startHoldCounts(companyId, { owner: c.owner != null });
+    mergesHeld = c.merges != null && counts.merges >= c.merges;
+    checksHeld = c.checks != null && counts.quickChecks >= c.checks;
+    ownerHeld = c.owner != null && counts.ownerWaiting != null && counts.ownerWaiting >= c.owner;
+  }
+  const limits = await readWipLimits(db);
+  const companyFull = limits.company != null && (await countInProgress(db, eq(tickets.companyId, companyId), undefined, "company")) >= limits.company;
+  for (const t of candidates) {
+    if (parkedOnPurpose(t, at)) continue;
+    const jumps = jumpsLimits(t);
+    if (companyFull && !jumps) continue;
+    if (companyFull && jumps) return true;
+    // Same exemptions as queueStartHold: urgent, a merge-check fix, or a live fix passes the queue limits.
+    if (jumps || !!t.fixesLive?.trim()) return true;
+    const held = (!t.noCode && (mergesHeld || checksHeld)) || ownerHeld;
+    if (!held) return true;
+  }
+  return false;
 }
 
 /**

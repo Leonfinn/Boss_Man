@@ -37,6 +37,8 @@ cmd_prepare() {
   [ -s "$NOTES" ] || fail "Release notes are empty" "scripts/release-notes.sh wrote no notes for $VERSION."
   local assets=(release.json release.json.sigstore.json) f
   if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json docker-compose.ntfy.images.yml docker-compose.ntfy.images.yml.sigstore.json docker-compose.cloudflared.images.yml docker-compose.cloudflared.images.yml.sigstore.json penpot.yml penpot.yml.sigstore.json); fi
+  # BOS-4545: the TrueNAS Apps file and its signature, when this release made one.
+  if [ -f docker-compose.truenas.yml ]; then assets+=(docker-compose.truenas.yml docker-compose.truenas.yml.sigstore.json); fi
   # BOS-4145: from 0.1.0-beta.5 on (and any non-manual run), an installable release must attach install-images.sh and its
   # signature; manual runs for 0.1.0-beta.4 and older keep the old path (attach only when present).
   if [ -f images.env ] && ! "$HERE/release-install-script.sh" is-legacy-manual "${GITHUB_EVENT_NAME:-unknown}" "$VERSION"; then

@@ -1839,8 +1839,15 @@
     {
       "idx": 281,
       "version": "7",
-      "when": 1798308912945,
-      "tag": "0281_chatgpt_signin",
+      "when": 1798224488822,
+      "tag": "0281_company_lessons",
+      "breakpoints": true
+    },
+    {
+      "idx": 282,
+      "version": "7",
+      "when": 1798367461485,
+      "tag": "0282_chatgpt_signin",
       "breakpoints": true
     }
   ]

@@ -52,12 +52,12 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 const one: ReleaseWindow = {
   projectId: "p1",
   project: "Development",
-  label: "release window (closes when the next Release run ends, or at 3 Dec 22:00 UTC)",
-  closes: "closes when the next Release run ends, or at 3 Dec 22:00 UTC",
-  why: "The docs check up to 0123456789ab reached main at 2 Dec 10:00 UTC. A Release can only use it while main's workflow files and the docs-check line in CHANGELOG.md stay as they are, so approved changes to .github/workflows/ and that line wait until the next Release run ends.",
+  label: "release window (closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC)",
+  closes: "closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC",
+  why: "The docs check up to 0123456789ab reached main at 2 Dec 10:00 UTC. A Release can only use it while main's workflow files and the docs-check line in CHANGELOG.md stay as they are, so approved changes to .github/workflows/ and that line wait until a Release run releases or is refused.",
   closesBy: "2026-12-03T22:00:00.000Z",
 };
-const two: ReleaseWindow = { ...one, projectId: "p2", project: "Website", closes: "closes when the Release run going now ends" };
+const two: ReleaseWindow = { ...one, projectId: "p2", project: "Website", closes: "closes when the Release run going now releases or is refused, or at 3 Dec 22:00 UTC" };
 
 const page = (windows: ReleaseWindow[]) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseWindowLines windows={windows} />)}<p id="after">next</p></main></body></html>`;
 
@@ -92,7 +92,7 @@ describe.skipIf(!browser)("merge queue release window line in a real browser (BO
         const [line, ...rest] = await p.evaluate(read);
         expect(rest).toHaveLength(0);
         expect(line!.text).toMatch(/^Release window open: changes to workflow files or the docs-check line wait\. The docs check up to 0123456789ab reached main/);
-        expect(line!.text).toContain("It closes when the next Release run ends, or at 3 Dec 22:00 UTC.");
+        expect(line!.text).toContain("It closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC.");
         expect(line!.role).toBe("status");
         expect(line!.inside).toBe(true);
         expect(line!.overflow).toBeLessThanOrEqual(1);
@@ -105,7 +105,7 @@ describe.skipIf(!browser)("merge queue release window line in a real browser (BO
         await p.setContent(page([one, two]), { waitUntil: "load" });
         const both = await p.evaluate(read);
         expect(both.map((l) => l.text.split(":")[0])).toEqual(["Release window open in Development", "Release window open in Website"]);
-        expect(both[1]!.text).toContain("It closes when the Release run going now ends.");
+        expect(both[1]!.text).toContain("It closes when the Release run going now releases or is refused, or at 3 Dec 22:00 UTC.");
         for (const l of both) {
           expect(l.inside).toBe(true);
           expect(l.overflow).toBeLessThanOrEqual(1);

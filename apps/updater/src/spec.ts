@@ -17,6 +17,13 @@ export const LAYOUT = 1;
  */
 export const LOG_CONFIG = { Type: "json-file", Config: { "max-size": "10m", "max-file": "3" } };
 
+/**
+ * BOS-4805: the updater's one temporary folder: in memory, 16 MB at most, gone with the container. The signature library writes each
+ * file it downloads there (one at a time) before it checks it, and without it no release can be verified on the read-only disk. The
+ * same line is in docker-compose.images.yml; `assertSafeServerCreate` refuses any other.
+ */
+export const UPDATER_TMPFS = { "/tmp": "size=16m,mode=1777" } as const;
+
 export type Colour = "blue" | "green";
 export const otherColour = (c: Colour): Colour => (c === "blue" ? "green" : "blue");
 
@@ -138,6 +145,7 @@ export function updaterSpec(cfg: SwapReady, image: string, version: string, dige
       Mounts: cfg.swap.selfMounts.map((m) => ({ Type: "volume", Source: m.source, Target: m.target, ReadOnly: m.readOnly })),
       NetworkMode: cfg.swap.selfNetwork,
       ReadonlyRootfs: true,
+      Tmpfs: { ...UPDATER_TMPFS },
       CapDrop: ["ALL"],
       CapAdd: ["SETUID", "SETGID"],
       SecurityOpt: ["no-new-privileges:true"],

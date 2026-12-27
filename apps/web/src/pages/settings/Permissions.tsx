@@ -251,7 +251,7 @@ export function SecondOpinionSetting({ company }: { company: Company }) {
         <div className="field">
           <label htmlFor="second-url">Provider address</label>
           <input id="second-url" value={v.baseUrl} placeholder="https://openrouter.ai/api/v1" onChange={(e) => setV({ ...v, baseUrl: e.target.value })} />
-          <small className="muted">Any OpenAI-compatible service (it must accept /chat/completions): OpenRouter, Synthetic, or your own server such as Ollama.</small>
+          <small className="muted">Any OpenAI-compatible service (it must accept /chat/completions): OpenRouter, Synthetic, or your own server such as Ollama. For Ollama on your own machine, enter that computer's address on your network (not localhost), and make Ollama listen on all network interfaces (its OLLAMA_HOST=0.0.0.0:11434 setting). Boss Man's server makes this call, so no Network guard step is needed.</small>
         </div>
         <div className="field">
           <label htmlFor="second-model">Model</label>
