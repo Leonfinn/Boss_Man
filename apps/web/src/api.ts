@@ -418,6 +418,8 @@ export type FundingSource = {
   quotaOverage?: "pause" | "urgent" | "all";
   quotaDisabledWindows?: string[];
   secretId?: string | null;
+  /** BOS-4861: the login env names this account really gives the company (its secret's grants, or the company's grants for a keyless account). */
+  loginEnvs?: string[];
   fallbackRank?: number | null;
   /** A Google subscription only (BOS-3379): what Google's agy on the runner last said, and when. */
   signinState?: "signed_in" | "signed_out" | "unknown" | null;

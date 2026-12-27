@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectAvailable, connectValueProblem, connectSetsUpElsewhere, connectSaves, fitsFundingSources, harnessForProvider, harnessProviderProblem, harnessProviders, harnessReadsAccount, modelForProvider, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
+import { CONNECT_OPTIONS, FUNDING_PROVIDERS, accountLoginEnvs, connectAvailable, connectValueProblem, connectSetsUpElsewhere, connectSaves, fitsFundingSources, harnessForProvider, harnessProviderProblem, harnessProviders, harnessReadsAccount, harnessReadsLogin, modelForProvider, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
 
 describe("the connect step's list of ways to pay (BOS-2815)", () => {
   it("covers every provider an agent can run on, with a plan and a key by each other where both exist", () => {
@@ -108,6 +108,46 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
     const planSource = [{ id: "p1", name: "Claude Max", kind: "subscription", provider: "anthropic" }];
     expect(fitsFundingSources("opencode", "", planSource)).toEqual([]);
     expect(fitsFundingSources("claude", "", planSource).map((s) => s.id)).toEqual(["p1"]);
+  });
+
+  it("BOS-4861: chooses the program from the login the account really has, so an OpenRouter gateway login keeps Claude Code", () => {
+    const gateway = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"];
+    expect(harnessReadsLogin("claude", gateway)).toBe(true);
+    expect(harnessReadsLogin("opencode", gateway)).toBe(false);
+    expect(harnessReadsAccount("openrouter", "api_payg", "claude", gateway)).toBe(true);
+    expect(harnessReadsAccount("openrouter", "api_payg", "opencode", gateway)).toBe(false);
+    expect(harnessForProvider("openrouter", "claude", "api_payg", gateway)).toBe("claude");
+    // An OpenRouter API key is read only by OpenCode, so it still moves a Claude Code CEO to OpenCode.
+    const apiKey = ["OPENROUTER_API_KEY"];
+    expect(harnessReadsAccount("openrouter", "api_payg", "claude", apiKey)).toBe(false);
+    expect(harnessReadsAccount("openrouter", "api_payg", "opencode", apiKey)).toBe(true);
+    expect(harnessForProvider("openrouter", "claude", "api_payg", apiKey)).toBe("opencode");
+    // No known login, or one no program reads: fall back to the provider and kind rule (BOS-4794).
+    expect(harnessForProvider("openrouter", "claude", "api_payg")).toBe("opencode");
+    expect(harnessForProvider("openrouter", "claude", "api_payg", [])).toBe("opencode");
+    expect(harnessForProvider("openrouter", "claude", "api_payg", ["GIT_TOKEN"])).toBe("opencode");
+    // A plan's sign-in stays with its own program, and Google's with Antigravity, whatever else is granted.
+    expect(harnessReadsAccount("anthropic", "subscription", "opencode", ["ANTHROPIC_API_KEY"])).toBe(false);
+    expect(harnessReadsAccount("anthropic", "subscription", "claude", ["CLAUDE_CODE_OAUTH_TOKEN"])).toBe(true);
+    expect(harnessReadsAccount("google", "subscription", "claude", ["OPENCODE_CONFIG_CONTENT"])).toBe(false);
+    expect(harnessReadsAccount("google", "subscription", "antigravity", [])).toBe(true);
+  });
+
+  it("BOS-4861: reads an account's real login env names from the company's grants", () => {
+    const grants = [
+      { secretId: "gateway", envName: "ANTHROPIC_BASE_URL" },
+      { secretId: "gateway", envName: "ANTHROPIC_AUTH_TOKEN" },
+      { secretId: "router", envName: "OPENROUTER_API_KEY" },
+      { secretId: "deploy", envName: "ANTHROPIC_AUTH_TOKEN", deployTargetId: "t1" },
+    ];
+    expect(accountLoginEnvs({ secretId: "gateway", provider: "openrouter" }, grants).sort()).toEqual(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]);
+    expect(accountLoginEnvs({ secretId: "router", provider: "openrouter" }, grants)).toEqual(["OPENROUTER_API_KEY"]);
+    expect(accountLoginEnvs({ secretId: "other", provider: "openrouter" }, grants)).toEqual([]);
+    // A keyless account uses the company's grants for its provider, and the gateway login Claude Code reads for OpenRouter.
+    expect(accountLoginEnvs({ secretId: null, provider: "openrouter" }, grants).sort()).toEqual(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENROUTER_API_KEY"]);
+    expect(accountLoginEnvs({ secretId: null, provider: "ollama" }, [{ secretId: "cfg", envName: "OPENCODE_CONFIG_CONTENT" }])).toEqual(["OPENCODE_CONFIG_CONTENT"]);
+    // A deploy-target grant is never a login for the company's runs.
+    expect(accountLoginEnvs({ secretId: "deploy", provider: "openrouter" }, grants)).toEqual([]);
   });
 
   it("tells an owner what to do with a key that doesn't look like the provider's", () => {

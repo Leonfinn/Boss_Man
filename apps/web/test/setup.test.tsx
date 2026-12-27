@@ -543,6 +543,105 @@ describe("the What pays for the CEO picker sets a fitting program and model (BOS
   });
 });
 
+describe("the What pays for the CEO picker confirms a move to pay as you go and reads the account's real login (BOS-4861)", () => {
+  const plan = { id: "plan", name: "Claude Max", kind: "subscription", provider: "anthropic", loginEnvs: ["CLAUDE_CODE_OAUTH_TOKEN"] };
+  const payg = { id: "payg", name: "Anthropic API key", kind: "api_payg", provider: "anthropic", loginEnvs: ["ANTHROPIC_API_KEY"] };
+  const gateway = { id: "gw", name: "OpenRouter gateway", kind: "api_payg", provider: "openrouter", loginEnvs: ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"] };
+  const routerKey = { id: "rk", name: "OpenRouter key", kind: "api_payg", provider: "openrouter", loginEnvs: ["OPENROUTER_API_KEY"] };
+  const ceoWith = (over: Record<string, unknown>) =>
+    ({
+      id: "a1",
+      companyId: "c1",
+      name: "CEO",
+      role: "ceo",
+      agentKind: "claude",
+      model: "claude-opus-4-5",
+      fundingSourceId: null,
+      paused: false,
+      starred: false,
+      duty: null,
+      ...over,
+    }) as Company["agents"][number];
+  function renderPicker(sources: Array<Record<string, unknown>>, ceo: Company["agents"][number], writes: Array<Record<string, unknown>>, patch?: (body: Record<string, unknown>, n: number) => unknown) {
+    stubFetchByUrl({
+      "/api/setup-progress": { dismissed: false, step: 6, companyId: "c1" },
+      "/api/companies/c1/funding-sources": sources,
+      "/api/funding-sources": sources,
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [project],
+      "/api/agents/a1": (_url: string, init?: RequestInit) => {
+        if (init?.method === "PATCH") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          writes.push(body);
+          if (patch) return patch(body, writes.length);
+        }
+        return { ok: true };
+      },
+    });
+    render(<Setup companies={[{ ...company, agents: [ceo] }]} go={() => {}} onChanged={() => {}} />);
+  }
+
+  it("asks in plain words before moving from a plan to pay as you go; Leave keeps the plan and Confirm saves with confirmFunding", async () => {
+    const writes: Array<Record<string, unknown>> = [];
+    renderPicker([plan, payg], ceoWith({ fundingSourceId: "plan" }), writes);
+    const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(select.options.length).toBe(3));
+    fireEvent.change(select, { target: { value: "payg" } });
+    expect(writes).toHaveLength(0);
+    const confirm = await screen.findByTestId("setup-ceo-funding-confirm");
+    expect(confirm.textContent).toContain("charged per use");
+    expect(confirm.textContent).toContain("you pay for each use");
+    fireEvent.click(screen.getByRole("button", { name: "Leave the CEO on Claude Max" }));
+    expect(writes).toHaveLength(0);
+    expect(screen.queryByTestId("setup-ceo-funding-confirm")).toBeNull();
+    expect(select.value).toBe("plan");
+    // Picking it again and confirming saves the move, with the server's confirmation flag.
+    fireEvent.change(select, { target: { value: "payg" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm and use Anthropic API key" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toEqual({ fundingSourceId: "payg", agentKind: "claude", model: "claude-opus-4-5", confirmFunding: true });
+    expect(screen.queryByTestId("setup-ceo-funding-confirm")).toBeNull();
+  });
+
+  it("shows the same confirmation when the server answers 409 confirm_payg, and only then sends confirmFunding", async () => {
+    const writes: Array<Record<string, unknown>> = [];
+    renderPicker([payg], ceoWith({ fundingSourceId: "gone-plan" }), writes, (body, n) =>
+      n === 1
+        ? new Response(JSON.stringify({ error: "confirm_payg", message: "This moves the agent from the plan Claude Max to Anthropic API key, which is paid for per use. Save again to confirm.", from: "Claude Max", to: "Anthropic API key" }), { status: 409, headers: { "content-type": "application/json" } })
+        : { ok: true },
+    );
+    const select = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(select.options.length).toBe(2));
+    fireEvent.change(select, { target: { value: "payg" } });
+    const confirm = await screen.findByTestId("setup-ceo-funding-confirm");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).not.toHaveProperty("confirmFunding");
+    expect(confirm.textContent).toContain("charged per use");
+    expect(confirm.textContent).toContain("Leave the CEO on");
+    fireEvent.click(screen.getByRole("button", { name: /^Confirm and use/ }));
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]).toMatchObject({ fundingSourceId: "payg", confirmFunding: true });
+  });
+
+  it("keeps a Claude Code CEO on Claude Code for an OpenRouter account with a gateway login, and still moves it to OpenCode for an API key", async () => {
+    const gatewayWrites: Array<Record<string, unknown>> = [];
+    renderPicker([gateway, routerKey], ceoWith({ fundingSourceId: null }), gatewayWrites);
+    const gatewaySelect = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(gatewaySelect.options.length).toBe(3));
+    fireEvent.change(gatewaySelect, { target: { value: "gw" } });
+    await waitFor(() => expect(gatewayWrites).toHaveLength(1));
+    expect(gatewayWrites[0]).toEqual({ fundingSourceId: "gw", agentKind: "claude", model: "claude-opus-4-5" });
+    cleanup();
+    const keyWrites: Array<Record<string, unknown>> = [];
+    renderPicker([gateway, routerKey], ceoWith({ fundingSourceId: null }), keyWrites);
+    const keySelect = (await screen.findByLabelText("The CEO runs on")) as HTMLSelectElement;
+    await waitFor(() => expect(keySelect.options.length).toBe(3));
+    fireEvent.change(keySelect, { target: { value: "rk" } });
+    await waitFor(() => expect(keyWrites).toHaveLength(1));
+    expect(keyWrites[0]).toEqual({ fundingSourceId: "rk", agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4" });
+  });
+});
+
 describe("the Finish setting up card and the first merge", () => {
   const ids = ["company", "project", "runner", "credential", "git", "checks", "funding", "ticket"];
   const show = (merged: boolean) => {

@@ -5,10 +5,18 @@ import type { Company } from "../src/api";
 // BOS-3587: connecting a second account in the setup wizard never moves the CEO off the account it is paid from,
 // and says so in plain words naming both. Live shape: a Claude plan is kind "subscription", an Ollama key "api".
 const calls: Array<{ path: string; method: string; body?: unknown }> = [];
+const state = {
+  grants: [] as Array<{ secretId: string; envName: string; deployTargetId?: string | null }>,
+  sources: [
+    { id: "old", name: "App Co Claude plan", kind: "subscription", provider: "anthropic", secretId: "s1" },
+    { id: "new", name: "App Co Ollama Cloud", kind: "api", provider: "ollama", secretId: "s2" },
+  ],
+};
 vi.mock("../src/api", () => ({
   api: async (path: string, opts?: { method?: string; body?: unknown }) => {
     calls.push({ path, method: opts?.method ?? "GET", ...(opts?.body !== undefined ? { body: opts.body } : {}) });
-    if (path === "/api/funding-sources") return [{ id: "old", name: "App Co Claude plan", kind: "subscription", secretId: "s1" }, { id: "new", name: "App Co Ollama Cloud", kind: "api", secretId: "s2" }];
+    if (path === "/api/funding-sources") return state.sources;
+    if (path.endsWith("/grants")) return state.grants;
     if (path === "/api/secrets") return { secret: { id: "s2" } };
     return {};
   },
@@ -20,7 +28,14 @@ const ollama = CONNECT_OPTIONS.find((o) => o.provider === "ollama" && o.secret)!
 const company = (fundingSourceId: string | null): Company => ({ id: "c1", name: "App Co", mission: "m", paused: false, agents: [{ id: "a1", companyId: "c1", name: "CEO", role: "ceo", agentKind: "claude", model: null, fundingSourceId, paused: false, starred: false, duty: null }] });
 
 describe("setup wizard, adding another account (BOS-3587)", () => {
-  beforeEach(() => { calls.length = 0; });
+  beforeEach(() => {
+    calls.length = 0;
+    state.grants = [];
+    state.sources = [
+      { id: "old", name: "App Co Claude plan", kind: "subscription", provider: "anthropic", secretId: "s1" },
+      { id: "new", name: "App Co Ollama Cloud", kind: "api", provider: "ollama", secretId: "s2" },
+    ];
+  });
   it("leaves the CEO on its old account and names both, with no code word", async () => {
     const msg = await runConnect(ollama as never, company("old"), "key", { sourceId: "new" }, {});
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
@@ -64,6 +79,26 @@ describe("setup wizard, adding another account (BOS-3587)", () => {
     await runConnect(ollama as never, wrongProgram, "key", { sourceId: "new" }, {});
     const patch = calls.find((c) => c.method === "PATCH")!;
     expect(patch.body).toEqual({ fundingSourceId: "new", agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro" });
+  });
+  it("BOS-4861: re-picking the CEO's OpenRouter account keeps Claude Code when its real login is the gateway login", async () => {
+    state.grants = [
+      { secretId: "s-gw", envName: "ANTHROPIC_BASE_URL" },
+      { secretId: "s-gw", envName: "ANTHROPIC_AUTH_TOKEN" },
+    ];
+    state.sources = [{ id: "gw", name: "App Co OpenRouter", kind: "api_payg", provider: "openrouter", secretId: "s-gw" }];
+    const openrouter = CONNECT_OPTIONS.find((o) => o.id === "openrouter")!;
+    const onGateway: Company = {
+      ...company("gw"),
+      agents: [{ ...company("gw").agents[0]!, agentKind: "claude", model: "claude-opus-4-5" }],
+    };
+    const msg = await runConnect(openrouter as never, onGateway, "value", { secretId: "s-gw", granted: true, sourceId: "gw", replaced: true }, { "env:OPENROUTER_API_KEY": "s-gw" });
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    expect(msg).toContain("pays for the CEO");
+    // An API-key login on the same account moves the CEO to OpenCode.
+    calls.length = 0;
+    state.grants = [{ secretId: "s-gw", envName: "OPENROUTER_API_KEY" }];
+    await runConnect(openrouter as never, onGateway, "value", { secretId: "s-gw", granted: true, sourceId: "gw", replaced: true }, { "env:OPENROUTER_API_KEY": "s-gw" });
+    expect(calls.find((c) => c.method === "PATCH")?.body).toMatchObject({ fundingSourceId: "gw", agentKind: "opencode", model: "openrouter/anthropic/claude-sonnet-4" });
   });
   it("tells the owner where to sign in after a plan row pays for the CEO (BOS-4794)", async () => {
     const google = CONNECT_OPTIONS.find((o) => o.id === "google-plan")!;

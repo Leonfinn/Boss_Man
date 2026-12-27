@@ -1,7 +1,7 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
 import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, CONNECT_OPTIONS, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, HARNESS_LOGINS, harnessProviderProblem, harnessProviders, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, accountLoginEnvs, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, harnessProviderProblem, harnessReadsAccount, harnessReadsLogin, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, fundingSources, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -30,18 +30,6 @@ export function formatSetupDuration(minutes: number): string {
  * Ollama Cloud and Synthetic keys count as well.
  */
 const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENCODE_CONFIG_CONTENT", ...CONNECT_ENV_NAMES];
-const ENV_PROVIDERS: Record<string, string> = {
-  CLAUDE_CODE_OAUTH_TOKEN: "anthropic",
-  ANTHROPIC_API_KEY: "anthropic",
-  OPENAI_API_KEY: "openai",
-  CODEX_API_KEY: "openai",
-  AWS_BEARER_TOKEN_BEDROCK: "bedrock",
-  ANTHROPIC_FOUNDRY_API_KEY: "foundry",
-  ANTHROPIC_AUTH_TOKEN: "gateway",
-  // An OpenAI-compatible service set up in OpenCode's own config (local Ollama, another gateway).
-  OPENCODE_CONFIG_CONTENT: "gateway",
-  ...Object.fromEntries(CONNECT_OPTIONS.filter((o) => o.secret).map((o) => [o.secret!.envName, o.provider])),
-};
 type GrantRow = { secretId: string; envName: string };
 type AccountContext = {
   usable: Awaited<ReturnType<typeof usableFundingSources>>;
@@ -58,13 +46,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
    */
   async function workingAccount(companyId: string, agent: { agentKind: string; fundingSourceId: string | null } | undefined, grants: GrantRow[], pre?: AccountContext): Promise<{ ok: boolean; label?: string; reason?: string }> {
     const usable = pre?.usable ?? (await usableFundingSources(db, companyId));
-    const loginFits = (harness: string | undefined, envName: string, provider?: string) => {
-      const loginProvider = ENV_PROVIDERS[envName];
-      if (!loginProvider) return false;
-      if (!harness) return true;
-      return harnessProviders(harness).includes(provider ?? loginProvider) && (HARNESS_LOGINS[harness] ?? []).includes(envName);
-    };
-    const envs = grants.map((g) => g.envName);
+    const envs = grants.filter((g) => RUN_CREDENTIALS.includes(g.envName)).map((g) => g.envName);
     if (agent?.fundingSourceId) {
       const source = usable.find((s) => s.id === agent.fundingSourceId);
       if (!source || harnessProviderProblem(agent.agentKind, source.provider, source.kind)) return { ok: false };
@@ -78,21 +60,14 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // A ranked Claude subscription can be shared from another company (the run token choice swaps it in), so it
       // counts for Claude Code even when its token is granted to the company that owns it.
       if (source.kind === "subscription" && source.provider === "anthropic" && source.fallbackRank != null && agent.agentKind === "claude") return { ok: true };
-      // An account with its own stored secret counts only when that secret is granted to this company under a login
-      // this program reads; another granted login never stands in for the CEO's own account (BOS-4794 review).
-      if (source.secretId) return { ok: grants.some((g) => g.secretId === source.secretId && loginFits(agent.agentKind, g.envName, source.provider)) };
-      // A plan signed in to in its own tool (no pasted secret) counts while a granted login for its provider is readable.
-      // OpenCode's own config (OPENCODE_CONFIG_CONTENT) carries any provider's setup, such as local Ollama, and Claude
-      // Code reaches OpenRouter through ANTHROPIC_AUTH_TOKEN the same way it reaches a gateway (BOS-4794 review).
-      if (envs.some((e) => RUN_CREDENTIALS.includes(e) && (
-        (e === "OPENCODE_CONFIG_CONTENT" && agent.agentKind === "opencode" && loginFits(agent.agentKind, e, source.provider)) ||
-        (e === "ANTHROPIC_AUTH_TOKEN" && agent.agentKind === "claude" && (source.provider === "gateway" || source.provider === "openrouter") && loginFits(agent.agentKind, e, source.provider)) ||
-        (ENV_PROVIDERS[e] === source.provider && loginFits(agent.agentKind, e, source.provider))
-      ))) return { ok: true };
-      return { ok: false };
+      // BOS-4861: judge by the login this account really gives the company (its secret's grants, or a keyless
+      // account's grants for its provider), never another granted login standing in for the CEO's own account.
+      const logins = accountLoginEnvs(source, grants).filter((e) => RUN_CREDENTIALS.includes(e));
+      return { ok: logins.length > 0 && harnessReadsAccount(source.provider, source.kind, agent.agentKind, logins) };
     }
     // No account linked yet: the checklist counts any granted login this agent's program reads.
-    if (envs.some((e) => RUN_CREDENTIALS.includes(e) && loginFits(agent?.agentKind, e))) return { ok: true };
+    if (!agent?.agentKind) return { ok: envs.length > 0 };
+    if (envs.some((e) => harnessReadsLogin(agent.agentKind, [e]))) return { ok: true };
     return { ok: false };
   }
   return {

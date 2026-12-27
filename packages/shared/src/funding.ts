@@ -98,17 +98,29 @@ export const HARNESS_LOGINS: Record<string, readonly string[]> = {
   antigravity: [],
 };
 
+/** BOS-4861: whether this program reads any of the account's real login variables. */
+export function harnessReadsLogin(harness: string, loginEnvs: readonly string[] | null | undefined): boolean {
+  const reads = HARNESS_LOGINS[harness] ?? [];
+  return (loginEnvs ?? []).some((e) => reads.includes(e));
+}
+
 /**
- * BOS-4794: whether this program reads the login a funding account gives, judged by the account's provider and
- * kind (a plan signs in to its own login; an API key gives a key), never by provider alone: Claude Code does not
- * read OPENROUTER_API_KEY, and OpenCode does not read a Claude plan's setup-token.
+ * BOS-4794/BOS-4861: whether this program reads the login a funding account gives. When the account's real login
+ * variables are known (`loginEnvs`), they decide (so an OpenRouter account set up through Claude Code's gateway
+ * settings, ANTHROPIC_BASE_URL plus ANTHROPIC_AUTH_TOKEN, stays on Claude Code, while an OPENROUTER_API_KEY moves
+ * to OpenCode); otherwise the account's provider and kind decide: a plan signs in to its own login, an API key
+ * gives a key. Never provider alone: Claude Code does not read OPENROUTER_API_KEY, and OpenCode does not read a
+ * Claude plan's setup-token.
  */
-export function harnessReadsAccount(provider: string, kind: string | null | undefined, harness: string): boolean {
+export function harnessReadsAccount(provider: string, kind: string | null | undefined, harness: string, loginEnvs?: readonly string[]): boolean {
   if (!harness || !harnessProviders(harness).includes(provider as FundingProvider)) return false;
+  if (provider === "google") return harness === "antigravity";
+  // A Claude or ChatGPT plan's sign-in belongs to its own program, whatever else has been granted.
+  if (kind === "subscription" && (provider === "anthropic" || provider === "openai")) return harness === (provider === "anthropic" ? "claude" : "codex");
+  if (loginEnvs && loginEnvs.length) return harnessReadsLogin(harness, loginEnvs);
   if (provider === "anthropic") return kind && kind !== "subscription" ? harness === "claude" || harness === "opencode" : harness === "claude";
   if (provider === "openai") return kind && kind !== "subscription" ? harness === "codex" || harness === "opencode" : harness === "codex";
   if (provider === "openrouter" || provider === "ollama" || provider === "synthetic") return harness === "opencode";
-  if (provider === "google") return harness === "antigravity";
   // Bedrock, Foundry and a gateway (Anthropic format) are Claude Code's.
   return harness === "claude";
 }
@@ -472,15 +484,61 @@ export const CONNECT_OPTIONS: readonly ConnectOption[] = [
   },
 ];
 
-/** BOS-4794: the program to save with an account chosen outside the connect rows: keep the current program only
- * when it reads the login this account gives, else the one the connect rows use for it. `kind` is the funding
- * source's kind (a subscription plan or an API key); when it is unknown, only the connect row's program is used. */
-export function harnessForProvider(provider: string, currentHarness?: string | null, kind?: string | null): Harness {
-  if (currentHarness && harnessReadsAccount(provider, kind, currentHarness)) return currentHarness as Harness;
+/** BOS-4861: which provider a login variable belongs to, for reading a keyless account's real login from grants. */
+export const LOGIN_ENV_PROVIDERS: Record<string, string> = {
+  CLAUDE_CODE_OAUTH_TOKEN: "anthropic",
+  ANTHROPIC_API_KEY: "anthropic",
+  OPENAI_API_KEY: "openai",
+  CODEX_API_KEY: "openai",
+  AWS_BEARER_TOKEN_BEDROCK: "bedrock",
+  ANTHROPIC_FOUNDRY_API_KEY: "foundry",
+  ANTHROPIC_AUTH_TOKEN: "gateway",
+  ANTHROPIC_BASE_URL: "gateway",
+  OPENCODE_CONFIG_CONTENT: "gateway",
+  ...Object.fromEntries(CONNECT_OPTIONS.filter((o) => o.secret).map((o) => [o.secret!.envName, o.provider])),
+};
+
+/**
+ * BOS-4861: the env variable names a funding account really gives this company as its login. An account with its own
+ * stored secret gets that secret's company-wide grants; a keyless account gets the company's grants for its provider
+ * (including Claude Code's ANTHROPIC_AUTH_TOKEN gateway login for OpenRouter). Deploy-target grants are left out:
+ * they are not a login for the company's runs.
+ */
+export function accountLoginEnvs(
+  source: { secretId?: string | null; provider: string },
+  grants: ReadonlyArray<{ secretId?: string | null; envName: string; deployTargetId?: string | null }>,
+): string[] {
+  const live = grants.filter((g) => !g.deployTargetId);
+  if (source.secretId) return [...new Set(live.filter((g) => g.secretId === source.secretId).map((g) => g.envName))];
+  return [
+    ...new Set(
+      live
+        .map((g) => g.envName)
+        .filter(
+          (e) =>
+            LOGIN_ENV_PROVIDERS[e] === source.provider ||
+            e === "OPENCODE_CONFIG_CONTENT" ||
+            ((source.provider === "gateway" || source.provider === "openrouter") && (e === "ANTHROPIC_AUTH_TOKEN" || e === "ANTHROPIC_BASE_URL")),
+        ),
+    ),
+  ];
+}
+
+/** BOS-4794/BOS-4861: the program to save with an account chosen outside the connect rows: keep the current program
+ * only when it reads the login this account really gives, else a program that does, else the connect row's program
+ * for it. `kind` is the funding source's kind (a subscription plan or an API key); `loginEnvs` are the account's
+ * real login variables when known (otherwise the provider and kind decide). */
+export function harnessForProvider(provider: string, currentHarness?: string | null, kind?: string | null, loginEnvs?: readonly string[]): Harness {
+  if (currentHarness && harnessReadsAccount(provider, kind, currentHarness, loginEnvs)) return currentHarness as Harness;
   const row =
     CONNECT_OPTIONS.find((o) => o.provider === provider && !o.notAvailable && o.id !== "other") ??
     CONNECT_OPTIONS.find((o) => o.provider === provider && o.id !== "other") ??
     CONNECT_OPTIONS.find((o) => o.provider === provider);
+  if (loginEnvs && loginEnvs.length) {
+    if (row && harnessReadsAccount(provider, kind, row.harness, loginEnvs)) return row.harness;
+    const reads = HARNESSES.map((h) => h.value).find((h) => harnessReadsAccount(provider, kind, h, loginEnvs));
+    if (reads) return reads;
+  }
   if (row) return row.harness;
   if (provider === "bedrock" || provider === "foundry" || provider === "gateway") return "claude";
   return "opencode";

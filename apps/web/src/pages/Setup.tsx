@@ -2,8 +2,8 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, type Purpose, type StarterRole } from "@boss-man/shared";
-import { api, type Company, type FundingSource, type Project } from "../api";
+import { PURPOSES, purposeLabel, ownerTerm, starterRolesFor, harnessForProvider, harnessReadsAccount, modelForProvider, movesToPayAsYouGo, type Purpose, type StarterRole } from "@boss-man/shared";
+import { api, ApiError, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
 import { clearDraft } from "../drafts";
@@ -654,6 +654,28 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
 }
 
 /**
+ * BOS-4861: the one confirmation shown before a move from a plan to a pay-as-you-go account, in plain words with one
+ * way to confirm and one way to leave things as they are. Also drawn by the browser render test.
+ */
+export function PaygConfirm({ toName, fromName, onConfirm, onLeave }: { toName: string; fromName: string; onConfirm: () => void; onLeave: () => void }) {
+  return (
+    <div className="banner" role="group" aria-label="Confirm moving to pay as you go" data-testid="setup-ceo-funding-confirm" style={{ margin: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+      <p style={{ margin: 0 }}>
+        <strong>{toName}</strong> is charged per use: you pay for each use, not a fixed monthly plan. Confirm to move the CEO from {fromName} to {toName}, or leave the CEO on {fromName}.
+      </p>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <button type="button" className="btn primary" onClick={onConfirm}>
+          Confirm and use {toName}
+        </button>
+        <button type="button" className="btn" onClick={onLeave}>
+          Leave the CEO on {fromName}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
  * What pays for the CEO (BOS-2815, BOS-3864): the funding-source form and the CEO's account picker, shared by the setup
  * guide's funding step and a new company's first screen, so both ask the same way.
  */
@@ -661,55 +683,88 @@ export function CeoFunding({ company, onChanged, goTo, saved, pollKey, selectId 
   const sources = usePoll((signal) => api<FundingSource[]>(`/api/companies/${company.id}/funding-sources`, { signal }), 15_000, pollKey);
   const ceo = company.agents.find((a) => a.role === "ceo");
   const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<{ fundingSourceId: string; body: Record<string, unknown>; fromName: string; toName: string } | null>(null);
+  const sourceList = Array.isArray(sources.data) ? sources.data : [];
+  const fundingNode = <Funding company={company} onChanged={() => (sources.reload(), onChanged())} />;
+  const hintNode =
+    goTo && !saved && !ceo?.fundingSourceId ? (
+      <p className="banner" data-testid="setup-funding-hint" style={{ margin: 0 }}>
+        <span>{fundingHint()}</span> <button type="button" className="linkish" onClick={() => goTo(2)}>Go back to the connect step</button>
+      </p>
+    ) : null;
+  if (!ceo) {
+    return (
+      <>
+        {hintNode}
+        {fundingNode}
+      </>
+    );
+  }
+  const save = (fundingSourceId: string, body: Record<string, unknown>, confirmFunding: boolean) => {
+    void api(`/api/agents/${ceo.id}`, { method: "PATCH", body: confirmFunding ? { ...body, confirmFunding: true } : body }).then(
+      () => {
+        setError(null);
+        setPending(null);
+        onChanged();
+        onPicked?.(fundingSourceId);
+      },
+      (err) => {
+        // BOS-4861: if the server still asks for the plan-to-pay-as-you-go confirmation (the sources we hold were
+        // behind), ask the same question in plain words rather than showing "Save again" with no Save button.
+        if (err instanceof ApiError && err.status === 409 && err.code === "confirm_payg") {
+          const before = sourceList.find((s) => s.id === ceo.fundingSourceId) ?? null;
+          const picked = sourceList.find((s) => s.id === fundingSourceId) ?? null;
+          setPending({ fundingSourceId, body, fromName: before?.name ?? "its current plan", toName: picked?.name ?? "this account" });
+          setError(null);
+          return;
+        }
+        setError((err as Error).message);
+      },
+    );
+  };
+  const pick = (fundingSourceId: string) => {
+    const picked = sourceList.find((s) => s.id === fundingSourceId);
+    if (!picked) {
+      setPending(null);
+      save(fundingSourceId, { fundingSourceId: fundingSourceId || null }, false);
+      return;
+    }
+    // BOS-4794/BOS-4861: a chosen account may need another program (and a model it serves); keep the CEO's own
+    // program and model only when that program reads this account's real login, else save a fitting set together.
+    const body =
+      ceo.fundingSourceId === picked.id && harnessReadsAccount(picked.provider, picked.kind, ceo.agentKind, picked.loginEnvs)
+        ? { fundingSourceId: picked.id }
+        : (() => {
+            const agentKind = harnessForProvider(picked.provider, ceo.agentKind, picked.kind, picked.loginEnvs);
+            return { fundingSourceId: picked.id, agentKind, model: modelForProvider(picked.provider, agentKind, ceo.model, ceo.agentKind) };
+          })();
+    const before = sourceList.find((s) => s.id === ceo.fundingSourceId) ?? null;
+    // BOS-4861: never move the CEO from a plan to pay-as-you-go without the owner's confirmation.
+    if (movesToPayAsYouGo(before, picked)) {
+      setError(null);
+      setPending({ fundingSourceId: picked.id, body, fromName: before!.name, toName: picked.name });
+      return;
+    }
+    setPending(null);
+    save(picked.id, body, false);
+  };
   return (
     <>
-      {/* Nothing saved from the connect step yet: say where it is set up, above the general form (BOS-2815). */}
-      {goTo && !saved && !ceo?.fundingSourceId && (
-        <p className="banner" data-testid="setup-funding-hint" style={{ margin: 0 }}>
-          <span>{fundingHint()}</span> <button type="button" className="linkish" onClick={() => goTo(2)}>Go back to the connect step</button>
-        </p>
-      )}
-      <Funding company={company} onChanged={() => (sources.reload(), onChanged())} />
-      {ceo && (
-        <div className="field" style={{ maxWidth: 420 }}>
-          <label htmlFor={selectId}>{ceo.name === "CEO" ? "The CEO" : `${ceo.name} (CEO)`} runs on</label>
-          <select
-            id={selectId}
-            value={ceo.fundingSourceId ?? ""}
-            onChange={(e) => {
-              const fundingSourceId = e.target.value;
-              const picked = (sources.data ?? []).find((s) => s.id === fundingSourceId);
-              // BOS-4794: a chosen account may need another program (and a model it serves); keep the CEO's own
-              // program and model only when that program reads this account's login, and otherwise save a fitting set together.
-              const body =
-                !picked || fundingSourceId === ""
-                  ? { fundingSourceId: fundingSourceId || null }
-                  : ceo.fundingSourceId === picked.id && harnessReadsAccount(picked.provider, picked.kind, ceo.agentKind)
-                    ? { fundingSourceId: picked.id }
-                    : (() => {
-                        const agentKind = harnessForProvider(picked.provider, ceo.agentKind, picked.kind);
-                        return { fundingSourceId: picked.id, agentKind, model: modelForProvider(picked.provider, agentKind, ceo.model, ceo.agentKind) };
-                      })();
-              void api(`/api/agents/${ceo.id}`, { method: "PATCH", body }).then(
-                () => {
-                  setError(null);
-                  onChanged();
-                  onPicked?.(fundingSourceId);
-                },
-                (err) => setError((err as Error).message),
-              );
-            }}
-          >
-            <option value="">Not set</option>
-            {(sources.data ?? []).map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
-          {error && <small className="error">{error}</small>}
-        </div>
-      )}
+      {hintNode}
+      {fundingNode}
+      <div className="field" style={{ maxWidth: 420 }}>
+        <label htmlFor={selectId}>{ceo.name === "CEO" ? "The CEO" : `${ceo.name} (CEO)`} runs on</label>
+        <select id={selectId} value={pending?.fundingSourceId ?? ceo.fundingSourceId ?? ""} onChange={(e) => pick(e.target.value)}>
+          <option value="">Not set</option>
+          {sourceList.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+        {pending && <PaygConfirm toName={pending.toName} fromName={pending.fromName} onConfirm={() => save(pending.fundingSourceId, pending.body, true)} onLeave={() => { setPending(null); setError(null); }} />}
+        {error && <small className="error">{error}</small>}
+      </div>
     </>
   );
 }

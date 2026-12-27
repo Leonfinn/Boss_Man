@@ -2,16 +2,30 @@
 // own short steps, and saving one also makes the funding source and points the CEO at it; "The runner" is one
 // status line. The full forms stay in Settings.
 import { useRef, useState, type FormEvent } from "react";
-import { CONNECT_OPTIONS, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
+import { CONNECT_OPTIONS, accountLoginEnvs, connectAvailable, connectSaves, connectSetsUpElsewhere, connectValueHint, connectValueProblem, harnessReadsAccount, providerLabel, type ConnectOption } from "@boss-man/shared";
 import { api, type Company } from "../api";
 import { usePoll } from "../hooks";
 import { LoadError } from "../components/LoadError";
 import { Loader } from "../components/Loader";
 import { useAction } from "./settings/shared";
 
-type Grant = { id: string; envName: string; secretName: string; secretId?: string };
+type Grant = { id: string; envName: string; secretName: string; secretId?: string; deployTargetId?: string | null };
 /** A set-up secret for a listed option that hasn't made the CEO's funding source yet (BOS-2815). */
 export type ReadyFunding = { secretId: string; optionId: string };
+
+/**
+ * BOS-4861: the login env names an account really gives the company, read from its grants so the connect step chooses
+ * the same program as the picker. Falls back to the row's saved login when the grants cannot be read.
+ */
+async function savedLoginEnvs(companyId: string, source: { secretId?: string | null; provider: string }, fallback?: string): Promise<string[]> {
+  try {
+    const list = await api<Grant[]>(`/api/companies/${companyId}/grants`);
+    if (Array.isArray(list)) return accountLoginEnvs(source, list);
+  } catch {
+    /* fall back to the saved login below */
+  }
+  return fallback ? [fallback] : [];
+}
 
 /** What a half-finished save already made, so a retry carries on instead of making a second secret or source. */
 type Made = { secretId?: string; granted?: boolean; sourceId?: string; replaced?: boolean };
@@ -67,9 +81,10 @@ export async function runConnect(o: ConnectOption & { secret: NonNullable<Connec
   if (!ceo) return `${stored} This company has no CEO yet, so choose what pays for it on the "What pays for the CEO" step.`;
   const kept = await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`);
   if (kept) return `${stored} ${kept}`;
-  // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
-  // as that program reads this account's login.
-  if (!(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
+  // BOS-4794/BOS-4861: re-picking the account the CEO already runs on keeps the program and model the owner chose,
+  // so long as that program reads the login this account really has (its grants, not only the row's key name).
+  const logins = await savedLoginEnvs(company.id, { secretId: made.secretId ?? null, provider: o.provider }, o.secret.envName);
+  if (!(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind, logins))) {
     await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
   }
   return `${stored} It also pays for the CEO, so the "What pays for the CEO" step is done.`;
@@ -126,9 +141,11 @@ export async function runPlan(o: ConnectOption, company: Company, made: Made): P
   const ceo = company.agents.find((a) => a.role === "ceo");
   const kept = ceo ? await keepCeoAccount(ceo, made.sourceId, `${company.name} ${providerLabel(o.provider)}`) : null;
   if (kept) return kept;
-  // BOS-4794: re-picking the account the CEO already runs on keeps the program and model the owner chose, so long
-  // as that program reads this account's login.
-  if (ceo && !(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind))) {
+  // BOS-4794/BOS-4861: re-picking the account the CEO already runs on keeps the program and model the owner chose,
+  // so long as that program reads this account's real login (for a plan signed in to in its own tool, the company's
+  // grants for its provider).
+  const logins = await savedLoginEnvs(company.id, { secretId: null, provider: o.provider });
+  if (ceo && !(ceo.fundingSourceId === made.sourceId && harnessReadsAccount(o.provider, o.kind, ceo.agentKind, logins))) {
     await api(`/api/agents/${ceo.id}`, { method: "PATCH", body: { fundingSourceId: made.sourceId, agentKind: o.harness, model: o.model } });
   }
   return ceo

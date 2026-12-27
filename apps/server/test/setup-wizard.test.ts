@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { agents, companies, deployTargets, fundingSources, runners as runnersTable, secretGrants, tickets } from "../src/db/schema.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
+import { singleSourceLink } from "../src/services/company-funding.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -501,6 +502,58 @@ describe("the setup wizard (R56)", () => {
     // An OpenCode CEO picks a Claude plan: it moves to Claude Code with its own default model and starts.
     const second = (await c.req("POST", "/api/companies", { name: "Picker Plan Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { company: { id: string }; ceo: { id: string } };
     await pick({ provider: "anthropic", kind: "subscription", harness: "opencode" }, { companyId: second.company.id, ceoId: second.ceo.id }, "CLAUDE_CODE_OAUTH_TOKEN", "claude_oauth_token");
+  });
+
+  it("BOS-4861: a company's funding sources carry their real login env names, and a gateway-login OpenRouter account keeps a Claude Code CEO starting on a login it reads", async () => {
+    const c = (ctx = await setup());
+    const { company, ceo } = (await c.req("POST", "/api/companies", { name: "Gateway Picker Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const { secret: gatewaySecret } = (await c.req("POST", "/api/secrets", { name: "OpenRouter gateway", kind: "generic", value: "sk-or-example-key" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${gatewaySecret.id}/grants`, { companyId: company.id, envName: "ANTHROPIC_BASE_URL" });
+    await c.req("POST", `/api/secrets/${gatewaySecret.id}/grants`, { companyId: company.id, envName: "ANTHROPIC_AUTH_TOKEN" });
+    const gateway = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter gateway", kind: "api_payg", provider: "openrouter", secretId: gatewaySecret.id })).json() as { id: string };
+    const { secret: keySecret } = (await c.req("POST", "/api/secrets", { name: "OpenRouter key", kind: "generic", value: "sk-or-example-key-2" })).json() as { secret: { id: string } };
+    await c.req("POST", `/api/secrets/${keySecret.id}/grants`, { companyId: company.id, envName: "OPENROUTER_API_KEY" });
+    const key = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter key", kind: "api_payg", provider: "openrouter", secretId: keySecret.id })).json() as { id: string };
+
+    const listed = (await c.req("GET", `/api/companies/${company.id}/funding-sources`)).json() as Array<{ id: string; provider: string; kind: string; loginEnvs: string[] }>;
+    const gotGateway = listed.find((s) => s.id === gateway.id)!;
+    const gotKey = listed.find((s) => s.id === key.id)!;
+    expect(gotGateway.loginEnvs.sort()).toEqual(["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]);
+    expect(gotKey.loginEnvs).toEqual(["OPENROUTER_API_KEY"]);
+
+    // The picker keeps a Claude Code CEO on Claude Code for the gateway login, and an API key still moves it to OpenCode.
+    const gatewayHarness = harnessForProvider(gotGateway.provider, "claude", gotGateway.kind, gotGateway.loginEnvs);
+    expect(gatewayHarness).toBe("claude");
+    expect(harnessForProvider(gotKey.provider, "claude", gotKey.kind, gotKey.loginEnvs)).toBe("opencode");
+    expect((await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: gateway.id, agentKind: gatewayHarness, model: modelForProvider(gotGateway.provider, gatewayHarness, null, "claude") })).statusCode).toBe(200);
+    const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+    const sent: RunnerCommand[] = [];
+    c.runners.connect(reg.runnerId, (cmd) => (sent.push(cmd), true));
+    await c.req("POST", `/api/agents/${ceo.id}/wake`, { note: "Say hello." });
+    await c.scheduler.tick();
+    expect(sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start" && x.agentId === ceo.id)).toMatchObject({ agentKind: "claude", fundingSourceId: gateway.id, model: null });
+    const checklist = (await c.req("GET", `/api/companies/${company.id}/setup-checklist`)).json() as Array<{ id: string; done: boolean }>;
+    expect(checklist.find((i) => i.id === "credential")!.done).toBe(true);
+    const block = (await c.req("GET", `/api/companies/${company.id}/start-block`)).json() as { items: Array<{ id: string }> };
+    expect(block.items.some((i) => i.id === "claude")).toBe(false);
+  });
+
+  it("BOS-4861: the new-company auto-link uses the same login rule as the picker", async () => {
+    const c = (ctx = await setup());
+    const source = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    const [row] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, source.id));
+    const gateway = [{ secretId: "g", envName: "ANTHROPIC_BASE_URL" }, { secretId: "g", envName: "ANTHROPIC_AUTH_TOKEN" }];
+    const apiKey = [{ secretId: "k", envName: "OPENROUTER_API_KEY" }];
+    expect(singleSourceLink([row!], gateway, "claude")).toBe(source.id);
+    expect(singleSourceLink([row!], gateway, "opencode")).toBeNull();
+    expect(singleSourceLink([row!], apiKey, "claude")).toBeNull();
+    expect(singleSourceLink([row!], apiKey, "opencode")).toBe(source.id);
+    // A brand-new company has no grants yet, so the fallback agrees with the picker for an OpenRouter key.
+    const claudeCo = (await c.req("POST", "/api/companies", { name: "Auto Link Claude Co" })).json() as { ceo: { fundingSourceId: string | null } };
+    expect(claudeCo.ceo.fundingSourceId).toBeNull();
+    const openCodeCo = (await c.req("POST", "/api/companies", { name: "Auto Link OpenCode Co", ceo: { name: "CEO", agentKind: "opencode" } })).json() as { ceo: { fundingSourceId: string | null } };
+    expect(openCodeCo.ceo.fundingSourceId).toBe(source.id);
+    expect(harnessForProvider("openrouter", "claude", "api_payg")).toBe("opencode");
   });
 
   it("gives a company with no repo a list that can finish: no git token or checks, first task finished", async () => {
