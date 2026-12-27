@@ -20,7 +20,7 @@ const ownerLine =
   'Fernleaf\'s runner is offline (3+ minutes), so agents cannot start work until you open Settings → Server and runner → Runner and click "Reconnect runner" (or "Start runner" if it is stopped). The CEO has this card too. This clears by itself when the runner reconnects.';
 
 const rows = (withTeam: TeamAlert[]) => {
-  stubFetchByUrl({ "/api/decisions/tally*": { open: 0, waiting: 0 }, "/api/decisions/answered*": [] });
+  stubFetchByUrl({ "/api/companies/c1/company-lessons": { lessons: [] }, "/api/decisions/tally*": { open: 0, waiting: 0 }, "/api/decisions/answered*": [] });
   render(<Decisions decisions={[]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} withTeam={withTeam} />);
   // The row's own line, before the muted "· with … since …".
   return [...document.querySelectorAll('[data-testid="with-team-row"], [data-testid="with-team-row-owner"]')].map((li) => (li.textContent ?? "").split(" · with ")[0]!.trim());

@@ -382,7 +382,14 @@ describe("decision queue", () => {
   });
 
   it("says why an answer was refused", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "invalid_answer", message: "That ticket is already done." }), { status: 422 })));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        String(url).includes("/company-lessons")
+          ? new Response(JSON.stringify({ lessons: [] }), { status: 200, headers: { "content-type": "application/json" } })
+          : new Response(JSON.stringify({ error: "invalid_answer", message: "That ticket is already done." }), { status: 422 }),
+      ),
+    );
     render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "Keep $60" }));
     expect((await screen.findByRole("alert")).textContent).toBe("Couldn't send your answer: That ticket is already done. Your note is kept; try again.");
@@ -776,6 +783,7 @@ describe("model change cards (BOS-128)", () => {
       { id: "f3", name: "Own Claude 2", kind: "subscription", provider: "anthropic" },
     ];
     stubFetchByUrl({
+      "/api/companies/c1/company-lessons": { lessons: [] },
       "/api/companies/c1/funding-sources": own,
       "/api/funding-sources": [...own, { id: "other", name: "Other Co Claude", kind: "subscription", provider: "anthropic" }],
       "/api/companies/c1/models": { runner: {}, api: [] },

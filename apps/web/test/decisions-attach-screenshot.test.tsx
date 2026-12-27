@@ -44,6 +44,7 @@ function stub() {
   const answers: Array<Record<string, unknown>> = [];
   const uploads: Array<Record<string, unknown>> = [];
   const fetchMock = stubFetchByUrl({
+    "/api/companies/c1/company-lessons": { lessons: [] },
     "/api/decisions/tally*": { open: 1, waiting: 0 },
     "/api/companies/c1/images": (_: string, init?: RequestInit) => {
       uploads.push(JSON.parse(String(init?.body)));

@@ -6,7 +6,6 @@ import { api } from "../api";
 import { usePoll } from "../hooks";
 import { away } from "../server-watch";
 import { LoadError } from "./LoadError";
-import { Loader } from "./Loader";
 
 export type CompanyLesson = { text: string; approvedAt: string };
 
@@ -30,7 +29,7 @@ export function CompanyLessonsCard({
 }) {
   return (
     <section className="card company-lessons" aria-label="Company-wide lessons" data-testid="company-lessons" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <h2 style={{ fontSize: 17, fontWeight: 600, margin: 0 }}>Company-wide lessons</h2>
+      <h3 style={{ fontSize: 17, fontWeight: 600, margin: 0 }}>Company-wide lessons</h3>
       <p className="muted" style={{ margin: 0, fontSize: 14 }}>
         Lessons you approved for the whole company. Agents read them in all projects, including new ones. Remove one to stop it applying from the next run.
       </p>
@@ -74,7 +73,7 @@ export function CompanyLessonsCard({
 function CompanyLessonsError({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
     <section className="card company-lessons" aria-label="Company-wide lessons" data-testid="company-lessons" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <h2 style={{ fontSize: 17, fontWeight: 600, margin: 0 }}>Company-wide lessons</h2>
+      <h3 style={{ fontSize: 17, fontWeight: 600, margin: 0 }}>Company-wide lessons</h3>
       <LoadError what="company-wide lessons" message={message} onRetry={onRetry} />
     </section>
   );
@@ -108,8 +107,8 @@ export function CompanyLessons({ companyId }: { companyId: string }) {
     if (read.error && away(read.error)) return null;
     return (
       <section className="card company-lessons" aria-label="Company-wide lessons" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <h2 style={{ fontSize: 17, fontWeight: 600, margin: 0 }}>Company-wide lessons</h2>
-        <Loader label="Loading company-wide lessons" size={16} />
+        <h3 style={{ fontSize: 17, fontWeight: 600, margin: 0 }}>Company-wide lessons</h3>
+        <p className="muted" style={{ margin: 0 }}>Loading company-wide lessons…</p>
       </section>
     );
   }
