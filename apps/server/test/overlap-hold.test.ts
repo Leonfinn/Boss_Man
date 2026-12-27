@@ -270,7 +270,7 @@ describe("overlapLeftNote (BOS-3663)", () => {
   });
   it("names both a blocker that left the line and one that is itself blocked in the same pass", () => {
     expect(overlapBlockedAheadNote([{ name: "APP-2", why: "has an open waits-on link" }], [], ["APP-1"])).toBe(
-      "No longer held before review: APP-1 left the merge line without merging, and APP-2 is itself blocked (has an open waits-on link), so this ticket is released (it may need one merge of main later).",
+      "No longer held before review: APP-1 left the merge queue without merging, and APP-2 is itself blocked (has an open waits-on link), so this ticket is released (it may need one merge of main later).",
     );
   });
 });

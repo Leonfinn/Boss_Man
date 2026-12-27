@@ -232,7 +232,7 @@ export function overlapBlockedAheadNote(blocked: Array<{ name: string; why: stri
   const uniqueReasons = [...new Set(blocked.map((b) => b.why))];
   const whyText = uniqueReasons.length === 1 ? uniqueReasons[0]! : blocked.map((b) => `${b.name} (${b.why})`).join("; ");
   const blockedPart = blocked.length ? `${list(blocked.map((b) => b.name))} ${one ? "is itself" : "are themselves"} blocked (${whyText})` : "";
-  const leftPart = left.length ? `${list(left)} left the merge line without merging` : "";
+  const leftPart = left.length ? `${list(left)} left the merge queue without merging` : "";
   const lifted = [leftPart, blockedPart].filter(Boolean).join(", and ");
   if (!still.length) return `No longer held before review: ${lifted}, so this ticket is released (it may need one merge of main later).`;
   return stillHeldNote(lifted, still);
