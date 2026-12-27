@@ -97,7 +97,7 @@ async function until(what: () => Promise<boolean> | boolean, name: string, ms = 
   }
 }
 
-async function setup(o: { slots?: number } = {}) {
+async function setup(o: { slots?: number; mergeTrain?: boolean } = {}) {
   await shared.reset();
   resetTrains();
   const { db } = shared;
@@ -163,7 +163,7 @@ async function setup(o: { slots?: number } = {}) {
     { key: "check_queue_mode", value: "server" },
     { key: "check_slots", value: slots },
     { key: "merge_train_unproven_cap", value: 20 },
-    { key: "merge_train", value: true },
+    { key: "merge_train", value: o.mergeTrain ?? true },
   ]);
 
   const ticket = async (name: string) => {
@@ -394,5 +394,88 @@ describe("the runner goes away as the head pushes its checked merge (BOS-4360)",
     expect(c.git.pushes).toEqual(["A", "B"]);
     expect([c.checks.get("A"), c.checks.get("B")]).toEqual([1, 1]);
     expect(await c.jobs(c.a)).toHaveLength(1);
+  }, T);
+});
+
+describe("with the merge queue switched off, the runner goes away during the push (BOS-4596)", () => {
+  it("lands once the runner is back, without a second check, when main has not moved", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    c.lose.set("A", { times: 1 });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    expect(c.git.pushes).toEqual([]);
+    c.back();
+    expect(await c.outcome(a)).toBe("merged");
+    expect(c.git.pushes).toEqual(["A"]);
+    // Two pushes asked for and nothing in between: A was not prepared or checked again.
+    expect(fromFirstPush(c.seen)).toEqual(["finish", "finish"]);
+    expect(c.checks.get("A")).toBe(1);
+    expect(await c.events(a, "attempt_failed")).toEqual([]);
+  }, T);
+
+  it("a hold placed while the runner is away stops the push and keeps the approval", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    const blocker = await c.ticket("Prerequisite");
+    c.lose.set("A", { times: 1 });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    await createHold(c.db, { ticketId: a, reviewRequestId: c.reviews.get(a)!, reviewerAgentId: c.workerId, reason: "Wait for the prerequisite", releaseAt: null, waits: [{ ticketId: blocker }] });
+    c.back();
+    expect(await c.outcome(a)).toBe("held");
+    expect(c.git.pushes).toEqual([]);
+    expect(c.count("A", "finish")).toBe(1); // only the push the runner never ran
+    expect(await c.events(a, "hold_started")).toEqual([expect.objectContaining({ hold: "review_hold" })]);
+    expect(await c.state(a)).toMatchObject({ systemState: "review", mergeCommit: null });
+    expect(await c.approvals(a)).not.toContain("changes_requested");
+  }, T);
+
+  it("when main moves while the runner is away, the retry sees main_moved and checks the rebuilt merge", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    c.lose.set("A", { times: 1 });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    c.git.outside("Other");
+    c.back();
+    expect(await c.outcome(a)).toBe("merged");
+    expect(c.git.pushes).toEqual(["A"]);
+    expect(c.git.has(c.git.main).sort()).toEqual(["A", "Other"]);
+    expect(c.checks.get("A")).toBe(2); // main moved, so a new tree and a second check
+    expect(await c.events(a, "attempt_failed")).toEqual([]);
+  }, T);
+
+  it("a push that did reach main before the runner went is recorded as merged and never pushed twice", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    c.lose.set("A", { times: 1, after: true });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    expect(c.git.pushes).toEqual(["A"]);
+    c.back();
+    expect(await c.outcome(a)).toBe("merged");
+    expect(c.git.pushes).toEqual(["A"]);
+    expect(fromFirstPush(c.seen)).toEqual(["finish"]);
+    expect(c.checks.get("A")).toBe(1);
+    expect((await c.state(a)).mergeCommit).toBe(c.git.landedAs("A"));
+  }, T);
+
+  it("a ticket sent back while the runner is away is not pushed, even before the runner returns", async () => {
+    const c = await setup({ mergeTrain: false });
+    const a = await c.ticket("A");
+    c.lose.set("A", { times: 1 });
+    await c.approve(a);
+    c.passChecks();
+    await c.waiting(a);
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a));
+    expect(await c.outcome(a)).not.toBe("merged");
+    expect(c.away()).toBe(true); // stopped waiting without needing the runner back
+    expect(c.git.pushes).toEqual([]);
+    expect(c.count("A", "finish")).toBe(1);
   }, T);
 });
