@@ -773,4 +773,41 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(both).toContain(own);
     expect(both).toContain(shared);
   });
+
+  it("warns once a day when all OpenCode databases together are over 35 GB, naming the total, limit and largest agents (BOS-4776)", async () => {
+    const c = (ctx = await setup());
+    const names = ["Big Agent", "Second Agent", "Third Agent", "Fourth Agent", "Fifth Agent"];
+    const agentIds = names.map((name) => randomUUID());
+    await c.db.insert(agents).values(agentIds.map((id, i) => ({ id, companyId: c.company.id, name: names[i]!, role: "worker" as const, agentKind: "opencode" })));
+    // Six databases, each under the 10 GB per-database cap, together 39 GB (over the 35 GB total).
+    const databases = [
+      ...agentIds.map((agentId, i) => ({ agentId, bytes: (9 - i) * GB, sessions: 100, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 })),
+      { agentId: null, bytes: 4 * GB, sessions: 50, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 },
+    ];
+    const totalCards = async () =>
+      (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-total-over:"));
+
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases);
+    let cards = await totalCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("39.0 GB together across 6 databases");
+    expect(cards[0]!.question).toContain("over the 35.0 GB total limit");
+    expect(cards[0]!.question).toContain("Big Agent (9.0 GB)");
+    expect(cards[0]!.question).toContain("Second Agent (8.0 GB)");
+    expect(cards[0]!.question).toContain("Fifth Agent (5.0 GB)");
+    expect(cards[0]!.question).toContain("Settings → Server and runner → Updates → Server health");
+    // No per-database cap card: every database is under 10 GB.
+    const capCards = (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((r) => r.dedupeKey?.startsWith("opencode-db-cap:"));
+    expect(capCards).toHaveLength(0);
+
+    // The same day's later reading adds no second total card.
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases);
+    expect(await totalCards()).toHaveLength(1);
+
+    // The next day, still over, gives one more card.
+    c.advance(DAY);
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, databases);
+    cards = await totalCards();
+    expect(cards).toHaveLength(2);
+  });
 });

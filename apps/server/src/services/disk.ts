@@ -3,7 +3,7 @@
 // exist, are released (uncommitted work is kept as a patch and the branch stays), and the
 // owner hears once a day while a company is over its disk cap.
 import { and, eq, gte, inArray, isNotNull, isNull, like, or } from "drizzle-orm";
-import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
+import { OPENCODE_DB_MAX_BYTES, OPENCODE_TOTAL_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, projects, runners, runs, settings, tickets } from "../db/schema.js";
 import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
@@ -307,15 +307,19 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       // and alert once a day if any database exceeds 10 GB or fails pruning twice in a row.
       let opencodeOverCapAlerted = false;
       let opencodePruneFailAlerted = false;
+      let opencodeTotalOverAlerted = false;
       if (report.opencodeDatabases) {
         const key = `opencode_dbs:${runner.id}`;
         const value = { checkedAt: at.toISOString(), databases: report.opencodeDatabases };
         await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
 
+        const totalBytes = report.opencodeDatabases.reduce((sum, d) => sum + d.bytes, 0);
+        const totalOver = report.opencodeDatabases.length > 0 && totalBytes > OPENCODE_TOTAL_MAX_BYTES;
+        const largest = [...report.opencodeDatabases].sort((a, b) => b.bytes - a.bytes).slice(0, 5);
         const overCap = report.opencodeDatabases.filter((d) => d.bytes > OPENCODE_DB_MAX_BYTES).sort((a, b) => b.bytes - a.bytes);
         const failing = report.opencodeDatabases.filter((d) => (d.consecutiveFailures ?? 0) >= 2).sort((a, b) => (b.consecutiveFailures ?? 0) - (a.consecutiveFailures ?? 0));
-        if (company && (overCap.length || failing.length)) {
-          const agentUuids = [...new Set([...overCap, ...failing].map((d) => d.agentId).filter((id): id is string => !!id && UUID_RE.test(id)))];
+        if (company && (overCap.length || failing.length || totalOver)) {
+          const agentUuids = [...new Set([...overCap, ...failing, ...largest].map((d) => d.agentId).filter((id): id is string => !!id && UUID_RE.test(id)))];
           const agentRows = agentUuids.length
             ? await db
                 .select({ id: agents.id, name: agents.name })
@@ -327,8 +331,29 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             return agentRows.find((a) => a.id === agentId)?.name ?? agentId;
           };
 
+          if (totalOver) {
+            const listed = largest.map((d) => `${nameOf(d.agentId)} (${gb(d.bytes)})`);
+            const rows = await db
+              .insert(decisions)
+              .values({
+                companyId: runner.companyId,
+                kind: "question",
+                tier: "owner",
+                question:
+                  `${company.name}'s OpenCode history databases hold ${gb(totalBytes)} together across ${report.opencodeDatabases.length} database${report.opencodeDatabases.length === 1 ? "" : "s"}, over the ${gb(OPENCODE_TOTAL_MAX_BYTES)} total limit. The largest are ${listed.join(", ")}.` +
+                  ` This is a warning: nothing is stopped by it. The runner's hourly clean-up deletes the oldest sessions across all databases, but never a session in use or touched in the last 24 hours, and stops deleting once the total is near the limit; if the total is still over after a clean-up pass you get this card at most once a day.` +
+                  ` Check free disk space under Settings → Server and runner → Updates → Server health and runner status under Settings → Server and runner → Runner.`,
+                options: ["Got it"],
+                recommendedOption: "Got it",
+                dedupeKey: `opencode-total-over:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
+                context: { type: "question" },
+              })
+              .onConflictDoNothing()
+              .returning({ id: decisions.id });
+            opencodeTotalOverAlerted = rows.length > 0;
+          }
+
           if (overCap.length) {
-            const totalBytes = report.opencodeDatabases.reduce((sum, d) => sum + d.bytes, 0);
             const listed = overCap
               .slice(0, 5)
               .map((d) => `${nameOf(d.agentId)} (${gb(d.bytes)}, ${d.sessions} sessions, oldest ${ageDays(d.oldestSessionAgeMs)})`);
@@ -391,7 +416,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       }
       // BOS-2380: the server's own disk and database size ride on this hourly pass; one notice a day, and a failure here never fails the report.
       await health.checkWarnings().catch((err) => console.error("[data-health] check failed:", err instanceof Error ? err.message : err));
-      return { released, alerted, capBytes: cap, lowSpaceAlerted, scratchAlerted, opencodeOverCapAlerted, opencodePruneFailAlerted };
+      return { released, alerted, capBytes: cap, lowSpaceAlerted, scratchAlerted, opencodeOverCapAlerted, opencodePruneFailAlerted, opencodeTotalOverAlerted };
     },
   };
 }

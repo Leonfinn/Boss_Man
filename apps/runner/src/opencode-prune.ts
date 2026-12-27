@@ -28,6 +28,12 @@
 // its own folder, checks the copy (integrity_check, session count) and writes a marker. If that
 // fails, nothing in that database is deleted. The copy is removed after BACKUP_KEEP_DAYS.
 //
+// All databases together (BOS-4776): the age and per-database caps can leave several databases over
+// the 35 GB combined ceiling. After those passes, the total is added up and, when over, the oldest
+// sessions across every database go first until the total is about 31.5 GB. Sessions touched in the
+// last 24 hours and sessions in use are never deleted for the total; if the total is still over after
+// a pass, the server warns the owner once a day instead of deleting more.
+//
 // Agent homes are the agent's (BOS-321 treats agents as untrusted), so OpenCode is never started
 // inside one: it runs from a runner-owned empty folder (OpenCode loads project plugins from the
 // folders above its cwd) with only the base environment, and links in an agent home are refused.
@@ -35,7 +41,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { OPENCODE_DB_MAX_BYTES, type OpencodeDatabaseReport } from "@boss-man/shared";
+import { OPENCODE_DB_MAX_BYTES, OPENCODE_TOTAL_MAX_BYTES, type OpencodeDatabaseReport } from "@boss-man/shared";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { BASE_ENV_KEYS } from "./session-manager.js";
 
@@ -47,6 +53,15 @@ export interface OpencodePruneOptions {
   keepDays: number;
   /** Per-database size cap in bytes (default 10 GB, 0 = off): oldest non-active sessions go when a DB stays over this (BOS-4049). */
   maxDbBytes?: number;
+  /** Combined size limit in bytes across all OpenCode databases (default 35 GB, 0 = off): when over, oldest sessions across all databases go first (BOS-4776). */
+  totalMaxBytes?: number;
+  /** When the combined limit is exceeded, delete oldest sessions until the total is at most this (default 90% of totalMaxBytes, about 31.5 GB). */
+  totalTrimTargetBytes?: number;
+  /** Total-limit trimming never deletes a session touched more recently than this (default 24 hours; BOS-4776). */
+  totalMinAgeMs?: number;
+  /** Most total-limit delete rounds per pass (default 50) and wall-clock budget (default 5 minutes). */
+  maxTotalBatches?: number;
+  maxTotalMs?: number;
   /** At most this many sessions per database per pass, so one pass stays short. */
   batch?: number;
   /** XDG data folders that may hold an `opencode/opencode.db`. */
@@ -359,9 +374,22 @@ const defaultFreeBytes = (dir: string) => {
 /** BOS-3475, BOS-4049: default 3-day retention matches resume needs and keeps active OpenCode databases well under the 10 GB per-agent / 35 GB total ceiling. */
 export const DEFAULT_KEEP_DAYS = 3;
 export const DEFAULT_MAX_DB_BYTES = OPENCODE_DB_MAX_BYTES;
+/** BOS-4776: 35 GB together across all databases on one runner. */
+export const DEFAULT_TOTAL_MAX_BYTES = OPENCODE_TOTAL_MAX_BYTES;
+/** Trim to this share of the total limit so an hour of growth does not put it straight back over (about 31.5 GB for 35 GB). */
+export const DEFAULT_TOTAL_TRIM_TARGET_RATIO = 0.9;
+/**
+ * BOS-4776: total-limit trimming never deletes a session touched in the last 24 hours. That keeps the last day's
+ * history for looking into a failed run, stays clear of runs that just ended, and still leaves room for the limit
+ * (about 13 GB a day, so 35 GB holds roughly two and a half days). Sessions in use are never deleted at any age.
+ */
+export const DEFAULT_TOTAL_MIN_AGE_HOURS = 24;
+export const DEFAULT_TOTAL_MIN_AGE_MS = DEFAULT_TOTAL_MIN_AGE_HOURS * 3_600_000;
 const DEFAULT_BATCH = 50;
 const DEFAULT_MAX_CAP_BATCHES = 10;
 const DEFAULT_MAX_CAP_MS = 5 * 60_000;
+const DEFAULT_MAX_TOTAL_BATCHES = 50;
+const DEFAULT_MAX_TOTAL_MS = 5 * 60_000;
 const SESSION_ID = /^ses_[A-Za-z0-9]+$/;
 
 /** Strip absolute file paths from failure reasons shown on owner cards (BOS-4049). */
@@ -387,6 +415,15 @@ export function maxDbBytesFrom(value: string | undefined, warn?: (m: string) => 
   if (Number.isInteger(n) && n >= 0) return n * 1024 ** 3;
   warn?.(`BOSSMAN_OPENCODE_MAX_DB_GB=${JSON.stringify(value.slice(0, 40))} isn't a whole number of GB: using ${DEFAULT_MAX_DB_BYTES / 1024 ** 3}`);
   return DEFAULT_MAX_DB_BYTES;
+}
+
+/** BOS-4776: BOSSMAN_OPENCODE_TOTAL_MAX_GB, whole GB across all OpenCode databases on one runner (0 turns it off). Anything else falls back to 35 GB. */
+export function totalMaxBytesFrom(value: string | undefined, warn?: (m: string) => void): number {
+  if (value === undefined || value.trim() === "") return DEFAULT_TOTAL_MAX_BYTES;
+  const n = Number(value);
+  if (Number.isInteger(n) && n >= 0) return n * 1024 ** 3;
+  warn?.(`BOSSMAN_OPENCODE_TOTAL_MAX_GB=${JSON.stringify(value.slice(0, 40))} isn't a whole number of GB: using ${DEFAULT_TOTAL_MAX_BYTES / 1024 ** 3}`);
+  return DEFAULT_TOTAL_MAX_BYTES;
 }
 
 const DAY = 86_400_000;
@@ -576,7 +613,8 @@ export async function inspectOpencodeDatabases(opts: {
 export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise<OpencodePruneResult> {
   const result: OpencodePruneResult = { databases: 0, deleted: 0, failed: 0, reclaimedBytes: 0, converted: 0, backedUp: 0, vacuumBlocked: 0, deferred: 0, deferredDataHomes: [] };
   const maxDbBytes = opts.maxDbBytes ?? DEFAULT_MAX_DB_BYTES;
-  if (!(opts.keepDays > 0) && !(maxDbBytes > 0)) return result;
+  const totalMaxBytes = opts.totalMaxBytes ?? DEFAULT_TOTAL_MAX_BYTES;
+  if (!(opts.keepDays > 0) && !(maxDbBytes > 0) && !(totalMaxBytes > 0)) return result;
   const bin = opts.bin ?? "opencode";
   const batch = opts.batch ?? DEFAULT_BATCH;
   const log = opts.log ?? (() => {});
@@ -610,6 +648,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
   }
 
   const seenKeys = new Set<string>();
+  const failedKeys = new Set<string>();
   const recordOutcome = (key: string, failed: boolean, reason: string) => {
     if (!opts.failureCounts) return;
     if (failed) {
@@ -632,6 +671,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
     const failDb = (reason: string) => {
       result.failed++;
       dbFailed = true;
+      failedKeys.add(key);
       if (!dbFailureReason) dbFailureReason = sanitizeFailureReason(reason);
     };
     if ("refused" in db) {
@@ -890,6 +930,251 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
       if (capOut.enoent) return result;
     }
     recordOutcome(key, dbFailed, dbFailureReason);
+  }
+
+  // BOS-4776: the 10 GB per-database cap and the 3-day age limit do not stop several databases together exceeding
+  // 35 GB. After those passes, add every database up; when the total is over, delete the oldest sessions across all
+  // databases first (never one in use or touched in the last 24 hours), trimming to about 90% of the limit. This uses
+  // the same idle hold, bounded window, backup check and space reclaim as the per-database clean-up.
+  if (totalMaxBytes > 0 && !retryOnly) {
+    const paths: Array<{ dataHome: string; file: string; key: string; size: number }> = [];
+    for (const dataHome of opts.dataHomes) {
+      const db = databaseFile(dataHome, opts.agentsRoot);
+      if (!db || "refused" in db) continue;
+      let size = 0;
+      try {
+        size = dbFileSize(db.file);
+      } catch {
+        continue;
+      }
+      paths.push({ dataHome, file: db.file, key: backupKey(dataHome), size });
+    }
+    const initialTotal = paths.reduce((sum, p) => sum + p.size, 0);
+    if (initialTotal > totalMaxBytes) {
+      type TotalState = {
+        dataHome: string;
+        file: string;
+        key: string;
+        agentId: string | null;
+        agentHome: boolean;
+        env: NodeJS.ProcessEnv;
+        cutPath: string;
+        fileBytes: number;
+        liveBytes: number;
+        freelistBytes: number;
+        backupReady: boolean;
+        failed: boolean;
+        blocked: boolean;
+        deletable: boolean;
+        eligible: Array<{ id: string; time_updated: number }> | null;
+      };
+      const states: TotalState[] = [];
+      for (const p of paths) {
+        let probe: ProbeReport | null = null;
+        try {
+          probe = await inChild<ProbeReport>(PROBE_WORKER, { file: p.file }, 30_000);
+        } catch {
+          probe = null;
+        }
+        const agentId = agentIdFor(p.dataHome, opts.agentsRoot);
+        states.push({
+          dataHome: p.dataHome,
+          file: p.file,
+          key: p.key,
+          agentId,
+          agentHome: agentId !== null,
+          env: opencodeEnvFor(opts.env ?? process.env, p.dataHome, configHome),
+          cutPath: path.join(backupDir, `${p.key}.vacuum-cut`),
+          fileBytes: p.size,
+          liveBytes: probe ? probe.liveBytes : p.size,
+          freelistBytes: probe ? probe.freelistBytes : 0,
+          backupReady: false,
+          failed: failedKeys.has(p.key),
+          blocked: false,
+          deletable: !opts.onlyDataHomes || opts.onlyDataHomes.has(p.dataHome),
+          eligible: null,
+        });
+      }
+      const minCutoff = Math.floor(now - Math.max(0, opts.totalMinAgeMs ?? DEFAULT_TOTAL_MIN_AGE_MS));
+      const trimTarget = Math.max(0, Math.floor(opts.totalTrimTargetBytes ?? totalMaxBytes * DEFAULT_TOTAL_TRIM_TARGET_RATIO));
+      const maxTotalBatches = Math.max(1, Math.floor(opts.maxTotalBatches ?? DEFAULT_MAX_TOTAL_BATCHES));
+      const maxTotalMs = Math.max(1_000, Math.floor(opts.maxTotalMs ?? DEFAULT_MAX_TOTAL_MS));
+      const totalStarted = Date.now();
+      const sumFile = () => states.reduce((sum, s) => sum + s.fileBytes, 0);
+      const sumLive = () => states.reduce((sum, s) => sum + s.liveBytes, 0);
+      let totalDeleted = 0;
+      let hitEnoentTotal = false;
+
+      const failState = (s: TotalState, reason: string) => {
+        if (s.failed) return;
+        s.failed = true;
+        failedKeys.add(s.key);
+        result.failed++;
+        recordOutcome(s.key, true, reason);
+        log(`OpenCode session prune: total-limit clean-up failed in ${s.dataHome}: ${sanitizeFailureReason(reason)}`);
+      };
+
+      const listEligible = async (s: TotalState, active: Set<string>): Promise<"enoent" | Array<{ id: string; time_updated: number }> | null> => {
+        const listed = await run(bin, ["db", `select id, time_updated from session where time_updated < ${minCutoff} order by time_updated limit ${batch + active.size}`, "--format", "json"], s.env, cwd);
+        if (listed.code === 127) return "enoent"; // no OpenCode on this runner: nothing of ours wrote these
+        if (listed.code !== 0) {
+          const msg = listed.stderr.trim().slice(0, 300);
+          log(`OpenCode session prune: couldn't list sessions for the total limit in ${s.dataHome}: ${msg}`);
+          failState(s, msg ? `couldn't list sessions: ${msg}` : "couldn't list sessions");
+          return null;
+        }
+        try {
+          const rows = JSON.parse(listed.stdout.trim() || "[]") as Array<{ id?: unknown; time_updated?: unknown }>;
+          return rows
+            .map((r) => ({ id: String(r.id ?? ""), time_updated: Number(r.time_updated) }))
+            .filter((r) => SESSION_ID.test(r.id) && Number.isFinite(r.time_updated) && r.time_updated < minCutoff && !active.has(r.id))
+            .sort((a, b) => a.time_updated - b.time_updated || a.id.localeCompare(b.id))
+            .slice(0, batch);
+        } catch {
+          log(`OpenCode session prune: unexpected output listing sessions for the total limit in ${s.dataHome}`);
+          failState(s, "unexpected output listing sessions");
+          return null;
+        }
+      };
+
+      for (let round = 0; round < maxTotalBatches && Date.now() - totalStarted < maxTotalMs; round++) {
+        if (sumFile() <= trimTarget || sumLive() <= trimTarget) break;
+        const active = new Set(opts.activeSessionIds?.() ?? []);
+        const candidates = states.filter((s) => s.deletable && !s.failed && !s.blocked);
+        for (const s of candidates) {
+          if (s.eligible !== null) continue;
+          const listed = await listEligible(s, active);
+          if (listed === "enoent") {
+            hitEnoentTotal = true;
+            break;
+          }
+          if (listed !== null) s.eligible = listed;
+        }
+        if (hitEnoentTotal) break;
+        let chosen: TotalState | null = null;
+        let chosenHead = Infinity;
+        for (const s of candidates) {
+          const head = s.eligible?.[0];
+          if (!head) continue;
+          if (!chosen || head.time_updated < chosenHead || (head.time_updated === chosenHead && s.dataHome < chosen.dataHome)) {
+            chosen = s;
+            chosenHead = head.time_updated;
+          }
+        }
+        if (!chosen) break;
+        let otherNext: number | undefined;
+        for (const s of candidates) {
+          if (s === chosen) continue;
+          const head = s.eligible?.[0];
+          if (!head) continue;
+          if (otherNext === undefined || head.time_updated < otherNext) otherNext = head.time_updated;
+        }
+        const toDelete: Array<{ id: string; time_updated: number }> = [];
+        for (const e of chosen.eligible ?? []) {
+          if (toDelete.length >= batch) break;
+          if (toDelete.length > 0 && otherNext !== undefined && e.time_updated >= otherNext) break;
+          toDelete.push(e);
+        }
+        if (!toDelete.length) break;
+        if (!chosen.backupReady) {
+          const backup = await ensureBackup(chosen.dataHome, chosen.file, backupDir, opts, now, log);
+          if (!backup) {
+            failState(chosen, "backup failed or not enough free disk");
+            continue;
+          }
+          if (backup === "made") result.backedUp++;
+          chosen.backupReady = true;
+        }
+        const target = chosen;
+        const failChosen = (reason: string) => failState(target, reason);
+        let deletedHere = 0;
+        let yielded = false;
+        const runRound = async ({ shouldYield }: { shouldYield: () => boolean }): Promise<void> => {
+          for (const e of toDelete) {
+            if (shouldYield()) {
+              yielded = true;
+              return;
+            }
+            if (new Set(opts.activeSessionIds?.() ?? []).has(e.id)) {
+              target.eligible = (target.eligible ?? []).filter((x) => x.id !== e.id);
+              continue;
+            }
+            const r = await run(bin, ["session", "delete", e.id], target.env, cwd);
+            if (r.code === 127) {
+              hitEnoentTotal = true;
+              return;
+            }
+            if (r.code !== 0) {
+              const msg = r.stderr.trim().slice(0, 300);
+              log(`OpenCode session prune: couldn't delete ${e.id} in ${target.dataHome}: ${msg}`);
+              failChosen(`couldn't delete ${e.id}: ${msg}`);
+              return;
+            }
+            result.deleted++;
+            deletedHere++;
+            target.eligible = (target.eligible ?? []).filter((x) => x.id !== e.id);
+          }
+          if (shouldYield()) {
+            yielded = true;
+            return;
+          }
+          const st = await reclaim(target.file, target.cutPath, target.agentHome, opts, now, result, log, failChosen, true, shouldYield, Boolean(opts.whileDatabaseIdle));
+          if (st) {
+            target.fileBytes = st.fileBytes;
+            target.liveBytes = st.liveBytes;
+            target.freelistBytes = st.freelistBytes;
+            if (st.yielded) yielded = true;
+          } else {
+            try {
+              target.fileBytes = dbFileSize(target.file);
+            } catch {
+              /* the file is gone */
+            }
+          }
+        };
+        if (opts.whileDatabaseIdle) {
+          const deferrals = opts.deferralCounts;
+          const after = Math.max(1, Math.floor(opts.boundedAfterDeferrals ?? 6));
+          let ran = await opts.whileDatabaseIdle(target.agentId, runRound);
+          if (ran === null && deferrals && (deferrals.get(target.key) ?? 0) + 1 >= after) {
+            log(`OpenCode session prune: ${target.dataHome} deferred ${(deferrals.get(target.key) ?? 0) + 1} times in a row; holding its new runs for one bounded clean-up of the total limit`);
+            ran = await opts.whileDatabaseIdle(target.agentId, runRound, { waitMs: opts.boundedWaitMs ?? 10 * 60_000, workMs: opts.boundedWorkMs ?? 2 * 60_000 });
+            if (ran === null) {
+              deferrals.delete(target.key);
+              log(`OpenCode session prune: ${target.dataHome}'s run did not end within the bounded window; counted as a failure`);
+              failChosen("agent kept running; clean-up could not start after repeated deferrals");
+              result.deferred++;
+              result.deferredDataHomes.push(target.dataHome);
+              target.blocked = true;
+            }
+          }
+          if (ran === null && !target.blocked) {
+            deferrals?.set(target.key, (deferrals.get(target.key) ?? 0) + 1);
+            result.deferred++;
+            result.deferredDataHomes.push(target.dataHome);
+            log(`OpenCode session prune: ${target.dataHome} deferred because an OpenCode run is live; retrying in ${retryLabel}`);
+            target.blocked = true;
+          } else if (ran !== null) {
+            deferrals?.delete(target.key);
+          }
+        } else {
+          await runRound({ shouldYield: () => false });
+        }
+        totalDeleted += deletedHere;
+        if (yielded) {
+          result.deferred++;
+          result.deferredDataHomes.push(target.dataHome);
+          target.blocked = true;
+          log(`OpenCode session prune: ${target.dataHome} yielded to a waiting OpenCode run while trimming the total limit; resuming in ${retryLabel}`);
+        }
+        if (hitEnoentTotal) break;
+      }
+      if (totalDeleted > 0) {
+        log(`OpenCode session prune: all databases held ${gib(initialTotal)} together (limit ${gib(totalMaxBytes)}); deleted ${totalDeleted} oldest session(s) across them (now ${gib(sumFile())} on disk, ${gib(sumLive())} live)`);
+      } else if (!hitEnoentTotal) {
+        log(`OpenCode session prune: all databases hold ${gib(sumFile())} together (limit ${gib(totalMaxBytes)}); no session was old or idle enough to delete`);
+      }
+    }
   }
   if (!retryOnly && !opts.onlyDataHomes && opts.failureCounts) {
     for (const k of [...opts.failureCounts.keys()]) {

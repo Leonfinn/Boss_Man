@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { summariseOpencodeDatabases } from "@boss-man/shared";
-import { inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "../src/opencode-prune.js";
+import { inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, totalMaxBytesFrom, type OpencodePruneFailureState } from "../src/opencode-prune.js";
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-opencode-db.mjs");
 const DAY = 86_400_000;
@@ -30,6 +30,14 @@ function dataHome(root: string, name: string, ages: Record<string, number>, opts
   db.close();
   writeFileSync(path.join(dir, "opencode", "sessions.json"), JSON.stringify(sessions));
   return dir;
+}
+function addPayload(dir: string, ids: string[], bytes = 120_000) {
+  const db = new DatabaseSync(path.join(dir, "opencode", "opencode.db"));
+  db.exec("create table payload (session_id text, body text)");
+  const ins = db.prepare("insert into payload (session_id, body) values (?, ?)");
+  const chunk = "x".repeat(bytes);
+  for (const id of ids) ins.run(id, chunk);
+  db.close();
 }
 const left = (dir: string) => (JSON.parse(readFileSync(path.join(dir, "opencode", "sessions.json"), "utf8")) as Array<{ id: string }>).map((s) => s.id).sort();
 const calls = (dir: string) => readFileSync(path.join(dir, "opencode", "calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
@@ -255,7 +263,7 @@ describe("OpenCode session prune (BOS-616)", () => {
     const { root, bin, stateDir } = setup();
     const main = dataHome(root, "main", { ses_a: 30 });
     const logs: string[] = [];
-    expect(await pruneOpencodeSessions({ keepDays: 0, maxDbBytes: 0, dataHomes: [main], stateDir, bin, now: NOW })).toMatchObject({ databases: 0, deleted: 0, failed: 0 });
+    expect(await pruneOpencodeSessions({ keepDays: 0, maxDbBytes: 0, totalMaxBytes: 0, dataHomes: [main], stateDir, bin, now: NOW })).toMatchObject({ databases: 0, deleted: 0, failed: 0 });
     expect(await pruneOpencodeSessions({ keepDays: 14, dataHomes: [main], stateDir, bin: path.join(root, "no-such-opencode"), now: NOW, log: (m) => logs.push(m) })).toMatchObject({ databases: 1, deleted: 0, failed: 0 });
     expect(logs).toEqual([]);
     fakeControl(main, { listFail: true });
@@ -450,12 +458,23 @@ describe("OpenCode session prune (BOS-616)", () => {
       10 * 1024 ** 3,
       10 * 1024 ** 3,
     ]);
+    // BOS-4776: the combined total limit defaults to 35 GB and 0 turns it off.
+    expect([totalMaxBytesFrom(undefined, warn), totalMaxBytesFrom("", warn), totalMaxBytesFrom("0", warn), totalMaxBytesFrom("40", warn), totalMaxBytesFrom("-1", warn), totalMaxBytesFrom("2.5", warn)]).toEqual([
+      35 * 1024 ** 3,
+      35 * 1024 ** 3,
+      0,
+      40 * 1024 ** 3,
+      35 * 1024 ** 3,
+      35 * 1024 ** 3,
+    ]);
     // Junk is said out loud, not quietly replaced.
     expect(warned).toEqual([
       'BOSSMAN_OPENCODE_SESSION_DAYS="-3" isn\'t a whole number of days: using 3',
       'BOSSMAN_OPENCODE_SESSION_DAYS="2w" isn\'t a whole number of days: using 3',
       'BOSSMAN_OPENCODE_MAX_DB_GB="-1" isn\'t a whole number of GB: using 10',
       'BOSSMAN_OPENCODE_MAX_DB_GB="2.5" isn\'t a whole number of GB: using 10',
+      'BOSSMAN_OPENCODE_TOTAL_MAX_GB="-1" isn\'t a whole number of GB: using 35',
+      'BOSSMAN_OPENCODE_TOTAL_MAX_GB="2.5" isn\'t a whole number of GB: using 35',
     ]);
   });
 
@@ -1011,5 +1030,87 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(left(georgeHome)).toEqual(["ses_gNew"]);
     expect(deferrals.size).toBe(0);
     expect(failures.size).toBe(0);
+  });
+
+  it("trims several databases each under the 10 GB cap to under the combined total limit, oldest sessions first across all of them (BOS-4776)", async () => {
+    const { root, bin, stateDir } = setup();
+    // Every session is younger than keepDays (3 days), so age pruning deletes nothing; each database is far under
+    // the 10 GB per-database cap. Only the combined total limit can trim them (the old code deletes nothing here).
+    const a = dataHome(root, "a", { ses_a1: 2.8, ses_a2: 1.2 });
+    const b = dataHome(root, "b", { ses_b1: 2.5, ses_b2: 1.5 });
+    const c = dataHome(root, "c", { ses_c1: 2.2, ses_c2: 1.0 });
+    for (const [home, ids] of [[a, ["ses_a1", "ses_a2"]], [b, ["ses_b1", "ses_b2"]], [c, ["ses_c1", "ses_c2"]]] as const) {
+      addPayload(home, [...ids]);
+      fakeControl(home, { deleteFromSqlite: true });
+    }
+    const before = await inspectOpencodeDatabases({ dataHomes: [a, b, c], now: NOW });
+    expect(Math.max(...before.map((d) => d.bytes))).toBeLessThan(10 * 1024 ** 3);
+    const beforeTotal = before.reduce((sum, d) => sum + d.bytes, 0);
+    const totalMaxBytes = Math.floor(beforeTotal * 0.8);
+    const totalTrimTargetBytes = Math.floor(beforeTotal * 0.4);
+    expect(totalMaxBytes).toBeGreaterThan(Math.max(...before.map((d) => d.bytes))); // each database alone is under the limit
+
+    const logs: string[] = [];
+    const r = await pruneOpencodeSessions({
+      keepDays: 3,
+      maxDbBytes: 10 * 1024 ** 3,
+      totalMaxBytes,
+      totalTrimTargetBytes,
+      dataHomes: [a, b, c],
+      stateDir,
+      whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => false }),
+      freeBytes: () => 1024 ** 4,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+      log: (m: string) => logs.push(m),
+    });
+    expect(r.failed).toBe(0);
+    const after = await inspectOpencodeDatabases({ dataHomes: [a, b, c], now: NOW });
+    const afterTotal = after.reduce((sum, d) => sum + d.bytes, 0);
+    expect(afterTotal).toBeLessThan(totalMaxBytes);
+    expect(afterTotal).toBeLessThanOrEqual(totalTrimTargetBytes);
+    // The four oldest sessions across the three databases went; the two youngest (1.2 days and 1.0 days) stay.
+    expect(left(a)).toEqual(["ses_a2"]);
+    expect(left(b)).toEqual([]);
+    expect(left(c)).toEqual(["ses_c2"]);
+    expect(r.deleted).toBe(4);
+    expect(logs.join("\n")).toMatch(/all databases held .* together \(limit .*\); deleted 4 oldest session\(s\) across them/);
+  });
+
+  it("never deletes a session in use or younger than the 24-hour minimum age to meet the total limit (BOS-4776)", async () => {
+    const { root, bin, stateDir } = setup();
+    // ses_active is old enough but in use; ses_young (12 h) and ses_young2 (21.6 h) are younger than the 24-hour minimum.
+    // Only ses_old (2 days) and ses_old2 (1.8 days) may be deleted, even though the total stays well over the limit.
+    const a = dataHome(root, "a", { ses_active: 2.5, ses_old: 2.0, ses_young: 0.5 });
+    const b = dataHome(root, "b", { ses_old2: 1.8, ses_young2: 0.9 });
+    for (const [home, ids] of [[a, ["ses_active", "ses_old", "ses_young"]], [b, ["ses_old2", "ses_young2"]]] as const) {
+      addPayload(home, [...ids]);
+      fakeControl(home, { deleteFromSqlite: true });
+    }
+    const before = await inspectOpencodeDatabases({ dataHomes: [a, b], now: NOW });
+    const beforeTotal = before.reduce((sum, d) => sum + d.bytes, 0);
+    const totalMaxBytes = Math.floor(beforeTotal * 0.4);
+    const r = await pruneOpencodeSessions({
+      keepDays: 3,
+      maxDbBytes: 10 * 1024 ** 3,
+      totalMaxBytes,
+      totalTrimTargetBytes: 1,
+      dataHomes: [a, b],
+      stateDir,
+      activeSessionIds: () => ["ses_active"],
+      whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => false }),
+      freeBytes: () => 1024 ** 4,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+    });
+    expect(r).toMatchObject({ deleted: 2, failed: 0 });
+    expect(left(a)).toEqual(["ses_active", "ses_young"]);
+    expect(left(b)).toEqual(["ses_young2"]);
+    const deletedIds = [a, b].flatMap((home) => calls(home).filter((c) => c[0] === "session").map((c) => c[2]));
+    expect(deletedIds.sort()).toEqual(["ses_old", "ses_old2"]);
+    const after = await inspectOpencodeDatabases({ dataHomes: [a, b], now: NOW });
+    expect(after.reduce((sum, d) => sum + d.bytes, 0)).toBeGreaterThan(totalMaxBytes);
   });
 });

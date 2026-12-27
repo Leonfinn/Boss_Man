@@ -270,6 +270,8 @@ export type DiskReport = Omit<Extract<RunnerEvent, { type: "runner.disk" }>, "ty
 export type OpencodeDatabaseReport = NonNullable<DiskReport["opencodeDatabases"]>[number];
 /** BOS-4049: per-database OpenCode session DB ceiling (10 GB). Prune trims oldest idle sessions above this and the server alerts the owner. */
 export const OPENCODE_DB_MAX_BYTES = 10 * 1024 ** 3;
+/** BOS-4776: the combined ceiling for all OpenCode session databases on one runner (the 10 GB per-database cap still applies too). */
+export const OPENCODE_TOTAL_MAX_BYTES = 35 * 1024 ** 3;
 
 export const JournalEntry = z.object({ seq: z.number().int().positive(), at: z.string(), event: RunnerEvent });
 export type JournalEntry = z.infer<typeof JournalEntry>;
