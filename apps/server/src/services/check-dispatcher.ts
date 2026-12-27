@@ -481,16 +481,33 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       await queue.progress(msg.jobId, runnerId, msg.tail);
     },
 
-    /** A runner said hello with the jobs it is running: any this runner was given but does not list are gone (it restarted). */
     /** The checks at once this runner reported in hello, or undefined (older runner, or none said yet). Settings → Checks shows the smaller of this and check_slots. */
     runnerSlots: (runnerId: string): number | undefined => runnerSlots.get(runnerId),
 
-    async onHello(runnerId: string, running: string[] | undefined, slots?: number) {
+    /**
+     * A runner said hello with the jobs it is running. Jobs it was given before `helloAt` that it no longer lists go back
+     * in line (it restarted); jobs it lists that the server does not have running on this runner (stopped while it was
+     * disconnected, or given to another machine) are cancelled on it so they cannot run on beside a new job (BOS-4839).
+     * `helloAt` is taken right before the runner is marked connected: a pump in between may already have sent it a job its
+     * hello couldn't list, and that job (started at or after `helloAt`) must neither be re-queued nor cancelled.
+     */
+    async onHello(runnerId: string, running: string[] | undefined, slots?: number, helloAt?: Date) {
       if (slots) runnerSlots.set(runnerId, slots);
       else runnerSlots.delete(runnerId);
-      const mine = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.state, "running"), eq(checkJobs.runnerId, runnerId)));
+      const mine = await db
+        .select({ id: checkJobs.id, startedAt: checkJobs.startedAt })
+        .from(checkJobs)
+        .where(and(eq(checkJobs.state, "running"), eq(checkJobs.runnerId, runnerId)));
+      const mineIds = new Set(mine.map((r) => r.id));
       const alive = new Set(running ?? []);
-      for (const { id } of mine) if (!alive.has(id)) await queue.requeue(id, "The runner restarted or lost this check, so it was put back in line.");
+      for (const { id, startedAt } of mine) {
+        if (!alive.has(id) && (!helloAt || (startedAt && startedAt < helloAt))) {
+          await queue.requeue(id, "The runner restarted or lost this check, so it was put back in line.");
+        }
+      }
+      for (const id of alive) {
+        if (!mineIds.has(id)) deps.send(runnerId, { type: "check.cancel", jobId: id });
+      }
       await pump();
     },
 
