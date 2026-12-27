@@ -70,7 +70,7 @@ Downtime is only steps 3 to 5, about 30 to 60 minutes, mainly the final data cop
 docker compose exec -T db psql -U bossman bossman -v ON_ERROR_STOP=1 -c "delete from settings where key = 'moved_away'"
 ```
 
-(Not yet confirmed on a Docker host: on 24 December 2026 this line was run as written on Postgres 17, with a stand-in for `docker compose exec`.)
+(Confirmed on a GitHub Ubuntu machine with Docker, 26 December 2026: this line was run as written against the `db` service in `docker-compose.yml`.)
 
 ## 4. The commands
 
@@ -205,7 +205,7 @@ Now mark this copy as moved away. The old host keeps a full copy of the data, an
 docker compose exec -T db psql -U bossman bossman -v ON_ERROR_STOP=1 -c "insert into settings (key, value) select 'moved_away', jsonb_build_object('systemIdentifier', system_identifier::text, 'markedAt', now()) from pg_control_system() on conflict (key) do update set value = excluded.value"
 ```
 
-(Not yet confirmed on a Docker host: on 24 December 2026 this line was run as written on Postgres 17, with a stand-in for `docker compose exec`. The mark only helps a copy whose Boss Man is new enough to read it: the old host runs the commit you moved, so the guard is there from the first move after it shipped. If the command fails, say so before going on: the old host is then not protected. If a server cannot read the mark when it starts, it takes charge as usual and logs `could not read the moved-away mark`.)
+(Confirmed on a GitHub Ubuntu machine with Docker, 26 December 2026: this line was run as written against the `db` service in `docker-compose.yml`. The mark only helps a copy whose Boss Man is new enough to read it: the old host runs the commit you moved, so the guard is there from the first move after it shipped. If the command fails, say so before going on: the old host is then not protected. If a server cannot read the mark when it starts, it takes charge as usual and logs `could not read the moved-away mark`.)
 
 4. Copy the backup and `bossman-final.name` (both to the new host's folder above `src/`), `secrets/`, the old `.env` **under another name** (for example `.env.old-host`), `$BOSSMAN_DATA` (without `postgres/`, which is rebuilt from the dump, but **including** `tailscale/` and `ntfy/`) and the whole deployer folder `$D` (`inbox`, `outbox`, `state`, `proxy/active.caddy` naming the live colour, `host-deployer.sh`, and `host.conf` only if you have one: it is optional) to the new host. **Never copy the old `.env` over the new host's `.env`** from stage 1: it would bring back the old host's data and deployer paths, bind addresses, portal URL and Docker group id, and the stack would fail during downtime. On the new host, compare the two files and carry over only the secrets that differ (for example `POSTGRES_PASSWORD`, which must match the old host's); or skip the copy if stage 1 already set every secret. Use the tool you trust (`rsync -a` keeps owners and times; **Unconfirmed**: check it is installed with `command -v rsync`). Note which colour is live (`grep reverse_proxy $D/proxy/active.caddy`). Compare checksums of `master.key` and the backup on both sides. Run this in the folder you run compose from, on each host; both must print the same two lines:
 

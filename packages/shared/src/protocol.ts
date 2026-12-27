@@ -25,9 +25,9 @@ export function cutPermissionDetail(text: string): string {
   return text.slice(0, PERMISSION_DETAIL_MAX - DETAIL_TAIL - DETAIL_CUT_MARK.length) + DETAIL_CUT_MARK + text.slice(-DETAIL_TAIL);
 }
 
-/** One window of Google's Antigravity allowance on the wire (BOS-3379); `resetsAt` is ISO or null. */
+/** One window of Google's Antigravity allowance on the wire (BOS-3379, BOS-4098); `resetsAt` is ISO or null. */
 const AgyWindowWire = z.object({
-  group: z.enum(["gemini", "partner"]),
+  group: z.string().min(1).max(64).regex(/^[a-z0-9_]+$/),
   window: z.enum(["five_hour", "weekly"]),
   remainingFraction: z.number().min(0).max(1),
   resetsAt: z.string().max(40).nullable(),
@@ -149,7 +149,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     type: z.literal("runner.antigravity"),
     version: z.string().max(60).nullable(),
     signedIn: z.union([z.boolean(), z.literal("unknown")]),
-    windows: z.array(AgyWindowWire).max(8),
+    windows: z.array(AgyWindowWire).max(32),
     readAt: z.string().max(40),
     error: z.string().max(300).optional(),
     /** The owner pressed Sign out on this runner and hasn't signed in since: not signed in is expected, not a lapse. */
@@ -728,6 +728,13 @@ export type WorkerMessage = z.infer<typeof WorkerMessage>;
 export const WorkerCommand = z.discriminatedUnion("type", [CheckRunCommand, CheckCancelCommand, CheckAckCommand]);
 export type WorkerCommand = z.infer<typeof WorkerCommand>;
 
+/**
+ * The ticket's copy holds changes its branch doesn't: `files` are the author's to commit, `foreign` (BOS-1231) are not.
+ * BOS-4619: a staged undo of the copy's own commits is listed in `files` (never moved). When the reflogs can't tell an
+ * undo from a copy that fell behind, its files appear in both lists: refused as uncommitted, and never offered to commit.
+ */
+export type UncommittedFiles = { files: string[]; foreign?: string[] };
+
 /** What a ticket changed against its base (R39). */
 export type WorkspaceDiff = {
   baseCommit: string;
@@ -759,6 +766,12 @@ export type WorkspaceDiff = {
    * lists main's changes since that start as its own. Fine for reading; never a file list to decide on (overlap notes).
    */
   staleBase?: string;
+  /**
+   * BOS-4619: files in the ticket's copy that aren't on its branch: tracked changes and untracked files that aren't
+   * ignored. `foreign` (BOS-1231) differ only because the copy fell behind its branch, so they are never the author's
+   * to commit. Absent from an older runner, which behaves as before.
+   */
+  uncommitted?: UncommittedFiles;
 };
 
 /** The outcome of a ticket's check (R47). */
@@ -819,7 +832,7 @@ export const ciBranchFor = (ticketId: string) => `bossman-ci/${ticketId}`;
  * differ only because the branch moved on, so they are never the author's to commit. While any are there, the CEO is
  * told instead of the author.
  */
-export type Uncommitted = { status: "uncommitted"; files: string[]; foreign?: string[] };
+export type Uncommitted = { status: "uncommitted" } & UncommittedFiles;
 
 export type MergeResult =
   /** Server-queued merge check, phase "prepare" (BOS-316): the merge commit is built and kept, not pushed. */

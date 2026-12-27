@@ -19,6 +19,7 @@ export const GUIDE_SLUGS = [
   "tasks-and-the-board",
   "review-and-risk",
   "how-updates-work",
+  "updates-and-backups",
   "code-words",
   "hiring-your-first-team",
   "what-keeps-agents-fenced-in",
