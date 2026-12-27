@@ -2833,6 +2833,7 @@ describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses
   // while the same index on the real global object still goes to the owner.
   it.each([
     `node -e 'console.log(c.global[k])'`,
+    `node -e 'console.log(c\n.global[k])'`,
     `node -e 'console.log(c.self[i])'`,
     `node -e 'console.log(self([1,2]))'`,
     `node -e 'console.log(c?.global[k], c?.self[i], (c).global[k], foo().self[i], a.b.global[k])'`,
@@ -2885,6 +2886,50 @@ describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses
     // Tokeniser resilience for aliases after control-header regexes and HTML comments.
     `node -e 'let k="pro"; k+="cess"; if(1)/"/.test(""); const g=globalThis; g[k]; ""'`,
     `node -e 'let k="pro"; k+="cess"; <!-- /*\nconst g=globalThis; g[k]'`,
+    // Round-2 code & security review regressions (Rex Must Fix 1, Jane Finding A/B/C):
+    // Finding A: function call returning the global object (`(` after `)` is skipped again).
+    `node -e 'let k="pro"; k+="cess"; (()=>globalThis)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>globalThis)()?.[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>(globalThis))()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (async()=>(await (async()=>globalThis)())[k])()'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>this)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>global)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>self)()[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>1&&globalThis)()[k]'`,
+    // Finding B & Rex Must Fix 1: comment or line ending in `.` does not suppress the next line's global check,
+    // and tokeniser handles regexes after debugger / break / continue label / for await (...).
+    `node -e 'let k="pro"; k+="cess"; //.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let x=1; x++ /2//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let x=1; x-- /2//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const y={a:1} /2//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let x=1; x++ /2//. see\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; <!-- .\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; let a=5.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; /* . */globalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; c.\nglobal[k]'`,
+    `node -e 'let k="pro"; k+="cess"; debugger\n/[/*]/.test("")\n//.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; debugger\n/[/*]/.test("")\n// see the docs.\nglobalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; for(;;){break\n/[/*]/.test("")\n//.\nglobalThis[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; a: for(;;){continue a\n/[/*]/.test("")\n//.\nglobalThis[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; (async()=>{for await(const x of [])/[/*]/.test("")\n//.\nglobalThis[k]\n})'`,
+    `node -e 'let k="pro"; k+="cess"; debugger\n/[/*]/.test("")\n//.\nconst g=globalThis; g[k]'`,
+    `node -e 'let k="pro"; k+="cess"; for(;;){break\n/[/*]/.test("")\nconst g=globalThis; g[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; a: for(;;){continue a\n/[/*]/.test("")\nconst g=globalThis; g[k]}'`,
+    `node -e 'let k="pro"; k+="cess"; (async()=>{for await(const x of [])/[/*]/.test("")\nconst g=globalThis; g[k]\n})'`,
+    // Finding C: .global/.self/.globalThis after a disguised global object when a bare global name is present.
+    `node -e 'let k="pro"; k+="cess"; (x=>x)(globalThis).global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (()=>globalThis)().global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; [globalThis][0].global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const c={g:globalThis}; c.g.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const c={global:globalThis}; c.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const g=1?globalThis:0; g.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (1?globalThis:0).global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; globalThis["global"].self[k]'`,
+    `node -e 'let k="pro"; k+="cess"; globalThis.valueOf().global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; const x=globalThis.valueOf(); x.global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; [global][0].globalThis[k]'`,
+    `node -e 'let k="pro"; k+="cess"; (x?globalThis:0).global[k]'`,
+    `node -e 'let k="pro"; k+="cess"; ((a)=>a)(globalThis).global[k]'`,
   ])("still routes computed index on real global object %j to the owner (Criterion 4)", (c) => {
     expect(commandRisks(c), c).toEqual([
       expect.objectContaining({ kind: "destroys", why: expect.stringMatching(/reads secrets or environment values/) }),
@@ -2901,6 +2946,7 @@ describe("BOS-4560 security review findings 1 to 3 and harmless global/self uses
     ["repeated python \\N{LATIN SMALL LETTER A}", `python3 -c '"${"\\N{LATIN SMALL LETTER A}".repeat(4_000)}"'`],
     ["repeated c.global[k]", `node -e '${"c.global[k];".repeat(8_300)}'`],
     ["repeated if(1)/ unclosed regex", `node -e 'globalThis;${"if(1)/".repeat(16_000)}'`],
+    ["repeated debugger/ unclosed regex", `node -e 'globalThis;${"debugger\n/".repeat(10_000)}'`],
   ] as const)("keeps BOS-4875 scanners linear on 100,000-character input (%s)", (label, cmd) => {
     const start = process.cpuUsage();
     commandRisks(cmd);

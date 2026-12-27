@@ -1416,7 +1416,7 @@ function jsLineEndAt(code: string, state: JsRegexState, at: number): number {
  * scanners (BOS-4525 review). `state` remembers failed scans per line, so a line of unclosed slashes is read once in total
  * however many scanners or write calls ask (BOS-4525 round 3: a fresh state per write call made the judge quadratic).
  */
-function jsRegexLiteralEnd(code: string, at: number, state: JsRegexState, allowAfterCloseParen = false): number {
+function jsRegexLiteralEnd(code: string, at: number, state: JsRegexState, allowAfterPrev = false): number {
   if (code[at + 1] === "/" || code[at + 1] === "*") return -1;
   const known = state.ends.get(at);
   if (known !== undefined) return known;
@@ -1427,17 +1427,19 @@ function jsRegexLiteralEnd(code: string, at: number, state: JsRegexState, allowA
     if (prev === undefined || at < prev) state.failedFrom.set(stop, at);
     return -1;
   };
-  let b = at;
-  while (b > 0 && /\s/.test(code[b - 1]!)) b--;
-  if (b > 0) {
-    const p = code[b - 1]!;
-    if (/[\w$]/.test(p)) {
-      let w = b - 1;
-      while (w > 0 && b - w <= 10 && /[\w$]/.test(code[w - 1]!)) w--;
-      if (w > 0 && /[\w$.]/.test(code[w - 1]!)) return -1;
-      if (!JS_REGEX_AFTER_WORD.test(code.slice(w, b))) return -1;
-    } else if (!(allowAfterCloseParen && p === ")") && !JS_REGEX_AFTER.has(p)) {
-      return -1;
+  if (!allowAfterPrev) {
+    let b = at;
+    while (b > 0 && /\s/.test(code[b - 1]!)) b--;
+    if (b > 0) {
+      const p = code[b - 1]!;
+      if (/[\w$]/.test(p)) {
+        let w = b - 1;
+        while (w > 0 && b - w <= 10 && /[\w$]/.test(code[w - 1]!)) w--;
+        if (w > 0 && /[\w$.]/.test(code[w - 1]!)) return -1;
+        if (!JS_REGEX_AFTER_WORD.test(code.slice(w, b))) return -1;
+      } else if (!JS_REGEX_AFTER.has(p)) {
+        return -1;
+      }
     }
   }
   let inClass = false;
@@ -1870,7 +1872,7 @@ function decodePythonUnicodeName(raw: string): string | null {
  * For each index, where a gap that starts there ends: whitespace, comments and brackets, as may stand between two joined
  * string literals. Built from the end in one pass, so it stays linear however many quotes ask about the same gap.
  */
-function inlineGapEnds(code: string, isPy: boolean, skipOpenParen = true): Int32Array {
+function inlineGapEnds(code: string, isPy: boolean): Int32Array {
   const ends = new Int32Array(code.length + 1);
   ends[code.length] = code.length;
   let lineEnd = code.length;
@@ -1879,7 +1881,7 @@ function inlineGapEnds(code: string, isPy: boolean, skipOpenParen = true): Int32
     const c = code[i]!;
     if (JS_LINE_END_CHARS.includes(c)) lineEnd = i;
     if (code.startsWith("*/", i + 2)) blockEnd = i + 4;
-    if (c === "(" ? skipOpenParen : /[\s)]/.test(c)) ends[i] = ends[i + 1]!;
+    if (/[\s()]/.test(c)) ends[i] = ends[i + 1]!;
     else if (isPy ? c === "#" : code.startsWith("//", i)) ends[i] = ends[lineEnd]!;
     else if (!isPy && code.startsWith("/*", i)) ends[i] = ends[blockEnd]!;
     else ends[i] = i;
@@ -1965,18 +1967,27 @@ const JS_ALIAS_RHS_NON_END_IDS = new Set(["in", "instanceof", "of"]);
 type JsTok = { kind: "id" | "plain" | "lit" | "p"; text: string };
 
 /**
- * Main's raw-text computed-global check (BOS-4560), kept beside the token check below so the tokeniser can never be
- * weaker than main (BOS-4875 reviews). Narrowed only for Criterion 4: skip a global name that follows `.` / `?.`
- * (not `...`, handled by the token check when the receiver is global) and do not skip `(` after the name (`self([1,2])`).
+ * Main's raw-text computed-global check (BOS-4560), kept beside the token check below so the tokeniser does not drop
+ * forms main cards (BOS-4875 reviews). Narrowed only for Criterion 4: skip a global name directly followed by `(` on
+ * the same line (`self([1,2])`), and skip a same-line `.global`/`.self`/`.globalThis`/`.this` property (not `...`)
+ * only when the code contains no bare global name (neither a property nor directly called).
  */
 function hasRawComputedGlobalIndex(code: string): boolean {
   let gapEnds: Int32Array | undefined;
-  for (const m of code.matchAll(GLOBAL_OBJECT_NAME_G)) {
+  const names = [...code.matchAll(GLOBAL_OBJECT_NAME_G)].map((m) => {
+    const end = m.index + m[0].length;
     let prev = m.index;
-    while (prev > 0 && /\s/.test(code[prev - 1]!)) prev--;
-    if (prev > 0 && code[prev - 1] === "." && !(prev >= 3 && code[prev - 2] === "." && code[prev - 3] === ".")) continue;
-    gapEnds ??= inlineGapEnds(code, false, false);
-    let at = gapEnds[m.index + m[0].length]!;
+    while (prev > 0 && /[ \t]/.test(code[prev - 1]!)) prev--;
+    const property = prev > 0 && code[prev - 1] === "." && !(prev >= 3 && code[prev - 2] === "." && code[prev - 3] === ".");
+    let next = end;
+    while (next < code.length && /[ \t]/.test(code[next]!)) next++;
+    return { end, property, called: code[next] === "(" };
+  });
+  const bareGlobal = names.some((n) => !n.property && !n.called);
+  for (const n of names) {
+    if (n.called || (n.property && !bareGlobal)) continue;
+    gapEnds ??= inlineGapEnds(code, false);
+    let at = gapEnds[n.end]!;
     if (code.startsWith("?.", at)) at = gapEnds[at + 2]!;
     if (code[at] !== "[") continue;
     PLAIN_KEY.lastIndex = gapEnds[at + 1]!;
@@ -1985,16 +1996,31 @@ function hasRawComputedGlobalIndex(code: string): boolean {
   return false;
 }
 
+function isJsCtrlHeaderOpen(toks: JsTok[], len: number): boolean {
+  const prev = toks[len - 1];
+  const prev2 = toks[len - 2];
+  if (prev?.kind === "id" && JS_CTRL_HEADER.has(prev.text) && prev2?.text !== "." && prev2?.text !== "?.") return true;
+  const prev3 = toks[len - 3];
+  return prev?.kind === "id" && prev.text === "await" && prev2?.kind === "id" && prev2.text === "for" && prev3?.text !== "." && prev3?.text !== "?.";
+}
+
 /** Single linear JS tokeniser for global-alias, computed-index and computed-destructuring checks (BOS-4875). */
 function tokenizeJsForGlobal(code: string): JsTok[] {
   const toks: JsTok[] = [];
   const tplBraces: number[] = [];
   const parenIsCtrl: boolean[] = [];
   let justClosedCtrlParen = false;
+  let sawLineEnd = false;
+  let prevTokSameLine = false;
   let inTemplate = false;
   let noSingleUntil = -1;
   let noDoubleUntil = -1;
   const regexState = newJsRegexState();
+  const pushTok = (tok: JsTok) => {
+    toks.push(tok);
+    prevTokSameLine = !sawLineEnd;
+    sawLineEnd = false;
+  };
   for (let i = 0; i < code.length; i++) {
     const c = code[i]!;
     if (inTemplate) {
@@ -2002,33 +2028,39 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
       if (c === "$" && code[i + 1] === "{") {
         inTemplate = false;
         tplBraces.push(0);
-        toks.push({ kind: "p", text: "${" });
+        pushTok({ kind: "p", text: "${" });
         justClosedCtrlParen = false;
         i++;
         continue;
       }
       if (c === "`") {
         inTemplate = false;
-        toks.push({ kind: "lit", text: "" });
+        pushTok({ kind: "lit", text: "" });
         justClosedCtrlParen = false;
       }
       continue;
     }
-    if (/\s/.test(c)) continue;
+    if (/\s/.test(c)) {
+      if (JS_LINE_END.test(c)) sawLineEnd = true;
+      continue;
+    }
     if (c === "/" && code[i + 1] === "/") {
       i += 2;
       while (i < code.length && !JS_LINE_END.test(code[i]!)) i++;
+      if (i < code.length) sawLineEnd = true;
       continue;
     }
     if (c === "/" && code[i + 1] === "*") {
       const end = code.indexOf("*/", i + 2);
       if (end < 0) break;
+      if (!sawLineEnd && JS_LINE_END.test(code.slice(i + 2, end))) sawLineEnd = true;
       i = end + 1;
       continue;
     }
     if (c === "<" && code.startsWith("<!--", i)) {
       i += 4;
       while (i < code.length && !JS_LINE_END.test(code[i]!)) i++;
+      if (i < code.length) sawLineEnd = true;
       continue;
     }
     if (c === "-" && code.startsWith("-->", i)) {
@@ -2037,13 +2069,22 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
       if (b < 0 || JS_LINE_END.test(code[b]!)) {
         i += 3;
         while (i < code.length && !JS_LINE_END.test(code[i]!)) i++;
+        if (i < code.length) sawLineEnd = true;
         continue;
       }
     }
     if (c === "/") {
-      const end = jsRegexLiteralEnd(code, i, regexState, justClosedCtrlParen);
+      const prev = toks[toks.length - 1];
+      const prev2 = toks[toks.length - 2];
+      const prev3 = toks[toks.length - 3];
+      const allowAfterAsi =
+        sawLineEnd &&
+        prev?.kind === "id" &&
+        (((prev.text === "debugger" || prev.text === "break" || prev.text === "continue") && prev2?.text !== "." && prev2?.text !== "?.") ||
+          (prevTokSameLine && (prev2?.text === "break" || prev2?.text === "continue") && prev2.kind === "id" && prev3?.text !== "." && prev3?.text !== "?."));
+      const end = jsRegexLiteralEnd(code, i, regexState, justClosedCtrlParen || allowAfterAsi);
       if (end > 0) {
-        toks.push({ kind: "lit", text: "" });
+        pushTok({ kind: "lit", text: "" });
         justClosedCtrlParen = false;
         i = end - 1;
         continue;
@@ -2056,7 +2097,7 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
         const end = inlineLiteralEnd(code, i);
         if (end > 0) {
           const plain = !code.slice(i + 1, end - 1).includes("\\");
-          toks.push({ kind: plain ? "plain" : "lit", text: "" });
+          pushTok({ kind: plain ? "plain" : "lit", text: "" });
           i = end - 1;
           continue;
         }
@@ -2064,7 +2105,7 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
         if (c === "'") noSingleUntil = stop;
         else noDoubleUntil = stop;
       }
-      toks.push({ kind: "lit", text: "" });
+      pushTok({ kind: "lit", text: "" });
       continue;
     }
     if (c === "`") {
@@ -2075,7 +2116,7 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
     if (tplBraces.length > 0) {
       if (c === "{") {
         tplBraces[tplBraces.length - 1]!++;
-        toks.push({ kind: "p", text: "{" });
+        pushTok({ kind: "p", text: "{" });
         justClosedCtrlParen = false;
         continue;
       }
@@ -2084,11 +2125,11 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
         if (tplBraces[tplBraces.length - 1] === 0) {
           tplBraces.pop();
           inTemplate = true;
-          toks.push({ kind: "p", text: "}" });
+          pushTok({ kind: "p", text: "}" });
           continue;
         }
         tplBraces[tplBraces.length - 1]!--;
-        toks.push({ kind: "p", text: "}" });
+        pushTok({ kind: "p", text: "}" });
         continue;
       }
     }
@@ -2098,9 +2139,9 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
       while (j < code.length && code[j]! >= "0" && code[j]! <= "9") j++;
       if (j < code.length && (code[j] === "." || /[\w$]/.test(code[j]!))) {
         while (j < code.length && /[\w$.]/.test(code[j]!)) j++;
-        toks.push({ kind: "lit", text: "" });
+        pushTok({ kind: "lit", text: "" });
       } else {
-        toks.push({ kind: "plain", text: code.slice(i, j) });
+        pushTok({ kind: "plain", text: code.slice(i, j) });
       }
       i = j - 1;
       continue;
@@ -2109,37 +2150,35 @@ function tokenizeJsForGlobal(code: string): JsTok[] {
       justClosedCtrlParen = false;
       let j = i + 1;
       while (j < code.length && /[\w$]/.test(code[j]!)) j++;
-      toks.push({ kind: "id", text: code.slice(i, j) });
+      pushTok({ kind: "id", text: code.slice(i, j) });
       i = j - 1;
       continue;
     }
     if (c === "(") {
-      const prev = toks[toks.length - 1];
-      const prev2 = toks[toks.length - 2];
-      parenIsCtrl.push(prev?.kind === "id" && JS_CTRL_HEADER.has(prev.text) && prev2?.text !== "." && prev2?.text !== "?.");
+      parenIsCtrl.push(isJsCtrlHeaderOpen(toks, toks.length));
       justClosedCtrlParen = false;
-      toks.push({ kind: "p", text: "(" });
+      pushTok({ kind: "p", text: "(" });
       continue;
     }
     if (c === ")") {
       justClosedCtrlParen = parenIsCtrl.pop() ?? false;
-      toks.push({ kind: "p", text: ")" });
+      pushTok({ kind: "p", text: ")" });
       continue;
     }
     justClosedCtrlParen = false;
     const two = code.slice(i, i + 2);
     const three = code.slice(i, i + 3);
     if (three === "===" || three === "!==" || three === "..." || three === "**=" || three === "&&=" || three === "||=" || three === "??=" || three === "<<=" || three === ">>=") {
-      toks.push({ kind: "p", text: three });
+      pushTok({ kind: "p", text: three });
       i += 2;
       continue;
     }
     if (two === "?." || two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "=>" || two === "||" || two === "??" || two === "&&" || (two[1] === "=" && "+-*/%&|^".includes(two[0]!))) {
-      toks.push({ kind: "p", text: two });
+      pushTok({ kind: "p", text: two });
       i++;
       continue;
     }
-    toks.push({ kind: "p", text: c });
+    pushTok({ kind: "p", text: c });
   }
   return toks;
 }
@@ -2254,7 +2293,7 @@ function hasComputedGlobalIndex(code: string): boolean {
     if (t.text === "(") {
       const prev = toks[i - 1];
       const prev2 = toks[i - 2];
-      const isCtrl = prev?.kind === "id" && JS_CTRL_HEADER.has(prev.text) && prev2?.text !== "." && prev2?.text !== "?.";
+      const isCtrl = isJsCtrlHeaderOpen(toks, i);
       const isObjectWrap =
         (prev?.kind === "id" && prev.text === "Object" && prev2?.text !== "." && prev2?.text !== "?.") ||
         (prev?.kind === "id" && JS_GLOBAL_WRAPPER_METHODS.has(prev.text) && (prev2?.text === "." || prev2?.text === "?.") && toks[i - 3]?.kind === "id" && toks[i - 3]!.text === "Object" && toks[i - 4]?.text !== "." && toks[i - 4]?.text !== "?.");
