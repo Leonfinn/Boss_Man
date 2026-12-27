@@ -29,7 +29,11 @@ import {
   readbackFor,
   type ProviderUsage,
   windowBounds,
+  agyGroupLabel,
+  agyRealResetDate,
   agyWindowKey,
+  antigravityModelGroup,
+  compareAgyWindowKeys,
   type BudgetWindow,
   type QuotaSample,
   type SyntheticQuota,
@@ -977,7 +981,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       .from(quotaSamples)
       .where(eq(quotaSamples.fundingSourceId, source.id))
       .orderBy(quotaSamples.window, desc(quotaSamples.observedAt));
-    return source.provider === "synthetic" || !rows.length ? rows : currentReportSamples(rows, now);
+    const current = source.provider === "synthetic" || !rows.length ? rows : currentReportSamples(rows, now);
+    return source.provider === "google" ? [...current].sort((a, b) => compareAgyWindowKeys(a.window, b.window)) : current;
   }
 
   /**
@@ -1087,7 +1092,14 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       // The window names the latest report includes, so the owner can switch each one on or off (BOS-227). A limit
       // the account stopped reporting leaves the list; its saved on/off choice stays in quotaDisabledWindows (BOS-1916).
       // Synthetic keeps every name it has fed in, as before.
-      const windowsSeen = source.kind !== "subscription" ? [] : source.provider === "synthetic" ? [...new Set((await db.selectDistinct({ window: quotaSamples.window }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, id))).map((r) => r.window))].sort() : quota.map((q) => q.window).sort();
+      const windowsSeen =
+        source.kind !== "subscription"
+          ? []
+          : source.provider === "synthetic"
+            ? [...new Set((await db.selectDistinct({ window: quotaSamples.window }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, id))).map((r) => r.window))].sort()
+            : source.provider === "google"
+              ? quota.map((q) => q.window).sort(compareAgyWindowKeys)
+              : quota.map((q) => q.window).sort();
       const low = await this.opencodeLowSince(id, now, 7, timeZone);
       const shares = await sharesOf(source);
       const week = source.kind === "subscription" ? await weekByCompany(source, now) : { weekly: [], meters: [] };
@@ -1108,6 +1120,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         /** A provider that reports this cycle's balance (Ollama Cloud, BOS-4260); null for other providers, no key, or no reading. */
         providerAccount: await providerAccount(source),
         daily: await this.daily(id, now, timeZone),
+        /** For a Google subscription, the last 7 days' tokens and runs split by allowance model group (BOS-4098). */
+        ...(source.provider === "google" ? { byGroup: await this.byGroup(id, now, 7, timeZone) } : {}),
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,
         /** Runs of the last 7 days that no record ties to an account and whose agents are set to this source: shown apart, never in the bars (BOS-3385). */
@@ -1295,6 +1309,30 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         if (b) b.costMicros += m.costMicros;
       }
       return [...byDay.values()];
+    },
+
+    /**
+     * A Google subscription's last 7 days' runs and tokens split by Antigravity allowance group (BOS-4098),
+     * reading the same `usageWindow` and `servedBy` rule as the card's header and daily bars so totals agree.
+     */
+    async byGroup(id: string, now = new Date(), days = 7, timeZone = "Europe/London") {
+      const since = usageWindow(now, timeZone, days).start;
+      const rows = await db
+        .select({ model: runs.model, runs: count(), ...runTokensExpr() })
+        .from(runs)
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)))
+        .groupBy(runs.model);
+      const grouped = new Map<string, { group: string; label: string; runs: number; tokens: TokenBreakdown }>();
+      for (const r of rows) {
+        const group = antigravityModelGroup(r.model) ?? "other";
+        const label = agyGroupLabel(group);
+        const cur = grouped.get(group) ?? { group, label, runs: 0, tokens: ZERO_TOKENS() };
+        cur.runs += Number(r.runs ?? 0);
+        addTokens(cur.tokens, tokensFromRow(r));
+        grouped.set(group, cur);
+      }
+      const order = (g: string) => (g === "gemini" ? 0 : g === "partner" ? 1 : 2);
+      return [...grouped.values()].sort((a, b) => order(a.group) - order(b.group) || a.group.localeCompare(b.group));
     },
 
     /**
@@ -1543,7 +1581,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           provider: "google",
           window: agyWindowKey(w),
           utilization: Math.min(Math.max(1 - w.remainingFraction, 0), 1),
-          resetsAt: w.resetsAt ? new Date(w.resetsAt) : null,
+          resetsAt: agyRealResetDate(w.resetsAt),
           status: w.remainingFraction <= 0 ? "rejected" : null,
           overageInUse: false,
         }));

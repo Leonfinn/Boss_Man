@@ -11,7 +11,7 @@ else
 fi
 ```
 
-It prints the version it found, such as `v0.1.0-beta.3`. The same list is on the [releases page](@repo/releases).
+It prints the newest version, which starts with `v`. Every release is listed on the [releases page](@repo/releases).
 
 `images.env` holds the download address and a fingerprint (called a digest) of every part. Do not edit the fingerprints.
 

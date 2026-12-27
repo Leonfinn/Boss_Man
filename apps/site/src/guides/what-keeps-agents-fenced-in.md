@@ -52,7 +52,7 @@ Open **Settings → Permissions** and find **Agent fence**. A line says how well
 - "This host fences agents partly", with what is not covered.
 - "This host can't fence agents": see [If a lock can't be proven](#if-a-lock-can-t-be-proven) below.
 
-The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence, and then they can read the runner's key and your company's git login. A stricter **Enforce** setting is listed but not available yet.
+The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence, and then they can read the runner's key and your company's git login. If you signed in with ChatGPT, the runner removes that sign-in before anything works outside the fence, so you are signed out. A stricter **Enforce** setting is listed but not available yet.
 
 ## The network guard: agents stay off your home network
 
@@ -84,7 +84,7 @@ Sometimes agents need a service at home, such as a design tool. Boss Man opens e
 
 ## If a lock can't be proven
 
-The runner tests both locks each time it starts. If either one can't be proven on your machine, Boss Man holds agent work: no task starts. Chat with the CEO still works, because it cannot run commands or touch files.
+The runner tests both locks each time it starts. If either one can't be proven on your machine, Boss Man holds agent work: no task starts. Chat with the CEO still works, because there the CEO is limited to Boss Man's own tools. If the fence is the missing lock, your next chat also signs you out of ChatGPT, if you signed in with it.
 
 A card on **Decisions** asks what to do:
 

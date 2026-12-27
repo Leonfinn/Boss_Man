@@ -13,18 +13,22 @@ import { resetTrains } from "../src/services/merge-train.js";
 import { createHold, mergeHolds, mergeWaits } from "../src/services/review-holds.js";
 import { isSignoffPending, ReviewHeldError } from "../src/services/review-common.js";
 import { reviewContext, type ReviewDeps } from "../src/services/review-ctx.js";
-import { RELEASE_WINDOW_LIMIT_MS, recordDocsRecordChange, releaseWindowKey, type ReleaseWindowState } from "../src/services/release-window.js";
+import { RELEASE_WINDOW_LIMIT_MS, readWindowState, recordDocsRecordChange, releaseWindowHold, releaseWindowKey, releaseWindowService, type ReleaseWindowState } from "../src/services/release-window.js";
+import type { WorkflowJob, WorkflowRun } from "../src/services/git-hosts.js";
 import { DEC7_CHECK_JOBS, DEC7_HOLD_EVENTS } from "./fixtures/merge-line-7-dec.js";
+import { DEC25_CHECK_JOBS, DEC25_LINE } from "./fixtures/merge-line-24-25-dec.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
 beforeEach(() => resetTrains());
 
-async function replayQueue(slots: number) {
+type QueueReplayRow = { who: string; kind: "merge" | "pre_review"; scope: "quick" | "full"; queued: string; durMs?: number; started?: string | null; finished?: string | null };
+
+async function replayQueue(slots: number, rows: QueueReplayRow[] = DEC7_CHECK_JOBS) {
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
-  const [co] = await db.insert(companies).values({ name: `Replay Co ${slots}` }).returning();
+  const [co] = await db.insert(companies).values({ name: `Replay Co ${slots} ${Math.random()}` }).returning();
   const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Main" }).returning();
   const [dev] = await db.insert(agents).values({ companyId: co!.id, name: "Dev", role: "worker", agentKind: "claude", title: "Developer" }).returning();
   const q = checkQueue(db);
@@ -35,7 +39,7 @@ async function replayQueue(slots: number) {
     await db
       .insert(tickets)
       .values(
-        DEC7_CHECK_JOBS.map((row, i) => ({
+        rows.map((row, i) => ({
           companyId: co!.id,
           projectId: p!.id,
           title: `Job ${row.who}-${i}`,
@@ -55,13 +59,13 @@ async function replayQueue(slots: number) {
   let violations = 0;
   let maxWaiting = 0;
 
-  const jobs = DEC7_CHECK_JOBS.map((row, idx) => ({
+  const jobs = rows.map((row, idx) => ({
     idx,
     ticketId: ticketIds[idx]!,
     kind: row.kind,
     scope: row.scope,
     queuedAt: Date.parse(row.queued),
-    durMs: row.durMs,
+    durMs: row.durMs ?? (row.started && row.finished ? Math.max(10, Date.parse(row.finished) - Date.parse(row.started)) : 0),
   })).sort((a, b) => a.queuedAt - b.queuedAt || a.idx - b.idx);
 
   let nextIdx = 0;
@@ -417,4 +421,116 @@ describe("BOS-4565 / BOS-3955: recent merge-line replay and own-check exception 
       await expect(rctx.refuseIfHeld(h.id, { beforePush: true })).resolves.toBeUndefined();
     }
   });
+});
+
+// BOS-4737 / BOS-3955 review rule: the 24h 24-25 Dec merge_line_records and check_jobs export (fixtures/merge-line-24-25-dec.ts,
+// from a stretch with 5 or more jobs waiting) replayed with the release window driven through releaseWindowService/stepWindow,
+// including a skipped green Release run. Asserts workflow and docs-record changes stay held, no merge check waits behind a
+// later-queued pre-review check, and every queued job starts.
+describe("24-25 Dec 24h replay with the release window driven by the service (BOS-4737, BOS-3955)", () => {
+  it("replays the fixture's release_window open/close rows with a skipped green run between them: workflow and docs-record changes stay held, then release on a real release", async () => {
+    const { db } = await shared;
+    await db.delete(checkJobs);
+    await db.delete(settings);
+    const [co] = await db.insert(companies).values({ name: "BOS-4737 24-25 Dec Replay Co" }).returning();
+    const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Main", repoUrl: "https://github.com/example/app.git", gitHost: "github", gitApiBase: "https://api.github.com", defaultBranch: "main" }).returning();
+    const [dev] = await db.insert(agents).values({ companyId: co!.id, name: "Dev", role: "worker", agentKind: "claude", title: "Developer" }).returning();
+
+    const openRow = DEC25_LINE.find((r) => r.event === "hold_started" && r.hold === "release_window");
+    const closeRow = openRow && DEC25_LINE.find((r) => r.who === openRow.who && r.at > openRow.at && r.event === "hold_ended" && r.hold === "release_window");
+    if (!openRow || !closeRow) throw new Error("24-25 Dec fixture has no release_window open/close pair");
+    const openMs = Date.parse(openRow.at);
+    const closeMs = Date.parse(closeRow.at);
+    const SHA_A = "a".repeat(40);
+    const SHA_B = "b".repeat(40);
+    const changelog = (sha: string) => `# What's new\n\n<!-- Docs checked up to ${sha} -->\n\n## 24 December 2026\n\n- A line.\n`;
+    const releaseRun = (id: number, created: string, updated: string): WorkflowRun => ({
+      id,
+      attempt: 1,
+      name: "Release",
+      event: "schedule",
+      status: "completed",
+      conclusion: "success",
+      headSha: SHA_B,
+      headMessage: "",
+      path: ".github/workflows/release.yml",
+      url: `https://github.example.com/runs/${id}`,
+      createdAt: created,
+      updatedAt: updated,
+    });
+    const skippedJobs: WorkflowJob[] = [
+      { id: 1, name: "resolve", status: "completed", conclusion: "success", url: "", steps: [] },
+      { id: 2, name: "release", status: "completed", conclusion: "skipped", url: "", steps: [] },
+    ];
+    const ranJobs: WorkflowJob[] = [
+      { id: 1, name: "resolve", status: "completed", conclusion: "success", url: "", steps: [] },
+      { id: 2, name: "release", status: "completed", conclusion: "success", url: "", steps: [] },
+    ];
+
+    let text = changelog(SHA_A);
+    let runs: WorkflowRun[] = [];
+    const jobs = new Map<number, WorkflowJob[]>();
+    const gitHosts = {
+      fileText: async () => text,
+      runsOfWorkflow: async () => runs,
+      runJobs: async (_cfg: unknown, _token: unknown, runId: number) => jobs.get(runId) ?? [],
+    };
+    let clock = new Date(openMs - 60 * 60_000);
+    const makeService = () => releaseWindowService(db, { gitHosts, gitToken: async () => "token-for-test", now: () => clock });
+    const svc = makeService();
+
+    // Baseline, then the docs record changes at the fixture's release_window hold_started row: the service opens the window.
+    await svc.run(p!.id);
+    text = changelog(SHA_B);
+    clock = new Date(openMs);
+    expect(await svc.run(p!.id)).toMatchObject({ opened: 1 });
+    expect((await readWindowState(db, p!.id))?.open).toMatchObject({ record: SHA_B });
+
+    const [wf] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Workflow change", number: 1, assigneeAgentId: dev!.id, systemState: "review", diffFiles: [".github/workflows/ci.yml"] }).returning();
+    const [docs] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Docs-record change", number: 2, assigneeAgentId: dev!.id, systemState: "review", diffFiles: ["CHANGELOG.md"] }).returning();
+    await recordDocsRecordChange(db, docs!.id, true);
+    for (const id of [wf!.id, docs!.id]) {
+      expect((await releaseWindowHold(db, id, clock))?.because).toBe(id === wf!.id ? "workflows" : "docs_record");
+    }
+
+    // A scheduled Release run ends green with its release job skipped, before the fixture's hold_ended row.
+    const skippedAt = new Date(Math.min(closeMs - 10 * 60_000, openMs + 10 * 60_000));
+    runs = [releaseRun(701, new Date(openMs + 60_000).toISOString(), skippedAt.toISOString())];
+    jobs.set(701, skippedJobs);
+    clock = new Date(skippedAt.getTime() + 60_000);
+    expect(await svc.run(p!.id)).toMatchObject({ closed: 0 });
+    expect((await readWindowState(db, p!.id))?.open).toMatchObject({ record: SHA_B });
+    expect((await readWindowState(db, p!.id))?.open?.halfMade).toBeUndefined();
+    for (const id of [wf!.id, docs!.id]) {
+      expect((await releaseWindowHold(db, id, clock))?.because).toBe(id === wf!.id ? "workflows" : "docs_record");
+    }
+
+    // Restart the service: the ordinary window and both holds are still in the database from the service-driven state.
+    const svcAfterRestart = makeService();
+    expect(await svcAfterRestart.run(p!.id)).toMatchObject({ closed: 0 });
+    expect((await readWindowState(db, p!.id))?.open).toMatchObject({ record: SHA_B });
+    for (const id of [wf!.id, docs!.id]) {
+      expect((await releaseWindowHold(db, id, clock))?.because).toBe(id === wf!.id ? "workflows" : "docs_record");
+    }
+
+    // A later Release run really releases at the fixture's hold_ended row: the window closes and both holds lift.
+    runs = [...runs, releaseRun(702, new Date(closeMs - 5 * 60_000).toISOString(), new Date(closeMs - 60_000).toISOString())];
+    jobs.set(702, ranJobs);
+    clock = new Date(closeMs + 1000);
+    expect(await svcAfterRestart.run(p!.id)).toMatchObject({ closed: 1 });
+    expect((await readWindowState(db, p!.id))?.open).toBeNull();
+    for (const id of [wf!.id, docs!.id]) {
+      expect(await releaseWindowHold(db, id, clock)).toBeNull();
+    }
+  });
+
+  for (const slots of [1, 3, 5]) {
+    it(`replays the ${DEC25_CHECK_JOBS.length} 24-25 Dec check jobs with ${slots} slot(s): max 5+ waiting, every job starts and no merge check waits behind a later-queued pre-review check`, async () => {
+      const r = await replayQueue(slots, DEC25_CHECK_JOBS);
+      expect(r.total).toBe(DEC25_CHECK_JOBS.length);
+      expect(r.maxWaiting).toBeGreaterThanOrEqual(5);
+      expect(r.started).toBe(r.total);
+      expect(r.violations).toBe(0);
+    }, 120_000);
+  }
 });

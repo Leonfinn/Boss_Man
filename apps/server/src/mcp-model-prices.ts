@@ -9,6 +9,7 @@ import { z } from "zod";
 import type { Db } from "./db/client.js";
 import { agents } from "./db/schema.js";
 import { priceView, type ModelPrices } from "./services/model-prices.js";
+import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import { fail, text, type Scope } from "./mcp-common.js";
 
 export const MODEL_PRICES_DESCRIPTION =
@@ -28,7 +29,7 @@ export function registerModelPrices(server: Pick<McpServer, "registerTool">, db:
     },
     async ({ action, priceProvider: provider, priceModel: model }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(and(eq(agents.id, scope.agentId), eq(agents.companyId, scope.companyId))) : [];
-      if (me?.role !== "ceo") return fail("Only the CEO decides a held price.");
+      if (me?.role !== "ceo") return fail(TOOL_AUDIENCE.model_prices!.refusal);
       if (action === "list") {
         const held = (await prices.listHeld()).map(priceView);
         return text(held.length ? JSON.stringify(held, null, 2) : "No price is held: every price Boss Man read is in use.");

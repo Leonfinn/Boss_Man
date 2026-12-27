@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Ticket } from "../src/pages/Ticket";
 import { readFileSync } from "node:fs";
@@ -12,7 +12,16 @@ import { stubFetchByUrl } from "./stub-fetch";
 // BOS-3077: the ticket page says at the top what the ticket waits for, as the Board card does.
 
 Element.prototype.scrollIntoView = () => {};
-afterEach(cleanup);
+// Pin Date so fixed 2026 dates stay in the current year and same-year wording ("1 Dec", "2 Dec, …") does not drift on 1 Jan (BOS-4942).
+const NOW = new Date(2026, 11, 1, 8, 0);
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+});
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
 
@@ -42,7 +51,7 @@ describe("ticket page wait line (BOS-3077)", () => {
     expect(line.textContent).toMatch(/Merged and live\. Watching for: No spam message reaches the inbox for three days · until /);
     expect(line.textContent).toMatch(/not blocked/);
     // BOS-3138: the day is in words, so "1 Dec" can't be read as 12 January.
-    expect(line.textContent).toMatch(/· until 1 Dec\b/);
+    expect(line.textContent).toMatch(/· until 1 Dec\./);
     expect(line.textContent).not.toMatch(/\d{1,2}[./]\d{1,2}[./]\d{2,4}/);
   });
 

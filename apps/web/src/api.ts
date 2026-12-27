@@ -503,6 +503,8 @@ export type FundingStatus = {
   } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
+  /** For a Google subscription, the last 7 days' tokens and runs split by allowance model group (BOS-4098). */
+  byGroup?: Array<{ group: string; label: string; runs: number; tokens: TokenBreakdown }>;
   /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 and not counted from OpenCode's own store (1.x counts only the last model call; a run whose version is not known reads low too); null when every such run was counted from the store, served by 2.x (every call counted), or no run is OpenCode. Each run is judged by the histories in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
   incompleteSince?: string | null;
   /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */

@@ -36,23 +36,34 @@ export type GithubCiChangeDeps = {
   notify: (n: NotifyInput) => Promise<unknown>;
 };
 
-/** What the owner is told when a project leaves "every merge": what stops, what takes its place, what is not covered. */
-export function githubCiChangeText(projectName: string, to: GithubCiMode, preReview: boolean): { title: string; body: string } {
-  const label = GITHUB_CI_LABELS[to].label;
-  const instead =
-    to === "before_release"
-      ? "Every merge now runs the project's full check on its own check worker instead (30 to 50 minutes each, and only as many at once as \"Checks at once\" allows, so merges queue behind each other)."
-      : "The usual check for each ticket's risk decides instead (the full check only for high and critical work).";
-  return {
-    title: `GitHub CI for ${projectName} is now "${label}"`,
-    body:
-      (to === "review_only" && preReview
-        ?`Merges of ${projectName} no longer wait on GitHub, and Boss Man no longer sends it a copy of each merge first, so a refused or locked GitHub account stops no merge here. A branch that changes CI or image files still gets a GitHub run before review. ${instead} `
-        : `Merges and reviews of ${projectName} no longer wait on GitHub, and Boss Man no longer sends it a copy of the work first, so a refused or locked GitHub account stops nothing here. ${instead} `) +
-      "GitHub still runs on the default branch after each merge, and a release still needs a green GitHub run on its commit. " +
-      "What GitHub's check covered and the check worker does not cover before a merge: Docker image builds, arm64, the tests that run inside the images, the check-worker image, install-from-images, the host steps, the tests that need a root user, the real-Postgres leader test. " +
-      "They are first tested on the default branch, and a red there becomes a fix-first ticket. To go back, choose \"Every merge\" under \"GitHub CI\" on the Projects page.",
-  };
+/** What the owner is told when a project moves to a value that does not gate merges, worded from the value it left. */
+export function githubCiChangeText(projectName: string, from: GithubCiMode, to: GithubCiMode, preReview: boolean): { title: string; body: string } {
+  const fullCheck = "Every merge now runs the project's full check on its own check worker instead (30 to 50 minutes each, and only as many at once as \"Checks at once\" allows, so merges queue behind each other).";
+  const usualCheck = "The usual check for each ticket's risk decides instead (the full check only for high and critical work).";
+  const instead = to === "before_release" ? fullCheck : usualCheck;
+  const stillRuns = "GitHub still runs on the default branch after each merge, and a release still needs a green GitHub run on its commit.";
+  let what: string[];
+  if (gatesMerges(from)) {
+    what = [
+      to === "review_only" && preReview
+        ? `Merges of ${projectName} no longer wait on GitHub, and Boss Man no longer sends it a copy of each merge first, so a refused or locked GitHub account stops no merge here. A branch that changes CI or image files still gets a GitHub run before review.`
+        : `Merges and reviews of ${projectName} no longer wait on GitHub, and Boss Man no longer sends it a copy of the work first, so a refused or locked GitHub account stops nothing here.`,
+      instead,
+      stillRuns,
+      "What GitHub's check covered and the check worker does not cover before a merge: Docker image builds, arm64, the tests that run inside the images, the check-worker image, install-from-images, the host steps, the tests that need a root user, the real-Postgres leader test.",
+      "They are first tested on the default branch, and a red there becomes a fix-first ticket.",
+    ];
+  } else {
+    const hadRun = preReview && runsBeforeReview(from);
+    const hasRun = preReview && runsBeforeReview(to);
+    what = [`Merges of ${projectName} did not wait on GitHub before and still don't.`];
+    if (hasRun && !hadRun) what.push("A branch that changes CI or image files now gets a GitHub run before review.");
+    if (hadRun && !hasRun) what.push("A branch that changes CI or image files no longer gets a GitHub run before review, so GitHub first tests it on the default branch after the merge, and a red there becomes a fix-first ticket.");
+    what.push(to === "before_release" || from === "before_release" ? instead : "The usual check for each ticket's risk still decides a merge.");
+    what.push(stillRuns);
+  }
+  what.push(`To go back, choose "${GITHUB_CI_LABELS[from].label}" under "GitHub CI" on the Projects page.`);
+  return { title: `GitHub CI for ${projectName} is now "${GITHUB_CI_LABELS[to].label}"`, body: what.join(" ") };
 }
 
 export async function githubCiChanged(db: Db, deps: GithubCiChangeDeps, p: { id: string; companyId: string; name: string }, from: string | null | undefined, to: string): Promise<void> {
@@ -74,6 +85,6 @@ export async function githubCiChanged(db: Db, deps: GithubCiChangeDeps, p: { id:
   // projects keep their pause: it is only this project that no longer asks GitHub.
   await clearPauseDates(db, p.companyId, p.id).catch(() => 0);
   await deps.releaseHolds().catch(() => undefined);
-  const text = githubCiChangeText(p.name, now, await serverIsGoLive(db, p.companyId));
+  const text = githubCiChangeText(p.name, was, now, await serverIsGoLive(db, p.companyId));
   await deps.notify({ companyId: p.companyId, level: "note", title: text.title, body: text.body, link: "#/projects" }).catch(() => undefined);
 }
