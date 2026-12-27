@@ -45,14 +45,16 @@ async function setup(opts: { own?: boolean } = {}) {
   await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", defaultBranch: "main" }).where(eq(projects.id, project.id));
   const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
   const state = { branch: LATER as WorkspaceBranchState };
-  built.runners.connect(
-    reg.runnerId,
-    (c) => {
-      if (c.type === "workspace.branchState") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: state.branch }));
-      return true;
-    },
-    ["branch-state"],
-  );
+  const connectRunner = (features = ["branch-state"]) =>
+    built.runners.connect(
+      reg.runnerId,
+      (c) => {
+        if (c.type === "workspace.branchState") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: state.branch }));
+        return true;
+      },
+      features,
+    );
+  const disconnect = connectRunner();
   await db.insert(settings).values({ key: `live_release:${co.company.id}`, value: { old: MERGE, new: MERGE } });
   const clientFor = async (agentId: string) => {
     const token = await issueRunToken(db, { companyId: co.company.id, agentId, runId: randomUUID() });
@@ -82,7 +84,7 @@ async function setup(opts: { own?: boolean } = {}) {
   const ceoClient = opts.own ? await clientFor(co.ceo.id) : null;
   const afterMergeWakes = async (ticketId: string) => (await db.select().from(wakes)).filter((w) => w.ticketId === ticketId && w.reason === "after merge");
   const cardsFor = async (ticketId: string) => (await db.select().from(decisions)).filter((d) => (d.context as { ticketId?: string } | null)?.ticketId === ticketId);
-  return { built, db, close, state, req, companyId: co.company.id, projectId: project.id, devId: dev.id, client, ceoClient, ticket, afterMergeWakes, cardsFor };
+  return { built, db, close, state, req, companyId: co.company.id, projectId: project.id, devId: dev.id, client, ceoClient, runnerId: reg.runnerId, connectRunner, disconnect, ticket, afterMergeWakes, cardsFor };
 }
 
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
@@ -141,6 +143,62 @@ describe("partly live: after-go-live owner steps are not clear (BOS-3681)", () =
     expect(notes).toHaveLength(1);
     expect(notes[0]!.note).toContain(CRITERION);
     expect(await x.built.review.releaseGoLiveWaiters(x.companyId)).toBe(0);
+    expect(await x.afterMergeWakes(t.id)).toHaveLength(1);
+  });
+
+  it("releaseGoLiveWaiters keeps the wait when the runner can't be asked, then wakes the assignee once when it is back and the branch is merged", async () => {
+    const x = (ctx = await setup());
+    const t = await x.ticket({ goLiveWait: "server" });
+    // Runner away: the branch can't be asked, so keep the wait instead of releasing the ticket as fully live.
+    x.disconnect();
+    expect(await x.built.review.releaseGoLiveWaiters(x.companyId)).toBe(0);
+    expect((await x.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.goLiveWait).toBe("server");
+    expect(await x.afterMergeWakes(t.id)).toEqual([]);
+
+    // A stored "later" wait is kept too while the runner is away.
+    await x.db.update(tickets).set({ goLiveWait: "later" }).where(eq(tickets.id, t.id));
+    expect(await x.built.review.releaseGoLiveWaiters(x.companyId)).toBe(0);
+    expect((await x.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.goLiveWait).toBe("later");
+    expect(await x.afterMergeWakes(t.id)).toEqual([]);
+
+    // Runner back with the branch merged: the next pass releases the wait and wakes the assignee once.
+    x.state.branch = MERGED;
+    x.connectRunner();
+    expect(await x.built.review.releaseGoLiveWaiters(x.companyId)).toBe(1);
+    expect((await x.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.goLiveWait).toBeNull();
+    const notes = await x.afterMergeWakes(t.id);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.note).toContain(CRITERION);
+    expect(await x.built.review.releaseGoLiveWaiters(x.companyId)).toBe(0);
+    expect(await x.afterMergeWakes(t.id)).toHaveLength(1);
+  });
+
+  it("releaseGoLiveWaiters releases as before when there is nothing to ask (a runner without branch-state)", async () => {
+    const x = (ctx = await setup());
+    const t = await x.ticket({ goLiveWait: "server" });
+    x.disconnect();
+    x.connectRunner([]);
+    expect(await x.built.review.releaseGoLiveWaiters(x.companyId)).toBe(1);
+    expect((await x.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.goLiveWait).toBeNull();
+    expect(await x.afterMergeWakes(t.id)).toHaveLength(1);
+  });
+
+  it("markLive keeps the wait when the runner can't be asked, then a later pass wakes the assignee once the branch is merged", async () => {
+    const x = (ctx = await setup({ own: true }));
+    const t = await x.ticket({ goLiveWait: "own" });
+    x.disconnect();
+    const out = textOf(await x.ceoClient!.callTool({ name: "update_ticket", arguments: { ticketId: t.id, markLive: "deployed by their release script", reason: "Their release script put it live" } }));
+    expect(out).toContain("couldn't be asked");
+    expect(out).toContain("wait for go-live continues");
+    const row = (await x.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!;
+    expect(row.liveMarkedAt).not.toBeNull();
+    expect(row.goLiveWait).toBe("own");
+    expect(await x.afterMergeWakes(t.id)).toEqual([]);
+
+    x.state.branch = MERGED;
+    x.connectRunner();
+    expect(await x.built.review.releaseGoLiveWaiters(x.companyId)).toBe(1);
+    expect((await x.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.goLiveWait).toBeNull();
     expect(await x.afterMergeWakes(t.id)).toHaveLength(1);
   });
 

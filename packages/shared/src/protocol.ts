@@ -383,10 +383,11 @@ export const RunnerCommand = z.discriminatedUnion("type", [
   /** BOS-3150: the ticket's branch head only (the `head` workspace.diff reports), with no fetch, lock or diff; answered with { head }. Sent only to runners with the "branch-head" feature. */
   z.object({ type: z.literal("workspace.head"), requestId: z.string(), projectId: Uuid, ticketId: Uuid }),
   /**
-   * BOS-3681: the ticket's branch head against the freshly fetched default branch: is it already inside that branch,
-   * or which commits does it have that the default branch doesn't? Read without reopening, syncing or diffing a
-   * ticket copy, so a released ticket stays released and keeps its saved patch. Sent only to runners with the
-   * "branch-state" feature; answered with WorkspaceBranchState.
+   * BOS-3681: the ticket's branch head against the freshly fetched default branch: is it already inside that branch
+   * (or would merging it change nothing, as for a squash or rebase merge), or which commits does it have that the
+   * default branch doesn't? Read without reopening, syncing or diffing a ticket copy, so a released ticket stays
+   * released and keeps its saved patch. Sent only to runners with the "branch-state" feature; answered with
+   * WorkspaceBranchState.
    */
   z.object({ type: z.literal("workspace.branchState"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, baseRef: z.string().min(1).max(200) }),
   /** Reads one file of a ticket's work: its worktree if it has one here, else its branch (R77). */
@@ -727,8 +728,9 @@ export type WorkerCommand = z.infer<typeof WorkerCommand>;
 /**
  * BOS-3681: a ticket's branch head measured against a freshly fetched default branch, read without reopening, syncing
  * or diffing its copy (workspace.branchState). `inDefaultBranch` is true when the head is already an ancestor of the
- * fetched tip; otherwise `commits` lists the commits reachable from the head but not from the tip. `staleBase` is set
- * when the fetch or the comparison couldn't be done, so a failure is never read as "no later commits".
+ * fetched tip, or when merging the head into the tip would leave the tip's tree unchanged (a hand squash or rebase
+ * merge); otherwise `commits` lists the commits reachable from the head but not from the tip. `staleBase` is set when
+ * the fetch or the comparison couldn't be done, so a failure is never read as "no later commits".
  */
 export type WorkspaceBranchState = {
   head: string;

@@ -98,6 +98,75 @@ describe("workspace.branchState on a released copy (BOS-3681)", () => {
     expect(git(ws.repoDir(project), "rev-parse", `refs/heads/${branchFor(A)}`)).toBe(sharedBefore);
   });
 
+  // BOS-3681: a hand squash or rebase merge never puts the branch head inside main, but merging the head into main
+  // would change nothing, so there is no later unmerged work.
+  it("counts a squash merge as merged when merging the branch head into main changes nothing", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "a.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "squashed work");
+    const committed = git(info.path, "rev-parse", "HEAD");
+    // GitHub's "Squash and merge": main gets one new commit with the branch's content, not the branch head.
+    const seed = tmp("bm-squash-");
+    git(seed, "clone", "-q", bare, ".");
+    writeFileSync(path.join(seed, "a.txt"), "2\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "squash merge: squashed work");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    expect(git(seed, "rev-parse", "HEAD")).not.toBe(committed);
+    expect(await ws.branchState({ projectId: project, ticketId: A }, "main")).toEqual({ head: committed, inDefaultBranch: true, commits: [] });
+  });
+
+  it("counts a rebase merge as merged when merging the branch head into main changes nothing", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "b.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "first commit");
+    writeFileSync(path.join(info.path, "c.txt"), "3\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "second commit");
+    const committed = git(info.path, "rev-parse", "HEAD");
+    // GitHub's "Rebase and merge": main has moved on, then gets freshly hashed copies of both commits, not the branch head.
+    const seed = tmp("bm-rebase-");
+    git(seed, "clone", "-q", bare, ".");
+    writeFileSync(path.join(seed, "m.txt"), "main\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "main moved on");
+    git(seed, "fetch", "-q", info.path, "HEAD");
+    git(seed, "cherry-pick", `${committed}~2..${committed}`);
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    expect(git(seed, "rev-parse", "HEAD")).not.toBe(committed);
+    expect(await ws.branchState({ projectId: project, ticketId: A }, "main")).toEqual({ head: committed, inDefaultBranch: true, commits: [] });
+  });
+
+  it("still reads later work when a trial merge clashes with main (an accepted limit)", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "a.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "later work");
+    const committed = git(info.path, "rev-parse", "HEAD");
+    const seed = tmp("bm-clash-");
+    git(seed, "clone", "-q", bare, ".");
+    writeFileSync(path.join(seed, "a.txt"), "3\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "main changed the same line");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    expect(await ws.branchState({ projectId: project, ticketId: A }, "main")).toEqual({
+      head: committed,
+      inDefaultBranch: false,
+      commits: [{ sha: committed, subject: "later work" }],
+    });
+  });
+
   it("reports a stale base instead of claiming no later commits when the fetch or base fails", async () => {
     const bare = origin();
     const ws = new Workspaces(tmp("bm-ws-root-"));

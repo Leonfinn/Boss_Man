@@ -15,7 +15,7 @@ import { landOnce, mergePullRequest } from "./merge-attempt.js";
 import { approve, diff, diffPin, head, keptRound, landApproved, migrations, needsChanges, uncommittedRefusal, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, saveDiffPin, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, sweepStuckChangesRequested, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
 import { registerBoardBuilds } from "./board-build.js";
 import { afterLandingSweep, cancelMerge, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
-import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, sweepCiBranches, syncPullRequests, branchHasLaterCommits } from "./merge-status.js";
+import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciBranchBatcher, type CiBranchPassResult, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, sweepCiBranches, syncPullRequests, branchHasLaterCommits, branchLaterCheck } from "./merge-status.js";
 
 /**
  * The assembled review service: the `this` a moved part (review-hold-actions.ts, merge-attempt.ts and later moves) calls other methods on.
@@ -106,6 +106,7 @@ export function reviewService(
     branchChecksLine(...a: Rest<typeof branchChecksLine>) { return branchChecksLine.call(this, ctx, ...a); },
     // BOS-3681: whether a merged ticket's branch has commits past its merge that aren't merged yet.
     branchHasLaterCommits(...a: Rest<typeof branchHasLaterCommits>) { return branchHasLaterCommits.call(this, ctx, ...a); },
+    branchLaterCheck(...a: Rest<typeof branchLaterCheck>) { return branchLaterCheck.call(this, ctx, ...a); },
     imagesJobLines(...a: Rest<typeof imagesJobLines>) { return imagesJobLines.call(this, ctx, ...a); },
 
     /** The in-memory merge gate's checks: running and waiting (BOS-420 counts them before a server update). */

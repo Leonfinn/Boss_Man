@@ -262,38 +262,56 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
  * BOS-3681: does the ticket's branch have commits past its recorded merge that aren't merged yet? Ask the runner's
  * shared repo, not the git host: Boss Man's server-check merge path pushes only main, so the ticket branch is usually
  * not on the host at all (a 404 there means nothing). The runner's branchState against the fetched default branch says
- * whether the branch head is already inside that branch (`inDefaultBranch`) and otherwise which commits it has that the
- * default branch doesn't; a reopened ticket with new unmerged commits (BOS-3415's shape) has commits and is not inside
- * it, so it reads true. Null whenever it can't be told (no merge, no branch, no repo or runner, a runner without the
- * "branch-state" feature, a failed fetch, a timeout, an error), never false. Read-only: it never reopens, syncs or
- * diffs a ticket copy, so a finished ticket's released copy stays released and its saved patch file is left alone.
+ * whether the branch head is already inside that branch (`inDefaultBranch`, including a squash or rebase merge whose
+ * merge would change nothing) and otherwise which commits it has that the default branch doesn't; a reopened ticket with
+ * new unmerged commits (BOS-3415's shape) has commits and is not inside it, so it reads true. Null whenever it can't be
+ * told (no merge, no branch, no repo or runner, a runner without the "branch-state" feature, a failed fetch, a timeout,
+ * an error), never false. Read-only: it never reopens, syncs or diffs a ticket copy, so a finished ticket's released copy
+ * stays released and its saved patch file is left alone.
  */
-export async function branchHasLaterCommits(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<LaterCommits | null> {
+export type BranchLaterCheck =
+  | { kind: "answer"; later: LaterCommits }
+  | { kind: "cant-tell" }
+  | { kind: "nothing-to-ask" };
+
+/**
+ * BOS-3681: the same question as branchHasLaterCommits, with the reason it couldn't be answered kept apart. "cant-tell"
+ * is a passing reason (runner not connected, timeout, error, failed fetch or an unreadable answer): a go-live wait must
+ * be kept and tried again. "nothing-to-ask" is when there is nothing to ask about (no recorded merge, branch or repo,
+ * or a runner without "branch-state"): the caller releases as it did before this check existed.
+ */
+export async function branchLaterCheck(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<BranchLaterCheck> {
   const { db, deps, ticketWithRepo } = ctx;
   let row: Awaited<ReturnType<typeof ticketWithRepo>>;
   try {
     row = await ticketWithRepo(ticketId, companyId);
   } catch {
-    return null;
+    return { kind: "cant-tell" };
   }
   const { t, repoUrl, defaultBranch } = row;
-  if (!t.mergeCommit || !t.branch || !repoUrl) return null;
+  if (!t.mergeCommit || !t.branch || !repoUrl) return { kind: "nothing-to-ask" };
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
-  if (!runner || !deps.runners.isConnected(runner.id) || !deps.runners.can(runner.id, "branch-state")) return null;
+  if (!runner || !deps.runners.isConnected(runner.id)) return { kind: "cant-tell" };
+  if (!deps.runners.can(runner.id, "branch-state")) return { kind: "nothing-to-ask" };
   try {
     const d = await deps.runners.request<WorkspaceBranchState>(runner.id, (requestId) => ({ type: "workspace.branchState", requestId, projectId: t.projectId, ticketId, baseRef: defaultBranch }), 60_000);
-    if (!d || typeof d.head !== "string" || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(d.head)) return null;
+    if (!d || typeof d.head !== "string" || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(d.head)) return { kind: "cant-tell" };
     const head = d.head.toLowerCase();
     // The base branch couldn't be fetched/measured, so whether the head is inside it can't be told.
-    if (d.staleBase) return null;
+    if (d.staleBase) return { kind: "cant-tell" };
     // Head is already inside the default branch (the merge or a later commit brought it in): no later unmerged work.
-    if (d.inDefaultBranch) return { later: false, head };
+    if (d.inDefaultBranch) return { kind: "answer", later: { later: false, head } };
     // Head is not inside the default branch: commits the default branch doesn't have mean later unmerged work.
-    if (Array.isArray(d.commits) && d.commits.length > 0) return { later: true, head };
-    return null;
+    if (Array.isArray(d.commits) && d.commits.length > 0) return { kind: "answer", later: { later: true, head } };
+    return { kind: "cant-tell" };
   } catch {
-    return null;
+    return { kind: "cant-tell" };
   }
+}
+
+export async function branchHasLaterCommits(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<LaterCommits | null> {
+  const check = await branchLaterCheck.call(this, ctx, ticketId, companyId);
+  return check.kind === "answer" ? check.later : null;
 }
 
 /**

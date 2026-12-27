@@ -72,4 +72,16 @@ describe("go-live note", () => {
     expect(goLiveNote("runner", cards)!.cardId).toBe(cards.runner);
   });
 
+  // BOS-3681: a later wait is not a server update and not "nothing for an agent to do": later commits still need merging.
+  it("gives 'later' its own words, with no update card", () => {
+    const n = goLiveNote("later", { server: "x", runner: "y" })!;
+    expect(n.text).toContain("later commits on its branch still need merging");
+    expect(n.text).toContain("recorded merge is already live");
+    expect(n.text).not.toContain("server update");
+    expect(n.text).not.toContain("Nothing for an agent to do");
+    expect(n.text).not.toContain("Your update card is open");
+    expect(n.text).toContain("Its agent has to merge them");
+    expect(n.cardId).toBeNull();
+  });
+
 });

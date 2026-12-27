@@ -913,7 +913,8 @@ export class Workspaces {
   /**
    * BOS-3681: the ticket's branch head against the freshly fetched default branch. Read without reopening, syncing
    * or diffing the ticket's copy, so a released copy stays released and its saved patch file is left alone. A fetch
-   * or comparison that fails comes back as `staleBase`, never as "no later commits".
+   * or comparison that fails comes back as `staleBase`, never as "no later commits". A squash or rebase merge counts
+   * as merged when merging the head into the default branch would change nothing.
    */
   async branchState(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceBranchState> {
     const repo = this.repoDir(spec.projectId);
@@ -930,6 +931,18 @@ export class Workspaces {
       });
       step = `comparing head with origin/${baseRef}`;
       if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts)).code === 0) return { head, inDefaultBranch: true, commits: [] };
+      // BOS-3681: a hand squash or rebase merge leaves the branch head outside the default branch even though its work
+      // is already in it. Merging the head into the default branch would change nothing when the merge's tree is the
+      // default branch's own tree. A clash stays "later" (an accepted limit).
+      step = `checking whether merging ${head} into origin/${baseRef} changes anything`;
+      const tried = await this.gitCode(["merge-tree", "--write-tree", "--no-messages", tip, head], opts);
+      if (tried.code === 0) {
+        const mergedTree = (tried.stdout.split("\n")[0] ?? "").trim();
+        const baseTree = await this.git(["rev-parse", `${tip}^{tree}`], opts);
+        if (mergedTree && mergedTree === baseTree) return { head, inDefaultBranch: true, commits: [] };
+      } else if (tried.code !== 1) {
+        return { head, inDefaultBranch: false, commits: [], staleBase: `${step}: git merge-tree failed (exit ${tried.code}): ${firstLine(tried.stderr)}`.slice(0, 300) };
+      }
       const log = await this.git(["log", "--format=%H%x09%s", `${tip}..${head}`], opts);
       const commits = log ? log.split("\n").map((l) => ({ sha: l.slice(0, 40), subject: l.slice(41) })) : [];
       return { head, inDefaultBranch: false, commits };

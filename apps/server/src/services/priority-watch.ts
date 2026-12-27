@@ -153,7 +153,7 @@ export function judge(f: Facts, now: Date): Verdict {
   // it is live (the wait is then cleared and the ticket is woken). Too long a wait tells the CEO, never "stopped".
   let slowGoLive: string | null = null;
   if (f.goLive) {
-    const what = f.goLive.wait === "own" ? "the company's own deploy" : f.goLive.wait === "runner" ? "the runner rebuild" : f.goLive.wait === "both" ? "the server update and the runner rebuild" : "the server update";
+    const what = f.goLive.wait === "own" ? "the company's own deploy" : f.goLive.wait === "runner" ? "the runner rebuild" : f.goLive.wait === "both" ? "the server update and the runner rebuild" : f.goLive.wait === "later" ? "the later commits to be merged" : "the server update";
     step(`merged, waiting for ${what}`);
     if (f.goLive.since && now.getTime() - f.goLive.since.getTime() >= GO_LIVE_SLOW_MS) slowGoLive = `merged ${ageWords(now.getTime() - f.goLive.since.getTime())} ago and still waiting for ${what}`;
   }
