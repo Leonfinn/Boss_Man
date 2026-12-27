@@ -424,7 +424,8 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
   // expanded. A saved choice wins. The menu is a bar on a phone, so that width has no strip.
   const narrow = useMediaQuery("(max-width: 1180px)");
   const [collapsed, setCollapsed] = useState<boolean>(collapsedByDefault);
-  const inRoute = COMPANY_SCREENS.has(page) && list.some((c) => c.id === route[1]) ? route[1]! : null;
+  // #/agents/<id> names an agent, so its company comes from the agent: a link to an agent of another company opens it (BOS-4727).
+  const inRoute = page === "agents" ? (list.find((c) => c.agents?.some((a) => a.id === route[1]))?.id ?? null) : COMPANY_SCREENS.has(page) && list.some((c) => c.id === route[1]) ? route[1]! : null;
   const current = list.find((c) => c.id === (inRoute ?? chosen)) ?? list[0];
   // An old bare address such as #/funding carries no company, so the redirect uses the company already
   // selected (BOS-1044), not only the one in the address. It waits for the company list, or it would send
@@ -443,7 +444,9 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
   );
   useEffect(() => {
     if (inRoute && inRoute !== chosen) remember(inRoute, setChosen);
-  }, [inRoute, chosen]);
+    // Only when the address's company changes: picking another company sets `chosen` a moment before the address follows,
+    // and running on that would put the old company straight back (BOS-4727).
+  }, [inRoute]);
   // The browser tab names the page (WCAG 2.4.2, BOS-3806), so tabs and history can be told apart.
   usePageTitle(rawRoute, current?.name);
   // The Decisions menu badge (BOS-969): what needs the owner now, from the server's one count (the
@@ -491,6 +494,7 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
     remember(id, setChosen);
     if (COMPANY_SCREENS.has(page)) go(`${page}/${id}`);
     else if (page === "board" || page === "tickets") go("board");
+    else if (page === "agents" && route[1]) go("agents");
   };
   const createCompany = async (name: string, purpose?: Purpose) => {
     const { company } = await api<{ company: Company }>("/api/companies", { method: "POST", body: { name, ...(purpose ? { purpose } : {}) } });

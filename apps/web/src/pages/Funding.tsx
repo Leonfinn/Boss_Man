@@ -1387,9 +1387,59 @@ function SharesBlock({ s, onSaved }: { s: FundingStatus; onSaved?: () => void })
               )}
             </>
           )}
+          <NotCovered s={s} />
         </>
       )}
     </section>
+  );
+}
+
+/**
+ * The agents a plan's shares don't hold because no account is chosen for them (BOS-4727), by company, with the way to
+ * bring them under a share. Nothing when there are none, or when the server is too old to say.
+ */
+function NotCovered({ s }: { s: FundingStatus }) {
+  const outside = s.outside;
+  if (outside === undefined || outside?.length === 0) return null;
+  const plan = s.source.name;
+  const company = (c: NonNullable<FundingStatus["outside"]>[number]) => (
+    <li key={c.companyId}>
+      <strong>{c.name}:</strong>{" "}
+      {c.agents.map((a, i) => (
+        <span key={a.id}>
+          {i > 0 && ", "}
+          <a href={`#/agents/${a.id}`}>{a.name}</a>
+        </span>
+      ))}
+      {!c.canChoose && (
+        <span className="muted share-uncovered-first">
+          {plan} can't be chosen for {c.name} yet. First open <a href={`#/settings/${c.companyId}/secrets`}>{c.name}'s variables</a>. If CLAUDE_CODE_OAUTH_TOKEN is listed, press <strong>Remove</strong> beside it. Then under <strong>Add</strong> choose <strong>Claude setup-token</strong>, under <strong>Value</strong> choose the saved login this plan uses, choose who gets it and press <strong>Save</strong>.
+        </span>
+      )}
+    </li>
+  );
+  const shown = outside?.slice(0, 3) ?? [];
+  const more = outside?.slice(3) ?? [];
+  return (
+    <div className="share-uncovered" data-testid="shares-not-covered">
+      <h4>Not covered by a share</h4>
+      {!outside ? (
+        <p className="muted">Boss Man couldn't check which agents the shares miss. It tries again when this page next updates.</p>
+      ) : (
+        <>
+          <p>No account is chosen for these agents, so they run on their company's own Claude login and shares don't count or hold their work. If that login is this same plan, their work still uses it.</p>
+          <ul>{shown.map(company)}</ul>
+          {more.length > 0 && (
+            <Fold stateKey={fundingFoldKey(s.source.id, "shares-not-covered")} label={`${more.length} more ${more.length === 1 ? "company" : "companies"}`}>
+              <ul>{more.map(company)}</ul>
+            </Fold>
+          )}
+          <p>
+            To bring an agent under the shares, open it, check that <strong>Paid from</strong> says <strong>{plan}</strong> (choose it if not), then press <strong>Save</strong>.
+          </p>
+        </>
+      )}
+    </div>
   );
 }
 

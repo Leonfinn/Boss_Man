@@ -545,6 +545,8 @@ export type FundingStatus = {
   }>;
   /** The saved shares between companies and the lending switch (DR-099, BOS-4677); only on subscriptions. */
   shares?: FundingSharesView | null;
+  /** Agents the shares don't hold because no account is chosen for them, by company (BOS-4727); null when that couldn't be read. */
+  outside?: Array<{ companyId: string; name: string; canChoose: boolean; agents: Array<{ id: string; name: string }> }> | null;
   /** The last 7 days by agent and by project: plan tokens (all four kinds), pay-as-you-go spend and share of the source's total. */
   whoUsedIt?: {
     days: number;

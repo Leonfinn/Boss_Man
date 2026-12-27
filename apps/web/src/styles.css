@@ -609,6 +609,13 @@ details.funding-roll-up > .body { display: flex; flex-direction: column; gap: 8p
 .share-detail { flex: 1 1 12ch; min-width: 0; overflow-wrap: anywhere; }
 .share-own { flex: none; }
 .shares-outside, .shares-note { margin: 0; font-size: 12px; }
+/* Agents the shares don't hold (BOS-4727): names are links in a sentence, with room between lines to press one. */
+.share-uncovered { display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; border-top: 1px solid var(--line); padding-top: 10px; }
+.share-uncovered h4, .share-uncovered p { margin: 0; }
+.share-uncovered h4 { font-size: 13px; font-weight: 600; color: var(--head); }
+.share-uncovered ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.share-uncovered li a { display: inline-block; padding: 2px 0; }
+.share-uncovered-first { display: block; }
 .share-other { display: flex; flex-direction: column; gap: 6px; }
 .share-other-title { font-size: 13px; font-weight: 600; }
 @media (max-width: 640px) {

@@ -231,6 +231,51 @@ describe.skipIf(!can)("Settings → Funding: Shares between companies (BOS-4677,
     }
   }
 
+  it("an agent named as not covered opens from its link, in its own company, and the company list still switches (BOS-4727)", async () => {
+    const page = (await browser!.newPage({ viewport: { width: 1550, height: 1000 }, deviceScaleFactor: 1 })) as Page;
+    try {
+      const errors: string[] = [];
+      page.on("pageerror", (e: Error) => errors.push(e.message));
+      const [boss] = API["/api/companies"] as Array<{ agents: Array<Record<string, unknown>> } & Record<string, unknown>>;
+      const ada = { ...boss!.agents[0]!, id: "x1", name: "Ada", companyId: "c2", role: "worker", agentKind: "claude", title: null, template: null, instructions: null, thinking: null, funding: null, fundingKind: null, retiredAt: null, current: null, openTickets: 0, pa: null, month: { costMicros: 0, runs: 0, tokens: 0 } };
+      const map = fixture(sharesDefault(), [week()]);
+      const status = map["/api/funding-sources/f1/status"] as Record<string, unknown>;
+      await stubApi(page, {
+        ...map,
+        "/api/companies": [boss, { ...boss, id: "c2", name: "Acme", ticketPrefix: "ACM", agents: [ada] }],
+        "/api/companies/c1/agents": [],
+        "/api/companies/c1/models": { runner: {}, api: [] },
+        "/api/companies/c2/models": { runner: {}, api: [] },
+        "/api/agents/x1/record": { finished: 0, runs: 0, failedRuns: 0 },
+        "/api/projects/p1/board": { ...(API["/api/projects/p1/board"] as object) },
+        "/api/companies/c2/agents": [ada],
+        "/api/companies/c2/funding-sources": [source],
+        "/api/funding-sources/f1/status": { ...status, outside: [{ companyId: "c2", name: "Acme", canChoose: true, agents: [{ id: "x1", name: "Ada" }] }] },
+        "/api/agents/x1/history": [{ c: { id: "h1", field: "funding_linked", before: null, after: "f1", createdAt: iso(-1), undoneAt: null }, by: null }],
+        "/api/agent-templates": { templates: [] },
+      });
+      await page.goto(`${base}#settings/c1/funding`, { waitUntil: "networkidle" });
+      await page.getByTestId("shares-not-covered").getByRole("link", { name: "Ada" }).click();
+      const panel = page.locator("#agent-panel-x1");
+      await panel.waitFor({ timeout: 15_000 }).catch(async (e: Error) => {
+        throw new Error(`${e.message}; at ${page.url()}; body=${(await page.innerText("main")).slice(0, 400)}; errors=${errors.join("; ")}`);
+      });
+      expect(await panel.locator("#funding-x1").innerText()).toBe("Claude Max");
+      await panel.getByRole("button", { name: "Save", exact: true }).waitFor();
+      expect(await panel.getByRole("button", { name: "Save", exact: true }).isEnabled()).toBe(true);
+      const history = await panel.locator("ol.history").innerText();
+      expect(history).toContain("Paid from by Boss Man");
+      expect(history).toContain("none → Claude Max");
+      // The address names Ada, so switching company has to leave it, or the page would stay on Acme.
+      await page.locator(".switcher-button").click();
+      await page.locator("#company-menu").getByRole("button", { name: /Boss Man Co/ }).click();
+      await page.waitForFunction(() => location.hash.replace("#/", "#") === "#agents");
+      await page.locator(".switcher-button", { hasText: "Boss Man Co" }).waitFor();
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
   it("phone 380: Set shares, type percentages, Save shares, and focus returns to Change shares", async () => {
     const page = (await browser!.newPage({ viewport: { width: 380, height: 900 }, deviceScaleFactor: 1, hasTouch: true, isMobile: true })) as Page;
     try {
