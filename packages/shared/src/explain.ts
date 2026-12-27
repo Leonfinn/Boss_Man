@@ -103,18 +103,28 @@ function segments(command: string): string[] {
   const out: string[] = [];
   let cur = "";
   let quote = "";
+  let comment = false;
   const heredocs: string[] = [];
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
-    // A backslash outside single quotes escapes the next character: \" stays inside the quote, \; is not a separator, and \ at the end of a line joins it to the next (BOS-752).
+    // The shell never continues a comment line with \, nor opens quotes or heredocs inside one (BOS-4783).
+    if (comment && c !== "\n") {
+      cur += c;
+      continue;
+    }
+    if (comment) comment = false;
+    // A backslash outside single quotes escapes the next character: \" stays inside the quote, \; is not a separator, and \ at the end of a line joins it to the next with nothing between (BOS-752, BOS-4783).
     if (c === "\\" && quote !== "'" && i + 1 < command.length) {
-      cur += command[i + 1] === "\n" ? " " : c + command[i + 1];
+      cur += command[i + 1] === "\n" ? "" : c + command[i + 1];
       i++;
       continue;
     }
     if (quote) {
       if (c === quote) quote = "";
     } else if (c === "'" || c === '"') quote = c;
+    else if (c === "#" && (cur === "" || /[\s(]/.test(cur[cur.length - 1]!))) {
+      comment = true;
+    }
     else if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<") {
       HEREDOC_START.lastIndex = i;
       const m = HEREDOC_START.exec(command);
@@ -573,7 +583,7 @@ function mayBeReservedName(name: string): boolean {
 const REMOVER = /(?<![\w.-])(?:rm|unlink|rmdir)(?![\w-])|unlinkSync|rmSync|rmtree|os\.(?:remove|unlink)/;
 /** A path under /tmp (or $TMPDIR, or a relative ../tmp) with the first component after it captured. */
 const TMP_CHILD = /(?:^|[\s=:(,])(?:\/tmp|\$\{?TMPDIR\}?|(?:\.\.\/)+tmp)\/([^\s/;|&)]*)/g;
-const CD_TMP = /(?:^|[\s;&|])(?:cd|pushd)\s+(?:\/tmp|\$\{?TMPDIR\}?)\/?(?=$|[\s;&|])/;
+const CD_TMP = /(?:^|[\s;&|(])(?:cd|pushd)\s+(?:\/tmp|\$\{?TMPDIR\}?)\/?(?=$|[\s;&|)])/;
 
 /** Quotes, escapes, "//", "/./" and "/x/../" removed, so a lookalike spelling reads as the path it is. Linear pass (BOS-4567). */
 function plainPaths(s: string): string {
@@ -604,11 +614,11 @@ function plainPaths(s: string): string {
  * that points at a reserved entry isn't followed, and a bare name is judged only after a `cd /tmp` (cwd is unknown).
  */
 export function removesReservedTmpEntry(command: string): boolean {
-  // Every REMOVER word holds one of these, and reading the segments only drops quotes and backslashes from inside a word:
-  // without one there is nothing to split up (BOS-4780). Keep in step with REMOVER.
-  if (!/rm|unlink|remove/.test(command.replace(/["'\\]/g, ""))) return false;
+  // Every REMOVER word holds one of these, and reading the segments only joins \<newline> continuations and drops quotes and backslashes from inside a word:
+  // without one there is nothing to split up (BOS-4780, BOS-4783). Keep in step with REMOVER.
+  if (!/rm|unlink|remove/.test(command.replace(/\\\n|["'\\]/g, ""))) return false;
   const segs = segments(command).map(plainPaths);
-  const cdTmp = CD_TMP.test(plainPaths(command));
+  const cdTmp = segs.some((s) => CD_TMP.test(s));
   const reservedNamed = (s: string) => [...s.matchAll(TMP_CHILD)].some((m) => mayBeReservedName(m[1] ?? ""));
   const mentionsReserved = segs.some(reservedNamed);
   for (const s of segs) {

@@ -360,6 +360,62 @@ describe("removesReservedTmpEntry (BOS-1948)", () => {
     // Without a cd into /tmp a bare name is only a name in the current folder.
     expect(removes("rm bossman-x")).toBe(false);
   });
+
+  it("joins backslash-newline continuations with no space across rm, unlink, rmdir, paths and cd /tmp (BOS-4783)", () => {
+    const splits = (word: string) => Array.from({ length: word.length - 1 }, (_, i) => `${word.slice(0, i + 1)}\\\n${word.slice(i + 1)}`);
+    for (const c of [
+      ...splits("rm").map((w) => `${w} /tmp/bossman-check-all.slot.1`),
+      ...splits("unlink").map((w) => `${w} /tmp/bossman-x`),
+      ...splits("rmdir").map((w) => `${w} /tmp/tmp.abc123`),
+      "r\\\n\\\nm /tmp/bossman-x",
+      "u\\\nn\\\nl\\\ni\\\nn\\\nk /tmp/bossman-x",
+      '"r\\\nm" "/tm\\\np/boss\\\nman-x"',
+      "rm /tm\\\np/boss\\\nman-check-all.slot.1",
+      "rm /tmp/bm\\\n-tmp",
+      "rm $TMP\\\nDIR/bossman-x",
+      "c\\\nd /tm\\\np && r\\\nm boss\\\nman-x",
+      "push\\\nd /tm\\\np; un\\\nlink clau\\\nde-0",
+      "(c\\\nd /tm\\\np && r\\\nm boss\\\nman-x)",
+    ]) {
+      expect(removes(c), c).toBe(true);
+    }
+    // End-to-end: the split form routes to the CEO just like the one-line form, at every position and between words.
+    for (const c of [
+      ...splits("rm").map((w) => `${w} /tmp/bossman-check-all.slot.1`),
+      ...splits("unlink").map((w) => `${w} /tmp/bossman-x`),
+      ...splits("rmdir").map((w) => `${w} /tmp/tmp.abc123`),
+      "rm \\\n/tmp/bossman-check-all.slot.1",
+      "c\\\nd /tm\\\np && r\\\nm boss\\\nman-x",
+      "# x\\\nrm /tmp/bossman-check-all.slot.1",
+    ]) {
+      expect(evaluatePermission({ title: c, kind: "execute", rawInput: { command: c } }, []).outcome, c).toBe("ceo");
+    }
+    // A line continuation between two words on a non-reserved path stays allowed, like the one-line form.
+    expect(removes("rm \\\n/tmp/report.log")).toBe(false);
+    expect(evaluatePermission({ title: "rm \\\n/tmp/report.log", kind: "execute", rawInput: { command: "rm \\\n/tmp/report.log" } }, []).outcome).toBe("allow");
+    expect(explainCommand("rm \\\n/tmp/report.log")).toMatchObject({ effect: "deletes", summary: "Deletes files (/tmp/report.log)." });
+    // Non-reserved paths and an escaped backslash (not a continuation) stay false.
+    expect(removes("r\\\nm /tmp/report.log")).toBe(false);
+    expect(removes("c\\\nd /tm\\\np && r\\\nm report.log")).toBe(false);
+    expect(removes("r\\\\\nm /tmp/bossman-check-all.slot.1")).toBe(false);
+  });
+
+  it("never lets a comment's trailing backslash or fake heredoc hide the next line (BOS-4783)", () => {
+    for (const c of [
+      "# x\\\nrm /tmp/bossman-check-all.slot.1",
+      "echo hi # x\\\nrm /tmp/bossman-check-all.slot.1",
+      "echo hi;# x\\\nrm /tmp/bossman-check-all.slot.1",
+      "# cat <<EOF\nrm /tmp/bossman-check-all.slot.1",
+      "echo a\\\\\nrm /tmp/bossman-check-all.slot.1",
+    ]) {
+      expect(removes(c), c).toBe(true);
+      expect(explainCommand(c).effect, c).toBe("deletes");
+    }
+    expect(explainCommand("r\\\nm /tmp/bossman-check-all.slot.1")).toMatchObject({
+      effect: "deletes",
+      summary: "Deletes files (/tmp/bossman-check-all.slot.1).",
+    });
+  });
 });
 
 describe("repository promise (BOS-126)", () => {
