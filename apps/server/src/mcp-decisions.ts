@@ -31,7 +31,7 @@ import { screenMismatchSites } from "./services/outside-site-mismatch.js";
 import { projectNames } from "./services/go-live-wait.js";
 import { openWorkflowReds } from "./services/ci-red-cards.js";
 import { criterionLines, fail, FIXES_LIVE_HELP, REF, text, type Scope } from "./mcp-common.js";
-import type { Services } from "./mcp.js";
+import type { McpHooks, Services } from "./mcp.js";
 
 export function registerDecisionTools(
   server: McpServer,
@@ -39,6 +39,7 @@ export function registerDecisionTools(
   { decisions, review, notes, retro, alerts, hostFacts, addons, selfDeployCards }: Pick<Services, "decisions" | "review" | "notes" | "retro" | "alerts" | "hostFacts" | "addons" | "selfDeployCards">,
   scope: Scope,
   noteRunTicket: (ticketId: string) => Promise<unknown> | undefined,
+  hooks: McpHooks = {},
 ) {
   server.registerTool(
     "decisions",
@@ -517,6 +518,8 @@ export function registerDecisionTools(
             if (!rt.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: rt.id, trigger: "fixesLive" });
           }
           await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId: rt.id, kind: "reorganised", summary: `${me.name} marked it as fixing a live problem: ${input.fixesLive.trim()}` });
+          // BOS-4743: marking a held ticket as a live fix re-checks its same-files hold at once.
+          if (rt.systemState === "review" && rt.reviewHeldAt) await hooks.reconsiderPriorityHold?.(rt.id).catch(() => undefined);
         }
         // "Passed, hold merge" (BOS-808): the pass stands and the merge waits for the tickets, decisions or date named.
         let hold: HoldInput | undefined;

@@ -1200,6 +1200,8 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           await clearCeoCheckWatch(db, ticketId, "fixesLive");
         }
       }
+      // BOS-4743: marking a held ticket as a live fix re-checks its same-files hold at once.
+      if (fixesLive?.trim() && moved.ticket.systemState === "review" && moved.ticket.reviewHeldAt) await hooks.reconsiderPriorityHold?.(ticketId).catch(() => undefined);
       // BOS-3249 (design 4F): a ticket parked on an outside service's receipt (Blocked, Watching or Done) gets a readback
       // deadline: the date the agent gave, at most 3 days. The ledger raises one fault to the assignee if it passes with no
       // result recorded. The reading it expects is the note's own words.

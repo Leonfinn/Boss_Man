@@ -193,7 +193,8 @@ import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { endHoldIfSame, heldBeforeReviewBy, holdStamp, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold, type HoldStamp } from "./overlap-hold.js";
+import { endHoldIfSame, heldBeforeReviewBy, holdStamp, isHeldBeforeReview, noteOverlapBlockerMerged, OVERLAP_PRIORITY_RELEASED_KIND, overlapHold, reconsiderOverlapHold, type HoldStamp, type ReconsiderResult } from "./overlap-hold.js";
+import { TRIAL_STEP_BUDGET_MS, trialWithin } from "./trial-clash.js";
 import { clearClashesOf } from "./branch-clashes.js";
 import { serverCompany } from "./server-company.js";
 import { previousRunNote } from "./run-trace.js";
@@ -3390,6 +3391,29 @@ export function schedulerService(
       if (t.state !== "done") return false;
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
       return runner ? deps.runners.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId }) : false;
+    },
+
+    /**
+     * BOS-4743: a ticket held before review that is marked urgent or as a live fix is re-checked at once, using the
+     * same overlapHold with a fresh trial merge. When that lifts the hold, its reviews open now; when it still holds
+     * (the ticket ahead is urgent too) or the runner gave no answer (the hold stays for the sweep to try again),
+     * nothing changes. Never throws.
+     */
+    async reconsiderPriorityHold(ticketId: string): Promise<ReconsiderResult> {
+      const r = await reconsiderOverlapHold(db, ticketId, { trial: trialWithin(deps.runners, TRIAL_STEP_BUDGET_MS), now });
+      if (r.outcome !== "lifted" || !r.release) return r;
+      const at = now();
+      const [t] = await db
+        .update(tickets)
+        .set({ reviewHeldAt: null, stateNote: r.release.stateNote, stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
+        .where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt)))
+        .returning();
+      if (!t) return { ...r, outcome: "not_held" };
+      if (r.release.note) await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: r.release.note });
+      await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_PRIORITY_RELEASED_KIND, summary: r.release.stateNote, at });
+      const rows = await requestReviews(db, t);
+      await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [t.assigneeAgentId]);
+      return r;
     },
 
     /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943, reversing R85's mover-skip). The assignee is still skipped (R85). */

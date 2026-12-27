@@ -182,6 +182,8 @@ export type McpHooks = {
   wake?: (agentId: string, input: { reason: string; note: string; ticketId?: string | null; causedByRunId?: string | null; priority?: number }) => Promise<unknown>;
   /** A run with no ticket touched one: record it as the run's ticket so the Runs list shows it (BOS-254). */
   onRunTicket?: (ticketId: string, runId: string) => Promise<unknown>;
+  /** BOS-4743: a held ticket was marked urgent or as a live fix: re-check its same-files hold now. */
+  reconsiderPriorityHold?: (ticketId: string) => Promise<unknown>;
 };
 
 /** The ticket row for an agent, with its state note shown with its age (R85). */
@@ -1402,7 +1404,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
   );
 
-  registerDecisionTools(server, db, { decisions, review, notes, retro, alerts, hostFacts, addons, selfDeployCards }, scope, noteRunTicket);
+  registerDecisionTools(server, db, { decisions, review, notes, retro, alerts, hostFacts, addons, selfDeployCards }, scope, noteRunTicket, hooks);
 
 
   server.registerTool(

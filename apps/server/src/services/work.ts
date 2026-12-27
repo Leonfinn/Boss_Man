@@ -224,6 +224,8 @@ export type WorkHooks = {
   runningMerges?: () => Array<{ ticketId: string; phase?: MergePhase }>;
   /** BOS-3264: a project was added to a company, so a starter regular job that was waiting for a project can be created. A failure here never undoes the project. */
   onProject?: (companyId: string) => Promise<unknown>;
+  /** BOS-4743: a held ticket was marked urgent or as a live fix: re-check its same-files hold now. */
+  reconsiderPriorityHold?: (ticketId: string) => Promise<unknown>;
   now?: () => Date;
 };
 
@@ -1071,6 +1073,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           await clearCeoCheckWatch(db, updated.id, "fixesLive");
         }
       }
+      // BOS-4743: marking a held ticket urgent or as a live fix re-checks its same-files hold at once (a fresh trial
+      // merge in overlapHold), so an ordinary ticket ahead waits for it instead of the fix staying held until reviews open.
+      const markedPriority = patch.urgent === true || (patch.fixesLive !== undefined && !!updated!.fixesLive?.trim());
+      if (markedPriority && updated!.systemState === "review" && updated!.reviewHeldAt) await hooks.reconsiderPriorityHold?.(updated!.id).catch(() => undefined);
       if (dest) {
         const [from] = await db.select({ name: projects.name }).from(projects).where(eq(projects.id, t.projectId));
         for (const k of kids) {
