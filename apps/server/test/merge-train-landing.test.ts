@@ -88,7 +88,7 @@ function fakeGit() {
       if (!same) commits.set(pushed, { base: g.main, has });
       g.pushes.push({ ticket, commit: pushed, parent: g.main });
       g.main = pushed;
-      return { status: "merged", commit: pushed };
+      return { status: "merged", commit: pushed, checked: { sha: commit, tree, ms: 0 } };
     },
     /** Someone lands work outside the train (a hand merge). */
     outside(name: string) {
