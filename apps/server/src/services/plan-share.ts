@@ -102,7 +102,10 @@ export async function weeklyMeters(db: Db, source: Source, now: Date): Promise<M
     })),
     source.provider,
   );
-  return weekly.map(([window, list]) => ({ window, provider: source.provider, readings: list, use, since, now }));
+  // One report is stored with one time, so the latest report's limits are the ones last seen at the newest time.
+  const newest = Math.max(...levels.map((r) => Number(r.lastAt)));
+  const reported = [...new Set(levels.filter((r) => Number(r.lastAt) === newest).map((r) => r.window))];
+  return weekly.map(([window, list]) => ({ window, provider: source.provider, readings: list, use, since, now, reported }));
 }
 
 export type WeeklyShare = Omit<MeterShare, "parts"> & {

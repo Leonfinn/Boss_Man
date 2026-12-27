@@ -1,0 +1,1 @@
+ALTER TABLE "runs" ADD COLUMN "opencode_store_counted" boolean;

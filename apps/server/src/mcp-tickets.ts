@@ -4,7 +4,7 @@
 import { and, asc, eq, gt, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, carriedCriteria as criteriaToCarry, addsUsabilityCriterion, holdEarlyAfterMergePasses, WATCH_DAILY_CHECKS, WATCH_TRIGGERS, WATCH_DEFAULT_DAYS, WATCH_MAX_DAYS, watchEndsAt, REAL_USE_ASK, USABILITY_ADDED_NOTE, withUsabilityCriterion, goLiveWaitWords, type GoLiveWait, acceptanceCriteriaSchema, criterionText, pageClauseRefusal, pageClauses, runnerBlindRefusal, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_DATE_MAX_DAYS, BLOCKED_DATE_MAX_MS, BLOCKED_UNTIL_REASON_MAX, criteriaText, isAfterMerge, isTaskSize, latestAfterMergeFails, readCriteria, missingVerdicts, planFirstByDefault, RISK_TIERS, SIZE_SCALE, ticketRef } from "@boss-man/shared";
+import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, carriedCriteria as criteriaToCarry, addsUsabilityCriterion, hasLanded, holdEarlyAfterMergePasses, WATCH_DAILY_CHECKS, WATCH_TRIGGERS, WATCH_DEFAULT_DAYS, WATCH_MAX_DAYS, watchEndFor, watchEndsAt, REAL_USE_ASK, USABILITY_ADDED_NOTE, withUsabilityCriterion, goLiveWaitWords, type GoLiveWait, acceptanceCriteriaSchema, criterionText, pageClauseRefusal, pageClauses, runnerBlindRefusal, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_DATE_MAX_DAYS, BLOCKED_DATE_MAX_MS, BLOCKED_UNTIL_REASON_MAX, criteriaText, isAfterMerge, isTaskSize, latestAfterMergeFails, readCriteria, missingVerdicts, planFirstByDefault, RISK_TIERS, SIZE_SCALE, ticketRef } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { agents, companies, decisions as decisionsTable, engagements as engagementsTable, features, projects, reviewRequests, runs as runsTable, ticketDependencies, ticketImages, tickets, workflowColumns } from "./db/schema.js";
 import { record } from "./services/activity.js";
@@ -53,6 +53,7 @@ import { SIGNED_OFF_HEAD_REFUSAL, signedOffHeadOutsideReview } from "./services/
 import { SETUP_CARD_RAISED, staleVersionMessage, startRefusal, WorkError } from "./services/work.js";
 import { criteriaWarning, delegateTarget, findProject, fail, FINISHED_STAYS_IN_REVIEW, FIXES_LIVE_HELP, FIXES_MERGE_CHECK_HELP, managerIn, planningIn, REF, stagingTexts, stagingWarning, STATES, waitsOnAdvice, text, thinTicketWarning, treeRefusal, unbackedPromise, unbackedPromiseStateNoteHeld, unlinkedOrderWarning, type Scope } from "./mcp-common.js";
 import type { McpHooks, Services } from "./mcp.js";
+import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import { CHAT_REASON } from "./services/chat.js";
 import { describeWait, resolveWaitFor, WAIT_EVENTS, WAIT_STATES } from "./services/event-waits.js";
 
@@ -170,7 +171,7 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       inputSchema: { ticketId: z.string().uuid(), risk: z.enum(RISK_TIERS), reason: z.string().min(1).max(240) },
     },
     async ({ ticketId, risk, reason }) => {
-      if (!(await isManager())) return fail("Only your company's CEO or a manager can rate a ticket's risk.");
+      if (!(await isManager())) return fail(TOOL_AUDIENCE.set_ticket_risk!.refusal);
       const [t] = await db.select({ risk: tickets.risk }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
       if (!t) return fail("No ticket with that ID in your company.");
       if (t.risk && RISK_TIERS.indexOf(risk) < RISK_TIERS.indexOf(t.risk)) return fail(`Nothing changed: it is already rated ${t.risk}, and only the owner can lower a rating. Keep ${t.risk} or raise it.`);
@@ -833,18 +834,28 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // A note-only call on a ticket already in Watching keeps the watch it has.
       if (state === "watching" && (watching_for?.trim() || withCriteria.prev !== "watching") && !watch_trigger && !watch_outside?.trim()) return fail(WATCH_NAMES_NOTHING);
       if (watching_for?.trim()) {
-        let [m] = await db.select({ mergeCommit: tickets.mergeCommit, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(eq(tickets.id, ticketId));
+        let [m] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(eq(tickets.id, ticketId));
         // BOS-2967: a check ticket never merges; it watches on behalf of the build it checks, once that build is live,
         // and its watch ends from that build's go-live (the same rule event-check-end.ts applies to it).
-        if (!m?.mergeCommit && withCriteria.checksTicketId && withCriteria.checksCriterion) {
-          const [p] = await db.select({ mergeCommit: tickets.mergeCommit, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(and(eq(tickets.id, withCriteria.checksTicketId), eq(tickets.companyId, scope.companyId)));
-          if (!p?.mergeCommit) return fail("A watch on a check ticket starts once the ticket it checks has merged and is live. That ticket has not merged yet.");
-          if (p.goLiveWait && !p.liveAt) return fail("The ticket this checks has merged but is not live yet. Set the watch once it is live; Boss Man wakes you at go-live.");
+        if (!hasLanded(m) && withCriteria.checksTicketId && withCriteria.checksCriterion) {
+          const [p] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(and(eq(tickets.id, withCriteria.checksTicketId), eq(tickets.companyId, scope.companyId)));
+          if (!hasLanded(p)) return fail("A watch on a check ticket starts once the ticket it checks has merged and is live. That ticket has not merged yet.");
+          if (p!.goLiveWait && !p!.liveAt) return fail("The ticket this checks has merged but is not live yet. Set the watch once it is live; Boss Man wakes you at go-live.");
           m = p;
         }
-        if (!m?.mergeCommit) return fail("A watch is for a merged ticket whose after-merge checks wait for a later event. This ticket has not merged.");
+        if (!m || !hasLanded(m)) return fail("A watch is for a merged ticket whose after-merge checks wait for a later event. This ticket has not merged.");
         // BOS-3707: naming the event or outside reason of a watch that is already on keeps the end date it has.
-        const held = !watchUntil && withCriteria.prev === "watching" && withCriteria.watchingFor ? watchEndsAt({ watchUntil: withCriteria.watchUntil, liveAt: m.liveAt, mergedAt: m.mergedAt }) : null;
+        // BOS-4626: use the ticket's criteria-aware end (7-day event, 14-day duration floor) when it has landed.
+        const held =
+          !watchUntil && withCriteria.prev === "watching" && withCriteria.watchingFor
+            ? await (async () => {
+                const [own] = await db
+                  .select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, mergedAt: tickets.mergedAt, liveAt: tickets.liveAt, watchUntil: tickets.watchUntil, acceptanceCriteria: tickets.acceptanceCriteria, stateNote: tickets.stateNote })
+                  .from(tickets)
+                  .where(eq(tickets.id, ticketId));
+                return own && hasLanded(own) ? watchEndFor(own).endsAt : watchEndsAt({ watchUntil: withCriteria.watchUntil, liveAt: m.liveAt, mergedAt: m.mergedAt });
+              })()
+            : null;
         if (held && held.getTime() > Date.now()) {
           watchUntil = held;
           keptEnd = true;
@@ -988,8 +999,8 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // Every criterion is held there, after-merge ones included; see holdableUnreported.
       let holdAll = false;
       if (state === "done" && !sameState && (outcome ?? "completed") === "completed" && !(await managerIn(db, scope))) {
-        const [own] = await db.select({ mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
-        holdAll = await holdableUnreported(db, { id: ticketId, mergeCommit: own?.mergeCommit ?? null, criteria: withCriteria.criteria, note: withCriteria.current }, await review.needsChanges(ticketId, scope.companyId).catch(() => false));
+        const [own] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, ticketId));
+        holdAll = await holdableUnreported(db, { id: ticketId, mergeCommit: own?.mergeCommit ?? null, noCode: own?.noCode ?? null, mergedAt: own?.mergedAt ?? null, criteria: withCriteria.criteria, note: withCriteria.current }, await review.needsChanges(ticketId, scope.companyId).catch(() => false));
       }
       // G1: a done that hands a failed or not-reported criterion on closes the ticket and carries that criterion to the
       // follow-up, so closing is the way to finish a ticket whose outcome can't be settled now (a receipt, an owner step).
@@ -1012,6 +1023,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (state === "review" && !sameState) {
         const stray = await review.unsyncedReason(ticketId, scope.companyId).catch(() => null);
         if (stray) return fail(`Not moved to review: the ticket's copy holds commits the ticket's branch doesn't have, so a review would approve them and the merge would bring in nothing. ${stray}. Put the work on the ticket's branch, commit, then move the ticket to review again.`);
+      }
+      // BOS-4619: uncommitted files are not on the branch, so a review would read code the check never tested and the
+      // merge would send it back. No-code tickets skip this; Boss Man's own moves and the owner's hand moves use moveTicket directly.
+      if (state === "review" && !sameState && !withCriteria.noCode) {
+        const dirty = await review.uncommittedRefusal(ticketId, scope.companyId).catch(() => null);
+        if (dirty) return fail(dirty);
       }
       // BOS-1664: a branch that changes CI or image files needs GitHub's own jobs green (or marked not applicable) first.
       if (state === "review" && !sameState && checkRequests) {
@@ -1328,7 +1345,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (keptEnd && watchUntil) watchNote = `\n\nThe watch keeps its end date, ${watchUntil.toISOString()}. Pass watch_until to change it.`;
       if (watching_for?.trim()) {
         // BOS-3707: a watch with no outside reason any more keeps no daily re-read from the one before.
-        if (!watch_outside?.trim()) await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorAttempts: 0 }).where(and(eq(tickets.id, ticketId), like(tickets.monitorNote, `${DAILY_WATCH_NOTE}%`)));
+        if (!watch_outside?.trim()) await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null, monitorAttempts: 0 }).where(and(eq(tickets.id, ticketId), like(tickets.monitorNote, `${DAILY_WATCH_NOTE}%`)));
         if (watch_trigger) watchNote += `\n\nWatch trigger: ${watch_trigger}. Boss Man wakes you on this ticket when it happens.`;
         else if (watch_outside?.trim()) {
           // BOS-3707: only a watch for what Boss Man can't see is re-read every day.

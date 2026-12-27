@@ -40,12 +40,13 @@ async function setup() {
   const merged = (v: Partial<typeof tickets.$inferInsert> = {}) =>
     ticket({ systemState: "watching", mergeCommit: "a".repeat(40), mergedAt: new Date(Date.now() - 20 * DAY), liveAt: new Date(Date.now() - 20 * DAY), acceptanceCriteria: [READING] as never, stateNote: null, ...v });
   const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
-  const endSweep = (at = new Date()) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id) => built.work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
-  // The first pass over a long-past, un-warned watch gives it a day's notice (BOS-2962); the second, a day later, acts.
+  const endSweep = (at = new Date()) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id, outcome, detail) => built.work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }) });
+  // The first pass over a long-past, un-warned watch gives it a day's notice (BOS-2962); the second, an hour past that
+  // due date, acts (within BOS-4626's grace before a stopped watch closes as not observed).
   const runOut = async () => {
     await endSweep();
     woken.length = 0;
-    await endSweep(new Date(Date.now() + 2 * DAY));
+    await endSweep(new Date(Date.now() + DAY + 3_600_000));
   };
   const ownerAnswer = (ticketId: string, text: string) => db.insert(ticketMessages).values({ companyId: company.id, ticketId, author: "owner", text });
   // An answered owner card that covers the named criteria (0-based) and said the check did not work.
@@ -187,6 +188,63 @@ describe("BOS-4269: a watch end never passes a criterion that needs a reading", 
     // The record says the watch ended with a pass line.
     const rec = await c.db.select().from(activity).where(eq(activity.kind, "after_merge_check"));
     expect(rec.some((r) => /Watch ended with nothing reported/.test(r.summary))).toBe(true);
+  });
+});
+
+describe("BOS-4626: the parent and folded criteria still guard a check's pass", () => {
+  const OLD_LIVE = () => new Date(Date.now() - 20 * DAY);
+  const parentWith = (c: Awaited<ReturnType<typeof setup>>, text: string) =>
+    c.ticket({ systemState: "done", outcome: "completed", mergeCommit: "b".repeat(40), mergedAt: OLD_LIVE(), liveAt: OLD_LIVE(), acceptanceCriteria: [{ text, after: "merge" }] as never, stateNote: null });
+  const expectNoPass = async (c: Awaited<ReturnType<typeof setup>>, checkId: string, parentId: string, checkCount: number) => {
+    const after = await c.row(checkId);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual(Array.from({ length: checkCount }, () => null));
+    expect(after.stateNote ?? "").not.toMatch(/\bpass\b/i);
+    expect(after.systemState).toBe("watching");
+    const parent = await c.row(parentId);
+    expect(readVerdicts(parent.acceptanceCriteria as never, parent.stateNote).map((r) => r.verdict)).toEqual([null]);
+    expect(parent.stateNote ?? "").not.toMatch(/\bpass\b/i);
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: checkId }]);
+  };
+
+  it("reworded check criterion: the parent's reading criterion still blocks the pass", async () => {
+    const c = await setup();
+    const parent = await parentWith(c, "On the live server the owner's paste of the readout is quoted on the ticket");
+    const check = await c.ticket({ systemState: "watching", checksTicketId: parent.id, checksCriterion: 1, acceptanceCriteria: ["The live page looks right"], createdAt: new Date() });
+    await c.runOut();
+    await expectNoPass(c, check.id, parent.id, 1);
+  });
+
+  it("cleared check criteria: the parent's reading criterion still blocks the pass", async () => {
+    const c = await setup();
+    const parent = await parentWith(c, "On the live server the owner's paste of the readout is quoted on the ticket");
+    const check = await c.ticket({ systemState: "watching", checksTicketId: parent.id, checksCriterion: 1, acceptanceCriteria: [] as never, createdAt: new Date() });
+    await c.runOut();
+    await expectNoPass(c, check.id, parent.id, 0);
+  });
+
+  it("owner card said it did not work and the check's criteria were cleared: still no pass, one alert", async () => {
+    const c = await setup();
+    const parent = await parentWith(c, "On the next real update, no owner card asks to re-run a merge after a git host failure");
+    const check = await c.ticket({ systemState: "watching", checksTicketId: parent.id, checksCriterion: 1, acceptanceCriteria: [] as never, createdAt: new Date() });
+    await c.ownerCardFailed(parent.id, [0], "still wrong", "same result");
+    await c.runOut();
+    await expectNoPass(c, check.id, parent.id, 0);
+  });
+
+  it("reworded folded criterion: the folded build's own reading criterion still blocks the pass", async () => {
+    const c = await setup();
+    const parentText = "On the next real update, no owner card asks to re-run a merge after a git host failure";
+    const foldedText = "On the live server the owner's paste of the readout is quoted on the ticket";
+    const parent = await parentWith(c, parentText);
+    const folded = await c.ticket({ systemState: "done", outcome: "completed", mergeCommit: "c".repeat(40), mergedAt: OLD_LIVE(), liveAt: OLD_LIVE(), acceptanceCriteria: [{ text: foldedText, after: "merge" }] as never, stateNote: null });
+    const check = await c.ticket({ systemState: "watching", checksTicketId: parent.id, checksCriterion: 1, acceptanceCriteria: [parentText, "A reworded folded check on the page"], createdAt: new Date() });
+    await c.db.insert(checkTicketLinks).values({ checkTicketId: check.id, ownCriterion: 2, ticketId: folded.id, criterion: 1, appended: true });
+    await c.runOut();
+    const after = await c.row(check.id);
+    expect(readVerdicts(after.acceptanceCriteria as never, after.stateNote).map((r) => r.verdict)).toEqual([null, null]);
+    expect(after.stateNote ?? "").not.toMatch(/\bpass\b/i);
+    expect(after.systemState).toBe("watching");
+    expect(c.woken).toEqual([{ agentId: c.dev.id, reason: WATCH_NEEDS_READING_REASON, ticketId: check.id }]);
   });
 });
 

@@ -12,6 +12,8 @@ import { faultFixText, type LineFault } from "./line-faults.js";
 
 /** Nothing landed for this long while mergeable work waits: stuck (the merge stall alarm's own limit, BOS-1515). */
 export const NO_LANDING_MIN = 45;
+/** BOS-4499: a merge slot that only just emptied is not a stall (the ledger's empty-slot grace, EMPTY_MERGE_SLOT_MIN). */
+export const EMPTY_MERGE_SLOT_GRACE_MIN = 10;
 /** A seat empty this long with work waiting: stuck (the merge stall alarm's own limit). */
 export const EMPTY_SEAT_MIN = 3;
 /** Over capacity when the queue would take longer than this to clear at the current rate, or something has waited this long. */
@@ -116,6 +118,8 @@ export type HealthOpts = {
   covered?: number;
   /** BOS-3477: the recorded estimates' verdict (merge-estimates.ts): set when the last ones were off by more than 15 minutes on average. */
   estimateUnreliable?: EstimateUnreliable | null;
+  /** BOS-4499: when the newest merge check in the line ended (epoch ms), or null; a slot that only just emptied is not stuck yet. */
+  lastCheckEndedAt?: number | null;
 };
 
 const fixName = (f: HeldFix) => f.ref ?? `"${f.title}"`;
@@ -195,16 +199,20 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
   // Nothing landed for a long time while mergeable work has waited as long. A fresh approval after a quiet night is not stuck.
   // BOS-2361: merges waiting for another ticket's landing turn count here too: a turn held long with nothing landing is
   // this stall (they were left out, so a line where every merge waited on the holder read healthy).
+  // BOS-4499: a running merge check is judged by its own run time (the merge-slot-stalled fault, or check_too_long above),
+  // never this fixed clock; and a slot that only just emptied is left to the ledger's 10-minute empty-slot grace.
   const turnWaiting = waiting.filter((w) => w.actor === "system" && !w.decisionId && w.state === "waiting_for_turn");
   const stalled = mergeable.length + turnWaiting.length;
   const stalledOldest = Math.max(oldestWait, ...turnWaiting.map((w) => w.minutes));
   const quietMin = sinceLandingMin ?? stalledOldest;
-  if (stalled && quietMin >= NO_LANDING_MIN && stalledOldest >= NO_LANDING_MIN) {
+  const slotWorking = running.length > 0;
+  const slotJustEmptied = opts.lastCheckEndedAt != null && nowMs - opts.lastCheckEndedAt <= EMPTY_MERGE_SLOT_GRACE_MIN * 60_000;
+  if (!slotWorking && !slotJustEmptied && stalled && quietMin >= NO_LANDING_MIN && stalledOldest >= NO_LANDING_MIN) {
     return {
       state: "stuck",
       cause: "no_landing",
       title: sinceLandingMin === null ? `Nothing has merged lately, with ${figureText("mergeQueue.forBossMan", stalled)}` : `Nothing has merged for ${waitedText(sinceLandingMin)}`,
-      reason: `${figureText("mergeQueue.forBossMan", stalled)}, and none has landed in that time${running.length ? "; the running check is not finishing" : "; no check is running"}${turnWaiting.length ? `; ${turnWaiting.length} wait${turnWaiting.length === 1 ? "s" : ""} for another ticket's landing turn` : ""}`,
+      reason: `${figureText("mergeQueue.forBossMan", stalled)}, and none has landed in that time; no check is running${turnWaiting.length ? `; ${turnWaiting.length} wait${turnWaiting.length === 1 ? "s" : ""} for another ticket's landing turn` : ""}`,
       // BOS-3243 (settled fact who-is-acting): says what fixes it, never a fixed "the CEO looks at", which no run backs.
       fix: "Get the line moving again: check its places, running checks, runner and the ticket that holds the landing turn.",
       others: stalled - 1,
