@@ -50,7 +50,7 @@ const KIND_LABEL: Record<string, string> = {
   "update alert": "An update is late",
   "failed update": "An update failed",
   "priority watch": "An urgent ticket has no next step",
-  "merge line stalled": "Merging stalled",
+  "merge queue stalled": "Merging stalled",
   "run repeating": "A run is repeating itself",
   "milestone at risk": "A milestone is at risk",
   "idle check slot": "An idle check slot",

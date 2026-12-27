@@ -8,7 +8,7 @@ import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { appCache, sharedDatabase } from "./helpers/shared-server.js";
-import { activity, agents, ceoChapters, fundingSources, projects, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, ceoChapters, fundingSources, projects, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import type { RunnerCommand } from "@boss-man/shared";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -206,6 +206,19 @@ describe("a model per wake kind (BOS-3726)", () => {
     expect(view.kinds.some((k) => k.runs === 0)).toBe(true);
     // Busiest first: the kind with runs comes before the kinds with none.
     expect(view.kinds[0]!.reason).toBe("check due");
+  });
+
+  it("lists the merge queue stall kind once under its current name, and an old saved choice follows it (BOS-4118)", async () => {
+    ctx = await setup();
+    await ctx.db.insert(settings).values({
+      key: `wake_model:${ctx.company.id}`,
+      value: { "merge line stalled": { model: "haiku", provider: "anthropic", fundingSourceId: ctx.source.id } },
+    });
+    const view = (await ctx.req("GET", `/api/companies/${ctx.company.id}/wake-models`)).json() as { kinds: Array<{ reason: string; choice: { model: string } | null }> };
+    const reasons = view.kinds.map((k) => k.reason);
+    expect(reasons).toContain("merge queue stalled");
+    expect(reasons).not.toContain("merge line stalled");
+    expect(view.kinds.find((k) => k.reason === "merge queue stalled")!.choice).toMatchObject({ model: "haiku" });
   });
 });
 

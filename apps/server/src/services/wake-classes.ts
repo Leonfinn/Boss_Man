@@ -169,6 +169,14 @@ export const WAKE_CLASS: Record<string, WakeClass> = WAKE_TABLE;
 export type WakeReason = keyof typeof WAKE_TABLE;
 
 /**
+ * BOS-4118: old names of renamed wake reasons, kept so a wake queued before the rename keeps its class and treatment.
+ * Not kinds of their own: panels list only the current name, and a saved setting under an old name follows the new one.
+ */
+export const WAKE_REASON_ALIASES: Readonly<Record<string, string>> = {
+  "merge line stalled": "merge queue stalled",
+};
+
+/**
  * BOS-2058 (rule: an alert about a wait is never held by it). While a server or runner update holds new starts, every
  * queued wake is held with "update pending" except the owner's chat and the CEO's one-off reply (while work still runs),
  * and the reasons listed here: wakes that REPORT on an update. Today that is "update alert" (scheduler.ts

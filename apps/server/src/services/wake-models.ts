@@ -24,7 +24,7 @@ import { fundingSources, settings } from "../db/schema.js";
 import { accountsFor, usedUpView } from "./account-used-up.js";
 import { classifyRunError } from "./run-error-retry.js";
 import { CHECK_MIN_RUNS, CHECK_SHARE, wakeSummary } from "./run-wakes.js";
-import { WAKE_CLASS } from "./wake-classes.js";
+import { WAKE_CLASS, WAKE_REASON_ALIASES } from "./wake-classes.js";
 
 /** BOS-3726 round 4: how long a non-passing, non-account model error pauses the choice for that agent. */
 export const STEP_MODEL_PAUSE_MS = 24 * 60 * 60 * 1000;
@@ -38,12 +38,13 @@ export type WakeModelSetting = Record<string, WakeModelChoice>;
 const keyOf = (companyId: string) => `wake_model:${companyId}`;
 
 /** The reasons a wake can have, in the order the setting lists them (waiting, scheduled, agent; then by name). */
-export const WAKE_REASONS: readonly string[] = Object.keys(WAKE_CLASS);
+export const WAKE_REASONS: readonly string[] = Object.keys(WAKE_CLASS).filter((r) => !(r in WAKE_REASON_ALIASES));
 
 function parseSetting(value: unknown): WakeModelSetting {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   const out: WakeModelSetting = {};
-  for (const [kind, choice] of Object.entries(value as Record<string, unknown>)) {
+  for (const [storedKind, choice] of Object.entries(value as Record<string, unknown>)) {
+    const kind = WAKE_REASON_ALIASES[storedKind] ?? storedKind;
     if (!WAKE_CLASS[kind]) continue;
     const c = choice as Partial<WakeModelChoice> | null;
     if (c && typeof c.model === "string" && c.model.trim() && typeof c.provider === "string" && typeof c.fundingSourceId === "string" && c.fundingSourceId.trim()) {
@@ -113,8 +114,9 @@ export async function checkWakeModel(
 export class WakeModelError extends Error {}
 
 /** Saves one wake kind's model (or clears it, when choice is null) for a company. Returns the new setting. */
-export async function writeWakeModelKind(db: Db, companyId: string, kind: string, choice: WakeModelChoice | null): Promise<WakeModelSetting> {
-  if (!WAKE_CLASS[kind]) throw new WakeModelError(`There's no wake kind called ${kind}.`);
+export async function writeWakeModelKind(db: Db, companyId: string, storedKind: string, choice: WakeModelChoice | null): Promise<WakeModelSetting> {
+  const kind = WAKE_REASON_ALIASES[storedKind] ?? storedKind;
+  if (!WAKE_CLASS[kind]) throw new WakeModelError(`There's no wake kind called ${storedKind}.`);
   // Saving again stamps the choice, so a failure older than this save no longer pauses it and the next wake tries it.
   const stored = choice ? { model: choice.model, provider: choice.provider, fundingSourceId: choice.fundingSourceId, savedAt: new Date().toISOString() } : null;
   // Merge the one kind into the stored map in the database, not read-modify-write in memory: two saves of different

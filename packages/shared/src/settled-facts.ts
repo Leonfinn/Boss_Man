@@ -209,11 +209,6 @@ export const SETTLED_FACTS: SettledFact[] = [
         text: "merge-train",
         why: "BOS-4118: the checkbox's existing data-testid is a code identifier, not owner-facing text",
       },
-      {
-        file: "apps/web/src/pages/settings/WakeModels.tsx",
-        text: "merge line stalled",
-        why: "BOS-4118: the old wake reason kept as a dictionary key (the display label is 'Merging stalled'), matching the alias in wake-classes.ts",
-      },
     ],
   },
 ];
