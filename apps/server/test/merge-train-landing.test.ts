@@ -1562,6 +1562,70 @@ describe("a refused push with tickets already waiting in the merge queue (BOS-42
       // 50 s for the whole day here; the limit only catches a hang on a machine five times slower.
     }, 400_000);
   }
+
+  // BOS-3925: heldBeforePush runs after the merge check passes and before workspace.merge finish pushes to main.
+  // A gate fault opening mid-attempt stops a second ticket before push; and an open sign-off card added mid-probe
+  // (while the probe's check is running) still stops the probe at heldBeforePush before pushing.
+  it("BOS-3925 beforePush: a gate fault stops a ticket before push, and an open sign-off card added mid-probe still stops the probe before push", async () => {
+    const c = await setup({ slots: 3 });
+    const a = await c.ticket("A");
+    const b = await c.ticket("B");
+    const d = await c.ticket("D");
+    c.git.refuse = REFUSED;
+    await approveInOrder(c, [a, b]);
+    let holdDCheck = true;
+    const stop = c.runJobs((_has, who) => (holdDCheck && who === "D" ? null : false));
+    expect(await c.waitFor(() => allHeld(c, [a, b]), 15_000)).toBe(true);
+    expect(await idle(c)).toBe(true);
+    // Only A attempted finish; B saw the gate fault at heldBeforePush and entered "Passed, held" with zero push attempts.
+    expect(c.git.refused).toEqual(["A"]);
+    expect(c.git.pushes).toEqual([]);
+    expect(await cardsOf(c)).toHaveLength(1);
+
+    // Approve D while the queue is paused (so D has no passed check yet), then block A and B with sign-off cards so
+    // the next probe picks D and queues D's merge check.
+    expect((await c.req("POST", `/api/tickets/${d}/review`, { verdict: "approved" })).statusCode).toBe(200);
+    expect(await c.waitFor(() => allHeld(c, [a, b, d]), 15_000)).toBe(true);
+    const [bSignoff] = await c.db
+      .insert(decisions)
+      .values([
+        { companyId: c.companyId, kind: "question", question: "Owner sign-off for B", options: ["Approve and merge", "Send it back"], recommendedOption: "Approve and merge", tier: "owner", status: "open", context: { type: "risk_review", ticketId: b } },
+        { companyId: c.companyId, kind: "question", question: "Owner sign-off for A", options: ["Approve and merge", "Send it back"], recommendedOption: "Approve and merge", tier: "owner", status: "open", context: { type: "risk_review", ticketId: a } },
+      ])
+      .returning();
+
+    c.git.refuse = null;
+    await probeDue(c);
+    await c.review.releaseHolds();
+    // Wait until D's probe has queued its merge check (past startLanding and landOnce's initial refuseIfHeld).
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, d))).length > 0, 15_000)).toBe(true);
+
+    // Now open a sign-off card on D while its check is still running, then let its check pass: heldBeforePush MUST stop D before finish.
+    await c.db.insert(decisions).values({
+      companyId: c.companyId,
+      kind: "question",
+      question: "Owner sign-off for D mid-probe",
+      options: ["Approve and merge", "Send it back"],
+      recommendedOption: "Approve and merge",
+      tier: "owner",
+      status: "open",
+      context: { type: "risk_review", ticketId: d },
+    });
+    holdDCheck = false;
+    expect(await idle(c)).toBe(true);
+    expect(c.git.pushes).toEqual([]);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, d)))[0]!.mergeCommit).toBeNull();
+    expect((await cardsOf(c))[0]!.status).toBe("open");
+
+    // Withdraw B's sign-off card and probe again: B merges and withdraws the standing gate-fault card.
+    await c.db.update(decisions).set({ status: "withdrawn" }).where(eq(decisions.id, bSignoff!.id));
+    await probeDue(c);
+    await c.review.releaseHolds();
+    expect(await c.waitFor(() => c.git.pushes.length === 1, 20_000)).toBe(true);
+    stop();
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["B"]);
+    expect((await cardsOf(c))[0]!.status).toBe("withdrawn");
+  }, 60_000);
 });
 
 // BOS-4217: the reason a merge waits for a place is picked from live state and written on its merge-line hold, so the next

@@ -43,6 +43,7 @@ import { activity, checkJobs, companies, decisions, reviewHoldWaits, ticketDepen
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets, type BranchOverlap } from "./branch-overlaps.js";
 import { CI_PAUSED } from "./ci-publish.js";
+import { STANDING_GATE_FAULT } from "./gate-fault-hold.js";
 import { closeWaits } from "./event-waits.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
 import { holdsSameFilesPlace, remergePendingNow } from "./remerge-pending.js";
@@ -209,8 +210,13 @@ export async function aheadBlockedReason(db: Db, ticketId: string, now: Date = n
         .where(eq(reviewHoldWaits.holdId, hold.id));
       for (const w of holdWaits) {
         if (w.decisionId) {
-          const [d] = await db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, w.decisionId));
-          if (d?.status === "open") return "has an open card";
+          const [d] = await db
+            .select({ status: decisions.status, gateFault: sql<boolean>`coalesce(${STANDING_GATE_FAULT}, false)` })
+            .from(decisions)
+            .where(eq(decisions.id, w.decisionId));
+          // BOS-4262 / BOS-4202: a project-wide shared gate fault pauses every merge in the project (like ciPause above),
+          // so it does not mark a ticket ahead as individually blocked and release same-files holds behind it.
+          if (d?.status === "open" && !d.gateFault) return "has an open card";
         }
         if (w.ticketId && !(await ticketInForce(db, w.ticketId)) && !(await activeRemergeYield(w.ticketId)) && !(await skipGateWait(w.ticketId))) return "waits on another ticket before it can merge";
       }

@@ -16,7 +16,7 @@ import { leftLineSince, lineEvent, recordCancelled, type FailReason } from "./me
 import { recordFailedAttempt } from "./merge-failures.js";
 import { mainMoved } from "./merge-train.js";
 import { foldFromOpenCards } from "./ci-token-pause.js";
-import { clearProjectGateFaults, dueGateFaultProbes, noteGateFaultProbe } from "./gate-fault-hold.js";
+import { clearProjectGateFaults, dueGateFaultProbes, noteGateFaultProbe, standingProjectGateFault } from "./gate-fault-hold.js";
 import { endHolds, openHold, releaseReadyHolds } from "./review-holds.js";
 import { carriedTitles } from "./merge-queue.js";
 import { INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, isSignoffPending, landingText, LOCK_RETRY_ATTEMPTS, LOCK_RETRY_BASE_MS, LOCK_RETRY_TEXT, MERGE_ACTIVITY_MS, ReviewError, ReviewHeldError, SETTLE_FREE_TRIES, SignoffPendingError, type LandingStatus, type LandOptions } from "./review-common.js";
@@ -39,6 +39,10 @@ export async function retryMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   if (landings.get(ticketId)?.state === "running" && !(await landingStale(ticketId))) throw new ReviewError(409, "This ticket is already being checked and merged. If it waits too long, cancel_merge stops that attempt, then retry_merge starts a fresh one.");
   if (await ownerSignoffOpen(ticketId)) throw new ReviewError(409, "The owner's sign-off is open on this ticket; nothing can merge until it is answered.");
   if (await openHold(db, ticketId)) throw new ReviewHeldError();
+  // BOS-4262 / BOS-4202: a standing project-wide gate fault pauses every ticket in the project, even one without a hold row yet.
+  if (await standingProjectGateFault(db, t.companyId, t.projectId)) {
+    throw new ReviewHeldError("The merge queue is paused because of a shared gate fault not caused by this branch. The ticket stays approved and merges by itself once pushes succeed again.");
+  }
   // BOS-4336: the run id lets another CEO run's retry_merge or cancel_merge list this action as someone else's (merge-control-log.ts).
   await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "merge_retried", summary: "The CEO started the merge again.", detail: { runId: input.causedByRunId ?? null } });
   // An older merge card no longer describes the state of the ticket: this attempt will raise its own if it fails.
@@ -500,7 +504,13 @@ export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: 
       for (const id of p.ticketIds) if (landings.get(id)?.state === "running" && !(await landingStale(id))) probing = true;
       if (probing) continue;
       for (const id of p.ticketIds) {
-        const ok = await this.startLanding(id, "Boss Man (probing whether git pushes work again)", null, { gateFaultProbe: p.cardId }).then(() => true, () => false);
+        const ok = await this.startLanding(id, "Boss Man (probing whether git pushes work again)", null, { gateFaultProbe: p.cardId }).then(
+          () => true,
+          (err) => {
+            console.debug(`gate-fault probe ${p.cardId} skipped ${id}: ${err instanceof Error ? err.message : String(err)}`);
+            return false;
+          },
+        );
         if (ok) {
           await noteGateFaultProbe(db, p.cardId, id);
           started.push(id);

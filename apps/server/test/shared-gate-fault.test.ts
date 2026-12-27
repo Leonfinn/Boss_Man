@@ -7,9 +7,14 @@ import { and, eq, sql } from "drizzle-orm";
 import { SENIOR_DEV_TEMPLATE, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, settings, ticketDependencies, tickets } from "../src/db/schema.js";
-import { GATE_FAULT_PROBE_MS, STANDING_GATE_FAULT, gateFaultKey } from "../src/services/gate-fault-hold.js";
-import { ensureFaultHold, holdView } from "../src/services/review-holds.js";
+import { activity, agents, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, settings, ticketDependencies, tickets } from "../src/db/schema.js";
+import { checkQueue } from "../src/services/check-queue.js";
+import { raiseMergeStuck } from "../src/services/decisions.js";
+import { GATE_FAULT_PROBE_MS, STANDING_GATE_FAULT, dueGateFaultProbes, gateFaultKey, inQueueOrder } from "../src/services/gate-fault-hold.js";
+import { lineEvent } from "../src/services/merge-line.js";
+import { aheadBlockedReason } from "../src/services/overlap-hold.js";
+import { ReviewHeldError, SignoffPendingError } from "../src/services/review-common.js";
+import { ensureFaultHold, holdView, mergeHolds, releaseReadyHolds } from "../src/services/review-holds.js";
 
 const HEAD = "b".repeat(40);
 const MERGE = "c".repeat(40);
@@ -230,6 +235,8 @@ async function setup() {
     },
     company,
     project,
+    worker,
+    reviewer,
     host,
     ticket,
     approve,
@@ -628,11 +635,218 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     expect(await ctx.mergeStuckCards()).toHaveLength(0);
   }, TEST_TIMEOUT);
 
+  it("probe bypass never skips a reviewer hold (BOS-808), an open sign-off card (BOS-471), or an open holding card (BOS-919)", async () => {
+    ctx = await setup();
+    const a = await ctx.ticket("Ticket A (reviewer hold)");
+    const b = await ctx.ticket("Ticket B (open signoff)");
+    const c = await ctx.ticket("Ticket C (holding card)");
+    const d = await ctx.ticket("Ticket D (second open decision wait)");
+    const e = await ctx.ticket("Ticket E (clean held)");
+
+    // Open the standing gate fault via E first, then put A..D in review too.
+    expect(await ctx.approve(e)).toMatchObject({ outcome: "held" });
+    const [faultCard] = await ctx.faultCards();
+    expect(faultCard).toBeDefined();
+
+    // BOS-808: A has a reviewer's own hold (approved_hold), NOT a system fault hold.
+    const [aReview] = await ctx.db
+      .insert(reviewRequests)
+      .values({ ticketId: a, kind: "code", reviewerAgentId: ctx.reviewer.id, round: 1, status: "approved", decidedAt: new Date() })
+      .returning();
+    await ctx.db.insert(reviewHolds).values({
+      ticketId: a,
+      reviewRequestId: aReview!.id,
+      reviewerAgentId: ctx.reviewer.id,
+      reason: "Reviewer holds A until vendor answers",
+    });
+
+    // BOS-471: B is held on the gate fault AND has an open owner sign-off card.
+    expect(await ctx.approve(b)).toMatchObject({ outcome: "held" });
+    await ctx.db.insert(decisions).values({
+      companyId: ctx.company.id,
+      kind: "question",
+      question: "Approve high-risk merge for Ticket B?",
+      options: ["Approve and merge", "Send it back"],
+      recommendedOption: "Approve and merge",
+      tier: "owner",
+      status: "open",
+      context: { type: "risk_review", ticketId: b },
+    });
+
+    // BOS-919 (1): C is held on the gate fault AND linked to an open holding card (openHoldingCard).
+    expect(await ctx.approve(c)).toMatchObject({ outcome: "held" });
+    const [holdingCard] = await ctx.db
+      .insert(decisions)
+      .values({
+        companyId: ctx.company.id,
+        kind: "question",
+        question: "Confirm schema cutover before merging C?",
+        options: ["Yes", "No"],
+        recommendedOption: "Yes",
+        tier: "owner",
+        status: "open",
+        context: { type: "question", ticketId: c, holdsMerge: true },
+      })
+      .returning();
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: c, blockerDecisionId: holdingCard!.id });
+
+    // BOS-919 (2): D is held on the gate fault AND has a second open blocker decision on its system hold.
+    expect(await ctx.approve(d)).toMatchObject({ outcome: "held" });
+    const [otherCard] = await ctx.db
+      .insert(decisions)
+      .values({
+        companyId: ctx.company.id,
+        kind: "question",
+        question: "Second open blocker card on D",
+        options: ["OK"],
+        recommendedOption: "OK",
+        tier: "owner",
+        status: "open",
+        context: { type: "question" },
+      })
+      .returning();
+    await ensureFaultHold(ctx.db, d, otherCard!.id, "Second open card");
+
+    // Direct bypass checks on mergeHolds and startLanding: every single one MUST fail closed.
+    const bypass = { bypassFaultCardId: faultCard!.id };
+    expect((await mergeHolds(ctx.db, a, bypass)).map((h) => h.kind)).toContain("hold");
+    await expect(ctx.built.review.startLanding(a, "probe", null, { gateFaultProbe: faultCard!.id })).rejects.toThrow(ReviewHeldError);
+
+    expect((await mergeHolds(ctx.db, b, bypass)).map((h) => h.kind)).toContain("signoff");
+    await expect(ctx.built.review.startLanding(b, "probe", null, { gateFaultProbe: faultCard!.id })).rejects.toThrow(SignoffPendingError);
+
+    expect((await mergeHolds(ctx.db, c, bypass)).map((h) => h.kind)).toContain("card");
+    await expect(ctx.built.review.startLanding(c, "probe", null, { gateFaultProbe: faultCard!.id })).rejects.toThrow(ReviewHeldError);
+
+    expect((await mergeHolds(ctx.db, d, bypass)).map((h) => h.kind)).toContain("hold");
+    await expect(ctx.built.review.startLanding(d, "probe", null, { gateFaultProbe: faultCard!.id })).rejects.toThrow(ReviewHeldError);
+
+    // Flip the host to accept pushes and probe: A, B, C and D are all skipped while E probes, merges, and clears the fault.
+    ctx.host.refuseError = null;
+    await ctx.probe();
+    await ctx.merged(e);
+    expect(ctx.host.mergedOrder).toEqual([e]);
+    for (const id of [a, b, c, d]) {
+      expect((await ctx.row(id)).mergeCommit).toBeNull();
+      expect((await ctx.row(id)).systemState).toBe("review");
+    }
+    expect((await ctx.faultCards())[0]!.status).toBe("withdrawn");
+  }, TEST_TIMEOUT);
+
+  it("preserves merge-queue order via inQueueOrder (BOS-1173) and urgent tier ahead of ordinary kept places (BOS-1403)", async () => {
+    ctx = await setup();
+    const a = await ctx.ticket("Ticket A");
+    const b = await ctx.ticket("Ticket B");
+    const c = await ctx.ticket("Ticket C");
+    const u = await ctx.ticket("Ticket U (urgent)");
+    await ctx.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, u));
+
+    // Create the standing gate fault via C first, then manually record earlier queue entry times A < B < C < U
+    // and out-of-order hold rows to prove inQueueOrder follows queue entry rather than hold creation time.
+    expect(await ctx.approve(c)).toMatchObject({ outcome: "held" });
+    const [card] = await ctx.faultCards();
+    const baseMs = Date.now() - 10 * MIN;
+    await ctx.db.delete(activity).where(eq(activity.kind, "merge_line"));
+    await lineEvent(ctx.db, { id: a, companyId: ctx.company.id }, { event: "attempt", by: "Reviewer" }, new Date(baseMs + 1000));
+    await lineEvent(ctx.db, { id: b, companyId: ctx.company.id }, { event: "attempt", by: "Reviewer" }, new Date(baseMs + 2000));
+    await lineEvent(ctx.db, { id: c, companyId: ctx.company.id }, { event: "attempt", by: "Reviewer" }, new Date(baseMs + 3000));
+    await lineEvent(ctx.db, { id: u, companyId: ctx.company.id }, { event: "attempt", by: "Reviewer" }, new Date(baseMs + 4000));
+
+    // Approve A and B (their review_holds rows are newer than C's).
+    await ensureFaultHold(ctx.db, b, card!.id, "Paused.");
+    await ensureFaultHold(ctx.db, a, card!.id, "Paused.");
+    await ensureFaultHold(ctx.db, u, card!.id, "Paused.");
+    for (const id of [a, b, u]) {
+      await ctx.db.insert(reviewRequests).values({ ticketId: id, kind: "code", reviewerAgentId: ctx.reviewer.id, round: 1, status: "approved", decidedAt: new Date() });
+    }
+
+    // BOS-1173: inQueueOrder puts A, B, C, U in queue entry order despite C's older hold row.
+    const holds = await ctx.db.select().from(reviewHolds).where(eq(reviewHolds.status, "open"));
+    expect((await inQueueOrder(ctx.db, holds)).map((h) => h.ticketId)).toEqual([a, b, c, u]);
+
+    // BOS-1403: urgent ticket U (tier 0) probes ahead of ordinary A, B, C (tier 1) even though it entered later.
+    ctx.advance(GATE_FAULT_PROBE_MS + 1000);
+    const probes = await dueGateFaultProbes(ctx.db, new Date(Date.now() + GATE_FAULT_PROBE_MS + 1000));
+    expect(probes).toHaveLength(1);
+    expect(probes[0]!.ticketIds).toEqual([u, a, b, c]);
+
+    // Also verify releaseReadyHolds releases non-gate-fault holds by hold age and gate-fault holds by queue entry order.
+    await ctx.db.update(decisions).set({ status: "withdrawn", dedupeKey: null }).where(eq(decisions.id, card!.id));
+    const started: string[] = [];
+    await releaseReadyHolds(ctx.db, async (id) => {
+      started.push(id);
+    });
+    expect(started).toEqual([a, b, c, u]);
+  }, TEST_TIMEOUT);
+
+  it("sibling paths obey a standing gate fault (BOS-4202): unmergedApprovals, retryMerge, cancelMerge, carried-work retryHeldBy, prioritise_merge and overlap-hold aheadBlockedReason", async () => {
+    ctx = await setup();
+    const a = await ctx.ticket("Ticket A");
+    const b = await ctx.ticket("Ticket B (no hold row yet)");
+    const carried = await ctx.ticket("Ticket C (carried blocker)");
+    const waitingCarried = await ctx.ticket("Ticket D (waits on carried)");
+
+    expect(await ctx.approve(a)).toMatchObject({ outcome: "held" });
+    const [card] = await ctx.faultCards();
+
+    // B is approved in review with NO review_holds row yet (e.g. had an old merge-stuck card before the fault opened).
+    await ctx.db.insert(reviewRequests).values({ ticketId: b, kind: "code", reviewerAgentId: ctx.reviewer.id, round: 1, status: "approved", decidedAt: new Date(Date.now() - 60 * MIN) });
+    await raiseMergeStuck(ctx.db, { id: b, title: "Ticket B (no hold row yet)", companyId: ctx.company.id }, "older unrelated failure");
+
+    // 1. retryMerge fails closed with ReviewHeldError BEFORE writing merge_retried or clearing B's merge card.
+    await expect(ctx.built.review.retryMerge(b, { byAgentId: ctx.worker.id, companyId: ctx.company.id })).rejects.toThrow(ReviewHeldError);
+    expect(await ctx.db.select().from(activity).where(and(eq(activity.ticketId, b), eq(activity.kind, "merge_retried")))).toHaveLength(0);
+    expect((await ctx.mergeStuckCards()).filter((d) => d.status === "open")).toHaveLength(1);
+
+    // 2. unmergedApprovals sweep skips B (even without a review_holds row and even after "Got it" is answered on the card).
+    await ctx.db.update(decisions).set({ status: "withdrawn", dedupeKey: null }).where(eq(decisions.dedupeKey, `merge-stuck:${b}`));
+    expect((await ctx.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    ctx.advance(60 * MIN);
+    const sweepRes = await ctx.built.sweeps.run();
+    expect(sweepRes.unmergedApprovals).toBe(0);
+    expect(ctx.host.pushAttempts).toEqual([a]);
+    expect((await ctx.mergeStuckCards()).filter((d) => d.status === "open")).toHaveLength(0);
+
+    // 3. carried-work retryHeldBy obeys standing gate fault via approvedAndWaiting -> mergeHolds.
+    await ctx.db.update(tickets).set({ systemState: "done", mergeCommit: MERGE }).where(eq(tickets.id, carried));
+    await ctx.db
+      .update(tickets)
+      .set({ pullRequestNote: 'Waiting: its branch also carries "Ticket C (carried blocker)".' })
+      .where(eq(tickets.id, waitingCarried));
+    await ctx.db.insert(reviewRequests).values({ ticketId: waitingCarried, kind: "code", reviewerAgentId: ctx.reviewer.id, round: 1, status: "approved", decidedAt: new Date() });
+    expect(await ctx.built.review.retryHeldBy(carried)).toEqual([]);
+
+    // 4. prioritise_merge (moveToFront / moveSeatWaiter) has nothing to move for held tickets while the queue is paused.
+    const q = checkQueue(ctx.db);
+    expect(await q.moveToFront(ctx.company.id, a, "CEO", "urgent")).toBeNull();
+    expect(await q.moveSeatWaiter(ctx.company.id, a, "CEO", "urgent")).toBe(false);
+
+    // 5. overlap-hold aheadBlockedReason treats a standing shared-gate-fault card like ciPause (returns null, not "has an open card").
+    expect(await aheadBlockedReason(ctx.db, a)).toBeNull();
+
+    // 6. cancelMerge stops an in-flight stalled probe without clearing the standing fault or closing A's hold.
+    ctx.host.stall = true;
+    await ctx.probe();
+    const c4 = ctx;
+    await vi.waitFor(() => expect(c4.host.pushAttempts).toEqual([a, a]), WAIT);
+    await ctx.built.review.cancelMerge(a, { by: "the CEO", companyId: ctx.company.id });
+    ctx.host.answer();
+    await ctx.landed(a);
+    expect(await holdView(ctx.db, a)).toMatchObject({ system: true });
+    expect((await ctx.faultCards())[0]!.status).toBe("answered");
+
+    // Host recovers; next probe lands A and clears the standing fault.
+    ctx.host.refuseError = null;
+    await ctx.probe();
+    await ctx.merged(a);
+  }, TEST_TIMEOUT);
+
   it("uses the decisions_shared_gate_fault partial index on hot-path queries over historical answered decisions", async () => {
     ctx = await setup();
     const { db, company, project } = ctx;
-    // Populate historical answered decisions so PostgreSQL chooses the partial index over a sequential scan.
-    const bulk = Array.from({ length: 300 }, (_, i) => ({
+    // Populate historical answered decisions and disable seqscan locally inside a read-only transaction so the planner
+    // check is deterministic across PostgreSQL/PGlite versions and GitHub runner planner statistics.
+    const bulk = Array.from({ length: 50 }, (_, i) => ({
       companyId: company.id,
       kind: "question" as const,
       question: `Historical answered card ${i}`,
@@ -644,10 +858,12 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     await db.insert(decisions).values(bulk);
     await db.execute(sql`ANALYZE decisions`);
 
-    const planText = async (query: ReturnType<typeof sql>) => {
-      const res = (await db.execute(sql`EXPLAIN ${query}`)) as { rows: Array<{ "QUERY PLAN": string }> };
-      return res.rows.map((r) => r["QUERY PLAN"]).join("\n");
-    };
+    const planText = async (query: ReturnType<typeof sql>) =>
+      db.transaction(async (tx) => {
+        await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+        const res = (await tx.execute(sql`EXPLAIN ${query}`)) as { rows: Array<{ "QUERY PLAN": string }> };
+        return res.rows.map((r) => r["QUERY PLAN"]).join("\n");
+      });
 
     const standingPlan = await planText(
       sql`SELECT id, company_id, created_at, context FROM decisions WHERE company_id = ${company.id} AND ${STANDING_GATE_FAULT} AND ${decisions.context}->'fault'->>'projectId' = ${project.id} ORDER BY created_at DESC`,

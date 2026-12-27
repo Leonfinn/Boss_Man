@@ -588,7 +588,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     // A copy that handed over leaves the job to the server now in charge, which adopts it.
     if (!deps.cancelCheck || (deps.isLeader && !deps.isLeader())) return;
     try {
-      if ((await inReview()) && (await mergeHolds(db, ticketId)).length === 0) return;
+      const holdBypass = opts?.gateFaultProbe ? { bypassFaultCardId: opts.gateFaultProbe } : undefined;
+      if ((await inReview()) && (await mergeHolds(db, ticketId, holdBypass)).length === 0) return;
       const live = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
       for (const j of live) await deps.cancelCheck(j.id, "GitHub CI ended the merge attempt and the ticket left the merge line, so its merge check was stopped.").catch(() => undefined);
     } catch {
