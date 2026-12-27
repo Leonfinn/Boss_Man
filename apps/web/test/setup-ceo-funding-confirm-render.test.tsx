@@ -4,11 +4,13 @@ import path from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
 import { PaygConfirm } from "../src/pages/Setup";
+import { contentEdgeProblems } from "./content-edge";
 
 // BOS-4861: the plan-to-pay-as-you-go confirmation drawn with the real styles.css in Chromium and Safari's engine
-// (WebKit), at laptop and phone sizes. It checks the plain words and both choices are shown, the block stays inside
-// the page, and the buttons stay inside it and don't cause a sideways scroll. A screenshot per engine and device goes
-// to BOSSMAN_SCRATCH when set. Skipped, not failed, where an engine isn't installed.
+// (WebKit), at the owner's device widths (Safari 1550, Brave 1667) and a 390 px phone. It checks the plain words,
+// both choices and a long account name stay inside the card's padding and the buttons inside the field, with no
+// sideways scroll. A screenshot per engine and device goes to BOSSMAN_SCRATCH when set. Skipped, not failed, where
+// an engine isn't installed.
 
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
@@ -51,12 +53,21 @@ afterAll(async () => {
 });
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-const confirm = renderToStaticMarkup(<PaygConfirm toName="Anthropic API key" fromName="Claude Max" onConfirm={() => undefined} onLeave={() => undefined} />);
-const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app"><main class="main"><section class="card" style="max-width:720px;display:flex;flex-direction:column;gap:14px"><div class="field" style="max-width:420px"><label for="pick">The CEO runs on</label><select id="pick"><option>Claude Max</option><option selected>Anthropic API key</option></select>${confirm}</div></section></main></div></body></html>`;
+const pageHtml = (toName: string, fromName: string) => {
+  const confirm = renderToStaticMarkup(<PaygConfirm toName={toName} fromName={fromName} onConfirm={() => undefined} onLeave={() => undefined} />);
+  return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app"><main class="main"><section class="card" style="max-width:720px;display:flex;flex-direction:column;gap:14px"><div class="field" style="max-width:420px"><label for="pick">The CEO runs on</label><select id="pick"><option>${fromName}</option><option selected>${toName}</option></select>${confirm}</div></section></main></div></body></html>`;
+};
+
+// A normal name and a stated long free-text fixture: a 60-character unbreakable name plus a long sentence.
+const cases = [
+  { name: "default", toName: "Anthropic API key", fromName: "Claude Max" },
+  { name: "long", toName: `Paid per use account ${"x".repeat(60)} Ltd.`, fromName: "Claude Max plan shared across the whole team with a long descriptive name" },
+];
 
 const scratch = process.env.BOSSMAN_SCRATCH;
 const devices = [
-  { name: "safari-1550", width: 1550, height: 1000, ratio: 2, touch: false },
+  { name: "safari-1550", width: 1550, height: 1611, ratio: 2, touch: false },
+  { name: "brave-foldable-1667x724", width: 1667, height: 724, ratio: 3, touch: true },
   { name: "phone-390", width: 390, height: 844, ratio: 2, touch: true },
 ];
 
@@ -66,42 +77,47 @@ for (const engine of ["chromium", "webkit"] as const) {
       it(`shows the plain words and both choices inside the page at ${d.width}px`, async () => {
         const page = await browsers[engine]!.newPage({ viewport: { width: d.width, height: d.height }, deviceScaleFactor: d.ratio, hasTouch: d.touch, isMobile: d.touch });
         try {
-          await page.setContent(html, { waitUntil: "load" });
-          const m = await page.evaluate(() => {
-            const block = document.querySelector<HTMLElement>("[data-testid='setup-ceo-funding-confirm']")!;
-            const field = block.closest<HTMLElement>(".field")!;
-            const buttons = Array.from(block.querySelectorAll<HTMLButtonElement>("button"));
-            const box = block.getBoundingClientRect();
-            const fieldBox = field.getBoundingClientRect();
-            return {
-              text: block.innerText,
-              buttons: buttons.map((b) => b.textContent ?? ""),
-              buttonBoxes: buttons.map((b) => {
-                const r = b.getBoundingClientRect();
-                return { width: Math.round(r.width), height: Math.round(r.height), left: r.left, right: r.right, over: b.scrollWidth - b.clientWidth };
-              }),
-              left: box.left,
-              right: box.right,
-              fieldLeft: fieldBox.left,
-              fieldRight: fieldBox.right,
-              scrolls: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
-            };
-          });
-          expect(m.text).toContain("charged per use");
-          expect(m.text).toContain("you pay for each use");
-          expect(m.text).toContain("from Claude Max to Anthropic API key");
-          expect(m.buttons).toEqual(["Confirm and use Anthropic API key", "Leave the CEO on Claude Max"]);
-          expect(m.buttons).toHaveLength(2);
-          // The block and both choices stay inside the field and the page, and no button is cut off.
-          for (const b of m.buttonBoxes) {
-            expect(b.width).toBeGreaterThan(0);
-            expect(b.left).toBeGreaterThanOrEqual(Math.min(m.fieldLeft, m.left) - 1);
-            expect(b.right).toBeLessThanOrEqual(Math.min(m.fieldRight, m.right) + 1);
-            expect(b.over).toBeLessThanOrEqual(1);
+          for (const c of cases) {
+            await page.setContent(pageHtml(c.toName, c.fromName), { waitUntil: "load" });
+            expect(await page.evaluate(() => window.innerWidth)).toBe(d.width);
+            const m = await page.evaluate(() => {
+              const block = document.querySelector<HTMLElement>("[data-testid='setup-ceo-funding-confirm']")!;
+              const field = block.closest<HTMLElement>(".field")!;
+              const buttons = Array.from(block.querySelectorAll<HTMLButtonElement>("button"));
+              const box = block.getBoundingClientRect();
+              const fieldBox = field.getBoundingClientRect();
+              return {
+                text: block.innerText,
+                buttons: buttons.map((b) => b.textContent ?? ""),
+                buttonBoxes: buttons.map((b) => {
+                  const r = b.getBoundingClientRect();
+                  return { width: Math.round(r.width), height: Math.round(r.height), left: r.left, right: r.right, over: b.scrollWidth - b.clientWidth };
+                }),
+                left: box.left,
+                right: box.right,
+                fieldLeft: fieldBox.left,
+                fieldRight: fieldBox.right,
+                scrolls: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+              };
+            });
+            expect(m.text).toContain("charged per use");
+            expect(m.text).toContain("you pay for each use");
+            expect(m.text).toContain(`from ${c.fromName} to ${c.toName}`);
+            expect(m.buttons).toEqual([`Confirm and use ${c.toName}`, `Leave the CEO on ${c.fromName}`]);
+            expect(m.buttons).toHaveLength(2);
+            // The block and both choices stay inside the field and the page, and no button is cut off.
+            for (const b of m.buttonBoxes) {
+              expect(b.width).toBeGreaterThan(0);
+              expect(b.left).toBeGreaterThanOrEqual(Math.min(m.fieldLeft, m.left) - 1);
+              expect(b.right).toBeLessThanOrEqual(Math.min(m.fieldRight, m.right) + 1);
+              expect(b.over).toBeLessThanOrEqual(1);
+            }
+            expect(m.right).toBeLessThanOrEqual(d.width + 1);
+            expect(m.scrolls).toBe(false);
+            // The text also stays inside the card's padding, not just its border (BOS-3552; docs/28).
+            expect(await page.evaluate(contentEdgeProblems, { boxSelector: ".card" })).toEqual([]);
+            if (scratch && c.name === "default") await page.screenshot({ path: path.join(scratch, `setup-ceo-funding-confirm-${engine}-${d.width}.png`), fullPage: true });
           }
-          expect(m.right).toBeLessThanOrEqual(d.width + 1);
-          expect(m.scrolls).toBe(false);
-          if (scratch) await page.screenshot({ path: path.join(scratch, `setup-ceo-funding-confirm-${engine}-${d.width}.png`), fullPage: true });
         } finally {
           await page.close();
         }

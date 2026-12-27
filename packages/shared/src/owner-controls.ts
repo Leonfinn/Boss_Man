@@ -72,6 +72,8 @@ export const OWNER_CONTROLS = {
     "Pay for the CEO with", "Setting up",
     // The starter-team card's one hire button and its busy label (BOS-3258).
     "Hire the starter team", "Hiring",
+    // The plan-to-pay-as-you-go confirmation in the What pays for the CEO picker (BOS-4861).
+    "Confirm and use", "Leave the CEO on",
     "Save", "Edit", "Delete", "Add funding source", "Cancel", "Re-detect",
   ],
   Decisions: [
@@ -112,6 +114,8 @@ export const OWNER_CONTROLS = {
     // funding step and starter-team card Setup uses) and the way past each, so the same buttons and fields appear here too.
     "Hire the starter team", "Hiring", "Skip for now", "Continue to create your first project", "Do this later",
     "Go back to the connect step", "Edit", "Delete", "Add funding source",
+    // The plan-to-pay-as-you-go confirmation in the same picker (BOS-4861).
+    "Confirm and use", "Leave the CEO on",
   ],
   Ticket: [
     // BOS-3263: a regular job's schedule panel.

@@ -659,7 +659,7 @@ function GitStep({ company, onChanged }: { company: Company; onChanged: () => vo
  */
 export function PaygConfirm({ toName, fromName, onConfirm, onLeave }: { toName: string; fromName: string; onConfirm: () => void; onLeave: () => void }) {
   return (
-    <div className="banner" role="group" aria-label="Confirm moving to pay as you go" data-testid="setup-ceo-funding-confirm" style={{ margin: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+    <div className="banner" role="group" aria-label="Confirm moving to pay as you go" data-testid="setup-ceo-funding-confirm" style={{ margin: 0, display: "flex", flexDirection: "column", gap: 8, overflowWrap: "anywhere" }}>
       <p style={{ margin: 0 }}>
         <strong>{toName}</strong> is charged per use: you pay for each use, not a fixed monthly plan. Confirm to move the CEO from {fromName} to {toName}, or leave the CEO on {fromName}.
       </p>
