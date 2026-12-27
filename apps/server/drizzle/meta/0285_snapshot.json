@@ -14373,6 +14373,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "needs_main_merged_why": {
+          "name": "needs_main_merged_why",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "state_note_stale_reason": {
           "name": "state_note_stale_reason",
           "type": "text",

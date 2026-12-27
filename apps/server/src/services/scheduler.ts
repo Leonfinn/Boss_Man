@@ -3606,7 +3606,7 @@ export function schedulerService(
       const written = await endHoldIfSame(db, cur.id, began, async (tx) => {
         const [m] = await tx
           .update(tickets)
-          .set({ reviewHeldAt: null, needsMainMergedAt: at, stateNote: needsMainMergedStateNote(reason, reasonText), stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
+          .set({ reviewHeldAt: null, needsMainMergedAt: at, needsMainMergedWhy: reason, stateNote: needsMainMergedStateNote(reason, reasonText), stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
           .where(and(eq(tickets.id, cur.id), eq(tickets.systemState, "review"), isNull(tickets.needsMainMergedAt)))
           .returning({ id: tickets.id, assigneeAgentId: tickets.assigneeAgentId, companyId: tickets.companyId });
         return { marked: m ?? null };

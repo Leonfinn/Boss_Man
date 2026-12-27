@@ -36,7 +36,7 @@ import { activeDeferredFor } from "./ci-preflight.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
 import { closeWaits, describeWait, type ResolvedWait } from "./event-waits.js";
-import { activity, agents, checkJobs, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
+import { agents, checkJobs, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
 import { baselineRefusal } from "./hand-offs.js";
 import { looksStuck, type StuckFlag } from "./board-stuck.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
@@ -439,23 +439,11 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           ...offBoardReview.map((id) => byId.get(id)!).filter((t) => t && (t.reviewHeldAt || t.needsMainMergedAt) && !t.checkHoldAt),
         ];
         const [co] = marked.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
-        const markedNeedsMain = marked.filter((t) => !!t.needsMainMergedAt);
-        const whyById = new Map<string, DeclinedWhy>();
-        if (markedNeedsMain.length) {
-          const markRows = await db
-            .select({ ticketId: activity.ticketId, detail: activity.detail })
-            .from(activity)
-            .where(and(inArray(activity.ticketId, markedNeedsMain.map((t) => t.id)), eq(activity.kind, "needs_main_merged")))
-            .orderBy(desc(activity.at));
-          for (const r of markRows) {
-            if (!r.ticketId || whyById.has(r.ticketId)) continue;
-            const why = (r.detail as { why?: string } | null)?.why;
-            if (why && why in DECLINED_WHY) whyById.set(r.ticketId, why as DeclinedWhy);
-          }
-        }
         for (const t of marked) {
           if (t.needsMainMergedAt) {
-            heldBeforeReview.set(t.id, needsMainMergedLabel(whyById.get(t.id)));
+            // BOS-4542 review: the reason is stored on the ticket row with its timestamp, so the Board reads no activity here.
+            const why = t.needsMainMergedWhy && t.needsMainMergedWhy in DECLINED_WHY ? (t.needsMainMergedWhy as DeclinedWhy) : undefined;
+            heldBeforeReview.set(t.id, needsMainMergedLabel(why));
             continue;
           }
           const line = await heldBeforeReviewLine(db, t.id, co?.prefix);

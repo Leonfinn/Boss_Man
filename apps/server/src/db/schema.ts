@@ -660,6 +660,11 @@ export const tickets = pgTable(
      * merge main and hand it in again. Cleared when it leaves review or is handed in.
      */
     needsMainMergedAt: timestamp("needs_main_merged_at", { withTimezone: true }),
+    /**
+     * BOS-4542: why it was marked (one of DECLINED_WHY: a clash, a renumber, a new head...), stored with the time so the
+     * Board and missed-work sweep read it from the ticket row instead of scanning activity on every pass.
+     */
+    needsMainMergedWhy: text("needs_main_merged_why"),
     /** What the owner did that made it so (BOS-1192), e.g. `the owner answered "Approve BOS-1095?"`. */
     stateNoteStaleReason: text("state_note_stale_reason"),
     /** Its number in the company's sequence (shown as PREFIX-number); set by a database trigger on insert unless given. */

@@ -862,6 +862,10 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const reviewHold = t.hold ? holdWords(t.hold, now) : null;
   // The owner's turn only when their sign-off is owed: a held ticket that doesn't need it waits on the holder, not on them.
   const heldNotOwner = !!reviewHold && !t.ownerSignoff && t.signoff !== "waiting" && t.signoff !== "missing";
+  // BOS-4542: finished work held before review (same files) or waiting in Review for its author to merge main / hand in
+  // again is not the owner's turn, as the Board says; its reviews are closed and open after the author hands it in.
+  const heldBeforeReview = t.systemState === "review" && !t.checkHoldAt && !!(t.needsMainMergedAt || t.reviewHeldAt);
+  const needsMainMergedLabel = !t.needsMainMergedWhy || t.needsMainMergedWhy === "clash" ? "merge main" : t.needsMainMergedWhy === "migration_renumbered" ? "hand in the new head" : "hand in again";
   // BOS-3076: Being checked (quick check queued or running, nobody asked yet) and approved-and-merging are Boss Man's turn, as the Board says.
   const beingChecked = !!t.checkHoldAt && !open.length;
   const approvedMerging = !beingChecked && !open.length && !heldNotOwner && !t.ownerSignoff && t.signoff !== "waiting" && t.signoff !== "missing" && !!reviews?.length && reviews.filter((r) => r.round === reviews[0]!.round).every((r) => r.status === "approved" || r.status === "overruled");
@@ -1219,6 +1223,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                 open.length ? `waiting for ${who}${t.ownerSignoff ? ", then you" : ""}` :
                 beingChecked ? (t.checkDeferred ? `quick check passed; ${checkDeferredReason(t.checkDeferred)}` : "being checked; nobody is asked until it passes") :
                 approvedMerging ? (t.repoUrl ? "approved; Boss Man merges it" : "approved; Boss Man finishes it") :
+                heldBeforeReview ? (t.needsMainMergedAt ? `waiting for its developer to ${needsMainMergedLabel}` : "held behind other work in the merge queue") :
                 heldNotOwner ? reviewHold!.hint :
                 // Said from the decisions themselves (BOS-503), not guessed from the policy.
                 t.signoff === "waiting" || t.signoff === "missing" ? "waiting for your sign-off" :
@@ -1304,6 +1309,12 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                     {decide}
                   </details>
                 </>
+              ) : heldBeforeReview ? (
+                <p data-testid="review-held-before-review">
+                  {t.needsMainMergedAt
+                    ? `Finished work, waiting in Review for its developer to ${needsMainMergedLabel}. Its reviews are closed for now and open after that; you don't need to do anything.`
+                    : "Finished work, held before review behind other changes touching the same files. Its reviews open by themselves once those land; you don't need to do anything."}
+                </p>
               ) : heldNotOwner ? (
                 <ReviewHeldNote hold={t.hold!} now={now} />
               ) : (

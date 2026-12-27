@@ -153,7 +153,10 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
   // "Held before review" (BOS-3884) is the same kind of mark; leaving review ends it.
   if (target !== "review" && t.reviewHeldAt && fields.reviewHeldAt === undefined) fields.reviewHeldAt = null;
   // BOS-4542: waiting in Review for its author to merge main ends when the ticket leaves Review.
-  if (target !== "review" && t.needsMainMergedAt && fields.needsMainMergedAt === undefined) fields.needsMainMergedAt = null;
+  if (target !== "review" && t.needsMainMergedAt) {
+    if (fields.needsMainMergedAt === undefined) fields.needsMainMergedAt = null;
+    if (fields.needsMainMergedWhy === undefined) fields.needsMainMergedWhy = null;
+  }
   if (t.noCode && t.mergeCommit && !opts.internal && fields.noCode === undefined && changed && REOPEN_STATES.has(target)) fields.noCode = false;
   const set: Partial<typeof tickets.$inferInsert> = {
     ...fields,

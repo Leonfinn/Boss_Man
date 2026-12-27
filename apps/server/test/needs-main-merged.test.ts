@@ -142,6 +142,7 @@ describe("BOS-4542: a declined release stays in Review marked needs main merged"
     expect(after.systemState).toBe("review");
     expect(after.reviewHeldAt).toBeNull();
     expect(after.needsMainMergedAt).not.toBeNull();
+    expect(after.needsMainMergedWhy).toBe("clash");
     expect(after.stateNote).toContain("Needs main merged");
     expect(await reviews(b.id)).toEqual([]);
     expect(await declinedWhy(b.id)).toEqual(["clash"]);
@@ -161,6 +162,25 @@ describe("BOS-4542: a declined release stays in Review marked needs main merged"
     expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: "merge main", waitingOnOwner: false, noReviewer: false });
   });
 
+  it("the Board and missed-work sweep read the reason from the ticket row, not an activity scan", async () => {
+    const a = await mergedBlocker();
+    await standIn({ status: "conflicts" });
+    const b = await heldInReview(a.id, "Reason stored on the row");
+    await ctx.scheduler.releaseIfUnblocked(b.id);
+    expect((await row(b.id)).needsMainMergedWhy).toBe("clash");
+    // Remove the activity row: the Board tag and the missed-work wake must still name the reason.
+    await ctx.db.delete(activity).where(and(eq(activity.ticketId, b.id), eq(activity.kind, "needs_main_merged")));
+    const board = (await ctx.req("GET", `/api/projects/${ctx.project.id}/board`)).json() as { columns: Array<{ tickets: Array<{ id: string; heldBeforeReview?: string | null }> }> };
+    const card = board.columns.flatMap((c) => c.tickets).find((t) => t.id === b.id)!;
+    expect(card.heldBeforeReview).toBe("merge main");
+    await ctx.db.update(wakes).set({ status: "launched" }).where(eq(wakes.ticketId, b.id));
+    clock = new Date(clock.getTime() + 31 * 60_000);
+    expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 1, gaveUp: 0 } });
+    const again = await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, b.id), eq(wakes.reason, MISSED_REASON)));
+    expect(again).toHaveLength(1);
+    expect(again[0]!.note).toContain("Merge main into your branch");
+  });
+
   it("a non-clash decline (a new head) asks for a hand-in again and keeps the keep-the-head advice, not a merge", async () => {
     const a = await mergedBlocker();
     await standIn({ status: "prepared" });
@@ -170,6 +190,7 @@ describe("BOS-4542: a declined release stays in Review marked needs main merged"
     const after = await row(b.id);
     expect(after.systemState).toBe("review");
     expect(after.needsMainMergedAt).not.toBeNull();
+    expect(after.needsMainMergedWhy).toBe("new_head");
     expect(after.stateNote).toContain("Needs hand-in again");
     expect(after.stateNote).toContain("head moved since its last passing quick check");
     expect(after.stateNote).toEqual(expect.stringContaining("merge main only if it clashes"));

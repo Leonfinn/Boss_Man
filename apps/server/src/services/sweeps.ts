@@ -1859,10 +1859,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // BOS-4542 review: a marked ticket gets one bounded re-wake past the 30-minute limit, then the stuck-work card;
       // other work keeps its two nudges a day.
       const allowedWakes = marked ? 1 : MISSED_NUDGES_PER_DAY;
+      // BOS-4542 review: read the reason from the ticket row, not an activity scan on every sweep pass.
       let markedReason: DeclinedWhy = "error";
       if (marked) {
-        const [mr] = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticket.id), eq(activity.kind, "needs_main_merged"))).orderBy(desc(activity.at)).limit(1);
-        const why = (mr?.detail as { why?: string } | null)?.why;
+        const why = ticket.needsMainMergedWhy;
         if (why && why in DECLINED_WHY) markedReason = why as DeclinedWhy;
       }
       // A CEO plan with a deadline holds the card until the deadline plus a grace; after that one card says it passed (BOS-612).
