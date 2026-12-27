@@ -295,6 +295,12 @@ describe("approval lands in the background (B)", () => {
     expect(landingText({ outcome: "verify_failed", detail: { timedOut: true, ms: 660_000 } }, ctx)).toContain("the check timed out after 11 minutes. It's gone back to Engineer to fix");
     expect(landingText({ outcome: "conflicts", detail: { files: ["a.ts"] } }, ctx)).toBe("Approved, but not merged: the work conflicts with main in a.ts. It's gone back to Engineer to sort out.");
     expect(landingText({ outcome: "uncommitted", detail: { files: ["b.ts"] } }, ctx)).toContain("isn't saved to the branch yet (b.ts)");
+    const undo = landingText({ outcome: "uncommitted", detail: { files: ["app.txt", "bad.txt"], foreign: ["app.txt", "bad.txt"] } }, ctx);
+    expect(undo).toMatch(/staged undo/);
+    expect(undo).toMatch(/look before restoring/);
+    expect(undo).not.toMatch(/aren't this ticket's work/);
+    expect(undo.split("app.txt").length - 1).toBe(1);
+    expect(undo.split("bad.txt").length - 1).toBe(1);
   });
 
   // BOS-1220: a failed check always names what failed; never "exit code undefined".
@@ -939,6 +945,26 @@ describe("server-owned check queue (BOS-316)", () => {
     expect(await c.db.select().from(wakes)).toEqual([]);
   });
 
+  it("says an older-index copy may hold a staged undo, names each file once, and doesn't call it other tickets' work (BOS-4619)", async () => {
+    const c = (ctx = await setup({ answers: { merge: { status: "uncommitted", files: ["app.txt", "bad.txt"], foreign: ["app.txt", "bad.txt"] } } }));
+    expect((await approve(c)).json()).toMatchObject({ outcome: "uncommitted" });
+    const sent = await c.db.select().from(wakes);
+    expect(sent.filter((w) => w.agentId === c.worker.id)).toEqual([]);
+    const ceo = sent.find((w) => w.agentId === c.ceo.id)!;
+    expect(ceo.reason).toBe("copy not clean");
+    expect(ceo.note).toMatch(/staged undo/);
+    expect(ceo.note).toMatch(/look before restoring/);
+    expect(ceo.note).not.toMatch(/aren't this ticket's work/);
+    const t = (await c.db.select().from(tickets).where(eq(tickets.id, c.ticket.id)))[0]!;
+    expect(t).toMatchObject({ systemState: "review", mergeCommit: null });
+    expect(t.pullRequestNote).toMatch(/staged undo/);
+    expect(t.pullRequestNote).toMatch(/look before restoring/);
+    expect(t.pullRequestNote).not.toMatch(/never touched/);
+    expect(t.pullRequestNote).not.toMatch(/aren't this ticket's work/);
+    expect(t.pullRequestNote!.split("app.txt").length - 1).toBe(1);
+    expect(t.pullRequestNote!.split("bad.txt").length - 1).toBe(1);
+  });
+
   it("tells the agent to change approach when the same check failure comes back a third time (R50)", async () => {
     const c = (ctx = await setup({ queue: true, answers: { verify: { ok: false, exitCode: 1, timedOut: false, output: "FAIL src/limit.test.ts (12 ms)\n  expected 1000 got 100", ms: 12 } } }));
     await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "pnpm test" });
@@ -1067,6 +1093,18 @@ describe("a branch that carries another open ticket's work (BOS-130)", () => {
     expect(await c.review.land(other.id, "Reviewer")).toMatchObject({ outcome: "merged" });
     await vi.waitFor(async () => expect(await state(c)).toMatchObject({ systemState: "done" }));
     expect((await c.db.select().from(decisions).where(eq(decisions.id, card!.id)))[0]).toMatchObject({ status: "withdrawn" });
+  });
+
+  it("tells the owner again when the same carried work holds the merge a day after that card was answered (BOS-4788)", async () => {
+    const c = (ctx = await setup());
+    const other = await otherTicket(c, "Permission gate", "high");
+    for (const id of [c.ticket.id, other.id]) await c.db.insert(reviewRequests).values({ ticketId: id, kind: "code", reviewerAgentId: c.ceo.id, round: 1, seq: 0, status: "approved" });
+    c.answers.carried = { carried: [{ ticketId: other.id, branch: other.branch }] };
+    await c.review.land(c.ticket.id, "Reviewer");
+    const cards = async () => (await c.db.select().from(decisions)).filter((d) => (d.context as { type?: string }).type === "carried");
+    await c.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date(Date.now() - 25 * 60 * 60_000) }).where(eq(decisions.id, (await cards())[0]!.id));
+    await c.review.land(c.ticket.id, "Reviewer");
+    expect((await cards()).map((d) => d.status).sort()).toEqual(["answered", "open"]);
   });
 
   it("lands an approved ticket together with the one that holds all of it (fast-forward case, BOS-372)", async () => {

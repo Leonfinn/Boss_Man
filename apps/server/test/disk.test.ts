@@ -1,10 +1,15 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
-import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { Workspaces } from "@boss-man/runner";
+import { RELEASED_SCRATCH_KEEP_MS, type DiskReport, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, companies, decisions, runners, runs, settings, tickets } from "../src/db/schema.js";
+import { activity, agents, companies, decisions, projects, runners, runs, settings, tickets } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -69,7 +74,9 @@ async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
   // A report from a runner built with BOS-3938 (it sends storeBytes).
   const reportNew = (tickets: Array<{ ticketId: string; bytes: number }>) => report(tickets, 0, undefined, undefined, undefined, 500);
   const advance = (ms: number) => (clock = new Date(clock.getTime() + ms));
-  return { ...built, db, close, req, company, project, runnerRow: runnerRow!, sent, ticket, report, reportNew, advance };
+  // A report as a real runner's clean-up made it.
+  const hourly = (disk: DiskReport) => sendAndWait({ seq: ++seq, at: clock.toISOString(), event: { type: "runner.disk", ...disk } });
+  return { ...built, db, close, req, company, project, runnerRow: runnerRow!, sent, ticket, report, reportNew, hourly, advance };
 }
 
 describe("workspace clean-up and disk caps (R54)", () => {
@@ -114,6 +121,85 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: merged.id, keepScratch: true }]);
   });
 
+  // BOS-4774: only a watching ticket's scratch is kept when a merged copy is freed.
+  it("frees a merged, quiet, done ticket's copy without keeping its scratch, and keeps a watching one's", async () => {
+    const c = (ctx = await setup());
+    const done = await c.ticket("Merged and done");
+    const watching = await c.ticket("Merged and watching");
+    const mergedAt = new Date("2026-10-16T08:00:00Z");
+    await c.db.update(tickets).set({ mergedAt, systemState: "done", lastActivityAt: mergedAt }).where(eq(tickets.id, done.id));
+    await c.db.update(tickets).set({ mergedAt, systemState: "watching", lastActivityAt: mergedAt }).where(eq(tickets.id, watching.id));
+    c.advance(7 * 3_600_000);
+    await c.reportNew([done, watching].map((t) => ({ ticketId: t.id, bytes: 1000 })));
+    expect(c.sent).toEqual([
+      { type: "workspace.release", projectId: c.project.id, ticketId: done.id },
+      { type: "workspace.release", projectId: c.project.id, ticketId: watching.id, keepScratch: true },
+    ]);
+  });
+
+  // BOS-4774: markers already written, acted on by the runner's real release and clean-up.
+  it("drops a done ticket's keep marker so its folder goes after 6 quiet hours, keeping watching and open tickets' folders", async () => {
+    const c = (ctx = await setup());
+    await c.db.update(projects).set({ repoUrl: "https://example.com/app.git" }).where(eq(projects.id, c.project.id));
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-disk-runner-")));
+    execFileSync("git", ["init", "-q", "--bare", ws.repoDir(c.project.id)]);
+    const [done, leaving, watching, open] = [await c.ticket("Done"), await c.ticket("Watching, then done"), await c.ticket("Watching"), await c.ticket("Still open")];
+    const state = (id: string, systemState: "done" | "watching") => c.db.update(tickets).set({ systemState }).where(eq(tickets.id, id));
+    await state(done.id, "done");
+    await state(leaving.id, "watching");
+    await state(watching.id, "watching");
+    for (const t of [done, leaving, watching, open]) {
+      mkdirSync(ws.scratchDir(t.id), { recursive: true });
+      writeFileSync(path.join(ws.scratchDir(t.id), "proof.log"), "kept\n");
+      await ws.release({ projectId: c.project.id, ticketId: t.id }, { keepScratch: true });
+    }
+    const kept = () => [done, leaving, watching, open].map((t) => existsSync(ws.scratchDir(t.id)));
+    // One hourly pass, 6 quiet hours on: the runner cleans up, the server answers its report, the runner obeys.
+    const pass = async () => {
+      c.sent.length = 0;
+      await c.hourly(await ws.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000));
+      for (const cmd of c.sent) if (cmd.type === "workspace.release") await ws.release(cmd, { keepScratch: cmd.keepScratch });
+      return c.sent.map((cmd) => (cmd.type === "workspace.release" ? cmd.ticketId : cmd.type));
+    };
+
+    expect(await pass()).toEqual([done.id]);
+    expect(kept()).toEqual([true, true, true, true]);
+    expect(await pass()).toEqual([]);
+    expect(kept()).toEqual([false, true, true, true]);
+
+    // Written directly, so no release is sent as it goes done: the hourly pass alone has to drop the marker.
+    await state(leaving.id, "done");
+    expect(await pass()).toEqual([leaving.id]);
+    await pass();
+    expect(kept()).toEqual([false, false, true, true]);
+  });
+
+  it("asks for no scratch release while a done ticket has a copy or a run, or for another company's or a no-repo project's", async () => {
+    const c = (ctx = await setup());
+    const bare = await c.ticket("No repo");
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, bare.id));
+    const scratchOnly = (...ids: string[]) => c.report([], 0, undefined, undefined, undefined, 500, ids.map((ticketId) => ({ ticketId, bytes: 1 })));
+    await scratchOnly(bare.id);
+    expect(c.sent).toEqual([]);
+
+    await c.db.update(projects).set({ repoUrl: "https://example.com/app.git" }).where(eq(projects.id, c.project.id));
+    const running = await c.ticket("Done, run going");
+    const copied = await c.ticket("Done, copy still there");
+    for (const t of [running, copied]) await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, t.id));
+    await c.db.insert(runs).values({ companyId: c.company.id, ticketId: running.id, startedAt: new Date("2026-10-16T09:00:00Z") });
+    const { company: other } = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const otherProject = (await c.req("POST", `/api/companies/${other.id}/projects`, { name: "Theirs" })).json() as { id: string };
+    await c.db.update(projects).set({ repoUrl: "https://example.com/theirs.git" }).where(eq(projects.id, otherProject.id));
+    const theirs = (await c.req("POST", `/api/projects/${otherProject.id}/tickets`, { title: "Theirs" })).json() as { id: string };
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, theirs.id));
+
+    await c.report([{ ticketId: copied.id, bytes: 10 }], 0, undefined, undefined, undefined, 500, [running, copied, theirs].map((t) => ({ ticketId: t.id, bytes: 1 })));
+    expect(c.sent).toEqual([]);
+    // The no-repo ticket is in this project too now, so it is asked for: the same folders, minus the three held back.
+    await scratchOnly(bare.id, running.id, theirs.id);
+    expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: bare.id }]);
+  });
+
   // Rod's must-fix 1: a runner not yet rebuilt ignores keepScratch and would drop a quiet ticket's scratch during the
   // release, so its report (no storeBytes) frees no merged copy. The done-a-week release is unchanged.
   it("frees no merged copy on a report from a runner not yet rebuilt (no storeBytes)", async () => {
@@ -140,13 +226,18 @@ describe("workspace clean-up and disk caps (R54)", () => {
   });
 
   // BOS-3455: the whole size of the runner's folders is kept with the size of the disk they are on, and an older report that has none leaves them be.
-  it("keeps the runner's folder sizes with its disk size, and a report without them keeps the last ones", async () => {
+  // BOS-4721: the folder report keeps its own read time; a later report without folders leaves that time where it was.
+  it("keeps the runner's folder sizes with its disk size and read time, and a report without them keeps the last ones", async () => {
     const c = (ctx = await setup());
     const folders = [{ key: "opencode" as const, bytes: 80 * GB, inDockerVolume: false }, { key: "claude" as const, bytes: 3 * GB, inDockerVolume: true }];
     await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, folders);
-    expect((await c.db.select().from(runners))[0]!.diskFolders).toEqual({ totalBytes: 500 * GB, folders });
+    const first = (await c.db.select().from(runners))[0]!;
+    expect(first.diskFolders).toEqual({ totalBytes: 500 * GB, folders, foldersReadAt: first.diskCheckedAt!.toISOString() });
+    c.advance(3_600_000);
     await c.report([], 0, { freeBytes: 190 * GB, totalBytes: 500 * GB });
-    expect((await c.db.select().from(runners))[0]!.diskFolders).toEqual({ totalBytes: 500 * GB, folders });
+    const second = (await c.db.select().from(runners))[0]!;
+    expect(second.diskFolders).toEqual({ totalBytes: 500 * GB, folders, foldersReadAt: first.diskCheckedAt!.toISOString() });
+    expect(second.diskCheckedAt!.getTime()).toBeGreaterThan(first.diskCheckedAt!.getTime());
   });
 
   it("tells the owner once a day while a company is over its disk cap, naming the biggest workspaces", async () => {
@@ -215,15 +306,53 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]!.question).toContain("40.0 GB free of 500.0 GB");
     expect(rows[0]!.question).toContain("starts them again by itself");
-    // Small disk: under 5 GB counts as low even when that is over 10%.
+    // BOS-4788: an unanswered card is not repeated the next day. Small disk: under 5 GB counts as low even when that is over 10%.
     c.advance(DAY);
     await c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes: 3 * GB, totalBytes: 20 * GB, holding: false });
-    expect(await cards()).toHaveLength(2);
-    // Held: the card says so.
-    c.advance(DAY);
+    expect(await cards()).toHaveLength(1);
+    // Held is worse news: its own card, even with the first still open.
     await c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes: 300 * 1024 ** 2, totalBytes: 20 * GB, holding: true });
     expect((await cards()).at(-1)!.question).toContain("300 MB free");
     expect((await cards()).at(-1)!.question).toContain("are being held now");
+    expect(await cards()).toHaveLength(2);
+  });
+
+  it("raises a new low-disk card when space is freed and runs out again the same day (BOS-4788)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Big one");
+    const cards = async () => (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((d) => d.question.startsWith("The runner's disk is running low"));
+    const at = (freeBytes: number) => c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes, totalBytes: 500 * GB });
+    await at(40 * GB);
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    // Still low an hour after the answer: nothing.
+    c.advance(3_600_000);
+    await at(40 * GB);
+    expect(await cards()).toHaveLength(1);
+    // Hovering just over the 50 GB level is not "fixed".
+    await at(52 * GB);
+    await at(40 * GB);
+    expect(await cards()).toHaveLength(1);
+    await at(200 * GB);
+    await at(40 * GB);
+    expect((await cards()).filter((d) => d.status === "open")).toHaveLength(1);
+    expect(await cards()).toHaveLength(2);
+  });
+
+  it("closes unpressed low and held cards once the space is back, so the next shortage is a new card (BOS-4788)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Big one");
+    const cards = async () => (await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).filter((d) => d.question.startsWith("The runner's disk is running low"));
+    const open = async () => (await cards()).filter((d) => d.status === "open");
+    const at = (freeBytes: number, holding = false) => c.report([{ ticketId: t.id, bytes: 1000 }], 0, { freeBytes, totalBytes: 500 * GB, holding });
+    await at(40 * GB);
+    await at(512 * 1024 ** 2, true);
+    expect(await open()).toHaveLength(2);
+    await at(200 * GB);
+    await expect.poll(open, { timeout: 10_000 }).toHaveLength(0);
+    await at(700 * 1024 ** 2, true);
+    await expect.poll(open, { timeout: 10_000 }).toHaveLength(1);
+    expect((await open())[0]!.question).toContain("700 MB free");
   });
 
   it("never releases another company's ticket on a runner's say-so", async () => {

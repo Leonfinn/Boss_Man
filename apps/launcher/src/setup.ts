@@ -1,12 +1,42 @@
 // `docker compose run --rm setup` (BOS-974): makes the secrets a pull-only install needs, inside a volume, with nothing on the host.
 // Safe to run twice: a file that exists is never touched, because a new master key would make every stored secret unreadable.
-import { chownSync, closeSync, constants, existsSync, linkSync, openSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { chownSync, closeSync, constants, existsSync, linkSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { socketModeProblem } from "./startup.js";
 
 /** The user the server runs as; it must be able to read what it is given. */
 const SERVER_UID = 1000;
+
+/** Unambiguous 32-character alphabet (no 0/O or 1/I): 16 characters = 80 bits of entropy (BOS-4208). */
+const SETUP_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+export function generateSetupCode(rand: (n: number) => Buffer = randomBytes): string {
+  const bytes = rand(16);
+  let chars = "";
+  for (let i = 0; i < 16; i++) chars += SETUP_CODE_ALPHABET[bytes[i]! & 31];
+  return `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}-${chars.slice(12, 16)}`;
+}
+
+export function readSetupCode(dir: string): string | null {
+  const file = path.join(dir, "setup.code");
+  if (!existsSync(file)) return null;
+  try {
+    const code = readFileSync(file, "utf8").trim();
+    return code || null;
+  } catch (err) {
+    // If permissions were manually tightened (no DAC_OVERRIDE in the setup container), don't crash setup.
+    if ((err as NodeJS.ErrnoException).code === "EACCES") return null;
+    throw err;
+  }
+}
+
+export function setupCodeLines(code: string): string[] {
+  return [
+    `One-time setup code: ${code}`,
+    "Enter this code when you create the owner account. If you already have an owner account, ignore it: it no longer works.",
+  ];
+}
 
 export type SetupResult = { created: string[]; kept: string[] };
 
@@ -19,6 +49,9 @@ export function setupLines(r: SetupResult): string[] {
 
 /** The database's own user (the postgres image). It may read the password file, and nothing else in the install. */
 const DB_GID = 999;
+
+/** Group 0 (setup's gid): setup runs as 0:0 with cap_drop: [ALL] and only CAP_CHOWN (no CAP_DAC_OVERRIDE), so 0440 with gid 0 lets setup read setup.code back on first run and reruns while uid 1000 (server) owns it and nobody else can read it. */
+const SETUP_GID = 0;
 
 type Chown = (f: string, uid: number, gid: number) => void;
 
@@ -79,6 +112,13 @@ function writeOnce(file: string, body: string, chown: Chown, mode: number, gid: 
  */
 export function runSetup(dir: string, dbDir: string, chown: Chown = chownSync, rand: (n: number) => Buffer = randomBytes): SetupResult {
   for (const d of [dir, dbDir]) if (!existsSync(d) || !statSync(d).isDirectory()) throw new Error("Setup couldn't find its storage folder. Run docker compose up -d again; if it keeps failing, see the install guide's Setup section.");
+  const filled = (f: string) => existsSync(f) && statSync(f).size > 0;
+  // The master key is written first, so a password without it means the key was lost. Read the password first: a setup running
+  // at the same time then can't be mistaken for that.
+  if (filled(path.join(dbDir, "db_password")) && !filled(path.join(dir, "master.key")))
+    throw new Error(
+      "Setup stopped and made no new key. The database password is here but the master key is missing, so this install has run before and has lost its master key. A new key would leave every stored secret unreadable. Put your saved master.key back and start again, or remove the whole install and begin afresh. See \"If the master key is lost\" in docs/35-install-from-images.md.",
+    );
   const result: SetupResult = { created: [], kept: [] };
   const files: [string, string, () => string, number, number][] = [
     // Same shape as `openssl rand -base64 32`, which docs and the server already expect. Server only (0400).
@@ -86,6 +126,9 @@ export function runSetup(dir: string, dbDir: string, chown: Chown = chownSync, r
     // Hex only, so it needs no escaping in the database address. The database's group may read it too (0440): its start-up
     // script reads the file again after it drops to its own user.
     ["db_password", dbDir, () => `${rand(24).toString("hex")}\n`, 0o440, DB_GID],
+    // One-time setup code for first-owner sign-up (BOS-4208). Owned by server (uid 1000) and readable by setup's group (gid 0, mode 0440)
+    // because setup runs without CAP_DAC_OVERRIDE and reads the code back to print it. Inert once an owner exists.
+    ["setup.code", dir, () => `${generateSetupCode(rand)}\n`, 0o440, SETUP_GID],
   ];
   for (const [name, where, make, mode, gid] of files) (writeOnce(path.join(where, name), make(), chown, mode, gid) ? result.created : result.kept).push(name);
   return result;
@@ -147,11 +190,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   try {
     const problem = checkSocket(process.env.BOSSMAN_SETUP_SOCKET);
     if (problem) throw new Error(problem);
-    const r = runSetup(process.env.BOSSMAN_CONFIG_DIR ?? "/config", process.env.BOSSMAN_DB_SECRET_DIR ?? "/db-secret");
+    const configDir = process.env.BOSSMAN_CONFIG_DIR ?? "/config";
+    const r = runSetup(configDir, process.env.BOSSMAN_DB_SECRET_DIR ?? "/db-secret");
     prepareLauncherKeyDir(process.env.BOSSMAN_LAUNCHER_KEY_DIR ?? "/launcher-key");
     if (prepareUpdaterKey(process.env.BOSSMAN_UPDATER_KEY_DIR ?? "/updater-key")) r.created.push("updater key");
     else r.kept.push("updater key");
     for (const line of setupLines(r)) console.log(line);
+    const code = readSetupCode(configDir);
+    if (code) for (const line of setupCodeLines(code)) console.log(line);
     console.log(doneMessage(process.env.BOSSMAN_PROJECT_NAME, process.env.BOSSMAN_DB_IMAGE));
   } catch (err) {
     console.error((err as Error).message);

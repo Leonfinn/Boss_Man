@@ -154,7 +154,7 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "Version '$VERSION' is not like 0.1.0-beta.1."; exit 1; }
           mkdir -p "$RUNNER_TEMP/release"
           gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release" \
-            --pattern 'release.json*' --pattern 'images.env*' --pattern 'docker-compose.images.yml*' --pattern 'install-images.sh*'
+            --pattern 'release.json*' --pattern 'images.env*' --pattern 'docker-compose.images.yml*' --pattern 'install-images.sh*' --pattern 'docker-compose.truenas.yml*'
           # BOS-4145: from 0.1.0-beta.5 on (and every automatic workflow_run), the release MUST carry install-images.sh
           # and its signature. Manual runs (workflow_dispatch) for 0.1.0-beta.4 and older keep the old path without it.
           script_status="$(scripts/release-install-script.sh check-release-assets "$GITHUB_EVENT_NAME" "$VERSION" "$RUNNER_TEMP/release")"
@@ -172,6 +172,28 @@ jobs:
               --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
               "$f"
           done
+          # BOS-4545: the TrueNAS Apps file. A release made from a commit that has its generator MUST carry it, signed; an older
+          # release (the commit has no scripts/render-truenas-compose.sh) has none and the TrueNAS step below is skipped.
+          commit="$(jq -r .commit release.json)"
+          if [ -s docker-compose.truenas.yml ]; then
+            cosign verify-blob --bundle docker-compose.truenas.yml.sigstore.json \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
+              docker-compose.truenas.yml
+            echo "TRUENAS_FILE=yes" >> "$GITHUB_ENV"
+          elif "$GITHUB_WORKSPACE/scripts/retry-external.sh" -- gh api "repos/$GITHUB_REPOSITORY/contents/scripts/render-truenas-compose.sh?ref=$commit" --silent \
+            > "$RUNNER_TEMP/generator.out" 2> "$RUNNER_TEMP/generator.err"; then
+            echo "::error::Release v$VERSION was made from commit $commit, which has scripts/render-truenas-compose.sh, but carries no docker-compose.truenas.yml: the Release workflow failed to publish it."
+            exit 1
+          # Only "no such file at that commit" means an older release; an outage or a refusal must not skip the test.
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/generator.err"; then
+            echo "::notice::Release v$VERSION was made before docker-compose.truenas.yml existed, so it has none and the TrueNAS install is not tested."
+            echo "TRUENAS_FILE=no" >> "$GITHUB_ENV"
+          else
+            cat "$RUNNER_TEMP/generator.err"
+            echo "::error::GitHub could not say whether commit $commit has scripts/render-truenas-compose.sh, so this run cannot tell whether release v$VERSION should carry docker-compose.truenas.yml. Run it again."
+            exit 1
+          fi
       # BOS-4145: build the website from this checkout, extract the exact one-command install text from the built Linux
       # guide page (the same text BOS-4138 checks), and run that exact command instead of calling scripts/install-images.sh
       # directly. Manual runs (workflow_dispatch) for 0.1.0-beta.4 and older keep the old path and skip this step.
@@ -206,6 +228,12 @@ jobs:
           else
             INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" INSTALL_RELEASE_JSON="$RUNNER_TEMP/release/release.json" scripts/install-images.test.sh
           fi
+      # BOS-4545: the release's docker-compose.truenas.yml, installed the way TrueNAS's Apps screen runs a pasted file (project
+      # ix-boss-man, nothing done first): it must start, answer /api/health, and keep both keys and the data through a second
+      # up --force-recreate and a Redeploy. The step above removed its own install, so this one has the host to itself.
+      - name: Install the TrueNAS Apps file (real Docker, ${{ matrix.arch }})
+        if: ${{ env.INSTALLABLE == 'yes' && env.TRUENAS_FILE == 'yes' }}
+        run: scripts/truenas-file-live.sh "$RUNNER_TEMP/release/docker-compose.truenas.yml"
       - name: Write this machine's result (runs even when the install failed, and a failure never reads as a pass)
         if: ${{ always() }}
         env:

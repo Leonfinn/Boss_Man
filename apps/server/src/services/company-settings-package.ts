@@ -21,6 +21,7 @@ export const CARRIED_SETTING_KEYS = {
 export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   weekly_summary: "the owner's email address is personal data, and the mail server is set up per server",
   models: "the model lists a runner observed belong to that server's runner",
+  wake_model: "a cheaper model per wake kind names the funding sources and models this server offers, so the choice is remade here in Settings (BOS-3726)",
   "team-scope": "notes queued for the CEO's next run on this server",
   "watchdog-trip": "an alert marker",
   account: "an alert marker per funding source",
@@ -44,6 +45,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   ci_token_pause: "a pause marker for this server's second GitHub account after GitHub refused it (BOS-4238); the new server asks GitHub itself",
   merge_slow_note: "an alert marker",
   live_unplaced: "a marker about this server's merges",
+  release_result_watch: "the releases this server has already seen in a repository (BOS-4228); a new server records them afresh",
   "no-progress": "an alert marker",
   platform: "an alert marker",
   runner_need_unknown: "an alert marker",
@@ -75,6 +77,8 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "quick-check-overdue": "a stuck-work ledger expectation key, not a setting",
   "github-rate-limited": "a card dedupe key for a GitHub rate-limit refusal alert, not a setting (BOS-4319)",
   "ci-branch-sweep": "a card dedupe key for the leftover CI branch sweep alert, not a setting (BOS-4308)",
+  "runner-events-size-over": "a card dedupe key for the runner messages size alert, not a setting (BOS-4755)",
+  "runner-events-size-trimmed": "a card dedupe key for the runner messages size alert, not a setting (BOS-4755)",
 };
 
 /**

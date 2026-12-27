@@ -85,6 +85,16 @@ export async function findReleaseManager(db: Db, companyId: string) {
   return team.find((a) => a.template === "release-manager") ?? team.find((a) => a.title === "Release Manager") ?? team.find((a) => /^release manager$/i.test(a.name.split(" - ")[0]!.trim())) ?? null;
 }
 
+/** Where a release ticket goes: a project called Releases, else the company's newest open project (BOS-4228: shared with the install-result watch). */
+export async function releasesProjectIdOf(db: Db, companyId: string) {
+  const open = await db
+    .select({ id: projects.id, name: projects.name })
+    .from(projects)
+    .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt)))
+    .orderBy(desc(projects.createdAt));
+  return (open.find((p) => p.name.trim().toLowerCase() === RELEASES_PROJECT.toLowerCase()) ?? open[0])?.id ?? null;
+}
+
 export const releaseLogService = (
   db: Db,
   deps: {
@@ -113,14 +123,7 @@ export const releaseLogService = (
   const releaseManagerOf = (companyId: string) => findReleaseManager(db, companyId);
 
   /** Where the ticket goes: a project called Releases, else the company's newest open project. */
-  async function releasesProjectId(companyId: string) {
-    const open = await db
-      .select({ id: projects.id, name: projects.name })
-      .from(projects)
-      .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt)))
-      .orderBy(desc(projects.createdAt));
-    return (open.find((p) => p.name.trim().toLowerCase() === RELEASES_PROJECT.toLowerCase()) ?? open[0])?.id ?? null;
-  }
+  const releasesProjectId = (companyId: string) => releasesProjectIdOf(db, companyId);
 
   async function seenOf(companyId: string): Promise<Seen> {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, `${SEEN_PREFIX}${companyId}`));
@@ -365,12 +368,14 @@ export const releaseLogService = (
    */
   const mergeOrder = (companyId: string) => allMergeOrder(db, companyId);
 
-  /** Whether the CEO has an open card to fix a live ticket's setup steps (DR-052). */
-  async function hasOpenSetupFix(companyId: string) {
+  /** Whether a card to fix a live ticket's setup steps is still unsettled (DR-052): open, or answered and still holding its key (BOS-4788). */
+  async function hasUnsettledSetupFix(companyId: string) {
     const [row] = await db
       .select({ id: decisions.id })
       .from(decisions)
-      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), like(decisions.dedupeKey, `${OWNER_SETUP_FIX_PREFIX}%`)))
+      // An answered card counts only while its ticket still has steps and no owner card, or it would be retried for ever.
+      .innerJoin(tickets, eq(decisions.dedupeKey, sql`${OWNER_SETUP_FIX_PREFIX} || ${tickets.id}::text`))
+      .where(and(eq(decisions.companyId, companyId), ne(decisions.status, "withdrawn"), isNull(tickets.ownerSetupDecisionId), ne(tickets.ownerSetup, "")))
       .limit(1);
     return !!row;
   }
@@ -410,9 +415,9 @@ export const releaseLogService = (
           await deps.afterLive?.(companyId).catch((err: Error) => log(`go-live checks for company ${companyId}: ${err.message}`));
           // BOS-4193: a new live commit can finish a feature whose last ticket closed at merge; re-run its rule now.
           if (isSha(seen.old) && isSha(seen.new) && seen.old !== seen.new) await deps.afterLiveChange?.(companyId, seen.new).catch((err: Error) => log(`feature release recheck for company ${companyId}: ${err.message}`));
-          // DR-052: while the CEO has a card to fix a live ticket's setup steps, retry the owner's card on every pass
-          // (same commit, nothing withdrawn), so fixed steps reach the owner without waiting for the next deploy.
-          if (isSha(seen.new) && seen.old === seen.new && (await hasOpenSetupFix(companyId))) {
+          // DR-052: until a live ticket's refused setup steps reach the owner, retry on every pass (same commit,
+          // nothing withdrawn): fixed steps need no new deploy, and steps still wrong ask the CEO again (BOS-4788).
+          if (isSha(seen.new) && seen.old === seen.new && (await hasUnsettledSetupFix(companyId))) {
             await ownerSetupPass(companyId, seen.new, "deployed").catch((err: Error) => log(`owner setup retry for company ${companyId}: ${err.message}`));
           }
           if (!isSha(seen.old) || !isSha(seen.new) || seen.old === seen.new) continue;

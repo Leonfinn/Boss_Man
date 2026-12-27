@@ -15,10 +15,12 @@ import type { AddonFacts } from "./addons.js";
 import type { HostFactsRecord } from "./host-facts.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { checkQueue } from "./check-queue.js";
+import { dataHealthService, type BackupsReport, type DiskCardView, type DockerDf } from "./data-health.js";
 import type { ErrorBuffer } from "./error-buffer.js";
 import type { MemorySampler } from "./memory-sampler.js";
 import type { NetguardAllowReport } from "./netguard-allow.js";
 import { lastRestart } from "./runner-restarts.js";
+import { readRunnerEventsGrowth } from "./housekeeping.js";
 import { dryRunEventWatches } from "./event-subscriptions.js";
 import { ownerSetupFacts } from "./owner-record.js";
 import { companyReleaseWindows } from "./release-window.js";
@@ -65,6 +67,8 @@ export type ServerStatusDeps = {
   permissions?: (companyId: string) => unknown;
   /** Synthetic's cached quota reading, its age, history and this company's agents paid from it (BOS-239). */
   syntheticUsage?: (companyId: string) => Promise<unknown>;
+  /** The daily install test's last result: when, pass or fail, link to the run (main-ci.ts latestDailyInstall, BOS-4139). Absent or null: not run yet. */
+  dailyInstall?: (companyId: string) => Promise<unknown>;
   /** Each Claude subscription's newest stored quota reports, window by window, read-only (funding.claudeQuotaReports, BOS-2676). */
   claudeQuota?: () => Promise<unknown>;
   /** How far the Funding card's split of a plan's week between companies is from the plan's own meter; names no company (plan-share.ts, BOS-4674). */
@@ -92,10 +96,18 @@ export type ServerStatusDeps = {
    * line gives the same two figures, so a line waiting on GitHub does not read as "0 merge checks running". Absent: null.
    */
   mergeChecks?: () => { running: number; waitingForGithub: number } | Promise<{ running: number; waitingForGithub: number }>;
+  /** BOS-4386: the banner the owner sees on Decisions for this company's merge line, as one sentence; null when the line shows none (merge-line-health.ts lineBannerText). Absent: null. */
+  mergeLineBanner?: (companyId: string) => Promise<string | null>;
   /** BOS-2119: each project's landing turn on this server: holder, cap, the line in order, and what each waiter shows (merge-status.ts). Absent: null. */
   landingTurns?: (companyId: string) => Promise<unknown>;
   /** R46: free check slots not taking a queued job, each with its reason ("free, not taking X because …"). */
   idleCheckSlots?: (companyId: string) => unknown[] | Promise<unknown[]>;
+  /** BOS-4721: the stored host reports the Server health disk card reads (Docker disk use and backup folder sizes). */
+  dockerDf?: () => Promise<DockerDf | null>;
+  backupsReport?: () => Promise<BackupsReport | null>;
+  /** BOS-4721: test overrides for the disk card's stored-reading view (the same deps data-health.ts takes). */
+  statfs?: (dir: string) => { bavail: number; blocks: number; bsize: number; bfree?: number };
+  dataDir?: string;
   commit: string;
   startedAt: Date;
   now?: () => Date;
@@ -254,9 +266,13 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
     stackWhy: s.stackWhy,
     runLimits: s.runLimits,
     mergeChecks: s.mergeChecks,
+    // BOS-4386: the owner's banner, word for word, so the CEO never tells the owner merges are fine while it says they are stuck.
+    mergeLineBanner: s.mergeLineBanner ?? null,
     mergeTrainOn: s.mergeTrainOn,
     mergeTrain,
     landingTurns: turns.length ? landingTurns : { note: "no project is holding a landing turn (empty while the merge train runs)", read: 'server_status section="mergeTrain"' },
+    // BOS-4139: small enough to carry whole (time, pass or fail, run link, failing steps), so the CEO sees it without a section.
+    dailyInstall: s.dailyInstall ?? { note: "no daily install test run has been read yet that tested the website (it runs every day and after each release; Boss Man reads it with main's CI)" },
     faults: { open: faultCount, note: faultCount ? 'read each open fault with server_status section="faults"' : "no open faults" },
     sections: {
       note: "Each other section, how big it is, and how to read it. Pass section=<name> (and offset=<chars> if it is cut) to read it whole. With no section you get this summary, never the whole block.",
@@ -300,7 +316,7 @@ export function workspaceDiskView(
     note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. The stored per-ticket figure is kept scratch (see scratch); ticket working-copy sizes are counted only in workspacesGb.",
     folders: f
       ? {
-          note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not stored.",
+          note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not shown here.",
           volumeTotalBytes: f.totalBytes,
           list: f.folders.map((x) => ({ key: x.key, bytes: x.bytes, gb: gib(x.bytes), inDockerVolume: x.inDockerVolume, ...(x.insideKey ? { insideKey: x.insideKey } : {}) })),
         }
@@ -452,6 +468,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         mergeEstimates: deps.mergeEstimates ? await deps.mergeEstimates(companyId).catch(() => null) : null,
         // BOS-3116: merges running a check beside those waiting on GitHub CI, so "0 running" is never read as "nothing is being checked".
         mergeChecks: deps.mergeChecks ? await Promise.resolve(deps.mergeChecks()).catch(() => null) : null,
+        mergeLineBanner: deps.mergeLineBanner ? await deps.mergeLineBanner(companyId).catch(() => null) : null,
         mergeTrain: deps.mergeTrain ? await deps.mergeTrain(companyId).catch(() => null) : null,
         // BOS-2360: the owner's merge train switch (Settings → Checks), so "is the train on?" is read, not inferred from the records.
         mergeTrainOn: await checkQueue(db).train().catch(() => null),
@@ -470,6 +487,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // The check queue (DR-003): what runs, who waits and at which place, the last results, and whether main is red.
         checks: { ...(await checkQueue(db).status(companyId, at)), idleSlots: (await deps.idleCheckSlots?.(companyId)) ?? [] },
         migration: await latestMigration(db),
+        // BOS-4755: the latest daily runner_events growth breakdown (day, type, kind, rows, bytes only; no payload text).
+        runnerEventsGrowth: await readRunnerEventsGrowth(db).catch(() => null),
         runner: runner
           ? {
               connected: deps.isConnected(runner.id),
@@ -490,6 +509,16 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
           : null,
         // BOS-4498: the runner's last stored workspace disk report, the same stored figure Settings → Runner "Workspaces" reads. Nothing is measured here.
         workspaceDisk: workspaceDiskView(runner, at),
+        // BOS-4721: the Server health disk card's last stored figures, from the same service and stored reports the card reads.
+        diskCard: await dataHealthService(db, {
+          now,
+          dockerDf: deps.dockerDf,
+          backupsReport: deps.backupsReport,
+          ...(deps.statfs ? { statfs: deps.statfs } : {}),
+          ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
+        })
+          .diskCard()
+          .catch((): DiskCardView => ({ reported: false, note: "The Server health disk card could not be read just now." })),
         wakes: {
           waiting: waiting.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, ticketId: w.ticketId, urgent: !!w.ticketUrgent, held: w.statusReason, waitingSeconds: ageSeconds(w.createdAt, at) })),
           failed: failedWakes.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, why: w.statusReason, at: w.createdAt.toISOString(), ageSeconds: ageSeconds(w.createdAt, at) })),
@@ -508,6 +537,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         // it are scoped to this company (see funding.syntheticUsage). A failed reading is unknown,
         // never an error, and never blocks this view.
         syntheticUsage: deps.syntheticUsage ? await deps.syntheticUsage(companyId).catch(() => []) : [],
+        // BOS-4139: the website's install command, run daily on a clean machine: last result with its time and a link to the run's output. null: no run read yet (or unreadable).
+        dailyInstall: deps.dailyInstall ? await deps.dailyInstall(companyId).catch(() => null) : null,
         // The newest stored reports per Claude account (BOS-2676): which windows each real report carried, to tell "Anthropic stopped reporting a limit" from "one report carries only some".
         claudeQuota: deps.claudeQuota ? await deps.claudeQuota().catch(() => []) : [],
         planShares: deps.planShares ? await deps.planShares().catch(() => []) : [],

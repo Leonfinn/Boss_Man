@@ -31,7 +31,7 @@ const BAD_GATEWAY = "Couldn't push the merge commit to bossman-ci/6d1f for the g
 const NO_WORKFLOW_SCOPE = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope";
 const PERMISSION = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: Permission to acme/app.git denied to ci-user.\nfatal: unable to access 'https://example.com/acme/app.git/': The requested URL returned error: 403";
 
-async function setup(opts: { secondAccount?: boolean; waitForCi?: boolean } = {}) {
+async function setup(opts: { secondAccount?: boolean; githubCi?: "every_merge" | "review_only" } = {}) {
   const { db, close } = await openPglite();
   const master = { version: 1, key: randomBytes(32) };
   const boot = () => buildApp({ db, master, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
@@ -39,10 +39,9 @@ async function setup(opts: { secondAccount?: boolean; waitForCi?: boolean } = {}
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "owner", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
-  await db.insert(settings).values({ key: "wait_for_ci", value: opts.waitForCi ?? true });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
-  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example-org/site.git" });
+  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example-org/site.git", githubCi: opts.githubCi ?? "every_merge" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
   const connect = () =>
@@ -267,8 +266,8 @@ describe("BOS-4254: the sweep folds cards that were open before any push was ref
     expect(await holdView(ctx.db, a)).toBeNull();
   });
 
-  it("with 'Wait for GitHub CI' off (BOS-4243), nothing starts and no card is folded or held", async () => {
-    ctx = await setup({ waitForCi: false });
+  it("on a project set to 'Only before review of CI and image changes' (BOS-4370), nothing starts and no card is folded or held", async () => {
+    ctx = await setup({ githubCi: "review_only" });
     const a = await ctx.stuck("Alpha", SUSPENDED);
     await ctx.sweeps.run();
     expect(await activeCiPause(ctx.db, ctx.company.id)).toBeNull();

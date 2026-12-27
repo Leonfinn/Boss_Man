@@ -2,15 +2,17 @@
 // clean-up pass. Worktrees of tickets that have been done for a while, or that no longer
 // exist, are released (uncommitted work is kept as a patch and the branch stays), and the
 // owner hears once a day while a company is over its disk cap.
-import { and, eq, inArray, isNull, like } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, like } from "drizzle-orm";
 import { OPENCODE_DB_MAX_BYTES, SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES, summariseOpencodeDatabases, type DiskReport, type RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, runners, runs, settings, tickets } from "../db/schema.js";
+import { agents, companies, decisions, projects, runners, runs, settings, tickets } from "../db/schema.js";
+import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
+import { closeClearedCard } from "./card-validity.js";
 import { dataHealthService, scratchNames, type BackupsReport, type DockerDf } from "./data-health.js";
 
 /**
  * BOS-3938: `releaseMerged` frees a merged ticket's working copy once nothing has touched the ticket for `mergedGraceMs`
- * (the copy is made again from its kept branch if the ticket is woken; its scratch folder stays). Off with
+ * (the copy is made again from its kept branch if the ticket is woken; only a watching ticket's scratch is kept for it). Off with
  * BOSSMAN_RELEASE_MERGED_WORKSPACES=0 (docs/29-tune-and-troubleshoot.md).
  */
 export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number; releaseMerged: boolean; mergedGraceMs: number };
@@ -34,6 +36,8 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
   const limits = { ...DEFAULT_DISK_LIMITS, ...deps.limits };
   const now = deps.now ?? (() => new Date());
   const health = dataHealthService(db, { now, dockerDf: deps.dockerDf, backupsReport: deps.backupsReport });
+  const withOpenRun = async (ids: string[]) =>
+    new Set(ids.length ? (await db.select({ ticketId: runs.ticketId }).from(runs).where(and(inArray(runs.ticketId, ids), isNull(runs.endedAt)))).map((r) => r.ticketId) : []);
 
   return {
     limits,
@@ -44,7 +48,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       // the runner's own database (agentId null) is in the OpenCode run history folder.
       const agentDatabases = (report.opencodeDatabases ?? []).filter((d) => d.agentId !== null);
       const opencodeSummary = agentDatabases.length ? summariseOpencodeDatabases(agentDatabases) : undefined;
-      const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders, ...(opencodeSummary ? { opencodeDatabases: opencodeSummary } : {}) } : undefined;
+      const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders, foldersReadAt: at.toISOString(), ...(opencodeSummary ? { opencodeDatabases: opencodeSummary } : {}) } : undefined;
       // BOS-4051: each ticket's kept scratch size, so a run on a ticket over the ceiling is told how big its folder is. A report
       // from an older runner has none and keeps the last ones.
       const diskScratch = report.scratch ? report.scratch.map((s) => ({ ticketId: s.ticketId, bytes: s.bytes })) : undefined;
@@ -63,7 +67,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       // release itself, so a report without it frees no merged copy.
       const runnerKeepsScratch = report.storeBytes !== undefined;
       const mergedIds = limits.releaseMerged && runnerKeepsScratch ? known.filter((t) => t.companyId === runner.companyId && t.mergedAt && t.mergedAt.getTime() < mergedCutoff && t.lastActivityAt.getTime() < mergedCutoff && (t.state === "done" || t.state === "watching")).map((t) => t.id) : [];
-      const busy = mergedIds.length ? new Set((await db.select({ ticketId: runs.ticketId }).from(runs).where(and(inArray(runs.ticketId, mergedIds), isNull(runs.endedAt)))).map((r) => r.ticketId)) : new Set<string | null>();
+      const busy = await withOpenRun(mergedIds);
       const mergedFree = new Set(mergedIds.filter((id) => !busy.has(id)));
       const released: string[] = [];
       for (const w of report.tickets) {
@@ -72,9 +76,26 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
         if (t && t.companyId !== runner.companyId) continue;
         const long = t && t.state === "done" && t.lastActivityAt.getTime() < cutoff;
         if (t && !long && !mergedFree.has(w.ticketId)) continue;
-        // A ticket that is only merged (not done a week) keeps its scratch for its watch; a long-done or unknown ticket does not.
-        const keepScratch = !!t && !long;
+        // Only a watching ticket still needs its scratch.
+        const keepScratch = t?.state === "watching";
         if (deps.send(runner.id, { type: "workspace.release", projectId: w.projectId, ticketId: w.ticketId, ...(keepScratch ? { keepScratch: true } : {}) })) released.push(w.ticketId);
+      }
+
+      // BOS-4774: a done ticket's folder with no copy left can still carry a keep marker. A release without keepScratch
+      // drops it, so the runner's 6-hour rule applies again; it is sent each pass until the folder has gone. Projects with
+      // no repo are left out: their folders have no marker, and the runner has no repo to release from.
+      const copies = new Set(ids);
+      const loose = (report.scratch ?? []).map((s) => s.ticketId).filter((id) => !copies.has(id));
+      const finished = loose.length
+        ? await db
+            .select({ id: tickets.id, projectId: tickets.projectId })
+            .from(tickets)
+            .innerJoin(projects, eq(projects.id, tickets.projectId))
+            .where(and(inArray(tickets.id, loose), eq(tickets.companyId, runner.companyId), eq(tickets.systemState, "done"), isNotNull(projects.repoUrl)))
+        : [];
+      const stillRunning = await withOpenRun(finished.map((t) => t.id));
+      for (const t of finished) {
+        if (!stillRunning.has(t.id)) deps.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId: t.id });
       }
 
       const [company] = await db.select({ name: companies.name, cap: companies.diskCapBytes }).from(companies).where(eq(companies.id, runner.companyId));
@@ -147,7 +168,18 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       let lowSpaceAlerted = false;
       if (company && report.freeBytes !== undefined && report.totalBytes !== undefined && report.totalBytes > 0) {
         const warnAt = Math.max(report.totalBytes * limits.warnPercent, limits.warnBytes);
+        // BOS-4788: one key per runner, not per day, so space that is freed and runs out again the same day is news.
+        const low = `diskfree:${runner.companyId}:${runner.id}`;
+        // Runs being held is worse news than low space, so an open "low" card must not swallow it.
+        const held = `${low}:held`;
+        const key = report.holding ? held : low;
+        // A margin above the level, so free space hovering on it doesn't raise a card each time it crosses.
+        if (report.freeBytes >= warnAt * 1.1) {
+          await closeClearedCard(db, low, "the runner's disk has space again", { now });
+          await closeClearedCard(db, held, "the runner's disk has space again", { now });
+        }
         if (report.freeBytes < warnAt) {
+          await releaseAnsweredKey(db, key, REPEAT_AFTER_MS, at);
           const users: { label: string; bytes: number }[] = [
             ...report.tickets.map((t) => ({ label: `ticket workspace ${t.ticketId.slice(0, 8)}`, bytes: t.bytes })),
             ...report.repos.map((r) => ({ label: `shared repo ${r.projectId.slice(0, 8)}`, bytes: r.bytes })),
@@ -168,7 +200,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
                 ` Free space on the host's disk (old Docker images, logs or other files) and it recovers with nothing to press.`,
               options: ["Got it"],
               recommendedOption: "Got it",
-              dedupeKey: `diskfree:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
+              dedupeKey: key,
               context: { type: "question" },
             })
             .onConflictDoNothing()
