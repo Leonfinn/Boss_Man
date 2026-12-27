@@ -29,7 +29,7 @@ type HoldingCard = { id: string; kind: "sign_off" | "hold" | "merge"; question: 
 type WaitingRow = { ticketId: string; ref: string | null; title: string; minutes: number; state: WaitingState; label: string; stuck: boolean; next: string | null; actor: "agent" | "ceo" | "owner" | "system" | null; decisionId: string | null; risk: string; urgent: boolean; failedCheck: boolean; carried?: CarriedHold[]; card?: HoldingCard | null; signedOffAt?: string | null; place?: number | null; why?: string | null; ranOn?: string | null; ci?: CiWaitInfo; statusLine?: StatusLine };
 type RecentRow = { ticketId: string; ref: string | null; title: string; result: "merged" | "check_failed"; detail: string; at: string; stageLine?: string };
 type MergeQueueData = { companyId: string; slots: number; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; running: RunningNow[]; waiting: WaitingRow[]; recent: RecentRow[]; waitingCount: number; lineCount?: number; line?: MergeLine; clearAt?: string | null; clearTickets?: Array<{ ticketId: string; ref: string }>; estimateUnreliable?: EstimateUnreliable | null; landingTurns?: LandingTurn[]; updateWait?: UpdateWait; releaseWindows?: ReleaseWindow[] };
-/** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). */
+/** BOS-3211: a project's open release window (server: release-window.ts companyReleaseWindows). `closes` is its own closing sentence. */
 export type ReleaseWindow = { projectId: string; project: string; label: string; closes: string; why: string; closesBy: string };
 
 /** BOS-3211: one line per open release window: what waits, why, and when it closes. Nothing when none is open. */
@@ -38,7 +38,7 @@ export function ReleaseWindowLines({ windows }: { windows: ReleaseWindow[] }) {
     <>
       {windows.map((w) => (
         <p key={w.projectId} className="mq-held-fix" role="status" data-release-window="true">
-          <strong>Release window open{windows.length > 1 ? ` in ${w.project}` : ""}: changes to workflow files or the docs-check line wait.</strong> {w.why} It {w.closes}.
+          <strong>Release window open{windows.length > 1 ? ` in ${w.project}` : ""}: changes to workflow files or the docs-check line wait.</strong> {w.why} {w.closes}
         </p>
       ))}
     </>

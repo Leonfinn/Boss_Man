@@ -53,11 +53,15 @@ const one: ReleaseWindow = {
   projectId: "p1",
   project: "Development",
   label: "release window (closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC)",
-  closes: "closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC",
+  closes: "It closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC.",
   why: "The docs check up to 0123456789ab reached main at 2 Dec 10:00 UTC. A Release can only use it while main's workflow files and the docs-check line in CHANGELOG.md stay as they are, so approved changes to .github/workflows/ and that line wait until a Release run releases or is refused.",
   closesBy: "2026-12-03T22:00:00.000Z",
 };
-const two: ReleaseWindow = { ...one, projectId: "p2", project: "Website", closes: "closes when the Release run going now releases or is refused, or at 3 Dec 22:00 UTC" };
+const two: ReleaseWindow = { ...one, projectId: "p2", project: "Website", closes: "It closes when the Release run going now releases or is refused, or at 3 Dec 22:00 UTC." };
+// BOS-4881: the two half-made cases, with and without a Release run going now.
+const halfWhy = "A half-made release of 0.1.0-beta.5 is waiting to be finished: its Release run failed after adding the version tags to the images, so approved changes to .github/workflows/ and the docs-check line in CHANGELOG.md wait until a Release run finishes the release (record 0123456789ab).";
+const half: ReleaseWindow = { ...one, projectId: "p3", project: "Half", why: halfWhy, closes: "It closes when a Release run finishes the release, or at 3 Dec 22:00 UTC." };
+const halfGoing: ReleaseWindow = { ...half, projectId: "p4", project: "Half going", closes: "A Release run is going now. It closes when a Release run finishes the release, or at 3 Dec 22:00 UTC." };
 
 const page = (windows: ReleaseWindow[]) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseWindowLines windows={windows} />)}<p id="after">next</p></main></body></html>`;
 
@@ -110,6 +114,20 @@ describe.skipIf(!browser)("merge queue release window line in a real browser (BO
           expect(l.inside).toBe(true);
           expect(l.overflow).toBeLessThanOrEqual(1);
         }
+
+        // Half-made release, with and without a Release run going now (BOS-4881): proper sentences, no repeated opening.
+        await p.setContent(page([half, halfGoing]), { waitUntil: "load" });
+        const halves = await p.evaluate(read);
+        expect(halves).toHaveLength(2);
+        for (const l of halves) {
+          expect(l.text).not.toContain("It a half-made");
+          expect(l.text.match(/half-made release/g)).toHaveLength(1);
+          expect(l.text).toContain("It closes when a Release run finishes the release, or at 3 Dec 22:00 UTC.");
+          expect(l.inside).toBe(true);
+          expect(l.overflow).toBeLessThanOrEqual(1);
+        }
+        expect(halves[0]!.text).not.toContain("A Release run is going now.");
+        expect(halves[1]!.text).toContain("A Release run is going now. It closes when a Release run finishes the release, or at 3 Dec 22:00 UTC.");
 
         // None open: nothing at all.
         await p.setContent(page([]), { waitUntil: "load" });
