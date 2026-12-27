@@ -2599,16 +2599,33 @@ export function printsEnvironment(command: string | string[]): boolean {
   return mayShowEnvironment(typeof command === "string" ? command : command.join(" ")) && readCommand(command, true).printsEnv;
 }
 
+const PACKAGE_RUNNERS = new Set(["npx", "pnpx", "bunx", "pnpm", "yarn", "yarnpkg", "npm", "bun"]);
+
 /** How many characters were read again for this command: never more than MAX_REREAD_CHARS. For the test that holds it to that. */
 export function charactersReread(command: string | string[]): number {
   return readCommand(command, false).rereadChars;
 }
 
-function readCommand(command: string | string[], checkEnv: boolean): { risks: Risk[]; printsEnv: boolean; rereadChars: number } {
+/**
+ * Per-hop word work done by `readCommand` (words copied into sub-arrays, words scanned across tails, and trial
+ * container/find env readings). For the BOS-4995 tests that hold package-runner chains to linear work without timing.
+ */
+export function commandReadWork(
+  command: string | string[],
+  checkEnv = false,
+): { wordsCopied: number; wordsScanned: number; trialReadings: number } {
+  return readCommand(command, checkEnv).work;
+}
+
+function readCommand(
+  command: string | string[],
+  checkEnv: boolean,
+): { risks: Risk[]; printsEnv: boolean; rereadChars: number; work: { wordsCopied: number; wordsScanned: number; trialReadings: number } } {
   const risks: Risk[] = [];
   let rereadChars = 0;
   let printsEnv = false;
   let unread = false;
+  const work = { wordsCopied: 0, wordsScanned: 0, trialReadings: 0 };
   try {
     const whole = typeof command === "string" ? command : command.join(" ");
     const top = typeof command === "string" ? parse(command) : { cmds: [{ words: plainWords(command), stdin: [], piped: false, nested: false }], unparsed: false, loose: [] };
@@ -2618,6 +2635,7 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
     // Only computed when checking environment prints (BOS-4995).
     const own = new Map<string, boolean>();
     const paths = new Map<string, string>();
+    let pathsVersion = 0;
     const follow = (text: string) => (paths.size ? text.replace(/\$(?:\{(\w+)\}|(\w+))/g, (all, a, b) => paths.get(a ?? b) ?? all) : text);
     const followed = (w: Word): Word => (paths.size && w.dynamic ? { ...w, text: follow(w.text) } : w);
     const isAssign = (w: Word) => /^[A-Za-z_]\w*\+?=/.test(w.text);
@@ -2626,7 +2644,10 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
       const set = (name: string, value: string, written: boolean) => {
         own.set(name, written && own.get(name) !== false);
         const path = follow(value);
-        if (path.length <= 64 && /proc|environ/.test(path) && !/[$`]/.test(path)) paths.set(name, path);
+        if (path.length <= 64 && /proc|environ/.test(path) && !/[$`]/.test(path)) {
+          paths.set(name, path);
+          pathsVersion++;
+        }
       };
       for (const c of cmds) {
         const ws = c.words;
@@ -2647,9 +2668,7 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
       }
     };
     collectVars(top.cmds);
-    const strippedWhole = checkEnv ? whole.replace(/['"\\\n]/g, "") : "";
     const inProc = checkEnv && /(?:\b(?:cd|pushd)\s+(?:-\S*\s+){0,4}|\s(?:-C|-D|--chdir)[\s=]*)\/[./]*proc\b/.test(follow(whole.replace(/['"\\]/g, "")));
-    const hasProc = inProc || strippedWhole.includes("proc");
     const moved = checkEnv && movesAway(whole);
     // `$(< /proc/self/environ)` and `done < /proc/self/environ` have no program to judge.
     const looseReads = (cmds: Cmd[]) => {
@@ -2698,7 +2717,7 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
       if (id === undefined) wordIds.set(word, (id = wordIds.size));
       return id;
     };
-    // Lazy per-Word[] caches so repeated package-runner hops read tail lengths and `--`/`-c` positions in O(1)/O(log n) (BOS-4995).
+    // Lazy per-Word[] caches so repeated package-runner hops read tail lengths, `--`/`-c`, and `/proc/.../environ` in O(1)/O(log n) (BOS-4995).
     const charPrefixes = new Map<Word[], Int32Array>();
     const tailChars = ({ words, from }: Tail): number => {
       if (from >= words.length) return 0;
@@ -2706,6 +2725,7 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
       if (!prefix) {
         prefix = new Int32Array(words.length + 1);
         for (let i = 0; i < words.length; i++) prefix[i + 1] = prefix[i]! + words[i]!.text.length + 1;
+        work.wordsScanned += words.length;
         charPrefixes.set(words, prefix);
       }
       return prefix[words.length]! - prefix[from]!;
@@ -2722,10 +2742,37 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
           if (t === "--") lastSep = i;
           else if (t === "-c" || t === "--call" || t.startsWith("--call=")) calls.push(i);
         }
+        work.wordsScanned += words.length;
         info = { lastSep, calls };
         npxScans.set(words, info);
       }
       return info;
+    };
+    // Exact check for whether any word from `from` onwards is an environ file after variable expansion (`followed`),
+    // cached per Word[] and invalidated whenever `collectVars` adds or updates a path variable (BOS-4995).
+    const environScans = new Map<Word[], { pathsVersion: number; lastIdx: number }>();
+    const hasEnvironWordFrom = (words: Word[], from: number): boolean => {
+      let info = environScans.get(words);
+      if (!info || info.pathsVersion !== pathsVersion) {
+        let lastIdx = -1;
+        for (let i = words.length - 1; i >= 0; i--) {
+          if (isEnvironFile(followed(words[i]!), inProc)) {
+            lastIdx = i;
+            break;
+          }
+        }
+        work.wordsScanned += lastIdx >= 0 ? words.length - lastIdx : words.length;
+        info = { pathsVersion, lastIdx };
+        environScans.set(words, info);
+      }
+      return info.lastIdx >= from;
+    };
+    const hasEnvironInput = (c: Cmd): boolean =>
+      !!c.redirs?.some((r) => r.op.startsWith("<") && isEnvironFile(followed(r.target), inProc));
+    const skipOptionsFrom = (words: Word[], from: number, withValue?: string[]): number => {
+      const after = afterOptionsFrom(words, from, withValue);
+      work.wordsScanned += Math.min(after - from + 1, Math.max(0, words.length - from));
+      return after;
     };
     // Names a tail of a command, with everything else its verdict depends on, without reading its text. A tail is the end of
     // one parsed command, with or without its `--` words, so where it starts and how long it is tell two apart.
@@ -2786,6 +2833,7 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
 
     // Judges `cmd` only for what it prints (BOS-4614): leaves no reason behind, and no memory of having read it.
     function tryReading(cmd: Cmd, depth: number, bulk: boolean) {
+      work.trialReadings++;
       const real = { judged, scriptsRead, readingsCut, unfinished, risks: risks.length };
       judged = trialJudged;
       scriptsRead = trialScriptsRead;
@@ -2828,7 +2876,12 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
         // `f=/proc/self/environ; cat "$f"`: the file is named here, so this is where it is seen.
         if (checkEnv && envPrefix.some((x) => isEnvironFile(x, false))) printsEnv = true;
         if (!first) return;
-        const allWords = () => (wFrom ? w.slice(wFrom) : w);
+        const allWords = () => {
+          if (!wFrom) return w;
+          const sliced = w.slice(wFrom);
+          work.wordsCopied += sliced.length;
+          return sliced;
+        };
         const isPlain = () => !cmd.nested && !wrapped && !bulk && allWords().every((x) => !x.dynamic && !x.quoted);
         const destroys = (why: string) => add("destroys", why, allWords(), isPlain());
         const pushes = (why: string) => add("pushes", why, allWords(), isPlain());
@@ -2837,13 +2890,26 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
         if (first.dynamic && !trustedScratchProgram) return destroys("runs a program whose name is only known when it runs");
         const prog = first.text.split("/").pop()!;
         let argsCache: Word[] | null = null;
-        const getArgs = (): Word[] => (argsCache ??= w.slice(wFrom + 1));
+        const getArgs = (): Word[] => {
+          if (argsCache) return argsCache;
+          argsCache = w.slice(wFrom + 1);
+          work.wordsCopied += argsCache.length;
+          return argsCache;
+        };
         // The shell runs it here itself: no wrapper (sudo, env -C, xargs), container or other machine in between.
         const bare = !wrapped && !bulk && !cmd.elsewhere && !cmd.guess;
         const system = checkEnv && isSystemProgram(first.text, bare && !cmd.nested && !moved);
         // BOS-4569. In a container every position is tried, and a word such as a service named `env` would be taken for the program.
-        const isRunnerWithoutProc = !hasProc && (prog === "npx" || prog === "pnpx" || prog === "bunx" || prog === "pnpm" || prog === "yarn" || prog === "yarnpkg");
-        if (checkEnv && !isRunnerWithoutProc && !cmd.pattern && cmd.guess !== "container") {
+        // For package runners, showsEnvironment only inspects operands and `<` redirects for /proc/.../environ, so a per-Word[]
+        // exact scan (`hasEnvironWordFrom`, using `followed` + `inProc`) avoids copying and rescanning the tail on every hop.
+        const isPackageRunner = PACKAGE_RUNNERS.has(prog);
+        if (
+          checkEnv &&
+          !printsEnv &&
+          !cmd.pattern &&
+          cmd.guess !== "container" &&
+          (!isPackageRunner || hasEnvironWordFrom(w, wFrom + 1) || hasEnvironInput(cmd))
+        ) {
           const args = getArgs();
           // xargs runs another program but reads its own input (-a FILE, < FILE).
           const its = prog === "xargs" ? args.slice(0, args.length - afterOptions(args, WRAPPERS["xargs"]).length) : args;
@@ -2923,6 +2989,7 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
           const todo: Array<{ tail: Tail; key: string }> = [];
           for (const reading of readings) {
             const { tail, unpinned } = unwrapPackageRunnerTail(reading);
+            if (tail.words !== reading.words) work.wordsCopied += tail.words.length;
             const key = tailKey(reading.words, reading.from, envPrefix, { ...cmd, named: false }, depth, bulk, unpinned);
             if ((judged.get(key) ?? Infinity) <= hops + 1 || todo.some((t) => t.key === key)) continue;
             todo.push({ tail, key });
@@ -2947,8 +3014,11 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
             rereadChars += chars;
             judged.set(key, 0);
             readingDepth++;
-            if (envPrefix.length) judge({ ...cmd, words: [...envPrefix, ...sliceTail(tail)], nested: true, named: false, wrapped: true }, depth, bulk);
-            else judge({ ...cmd, words: tail.words, nested: true, named: false, wrapped: true }, depth, bulk, tail.from);
+            if (envPrefix.length) {
+              const combined = [...envPrefix, ...sliceTail(tail)];
+              work.wordsCopied += combined.length;
+              judge({ ...cmd, words: combined, nested: true, named: false, wrapped: true }, depth, bulk);
+            } else judge({ ...cmd, words: tail.words, nested: true, named: false, wrapped: true }, depth, bulk, tail.from);
             readingDepth--;
           }
           return goOnWith(last);
@@ -2972,19 +3042,20 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
           const argsFrom = wFrom + 1;
           // What the `exec` or `dlx` at w[at] runs, one entry per reading of its options.
           const subReadings = (at: number): Tail[] =>
-            w[at]!.text === "dlx" ? dlxReadingsFrom(w, at + 1, DLX_READINGS) : [{ words: w, from: afterOptionsFrom(w, at + 1) }];
+            w[at]!.text === "dlx" ? dlxReadingsFrom(w, at + 1, DLX_READINGS) : [{ words: w, from: skipOptionsFrom(w, at + 1) }];
           // Any option before the word read below as the program or as `run` may have taken a word as its value, so that
           // reading may be wrong: `yarn --otp node exec env` runs env, not node, and with `--otp` listed,
           // `yarn --otp run node exec env` reads `node` (Jane, yarn 1.22.22). A missing or mistaken list entry is covered too.
           let unsure = false;
           const skipOptions = (from: number): number => {
-            const after = afterOptionsFrom(w, from, PNPM_YARN_VALUED);
+            const after = skipOptionsFrom(w, from, PNPM_YARN_VALUED);
             if (after > from) unsure = true;
             return after;
           };
           // When unsure, the words after the first `exec`/`dlx` are judged too, as they were before BOS-4568.
           let subIdx = -1;
           for (let i = argsFrom; i < w.length; i++) {
+            work.wordsScanned++;
             const t = w[i]!.text;
             if (t === "exec" || t === "dlx") {
               subIdx = i;
@@ -3029,6 +3100,7 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
         let npmSub = -1;
         if (prog === "npm" || prog === "bun") {
           for (let i = wFrom + 1; i < w.length; i++) {
+            work.wordsScanned++;
             const t = w[i]!.text;
             if (t === "exec" || t === "x") {
               npmSub = i;
@@ -3046,9 +3118,13 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
           const sep = scan.lastSep >= restFrom;
           // bunx has no -c: main judges its program only.
           const call = prog === "bunx" ? -1 : firstAtOrAfter(scan.calls, restFrom);
-          const dropSeps = (tail: Tail): Tail =>
-            sep && !isBun ? { words: sliceTail(tail).filter((a, i) => i === 0 || a.text !== "--"), from: 0 } : tail;
-          let readings = prog === "pnpx" ? dlxReadingsFrom(w, restFrom, lists) : lists.map((valued) => dropSeps({ words: w, from: afterOptionsFrom(w, restFrom, valued) }));
+          const dropSeps = (tail: Tail): Tail => {
+            if (!sep || isBun) return tail;
+            const filtered = sliceTail(tail).filter((a, i) => i === 0 || a.text !== "--");
+            work.wordsCopied += Math.max(0, tail.words.length - tail.from);
+            return { words: filtered, from: 0 };
+          };
+          let readings = prog === "pnpx" ? dlxReadingsFrom(w, restFrom, lists) : lists.map((valued) => dropSeps({ words: w, from: skipOptionsFrom(w, restFrom, valued) }));
           if (call >= 0) {
             const a = w[call]!;
             const script = a.text.includes("=") ? { ...a, text: a.text.slice(a.text.indexOf("=") + 1) } : w[call + 1];
@@ -3938,7 +4014,9 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
         return;
       }
       unfinished++;
-      add("destroys", "too many wrapping programs to read", wFrom ? w.slice(wFrom) : w, false);
+      const tail = wFrom ? w.slice(wFrom) : w;
+      if (wFrom) work.wordsCopied += tail.length;
+      add("destroys", "too many wrapping programs to read", tail, false);
     }
 
     judgeList(top.cmds, 0, false);
@@ -3946,5 +4024,5 @@ function readCommand(command: string | string[], checkEnv: boolean): { risks: Ri
     unread = true;
     risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: String(command), plain: false });
   }
-  return { risks, printsEnv: printsEnv && !unread, rereadChars };
+  return { risks, printsEnv: printsEnv && !unread, rereadChars, work };
 }

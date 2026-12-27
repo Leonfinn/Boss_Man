@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { charactersReread, commandRisks, isUncheckedInlineRisk, matchesDestructive, MAX_REREAD_CHARS } from "../src/destructive.js";
+import { charactersReread, commandReadWork, commandRisks, isUncheckedInlineRisk, matchesDestructive, MAX_REREAD_CHARS } from "../src/destructive.js";
 import { ENV_PRINT_HINT, ENV_PRINT_RULE } from "../src/env-print.js";
 import { evaluatePermission, INLINE_CODE_RULE, recommendedVerdict } from "../src/policy.js";
 
@@ -3149,31 +3149,92 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(recommendedVerdict(exec("echo 'git push origin main'"))).toBe("allow");
   });
 
-  it("reads repeated package-runner chains in the same order of CPU time as a plain command of the same size (BOS-4995)", () => {
-    // Before BOS-4995, each hop copied the whole ~20,000-word tail several times, re-scanned for `--`/`-c`, re-summed chars
-    // in `follow`, and ran `showsInside` even when `commandRisks` discards `printsEnv` — making these two rows 3.5-5.7x
-    // slower than a plain same-size command and timing out on busy CI runners.
-    const cpuMicros = (cmd: string): number => {
-      const start = process.cpuUsage();
-      commandRisks(cmd);
-      const used = process.cpuUsage(start);
-      return used.user + used.system;
-    };
-    const plain = "docker exec c " + "a-1 ".repeat(21_600) + "true";
-    const npxChain = "npx --cache npx ".repeat(6_300) + "true";
-    const dockerRunners = "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600) + "true";
-    // Warm up once, then take the lowest of three interleaved rounds so GC/contention affect every command evenly.
-    for (const c of [plain, npxChain, dockerRunners]) cpuMicros(c);
-    let base = Infinity;
-    let npx = Infinity;
-    let docker = Infinity;
-    for (let i = 0; i < 3; i++) {
-      base = Math.min(base, cpuMicros(plain));
-      npx = Math.min(npx, cpuMicros(npxChain));
-      docker = Math.min(docker, cpuMicros(dockerRunners));
+  it("still refuses variable-split, quoted, escaped, globbed, cd /proc and redirected environ reads through every package runner (BOS-4995)", () => {
+    const denied = [
+      // Variable-split /proc paths (Jane's security review finding on round 1).
+      "y=oc/self/environ; pnpm cat /pr$y",
+      "y=oc/self/environ; yarn cat /pr$y",
+      "y=oc/self/environ; yarnpkg cat /pr$y",
+      "y=oc/self/environ; npx cat /pr$y",
+      "y=oc/self/environ; pnpx cat /pr$y",
+      "y=oc/self/environ; bunx cat /pr$y",
+      "y=oc/self/environ; npm exec -- cat /pr$y",
+      "y=oc/self/environ; bun x cat /pr$y",
+      "y=oc/self/environ; npx cat /pr${y}",
+      "y=oc/self/environ; npx --cache x pnpm dlx -p x cat /pr$y",
+      // Redirected variable-split /proc paths.
+      "y=oc/self/environ; pnpm < /pr$y",
+      "y=oc/self/environ; yarn < /pr$y",
+      "y=oc/self/environ; npx cat < /pr$y",
+      // Quoted and escaped /proc paths (Rex's review note).
+      `f=/pr""oc/self; npx cat $f/environ`,
+      `f=/pr'oc'/self; pnpm cat $f/environ`,
+      `f=/pr\\oc/self; yarn cat $f/environ`,
+      `pnpm cat /pr""oc/self/environ`,
+      `npx cat /pr\\oc/self/environ`,
+      // Bracketed and globbed environ paths.
+      "pnpm cat /proc/self/enviro[n]",
+      "yarn cat /proc/self/env*",
+      "npx cat /proc/self/enviro{n,x}",
+      // Relative environ after cd /proc.
+      "cd /proc/self; pnpm cat environ",
+      "cd /proc/self; yarn < environ",
+      "cd /proc/self; npx cat environ",
+    ];
+    for (const cmd of denied) {
+      expect(evaluatePermission(exec(cmd), []).outcome, cmd).toBe("deny");
     }
-    expect(npx, `npx=${npx}us plain=${base}us`).toBeLessThan(base * 2.5);
-    expect(docker, `docker=${docker}us plain=${base}us`).toBeLessThan(base * 2.5);
+    // Redirecting output to /dev/null still leaves it allowed.
+    expect(evaluatePermission(exec("y=oc/self/environ; pnpm cat /pr$y > /dev/null"), []).outcome).toBe("allow");
+  });
+
+  it("keeps per-hop word copies, scans and trial readings linear on repeated package-runner chains (BOS-4995)", () => {
+    // Deterministic work-counter check (no timing ratio): before BOS-4995, each hop copied the whole ~20,000-word tail
+    // several times, re-scanned for `--`/`-c`, re-summed chars in `follow`, ran `showsInside` even when `commandRisks`
+    // discards `printsEnv`, and scanned all args on every hop in `printsEnvironment`.
+    const cases: Array<{ label: string; build: (n: number) => string; checkEnv: boolean; maxFactor: number; expectedTrials: number }> = [
+      {
+        label: "npx --cache npx repeated (commandRisks)",
+        build: (n) => "npx --cache npx ".repeat(6_300 * n) + "true",
+        checkEnv: false,
+        maxFactor: 6,
+        expectedTrials: 0,
+      },
+      {
+        label: "docker exec, runners repeated (commandRisks)",
+        build: (n) => "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600 * n) + "true",
+        checkEnv: false,
+        maxFactor: 6,
+        expectedTrials: 0,
+      },
+      {
+        label: "npx --cache npx repeated; bunx --cache env (printsEnvironment)",
+        build: (n) => "npx --cache npx ".repeat(6_300 * n) + "true; bunx --cache env",
+        checkEnv: true,
+        maxFactor: 7,
+        expectedTrials: 0,
+      },
+      {
+        label: "docker exec, runners repeated; env (printsEnvironment)",
+        build: (n) => "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600 * n) + "true; env",
+        checkEnv: true,
+        maxFactor: 10,
+        expectedTrials: 1,
+      },
+    ];
+    for (const { label, build, checkEnv, maxFactor, expectedTrials } of cases) {
+      const cmd1 = build(1);
+      const cmd2 = build(2);
+      const words1 = cmd1.trim().split(/\s+/).length;
+      const w1 = commandReadWork(cmd1, checkEnv);
+      const w2 = commandReadWork(cmd2, checkEnv);
+      const total1 = w1.wordsCopied + w1.wordsScanned;
+      const total2 = w2.wordsCopied + w2.wordsScanned;
+      expect(w1.trialReadings, `${label} trials(1x)`).toBe(expectedTrials);
+      expect(w2.trialReadings, `${label} trials(2x)`).toBe(expectedTrials);
+      expect(total1, `${label} work(1x)=${JSON.stringify(w1)} words=${words1}`).toBeLessThanOrEqual(words1 * maxFactor);
+      expect(total2, `${label} work(2x)=${JSON.stringify(w2)} work(1x)=${JSON.stringify(w1)}`).toBeLessThanOrEqual(total1 * 2.1);
+    }
   });
 
   it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {
