@@ -700,24 +700,34 @@ describe("the connect step: one equal list of every way to pay (BOS-2815)", () =
 
   it("a retry after the Ollama source change fails patches the source again before moving the CEO (BOS-4796)", async () => {
     const writes: Array<{ url: string; method: string; body: unknown }> = [];
+    const record = (url: string, init?: RequestInit) => {
+      writes.push({ url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : null });
+    };
     let failSourcePatch = true;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init?: RequestInit) => {
-        const method = init?.method ?? "GET";
-        writes.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : null });
-        if (url === "/api/funding-sources/f5" && method === "PATCH" && failSourcePatch) {
+    stubFetchByUrl({
+      "/api/setup-progress": { dismissed: false, step: 3, companyId: "c1" },
+      "/api/companies/c1/grants": [{ id: "g5", envName: "OLLAMA_API_KEY", secretId: "s5", secretName: "App Co Ollama Cloud API key", hint: null, deployTargetId: null, agentIds: [] }],
+      "/api/funding-sources": [{ id: "f5", name: "App Co Ollama", kind: "api_payg", provider: "ollama", secretId: "s5" }],
+      "/api/companies/c1/setup-checklist": [],
+      "/api/companies/c1/projects": [],
+      "/api/secrets": [],
+      "/api/secrets/s5/value": (url: string, init?: RequestInit) => {
+        record(url, init);
+        return {};
+      },
+      "/api/funding-sources/f5": (url: string, init?: RequestInit) => {
+        record(url, init);
+        if (failSourcePatch) {
           failSourcePatch = false;
           return new Response(JSON.stringify({ error: "The server is busy. Try again." }), { status: 500 });
         }
-        const body =
-          url === "/api/setup-progress" ? { dismissed: false, step: 3, companyId: "c1" }
-          : url.endsWith("/grants") ? [{ id: "g5", envName: "OLLAMA_API_KEY", secretId: "s5", secretName: "App Co Ollama Cloud API key", hint: null, deployTargetId: null, agentIds: [] }]
-          : url === "/api/funding-sources" && method === "GET" ? [{ id: "f5", name: "App Co Ollama", kind: "api_payg", provider: "ollama", secretId: "s5" }]
-          : url.endsWith("/setup-checklist") ? [] : [];
-        return new Response(JSON.stringify(body), { status: 200 });
-      }),
-    );
+        return {};
+      },
+      "/api/agents/a1": (url: string, init?: RequestInit) => {
+        record(url, init);
+        return {};
+      },
+    });
     render(<Setup companies={[withCeo]} go={() => {}} onChanged={() => {}} />);
     fireEvent.click(await screen.findByText("Ollama Cloud plan"));
     fireEvent.change(screen.getByLabelText("Ollama key"), { target: { value: "made-up-ollama-key" } });

@@ -15,10 +15,10 @@ lead: Each agent runs one of four agent programs, with a model and a thinking le
 |---|---|
 | Claude Code | a Claude Pro or Max plan (with a setup-token), an Anthropic API key, a service that passes your requests on to Claude, such as OpenRouter, Amazon Bedrock or Microsoft Foundry |
 | Codex | an OpenAI API key. A ChatGPT plan is planned but not available yet. |
-| OpenCode | an OpenRouter, Ollama Cloud or Synthetic key, an OpenAI or Anthropic key, a Synthetic plan (through its API key), or another OpenAI-compatible service. An Ollama Cloud plan is planned but not available yet. |
+| OpenCode | an OpenRouter, Ollama Cloud or Synthetic key, an OpenAI or Anthropic key, a Synthetic plan (through its API key), an Ollama Cloud plan (through its API key), or another OpenAI-compatible service. |
 | Antigravity (Google) | a Google AI subscription only, signed in on the runner (see [Google AI subscription](#google-ai-subscription-antigravity)) |
 
-You can start a company with any account in this table that is available today. If you have a ChatGPT or Ollama Cloud plan, use an OpenAI or Ollama Cloud API key for now. OpenAI bills its API key separately from a ChatGPT plan.
+You can start a company with any account in this table that is available today. If you have a ChatGPT plan, use an OpenAI API key for now. OpenAI bills its API key separately from a ChatGPT plan. For an Ollama Cloud plan, paste an Ollama Cloud API key: the plan's included credit is used first, then any purchased credit, which is real money.
 
 **Another OpenAI-compatible service.** OpenCode can use any service that speaks the OpenAI API. Add it under **Settings → Secrets** with the kind **Other**, named `OPENCODE_CONFIG_CONTENT`, whose value describes the service. **Settings → Funding → What the provider controls** shows an example for Ollama on your own machine. (Unverified: this route was not tried end to end for this guide, and the runner's network guard may refuse a service on your home network.)
 
@@ -37,7 +37,7 @@ For a Claude plan, run `claude setup-token` on your own computer and paste the t
 
 ## When a plan is nearly used up
 
-A plan (Claude, Synthetic or Google AI today; ChatGPT and Ollama Cloud plans are planned but not available yet) has a usage allowance. Near the end of it, Boss Man pauses routine work: this is the pause. An API key has no pause: its runs just start.
+A plan (Claude, Synthetic, Google AI or Ollama Cloud today; ChatGPT is planned but not available yet) has a usage allowance. Near the end of it, Boss Man pauses routine work: this is the pause. An API key has no pause: its runs just start.
 
 Each plan's card on **Settings → Funding** has the hold settings, under **When the subscription is nearly used up**:
 
