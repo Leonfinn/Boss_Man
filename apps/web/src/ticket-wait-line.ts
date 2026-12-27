@@ -48,7 +48,8 @@ export function blockedUntilWords(t: { recurring?: boolean | null; blockedUntil?
   if (!t.blockedUntil) return "";
   const parked = !!t.recurring && isParkedByDate(t, now);
   const reason = t.blockedUntilReason?.trim();
-  return `${parked ? `Parked until ${dayWords(t.blockedUntil)}` : `Blocked until ${dayAndTimeWords(t.blockedUntil)}`}${reason ? `: ${reason}` : ""}${reason && /[.!?]$/.test(reason) ? "" : "."}`;
+  const nowDate = new Date(now);
+  return `${parked ? `Parked until ${dayWords(t.blockedUntil, nowDate)}` : `Blocked until ${dayAndTimeWords(t.blockedUntil, nowDate)}`}${reason ? `: ${reason}` : ""}${reason && /[.!?]$/.test(reason) ? "" : "."}`;
 }
 
 /** BOS-3157: the open owner card a ticket waits on, so the watching line can ask for it instead of saying nothing is needed. */

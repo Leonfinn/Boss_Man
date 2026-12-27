@@ -25,9 +25,9 @@ export function cutPermissionDetail(text: string): string {
   return text.slice(0, PERMISSION_DETAIL_MAX - DETAIL_TAIL - DETAIL_CUT_MARK.length) + DETAIL_CUT_MARK + text.slice(-DETAIL_TAIL);
 }
 
-/** One window of Google's Antigravity allowance on the wire (BOS-3379); `resetsAt` is ISO or null. */
+/** One window of Google's Antigravity allowance on the wire (BOS-3379, BOS-4098); `resetsAt` is ISO or null. */
 const AgyWindowWire = z.object({
-  group: z.enum(["gemini", "partner"]),
+  group: z.string().min(1).max(64).regex(/^[a-z0-9_]+$/),
   window: z.enum(["five_hour", "weekly"]),
   remainingFraction: z.number().min(0).max(1),
   resetsAt: z.string().max(40).nullable(),
@@ -149,7 +149,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     type: z.literal("runner.antigravity"),
     version: z.string().max(60).nullable(),
     signedIn: z.union([z.boolean(), z.literal("unknown")]),
-    windows: z.array(AgyWindowWire).max(8),
+    windows: z.array(AgyWindowWire).max(32),
     readAt: z.string().max(40),
     error: z.string().max(300).optional(),
     /** The owner pressed Sign out on this runner and hasn't signed in since: not signed in is expected, not a lapse. */
@@ -342,6 +342,10 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     boardToolsOnly: z.boolean().optional(),
     /** Start in plan mode (R40): the agent plans and asks for approval before changing anything. */
     mode: z.enum(["plan"]).optional(),
+    /** BOS-4818: the ticket's plan is approved, so a reopened session still in plan mode leaves it. An older runner ignores this. */
+    leavePlanMode: z.boolean().optional(),
+    /** BOS-4818: a plan answer wakes this run's ticket, so an unanswered plan ends the turn; absent, it is denied. */
+    planWakes: z.boolean().optional(),
     /** Git workspace (R38): the run works in the ticket's worktree instead of cwd. */
     workspace: z.object({ projectId: Uuid, ticketId: Uuid, repoUrl: z.string(), baseRef: z.string(), review: z.boolean().optional() }).optional(),
     /**
