@@ -14,6 +14,7 @@ import { numbered, PROPOSAL_FILE_PAGE } from "./services/skill-proposals.js";
 import { AgentError } from "./services/agents.js";
 import { securityReviewers } from "./services/review-policy.js";
 import { CAP, cut, fail, text, type Scope } from "./mcp-common.js";
+import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import type { Services } from "./mcp.js";
 
 export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skills, skillProposals, agents: team }: Pick<Services, "notes" | "skills" | "skillProposals" | "agents">, scope: Scope) {
@@ -179,7 +180,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async ({ agent, paidFrom: fundingSourceId, section }) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can read the model choices.");
+      if (!ceo) return fail(TOOL_AUDIENCE.model_options!.refusal);
       const all = await team.modelOptions(scope.companyId);
       let out: Record<string, unknown> = all;
       if (agent) {
@@ -208,7 +209,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
   server.registerTool(
     "propose_hire",
     {
-      description: `Hire a new agent for the company (CEO only). Start from a template (${AGENT_TEMPLATES.map((t) => `${t.id}: ${t.summary}`).join("; ")}), give it a name, and tailor its title and instructions to the company. Call model_options first, then fill in harness (${HARNESSES.map((h) => `${h.value}: ${h.label}`).join(", ")}), provider (${FUNDING_PROVIDERS.join(", ")}), model and fundingSourceId (paid from) with real values; the tool refuses a setup the server can't run. fundingSourceId may be left out: the server then picks the source that can pay for the model, the same way the Agents page does, and the card shows it. Say why you're hiring. Pass skills (skills or packs from the library) the job needs, so the new agent has them from its first run. Pass forTickets (ticket ids) for tickets waiting for this person: they are assigned to them once the hire is approved. Every hire waits for the owner's approval in Decisions, whatever the hire-approval setting says. Use board to see who there is first. A reviewer hire (security, infra, adversarial, or code beyond the Senior Developer) reviews only once the owner names them in Settings > Reviews; say so in the reason.`,
+      description: `Hire a new agent for the company (CEO only). Start from a template (${AGENT_TEMPLATES.map((t) => `${t.id}: ${t.summary}`).join("; ")}), give it a name, and tailor its title and instructions to the company. Call model_options first, then fill in harness (${HARNESSES.map((h) => `${h.value}: ${h.label}`).join(", ")}), provider (${FUNDING_PROVIDERS.join(", ")}), model and fundingSourceId (paid from) with real values; the tool refuses a setup the server can't run. model may be left out (or blank) to run the harness's own default model, the same as the Hire form's Default. fundingSourceId may be left out: the server then picks the source that can pay for the model (for a blank model, any account that can run the harness), the same way the Agents page does, and the card shows it. Say why you're hiring. Pass skills (skills or packs from the library) the job needs, so the new agent has them from its first run. Pass forTickets (ticket ids) for tickets waiting for this person: they are assigned to them once the hire is approved. Every hire waits for the owner's approval in Decisions, whatever the hire-approval setting says. Use board to see who there is first. A reviewer hire (security, infra, adversarial, or code beyond the Senior Developer) reviews only once the owner names them in Settings > Reviews; say so in the reason.`,
       inputSchema: {
         name: z.string().trim().min(1).max(80),
         template: z.string().max(40).optional(),
@@ -216,7 +217,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
         instructions: z.string().trim().max(20_000).optional(),
         harness: z.enum(HARNESSES.map((h) => h.value) as [string, ...string[]]),
         provider: z.enum(FUNDING_PROVIDERS),
-        model: z.string().trim().min(1).max(200),
+        model: z.string().trim().max(200).optional(),
         fundingSourceId: z.string().uuid().optional(),
         skills: z.array(z.string().max(200)).max(30).optional(),
         forTickets: z.array(z.string().uuid()).max(20).optional(),
@@ -225,7 +226,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async (input) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can hire.");
+      if (!ceo) return fail(TOOL_AUDIENCE.propose_hire!.refusal);
       if (input.forTickets?.length) {
         const found = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.companyId, scope.companyId), inArray(tickets.id, input.forTickets)));
         if (found.length !== new Set(input.forTickets).size) return fail("One of forTickets is not a ticket in your company.");
@@ -242,7 +243,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
   server.registerTool(
     "propose_team",
     {
-      description: `Propose a team for a project, or for the company, as ONE decision the owner ticks through (CEO only). Use it when the owner asks for a team, or a project is new or its scope grew. Read the project and the current team first (board), reuse existing agents, and propose the smallest team that covers the scope. Call model_options first. For each hire: a name, a template (${AGENT_TEMPLATES.map((t) => t.id).join(", ")}), a harness, provider, model and optionally fundingSourceId (paid from; left out, it is picked from the model the same way the Agents page does, and the card shows it), optionally a title, the skills or packs from the library to give it, and the reason. Say in "covered" who already covers what. Every hire waits for the owner's approval. A reviewer hire (security, infra, adversarial, or code beyond the Senior Developer) reviews only once the owner names them in Settings > Reviews; say so in the reason.`,
+      description: `Propose a team for a project, or for the company, as ONE decision the owner ticks through (CEO only). Use it when the owner asks for a team, or a project is new or its scope grew. Read the project and the current team first (board), reuse existing agents, and propose the smallest team that covers the scope. Call model_options first. For each hire: a name, a template (${AGENT_TEMPLATES.map((t) => t.id).join(", ")}), a harness, provider, model (left out or blank runs the harness's own default, like the Hire form's Default) and optionally fundingSourceId (paid from; left out, it is picked from the model — for a blank model, any account that can run the harness — the same way the Agents page does, and the card shows it), optionally a title, the skills or packs from the library to give it, and the reason. Say in "covered" who already covers what. Every hire waits for the owner's approval. A reviewer hire (security, infra, adversarial, or code beyond the Senior Developer) reviews only once the owner names them in Settings > Reviews; say so in the reason.`,
       inputSchema: {
         projectId: z.string().uuid().optional(),
         covered: z.string().trim().min(1).max(2000),
@@ -254,7 +255,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
               title: z.string().trim().max(80).optional(),
               harness: z.enum(HARNESSES.map((h) => h.value) as [string, ...string[]]),
               provider: z.enum(FUNDING_PROVIDERS),
-              model: z.string().trim().min(1).max(200),
+              model: z.string().trim().max(200).optional(),
               fundingSourceId: z.string().uuid().optional(),
               skills: z.array(z.string().max(200)).max(30).optional(),
               reason: z.string().trim().min(1).max(600),
@@ -266,7 +267,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async (input) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can propose a team.");
+      if (!ceo) return fail(TOOL_AUDIENCE.propose_team!.refusal);
       try {
         const r = await team.proposeTeam(scope.companyId, ceo, input);
         return text(`The team plan is waiting for the owner (decision ${r.decisionId}). They tick the hires they want; each is hired with its skills.`);
@@ -291,7 +292,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async ({ agent, ...input }) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can propose a model change.");
+      if (!ceo) return fail(TOOL_AUDIENCE.propose_model_change!.refusal);
       const [who] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) = lower(${agent})`, isNull(agents.retiredAt)));
       if (!who) return fail(`No active agent called ${agent}. Use board to see who there is.`);
       try {
@@ -317,7 +318,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async (input) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can propose rules.");
+      if (!ceo) return fail(TOOL_AUDIENCE.propose_rule!.refusal);
       try {
         const id = await policyRulesService(db).propose(scope.companyId, ceo, input);
         return text(`The rule is waiting for the owner's answer (decision ${id}).`);
@@ -334,7 +335,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
       inputSchema: { agent: z.string().trim().min(1).max(80), offset: z.number().int().min(0).optional() },
     },
     async ({ agent, offset }) => {
-      if (!(await ceoOnly())) return fail("Only your company's CEO can read other agents' instructions.");
+      if (!(await ceoOnly())) return fail(TOOL_AUDIENCE.agent_instructions!.refusal);
       const [who] = await db.select({ name: agents.name, title: agents.title, role: agents.role, template: agents.template, instructions: agents.instructions }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) = lower(${agent})`, isNull(agents.retiredAt)));
       if (!who) return fail(`No agent called ${agent}. Use board to see who there is.`);
       return text(`# ${who.name}: ${who.title ?? who.role}${who.template ? ` (hired from the ${who.template} template)` : ""}\n\n${who.instructions ? cut(who.instructions, CAP, (m) => `continue with agent_instructions agent="${who.name}" offset=${m}`, offset) : "(no instructions yet)"}`);
@@ -349,7 +350,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async ({ agent, instructions, reason }) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can change instructions.");
+      if (!ceo) return fail(TOOL_AUDIENCE.update_instructions!.refusal);
       const [who] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) = lower(${agent})`, isNull(agents.retiredAt)));
       if (!who) return fail(`No agent called ${agent}. Use board to see who there is.`);
       try {
@@ -375,7 +376,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async ({ agent, newName, reason }) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can rename an agent.");
+      if (!ceo) return fail(TOOL_AUDIENCE.rename_agent!.refusal);
       const [who] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, scope.companyId), or(sql`lower(${agents.name}) = lower(${agent})`, sql`${agents.id}::text = ${agent}`)));
       if (!who) return fail(`No agent called ${agent}. Use board to see who there is.`);
       try {
@@ -409,7 +410,7 @@ export function registerAgentAdminTools(server: McpServer, db: Db, { notes, skil
     },
     async ({ agent, imageId, clear, reason }) => {
       const ceo = await ceoOnly();
-      if (!ceo) return fail("Only your company's CEO can set an agent's picture.");
+      if (!ceo) return fail(TOOL_AUDIENCE.set_agent_picture!.refusal);
       if (!imageId && !clear) return fail("Give an imageId (an image on one of your tickets) or set clear to go back to the default picture.");
       const [who] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, scope.companyId), or(sql`lower(${agents.name}) = lower(${agent})`, sql`${agents.id}::text = ${agent}`)));
       if (!who) return fail(`No agent called ${agent}. Use board to see who there is.`);

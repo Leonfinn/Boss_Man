@@ -168,6 +168,14 @@ extra=()
 [ -z "$(find "$S/fake/tags" -type f)" ] || fail "the tag the draft made is still there"
 grep -qx 'release delete rehearsal-555-1 --yes --cleanup-tag' "$S/fake/log" || fail "a draft with a tag was not deleted with it"
 
+# A release that made the TrueNAS file (BOS-4545) publishes it with its signature, and refuses it without one.
+reset; files "${all_files[@]}" docker-compose.truenas.yml docker-compose.truenas.yml.sigstore.json
+run 0 prepare >/dev/null; run 0 public >/dev/null || fail "public with the TrueNAS file failed"
+grep -q '^public 16$' "$S/fake/releases/v0.1.0-beta.5" || fail "the release does not hold the TrueNAS file and its signature"
+reset; files "${all_files[@]}" docker-compose.truenas.yml
+out="$(run 0 prepare 2>&1)" && fail "prepare passed with the TrueNAS file but no signature"
+echo "$out" | grep -q "docker-compose.truenas.yml.sigstore.json is missing or empty" || fail "the missing signature is not named: $out"
+
 # GitHub not answering is never read as "there is no tag".
 reset; files "${all_files[@]}"; run 1 prepare >/dev/null
 extra=(FAKE_API_503=1)

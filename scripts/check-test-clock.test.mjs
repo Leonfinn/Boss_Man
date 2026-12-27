@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { scanRepo, scanSource } from "./check-test-clock.mjs";
+import { scanSource } from "./check-test-clock.mjs";
 
 // BOS-3564: a test's literal future date that reaches the real clock passes today and fails on the day the date passes,
 // at a gate the whole team shares. The guard has to catch it, and leave the tree as it is alone.
@@ -39,8 +39,24 @@ test("leaves a file alone when it pins the clock, uses a relative date, or the d
   assert.deepEqual(scanSource(`const t = Date.now();\n// test-clock-ok: rendered text only\nconst d = "2026-12-14";\n`, { today }), []);
 });
 
-test("a date past the 60-day window is not flagged", () => {
-  assert.deepEqual(scanSource(`const t = Date.now();\nconst d = "2027-06-01";\n`, { today }), []);
+test("a far date is flagged the day it is added, so it can't turn main red later; a past date and a \"never\" date are not", () => {
+  // BOS-4896: with a 60-day limit this date passed on 4 Dec and failed main from 2 April 2027 with no branch at fault.
+  assert.deepEqual(scanSource(`const t = Date.now();\nconst d = "2027-06-01";\n`, { today }), [{ line: 2, date: "2027-06-01" }]);
+  assert.deepEqual(scanSource(`const t = Date.now();\nconst d = "2089-12-31";\n`, { today }), [{ line: 2, date: "2089-12-31" }]);
+  assert.deepEqual(scanSource(`const t = Date.now();\nconst d = "2026-12-03";\n`, { today }), []);
+  assert.deepEqual(scanSource(`const t = Date.now();\nconst d = "2090-01-01";\nconst e = "2099-01-01";\n`, { today }), []);
+});
+
+test("a day passing only takes hits away: what passes today passes on every later day", () => {
+  const src = `const t = Date.now();\nconst d = ["2026-12-03", "2026-12-04", "2026-12-20", "2027-02-10", "2028-02-29", "2031-07-01", "2099-01-01"];\n`;
+  let before = scanSource(src, { today }).map((h) => h.date);
+  assert.equal(before.length, 5);
+  for (let day = 1; day <= 5 * 366; day++) {
+    const now = scanSource(src, { today: new Date(today.getTime() + day * 86_400_000) }).map((h) => h.date);
+    assert.deepEqual(now.filter((d) => !before.includes(d)), [], `day ${day} added a hit`);
+    before = now;
+  }
+  assert.deepEqual(before, []);
 });
 
 test("an expected value of an assertion is not a date fed to the clock", () => {
@@ -77,6 +93,30 @@ test("the guard fails on a test file with a date 10 days ahead and no clock, and
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  // The tree as it stands today passes it.
-  assert.deepEqual(scanRepo(path.resolve(here, ".."), { today }), []);
+  // The tree passes it, judged by the guard's own command and the real day, as check-quick and check-all run it (BOS-4896). A day
+  // fixed here made this scan refuse dates the guard had passed, so a branch could pass its merge check and turn main red.
+  const tree = spawnSync(process.execPath, [guard], { encoding: "utf8" });
+  assert.equal(tree.status, 0, tree.stdout + tree.stderr);
+});
+
+test("the guard's own day is the real one: it refuses a date 1, 30, 59 and 400 days from now and passes yesterday's", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "test-clock-"));
+  const file = path.join(root, "apps", "server", "test", "near.test.ts");
+  const run = (days) => {
+    const date = new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+    writeFileSync(file, `const at = Date.now();\nconst until = "${date}T09:00:00Z";\n`);
+    return spawnSync(process.execPath, [guard, "--root", root], { encoding: "utf8" });
+  };
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    for (const days of [1, 30, 59, 400]) {
+      const bad = run(days);
+      assert.equal(bad.status, 1, `${days} days ahead: ${bad.stdout}${bad.stderr}`);
+      assert.match(bad.stderr, /near\.test\.ts:2/);
+    }
+    const past = run(-1);
+    assert.equal(past.status, 0, past.stdout + past.stderr);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

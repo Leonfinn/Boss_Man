@@ -61,7 +61,7 @@ export const OWNER_CONTROLS = {
     // The connect, git-token and runner steps (BOS-1495, BOS-2815: one row per way to pay, then its Save; the connect
     // step's "How this works" links go in a new tab, so they are links, not buttons, and are not listed here), then
     // the credentials, funding and project panels Setup shares with Settings and Projects.
-    "Browser only", "One command on a computer", "Save and connect", "Go back to the connect step",
+    "Browser only", "One command on a computer", "Not available yet", "Save and connect", "Go back to the connect step",
     // The git-token step's box and Check button (BOS-2823).
     "Save the token",
     "Start the runner",
@@ -209,6 +209,8 @@ export const OWNER_CONTROLS = {
     "Refresh models", "Asking the runner", "Choose from the list", "Hire …", "Use the default", "Replace with the current …",
     "Fill in from the …", "Rehire", "Undo", "Save", "Add note", "Cancel", "Edit", "Delete", "Start", "Pause", "Close",
     "History", "Retire", "Refresh", "Refreshing", "Clear search", "Download CSV",
+    // A row with no account links to its own Paid from (BOS-3586).
+    "Choose one",
   ],
   Skills: [
     // "Remove" is the button on one skill nobody has (BOS-3616); it was "Delete". Path: Skills → (the skill) → Remove.
@@ -338,6 +340,7 @@ export const OWNER_FIELDS = {
     "Why (shown on the Changes table, required)", "Wiki page that explains it (optional)",
     "Your answer, in your own words. It goes to …", "What's unclear (optional, one line)",
     "Every agent in this company",
+    "Where should it apply", "Every project in this company",
     "Your one-line reason, or the corrected lesson (needed for Edit)",
     "Who answered", "Kind",
   ],
@@ -443,8 +446,6 @@ export const OWNER_FIELDS = {
     "Hold new starts when this many need you (leave empty for off)",
     // Settings → Checks: how many checks run at once (BOS-798; the choice of who runs them went with BOS-1503).
     "Checks at once (1 to",
-    // Settings → Checks: hold each merge until GitHub CI passes on it (BOS-1070).
-    "Wait for GitHub CI before merging",
     // Settings → Checks: the merge train switch (BOS-1366).
     "Merge approved work in the order it was approved",
     // Settings → Checks: how long a background-lane merge gives way to ordinary ones (BOS-1803).
@@ -470,6 +471,8 @@ export const OWNER_FIELDS = {
     "Requires approval (you approve each deploy here too)", "After a successful deploy, move tag", "Tag name", "In the repo of",
     // The Penpot form (BOS-1582).
     "Penpot address", "Access token", "Export email (optional)", "Export password (optional)",
+    // BOS-4444: the Penpot form's choice of who gets the login.
+    "Every agent in this company", "Only the agents I tick",
     // The status filter on a deploy target's history (BOS-2409).
     "Show",
   ],
@@ -511,7 +514,8 @@ export const OWNER_FIELDS = {
     "Lend it to the others as the week goes by (recommended)", "Keep it until the reset",
   ],
   // "Add" is the kind of credential to add (Claude token, GitHub token, Other…). "Ends on" is the token's own end date (BOS-2825).
-  Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "This secret expires", "The new value expires", "Rotate: new value"],
+  // BOS-4444: the two choices of who gets a new key; the agents' own tick-boxes are named after each agent.
+  Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "This secret expires", "The new value expires", "Rotate: new value", "Every agent in this company", "Only the agents I tick"],
   Workflow: ["Show each agent"],
 } as const satisfies Partial<Record<OwnerScreen, readonly string[]>>;
 
@@ -542,7 +546,7 @@ export const OWNER_SECTIONS = {
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],
   "Team and CEO": [
-    "Pause this company", "Standing rules", "CEO chapters", "Asking the CEO for advice", "Nudges", "Run time limit", "Workflow retros", "Ticket references",
+    "Pause this company", "Standing rules", "CEO chapters", "Asking the CEO for advice", "Nudges", "Run time limit", "A cheaper model for look-only wakes", "Workflow retros", "Ticket references",
     "What the CEO can do without asking", "Did it move the goal?", "Cleaning up temp files",
   ],
   Watchdog: ["Watchdog"],
