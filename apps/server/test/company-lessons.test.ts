@@ -311,6 +311,7 @@ describe("company-wide lessons (BOS-3462)", () => {
       { action: "read", slug: COMPANY_LESSONS_SLUG },
       { action: "write", slug: COMPANY_LESSONS_SLUG, title: "Hijack", body: "x" },
       { action: "append", slug: COMPANY_LESSONS_SLUG, entry: "More" },
+      { action: "history", slug: COMPANY_LESSONS_SLUG },
       { action: "restore", slug: COMPANY_LESSONS_SLUG, revisionId: randomUUID() },
     ]) {
       const r = await c.ceoClient.callTool({ name: "wiki", arguments: args as never });
@@ -350,14 +351,15 @@ describe("company-wide lessons (BOS-3462)", () => {
 
   it("Dougal's review case: a page a company already had at company-lessons is moved aside, with its text and versions, and lessons stay on the reserved row", async () => {
     const c = (ctx = await setup());
+    const approvedAt = new Date(Date.now() - 26 * 86_400_000).toISOString();
     const [legacy] = await c.db
       .insert(wikiPages)
-      .values({ companyId: c.company.id, slug: COMPANY_LESSONS_SLUG, folder: "", title: "Company lessons", body: "Our team's own notes.", companyLessons: [{ text: "Earlier lesson.", approvedAt: "2026-12-01T10:00:00.000Z" }] })
+      .values({ companyId: c.company.id, slug: COMPANY_LESSONS_SLUG, folder: "", title: "Company lessons", body: "Our team's own notes.", companyLessons: [{ text: "Earlier lesson.", approvedAt }] })
       .returning();
     await c.db.insert(wikiRevisions).values({ pageId: legacy!.id, title: legacy!.title, body: legacy!.body });
     // Reading the lessons moves the ordinary page aside and keeps the lesson on Boss Man's canonical row.
     const listed = (await c.req("GET", `/api/companies/${c.company.id}/company-lessons`)).json() as { lessons: Array<{ text: string; approvedAt: string }> };
-    expect(listed.lessons).toEqual([{ text: "Earlier lesson.", approvedAt: "2026-12-01T10:00:00.000Z" }]);
+    expect(listed.lessons).toEqual([{ text: "Earlier lesson.", approvedAt }]);
     const rows = await c.db.select().from(wikiPages).where(eq(wikiPages.companyId, c.company.id));
     const moved = rows.find((r) => r.slug === "company-lessons-page")!;
     expect(moved.title).toBe("Company lessons");
@@ -387,6 +389,18 @@ describe("company-wide lessons (BOS-3462)", () => {
     expect(rows.find((r) => r.slug === "company-lessons-page-2")!.body).toBe("Owner edit.");
     expect(rows.find((r) => r.slug === "company-lessons-page")!.body).toBe("Occupied.");
     // The reserved address now opens the lessons screen, not the old text.
+    const screen = (await c.req("GET", `/api/companies/${c.company.id}/wiki/company-lessons`)).json() as { companyLessons: unknown[] };
+    expect(screen.companyLessons).toEqual([]);
+  });
+
+  it("an ordinary wiki page GET carries no companyLessons field, so it never opens as the lessons screen", async () => {
+    const c = (ctx = await setup());
+    const created = await c.req("POST", `/api/companies/${c.company.id}/wiki`, { title: "How we deploy", body: "Run the deploy script.", folder: "" });
+    expect(created.statusCode).toBe(201);
+    const p = (await c.req("GET", `/api/companies/${c.company.id}/wiki/how-we-deploy`)).json() as Record<string, unknown>;
+    expect("companyLessons" in p).toBe(false);
+    expect(p.body).toBe("Run the deploy script.");
+    // The reserved screen itself still carries the owner's list, even when empty.
     const screen = (await c.req("GET", `/api/companies/${c.company.id}/wiki/company-lessons`)).json() as { companyLessons: unknown[] };
     expect(screen.companyLessons).toEqual([]);
   });

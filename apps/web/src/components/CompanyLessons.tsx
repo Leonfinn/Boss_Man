@@ -80,6 +80,12 @@ function CompanyLessonsError({ message, onRetry }: { message: string; onRetry: (
 }
 
 export function CompanyLessons({ companyId }: { companyId: string }) {
+  // Keyed on the company so switching companies drops the old list, busy text and error instead of
+  // showing them under the new company (or keeping them for good if the new read fails).
+  return <CompanyLessonsForCompany key={companyId} companyId={companyId} />;
+}
+
+function CompanyLessonsForCompany({ companyId }: { companyId: string }) {
   const read = usePoll((signal) => api<{ lessons: CompanyLesson[] }>(`/api/companies/${companyId}/company-lessons`, { signal }), 30_000, `company-lessons-${companyId}`);
   const [lessons, setLessons] = useState<CompanyLesson[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);

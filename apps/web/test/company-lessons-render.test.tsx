@@ -46,9 +46,10 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `company-lessons-${name}.png`) : null);
 
+const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
 const rows = [
-  { text: "Run the migration check locally before approving changes to the data model.", approvedAt: "2026-12-01T10:00:00.000Z" },
-  { text: "Keep secrets out of logs, test output and ticket replies.", approvedAt: "2026-12-20T15:30:00.000Z" },
+  { text: "Run the migration check locally before approving changes to the data model.", approvedAt: ago(26) },
+  { text: "Keep secrets out of logs, test output and ticket replies.", approvedAt: ago(7) },
 ];
 
 const html = (state: "filled" | "empty" | "error") =>

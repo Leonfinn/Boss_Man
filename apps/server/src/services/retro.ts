@@ -1022,7 +1022,7 @@ export function retroService(
         const company = !!d && (d.context as { type?: string; company?: boolean }).type === "lesson" && (d.context as { company?: boolean }).company;
         if (company) {
           // A company-wide lesson is a list on the company's row, not page text; drop it there, under the same queue.
-          await removeCompanyLesson(db, c.companyId, after.lesson);
+          await removeCompanyLesson(db, c.companyId, after.lesson, "workflow_check");
           return;
         }
         // Queued with every wiki write, so the version saved below matches what the page held (BOS-496).

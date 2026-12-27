@@ -553,27 +553,30 @@ async function freeCompanyLessonsPageSlug(conn: Db, companyId: string) {
  * Returns the new address when a page was moved.
  */
 export async function displaceForeignCompanyLessonsRow(conn: Db, companyId: string): Promise<{ moved: string | null }> {
-  const [row] = await conn
-    .select({
-      id: wikiPages.id,
-      folder: wikiPages.folder,
-      title: wikiPages.title,
-      body: wikiPages.body,
-      lessons: sql<string | null>`${wikiPages.companyLessons}::text`,
-      updatedAt: wikiPages.updatedAt,
-    })
-    .from(wikiPages)
-    .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
-  if (!row || isCanonicalCompanyLessonsRow(row)) return { moved: null };
-  const moved = await freeCompanyLessonsPageSlug(conn, companyId);
-  const entries = parseCompanyLessonEntries(row.lessons, row.updatedAt.toISOString());
-  await conn.update(wikiPages).set({ slug: moved, companyLessons: [] }).where(eq(wikiPages.id, row.id));
-  if (entries.length) {
-    await conn
-      .insert(wikiPages)
-      .values({ companyId, slug: COMPANY_LESSONS_SLUG, folder: "", title: COMPANY_LESSONS_TITLE, body: COMPANY_LESSONS_BODY, companyLessons: entries });
-  }
-  return { moved };
+  // The move and the re-insert of any lessons happen together, so a crash or a second reader can't lose them.
+  return conn.transaction(async (tx) => {
+    const [row] = await tx
+      .select({
+        id: wikiPages.id,
+        folder: wikiPages.folder,
+        title: wikiPages.title,
+        body: wikiPages.body,
+        lessons: sql<string | null>`${wikiPages.companyLessons}::text`,
+        updatedAt: wikiPages.updatedAt,
+      })
+      .from(wikiPages)
+      .where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
+    if (!row || isCanonicalCompanyLessonsRow(row)) return { moved: null };
+    const moved = await freeCompanyLessonsPageSlug(tx, companyId);
+    const entries = parseCompanyLessonEntries(row.lessons, row.updatedAt.toISOString());
+    await tx.update(wikiPages).set({ slug: moved, companyLessons: [] }).where(eq(wikiPages.id, row.id));
+    if (entries.length) {
+      await tx
+        .insert(wikiPages)
+        .values({ companyId, slug: COMPANY_LESSONS_SLUG, folder: "", title: COMPANY_LESSONS_TITLE, body: COMPANY_LESSONS_BODY, companyLessons: entries });
+    }
+    return { moved };
+  });
 }
 
 /** "" when these lessons are a valid list the owner may keep, else why they are refused: the shape, cap and length checks. */
@@ -582,17 +585,6 @@ export function companyLessonsWriteProblem(after: unknown) {
   if (after.length > LESSONS_CAP) return `A company can keep at most ${LESSONS_CAP} company-wide lessons.`;
   if (after.some((x) => typeof x === "string" && x.length > LESSON_MAX)) return `A lesson is one line, up to ${LESSON_MAX} characters.`;
   return "";
-}
-
-/** A lesson appended to a company's lessons list: the section's rules, without the section (BOS-3462). */
-export function addLessonToList(list: string[], lesson: string) {
-  return [...list, lesson];
-}
-
-/** A company lesson's remove, when the owner swaps it for a new one: first match only. */
-export function removeLessonFromList(list: string[], lesson: string) {
-  const i = list.indexOf(lesson);
-  return i === -1 ? list : [...list.slice(0, i), ...list.slice(i + 1)];
 }
 
 /** A lesson's remove, when the owner swaps a full section's line for a new one: first match only. */
@@ -882,8 +874,11 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
       // No revisions (older data): createdBy stays null and the screen shows the date alone.
       const createdBy = first ? (first.name ?? "you") : null;
       const provenance = await provenanceOf(companyId, p.id, p.ticketId);
+      // BOS-3517: the lessons column belongs only to the reserved company-lessons screen, which the route
+      // adds back itself. An ordinary page must not carry it, or every page would look like that screen.
+      const { companyLessons: _companyLessons, ...pageRow } = p;
       // revisionCount is the whole history: the screen pages past `revisions` with it (BOS-496).
-      return { ...p, updatedBy: by?.name ?? null, createdBy, editors: Number(authors?.count ?? 0), revisions, revisionCount: Number(total?.count ?? 0), tickets: forTickets, ...provenance };
+      return { ...pageRow, updatedBy: by?.name ?? null, createdBy, editors: Number(authors?.count ?? 0), revisions, revisionCount: Number(total?.count ?? 0), tickets: forTickets, ...provenance };
     },
 
     /**

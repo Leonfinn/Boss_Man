@@ -357,7 +357,7 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
 
   if (page.error) return page.error.status === 404 ? <NotFound companyId={companyId} slug={slug} /> : away(page.error) ? null : <LoadError what="the page" message={page.error.message} onRetry={page.reload} />;
   if (!p) return <Loader label="Loading the page" />;
-  if (p.companyLessons) return <CompanyLessons companyId={companyId} />;
+  if (p.slug === "company-lessons" && p.companyLessons) return <CompanyLessons companyId={companyId} />;
   if ("deleted" in p) return <DeletedNotice companyId={companyId} slug={slug} stub={p as never} onRestored={() => (onChanged(), page.reload())} />;
   if (editing) return <Editor draftKey={`wiki/${companyId}/${slug}`} initial={{ title: p.title, body: p.body, folder: p.folder }} folders={folders} onSave={save} onCancel={() => setEditing(false)} saveLabel="Save page" />;
   return (

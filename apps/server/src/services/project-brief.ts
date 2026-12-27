@@ -26,8 +26,6 @@ export {
   lessonsSection,
   lessonsFrom,
   addLesson,
-  addLessonToList,
-  removeLessonFromList,
   removeLessonLine,
   normalizeLesson,
   companyLessonsWriteProblem,
@@ -159,7 +157,7 @@ export async function writeCompanyLesson(db: Db, companyId: string, lesson: stri
 }
 
 /** Removes one company-wide lesson (first match) by the owner's Remove control, returning whether it was there (BOS-3517). */
-export async function removeCompanyLesson(db: Db, companyId: string, lesson: string): Promise<boolean> {
+export async function removeCompanyLesson(db: Db, companyId: string, lesson: string, by: "owner" | "workflow_check" = "owner"): Promise<boolean> {
   let removed = false;
   await serialiseWrite(async () => {
     const row = await companyLessonsRow(db, companyId);
@@ -169,7 +167,7 @@ export async function removeCompanyLesson(db: Db, companyId: string, lesson: str
     await db.update(wikiPages).set({ companyLessons: kept, updatedAt: new Date() }).where(eq(wikiPages.id, row.id));
     removed = true;
   });
-  if (removed) await record(db, { companyId, kind: "lesson_outcome", summary: `Lessons, every project: removed "${lesson}" by the owner.` });
+  if (removed) await record(db, { companyId, kind: "lesson_outcome", summary: `Lessons, every project: removed "${lesson}" ${by === "owner" ? "by the owner." : "by the workflow check's Revert."}` });
   return removed;
 }
 
