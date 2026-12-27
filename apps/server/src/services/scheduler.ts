@@ -5,7 +5,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
 import { isShareHeldReason, SHARE_HELD_LIKE } from "@boss-man/shared";
-import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { CARRY_ON_MINUTES, countsOnMeter, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
@@ -13,7 +13,7 @@ import { agentHold } from "./fence-default.js";
 import { runCapabilities } from "./run-capabilities.js";
 import { runFolder } from "./run-folder.js";
 import type { Db } from "../db/client.js";
-import { linkedSlugs, liveWikiPage } from "./wiki.js";
+import { COMPANY_LESSONS_SLUG, linkedSlugs, liveWikiPage } from "./wiki.js";
 import { checkJobsByCompany, updateWaitCountsRun } from "./runner-busy.js";
 import { pickAccount } from "./claude-accounts.js";
 import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisions, engagements, fundingQuotaHolds, fundingSources, mcpServers, projects, nudges, quotaSamples, runnerEvents, runners, runs, secretGrantAgents, secretGrants, settings, skillProposals, reviewRequests, ticketArtifacts, ticketDependencies, ticketMessages, tickets, wakes, wikiPages, workflowColumns } from "../db/schema.js";
@@ -22,6 +22,7 @@ import { IDLE_FINISHED_TICKET_STOP } from "./runs.js";
 import { STATUS_REASON } from "./progress.js";
 import { shareHoldOf, shareHolds, type ShareCheck } from "./share-holds.js";
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
+import { wakeProfile } from "../mcp-audience.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
 import { releaseAnsweredKey, releaseClearedKey, REPEAT_AFTER_MS } from "./card-keys.js";
@@ -54,14 +55,17 @@ import { fairOrder, HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, 
 import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
 import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
+import { briefSlug, companyLessons, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
+import { loadWakeModelRunState, loadWakeModelSources, readWakeModelSettings, wakeModelApplies, wakeModelChoiceFor, type WakeModelChoice, type WakeModelPass } from "./wake-models.js";
+import { isNoBranchHeadError, START_HEAD_ABSENT, START_HEAD_NONE, START_HEAD_UNKNOWN } from "./run-changes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
+import { recordUndeliveredMessage, undeliveredPromptLines, UNDELIVERED_MESSAGE_KIND } from "./undelivered-messages.js";
 import { FEEDBACK_NOTE_REASON, mergeFeedbackNoteWakeText } from "./feedback-wake.js";
 export { WAKE_CLASS, wakeClass, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 
@@ -294,10 +298,16 @@ export type WakeInput = {
   replyLane?: boolean;
   /** BOS-3703: a "decision" wake for the CEO that can wait in the CEO's batch (a lesson card). Other reasons are placed by wake-classes.ts. Not stored. */
   batch?: boolean;
+  /** BOS-4289: the plain message text stored if the chain guard drops this wake (avoids storing a wrapper note). Not stored on the wake. */
+  undeliveredText?: string | null;
   /** BOS-4261: the CEO fallback wording for a merged feedback-note wake (no Support agent). Not stored. */
   feedbackForCeo?: boolean;
   /** BOS-4261: the company's Support agent is paused, for the CEO fallback wording. Not stored. */
   feedbackPausedSupport?: boolean;
+  /** BOS-4173: for a schedule_check / monitor wake, whether it was "time-only" ("check due") or "event" ("event arrived"). */
+  waitKind?: "time-only" | "event" | null;
+  /** BOS-4173: for a time-only schedule_check wake, the one-line `outside` reason given when booked. */
+  waitOutside?: string | null;
 };
 
 /**
@@ -305,7 +315,7 @@ export type WakeInput = {
  * needs the wake to have happened must check for "dropped" (only agent-started wakes are ever
  * dropped, plus the loop limits for those); "merged" means it joined a wake already waiting.
  */
-export type WakeResult = typeof wakes.$inferSelect & { outcome: WakeOutcome };
+export type WakeResult = typeof wakes.$inferSelect & { outcome: WakeOutcome; undeliveredKept?: boolean };
 const outcomeOf = (row: typeof wakes.$inferSelect, merged = false): WakeResult => ({ ...row, outcome: row.status === "dropped" ? "dropped" : row.status === "steered" ? "steered" : merged ? "merged" : row.status === "deferred" ? "deferred" : "queued" });
 /** What a wake steered into a run says until that run ends and the wake is settled (BOS-4583). */
 const steeredInto = (runId: string) => `delivered into run ${runId}`;
@@ -403,6 +413,8 @@ export function schedulerService(
     /** The owner chat: its runs' folder and prompt. */
     chat?: { cwd(companyId: string, agentId: string): string; prompt(companyId: string, agentId: string): Promise<string>; claim(companyId: string, agentId: string, runId: string): Promise<unknown> };
     chapters?: { forLaunch(agent: typeof agents.$inferSelect, runId: string, wake: string): Promise<ChapterLaunch>; onLaunchFailed(runId: string): Promise<unknown> };
+    /** The head commit of a ticket's branch, read at launch for a stepped-down run so a commit is counted only if it moves (BOS-3726). */
+    branchHead?: (ticketId: string) => Promise<string | null>;
     workspaceRoot?: string;
     /** A task of this feature started, so its status may need to follow. */
     onFeature?: (featureId: string) => Promise<unknown>;
@@ -515,24 +527,23 @@ export function schedulerService(
     return source.provider === "synthetic" || !rows.length ? rows : currentReportSamples(rows);
   }
 
-  /**
-   * BOS-3379: a Google subscription's allowance is per model group (`gemini.*`, `partner.*`), so an agent is held only by
-   * its own model's group: a used-up Claude/GPT group never holds a Gemini agent. With no model (a notice, a card's
-   * closer) only the groups the source's live agents use count. Every other source's samples pass unchanged.
-   */
   /** BOS-3379: can a Google run start on the company's own runner: agy signed in there (its sign-in lives on that runner's volume) and not stopped (BOS-4616). */
   async function companyAgyReady(companyId: string): Promise<boolean> {
     const [r] = await db.select({ state: runners.agySigninState, stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, companyId));
     return r?.state === "signed_in" && !r.stop;
   }
 
+  /**
+   * BOS-3379: a Google subscription's allowance is per model group (`gemini.*`, `partner.*`), so an agent is held by its own
+   * model's group: a used-up Claude/GPT group never holds a Gemini agent. With no model (a notice, a card's closer) the
+   * source's live agents decide. Fail safe (BOS-4098, in `countsOnMeter`): a model with no known group, or whose group the
+   * latest report leaves out, is held by every group's limits. Every other source's samples pass unchanged.
+   */
   async function sourceSamplesFor<T extends { window: string }>(source: { id: string; provider: string | null }, samples: T[], model?: string | null): Promise<T[]> {
     if (source.provider !== "google") return samples;
-    const groups =
-      model !== undefined
-        ? new Set([antigravityModelGroup(model)])
-        : new Set((await db.select({ model: agents.model }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)))).map((a) => antigravityModelGroup(a.model)));
-    return samples.filter((s) => groups.has(s.window.split(".")[0] as "gemini"));
+    const live = model !== undefined ? [{ model }] : await db.select({ model: agents.model }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)));
+    const reported = samples.map((s) => s.window);
+    return samples.filter((s) => live.some((a) => countsOnMeter(s.window, a.model, reported)));
   }
 
   /** Windows that count towards the hold: the owner can switch any adapter-reported name off (BOS-227). A reading taken before its reset is empty, so it never holds (BOS-1409). */
@@ -692,7 +703,14 @@ export function schedulerService(
       : [];
     // Health check: links to pages that don't exist, and pages nothing links to.
     // shortcut: reads every page body per wake; move to a wiki_links table with the backlinks shortcut in wiki.ts.
-    const pages = await db.select({ slug: wikiPages.slug, body: wikiPages.body }).from(wikiPages).where(and(eq(wikiPages.companyId, agent.companyId), liveWikiPage));
+    // Oldest first, so the health check's lists read in creation order: the same pages in the same
+    // order on every wake, whatever order the database returns rows in (BOS-3462). The company-wide
+    // lessons row is not a page, so it is not a page nothing links to.
+    const pages = await db
+      .select({ slug: wikiPages.slug, body: wikiPages.body })
+      .from(wikiPages)
+      .where(and(eq(wikiPages.companyId, agent.companyId), liveWikiPage, sql`${wikiPages.slug} <> ${COMPANY_LESSONS_SLUG}`))
+      .orderBy(asc(wikiPages.createdAt), asc(wikiPages.id));
     const exists = new Set(pages.map((p) => p.slug));
     const linkedTo = new Set<string>();
     const broken: string[] = [];
@@ -924,7 +942,7 @@ export function schedulerService(
     const paused = new Set((await db.select({ id: companies.id }).from(companies).where(eq(companies.paused, true))).map((c) => c.id));
     for (const x of due) {
       if (paused.has(x.companyId)) continue;
-      const claimed = await db.update(tickets).set({ monitorAt: null, monitorRestartAt: null }).where(and(eq(tickets.id, x.id), eq(tickets.monitorAt, x.monitorAt!))).returning({ id: tickets.id });
+      const claimed = await db.update(tickets).set({ monitorAt: null, monitorRestartAt: null, monitorOutside: null }).where(and(eq(tickets.id, x.id), eq(tickets.monitorAt, x.monitorAt!))).returning({ id: tickets.id });
       if (!claimed.length) continue;
       const log = (summary: string) => record(db, { companyId: x.companyId, agentId: x.assigneeAgentId, ticketId: x.id, kind: "monitor", summary, at: now() });
       // DR-080: a watch's daily re-read fires in Watching too.
@@ -952,17 +970,17 @@ export function schedulerService(
       }
       const n = x.monitorAttempts + 1;
       await db.update(tickets).set({ monitorAttempts: n }).where(eq(tickets.id, x.id));
-      const w = await self.notify(x.assigneeAgentId, { ticketId: x.id, reason: "check due", note: `Check due (${n} of ${x.monitorMax}): ${x.monitorNote}. Re-check it now. If you still need to wait, call schedule_check again; otherwise carry on or finish.${x.monitorRestartAt ? ` The runner restarted at ${x.monitorRestartAt.toISOString()}; any background check you started is gone. Check its log and rerun only what you need.` : ""}` });
+      const w = await self.notify(x.assigneeAgentId, { ticketId: x.id, reason: "check due", waitKind: "time-only", waitOutside: x.monitorOutside ?? null, note: `Check due (${n} of ${x.monitorMax}): ${x.monitorNote}. Re-check it now. If you still need to wait, call schedule_check again; otherwise carry on or finish.${x.monitorRestartAt ? ` The runner restarted at ${x.monitorRestartAt.toISOString()}; any background check you started is gone. Check its log and rerun only what you need.` : ""}` });
       if (w.status === "dropped") {
         // Retry next tick.
-        await db.update(tickets).set({ monitorAt: x.monitorAt, monitorAttempts: x.monitorAttempts, monitorRestartAt: x.monitorRestartAt }).where(eq(tickets.id, x.id));
+        await db.update(tickets).set({ monitorAt: x.monitorAt, monitorAttempts: x.monitorAttempts, monitorRestartAt: x.monitorRestartAt, monitorOutside: x.monitorOutside }).where(eq(tickets.id, x.id));
         continue;
       }
       await log(`Check ${n} of ${x.monitorMax} fired: ${x.monitorNote}`);
       // BOS-3049: a watch's daily re-read books the next day itself while the watch is open and the count isn't used up.
       // Only if nothing re-booked meanwhile (monitorAt still null).
       if (x.monitorNote?.startsWith(DAILY_WATCH_NOTE) && x.watchingFor && x.watchOutside && n < x.monitorMax) {
-        await db.update(tickets).set({ monitorAt: new Date(now().getTime() + 24 * 60 * 60 * 1000) }).where(and(eq(tickets.id, x.id), isNull(tickets.monitorAt)));
+        await db.update(tickets).set({ monitorAt: new Date(now().getTime() + 24 * 60 * 60 * 1000), monitorOutside: x.watchOutside }).where(and(eq(tickets.id, x.id), isNull(tickets.monitorAt)));
       }
     }
   }
@@ -982,13 +1000,14 @@ export function schedulerService(
   async function prompt(w: typeof wakes.$inferSelect, agent: typeof agents.$inferSelect, companyName: string, briefAt: Date, notStarted?: string | null) {
     const me = agentIdentity(agent, companyName);
     // BOS-3713: the wake text is built per role: a review wake tells the reviewer to give a verdict, not to commit or open tickets.
-    const reviewing = w.reason === REVIEW_REASON;
+    // BOS-3722: which role lines this wake carries (commit, record state, who it reports back as) come from the same table as the tools (mcp-audience.ts).
+    const profile = wakeProfile(w.reason === REVIEW_REASON);
     // The CEO's notes and waiting note requests (BOS-85) go in this wake prompt, which every run gets,
     // rather than the chapter's frozen directive, so a note saved mid-chapter shows on the next run.
     const notes = agent.role === "ceo" ? await ceoNotesLines(db, agent.companyId, agent.id) : [];
     // The built-in rules sit in the trusted prompt, ahead of the brief whose standing rules add to them (BOS-754).
     // The starter rules (BOS-3259) are built in the same way: every company's generic ones, and the code rules when its purpose turns them on.
-    const lines = [`You are ${me.who}, working through Boss Man.`, ...me.instructions, ...notes, "", ...builtInRulesFor(togglesOf((await readPurpose(db, agent.companyId))?.toggles)), "", await buildBrief(db, { companyId: agent.companyId, agentId: agent.id, role: agent.role, since: agent.briefSeenAt, now: briefAt })];
+    const lines = [`You are ${me.who}, working through Boss Man.`, ...me.instructions, ...notes, "", ...builtInRulesFor(togglesOf((await readPurpose(db, agent.companyId))?.toggles), profile.reportsBackAs === "reviewer"), "", await buildBrief(db, { companyId: agent.companyId, agentId: agent.id, role: agent.role, since: agent.briefSeenAt, now: briefAt })];
     const toolServers = await toolServersFor(agent);
     if (toolServers.length)
       lines.push(
@@ -1021,7 +1040,7 @@ export function schedulerService(
         if (note) lines.push("", (await openReviewProposal(db, t.t.companyId, t.t.id)) ? untrusted("state note on a skill review ticket", note) : note);
         // BOS-4051: the runner's last report of this ticket's kept scratch, so a run on an over-ceiling folder is told plainly.
         // A reply run works in its agent's folder, not this ticket's.
-        if (!reviewing && !isReplyLane(w.reason)) {
+        if (profile.reportsBackAs !== "reviewer" && !isReplyLane(w.reason)) {
           const scratchLine = scratchOverCeilingLine((await reportedScratch(db, now(), t.t.companyId)).get(t.t.id), "for this ticket");
           if (scratchLine) lines.push("", scratchLine);
         }
@@ -1035,15 +1054,19 @@ export function schedulerService(
         const brief = await findBrief(db, t.t.companyId, t.t.projectId);
         if (brief)
           lines.push("", `The project has a brief in the wiki, a map of its code: wiki read slug="${brief.slug}" section="Code map" (sections: ${brief.headings.join(", ")}).${brief.commit ? ` It describes commit ${brief.commit} on ${brief.branch}.` : ""} It is a map, not the source of truth: check the code before you change it, and if the brief is wrong, say so in your ticket.`);
+        // BOS-3462: the company's owner-approved company-wide lessons, shown beside the project's own, on a
+        // project with no brief page too, so a new project doesn't start with none.
+        const shared = await companyLessons(db, t.t.companyId);
+        if (shared.length) lines.push("", `Company-wide lessons (owner-approved, they apply to every project in this company):\n${shared.map((l) => `- ${l}`).join("\n")}`);
         lines.push("", planningGuidance(t.t.risk));
         lines.push(
           "",
           "Keep working notes in the ticket's state note or the wiki, never as loose files in the repo.",
-          "Keep proofs and check logs (a recording, a screenshot, a long test output, a check log) in $BOSSMAN_SCRATCH, this ticket's folder on the runner's kept disk: it survives runner restarts, where /tmp is wiped. scripts/check-quick.sh and scripts/check-all.sh write their logs there by themselves when it is set. If it isn't set on this run, /tmp is all you have; say where you put the proof in your state note. Never commit proofs or logs to the repo.",
+          `Keep proofs and check logs (a recording, a screenshot, a long test output, a check log) in $BOSSMAN_SCRATCH, this ticket's folder on the runner's kept disk: it survives runner restarts, where /tmp is wiped.${profile.runsChecks ? " scripts/check-quick.sh and scripts/check-all.sh write their logs there by themselves when it is set." : ""} If it isn't set on this run, /tmp is all you have; say where you put the proof in your state note. Never commit proofs or logs to the repo.`,
         );
         // BOS-3713: a reviewer doesn't commit to the ticket's branch: its folder is a copy, and its work is the verdict.
         if (t.repoUrl) {
-          if (!reviewing) lines.push("", "Commit your work on the ticket's branch but never git push: Boss Man merges or pushes it once it passes review.");
+          if (profile.commitsWork) lines.push("", "Commit your work on the ticket's branch but never git push: Boss Man merges or pushes it once it passes review.");
         } else lines.push("", NO_REPO_RESULT_LINE);
         if ((agent.role === "ceo" || agent.role === "manager") && t.t.assigneeAgentId === agent.id) {
           const team = await db
@@ -1057,9 +1080,9 @@ export function schedulerService(
         }
         // BOS-3713: how to wait is HOW_TO_WAIT, once: it is one of the starter rules every prompt carries (builtInRulesFor), not repeated here.
         lines.push("", PLAIN_SUMMARY_RULE);
-        if (!reviewing) lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
+        if (profile.recordsState) lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
         // BOS-4425: plan mode is the assignee's work, not an approver's (or a reviewer's, or a short reply run's).
-        if (t.t.planFirst && !t.t.planApprovedAt && t.t.assigneeAgentId === agent.id && !reviewing && !isReplyLane(w.reason) && w.reason !== WATCH_REASON) lines.push("", planFirstText(agent.agentKind));
+        if (t.t.planFirst && !t.t.planApprovedAt && t.t.assigneeAgentId === agent.id && profile.reportsBackAs !== "reviewer" && !isReplyLane(w.reason) && w.reason !== WATCH_REASON) lines.push("", planFirstText(agent.agentKind));
         else if (t.t.plan && t.t.planApprovedAt) lines.push("", "The approved plan for this ticket:", cut(t.t.plan, 8000, () => "read the full ticket with tickets read"));
         // BOS-3000: the first run since the owner approved the plan says so, so a "Starts when ... has a free slot" note isn't read as "wait".
         if (t.t.planFirst && t.t.planApprovedAt && (t.t.systemState === "ready" || t.t.systemState === "in_progress")) {
@@ -1072,7 +1095,7 @@ export function schedulerService(
       }
     }
     // BOS-4051: a run with no ticket keeps its scratch in its agent's own folder, which the runner measures too.
-    if (!w.ticketId && !reviewing && !isReplyLane(w.reason)) {
+    if (!w.ticketId && profile.reportsBackAs !== "reviewer" && !isReplyLane(w.reason)) {
       const scratchLine = scratchOverCeilingLine((await reportedScratch(db, now(), agent.companyId)).get(agent.id), "for your runs with no ticket");
       if (scratchLine) lines.push("", scratchLine);
     }
@@ -1106,10 +1129,13 @@ export function schedulerService(
     const settledView = await settledCardView(db, w);
     if (settledView.lines.length) lines.push("", ...settledView.lines);
     if (settledView.note) lines.push("", settledView.note);
+    // BOS-4289: nudges refused by the hourly cap or wakes dropped by the chain guard ride on the recipient's next run.
+    const undelivered = await undeliveredPromptLines(db, { companyId: agent.companyId, agentId: agent.id, since: agent.briefSeenAt, now: briefAt });
+    if (undelivered.length) lines.push("", ...undelivered);
     lines.push(
       "",
       "Look things up before saying you can't: tickets finds and reads any ticket in your company (what it produced, and files from its branch), and wiki reads the company's pages. If you can resolve something with your tools, do it rather than leaving a follow-up note.",
-      reviewing ? REVIEWER_REPORT_BACK : WORKER_REPORT_BACK,
+      profile.reportsBackAs === "reviewer" ? REVIEWER_REPORT_BACK : WORKER_REPORT_BACK,
       "Changes to the runner image (new tools in apps/runner/Dockerfile) go live when the owner clicks Settings → Server and runner → Updates → Build and update runners; ask them for that, not for commands on the host.",
       "Ending your turn does not move the ticket.",
       "Before you tell the owner they must do something, check the live state (their recent answers, what's deployed, and whether the linked tickets are done), not just your own earlier note. Don't repeat an old \"waiting on you\" note as fact. When it's done, withdraw the card with withdraw_decision and update the ticket's state note in the same run.",
@@ -1142,13 +1168,18 @@ export function schedulerService(
    * keeps its own reason and gets its ticket from the tree instead. A nudge is left to
    * `ticketNamedIn`, whose fallback link already covers it.
    */
-  async function wakeTicket(w: typeof wakes.$inferSelect): Promise<string | null> {
-    if (w.ticketId) return null;
+  function wakeTicketIds(w: Pick<typeof wakes.$inferSelect, "ticketId" | "reason" | "note">): string[] {
+    if (w.ticketId) return [];
     // A tree wake starts in the folder of a named ticket, which it must not: it keeps to its reason.
-    if (w.reason === CHAT_REASON || w.reason === TREE_REASON) return null;
+    if (w.reason === CHAT_REASON || w.reason === TREE_REASON) return [];
     const ids = w.reason === REVIEW_REASON ? reviewTicketsOf(w.note) : [...new Set(w.note?.match(NOTE_TICKET_IDS) ?? [])];
-    if (ids.length !== 1) return null;
-    const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, ids[0]!), eq(tickets.companyId, w.companyId)));
+    return ids.length === 1 ? [ids[0]!] : [];
+  }
+
+  async function wakeTicket(w: typeof wakes.$inferSelect): Promise<string | null> {
+    const [id] = wakeTicketIds(w);
+    if (!id) return null;
+    const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, id), eq(tickets.companyId, w.companyId)));
     return t?.id ?? null;
   }
 
@@ -1460,7 +1491,7 @@ export function schedulerService(
   }
 
   /** The launch of one wake, or why it doesn't start (BOS-256); see launch(). */
-  async function launch(w: typeof wakes.$inferSelect, onSource?: string, pre?: { agent: boolean; company: boolean; runnerId: string | null }): Promise<{ ok: true } | { ok: false; reason: string; early?: true } | { ok: false; claimed: true }> {
+  async function launch(w: typeof wakes.$inferSelect, onSource?: string, pre?: { agent: boolean; company: boolean; runnerId: string | null }, step?: WakeModelChoice | null): Promise<{ ok: true } | { ok: false; reason: string; early?: true } | { ok: false; claimed: true }> {
     // BOS-3815: a pass judges the two early outs from the rows it read once for all its wakes, so a burst of wakes waiting
     // for an offline runner costs no reads here. A wake that gets past them reads its rows fresh below, as a start always has.
     // `early` tells the pass nothing was written.
@@ -1473,6 +1504,11 @@ export function schedulerService(
     const [runner] = await db.select().from(runners).where(eq(runners.companyId, w.companyId));
     if (!agent || !company) return { ok: false, reason: "agent or company gone" };
     if (!runner || !deps.runners.isConnected(runner.id)) return { ok: false, reason: RUNNER_OFFLINE };
+
+    // BOS-3726: the wake model was chosen and its paying account checked in tick(), before the usage holds; `step` is
+    // null when none applies or the step's account was held (the agent's own model and account are used then).
+    const runModel = step?.model ?? agent.model;
+    const runSource = onSource ?? (step ? step.fundingSourceId : (agent.fundingSourceId ?? null));
 
     const runId = randomUUID();
     // Claim the wake before any side effect, so it can never start two runs.
@@ -1508,9 +1544,43 @@ export function schedulerService(
     // A watch wake carries its ticket for the queue and the caps, but its run only reports on it: no worktree, no start, no ticket brief.
     // A reply run reads its ticket but does no work on it: no worktree, and no start (BOS-434).
     const workTicketId = w.reason === WATCH_REASON || reply ? null : w.ticketId;
+    // BOS-3726: remember the branch head when a stepped-down run starts, so a commit is counted only if it moved during
+    // the run (earlier commits on the branch are not this run's work). No repo, or a run that never works on the ticket
+    // (chat, reply lane, watch), means no commit is possible.
+    let startHead: string | null = null;
+    if (step && runTicketId) {
+      if (!ticket?.repoUrl || chat || reply || w.reason === WATCH_REASON) startHead = START_HEAD_NONE;
+      else if (!deps.branchHead) startHead = START_HEAD_UNKNOWN;
+      else {
+        // The real runner answers a ticket with no branch yet with an error, which means absent (not unreadable). A slow
+        // runner is waited on briefly, then left unknown so other starts in the pass aren't held up.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const read = deps.branchHead(runTicketId).then(
+            (h) => h ?? START_HEAD_ABSENT,
+            (err) => {
+              throw err;
+            },
+          );
+          startHead = await Promise.race([
+            read,
+            new Promise<string>((resolve) => {
+              timer = setTimeout(() => resolve(START_HEAD_UNKNOWN), 2500);
+              timer.unref?.();
+            }),
+          ]);
+        } catch (err) {
+          startHead = isNoBranchHeadError(err) ? START_HEAD_ABSENT : START_HEAD_UNKNOWN;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+    }
     const wakePrompt = chat ? await chat.prompt(w.companyId, w.agentId) : await prompt(workTicketId === w.ticketId || reply ? w : { ...w, ticketId: null }, agent, company.name, briefAt, notStarted);
     // A CEO's run belongs to its current chapter (CEO continuity); a reply run is outside it, as the long run holds the chapter.
     const chapter = !chat && !reply && agent.role === "ceo" && deps.chapters ? await deps.chapters.forLaunch(agent, runId, wakePrompt) : null;
+    // A step-down never resumes a chapter session on another model; if one is still returned, start fresh with the opening.
+    const chapterPrompt = !chapter ? wakePrompt : step && chapter.resumeSessionId ? (chapter.freshPrompt ?? chapter.prompt) : chapter.prompt;
     // Why the run started is kept on it, so a run with no ticket still says what it was for
     // (BOS-118). Only a nudge names a ticket the run is not formally on: a review wake that
     // lists several starts on none (BOS-268), and picking one of them would point the card at
@@ -1520,14 +1590,16 @@ export function schedulerService(
     // What the run may have, decided here once. It is written on the run (toolServersGiven) as well as used below for what is sent, so the server
     // answers the runner's secrets fetch from this record and never works it out again from the agent's role, duty or the run's purpose (BOS-4547).
     const caps = runCapabilities(agent, !!chat);
-    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: onSource ?? agent.fundingSourceId ?? null, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: agent.model, startedAt: now() });
+    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: runSource, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: runModel, steppedDown: !!step, stepModel: step ? step.model : null, startHead, startedAt: now() });
     if (chat) await chat.claim(w.companyId, w.agentId, runId);
     // BOS-1082: a run with no ticket checkout (no ticket, a watch or a reply) is told so, so it doesn't take its folder for a lost checkout.
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
     const mcpToken = await issueRunToken(db, { companyId: w.companyId, agentId: w.agentId, runId });
     if (w.deployId) await deps.deploys?.bindRun(w.deployId, runId);
-    // Claude can reopen the interrupted ACP session (spike S4); other agents start fresh.
-    const [previous] = w.resumeRunId && agent.agentKind === "claude" ? await db.select({ acpSessionId: runs.acpSessionId }).from(runs).where(eq(runs.id, w.resumeRunId)) : [];
+    // Claude can reopen the interrupted ACP session (spike S4); other agents start fresh. A stepped-down run never
+    // reopens a session (nor does a resume of a stepped-down one): the prompt cache and context belong to the session's
+    // own model. An agent with no model set keeps reopening: its run row holds what the runner reported ("default").
+    const [previous] = w.resumeRunId && agent.agentKind === "claude" ? await db.select({ acpSessionId: runs.acpSessionId, steppedDown: runs.steppedDown }).from(runs).where(eq(runs.id, w.resumeRunId)) : [];
     // The agent's skills (R71) and tool servers go with every run, whatever woke it. The owner chat is the one exception: the board-only chats
     // (CEO, Scrum Master, PA) have no built-in tools to use them. An ordinary agent's chat has the same set as its ticket runs (BOS-1300).
     const withTools = caps.skillsAndToolServers;
@@ -1572,9 +1644,9 @@ export function schedulerService(
       agentKind: agent.agentKind,
       // The name now, not the one the agent was hired under: a rename shows in their commits (BOS-265).
       agentName: agent.name,
-      model: agent.model,
+      model: runModel,
       ...(agent.thinking ? { thinking: agent.thinking } : {}),
-      fundingSourceId: onSource ?? agent.fundingSourceId,
+      fundingSourceId: runSource,
       cwd: chat ? chat.cwd(w.companyId, w.agentId) : runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply }),
       // A PA never gets Claude's own shell, file or web tools, however it was woken (R87).
       ...(caps.boardToolsOnly ? { boardToolsOnly: true } : {}),
@@ -1587,12 +1659,12 @@ export function schedulerService(
       // BOS-4472: a run with no checkout (a no-repo ticket, a run with no ticket) still gets a kept BOSSMAN_SCRATCH:
       // the ticket's own folder, or its agent's when there is no ticket. A run with a checkout takes its ticket's from the workspace.
       ...(!copy && !(ticket?.repoUrl && workTicketId) ? { scratchId: workTicketId ?? agent.id } : {}),
-      prompt: (chapter?.prompt ?? wakePrompt) + (noCheckout ? (workTicketId && ticket && !ticket.repoUrl ? noRepoFolderNote : noCheckoutNote)(runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply })) : "") + withheldNote,
+      prompt: chapterPrompt + (noCheckout ? (workTicketId && ticket && !ticket.repoUrl ? noRepoFolderNote : noCheckoutNote)(runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply })) : "") + withheldNote,
       mcpToken,
       // Every run gets the Boss Man tools; a runner that can't reach them stops the run loudly
       // rather than let it work blind (BOS-552). An older runner ignores it and behaves as before.
       mcpRequired: true,
-      ...(chapter?.resumeSessionId ? { resumeSessionId: chapter.resumeSessionId } : !chapter && previous?.acpSessionId ? { resumeSessionId: previous.acpSessionId } : {}),
+      ...(chapter?.resumeSessionId && !step ? { resumeSessionId: chapter.resumeSessionId } : !chapter && !step && !previous?.steppedDown && previous?.acpSessionId ? { resumeSessionId: previous.acpSessionId } : {}),
       ...(chapter?.freshPrompt ? { freshPrompt: chapter.freshPrompt } : {}),
       ...(skillSet.length ? { skills: skillSet } : {}),
       ...(toolServers.length ? { mcpServers: toolServers } : {}),
@@ -1959,7 +2031,7 @@ export function schedulerService(
       const held = hold && hold.until > due ? hold : null;
       const [row] = await db
         .insert(wakes)
-        .values({ ...base, reason: CEO_BATCH_REASON, ticketId: null, note: renderBatch([item], minutes), batchItems: [item], status: "deferred", statusReason: held?.why ?? CEO_BATCH_WAIT_WHY, notBefore: held?.until ?? due })
+        .values({ ...base, reason: CEO_BATCH_REASON, ticketId: null, waitKind: null, waitOutside: null, note: renderBatch([item], minutes), batchItems: [item], status: "deferred", statusReason: held?.why ?? CEO_BATCH_WAIT_WHY, notBefore: held?.until ?? due })
         .returning();
       return outcomeOf(row!);
     },
@@ -1999,6 +2071,8 @@ export function schedulerService(
         causedByAgentId,
         deployId: input.deployId ?? null,
         resumeRunId: input.resumeRunId ?? null,
+        waitKind: input.waitKind ?? null,
+        waitOutside: input.waitOutside ?? null,
       };
 
       // Someone waiting on this wake is never dropped for looking like a loop (DR-002): the loop
@@ -2016,9 +2090,50 @@ export function schedulerService(
             rewake: { agentId: agent.id, ticketId: base.ticketId, reason: input.reason },
           });
         if (!keep) {
-          const [row] = await db.insert(wakes).values({ ...base, status: "dropped", statusReason: `chain of ${depth} wake-ups exceeds ${limits.maxDepth}` }).returning();
+          const statusReason = `chain of ${depth} wake-ups exceeds ${limits.maxDepth}`;
+          const [row] = await db.insert(wakes).values({ ...base, status: "dropped", statusReason }).returning();
+          // BOS-4289: keep the dropped wake's text for the recipient's next run and brief, without queuing a new wake (no loop).
+          const [sender] = causedByAgentId
+            ? await db.select({ name: agents.name, companyId: agents.companyId }).from(agents).where(eq(agents.id, causedByAgentId))
+            : [];
+          // Never store or show another company's agent as a colleague: label the sender by company name only.
+          const crossCompany = !!sender && sender.companyId !== agent.companyId;
+          let fromCompanyName: string | null = null;
+          if (crossCompany && sender) {
+            const [senderCompany] = await db.select({ name: companies.name }).from(companies).where(eq(companies.id, sender.companyId));
+            fromCompanyName = senderCompany?.name ?? "another company";
+          }
+          const kept = await recordUndeliveredMessage(db, {
+            companyId: agent.companyId,
+            toAgentId: agent.id,
+            toName: agent.name,
+            fromAgentId: crossCompany ? null : causedByAgentId,
+            fromName: crossCompany ? null : (sender?.name ?? null),
+            fromCompanyName,
+            ticketId: base.ticketId,
+            dropKind: "chain_guard",
+            dropReason: statusReason,
+            reason: input.reason,
+            text: input.undeliveredText ?? input.note ?? "",
+            wakeId: row?.id,
+            at: now(),
+          });
+          // Tell a non-nudge sender at once if their run is still live (nudge() returns the error directly).
+          // Steers into the live run only — never queues a new wake, so it cannot defeat the chain guard.
+          if (causedByAgentId && causedByAgentId !== agent.id && input.reason !== "nudge" && input.reason !== NUDGE_DROPPED_REASON && input.causedByRunId) {
+            const senderCompanyId = crossCompany && sender ? sender.companyId : agent.companyId;
+            const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, senderCompanyId));
+            if (runner) {
+              const convo = input.ticketId ? "for this ticket" : "for this conversation";
+              const keptNote = kept
+                ? ` Your message was left for ${agent.name} to read on their next run.`
+                : ` The list of earlier undelivered messages from you to ${agent.name} ${convo} is full, so this message was not kept.`;
+              const steerText = `Message from Boss Man (wake dropped): Your "${input.reason}" wake for ${agent.name} did not arrive (${statusReason}).${keptNote}`;
+              deps.runners.send(runner.id, { type: "run.message", runId: input.causedByRunId, text: steerText, interrupt: false });
+            }
+          }
           await loopAlert();
-          return outcomeOf(row!);
+          return { ...outcomeOf(row!), undeliveredKept: kept };
         }
         await loopAlert();
       }
@@ -2214,7 +2329,14 @@ export function schedulerService(
               : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n");
       const [row] = await db
         .update(wakes)
-        .set({ ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}), note: mergedNote, priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : forcedDefer && waiting.status !== "deferred" ? { status: "deferred" as const, statusReason: forcedDefer.why } : {}) })
+        .set({
+          ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}),
+          note: mergedNote,
+          priority: Math.max(waiting.priority, priority),
+          notBefore,
+          ...(release ? { status: "queued" as const, statusReason: null } : forcedDefer && waiting.status !== "deferred" ? { status: "deferred" as const, statusReason: forcedDefer.why } : {}),
+          ...(replaces && input.waitKind !== undefined ? { waitKind: input.waitKind ?? null, waitOutside: input.waitOutside ?? null } : {}),
+        })
         .where(eq(wakes.id, waiting.id))
         .returning();
       if (release && deps.tickOnWake !== false) void this.tick().catch((err) => deps.log?.(`scheduler pass after a wake failed: ${(err as Error).message}`));
@@ -2281,7 +2403,7 @@ export function schedulerService(
       const [did] = await db
         .select({ id: activity.id })
         .from(activity)
-        .where(and(eq(activity.ticketId, t.id), eq(activity.agentId, run.agentId), gt(activity.at, since), sql`${activity.kind} not in ('run_started', 'run_ended', 'monitor')`))
+        .where(and(eq(activity.ticketId, t.id), eq(activity.agentId, run.agentId), gt(activity.at, since), sql`${activity.kind} not in ('run_started', 'run_ended', 'monitor', ${UNDELIVERED_MESSAGE_KIND})`))
         .limit(1);
       const progressed = !!made || !!did || (!!t.stateNoteAt && t.stateNoteAt > since);
       // BOS-3634: a run that was cut off (cancelled: the Stop button, a wrap-up deadline, a runner stop) did not choose to
@@ -2305,7 +2427,7 @@ export function schedulerService(
         return;
       }
       const at = new Date(now().getTime() + CARRY_ON_MS);
-      await db.update(tickets).set({ monitorAt: at, monitorNote: CARRY_ON_NOTE, ...(progressed ? { monitorAttempts: 0 } : {}) }).where(and(eq(tickets.id, t.id), isNull(tickets.monitorAt)));
+      await db.update(tickets).set({ monitorAt: at, monitorNote: CARRY_ON_NOTE, monitorOutside: null, ...(progressed ? { monitorAttempts: 0 } : {}) }).where(and(eq(tickets.id, t.id), isNull(tickets.monitorAt)));
       await record(db, { companyId: t.companyId, agentId: run.agentId, ticketId: t.id, kind: "monitor", summary: `${name} ${cutOff ? "was stopped before finishing" : "stopped"} with this still in progress and no check set, so Boss Man will wake ${name} at ${at.toISOString().slice(11, 16)} UTC to carry on.`, at: now() });
     },
 
@@ -2331,6 +2453,11 @@ export function schedulerService(
         const refusal = await reviewTicketWriteRefusal(db, tk.companyId, ticketId, from.id);
         if (refusal) return { ok: false, error: `${refusal} Don't nudge the reviewer about the verdict.` };
       }
+      // Check the 10-minute per-pair cooldown before the company hourly cap so a sender who already
+      // hit the pair limit gets the pair-limit error directly and never writes cap-refused records.
+      const since = new Date(now().getTime() - 10 * 60_000);
+      const [sent] = await db.select({ n: sql<number>`count(*)::int` }).from(nudges).where(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id), eq(nudges.dropped, false), gt(nudges.createdAt, since)));
+      if ((sent?.n ?? 0) >= limits.nudgesPerPairPer10Min) return { ok: false, error: `You've nudged ${to.name} ${limits.nudgesPerPairPer10Min} times in 10 minutes. Wait for them, or put it on the ticket.` };
       // A company-wide hourly cap (BOS-73), counted from the table so it holds across restarts. The Scrum
       // Master's nudges come only from the watchdog, which has its own hourly cap, so they neither count nor are refused:
       // a chatty team can't silence the watchdog.
@@ -2342,11 +2469,30 @@ export function schedulerService(
           .select({ n: sql<number>`count(*)::int` })
           .from(nudges)
           .where(and(eq(nudges.companyId, from.companyId), eq(nudges.dropped, false), gt(nudges.createdAt, sinceHours(now())), sm.length ? notInArray(nudges.fromAgentId, sm) : undefined));
-        if ((hour?.n ?? 0) >= cap) return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so this one wasn't sent. ${ticketId ? "Write it on the ticket with ticket_reply" : "Write it on a ticket with ticket_reply (create one if needed)"}; ${to.name} reads it there.` };
+        if ((hour?.n ?? 0) >= cap) {
+          // BOS-4289: leave the nudge text for the recipient's next run and brief (grouped per sender/recipient/ticket);
+          // no wake is queued so nothing can loop.
+          const kept = await recordUndeliveredMessage(db, {
+            companyId: from.companyId,
+            toAgentId: to.id,
+            toName: to.name,
+            fromAgentId: from.id,
+            fromName: from.name,
+            ticketId,
+            dropKind: "nudge_cap",
+            dropReason: `hourly nudge cap (${cap}/h)`,
+            reason: "nudge",
+            text: input.why,
+            at: now(),
+          });
+          const onTicket = ticketId ? "You can also write it on the ticket with ticket_reply." : "You can also write it on a ticket with ticket_reply (create one if needed).";
+          const convo = ticketId ? "for this ticket" : "for this conversation";
+          if (!kept) {
+            return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so ${to.name} was not woken now. The list of earlier undelivered messages from you to ${to.name} ${convo} is full, so this message was not kept. ${onTicket}` };
+          }
+          return { ok: false, error: `Your company has sent its limit of ${cap} nudges in the last hour, so ${to.name} was not woken now. Your message was still left for ${to.name} to read on their next run. ${onTicket}` };
+        }
       }
-      const since = new Date(now().getTime() - 10 * 60_000);
-      const [sent] = await db.select({ n: sql<number>`count(*)::int` }).from(nudges).where(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id), eq(nudges.dropped, false), gt(nudges.createdAt, since)));
-      if ((sent?.n ?? 0) >= limits.nudgesPerPairPer10Min) return { ok: false, error: `You've nudged ${to.name} ${limits.nudgesPerPairPer10Min} times in 10 minutes. Wait for them, or put it on the ticket.` };
       const about = ticketId ? eq(nudges.ticketId, ticketId) : isNull(nudges.ticketId);
       const [back] = await db
         .select({ id: nudges.id, why: nudges.why })
@@ -2361,10 +2507,11 @@ export function schedulerService(
         .where(and(eq(nudges.dropped, false), gt(nudges.createdAt, since), about, or(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id)), and(eq(nudges.fromAgentId, to.id), eq(nudges.toAgentId, from.id)))));
       const row = { companyId: from.companyId, fromAgentId: from.id, toAgentId: to.id, ticketId, why: input.why };
       if (back && (exchanged?.n ?? 0) >= LOOP_EXCHANGES) {
+        // Only a ping-pong drop (no wakeId) counts as already told; a chain-guard drop has a wakeId and must not mask this alert.
         const [told] = await db
           .select({ id: nudges.id })
           .from(nudges)
-          .where(and(eq(nudges.dropped, true), gt(nudges.createdAt, since), or(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id)), and(eq(nudges.fromAgentId, to.id), eq(nudges.toAgentId, from.id)))))
+          .where(and(eq(nudges.dropped, true), isNull(nudges.wakeId), gt(nudges.createdAt, since), or(and(eq(nudges.fromAgentId, from.id), eq(nudges.toAgentId, to.id)), and(eq(nudges.fromAgentId, to.id), eq(nudges.toAgentId, from.id)))))
           .limit(1);
         await db.insert(nudges).values({ ...row, dropped: true });
         if (!told) {
@@ -2387,10 +2534,21 @@ export function schedulerService(
       const [sentNudge] = await db.insert(nudges).values(row).returning({ id: nudges.id });
       // On the ticket's timeline (or the company's log without one). The watchdog logs its own nudges.
       if (from.duty !== SCRUM_MASTER_DUTY) await record(db, { companyId: from.companyId, agentId: from.id, ticketId, kind: "nudge", summary: `${from.name} nudged ${to.name}: ${input.why.trim()}`, at: now() });
-      const w = await this.notify(to.id, { ticketId, reason: "nudge", causedByRunId: input.runId, note: `${from.name}, a colleague, nudged you.\n${untrusted(`agent ${from.name}`, `${from.name} says: ${input.why}`)}` });
+      const w = await this.notify(to.id, { ticketId, reason: "nudge", causedByRunId: input.runId, note: `${from.name}, a colleague, nudged you.\n${untrusted(`agent ${from.name}`, `${from.name} says: ${input.why}`)}`, undeliveredText: input.why });
       // The run this starts can say who nudged and why in plain words (BOS-118).
-      if (sentNudge) await db.update(nudges).set({ wakeId: w.id }).where(eq(nudges.id, sentNudge.id));
-      return w.status === "dropped" ? { ok: false, error: w.statusReason ?? "The nudge was dropped." } : { ok: true, delivered: w.status === "steered" ? "straight into their running work" : "they will be woken with it", wakeId: w.id };
+      if (sentNudge) await db.update(nudges).set({ wakeId: w.id, ...(w.status === "dropped" ? { dropped: true } : {}) }).where(eq(nudges.id, sentNudge.id));
+      if (w.status === "dropped") {
+        const whyDrop = w.statusReason ?? "The nudge was dropped.";
+        const convo = ticketId ? "for this ticket" : "for this conversation";
+        const onTicket = ticketId ? "Write it on the ticket with ticket_reply." : "Write it on a ticket with ticket_reply (create one if needed).";
+        const leftNote = w.statusReason?.startsWith("chain of ")
+          ? w.undeliveredKept === false
+            ? ` The list of earlier undelivered messages from you to ${to.name} ${convo} is full, so this message was not kept. ${onTicket}`
+            : ` Your message was still left for ${to.name} to read on their next run.`
+          : "";
+        return { ok: false, error: `Your nudge to ${to.name} did not arrive (${whyDrop}).${leftNote}` };
+      }
+      return { ok: true, delivered: w.status === "steered" ? "straight into their running work" : "they will be woken with it", wakeId: w.id };
     },
 
     /**
@@ -2658,6 +2816,228 @@ export function schedulerService(
       // not state: this pass's closed-ticket drops (BOS-2172), so a wake dropped beside another isn't looked at again.
       const droppedClosed = new Set<string>();
       const shares = sharesPass(t);
+
+      // BOS-3726: judge wake models once per pass for all its wakes: settings once per company, funding sources once,
+      // and the last-run lookups batched (BOS-3815), so waiting wakes cost a flat number of statements. Nothing beyond
+      // the settings read happens for a kind with no choice, or for a Claude CEO's chapter run (not chat/reply), which
+      // always stays on the CEO's own model so its chapter session is never mixed across models.
+      const wakeSettings = await readWakeModelSettings(db, passCompanyIds);
+      const wakeSources = await loadWakeModelSources(db, wakeSettings);
+      type StepCandidate = { wakeId: string; reason: string; agent: typeof agents.$inferSelect; choice: WakeModelChoice; companyId: string; ticketId: string | null; noteTicketId: string | null };
+      const stepCandidates: StepCandidate[] = [];
+      for (const w of pass) {
+        const a = passAgents.get(w.agentId);
+        if (!a) continue;
+        if (a.role === "ceo" && a.agentKind === "claude" && w.reason !== CHAT_REASON && !isReplyLane(w.reason)) continue;
+        const choice = wakeSettings.get(w.companyId)?.[w.reason];
+        if (!choice || !wakeModelApplies(a.agentKind, choice, wakeSources)) continue;
+        stepCandidates.push({ wakeId: w.id, reason: w.reason, agent: a, choice, companyId: w.companyId, ticketId: w.ticketId, noteTicketId: w.ticketId ? null : (wakeTicketIds(w)[0] ?? null) });
+      }
+      const noteTicketIds = [...new Set(stepCandidates.flatMap((c) => (c.noteTicketId ? [c.noteTicketId] : [])))];
+      if (noteTicketIds.length) {
+        const rows = await db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(inArray(tickets.id, noteTicketIds));
+        const owners = new Map(rows.map((r) => [r.id, r.companyId]));
+        for (const c of stepCandidates) if (!c.ticketId && c.noteTicketId && owners.get(c.noteTicketId) === c.companyId) c.ticketId = c.noteTicketId;
+      }
+      const wakeRunState = await loadWakeModelRunState(
+        db,
+        stepCandidates.flatMap((c) => (c.ticketId ? [{ agentId: c.agent.id, ticketId: c.ticketId }] : [])),
+        stepCandidates.map((c) => ({ agentId: c.agent.id, model: c.choice.model })),
+      );
+      const wakePass: WakeModelPass = { settings: wakeSettings, sources: wakeSources, ...wakeRunState, now: t };
+      const stepByWake = new Map<string, WakeModelChoice>();
+      for (const c of stepCandidates) {
+        const chosen = wakeModelChoiceFor(wakePass, { reason: c.reason, ticketId: c.ticketId }, c.agent);
+        if (chosen) stepByWake.set(c.wakeId, chosen);
+      }
+
+      /**
+       * BOS-3726: judges the used-up, Google sign-in, quota/ranked-account and company-share holds for one model and the
+       * funding source that would pay for it, and takes the used-up probe when one is due. For a step-down, returning
+       * `unavailable` (any hold fails) makes the caller fall back to the agent's own model and account under their own
+       * checks; for the agent's own model it returns `defer` with the reason the wake must wait. The chosen account is
+       * returned as `onSource`, so launch() and shares.started() count the account that really pays.
+       */
+      type FundingOutcome =
+        | { kind: "ok"; onSource: string | undefined }
+        | { kind: "defer"; reason: string; notBefore: Date | null }
+        | { kind: "unavailable" };
+      const chooseFunding = async (
+        w: typeof wakes.$inferSelect,
+        agent: typeof agents.$inferSelect,
+        model: string,
+        option: { kind: "own" } | { kind: "step"; sourceId: string },
+        holdApplies: boolean,
+        urgent: boolean,
+        ownerBypass: boolean,
+        isChat: boolean,
+      ): Promise<FundingOutcome> => {
+        const isStep = option.kind === "step";
+        const fail = (reason: string, notBefore: Date | null): FundingOutcome => (isStep ? { kind: "unavailable" } : { kind: "defer", reason, notBefore });
+        let source: typeof fundingSources.$inferSelect | null = null;
+        let defaultTarget: HoldTarget | null = null;
+        let onSource: string | undefined;
+        let storedSourceServes = true;
+        if (isStep) {
+          const [row] = await db.select().from(fundingSources).where(eq(fundingSources.id, option.sourceId));
+          if (!row || !sourceServesModel(agent.agentKind, row, model)) return { kind: "unavailable" };
+          source = row;
+          onSource = row.id;
+        } else if (agent.fundingSourceId) {
+          const [row] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
+          source = row ?? null;
+          storedSourceServes = !agent.model || !source || sourceServesModel(agent.agentKind, source, agent.model);
+          if (!storedSourceServes) {
+            const serving = await servingSourceFor(agent.agentKind, agent.model!);
+            if (serving) onSource = serving.id;
+            else await flagNoServingSource(w, agent);
+          }
+        } else if (onDefaultLogin(agent)) {
+          const c = passCompanies.get(w.companyId);
+          defaultTarget = c ? defaultLoginFrom(c) : null;
+        }
+
+        // BOS-3701: an account the provider refused for a usage limit holds every wake but a chat with the owner, whatever
+        // its class or priority: a run there fails at once. An account in its list with room runs; otherwise the wake waits
+        // for the reset, or one wake per account takes the 30-minute probe.
+        // BOS-3730: a Claude agent with no account is held by its company's default login the same way; the owner's Run
+        // now (OWNER_OVERRIDE_PRIORITY) and an urgent ticket's own work pass the hold: the owner chose to try the account.
+        const usedUpSkip = new Set<string>();
+        let usedUpProbe: HoldTarget | null = null;
+        let usedUpBypass = false;
+        let usedUpFallback = false;
+        let shareHold: { reason: string; until: Date | null } | null = null;
+        if ((source || defaultTarget) && !isChat && !isInfiniteModel(model)) {
+          const accounts: HoldTarget[] = source ? await accountsFor(db, source) : [defaultTarget!];
+          const views = accounts.map((a) => ({ a, v: usedUpView(a, t, w) }));
+          for (const x of views) if (x.v.state !== "free") usedUpSkip.add(x.a.id);
+          // BOS-4283: probe a higher-priority account whose probe time has passed even when a later fallback is free;
+          // otherwise no run ever retries it and work sticks on the fallback until the fallback runs out too.
+          const firstAvailable = views.find((x) => x.v.state === "free" || x.v.state === "probe");
+          if (accounts.length && usedUpSkip.size === accounts.length && ownerBypass) {
+            // Every account is used up and the owner asked: run on it as if it had room (no probe taken).
+            usedUpSkip.clear();
+            usedUpBypass = true;
+          } else if (firstAvailable?.v.state === "probe") {
+            usedUpProbe = firstAvailable.a;
+          } else if (accounts.length && usedUpSkip.size === accounts.length) {
+            const first = views.reduce((m, x) => (x.v.state === "held" && (!m || x.v.until < m.until) ? { a: x.a, until: x.v.until, resetAt: x.v.resetAt, known: x.v.known } : m), null as { a: HoldTarget; until: Date; resetAt: Date; known: boolean } | null);
+            if (first) return fail(usedUpReason(first.a.name, first.resetAt, first.known), first.until);
+          }
+        }
+
+        if (source) {
+          // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits. BOS-4616: a runner
+          // that isn't starting agy at all says why, and a sign-in wouldn't help, so the reason goes first.
+          if (storedSourceServes && source.provider === "google") {
+            const runner = passRunners.get(w.companyId);
+            if (runner?.agyStop) return fail(runner.agyStop, null);
+            const agyState = runner?.agy ?? null;
+            if (agyState !== "signed_in") {
+              return fail(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
+            }
+          }
+          // Infinite mode doesn't spend the plan's credits (BOS-279), so a run on an infinite model never waits for the
+          // quota. What matters is the model this run will use, not the agent's stored one. BOS-3609: the account switch
+          // only runs when the source can serve the model.
+          if (storedSourceServes && source.kind === "subscription" && !isInfiniteModel(model)) {
+            // An agent on one of the owner's ranked Claude subscriptions goes to the first one with room (BOS-383); a
+            // source on any other plan is checked against its own as before.
+            const pool = source.fallbackRank != null && source.provider === "anthropic" ? await claudeAccounts(source) : [];
+            // An account after the first with no login (its secret was deleted) would silently run on the company's default token, so it counts as unavailable.
+            const usable = pool.filter((a, i) => i === 0 || a.secretId);
+            const accounts = usable.length ? usable : [source];
+            const checked: { source: typeof fundingSources.$inferSelect; rank: number; passes: boolean; hasRoom: boolean; full: Awaited<ReturnType<typeof latestQuotaWindows>>; windows?: string[]; share?: "inside" | "borrow" | "held" }[] = [];
+            for (const a of accounts) {
+              // A used-up account (BOS-3701) can take no run of any kind: it is never picked.
+              if (usedUpSkip.has(a.id)) {
+                checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: false, hasRoom: false, full: [] });
+                continue;
+              }
+              const samples = await sourceSamplesFor(a, await latestQuotaWindows(a), model);
+              const full = holdingWindows(a, samples, t);
+              // Urgent work passes the threshold in every mode; only "urgent" and "all" let it past the limit itself,
+              // so the default "pause" never spends unapproved extra usage.
+              checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: quotaPasses(a, full, samples, urgent), hasRoom: full.length === 0, full, windows: samples.map((s) => s.window) });
+            }
+            // The pick with no shares: it alone decides the whole-plan hold, so shares never change that one.
+            const planPick = pickAccount(checked);
+            // A used-up account's probe (BOS-3701), or the owner's pass of the used-up hold (BOS-3730), is the test of the
+            // account itself: BOS-463's made-up "full" reading from the refusal must not stop it.
+            const fullUntil = (c: (typeof checked)[number]) => c.full.reduce<Date | null>((m, s) => (s.resetsAt && (!m || s.resetsAt > m) ? s.resetsAt : m), null);
+            const soonest = (resets: Array<Date | null>) => resets.reduce<Date | null>((m, r) => (r && (!m || r < m) ? r : m), null);
+            if (holdApplies && !usedUpProbe && !usedUpBypass && !planPick) {
+              // Every account is full: wait for the one that frees up first.
+              const until = soonest(checked.map(fullUntil));
+              const first = checked[0]!;
+              const skipped = pool.filter((a) => !usable.includes(a));
+              // An agent's own account with no order cannot switch to the ranked ones (BOS-449): say so.
+              const [otherRanked] = source.fallbackRank == null && source.provider === "anthropic" ? await db.select({ id: fundingSources.id }).from(fundingSources).where(and(eq(fundingSources.kind, "subscription"), eq(fundingSources.provider, "anthropic"), isNotNull(fundingSources.fallbackRank))).limit(1) : [];
+              const unranked = otherRanked ? ` (${source.name} has no order, so it cannot switch accounts: set its order on the Funding page)` : "";
+              return fail(`subscription ${first.full.map((s) => s.window).join(", ")} window nearly used up${unranked}${skipped.length ? ` (${skipped.map((a) => a.name).join(", ")} skipped: no login)` : ""}`, until);
+            }
+            // DR-099: a company over its share of an account waits there, unless this is work the whole-plan hold lets
+            // through or its ticket is urgent. Another account is tried first, against the company's share of that one.
+            let picked = planPick;
+            if (planPick && holdApplies && !urgent && !usedUpBypass) {
+              const held: Array<Extract<ShareCheck, { share: "held" }>> = [];
+              const waits: Array<Date | null> = [];
+              for (const c of checked) {
+                if (!c.passes) {
+                  // Full or used up: its own reset may end the wait before the shares do.
+                  waits.push(usedUpSkip.has(c.source.id) ? (c.source.usedUpResetKnown ? c.source.usedUpUntil : null) : fullUntil(c));
+                  continue;
+                }
+                const standing = await shares.check(c.source, c.windows ?? [], w.companyId, model);
+                c.share = standing?.share;
+                if (standing?.share !== "held") continue;
+                held.push(standing);
+                waits.push(standing.until);
+                // A step-down attempt that is held falls back to the agent's own model, so it does not leave a share notice.
+                if (!isStep) await shares.note(c.source, w.companyId, standing);
+              }
+              picked = pickAccount(checked);
+              if (!picked) {
+                shareHold = { reason: shareHoldOf(held), until: soonest(waits) };
+                // A used-up account's probe is the test of that account: it goes ahead, and this waits only if another wake has it.
+                if (!usedUpProbe) return fail(shareHold.reason, shareHold.until);
+              }
+            }
+            if (pool.length) {
+              // High-priority work that skips the hold still lands on an account with room, else the agent's own.
+              const chosenId = (picked ?? accounts.find((a) => !usedUpSkip.has(a.id)) ?? source).id;
+              onSource = chosenId;
+              usedUpFallback = !!picked || (!holdApplies && accounts.some((a) => !usedUpSkip.has(a.id)));
+              // Only ordinary work says which account new runs use. An urgent ticket may pass a threshold that holds everyone
+              // else, so it can land on a different account; letting it announce would flip the notice back and forth every
+              // pass (BOS-453). A company sent elsewhere by its share says nothing about the account either, so the notice
+              // goes by the pick with no shares.
+              if (!urgent && planPick && !usedUpProbe) await noteActiveAccount(planPick.id, pool);
+            }
+          }
+        }
+
+        // BOS-3701: the probe of a used-up account with no known reset is taken here, just before the start, so a wake
+        // another hold stops never uses it up. Exactly one wake per account wins it; the rest fall back to any free account
+        // (BOS-4283) or wait for the next probe when every account is unavailable.
+        if (usedUpProbe) {
+          const claimed = await claimProbe(db, usedUpProbe, t);
+          if ("defaultOf" in usedUpProbe) {
+            const c = passCompanies.get(usedUpProbe.defaultOf);
+            if (c) c.usedUpUntil = new Date(t.getTime() + PROBE_MS);
+          }
+          if (claimed) {
+            // A default login's probe runs on the company's token, recorded as no funding source.
+            if (!("defaultOf" in usedUpProbe)) onSource = usedUpProbe.id;
+          } else if (shareHold) {
+            return fail(shareHold.reason, shareHold.until);
+          } else if (!usedUpFallback) {
+            return fail(usedUpReason(usedUpProbe.name, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
+          }
+        }
+        return { kind: "ok", onSource };
+      };
+
       for (const w of fairOrder(pass, (id) => !byCompany.get(id), (x) => x.reason === CHAT_REASON || isReplyLane(x.reason))) {
         const defer = async (reason: string, notBefore: Date | null) => {
           // A quota-held wake is looked at again every pass (BOS-449); only write when something changed.
@@ -2783,8 +3163,11 @@ export function schedulerService(
         const isReply = isReplyLane(w.reason);
         // An Infinite-mode agent (BOS-279) takes a background slot instead of the instance and company ones, and
         // no card slot is kept among the background ones: they are slow and low-priority by design.
-        const waker = isChat || isReply ? undefined : await agentOf(w.agentId);
-        const backgroundWake = !isChat && !isReply && isInfiniteModel(waker?.model);
+        const waker = await agentOf(w.agentId);
+        // BOS-3726: the wake model was chosen for this pass before the slot and account checks, so every check judges
+        // the model and account the run will really use.
+        const stepChoice = waker ? (stepByWake.get(w.id) ?? null) : null;
+        const backgroundWake = !isChat && !isReply && isInfiniteModel(stepChoice?.model ?? waker?.model);
         // Chats with the owner are held only by their agent's one chat slot; work wakes face all three limits.
         const spare = wakeClassOf(w) === "waiting" ? 0 : reserved;
         // The most specific limit that holds the wake is the one named, so server_status tells the
@@ -2901,182 +3284,31 @@ export function schedulerService(
         // and "changes requested" wakes carry priority 3 but are routine work; they were starting on a held
         // account. Only a wake someone is waiting on (chats, reviews, owner answers, alerts) skips it.
         const holdApplies = w.priority < limits.highPriority || (w.priority < OWNER_OVERRIDE_PRIORITY && wakeClassOf(w) !== "waiting") || !!urgentTicket?.urgent;
-        let onSource: string | undefined;
-        // BOS-3701: an account the provider refused for a usage limit holds every wake but a chat with the owner, whatever
-        // its class or priority: a run there fails at once (721 did on 4-5 Dec, most of them reviews and alerts that skip the
-        // quota hold above). An agent with an account in its list that has room runs there; otherwise the wake waits for
-        // the reset, or, with no reset known, one wake per account takes the 30-minute probe.
-        // BOS-3730: a Claude agent with no account is held by its company's default login the same way; the owner's Run
-        // now (OWNER_OVERRIDE_PRIORITY) and an urgent ticket's own work pass the hold: the owner chose to try the account.
-        // Only the assignee's wakes pass for urgent, not its reviewers' or alerts (on 4-5 Dec the failing runs were mostly
-        // those); a refusal there only extends the hold.
-        const usedUpSkip = new Set<string>();
-        let usedUpProbe: HoldTarget | null = null;
-        let usedUpBypass = false;
-        let usedUpFallback = false;
-        let shareHold: { reason: string; until: Date | null } | null = null;
         const ownerBypass = w.priority >= OWNER_OVERRIDE_PRIORITY || (!!urgentTicket?.urgent && urgentTicket.assigneeAgentId === w.agentId);
-        if (agent && (agent.fundingSourceId || onDefaultLogin(agent)) && !isChat && !isInfiniteModel(agent.model)) {
-          let accounts: HoldTarget[] = [];
-          if (agent.fundingSourceId) {
-            const [own] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
-            accounts = own ? await accountsFor(db, own) : [];
-          } else {
-            const c = passCompanies.get(w.companyId);
-            accounts = c ? [defaultLoginFrom(c)] : [];
-          }
-          const views = accounts.map((a) => ({ a, v: usedUpView(a, t, w) }));
-          for (const x of views) if (x.v.state !== "free") usedUpSkip.add(x.a.id);
-          // BOS-4283: probe a higher-priority account whose probe time has passed even when a later fallback is free;
-          // otherwise no run ever retries it and work sticks on the fallback until the fallback runs out too.
-          const firstAvailable = views.find((x) => x.v.state === "free" || x.v.state === "probe");
-          if (accounts.length && usedUpSkip.size === accounts.length && ownerBypass) {
-            // Every account is used up and the owner asked: run on the agent's own as if it had room (no probe taken).
-            usedUpSkip.clear();
-            usedUpBypass = true;
-          } else if (firstAvailable?.v.state === "probe") {
-            usedUpProbe = firstAvailable.a;
-          } else if (accounts.length && usedUpSkip.size === accounts.length) {
-            const first = views.reduce((m, x) => (x.v.state === "held" && (!m || x.v.until < m.until) ? { a: x.a, until: x.v.until, resetAt: x.v.resetAt, known: x.v.known } : m), null as { a: HoldTarget; until: Date; resetAt: Date; known: boolean } | null);
-            if (first) {
-              await defer(usedUpReason(first.a.name, first.resetAt, first.known), first.until);
-              continue;
-            }
-          }
+        let onSource: string | undefined;
+        let chosenStep: WakeModelChoice | null = agent ? stepChoice : null;
+        // BOS-3726/BOS-3815: launch() early-outs an offline runner or a gone agent/company before any DB read; skip the
+        // funding reads then too, so a burst of waiting wakes stays flat even with a wake model saved.
+        const launchPre = { agent: !!agent, company: passCompanies.has(w.companyId), runnerId: passRunners.get(w.companyId)?.id ?? null };
+        const canStart = launchPre.agent && launchPre.company && !!launchPre.runnerId && deps.runners.isConnected(launchPre.runnerId);
+        // BOS-3726: judge the step's model and paying source by the same holds as the agent's own; if its account is
+        // held, fall back to the agent's own model and account under their own checks.
+        if (canStart && agent && stepChoice) {
+          // The owner's bypass (Run now, urgent ticket) applies to the agent's own account, never to the step's account:
+          // a cheaper run must not start on a used-up account while the agent's own has room.
+          const attempt = await chooseFunding(w, agent, stepChoice.model, { kind: "step", sourceId: stepChoice.fundingSourceId }, holdApplies, !!urgentTicket?.urgent, false, isChat);
+          if (attempt.kind === "ok") onSource = attempt.onSource;
+          else chosenStep = null;
         }
-        if (agent?.fundingSourceId) {
-          const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
-          // BOS-3609: a non-Claude model is never booked to a Claude subscription, and never switched onto one. An
-          // agent stored with a setup its own source can't serve (say, kimi on Claude Max, from before the save path
-          // refused it) pays from a source that actually serves the model instead, so the run leaves the Claude card;
-          // the account switch below is skipped. A Claude model on a Claude account is served, so it takes that path.
-          const storedSourceServes = !agent.model || !source || sourceServesModel(agent.agentKind, source, agent.model);
-          if (!storedSourceServes) {
-            const serving = await servingSourceFor(agent.agentKind, agent.model!);
-            // No source serves this model: leave onSource unset so the run is not booked to the wrong source, and
-            // tell the owner plainly (raised once per agent, closes when the agent is fixed).
-            if (serving) onSource = serving.id;
-            else await flagNoServingSource(w, agent);
-          }
-          // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits, every wake alike,
-          // and starts by itself once a reading says signed in. The owner has one card for it (app.ts googleSignin).
-          // The sign-in is in each company's own runner, so it is that runner's state that counts, not another company's.
-          // BOS-4616: a runner that isn't starting agy at all says why, and a sign-in wouldn't help, so the reason goes first.
-          const agyStop = storedSourceServes && source?.provider === "google" ? passRunners.get(w.companyId)?.agyStop : null;
-          if (agyStop) {
-            await defer(agyStop, null);
+        if (canStart && agent && !chosenStep) {
+          const attempt = await chooseFunding(w, agent, agent.model ?? "", { kind: "own" }, holdApplies, !!urgentTicket?.urgent, ownerBypass, isChat);
+          if (attempt.kind === "defer") {
+            await defer(attempt.reason, attempt.notBefore);
             continue;
           }
-          const agyState = storedSourceServes && source?.provider === "google" ? (passRunners.get(w.companyId)?.agy ?? null) : null;
-          if (storedSourceServes && source?.provider === "google" && agyState !== "signed_in") {
-            await defer(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
-            continue;
-          }
-          // Infinite mode doesn't spend the plan's credits (BOS-279), so an agent on an infinite model never waits for the
-          // quota. It's the agent's own model that matters, not its plan: a normal agent sharing the plan is still held.
-          // BOS-3609: the account switch only runs when the agent's own source can serve its model.
-          if (storedSourceServes && source?.kind === "subscription" && !isInfiniteModel(agent?.model)) {
-            // An agent on one of the owner's ranked Claude subscriptions goes to the first one with
-            // room (BOS-383); an agent on any other source is checked against its own as before.
-            const pool = source.fallbackRank != null && source.provider === "anthropic" ? await claudeAccounts(source) : [];
-            // An account after the first with no login (its secret was deleted) would silently run on the company's default token, so it counts as unavailable.
-            const usable = pool.filter((a, i) => i === 0 || a.secretId);
-            const accounts = usable.length ? usable : [source];
-            const checked: { source: typeof source; rank: number; passes: boolean; hasRoom: boolean; full: Awaited<ReturnType<typeof latestQuotaWindows>>; windows?: string[]; share?: "inside" | "borrow" | "held" }[] = [];
-            for (const a of accounts) {
-              // A used-up account (BOS-3701) can take no run of any kind: it is never picked.
-              if (usedUpSkip.has(a.id)) {
-                checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: false, hasRoom: false, full: [] });
-                continue;
-              }
-              const samples = await sourceSamplesFor(a, await latestQuotaWindows(a), agent?.model ?? null);
-              const full = holdingWindows(a, samples, t);
-              // Urgent work passes the threshold in every mode; only "urgent" and "all" let it past
-              // the limit itself, so the default "pause" never spends unapproved extra usage.
-              checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: quotaPasses(a, full, samples, !!urgentTicket?.urgent), hasRoom: full.length === 0, full, windows: samples.map((s) => s.window) });
-            }
-            // The pick with no shares: it alone decides the whole-plan hold, so shares never change that one.
-            const planPick = pickAccount(checked);
-            // A used-up account's probe (BOS-3701), or the owner's pass of the used-up hold (BOS-3730), is the test of the
-            // account itself: BOS-463's made-up "full" reading from the refusal must not stop it. A refused account spends
-            // no extra usage, so an urgent ticket passing here breaks no "pause" setting.
-            const fullUntil = (c: (typeof checked)[number]) => c.full.reduce<Date | null>((m, s) => (s.resetsAt && (!m || s.resetsAt > m) ? s.resetsAt : m), null);
-            const soonest = (resets: Array<Date | null>) => resets.reduce<Date | null>((m, r) => (r && (!m || r < m) ? r : m), null);
-            if (holdApplies && !usedUpProbe && !usedUpBypass && !planPick) {
-              // Every account is full: wait for the one that frees up first.
-              const until = soonest(checked.map(fullUntil));
-              const first = checked[0]!;
-              const skipped = pool.filter((a) => !usable.includes(a));
-              // An agent's own account with no order cannot switch to the ranked ones (BOS-449): say so.
-              const [otherRanked] = source.fallbackRank == null && source.provider === "anthropic" ? await db.select({ id: fundingSources.id }).from(fundingSources).where(and(eq(fundingSources.kind, "subscription"), eq(fundingSources.provider, "anthropic"), isNotNull(fundingSources.fallbackRank))).limit(1) : [];
-              const unranked = otherRanked ? ` (${source.name} has no order, so it cannot switch accounts: set its order on the Funding page)` : "";
-              await defer(`subscription ${first.full.map((s) => s.window).join(", ")} window nearly used up${unranked}${skipped.length ? ` (${skipped.map((a) => a.name).join(", ")} skipped: no login)` : ""}`, until);
-              continue;
-            }
-            // DR-099: a company over its share of an account waits there, unless this is work the whole-plan hold lets
-            // through or its ticket is urgent. Another account is tried first, against the company's share of that one.
-            let picked = planPick;
-            if (planPick && holdApplies && !urgentTicket?.urgent && !usedUpBypass) {
-              const held: Array<Extract<ShareCheck, { share: "held" }>> = [];
-              const waits: Array<Date | null> = [];
-              for (const c of checked) {
-                if (!c.passes) {
-                  // Full or used up: its own reset may end the wait before the shares do.
-                  waits.push(usedUpSkip.has(c.source.id) ? (c.source.usedUpResetKnown ? c.source.usedUpUntil : null) : fullUntil(c));
-                  continue;
-                }
-                const standing = await shares.check(c.source, c.windows ?? [], w.companyId, agent?.model ?? null);
-                c.share = standing?.share;
-                if (standing?.share !== "held") continue;
-                held.push(standing);
-                waits.push(standing.until);
-                await shares.note(c.source, w.companyId, standing);
-              }
-              picked = pickAccount(checked);
-              if (!picked) {
-                shareHold = { reason: shareHoldOf(held), until: soonest(waits) };
-                // A used-up account's probe is the test of that account: it goes ahead, and this waits only if another wake has it.
-                if (!usedUpProbe) {
-                  await defer(shareHold.reason, shareHold.until);
-                  continue;
-                }
-              }
-            }
-            if (pool.length) {
-              // High-priority work that skips the hold still lands on a account with room, else the agent's own.
-              const chosenId = (picked ?? accounts.find((a) => !usedUpSkip.has(a.id)) ?? source).id;
-              onSource = chosenId;
-              usedUpFallback = !!picked || (!holdApplies && accounts.some((a) => !usedUpSkip.has(a.id)));
-              // Only ordinary work says which account new runs use. An urgent ticket may pass a
-              // threshold that holds everyone else, so it can land on a different account; letting it
-              // announce would flip the notice back and forth every pass (BOS-453). A company sent elsewhere by its share
-              // says nothing about the account either, so the notice goes by the pick with no shares.
-              if (!urgentTicket?.urgent && planPick && !usedUpProbe) await noteActiveAccount(planPick.id, pool);
-            }
-          }
+          if (attempt.kind === "ok") onSource = attempt.onSource;
         }
-
-        // BOS-3701: the probe of a used-up account with no known reset is taken here, just before the start, so a wake
-        // another hold stops never uses it up. Exactly one wake per account wins it; the rest fall back to any free
-        // account (BOS-4283) or wait for the next probe when every account is unavailable.
-        if (usedUpProbe) {
-          const claimed = await claimProbe(db, usedUpProbe, t);
-          if ("defaultOf" in usedUpProbe) {
-            const c = passCompanies.get(usedUpProbe.defaultOf);
-            if (c) c.usedUpUntil = new Date(t.getTime() + PROBE_MS);
-          }
-          if (claimed) {
-            // A default login's probe runs on the company's token, recorded as no funding source.
-            if (!("defaultOf" in usedUpProbe)) onSource = usedUpProbe.id;
-          } else if (shareHold) {
-            await defer(shareHold.reason, shareHold.until);
-            continue;
-          } else if (!usedUpFallback) {
-            await defer(usedUpReason(usedUpProbe.name, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
-            continue;
-          }
-        }
-        const launched = await launch(w, onSource, { agent: !!agent, company: passCompanies.has(w.companyId), runnerId: passRunners.get(w.companyId)?.id ?? null });
+        const launched = await launch(w, onSource, launchPre, chosenStep);
         // Past launch()'s early outs a start may have moved the ticket and stamped the agent: read them fresh from here on.
         if (!("early" in launched)) {
           changedAgents.add(w.agentId);
@@ -3092,14 +3324,14 @@ export function schedulerService(
           continue;
         }
         result.launched++;
-        shares.started(onSource ?? agent?.fundingSourceId);
+        shares.started(onSource ?? (chosenStep ? chosenStep.fundingSourceId : agent?.fundingSourceId));
         if (w.reason === CHECK_RESULT_REASON && resultFor.get(w.agentId) === w.ticketId) resultFor.delete(w.agentId);
         if (isReply) replying.add(w.agentId);
         else if (isChat) chatting.add(w.agentId);
         else {
           byAgent.set(w.agentId, (byAgent.get(w.agentId) ?? 0) + 1);
           // Same as the pass's initial count: an Infinite-mode run takes a background slot, not a company one.
-          if (backgroundWake) background++;
+          if (isInfiniteModel(chosenStep?.model ?? agent?.model)) background++;
           else {
             total++;
             byCompany.set(w.companyId, (byCompany.get(w.companyId) ?? 0) + 1);
@@ -3404,6 +3636,8 @@ export function schedulerService(
             priority: w.priority,
             causedByRunId: w.causedByRunId,
             deployId: w.deployId,
+            waitKind: w.waitKind,
+            waitOutside: w.waitOutside,
           })).id);
         } catch (err) {
           deps.log?.(`queuing a "${w.reason}" wake again after run ${runId} failed: ${(err as Error).message}`, w.companyId);

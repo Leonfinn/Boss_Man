@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSharesView, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { byCompanyBreakdown, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
+import { agyRealResetDate, byCompanyBreakdown, compareAgyWindowKeys, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
@@ -488,7 +488,8 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const [error, setError] = useState<string | null>(null);
   // The values as last saved (BOS-4144): anything different keeps the Hold settings fold open.
   const [savedValue, setSavedValue] = useState(() => JSON.stringify([String(Math.round((s.source.quotaHoldAt ?? 0.95) * 100)), s.source.quotaOverage ?? "pause", s.source.quotaDisabledWindows ?? [], s.source.fallbackRank ? String(s.source.fallbackRank) : "", s.source.secretId ?? ""]));
-  const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
+  const rawWindows = s.windowsSeen ?? s.quota.map((q) => q.window);
+  const windows = google ? [...rawWindows].sort(compareAgyWindowKeys) : rawWindows;
   const save = async () => {
     setError(null);
     if (!holdAtOk || !rankOk) return;
@@ -558,13 +559,14 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           </legend>
           {windows.map((w) => {
             const latest = s.quota.find((q) => q.window === w);
+            const reset = latest ? (google ? agyRealResetDate(latest.resetsAt) : latest.resetsAt ? new Date(latest.resetsAt) : null) : null;
             return (
               <label key={w} className="window-hold">
                 <input type="checkbox" checked={!off.includes(w)} onChange={(e) => toggle(w, e.target.checked)} />
                 <span>
                   {windowLabel(w).name} <span className="mono">({w})</span>
                 </span>
-                {latest && <span className="mono muted pct">{pct(windowHasReset(latest.resetsAt ? new Date(latest.resetsAt) : null, new Date()) ? 0 : latest.utilization)}</span>}
+                {latest && <span className="mono muted pct">{pct(windowHasReset(reset, new Date()) ? 0 : latest.utilization)}</span>}
               </label>
             );
           })}
@@ -572,7 +574,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
             {s.source.provider === "synthetic"
               ? "These come from Synthetic's own usage reading, checked every 5 minutes. Infinite-mode agents are never held."
               : google
-                ? "These come from Google's own usage report, read on the runner every 10 minutes. An agent is held only by its own model's limits."
+                ? "These come from Google's own usage report, read on the runner every 10 minutes. An agent is held by its own model's limits. A model Boss Man can't match to a limit in the report is held by all of them."
                 : "These names come from Claude Code and aren't documented, so Boss Man doesn't guess what each one means."}
           </span>
         </fieldset>
@@ -854,9 +856,14 @@ function CardTokens({ s }: { s: FundingStatus }) {
   return (
     <div className="card-tokens" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
       <span style={{ fontSize: 15 }}>
-        <strong>{tokensFull(total.total)}</strong> tokens in the last 7 days
+        <strong>{tokensFull(total.total)}</strong> tokens in the last 7 days{s.source.provider === "google" ? " across all models" : ""}
         {runs > 0 ? <span className="muted"> · {runs.toLocaleString()} run{runs === 1 ? "" : "s"}</span> : null}
       </span>
+      {s.source.provider === "google" && s.byGroup && s.byGroup.length > 0 && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          By model group: {s.byGroup.map((g) => `${g.label}: ${shortTokens(g.tokens.total)} tokens (${g.runs.toLocaleString()} run${g.runs === 1 ? "" : "s"})`).join(" · ")}
+        </span>
+      )}
       {lost && <NotRecorded lost={lost} sub={s.source.kind === "subscription"} />}
     </div>
   );
@@ -1404,6 +1411,27 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   );
 }
 
+/**
+ * The daily readback (BOS-3545): what Boss Man compares this source's use with each day, and the newest result with both
+ * figures; or, for a provider that publishes nothing, that there is no outside figure, so it is never silently unchecked.
+ */
+function ReadbackLine({ s }: { s: FundingStatus }) {
+  const r = s.readback;
+  if (!r) return null;
+  if (r.none) {
+    return (
+      <span className="muted" style={{ fontSize: 12 }} data-testid="readback-line">
+        {r.none}
+      </span>
+    );
+  }
+  return (
+    <span className="muted" style={{ fontSize: 12, ...(r.last?.verdict === "gap" ? { color: "var(--amber-ink)" } : {}) }} data-testid="readback-line">
+      Checked daily against {r.against}. {r.last ? `Last check: ${r.last.words}` : "No check has run yet."}
+    </span>
+  );
+}
+
 /** Boss Man's own credit balance for an API-credit source (one month's grant). */
 function CreditHeadline({ credit }: { credit: NonNullable<FundingStatus["credit"]> }) {
   return (
@@ -1430,7 +1458,7 @@ function CreditHeadline({ credit }: { credit: NonNullable<FundingStatus["credit"
  */
 function OllamaAccount({ s }: { s: FundingStatus }) {
   const a = s.providerAccount;
-  const lowReads = !!s.incompleteSince;
+  const lowReads = !!(s.incompleteSince || s.fallbackLowSince);
   const weekMicros = s.daily.reduce((n, d) => n + d.costMicros, 0);
   const usageLink = (
     <a href="https://ollama.com/settings/usage" target="_blank" rel="noreferrer">
@@ -1541,21 +1569,26 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
       ) : s.providerQuota ? (
         <ProviderQuotaBlock q={s.providerQuota} />
       ) : s.quota.length ? (
-        s.quota.map((q, _i, all) => {
+        (s.source.provider === "google" ? [...s.quota].sort((a, b) => compareAgyWindowKeys(a.window, b.window)) : s.quota).map((q, _i, all) => {
+          const isGoogle = s.source.provider === "google";
           const asReading = (x: { observedAt: string; resetsAt?: string | null }) => ({ observedAt: new Date(x.observedAt), resetsAt: x.resetsAt ? new Date(x.resetsAt) : null });
           const newestReport = all.reduce((m, x) => (!isMadeUpReading(asReading(x)) && x.observedAt > m ? x.observedAt : m), "");
           const label = windowLabel(q.window);
           // A reading whose window has already reset says nothing about the window now (BOS-1409):
           // every limit reads as empty, the same rule the hold uses, so Fable and This week never show last week's figure.
-          const beforeReset = windowHasReset(q.resetsAt ? new Date(q.resetsAt) : null, new Date());
+          // BOS-4098: Google reports 1970-01-01 (normalized to null) when a model group has no window started yet;
+          // treat that as "Not used yet", never as a 1970 date or a reset window.
+          const resetDate = isGoogle ? agyRealResetDate(q.resetsAt) : q.resetsAt ? new Date(q.resetsAt) : null;
+          const beforeReset = windowHasReset(resetDate, new Date());
           const utilization = beforeReset ? 0 : q.utilization;
+          const notUsedYet = isGoogle && !resetDate && utilization === 0;
           const held = !beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95);
           const f = s.forecasts[q.window];
           // BOS-4144 (design BOS-4131 4.2): the limit note and a calm forecast join the reset line as one line:
           // "Up to 50% of the weekly limit · resets Thu 11 Dec, 13:00 · won't run out before then". An amber forecast
           // (running out, held, used up, the week first) keeps its own line below.
           const calm = isCalmForecast(f, held);
-          const resetJoined = !beforeReset && q.resetsAt;
+          const resetJoined = !beforeReset && !!resetDate;
           const calmJoined = calm && resetJoined;
           return (
           <div key={q.window} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -1568,12 +1601,16 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
             <div className={`bar${utilization >= 0.9 ? " warn" : ""}`} aria-hidden="true">
               <span style={{ width: pct(Math.min(1, utilization)) }} />
             </div>
-            {q.resetsAt || label.note ? (
+            {notUsedYet ? (
+              <span className="muted" style={{ fontSize: 12 }}>
+                Not used yet
+              </span>
+            ) : resetDate || label.note ? (
               <span className="muted" style={{ fontSize: 12 }}>
                 {label.note ? shortLimitNote(label.note) : null}
-                {label.note && q.resetsAt ? " · " : null}
+                {label.note && resetDate ? " · " : null}
                 {/* BOS-4144: when the limit note leads the line, "resets" is lowercase to read as one sentence (4.2). */}
-                {beforeReset ? "No reading since its reset; updates on the next run" : q.resetsAt ? `${label.note ? "resets" : "Resets"} ${when(q.resetsAt)}` : null}
+                {beforeReset ? "No reading since its reset; updates on the next run" : resetDate ? `${label.note ? "resets" : "Resets"} ${when(resetDate.toISOString())}` : null}
                 {q.overageInUse ? " · using usage credits" : ""}
                 {calmJoined ? " · " : null}
                 {calmJoined ? <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} calm /> : null}
@@ -1584,7 +1621,7 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
                 Not in the latest report; last reported by {s.source.provider === "anthropic" ? "Claude" : "the account"} {when(q.observedAt)}
               </span>
             )}
-            {!calmJoined && <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} />}
+            {!notUsedYet && !calmJoined && <Forecast window={q.window} f={f} held={held} observedAt={q.observedAt} />}
           </div>
           );
         })
@@ -1598,6 +1635,7 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
         </span>
       )}
       <ProviderUsageLine s={s} />
+      <ReadbackLine s={s} />
       <SharesBlock s={s} onSaved={onFundingChanged} />
       {s.source.kind === "subscription" && <QuotaSettings s={s} />}
       <UnpricedRuns s={s} />
@@ -1656,11 +1694,20 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
       {s.incompleteSince && (
         <span className="muted" style={{ fontSize: 12 }}>
           Some OpenCode 1.x runs {lowRange(s.incompleteSince, s.incompleteUntil)} recorded only the last model call of
-          each run, not every call in it, so this card's tokens and cost for those runs read low and can't be corrected
-          after the fact. A runner built with OpenCode 2.x counts every call, and a runner counting from OpenCode's own
-          store counts every call except the title call (the small call OpenCode makes to name a new session): runs they
-          serve read in full or miss only that title call. This note stays only while some last-call-only runs remain in
-          the week shown.
+          each run, not every call in it, so this card's tokens and cost for those runs read low by more than the one
+          title call and can't be corrected after the fact. A runner built with OpenCode 2.x counts every call, and a
+          runner counting from OpenCode's own store counts every call except the title call (the small call OpenCode
+          makes to name a new session); runs where that store couldn't be read are noted separately. This note stays
+          only while some last-call-only runs remain in the week shown.
+        </span>
+      )}
+      {s.fallbackLowSince && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Some OpenCode 1.x runs {lowRange(s.fallbackLowSince, s.fallbackLowUntil)} read low by more than the one title
+          call: OpenCode's session store couldn't be read, or a reopened session had no starting reading, so they fell
+          back to the last model call for some of their work, or the run was cut off before its last turn was counted.
+          Their tokens and cost read low and can't be corrected after the fact. A runner built with OpenCode 2.x counts
+          every call, title call included; this note stays only while such runs remain in the week shown.
         </span>
       )}
       {s.titleCallLowSince && (
@@ -1668,9 +1715,9 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
           Some OpenCode 1.x runs {lowRange(s.titleCallLowSince, s.titleCallLowUntil)} were counted from OpenCode's own
           session store, which holds every model call of a run except the one small title call OpenCode makes for each
           new session, so their tokens and cost normally read low only by that one small title call per session (that
-          gap can't be corrected after the fact). A run whose store could not be read fell back to the last model call
-          and reads lower still. A runner built with OpenCode 2.x counts every call, title call included; this note
-          stays only while such runs remain in the week shown.
+          gap can't be corrected after the fact). Runs where the store couldn't be read, or a reopened session had no
+          starting reading, are noted separately. A runner built with OpenCode 2.x counts every call, title call
+          included; this note stays only while such runs remain in the week shown.
         </span>
       )}
     </section>

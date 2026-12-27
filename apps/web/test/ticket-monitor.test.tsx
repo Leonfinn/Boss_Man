@@ -39,11 +39,11 @@ describe("Check again", () => {
     expect(screen.getByText("CI on the PR")).toBeTruthy();
     const row = within(screen.getByText("CI on the PR").closest("dd")!);
     fireEvent.click(row.getByText("Edit"));
-    fireEvent.change(screen.getByLabelText("Check again at"), { target: { value: "2030-01-02T09:30" } });
+    fireEvent.change(screen.getByLabelText("Check again at"), { target: { value: "2099-01-02T09:30" } });
     fireEvent.change(screen.getByLabelText("What to re-check"), { target: { value: "The deploy" } });
     fireEvent.click(screen.getByText("Save"));
     await waitFor(() => expect(puts).toHaveLength(1));
-    expect(puts[0]).toEqual({ at: new Date("2030-01-02T09:30").toISOString(), note: "The deploy" });
+    expect(puts[0]).toEqual({ at: new Date("2099-01-02T09:30").toISOString(), note: "The deploy" });
   });
 
   // BOS-3434: the row is drawn only when it has something in it; a blocked ticket with no booked check showed the

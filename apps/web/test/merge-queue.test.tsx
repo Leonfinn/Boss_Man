@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { MergeQueue } from "../src/pages/MergeQueue";
 import { Sidebar } from "../src/components/Sidebar";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -192,16 +193,16 @@ describe("status line (BOS-1517)", () => {
       mode: "server",
       waitingCount: 1,
       running: [{ ...data.running[0]!, statusLine: { step: "slot 1: running the check", since, next: "It merges by itself if the check passes.", blocker: null } }],
-      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge line", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, statusLine: { step: "waiting for a place in the merge line", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: "Every place in the merge line is taken." } }],
+      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge queue", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, statusLine: { step: "waiting for a place in the merge queue", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: null, message: "every place in the merge queue is taken" } }],
       recent: [],
     };
     vi.stubGlobal("fetch", vi.fn(async () => json(server)));
     render(<MergeQueue companies={[company]} companyId="c1" />);
-    expect(await screen.findByText("Waiting for a place in the merge line")).toBeTruthy();
+    expect(await screen.findByText("Waiting for a place in the merge queue")).toBeTruthy();
     const lines = document.querySelectorAll("[data-status-line]");
     expect(lines).toHaveLength(2);
     expect(lines[0]!.textContent).toMatch(/^Slot 1: running the check · since .*\(12m\)\. Next: It merges by itself if the check passes\.$/);
-    expect(lines[1]!.textContent).toMatch(/Next: It gets a place as soon as one frees; its check then starts by itself\. In the way: Every place in the merge line is taken\.$/);
+    expect(lines[1]!.textContent).toMatch(/Why: every place in the merge queue is taken\. Next: It gets a place as soon as one frees; its check then starts by itself\.$/);
     // The page header's slot figures (BOS-1942) are not a "waiting for a check slot" line.
     expect(screen.queryByText(/waiting for a check slot/i)).toBeNull();
   });
@@ -220,6 +221,39 @@ describe("status line (BOS-1517)", () => {
     expect(await screen.findByText("Behind the queue")).toBeTruthy();
     const button = screen.getByRole("button", { name: /Move to front/ });
     expect(button.tagName).toBe("BUTTON");
+  });
+
+  // BOS-4217: a seat wait shows why it is happening beside the waiting ticket, in plain words, and only once: the blocker is
+  // shown only when it adds something the cause does not already say.
+  it("shows why a merge waits for a place once, from the status line's message", async () => {
+    const since = new Date(Date.now() - 12 * 60_000).toISOString();
+    const baseRow = { minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge queue", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false };
+    const server = {
+      ...data,
+      mode: "server",
+      waitingCount: 2,
+      running: [],
+      waiting: [
+        { ...baseRow, ticketId: "t1", ref: "APP-12", title: "Behind the queue", statusLine: { step: "waiting for a place in the merge queue", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: null, message: "every place in the merge queue is taken" } },
+        { ...baseRow, ticketId: "t2", ref: "APP-13", title: "Restarted merge", statusLine: { step: "waiting for a place in the merge queue", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: "Only a few restarted merges go at once after a server update.", message: "the server restarted during its merge, so it is waiting to start again" } },
+      ],
+      recent: [],
+    };
+    stubFetchByUrl({
+      "/api/companies/c1/merge-queue": server,
+      "/api/companies/c1/check-queue": { mode: "server", slots: 1, running: 0, rows: [] },
+    });
+    render(<MergeQueue companies={[company]} companyId="c1" />);
+    await screen.findByText("Behind the queue");
+    const rows = [...document.querySelectorAll("article.mq-item")];
+    const full = rows.find((r) => r.textContent?.includes("Behind the queue"))!;
+    expect(full.querySelector("[data-seat-why]")!.textContent).toBe(" Why: every place in the merge queue is taken.");
+    expect(full.querySelector("[data-in-the-way]")).toBeNull();
+    expect(full.textContent!.match(/every place in the merge queue is taken/gi)).toHaveLength(1);
+    const restarted = rows.find((r) => r.textContent?.includes("Restarted merge"))!;
+    expect(restarted.querySelector("[data-seat-why]")!.textContent).toBe(" Why: the server restarted during its merge, so it is waiting to start again.");
+    // The restart cap's own blocker adds something the cause doesn't say, so it still shows.
+    expect(restarted.querySelector("[data-in-the-way]")!.textContent).toMatch(/Only a few restarted merges go at once after a server update\./);
   });
 
   // BOS-3542: a merge that waits on GitHub CI (or a seat) for too long can be stopped by the owner from this page.
