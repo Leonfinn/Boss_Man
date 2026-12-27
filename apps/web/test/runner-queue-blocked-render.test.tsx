@@ -119,6 +119,7 @@ describe.skipIf(!browser)("Updates panel names a lasting blocker on a queued run
           expect(got.hasBlocked).toBe(true);
           expect(got.text).toContain("The runner update is queued and waiting.");
           expect(got.text).toContain("You don't need to do anything for the runner update");
+          expect(got.text).toContain("you may be asked to approve it");
           expect(got.text).toContain(blocked[0]!.toUpperCase() + blocked.slice(1));
           expect(got.hasTrial).toBe(false);
           expect(got.hasQueueLine).toBe(false);

@@ -207,7 +207,7 @@ describe("stepTie: a step that fails, is cancelled or gives up lifts the wrap-up
       [T("09:00"), chain({ runnerQueued: queued })],
       [new Date(T("09:00").getTime() + end * 60_000 + 1000), chain({ runnerQueued: queued })],
     ]);
-    expect(r.at(-1)!.end).toEqual({ how: "gave-up", step: "runner", didNot: "start", minutes: end });
+    expect(r.at(-1)!.end).toEqual({ how: "gave-up", step: "runner", didNot: "start", minutes: end, why: null });
   });
 });
 

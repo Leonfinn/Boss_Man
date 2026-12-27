@@ -519,6 +519,30 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     expect(rec.events.map((e) => e.text).join(" ")).toContain("BOS-1717 to go live");
   });
 
+  it("the owner's wrap-up pressed before go-live, with the queued runner update blocked by an unlive update-script change: lifts at go-live and names the blocker, so work restarts (BOS-4751)", async () => {
+    const c = (ctx = await setup());
+    const approvedAt = c.now().toISOString();
+    await c.put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt, phase: "waiting", deadline: new Date(c.now().getTime() + 30 * MIN).toISOString(), minutes: 30, origin: "approve", thenRunners: true });
+    expect((await c.req("POST", "/api/maintenance/wrapup", {})).statusCode).toBeLessThan(300);
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", tie: { server: { stage: "approved", joinedLive: false }, runner: { stage: "queued" } } });
+    // The server update goes live on its trial; the runner update queued behind it is blocked because a merged fix to
+    // scripts/update-runner.sh is newer than what now runs, so it cannot start at the trial's end.
+    c.advance(5 * MIN);
+    const trialEnd = new Date(c.now().getTime() + 15 * MIN);
+    await c.runnerFixMerged(1717, "b".repeat(40), "c".repeat(40));
+    await c.put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt, phase: "window", windowUntil: trialEnd.toISOString(), deadline: trialEnd.toISOString(), minutes: 30, origin: "approve", thenRunners: true });
+    await c.queueRunner(trialEnd);
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    expect((await c.maint()).last).toMatchObject({ title: "Wrap-up lifted: the runner update did not start", body: expect.stringContaining("BOS-1717 to go live") });
+    expect((await c.maint()).last.body).toContain("Work has restarted.");
+    // Work starts again at once instead of waiting out the trial or the queued grace.
+    const zed = await c.worker("Zed");
+    const t1 = await c.ticket(1, { assigneeAgentId: zed });
+    await c.scheduler.wake({ agentId: zed, reason: "assigned", ticketId: t1 });
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 1 });
+  });
+
   it("when Boss Man's wrap-up gives up, another blocker (a server update waiting for the host) is named too (BOS-4751)", async () => {
     const c = (ctx = await setup());
     const trialEnd = new Date(c.now().getTime() + 5 * MIN);

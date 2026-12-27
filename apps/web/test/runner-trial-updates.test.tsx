@@ -196,6 +196,7 @@ describe("Settings → Updates says what holds the runner update (BOS-1086)", ()
     const line = screen.getByTestId("runner-queue-blocked");
     expect(line.textContent).toContain("Waiting for BOS-1717 to go live");
     expect(line.textContent).toContain("You don't need to do anything for the runner update");
+    expect(line.textContent).toContain("you may be asked to approve it");
     expect(screen.queryByTestId("runner-trial")).toBeNull();
     expect(screen.queryByTestId("runner-queue")).toBeNull();
   });

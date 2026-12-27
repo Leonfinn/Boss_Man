@@ -697,7 +697,7 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
       )}
       {queue?.blocked && (
         <p className="error" role="status" data-testid="runner-queue-blocked" style={{ fontSize: 14, overflowWrap: "anywhere" }}>
-          The runner update is queued and waiting. {queue.blocked[0]!.toUpperCase() + queue.blocked.slice(1)} You don't need to do anything for the runner update: it starts by itself as soon as that is done.
+          The runner update is queued and waiting. {queue.blocked[0]!.toUpperCase() + queue.blocked.slice(1)} You don't need to do anything for the runner update: it starts by itself once that is done. If a server update is needed to bring it in, you may be asked to approve it, and the runner update then waits for that update's trial.
         </p>
       )}
       {queue && !queue.blocked && !(trial && !trialOver) && (

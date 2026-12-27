@@ -1225,6 +1225,11 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
                 body: `The server update is live${live ? ` (since ${fmtTime(new Date(live))})` : ""}, so the wrap-up you asked for has done its job and agents start work again now. The runner update queued behind its trial starts when the trial ends (${fmtTime(new Date(due.startsAt))}): new checks stay held until then, and Boss Man asks running agents to finish their step at ${fmtTime(new Date(due.tellAt))}. Nothing for you to press.`,
                 link: "#/settings/updates",
               });
+            } else if (chain.runner?.blocker) {
+              // BOS-4751: the server update is live, but the queued runner update it was tied to cannot start (a merged
+              // update-runner.sh fix not live, a failed update's hold, another wait). The owner's wrap-up has done its
+              // job once the server is live, so lift it now and name why the runner step waits; never freeze work for it.
+              return endWrap({ how: "gave-up", step: "runner", didNot: "start", why: chain.runner.blocker });
             }
           }
         }

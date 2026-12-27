@@ -168,7 +168,7 @@ export function stepTie(tie: WrapTie, chain: UpdateChain, now: Date, opts: { bui
         runner = rest;
       }
       const endMin = WAIT_RULES["runner-queued"].endMin;
-      if (now.getTime() - Date.parse(runner.joinedAt) > endMin * 60_000) return done({ how: "gave-up", step: "runner", didNot: "start", minutes: endMin });
+      if (now.getTime() - Date.parse(runner.joinedAt) > endMin * 60_000) return done({ how: "gave-up", step: "runner", didNot: "start", minutes: endMin, why: runner.blocker ?? null });
     }
     // With a runner step, the wrap-up waits for it: its drain takes the wrap-up over and ends it.
     return { tie: { ...(server ? { server } : {}), runner }, end: null };
