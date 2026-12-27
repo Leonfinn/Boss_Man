@@ -11,14 +11,15 @@
 // forbid stay. Nor has OpenCode triggers or views, and a planted one could bring any of it back after this has run.
 //
 // The database is first opened read-only, so an ordinary start writes nothing and takes no write lock from a live run.
-import { chmodSync, lstatSync, renameSync } from "node:fs";
+import { chmodSync, lstatSync } from "node:fs";
 import path from "node:path";
+import { runFencedCleanup } from "./fenced-cleanup.js";
 import { CHILD_PRELUDE, databaseFile, inChild } from "./opencode-prune.js";
-import { removeEntrySafe } from "./protected-files.js";
+import { clearOpencodeStoreInProcess, OPENCODE_DB_PARTS, setAsideOpencodeDb } from "./opencode-store-clean.js";
+
+export { clearOpencodeStoreInProcess };
 
 const TIMEOUT_MS = 60_000;
-/** SQLite's own files beside a database. */
-const PARTS = ["", "-wal", "-shm", "-journal"];
 
 const CLEAN_WORKER = `${CHILD_PRELUDE}
 const { DatabaseSync } = require("node:sqlite");
@@ -96,28 +97,33 @@ parentPort.postMessage(answer);
  * Takes planted settings out of the OpenCode database a run is about to open. One that isn't a real file, that SQLite can't read
  * or that can't be cleaned is set aside under another name and OpenCode starts a new one, so it stops no later run.
  * Throws when the database can't be looked at for another reason (it stayed locked): the run must not start on it unread.
+ * When `opts.fenced` is true, runs inside a Landlock child fenced to `opts.fenceRoot ?? dataHome` and never falls back to unfenced.
  */
-export async function clearOpencodeStoreSettings(dataHome: string, removed: string[], timeoutMs = TIMEOUT_MS): Promise<void> {
+export async function clearOpencodeStoreSettings(
+  dataHome: string,
+  removed: string[],
+  timeoutMs = TIMEOUT_MS,
+  opts?: { fenced?: boolean; fenceRoot?: string },
+): Promise<void> {
+  if (opts?.fenced) {
+    const res = await runFencedCleanup<{ removed: string[] }>({
+      roots: [opts.fenceRoot ?? dataHome],
+      op: { kind: "clearOpencodeStore", dataHome },
+      timeoutMs,
+    });
+    removed.push(...res.removed);
+    return;
+  }
   const file = path.join(dataHome, "opencode", "opencode.db");
   // The folders on the way there were made real ones by the reset before this.
   const db = databaseFile(dataHome, null);
   if (!db) return;
-  if ("refused" in db) return setAside(file, removed);
-  for (const part of PARTS) {
+  if ("refused" in db) return setAsideOpencodeDb(file, removed);
+  for (const part of OPENCODE_DB_PARTS) {
     const st = lstatSync(file + part, { throwIfNoEntry: false });
     if (st && (st.mode & 0o600) !== 0o600) chmodSync(file + part, 0o600);
   }
   const answer = await inChild<{ found: string[] } | { unusable: true }>(CLEAN_WORKER, { file }, timeoutMs);
-  if ("unusable" in answer) setAside(file, removed);
+  if ("unusable" in answer) setAsideOpencodeDb(file, removed);
   else if (answer.found.length) removed.push(`${file} (${answer.found.join(", ")})`);
-}
-
-/** One earlier copy is kept, so a script that breaks the database every run can't fill the disk with them. */
-function setAside(file: string, removed: string[]): void {
-  for (const part of PARTS) {
-    const kept = `${file}.unreadable${part}`;
-    removeEntrySafe(kept, []);
-    if (lstatSync(file + part, { throwIfNoEntry: false })) renameSync(file + part, kept);
-  }
-  removed.push(`${file} (unreadable, kept as ${path.basename(file)}.unreadable)`);
 }

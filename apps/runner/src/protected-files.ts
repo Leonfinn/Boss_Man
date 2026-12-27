@@ -15,6 +15,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { accessSync, chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { addGitConfig } from "./fence.js";
+import { runFencedCleanup, type PrepareHomeResult, type ResetCwdResult } from "./fenced-cleanup.js";
 import { damagedCopy, GitConfigGuard } from "./git-config-guard.js";
 
 /** Root-owned managed policy file installed by apps/runner/Dockerfile for Claude Code. */
@@ -343,6 +344,18 @@ export function clearNonFolders(base: string, target: string, removed: string[])
   }
 }
 
+/** Makes base/rel folder by folder, refusing to go through anything that isn't a real folder (a link). */
+export function realDirsUnder(base: string, rel: string): boolean {
+  let at = base;
+  for (const part of rel.split(path.sep).filter(Boolean)) {
+    at = path.join(at, part);
+    const st = lstatSync(at, { throwIfNoEntry: false });
+    if (!st) mkdirSync(at);
+    else if (!st.isDirectory()) return false;
+  }
+  return true;
+}
+
 /** The largest config or state file the reset reads. Real ones are a few KB; Claude Code's state file can reach a few MB. */
 export const MAX_CONFIG_BYTES = 32 * 1024 * 1024;
 
@@ -598,6 +611,32 @@ export type ConfigResetResult = {
   isReviewed(rel: string, entry: ReviewedEntry): boolean;
 };
 
+/** Plain-data form of `ConfigResetResult` sent back across the fenced clean-up child boundary. */
+export type SerializedConfigReset = {
+  touched: string[];
+  seen: string[];
+  versions: Array<Record<string, ReviewedEntry>>;
+};
+
+export function configResetResultFrom(data: SerializedConfigReset): ConfigResetResult {
+  const touched = new Set(data.touched);
+  const seen = new Set(data.seen);
+  const versions = data.versions.map((v) => new Map<string, ReviewedEntry>(Object.entries(v)));
+  return {
+    touched,
+    covers(rel: string): boolean {
+      if (rel.split("/").some((s) => s === "" || s === "." || s === "..")) return false;
+      return isConfigPath(rel) || seen.has(rel) || touched.has(rel) || [...seen].some((p) => rel.startsWith(`${p}/`));
+    },
+    isReviewed(rel: string, entry: ReviewedEntry): boolean {
+      return versions.some((v) => {
+        const e = v.get(rel);
+        return e !== undefined && e.oid === entry.oid && (e.mode === "120000") === (entry.mode === "120000");
+      });
+    },
+  };
+}
+
 /**
  * Brings a working copy's harness config back to what was reviewed. A file whose content matches a reviewed version stays.
  * One that doesn't is replaced by the version the work started from, or removed when there was none. A missing file stays
@@ -634,6 +673,14 @@ class WorkspaceConfigReset implements ConfigResetResult {
       const e = v.get(rel);
       return e !== undefined && e.oid === entry.oid && (e.mode === "120000") === (entry.mode === "120000");
     });
+  }
+
+  serialize(): SerializedConfigReset {
+    return {
+      touched: [...this.touched],
+      seen: [...this.seen],
+      versions: this.versions.map((v) => Object.fromEntries(v)),
+    };
   }
 
   private remove(rel: string): void {
@@ -778,6 +825,10 @@ export type ResetProtectedFilesOptions = {
   xdgDataHome?: string;
   /** True on every fenced run and on unfenced runner runs (`protectHome: true`); false only in unit tests inheriting host HOME. */
   cleanHome: boolean;
+  /** BOS-4417 (security round 3): run both home and cwd clean-up inside Landlock-fenced child processes (fail closed). */
+  fenced?: boolean;
+  /** Run only the cwd clean-up inside a Landlock-fenced child process (unfenced run on a Landlock-capable host). */
+  fencedCwd?: boolean;
   pathEnv?: string;
   /** The working copy's config files as they were reviewed; left out (no repo), none of them is kept. */
   reviewed?: ReviewedFiles;
@@ -818,110 +869,190 @@ export function openCopy(dir: string): void {
   if (lstatSync(gitDir, { throwIfNoEntry: false })?.isDirectory()) open(gitDir, 0);
 }
 
+export type ResetHomeOptions = {
+  home: string;
+  cwd: string;
+  claudeConfigDir?: string;
+  codexHome?: string;
+  xdgConfigHome?: string;
+  xdgDataHome?: string;
+};
+
 /**
- * Symlink-safe run-start reset of every Protected file in the agent's home and working copy.
- * Whatever stands in the way is opened, or removed unread, and the run carries on: a folder with its rights taken away, a file
- * too big to read, a tree too deep to walk, a git config that isn't one. So nothing a run leaves behind can stop every later
- * run. It throws only when the copy itself can't be trusted (a `.git` that is a link: the owner deletes the copy) or when
- * something can't be removed.
+ * Cleans every Protected file in an agent's home in the current process.
+ * On fenced runs this runs inside the Landlock-fenced clean-up child (`fenced-cleanup-main.ts`, `rw: [home]`).
  */
-export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Promise<ResetProtectedFilesResult> {
-  const removed: string[] = [];
+export function resetHomeInProcess(opts: ResetHomeOptions, removed: string[]): void {
+  const home = opts.home;
+  openFolder(home);
+  // The home's own path is the runner's choice, so a link there is followed; everything inside it is the agent's.
+  if (!statSync(home, { throwIfNoEntry: false })?.isDirectory()) return;
+  const claudeDir = opts.claudeConfigDir || path.join(home, ".claude");
+  const codexDir = opts.codexHome || path.join(home, ".codex");
+  const xdgConfig = opts.xdgConfigHome || path.join(home, ".config");
+  for (const dir of [claudeDir, codexDir, xdgConfig]) {
+    const before = removed.length;
+    clearNonFolders(home, dir, removed);
+    // Its program expects the folder to be there, as it was before something took its place.
+    if (removed.length > before) mkdirSync(dir, { recursive: true });
+  }
+
+  // Every harness's own folder: settings, hooks, rules, plugins, tools and agents.
+  for (const { dir, holds } of HOME_FOLDERS) {
+    const moved = dir === ".claude" ? claudeDir : dir === ".codex" ? codexDir : null;
+    for (const d of new Set([path.join(home, dir), moved ?? path.join(home, dir)])) cleanConfigDir(d, holds, removed);
+  }
+  // Claude's state file: read from $CLAUDE_CONFIG_DIR, which every runner sets, and from the home when it isn't set.
+  for (const d of new Set([claudeDir, home])) sanitizeClaudeStateFiles(d, removed);
+
+  // OpenCode: <XDG_CONFIG_HOME>/opencode/* (preserving BOS-4044 node_modules/bun.lock/package.json)
+  cleanOpencodeConfigDir(xdgConfig, removed);
+  cleanOpencodeLogins(home, opts.xdgDataHome || path.join(home, ".local", "share"), removed);
+
+  // Git global config & hooks: ~/.gitconfig, <XDG_CONFIG_HOME>/git/{config,hooks}
+  removeEntrySafe(path.join(home, ".gitconfig"), removed);
+  cleanConfigDir(path.join(xdgConfig, "git"), (n) => n === "config" || n === "hooks", removed);
+
+  // Folders between the home and a working copy inside it (an unfenced runner keeps its copies there): Claude Code and
+  // OpenCode look for project config in every folder above the one they start in.
+  const rel = path.relative(home, opts.cwd);
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+    const parts = rel.split(path.sep).slice(0, -1);
+    for (let i = 0; i <= parts.length; i++) {
+      const parent = path.join(home, ...parts.slice(0, i));
+      for (const file of CONFIG_FILES) removeEntrySafe(path.join(parent, file), removed);
+      if (i > 0) for (const { dir, holds } of HOME_FOLDERS) cleanConfigDir(path.join(parent, dir), holds, removed);
+    }
+  }
+
+  // Shell start-up files: ~/.bashrc, ~/.profile, ~/.zshrc, ...
+  for (const dotfile of SHELL_STARTUP_FILES) {
+    removeEntrySafe(path.join(home, dotfile), removed);
+  }
+}
+
+export type ResetCwdOptions = {
+  cwd: string;
+  pathEnv?: string;
+  reviewed?: ReviewedFiles;
+  log?: (msg: string) => void;
+};
+
+/**
+ * Cleans every Protected file in a working copy in the current process.
+ * On fenced runs this runs inside the Landlock-fenced clean-up child (`fenced-cleanup-main.ts`, `rw: [cwd]`).
+ */
+export async function resetCwdInProcess(opts: ResetCwdOptions, removed: string[]): Promise<WorkspaceConfigReset | null> {
   const log = opts.log ?? (() => {});
-  if (opts.cleanHome && opts.home) openFolder(opts.home);
   openFolder(opts.cwd);
+  if (!statSync(opts.cwd, { throwIfNoEntry: false })?.isDirectory()) return null;
 
-  // 1. Agent HOME Protected files (fenced agent home, or unfenced container home when cleanHome=true).
-  if (opts.cleanHome && opts.home) {
-    const home = opts.home;
-    // The home's own path is the runner's choice, so a link there is followed; everything inside it is the agent's.
-    if (statSync(home, { throwIfNoEntry: false })?.isDirectory()) {
-      const claudeDir = opts.claudeConfigDir || path.join(home, ".claude");
-      const codexDir = opts.codexHome || path.join(home, ".codex");
-      const xdgConfig = opts.xdgConfigHome || path.join(home, ".config");
-      for (const dir of [claudeDir, codexDir, xdgConfig]) {
-        const before = removed.length;
-        clearNonFolders(home, dir, removed);
-        // Its program expects the folder to be there, as it was before something took its place.
-        if (removed.length > before) mkdirSync(dir, { recursive: true });
-      }
+  const dotGit = path.join(opts.cwd, ".git");
+  const gitSt = lstatSync(dotGit, { throwIfNoEntry: false });
 
-      // Every harness's own folder: settings, hooks, rules, plugins, tools and agents.
-      for (const { dir, holds } of HOME_FOLDERS) {
-        const moved = dir === ".claude" ? claudeDir : dir === ".codex" ? codexDir : null;
-        for (const d of new Set([path.join(home, dir), moved ?? path.join(home, dir)])) cleanConfigDir(d, holds, removed);
-      }
-      // Claude's state file: read from $CLAUDE_CONFIG_DIR, which every runner sets, and from the home when it isn't set.
-      for (const d of new Set([claudeDir, home])) sanitizeClaudeStateFiles(d, removed);
-
-      // OpenCode: <XDG_CONFIG_HOME>/opencode/* (preserving BOS-4044 node_modules/bun.lock/package.json)
-      cleanOpencodeConfigDir(xdgConfig, removed);
-      cleanOpencodeLogins(home, opts.xdgDataHome || path.join(home, ".local", "share"), removed);
-
-      // Git global config & hooks: ~/.gitconfig, <XDG_CONFIG_HOME>/git/{config,hooks}
-      removeEntrySafe(path.join(home, ".gitconfig"), removed);
-      cleanConfigDir(path.join(xdgConfig, "git"), (n) => n === "config" || n === "hooks", removed);
-
-      // Folders between the home and a working copy inside it (an unfenced runner keeps its copies there): Claude Code and
-      // OpenCode look for project config in every folder above the one they start in.
-      const rel = path.relative(home, opts.cwd);
-      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-        const parts = rel.split(path.sep).slice(0, -1);
-        for (let i = 0; i <= parts.length; i++) {
-          const parent = path.join(home, ...parts.slice(0, i));
-          for (const file of CONFIG_FILES) removeEntrySafe(path.join(parent, file), removed);
-          if (i > 0) for (const { dir, holds } of HOME_FOLDERS) cleanConfigDir(path.join(parent, dir), holds, removed);
+  if (gitSt) {
+    if (gitSt.isSymbolicLink()) throw damagedCopy(`${dotGit} is a link, not a folder`);
+    if (gitSt.isDirectory()) {
+      makeDirWritable(dotGit);
+      // A ticket's copy was already put right with its remotes (Workspaces.mendCopy); this covers any other folder.
+      const gitConfigPath = path.join(dotGit, "config");
+      if (clearUnsafeGitConfig(dotGit, removed)) {
+        const guard = new GitConfigGuard({ PATH: opts.pathEnv ?? process.env.PATH }, (m) => {
+          removed.push(`${gitConfigPath} (${m})`);
+          log(m);
+        });
+        try {
+          await guard.check(gitConfigPath);
+        } catch (err) {
+          // A git at work holds its lock for a moment, and the next run looks again. Any other config that can't be made safe goes.
+          if (lstatSync(`${gitConfigPath}.lock`, { throwIfNoEntry: false })) throw err;
+          removeEntrySafe(gitConfigPath, removed);
+          log(`protected-files: removed ${gitConfigPath}, which git couldn't read or the runner couldn't clean: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
         }
       }
 
-      // Shell start-up files: ~/.bashrc, ~/.profile, ~/.zshrc, ...
-      for (const dotfile of SHELL_STARTUP_FILES) {
-        removeEntrySafe(path.join(home, dotfile), removed);
+      // Clean .git/hooks: whatever stands in the folder's place, and any non-.sample entry (and any symlinked .sample).
+      const hooksDir = path.join(dotGit, "hooks");
+      clearNonFolders(dotGit, hooksDir, removed);
+      if (lstatSync(hooksDir, { throwIfNoEntry: false })) {
+        for (const { name, at } of entriesOf(hooksDir)) {
+          if (!name.endsWith(".sample") || lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink()) removeEntrySafe(at, removed);
+        }
       }
     }
   }
 
-  // 2. Workspace <cwd> Protected files (always cleaned, fenced and unfenced).
-  let config: WorkspaceConfigReset | null = null;
-  if (statSync(opts.cwd, { throwIfNoEntry: false })?.isDirectory()) {
-    const dotGit = path.join(opts.cwd, ".git");
-    const gitSt = lstatSync(dotGit, { throwIfNoEntry: false });
+  // The harness config and hooks in the copy: only what was reviewed is kept.
+  const config = new WorkspaceConfigReset(opts.cwd, opts.reviewed, removed, log);
+  await config.run();
+  return config;
+}
 
-    if (gitSt) {
-      if (gitSt.isSymbolicLink()) throw damagedCopy(`${dotGit} is a link, not a folder`);
-      if (gitSt.isDirectory()) {
-        makeDirWritable(dotGit);
-        // A ticket's copy was already put right with its remotes (Workspaces.mendCopy); this covers any other folder.
-        const gitConfigPath = path.join(dotGit, "config");
-        if (clearUnsafeGitConfig(dotGit, removed)) {
-          const guard = new GitConfigGuard({ PATH: opts.pathEnv ?? process.env.PATH }, (m) => {
-            removed.push(`${gitConfigPath} (${m})`);
-            log(m);
-          });
-          try {
-            await guard.check(gitConfigPath);
-          } catch (err) {
-            // A git at work holds its lock for a moment, and the next run looks again. Any other config that can't be made safe goes.
-            if (lstatSync(`${gitConfigPath}.lock`, { throwIfNoEntry: false })) throw err;
-            removeEntrySafe(gitConfigPath, removed);
-            log(`protected-files: removed ${gitConfigPath}, which git couldn't read or the runner couldn't clean: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
-          }
-        }
+/**
+ * Symlink-safe run-start reset of every Protected file in the agent's home and working copy.
+ * On fenced runs (`opts.fenced`), home clean-up runs inside a Landlock child fenced to `[home]` and copy clean-up runs inside
+ * a Landlock child fenced to `[cwd]`, never falling back to unfenced. Whatever stands in the way is opened, or removed unread,
+ * and the run carries on; it throws only when the copy itself can't be trusted (a `.git` that is a link: the owner deletes
+ * the copy), when the fenced child cannot start, or when something can't be removed.
+ */
+export async function resetProtectedFiles(opts: ResetProtectedFilesOptions): Promise<ResetProtectedFilesResult> {
+  const removed: string[] = [];
+  const log = opts.log ?? (() => {});
 
-        // Clean .git/hooks: whatever stands in the folder's place, and any non-.sample entry (and any symlinked .sample).
-        const hooksDir = path.join(dotGit, "hooks");
-        clearNonFolders(dotGit, hooksDir, removed);
-        if (lstatSync(hooksDir, { throwIfNoEntry: false })) {
-          for (const { name, at } of entriesOf(hooksDir)) {
-            if (!name.endsWith(".sample") || lstatSync(at, { throwIfNoEntry: false })?.isSymbolicLink()) removeEntrySafe(at, removed);
-          }
-        }
-      }
+  // 1. Agent HOME Protected files (fenced agent home, or unfenced container home when cleanHome=true).
+  if (opts.cleanHome && opts.home) {
+    if (opts.fenced) {
+      const res = await runFencedCleanup<PrepareHomeResult>({
+        roots: [opts.home],
+        op: {
+          kind: "prepareAndResetHome",
+          home: opts.home,
+          reset: {
+            cwd: opts.cwd,
+            claudeConfigDir: opts.claudeConfigDir,
+            codexHome: opts.codexHome,
+            xdgConfigHome: opts.xdgConfigHome,
+            xdgDataHome: opts.xdgDataHome,
+          },
+        },
+        log,
+        pathEnv: opts.pathEnv,
+      });
+      removed.push(...res.removed);
+    } else {
+      resetHomeInProcess(
+        {
+          home: opts.home,
+          cwd: opts.cwd,
+          claudeConfigDir: opts.claudeConfigDir,
+          codexHome: opts.codexHome,
+          xdgConfigHome: opts.xdgConfigHome,
+          xdgDataHome: opts.xdgDataHome,
+        },
+        removed,
+      );
     }
+  }
 
-    // The harness config and hooks in the copy: only what was reviewed is kept.
-    config = new WorkspaceConfigReset(opts.cwd, opts.reviewed, removed, log);
-    await config.run();
+  // 2. Workspace <cwd> Protected files (always cleaned, fenced and unfenced).
+  let config: ConfigResetResult | null = null;
+  if (opts.fenced || opts.fencedCwd) {
+    const res = await runFencedCleanup<ResetCwdResult>({
+      roots: [opts.cwd],
+      op: {
+        kind: "resetCwd",
+        cwd: opts.cwd,
+        hasReviewed: Boolean(opts.reviewed),
+        pathEnv: opts.pathEnv,
+      },
+      reviewed: opts.reviewed,
+      log,
+      pathEnv: opts.pathEnv,
+    });
+    removed.push(...res.removed);
+    config = res.config ? configResetResultFrom(res.config) : null;
+  } else {
+    config = await resetCwdInProcess({ cwd: opts.cwd, pathEnv: opts.pathEnv, reviewed: opts.reviewed, log }, removed);
   }
 
   if (removed.length) {

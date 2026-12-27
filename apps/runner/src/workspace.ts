@@ -31,6 +31,7 @@ import { promisify } from "node:util";
 import { createStepWatch, stepLimitMs } from "./check-clock.js";
 import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
+import { runFencedCleanup, type MendCopyResult } from "./fenced-cleanup.js";
 import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
 import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX } from "@boss-man/shared";
 import { damagedCopy, GitConfigGuard, PlainGitError } from "./git-config-guard.js";
@@ -448,10 +449,11 @@ export class Workspaces {
    *   A folder whose .git is a file (an old worktree copy) or is missing is refused (BOS-344).
    * - neither: only `init`/`clone`, which make a repo; run from the repos folder, which is no repo at all.
    */
-  private async git(args: string[], opts: { cwd?: string; env?: Record<string, string>; repo?: string; reads?: string[]; timeoutMs?: number } = {}) {
+  private async git(args: string[], opts: { cwd?: string; env?: Record<string, string>; repo?: string; reads?: string[]; timeoutMs?: number; fence?: boolean } = {}) {
     const repo = opts.repo ?? opts.cwd;
     // A runner fault, not a damaged copy: no agent input reaches here, so nothing tells the owner to delete a folder.
     if (repo && !this.isRepoDir(repo)) throw new Error(`the runner's git only runs in one of its own repos, not ${repo}.`);
+    const useFence = Boolean(opts.fence || this.fenceCloneGit);
     let place: Record<string, string>;
     if (opts.cwd && opts.repo) {
       const kind = lstatSync(path.join(opts.cwd, ".git"), { throwIfNoEntry: false });
@@ -460,7 +462,7 @@ export class Workspaces {
       // Git 2.39's ref store reads a commondir file even with GIT_COMMON_DIR set, so one planted in a clone (which never
       // has one) would move HEAD and the refs to the agent's repo. Refused, not removed.
       if (lstatSync(path.join(gitDir, "commondir"), { throwIfNoEntry: false })) throw damagedCopy(`${opts.cwd} isn't a clone the runner can confirm: its .git has a commondir that points elsewhere.`);
-      await this.configGuard.check(path.join(gitDir, "config"));
+      await this.configGuard.check(path.join(gitDir, "config"), useFence ? opts.cwd : undefined);
       place = { GIT_DIR: gitDir, GIT_COMMON_DIR: gitDir, GIT_WORK_TREE: path.resolve(opts.cwd) };
     } else if (opts.cwd) {
       await this.configGuard.check(path.join(opts.cwd, "config"));
@@ -482,7 +484,7 @@ export class Workspaces {
       extra.GIT_CONFIG_COUNT = String(n);
     }
     // A clone is always fenced (when the runner can fence): its config, hooks and attributes are the agent's to write.
-    if (this.fenceCloneGit && opts.cwd && opts.repo) return this.fencedGit(args, opts.cwd, opts.repo, extra, opts.reads);
+    if (useFence && opts.cwd && opts.repo) return this.fencedGit(args, opts.cwd, opts.repo, extra, opts.reads);
     const env = { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, HTTPS_PROXY: this.baseEnv.HTTPS_PROXY, NO_PROXY: this.baseEnv.NO_PROXY, ...safeGitEnv(extra) };
     if (opts.timeoutMs !== undefined) {
       // Its own process group, so a timeout also ends git's transport helper (git-remote-https, ssh), not just git.
@@ -769,6 +771,36 @@ export class Workspaces {
    */
   private async mendCopy(repo: string, dir: string) {
     const gitDir = path.join(dir, ".git");
+    if (this.fenceCloneGit) {
+      const mended = await runFencedCleanup<MendCopyResult>({
+        roots: [dir],
+        op: { kind: "mendCopy", dir, pathEnv: this.baseEnv.PATH },
+        log: (m) => console.warn(`[runner] ${m}`),
+        pathEnv: this.baseEnv.PATH,
+      });
+      if (mended.needsNewConfig) {
+        console.warn(`[runner] ticket copy ${dir} had no git config the runner could read, so it was given a new one (BOS-4417)`);
+        for (const [key, value] of [["core.repositoryformatversion", "0"], ["core.filemode", "true"], ["core.bare", "false"], ["core.logallrefupdates", "true"]] as const) {
+          await this.git(["config", key, value], { cwd: dir, repo });
+        }
+        await this.addRemotes(repo, dir, await this.remoteUrl(repo));
+      }
+      if (mended.indexRemoved) {
+        console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
+        await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
+      } else if (mended.indexIsFile) {
+        const err = await this.git(["ls-files", "--", ":(top,literal).git"], { cwd: dir, repo }).then(
+          () => "",
+          (e: unknown) => String((e as Error)?.message ?? e) + String((e as { stderr?: string })?.stderr ?? ""),
+        );
+        if (/index file|bad signature|bad index/i.test(err)) {
+          await runFencedCleanup({ roots: [dir], op: { kind: "removeIndex", dir }, pathEnv: this.baseEnv.PATH });
+          console.warn(`[runner] ticket copy ${dir} had a git index the runner could not read, so it was made again from its last commit (BOS-4417)`);
+          await this.git(["read-tree", "HEAD"], { cwd: dir, repo });
+        }
+      }
+      return;
+    }
     if (!lstatSync(gitDir, { throwIfNoEntry: false })?.isDirectory()) return;
     openCopy(dir);
     await this.mendConfig(repo, dir, gitDir);
@@ -776,9 +808,9 @@ export class Workspaces {
   }
 
   /** The copy's index entries as [tag, path]: `H` is an ordinary one, `S` one git doesn't look for on disk (skip-worktree). */
-  private async indexTags(repo: string, dir: string, readOnly = false): Promise<Array<[string, string]>> {
+  private async indexTags(repo: string, dir: string, readOnly = false, fence = false): Promise<Array<[string, string]>> {
     const args = readOnly ? ["--no-optional-locks", "ls-files", "-v", "-z"] : ["ls-files", "-v", "-z"];
-    const out = await this.git(args, { cwd: dir, repo, ...(readOnly ? { env: { GIT_OPTIONAL_LOCKS: "0" } } : {}) });
+    const out = await this.git(args, { cwd: dir, repo, fence, ...(readOnly ? { env: { GIT_OPTIONAL_LOCKS: "0" } } : {}) });
     return out.split("\0").filter(Boolean).map((e) => [e[0]!, e.slice(2)]);
   }
 
@@ -787,8 +819,8 @@ export class Workspaces {
     for (let i = 0; i < paths.length; i += 300) await run(paths.slice(i, i + 300));
   }
 
-  private async setSkipped(repo: string, dir: string, paths: string[], skip: boolean) {
-    await this.forPaths(paths, (some) => this.gitWaitingForLocks(["update-index", skip ? "--skip-worktree" : "--no-skip-worktree", "--", ...some], dir, repo));
+  private async setSkipped(repo: string, dir: string, paths: string[], skip: boolean, fence = false) {
+    await this.forPaths(paths, (some) => this.gitWaitingForLocks(["update-index", skip ? "--skip-worktree" : "--no-skip-worktree", "--", ...some], dir, repo, fence));
   }
 
   /**
@@ -801,16 +833,17 @@ export class Workspaces {
    * What the reset took out is taken out of the index too, so a planted file that was also staged is not committed next.
    * In the middle of a merge only the first of these is done: the index then holds the merge.
    */
-  async setAside(spec: Pick<WorkspaceSpec, "projectId">, dir: string, config: ConfigResetResult): Promise<SetAside> {
+  async setAside(spec: Pick<WorkspaceSpec, "projectId">, dir: string, config: ConfigResetResult, opts?: { fenced?: boolean }): Promise<SetAside> {
     const repo = this.repoDir(spec.projectId);
+    const useFence = Boolean(opts?.fenced || this.fenceCloneGit);
     const before = readSetAside(dir);
     const stillLeft = asLeft(dir);
     const head = new Map<string, ReviewedEntry>();
-    for (const line of (await this.git(["ls-tree", "-r", "-z", "--full-tree", "HEAD"], { cwd: dir, repo })).split("\0")) {
+    for (const line of (await this.git(["ls-tree", "-r", "-z", "--full-tree", "HEAD"], { cwd: dir, repo, fence: useFence })).split("\0")) {
       const m = /^(1[02]0\d{3}) blob ([0-9a-f]+)\t([\s\S]+)$/.exec(line);
       if (m && (before.has(m[3]!) || config.covers(m[3]!))) head.set(m[3]!, { mode: m[1]!, oid: m[2]! });
     }
-    const tags = new Map((await this.indexTags(repo, dir)).map(([tag, p]) => [p, tag]));
+    const tags = new Map((await this.indexTags(repo, dir, false, useFence)).map(([tag, p]) => [p, tag]));
     const aside = new Map<string, ReviewedEntry | null>();
     const putBack: string[] = [];
     for (const [rel, entry] of head) {
@@ -823,27 +856,46 @@ export class Workspaces {
     const merging = lstatSync(path.join(dir, ".git", "MERGE_HEAD"), { throwIfNoEntry: false }) !== undefined;
 
     // Written before git is told, so a runner that dies in between leaves no file git ignores and nobody knows of.
-    writeSetAside(dir, aside);
-    await this.setSkipped(repo, dir, [...head.keys()].filter((p) => tags.get(p) === "S" && !aside.has(p)), false);
+    if (useFence) {
+      if (aside.size > 0 || lstatSync(path.join(dir, ".git", "bossman-set-aside.json"), { throwIfNoEntry: false }) !== undefined) {
+        await runFencedCleanup({ roots: [dir], op: { kind: "writeSetAside", dir, list: Object.fromEntries(aside) }, pathEnv: this.baseEnv.PATH });
+      }
+    } else {
+      writeSetAside(dir, aside);
+    }
+    await this.setSkipped(repo, dir, [...head.keys()].filter((p) => tags.get(p) === "S" && !aside.has(p)), false, useFence);
     if (!merging) {
       const literal = (paths: string[]) => paths.map((p) => `:(top,literal)${p}`);
-      await this.forPaths(literal([...config.touched]), (some) => this.gitWaitingForLocks(["reset", "--quiet", "HEAD", "--", ...some], dir, repo));
-      await this.forPaths(literal(putBack), (some) => this.gitWaitingForLocks(["checkout", "--quiet", "HEAD", "--", ...some], dir, repo));
-      for (const rel of new Set([...config.touched, ...[...before.keys()].filter(stillLeft)])) {
-        const at = path.join(dir, rel);
-        if (!head.has(rel) && (onDisk(dir, rel, "")?.mode ?? "040000") !== "040000") removeEntrySafe(at, []);
+      await this.forPaths(literal([...config.touched]), (some) => this.gitWaitingForLocks(["reset", "--quiet", "HEAD", "--", ...some], dir, repo, useFence));
+      await this.forPaths(literal(putBack), (some) => this.gitWaitingForLocks(["checkout", "--quiet", "HEAD", "--", ...some], dir, repo, useFence));
+      const toRemove = [...new Set([...config.touched, ...[...before.keys()].filter(stillLeft)])].filter((rel) => !head.has(rel));
+      if (toRemove.length) {
+        if (useFence) {
+          await runFencedCleanup({ roots: [dir], op: { kind: "removeNonDirs", dir, rels: toRemove }, pathEnv: this.baseEnv.PATH });
+        } else {
+          for (const rel of toRemove) {
+            const at = path.join(dir, rel);
+            if ((onDisk(dir, rel, "")?.mode ?? "040000") !== "040000") removeEntrySafe(at, []);
+          }
+        }
       }
     }
     // Entries that clash in a merge (M) can't be flagged and are the agent's to settle; git shows them whatever is on disk.
-    const flagged = new Map((await this.indexTags(repo, dir)).map(([tag, p]) => [p, tag]));
-    await this.setSkipped(repo, dir, [...aside.keys()].filter((p) => /^h$/i.test(flagged.get(p) ?? "")), true);
+    const flagged = new Map((await this.indexTags(repo, dir, false, useFence)).map(([tag, p]) => [p, tag]));
+    await this.setSkipped(repo, dir, [...aside.keys()].filter((p) => /^h$/i.test(flagged.get(p) ?? "")), true, useFence);
     return { setAside: [...aside.keys()].sort(), takenOut };
   }
 
   /** Makes a copy an ordinary one again, with nothing set aside, before the runner checks another commit out over it. */
   private async clearSetAside(repo: string, dir: string) {
     await this.setSkipped(repo, dir, (await this.indexTags(repo, dir)).filter(([tag]) => tag === "S").map(([, p]) => p), false);
-    writeSetAside(dir, new Map());
+    if (this.fenceCloneGit) {
+      if (lstatSync(path.join(dir, ".git", "bossman-set-aside.json"), { throwIfNoEntry: false }) !== undefined) {
+        await runFencedCleanup({ roots: [dir], op: { kind: "writeSetAside", dir, list: {} }, pathEnv: this.baseEnv.PATH });
+      }
+    } else {
+      writeSetAside(dir, new Map());
+    }
   }
 
   /**
@@ -962,13 +1014,24 @@ export class Workspaces {
   }
 
   /**
-   * Whether there is a copy in this folder. It is opened first (BOS-4417): to a runner that can't look into a folder left
-   * closed (`chmod 000`), a ticket's copy is a half-made one, and a new one would be put in its place.
+   * Whether there is a copy in this folder. A closed copy (`chmod 000`) is opened first (BOS-4417), inside the Landlock
+   * fence on fenced runners, so a copy left closed is never mistaken for a half-made one.
    */
-  private hasCopy(dir: string): boolean {
-    openFolder(dir);
-    openFolder(path.join(dir, ".git"));
-    return existsSync(path.join(dir, ".git"));
+  private async hasCopy(dir: string): Promise<boolean> {
+    const dirSt = lstatSync(dir, { throwIfNoEntry: false });
+    if (!dirSt?.isDirectory()) return false;
+    const dirClosed = (dirSt.mode & 0o700) !== 0o700;
+    const gitSt = dirClosed ? null : lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false });
+    const gitClosed = gitSt?.isDirectory() && (gitSt.mode & 0o700) !== 0o700;
+    if (dirClosed || gitClosed) {
+      if (this.fenceCloneGit) {
+        await runFencedCleanup({ roots: [dir], op: { kind: "openCopy", dir }, pathEnv: this.baseEnv.PATH });
+      } else {
+        openFolder(dir);
+        openFolder(path.join(dir, ".git"));
+      }
+    }
+    return lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false }) !== undefined;
   }
 
   /**
@@ -976,7 +1039,7 @@ export class Workspaces {
    * the way is cleared first (BOS-634).
    */
   private async addCopy(repo: string, dir: string, commit: string, branch: string | null) {
-    if (existsSync(dir) && !this.hasCopy(dir)) {
+    if (existsSync(dir) && !(await this.hasCopy(dir))) {
       if (this.fenceCloneGit) await this.clear(dir, true);
       else removeEntrySafe(dir, []);
     }
@@ -998,7 +1061,7 @@ export class Workspaces {
     // may read the clone and the shared repo and write only its own temp folder. The shared repo's
     // side checks every object it takes.
     // The upload-pack reads the clone's config without going through git(), so it's checked here (BOS-332).
-    if (lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isDirectory()) await this.configGuard.check(path.join(dir, ".git", "config"));
+    if (lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isDirectory()) await this.configGuard.check(path.join(dir, ".git", "config"), this.fenceCloneGit ? dir : undefined);
     const tmp = this.fenceCloneGit ? this.scratch("upload-pack") : null;
     try {
       const uploadPack = tmp
@@ -1025,7 +1088,7 @@ export class Workspaces {
 
       await this.cloneIfMissing(spec, auth);
 
-      if (this.hasCopy(dir)) {
+      if (await this.hasCopy(dir)) {
         // An old-style worktree copy is refused with its reason (BOS-344), not turned into a clone or reused.
         if (isOldStyleCopy(dir)) throw new PlainGitError(oldStyleCopyMessage(dir));
         await this.mendCopy(repo, dir);
@@ -1072,9 +1135,9 @@ export class Workspaces {
    */
   private async reopen(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<string> {
     const dir = this.ticketDir(spec.ticketId);
-    if (this.hasCopy(dir)) return dir;
+    if (await this.hasCopy(dir)) return dir;
     return this.withRepoLock(spec.projectId, async () => {
-      if (this.hasCopy(dir)) return dir;
+      if (await this.hasCopy(dir)) return dir;
       const repo = this.repoDir(spec.projectId);
       const branch = branchFor(spec.ticketId);
       const has = existsSync(repo) && (await this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: repo }).then(() => true, () => false));
@@ -1097,7 +1160,7 @@ export class Workspaces {
   async head(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<string> {
     const dir = this.ticketDir(spec.ticketId);
     const repo = this.repoDir(spec.projectId);
-    if (this.hasCopy(dir)) return this.git(["rev-parse", "HEAD"], { cwd: dir, repo });
+    if (await this.hasCopy(dir)) return this.git(["rev-parse", "HEAD"], { cwd: dir, repo });
     const none = "That ticket has no workspace or branch on this runner.";
     if (!existsSync(path.join(repo, "HEAD"))) throw new Error(none);
     return this.git(["rev-parse", "--verify", "--quiet", `refs/heads/${branchFor(spec.ticketId)}^{commit}`], { cwd: repo }).catch(() => {
@@ -1129,7 +1192,7 @@ export class Workspaces {
       const dev = this.ticketDir(spec.ticketId);
       const dir = this.reviewDir(spec.ticketId);
       let commit: string;
-      if (this.hasCopy(dev)) {
+      if (await this.hasCopy(dev)) {
         await this.mendCopy(repo, dev);
         commit = await this.snapshot(repo, dev);
         // The snapshot is only in the clone's own objects: the shared repo, which the review copy reads, needs it too.
@@ -1148,7 +1211,7 @@ export class Workspaces {
       // disposable (installed packages are reinstalled), and nothing here works on a worktree any more.
       if (isOldStyleCopy(dir)) await this.clear(dir, true);
       let ready = false;
-      if (this.hasCopy(dir)) {
+      if (await this.hasCopy(dir)) {
         await this.mendCopy(repo, dir);
         // Git leaves a file it was told not to look at as it is on disk, even for `checkout --force`.
         await this.clearSetAside(repo, dir);
@@ -1185,12 +1248,13 @@ export class Workspaces {
    * the review never started. So it waits and tries again until the deadline; a lock file older than a minute is a crashed
    * git's and is removed. Any other failure is thrown at once, and the fence is the same on every try.
    */
-  private async gitWaitingForLocks(args: string[], dir: string, repo: string) {
+  private async gitWaitingForLocks(args: string[], dir: string, repo: string, fence = false) {
     const deadline = Date.now() + this.reviewLockWaitMs;
+    const useFence = Boolean(fence || this.fenceCloneGit);
     let removedStale = false;
     for (;;) {
       try {
-        return await this.git(args, { cwd: dir, repo });
+        return await this.git(args, { cwd: dir, repo, fence: useFence });
       } catch (err) {
         const text = gitFailureText(err);
         const lock = /Unable to create '([^']+\.lock)'/.exec(text)?.[1];
@@ -1199,7 +1263,8 @@ export class Workspaces {
         const mtime = path.resolve(lock).startsWith(gitDir) ? statSync(lock, { throwIfNoEntry: false })?.mtimeMs : undefined;
         if (!removedStale && mtime !== undefined && Date.now() - mtime > this.reviewStaleLockMs) {
           removedStale = true;
-          rmSync(lock, { force: true });
+          if (useFence) await runFencedCleanup({ roots: [dir], op: { kind: "removeFile", path: lock }, pathEnv: this.baseEnv.PATH });
+          else rmSync(lock, { force: true });
         } else if (Date.now() >= deadline) throw err;
         else await new Promise((r) => setTimeout(r, 250));
       }
@@ -1512,9 +1577,9 @@ export class Workspaces {
       const dir = this.ticketDir(spec.ticketId);
       // The reviewer's copy goes with the ticket; nothing in it is kept.
       const review = this.reviewDir(spec.ticketId);
-      if (this.hasCopy(review)) await this.clear(review, true);
+      if (await this.hasCopy(review)) await this.clear(review, true);
       await this.gitCode(["update-ref", "-d", this.reviewRef(spec.ticketId)], { cwd: repo });
-      if (!this.hasCopy(dir)) return { savedPatch: false };
+      if (!(await this.hasCopy(dir))) return { savedPatch: false };
       // An old-style copy is refused and reported (the next disk report names it), never deleted here (BOS-344).
       if (isOldStyleCopy(dir)) throw new PlainGitError(oldStyleCopyMessage(dir));
       // The branch is all that's kept of a clone, so it must reach the shared repo before the clone goes.
@@ -1563,7 +1628,7 @@ export class Workspaces {
     // A symlink in the worktree mustn't lead outside it.
     // A file that can hold permissions is given as its branch has it, as in the review's diff (BOS-4417).
     const committed = isConfigPath(rel) || asLeft(dir)(rel);
-    if (!committed && this.hasCopy(dir) && inTree.startsWith(dir + path.sep) && existsSync(inTree) && realpathSync(inTree).startsWith(realpathSync(dir) + path.sep)) {
+    if (!committed && (await this.hasCopy(dir)) && inTree.startsWith(dir + path.sep) && existsSync(inTree) && realpathSync(inTree).startsWith(realpathSync(dir) + path.sep)) {
       data = readFileSync(inTree);
       from = "worktree";
     } else {
@@ -1765,7 +1830,7 @@ export class Workspaces {
    */
   async checkpoint(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, label: string, by?: string): Promise<{ turn: number; commit: string; files: number } | null> {
     const dir = this.ticketDir(spec.ticketId);
-    if (!this.hasCopy(dir)) return null;
+    if (!(await this.hasCopy(dir))) return null;
     // Before and after every turn, recorded or not (a commit can leave the files unchanged), so the
     // shared repo is never more than a turn behind a clone's branch. BOS-1544: even when recording fails (a file git
     // can't read, a lock), the branch is still synced, so one bad checkpoint can't leave the branch behind for good.
@@ -1869,7 +1934,7 @@ export class Workspaces {
       const repo = this.repoDir(spec.projectId);
       if (!existsSync(path.join(repo, "HEAD"))) return { status: "refused", reason: "this runner has no copy of that project's repo." };
       const dir = this.ticketDir(spec.ticketId);
-      if (this.hasCopy(dir)) {
+      if (await this.hasCopy(dir)) {
         const dirty = await this.uncommitted(repo, dir);
         if (dirty) return { status: "refused", reason: "the ticket's copy has uncommitted changes.", ...("files" in dirty ? { files: dirty.files } : {}) };
         if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
@@ -2470,7 +2535,7 @@ export class Workspaces {
       const repo = this.repoDir(spec.projectId);
       const dir = this.ticketDir(spec.ticketId);
       const branch = `refs/heads/${branchFor(spec.ticketId)}`;
-      if (this.hasCopy(dir)) {
+      if (await this.hasCopy(dir)) {
         const dirty = await this.uncommitted(repo, dir);
         if (dirty) return dirty;
         if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);
@@ -2511,7 +2576,7 @@ export class Workspaces {
     const keep = `refs/bossman/merge/${spec.ticketId}`;
     return this.withRepoLock(spec.projectId, async (): Promise<MergeResult> => {
       const ticketDir = this.ticketDir(spec.ticketId);
-      if (this.hasCopy(ticketDir)) {
+      if (await this.hasCopy(ticketDir)) {
         const dirty = await this.uncommitted(repo, ticketDir);
         if (dirty) return dirty;
         // Both phases sync: finish then sees a commit made since prepare as a changed tree (main_moved).
@@ -3122,7 +3187,7 @@ export class Workspaces {
       const repo = this.repoDir(spec.projectId);
       const dir = this.ticketDir(spec.ticketId);
       const name = branchFor(spec.ticketId);
-      if (this.hasCopy(dir)) {
+      if (await this.hasCopy(dir)) {
         const dirty = await this.uncommitted(repo, dir);
         if (dirty) return dirty;
         if (isClone(dir)) await this.syncBranch(repo, dir, spec.ticketId);

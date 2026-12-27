@@ -20,7 +20,8 @@ import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } f
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
-import { applyProtectedLaunchEnv, CLAUDE_MANAGED_SETTINGS, clearNonFolders, mergeCodexConfig, openFolder, resetProtectedFiles, type ConfigResetResult, type ReviewedFiles } from "./protected-files.js";
+import { applyProtectedLaunchEnv, CLAUDE_MANAGED_SETTINGS, clearNonFolders, mergeCodexConfig, realDirsUnder, resetProtectedFiles, type ConfigResetResult, type ReviewedFiles } from "./protected-files.js";
+import { FencedCleanupError, runFencedCleanup, type PrepareHomeOp, type PrepareHomeResult } from "./fenced-cleanup.js";
 import { setAsideNote } from "./set-aside.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
 import { clearOpencodeStoreSettings } from "./opencode-store.js";
@@ -788,18 +789,6 @@ export function defaultBin(agentKind: string, claudeAdapter?: string): string {
   const manifest = require(`${pkg}/package.json`) as { bin: Record<string, string> | string };
   const rel = typeof manifest.bin === "string" ? manifest.bin : Object.values(manifest.bin)[0]!;
   return path.join(path.dirname(require.resolve(`${pkg}/package.json`)), rel);
-}
-
-/** Makes base/rel folder by folder, refusing to go through anything that isn't a real folder (a link). */
-function realDirsUnder(base: string, rel: string): boolean {
-  let at = base;
-  for (const part of rel.split(path.sep).filter(Boolean)) {
-    at = path.join(at, part);
-    const st = lstatSync(at, { throwIfNoEntry: false });
-    if (!st) mkdirSync(at);
-    else if (!st.isDirectory()) return false;
-  }
-  return true;
 }
 
 /** Where fenced runs' temp folders go: one per run, outside every agent's home (BOS-555). */
@@ -1789,17 +1778,9 @@ export class SessionManager {
     this.liveTmpNames.add(tmpName);
     const tmp = path.join(tmpRoot, tmpName);
     const dirs = { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"), XDG_CONFIG_HOME: path.join(home, ".config"), XDG_CACHE_HOME: path.join(home, ".cache"), XDG_DATA_HOME: path.join(home, ".local", "share"), XDG_STATE_HOME: path.join(home, ".local", "state") };
+    // Only `home` itself is created here under runner-owned `agentsRoot`; everything inside `home` (opening, clearing non-folders,
+    // creating subdirectories, closing OpenCode's config folder, linking Claude memory) runs inside the Landlock clean-up child.
     mkdirSync(home, { recursive: true });
-    openFolder(home);
-    const cleared: string[] = [];
-    for (const d of Object.values(dirs)) {
-      // BOS-4417: a link or file an earlier run left where a folder goes is removed itself; it must not stop every later run.
-      clearNonFolders(home, d, cleared);
-      if (!realDirsUnder(home, path.relative(home, d))) throw new Error(`${path.relative(home, d)} in the agent's home isn't a folder.`);
-    }
-    if (cleared.length) this.opts.log?.(`run ${cmd.runId}: removed what stood where the agent's folders go: ${cleared.join(", ")}`);
-    // BOS-4044: OpenCode's first start on a config folder with no plugin install balloons to 3 to 8+ GB; closed here, before it starts.
-    if (cmd.agentKind === "opencode") this.closeOpencodeConfigHome(dirs.XDG_CONFIG_HOME);
     // No agent is granted the root, but its parts are still made only through real folders, as the home's are.
     mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
     // A leftover with this run's id (a crash mid-start) goes first; rmSync removes a link, never what it points at.
@@ -1829,6 +1810,7 @@ export class SessionManager {
       readOnlyExtra.push(grant.readOnly);
     }
     let repo: ReturnType<typeof repoGrant> | undefined;
+    let memoryLink: { target: string; link: string } | undefined;
     if (cmd.workspace && this.opts.workspaces) {
       repo = repoGrant(this.opts.workspaces.repoDir(cmd.workspace.projectId));
       // Claude Code keeps a project's auto-memory under its config folder, keyed by the git root: the
@@ -1839,10 +1821,7 @@ export class SessionManager {
         const memory = path.join(shared, "projects", claudeProjectSlug(repo.bare), "memory");
         const link = path.join(dirs.CLAUDE_CONFIG_DIR, "projects", claudeProjectSlug(cmd.cwd), "memory");
         mkdirSync(memory, { recursive: true });
-        // The agent owns its folder and could swap a parent for a link elsewhere, so the runner
-        // makes folders and its link only through real folders. The grant is the shared folder either way.
-        clearNonFolders(home, path.dirname(link), []);
-        if (realDirsUnder(home, path.relative(home, path.dirname(link))) && !lstatSync(link, { throwIfNoEntry: false })) symlinkSync(memory, link);
+        memoryLink = { target: memory, link };
         readWrite.push(memory);
       }
     }
@@ -1873,7 +1852,14 @@ export class SessionManager {
     // BOS-3379: a Google run is granted its own agy folder (with its private copy of the sign-in), never the shared one.
     if (extra) readWrite.push(...extra.readWrite);
     const rules = fenceProfile({ cwd: cmd.cwd, home, tmp, repo, readOnly, readWrite });
-    return { command: fencedCommand(rules, bin, args), tmp, rules };
+    const homePrep: Pick<PrepareHomeOp, "home" | "dirs" | "closeOpencodeConfig" | "memoryLink"> = {
+      home,
+      dirs: Object.values(dirs),
+      // BOS-4044: OpenCode's first start on a config folder with no plugin install balloons to 3 to 8+ GB; closed inside the fence.
+      ...(cmd.agentKind === "opencode" ? { closeOpencodeConfig: dirs.XDG_CONFIG_HOME } : {}),
+      ...(memoryLink ? { memoryLink } : {}),
+    };
+    return { command: fencedCommand(rules, bin, args), tmp, rules, homePrep };
   }
 
   private async start(cmd: StartCommand) {
@@ -2115,6 +2101,7 @@ export class SessionManager {
     let launch = { bin, args: launchArgs };
     let fenced: boolean | undefined;
     let runTmp: string | null = null;
+    let homePrep: Pick<PrepareHomeOp, "home" | "dirs" | "closeOpencodeConfig" | "memoryLink"> | null = null;
     const dropTmp = () => {
       dropAgy();
       if (!runTmp) return;
@@ -2132,6 +2119,7 @@ export class SessionManager {
           launch = set.command;
           runTmp = set.tmp;
           outer = set.rules;
+          homePrep = set.homePrep;
           fenced = true;
         }
       }
@@ -2178,29 +2166,71 @@ export class SessionManager {
     // and the tmp sweep leave alone: /tmp is gone at the next restart, and so is the session's own temp folder.
     if (cmd.workspace) this.rescueTmp(cmd.workspace.ticketId, [tmpdir(), ...(runTmp ? [runTmp] : [])]);
     // BOS-4417: reset every Protected file (harness settings/hooks, git config/hooks, shell start-up files) before
-    // the adapter spawns, on both fenced and unfenced runs. What stands in a folder's or config's place is removed and the run
-    // goes on; only a copy that can't be trusted, or something that can't be removed, ends it.
+    // the adapter spawns, on both fenced and unfenced runs. On fenced runs, home preparation + home reset + OpenCode DB clean-up
+    // run inside ONE Landlock child fenced strictly to `[home]`, and copy reset runs inside a second child fenced strictly to `[cwd]`.
+    // Never falls back to unfenced if the fenced process cannot start.
     const cleanHome = fenced || ownHome;
+    const hostCanFence = (this.opts.fence?.level ?? "unavailable") !== "unavailable";
+    const warnLog = (m: string) => emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${m}` });
     let config: ConfigResetResult | null;
     try {
-      ({ config } = await resetProtectedFiles({
-        cwd: cmd.cwd,
-        home: env.HOME,
-        claudeConfigDir: env.CLAUDE_CONFIG_DIR,
-        codexHome: env.CODEX_HOME,
-        xdgConfigHome: env.XDG_CONFIG_HOME,
-        xdgDataHome: env.XDG_DATA_HOME,
-        cleanHome,
-        pathEnv: env.PATH,
-        reviewed,
-        log: (m) => emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${m}` }),
-      }));
-      // OpenCode takes settings from its own database too, and only an OpenCode run reads it.
-      const dataHome = cmd.agentKind === "opencode" && cleanHome ? opencodeDataHomeOf(env) : null;
-      if (dataHome) {
-        const cleared: string[] = [];
-        await clearOpencodeStoreSettings(dataHome, cleared);
-        for (const c of cleared) emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: cleared settings an earlier run left in OpenCode's database: ${c}` });
+      if (fenced && homePrep) {
+        const dataHome = cmd.agentKind === "opencode" ? opencodeDataHomeOf(env) : null;
+        const homeRes = await runFencedCleanup<PrepareHomeResult>({
+          roots: [homePrep.home],
+          op: {
+            kind: "prepareAndResetHome",
+            ...homePrep,
+            reset: {
+              cwd: cmd.cwd,
+              claudeConfigDir: env.CLAUDE_CONFIG_DIR,
+              codexHome: env.CODEX_HOME,
+              xdgConfigHome: env.XDG_CONFIG_HOME,
+              xdgDataHome: env.XDG_DATA_HOME,
+            },
+            ...(dataHome ? { opencodeStore: { dataHome } } : {}),
+          },
+          log: warnLog,
+          pathEnv: env.PATH,
+        });
+        if (homeRes.dirsCleared.length) this.opts.log?.(`run ${cmd.runId}: removed what stood where the agent's folders go: ${homeRes.dirsCleared.join(", ")}`);
+        if (homeRes.opencodeConfig) {
+          if (homeRes.opencodeConfig.removed.length) this.opts.log?.(`removed planted OpenCode config before a run started: ${homeRes.opencodeConfig.removed.join(", ")}`);
+          if (!homeRes.opencodeConfig.closed) this.opts.log?.("OpenCode's config folder could not be made read-only (the runner runs as root): its first start may install its plugin and use 3 GB or more.");
+        }
+        if (homeRes.removed.length) {
+          warnLog(`protected-files: cleaned ${homeRes.removed.length} path(s) before run start: ${homeRes.removed.slice(0, 200).join(", ")}${homeRes.removed.length > 200 ? ", ..." : ""}`);
+        }
+        for (const c of homeRes.opencodeStoreCleared) warnLog(`cleared settings an earlier run left in OpenCode's database: ${c}`);
+        ({ config } = await resetProtectedFiles({
+          cwd: cmd.cwd,
+          cleanHome: false,
+          fenced: true,
+          pathEnv: env.PATH,
+          reviewed,
+          log: warnLog,
+        }));
+      } else {
+        ({ config } = await resetProtectedFiles({
+          cwd: cmd.cwd,
+          home: env.HOME,
+          claudeConfigDir: env.CLAUDE_CONFIG_DIR,
+          codexHome: env.CODEX_HOME,
+          xdgConfigHome: env.XDG_CONFIG_HOME,
+          xdgDataHome: env.XDG_DATA_HOME,
+          cleanHome,
+          fencedCwd: hostCanFence,
+          pathEnv: env.PATH,
+          reviewed,
+          log: warnLog,
+        }));
+        // OpenCode takes settings from its own database too, and only an OpenCode run reads it.
+        const dataHome = cmd.agentKind === "opencode" && cleanHome ? opencodeDataHomeOf(env) : null;
+        if (dataHome) {
+          const cleared: string[] = [];
+          await clearOpencodeStoreSettings(dataHome, cleared);
+          for (const c of cleared) emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: cleared settings an earlier run left in OpenCode's database: ${c}` });
+        }
       }
     } catch (err) {
       dropSkills();
@@ -2215,8 +2245,15 @@ export class SessionManager {
     let settingsNote: ReturnType<typeof setAsideNote> = null;
     if (cmd.workspace && this.opts.workspaces && config) {
       try {
-        settingsNote = setAsideNote(await this.opts.workspaces.setAside(cmd.workspace, cmd.cwd, config), Boolean(cmd.workspace.review));
+        settingsNote = setAsideNote(await this.opts.workspaces.setAside(cmd.workspace, cmd.cwd, config, { fenced: fenced === true }), Boolean(cmd.workspace.review));
       } catch (err) {
+        if (err instanceof FencedCleanupError) {
+          dropSkills();
+          dropTmp();
+          const plain = "This run didn't start because the runner couldn't clear settings an earlier run left in the agent's folders. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.";
+          emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: withDetails(plain, String(err.message).slice(0, 500)) });
+          return;
+        }
         emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: couldn't tell git which settings files start on their reviewed version, so a committed change to one shows as undone: ${String((err as Error)?.message ?? err).slice(0, 300)}` });
       }
     }

@@ -48,6 +48,7 @@ export async function ticketProject(root: string, fenced: boolean, files: Record
   git(remote, "commit", "-qm", "start");
   const workspacesRoot = path.join(root, "workspaces");
   const workspaces = new Workspaces(workspacesRoot);
+  if (fenced) workspaces.fenceCloneGit = true;
   const spec = { projectId: randomUUID(), ticketId: randomUUID(), repoUrl: remote, baseRef: "main" };
   const cwd = (await workspaces.ensure(spec)).path;
   const agentId = randomUUID();

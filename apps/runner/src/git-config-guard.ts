@@ -15,8 +15,17 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { promisify } from "node:util";
+import { removalRules } from "./agent-history.js";
+import { fencedCommand } from "./fence.js";
 
 const run = promisify(execFile);
+
+function runGit(args: string[], env: Record<string, string | undefined>, fenceRoot?: string) {
+  const fullEnv = { ...env, ...GUARD_ENV } as NodeJS.ProcessEnv;
+  if (!fenceRoot) return run("git", args, { env: fullEnv, maxBuffer: 64 * 1024 * 1024 });
+  const cmd = fencedCommand(removalRules(fenceRoot), "git", args);
+  return run(cmd.bin, cmd.args, { env: fullEnv, maxBuffer: 64 * 1024 * 1024 });
+}
 
 /**
  * A git refusal already worded for the owner (BOS-3771): a plain sentence first, the file and keys after "Details:".
@@ -81,8 +90,8 @@ const GUARD_ENV = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GI
  * reading it runs nothing. `--null` puts each entry as key, newline, value, NUL (no newline when
  * the key has no value), so a value with newlines can't fake a key.
  */
-async function listKeys(file: string, env: Record<string, string | undefined>): Promise<string[]> {
-  const { stdout } = await run("git", ["config", "--file", file, "--no-includes", "--list", "--null"], { env: { ...env, ...GUARD_ENV } as NodeJS.ProcessEnv, maxBuffer: 64 * 1024 * 1024 });
+async function listKeys(file: string, env: Record<string, string | undefined>, fenceRoot?: string): Promise<string[]> {
+  const { stdout } = await runGit(["config", "--file", file, "--no-includes", "--list", "--null"], env, fenceRoot);
   return stdout
     .split("\0")
     .filter(Boolean)
@@ -122,9 +131,9 @@ export class GitConfigGuard {
     private readonly log: GuardLog = (m) => console.warn(`[runner] ${m}`),
   ) {}
 
-  async check(file: string): Promise<void> {
+  async check(file: string, fenceRoot?: string): Promise<void> {
     const prev = this.busy.get(file) ?? Promise.resolve();
-    const next = prev.catch(() => undefined).then(() => this.checkNow(file));
+    const next = prev.catch(() => undefined).then(() => this.checkNow(file, fenceRoot));
     this.busy.set(file, next);
     try {
       await next;
@@ -145,13 +154,13 @@ export class GitConfigGuard {
     }
   }
 
-  private async checkNow(file: string): Promise<void> {
+  private async checkNow(file: string, fenceRoot?: string): Promise<void> {
     const before = this.hash(file);
     if (before === null || this.clean.get(file) === before) return;
     const env = { PATH: this.env.PATH };
-    const bad = [...new Set((await listKeys(file, env)).filter((k) => !allowedKey(k)))];
+    const bad = [...new Set((await listKeys(file, env, fenceRoot)).filter((k) => !allowedKey(k)))];
     for (const key of bad) {
-      const failed = await run("git", ["config", "--file", file, "--unset-all", key], { env: { ...env, ...GUARD_ENV } as NodeJS.ProcessEnv }).then(
+      const failed = await runGit(["config", "--file", file, "--unset-all", key], env, fenceRoot).then(
         () => null,
         (err: { stderr?: string }) => String(err.stderr ?? ""),
       );
@@ -170,14 +179,14 @@ export class GitConfigGuard {
           this.log(`git config guard: couldn't remove ${key} from ${file}, and won't remove its whole [${section}] section (BOS-797)`);
           continue;
         }
-        await run("git", ["config", "--file", file, "--remove-section", section], { env: { ...env, ...GUARD_ENV } as NodeJS.ProcessEnv }).catch(() => undefined);
+        await runGit(["config", "--file", file, "--remove-section", section], env, fenceRoot).catch(() => undefined);
       }
       this.log(`git config guard: removed ${key} from ${file} (not on the runner's allowlist, BOS-332)`);
     }
     // Hashed on both sides of the verifying read: only content that was the same throughout is remembered as clean,
     // so a write landing mid-check is looked at again next time instead of being cached.
     const h1 = this.hash(file);
-    const left = (await listKeys(file, env)).filter((k) => !allowedKey(k));
+    const left = (await listKeys(file, env, fenceRoot)).filter((k) => !allowedKey(k));
     if (left.length)
       throw new PlainGitError(
         `The runner stopped because a git setting it doesn't allow keeps coming back. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help. Details: ${file} still holds ${[...new Set(left)].join(", ")}, which the runner couldn't remove.`,
