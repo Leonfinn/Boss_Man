@@ -151,6 +151,51 @@ describe("ask the CEO for advice", () => {
     expect((await row(c, d.id)).status).toBe("open");
   });
 
+  // BOS-4666: a setup card's old steps must not survive under "nothing to press", and leaving steps out must say so.
+  it("a setup-card reissue that leaves steps out tells the CEO which old steps are still on the card", async () => {
+    const c = (ctx = await setup());
+    const oldSteps = ["Settings → Funding → Add funding source", "Agents → Refresh models"];
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: `Ticket is live.\n\nSteps:\n\n${oldSteps.map((s, i) => `${i + 1}. ${s}`).join("\n")}`, options: ["Done, it's applied", "Partly"], recommendedOption: "Done, it's applied", tier: "owner", context: { type: "owner_setup", ticketId: randomUUID(), steps: oldSteps, commit: "c".repeat(40) } })
+      .returning();
+    await c.req("POST", `/api/decisions/${card!.id}/ask-advice`, {});
+    const ceo = await c.mcp(c.ceo.id);
+    const out = textOf(
+      await ceo.callTool({
+        name: "decisions",
+        arguments: { action: "advise", id: card!.id, outcome: "reissue", question: "You don't need to press anything.", options: ["Done, it's applied", "Partly"], recommended: "Done, it's applied", triedFirst: "Checked the live runner image and these steps are already done." },
+      }),
+    );
+    expect(out).toMatch(/Rewritten in place/);
+    expect(out).toMatch(/old steps are still on the card/i);
+    for (const s of oldSteps) expect(out).toContain(s);
+    expect((await row(c, card!.id)).context).toMatchObject({ type: "owner_setup", steps: oldSteps });
+  });
+
+  it("a setup-card reissue that passes an empty steps list removes the old steps", async () => {
+    const c = (ctx = await setup());
+    const oldSteps = ["Settings → Funding → Add funding source", "Agents → Refresh models"];
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: `Ticket is live.\n\nSteps:\n\n${oldSteps.map((s, i) => `${i + 1}. ${s}`).join("\n")}`, options: ["Done, it's applied", "Partly"], recommendedOption: "Done, it's applied", tier: "owner", context: { type: "owner_setup", ticketId: randomUUID(), steps: oldSteps, commit: "c".repeat(40) } })
+      .returning();
+    await c.req("POST", `/api/decisions/${card!.id}/ask-advice`, {});
+    const ceo = await c.mcp(c.ceo.id);
+    const said = "You don't need to press anything: the runners already have the change.";
+    const out = textOf(
+      await ceo.callTool({
+        name: "decisions",
+        arguments: { action: "advise", id: card!.id, outcome: "reissue", question: said, options: ["Done, it's applied", "Partly"], recommended: "Done, it's applied", triedFirst: "Checked the live runner image and these steps are already done.", steps: [] },
+      }),
+    );
+    expect(out).toMatch(/Rewritten in place/);
+    expect(out).not.toMatch(/old steps are still on the card/i);
+    const after = await row(c, card!.id);
+    expect(after.question).toBe(said);
+    expect(after.context).toMatchObject({ type: "owner_setup", steps: [] });
+  });
+
   it("handled settles a question and tells the owner; workers can't advise", async () => {
     const c = (ctx = await setup());
     const { t, d } = await c.question();

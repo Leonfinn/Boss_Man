@@ -28,6 +28,7 @@ import { DEPLOY_WAIT_KEY } from "./deploy-wait-hold.js";
 import { allMergeOrder, builtCommitIsLive, commitIsLive, liveServerRecord, serverContains, serverHas } from "./go-live-wait.js";
 import type { ReleaseHow, ReleaseLog } from "./release-log.js";
 import { runnerImageCommit, runnerOnlyTickets } from "./runner-image.js";
+import { syncRunnerSetupCards } from "./owner-setup-runner.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { withStagingLock } from "./staging-lock.js";
 import { runnerUpdateNeed, wakeCeoIfRunnerNeedUnknown, type RunnerNeed } from "./runner-update-need.js";
@@ -969,27 +970,39 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     return { refusal: null, note: unsure ? `Boss Man couldn't confirm that ${unsure.ref}, a fix to the runner update itself, is live (${unsure.reason}), so the update went ahead anyway.` : null };
   }
 
-  async function runnerBlocker(a: Available | null): Promise<string | null> {
+  /**
+   * The reason a runner update can't run now, with a stable `key` naming the blocker kind and its ticket/commit
+   * (BOS-4751): the one-time owner notice keys on it, so a live sentence like pickupWords doesn't re-notify as it changes.
+   */
+  async function runnerBlockerDetail(a: Available | null, opts: { ignoreTrial?: boolean } = {}): Promise<{ why: string; key: string } | null> {
     // BOS-2554 (DR-076 A): a failed runner update holds every runner offer, automatic or queued, until it is diagnosed.
     // The owner's own press still raises its card (askAnyway), headed Held, and is answered with this reason.
     const held = await heldFor(db, "runner_update", a?.deployed);
     // BOS-2609: said to the owner now, so who is on it is read live.
-    if (held) return held.releasedAt ? `the runner update built from ${short(held.commit)} failed and won't be retried, so the runners update with the next server version.` : `the last runner update failed and the runners can't be updated until we know a retry is safe. ${pickupWords(await pickupOf(db, held))}`;
+    if (held) {
+      const why = held.releasedAt ? `the runner update built from ${short(held.commit)} failed and won't be retried, so the runners update with the next server version.` : `the last runner update failed and the runners can't be updated until we know a retry is safe. ${pickupWords(await pickupOf(db, held))}`;
+      return { why, key: `held:${held.id}:${held.releasedAt ? `released:${held.outcome}` : "held"}` };
+    }
     const fix = await runnerUpdateFix();
-    if (fix) return fix.replace(/^Waiting/, "waiting").replace(/\.$/, ", so the runners can't be updated yet.");
+    if (fix) return { why: fix.replace(/^Waiting/, "waiting").replace(/\.$/, ", so the runners can't be updated yet."), key: `fix:${fix}` };
     const s = await status();
-    if (s?.result === "running") return "a server update is running now, so the runners can't be updated until it finishes.";
-    if (await pending()) return "a server update is already waiting for the host, so the runners can't be updated until it has run.";
+    if (s?.result === "running") return { why: "a server update is running now, so the runners can't be updated until it finishes.", key: `server-running:${s.id}` };
+    if (await pending()) return { why: "a server update is already waiting for the host, so the runners can't be updated until it has run.", key: "server-pending" };
     // BOS-3238: one card per pending runner update. A runner update whose image is built and that waits for runs to finish
     // (the drain) is the update an owner's runner card would ask for; no second card or press until it has swapped.
-    if (runnerCardHold(await getHold(db).catch(() => null))) return "a runner update is already waiting for runs to finish, so the runners can't be updated again until it has swapped them.";
+    const cardHold = runnerCardHold(await getHold(db).catch(() => null));
+    if (cardHold) return { why: "a runner update is already waiting for runs to finish, so the runners can't be updated again until it has swapped them.", key: `runner-card-hold:${cardHold.since ?? ""}` };
     // BOS-1086: a server update waiting for the owner's answer does NOT block the runners. They are only ever built
     // from the version the server runs now (BOS-947), so a deploy still waiting is not in the image either way.
-    const trial = await trialState(a);
-    if (trial) return `the server update is still in its ${trialWords(soakSeconds(a))} trial, so the runners can't be updated yet. Runners can be updated from ${clock(trial.endsAt)}.`;
+    const trial = opts.ignoreTrial ? null : await trialState(a);
+    if (trial) return { why: `the server update is still in its ${trialWords(soakSeconds(a))} trial, so the runners can't be updated yet. Runners can be updated from ${clock(trial.endsAt)}.`, key: `trial:${trial.endsAt}` };
     const wait = deployWait(s);
-    if (wait && Date.parse(wait.until) > Date.now()) return `the host is still in a wait before it will take another update, so the runners can't be updated until ${clock(wait.until)}.`;
+    if (wait && Date.parse(wait.until) > Date.now()) return { why: `the host is still in a wait before it will take another update, so the runners can't be updated until ${clock(wait.until)}.`, key: `deploy-wait:${wait.until}` };
     return null;
+  }
+
+  async function runnerBlocker(a: Available | null, opts: { ignoreTrial?: boolean } = {}): Promise<string | null> {
+    return (await runnerBlockerDetail(a, opts))?.why ?? null;
   }
 
   /** Raises the decision for a commit. `again` lets the owner be asked about one they already put off; `requested` marks the button's card (DR-042 point 5). */
@@ -1359,9 +1372,18 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   /** BOS-1086: the one server deploy approved while a runner update was queued or under way; sent once the runner update is with the host. */
   const HELD_SERVER = "self_deploy_held_server";
   type HeldServer = { id: string; commit: string; since: string };
-  /** A runner update is queued by the owner's press, waiting for the host, or being built: server deploys wait behind it. */
+  /**
+   * A runner update is queued by the owner's press, waiting for the host, or being built: server deploys wait behind it.
+   * BOS-4751: not when that queued press is itself waiting on a server update (a merged runner-update fix not live yet,
+   * or a failed runner update held until the next server version): holding the server deploy behind it would deadlock,
+   * since the runner update waits for the very server version it is blocking.
+   */
   async function runnerFirst(): Promise<boolean> {
-    if ((await getSetting<RunnerDue>(RUNNER_DUE))?.pressed) return true;
+    const due = await getSetting<RunnerDue>(RUNNER_DUE);
+    if (due?.pressed) {
+      const a = await available();
+      if (!(await runnerUpdateFix()) && !(await heldFor(db, "runner_update", a?.deployed))) return true;
+    }
     if (await pendingRunnerRequest()) return true;
     const s = await status();
     return s?.result === "running" && s.target === "runner";
@@ -1370,8 +1392,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   async function runnerQueueState(a: Available | null, trial: Awaited<ReturnType<typeof trialState>>) {
     const due = await getSetting<RunnerDue>(RUNNER_DUE);
     if (!due?.pressed) return null;
-    const why = trial ? `the server update's ${trialWords(soakSeconds(a))} trial` : ((await runnerBlocker(a)) ?? "nothing: it starts on the next pass");
-    return { pressedAt: due.pressed, startsAt: trial?.endsAt ?? null, why };
+    // A lasting blocker (a fix to the runner update not live, a failed runner update's hold, a server update waiting)
+    // stops the queued update from starting once the trial ends, so it is named even while the trial still runs.
+    const blocked = (await runnerBlockerDetail(a, { ignoreTrial: true }))?.why ?? null;
+    const why = blocked ?? (trial ? `the server update's ${trialWords(soakSeconds(a))} trial` : "nothing: it starts on the next pass");
+    return { pressedAt: due.pressed, startsAt: trial?.endsAt ?? null, why, blocked };
   }
   /**
    * BOS-3238: THE one answer to "is an approved server update on its way?", read by the poll (no new card) and by the
@@ -1452,6 +1477,22 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   }
   /** BOS-1086: set by "Deploy, then update runners after the trial"; becomes a queued press when the deploy lands. */
   const RUNNERS_AFTER = "self_deploy_runners_after";
+  /** BOS-4751: the press and reason the owner was last told about a queued runner update that cannot start. */
+  const RUNNER_QUEUE_NOTICE = "self_deploy_runner_queue_notice";
+  const queueBlockedWords = (why: string) => `${why[0]!.toUpperCase()}${why.slice(1)} You don't need to do anything for the runner update: it starts by itself once that is done. If a server update is needed to bring it in, you may be asked to approve it, and the runner update then waits for that update's trial.`;
+  /** Tells the owner once per press and blocker that the queued runner update is waiting, with the reason and that nothing is needed. */
+  async function noteRunnerQueueBlocked(due: RunnerDue, blocker: { why: string; key: string }) {
+    const key = `${due.pressed ?? due.after}:${blocker.key}`;
+    if ((await getSetting<{ key?: string }>(RUNNER_QUEUE_NOTICE))?.key === key) return;
+    await putSetting(RUNNER_QUEUE_NOTICE, { key });
+    await deps.notify({
+      companyId: null,
+      level: "note",
+      title: "Runner update is waiting",
+      body: `The runner update you queued is waiting. ${queueBlockedWords(blocker.why)}`,
+      link: "#/settings/updates",
+    });
+  }
 
   /** Whether the live runner image was built from `commit` or a merge after it (BOS-764). False when the image's commit isn't recorded. */
   async function imageHas(commit: string | null | undefined) {
@@ -1656,7 +1697,16 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const due = await getSetting<RunnerDue>(RUNNER_DUE);
     if (!due) return;
     const stillHeld = await trialState(a);
-    if (stillHeld) return;
+    if (stillHeld) {
+      // BOS-4751: the server is live and the runner update is queued, but something lasting will stop it at the trial's
+      // end (a change to the runner update path not live yet, a failed update's hold). Say so once now, and never hold
+      // work for it (maintenance.ts reads the same blocker).
+      if (due.pressed) {
+        const blocked = await runnerBlockerDetail(a, { ignoreTrial: true });
+        if (blocked) await noteRunnerQueueBlocked(due, blocked);
+      }
+      return;
+    }
     // BOS-3240: the trial banner shows the one answer (BOS-1648), so the card at the trial's end follows that answer
     // too, not the offer worked out at the switch from the deployer's range alone. That offer missed runners already
     // behind from an older change whose own offer was dropped: the banner said "needed" and no card came. Trusted only
@@ -1714,7 +1764,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // is running or waiting for the host, or the host's wait). Until then the press is KEPT, never lost: this used to
     // clear the hold first, so a block at the trial's end threw the press away.
     if (due.pressed) {
-      if (await runnerBlocker(a)) return;
+      const blocker = await runnerBlockerDetail(a);
+      if (blocker) {
+        await noteRunnerQueueBlocked(due, blocker);
+        return;
+      }
       await closeRunnerCardsForQueuedUpdate(due.commit);
       await writeRequest(randomUUID(), "runner", due.commit);
       await putSetting(RUNNER_DUE, null);
@@ -2657,6 +2711,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // Close any runner card, and drop any held offer, that the live image already has the change for (BOS-764).
       const need = await runnerNeed(a, { wake: true }).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
       await closeBuiltRunnerCards(need).catch((err) => deps.log?.(`self-deploy: closing built runner cards failed: ${(err as Error).message}`));
+      // BOS-4666: the runners' image also settles open setup cards' runner-update steps (a runner update does not run ownerSetupPass).
+      const setupCompanyId = await repoCompany();
+      if (setupCompanyId) await syncRunnerSetupCards(db, setupCompanyId, { notify: deps.notify, log: deps.log }).catch((err) => deps.log?.(`self-deploy: syncing runner setup cards failed: ${(err as Error).message}`));
       // BOS-1010 rule 7: never more than one open runner card; clears any duplicate a release left on the queue.
       await dedupeRunnerCards(a).catch((err) => deps.log?.(`self-deploy: de-duplicating runner cards failed: ${(err as Error).message}`));
       // BOS-1086: an open runner card stays open while a server update waits, is approved or runs (it used to be
@@ -3174,7 +3231,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const wish = queue ? null : await getSetting<{ commit: string }>(RUNNERS_AFTER);
       const s = await status();
       return {
-        runnerQueued: queue ? { pressedAt: queue.pressedAt, startsAt: queue.startsAt, why: queue.why } : wish ? { pressedAt: null, startsAt: null, why: "the server update to go in and finish its trial" } : null,
+        runnerQueued: queue
+          ? { pressedAt: queue.pressedAt, startsAt: queue.startsAt, why: queue.why, blocker: queue.blocked }
+          : wish
+            ? { pressedAt: null, startsAt: null, why: "the server update to go in and finish its trial", blocker: null }
+            : null,
         runnerUnderWay: (await pendingRunnerRequest()) || (s?.result === "running" && s.target === "runner"),
         last: s ? { id: s.id, target: s.target, result: s.result, ended: s.ended || s.started } : null,
         queueCancelled: await getSetting<{ at: string; why: string }>(QUEUE_CANCELLED),

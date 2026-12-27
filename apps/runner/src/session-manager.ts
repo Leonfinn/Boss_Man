@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, CHATGPT_NOT_REMOVED, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
@@ -28,6 +28,7 @@ import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { addonList, checkAddons } from "./addons.js";
 import { AGY_SERVER_ENV_NAME, hideAgyToken, newAgyServerToken } from "./agy-server-check.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
+import { ChatgptSigninError, type ChatgptSignin } from "./chatgpt-signin.js";
 import { MessageBlocks } from "./message-blocks.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel, type FenceRules } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
@@ -106,6 +107,8 @@ export type SessionManagerOptions = {
   programCheck?: boolean | { proc?: ProcSource; waitMs?: number };
   /** Google's agy tool on this runner (BOS-3379): installs it, signs in, reads usage, and sets up Google runs. */
   antigravity?: Antigravity;
+  /** The owner's ChatGPT sign-in on this runner (BOS-4885): signs in, keeps it renewed, and gives it up before unfenced work. */
+  chatgpt?: ChatgptSignin;
   /** Where active runs are recorded, so a restart can report them as interrupted (R42). */
   stateFile?: string;
   /** Git copies per ticket (R38). Without it, runs use the cwd they're given. */
@@ -1130,6 +1133,23 @@ export class SessionManager {
     if (moved.length) this.opts.emit({ type: "runner.log", level: "info", message: `Moved ${moved.length} leftover file(s) of ticket ${ticketId} from /tmp into its kept scratch.` });
   }
 
+  /** Whether this runner can fence an agent at all. */
+  private canFence(): boolean {
+    return (this.opts.fence?.level ?? "unavailable") !== "unavailable";
+  }
+  /** Whether this run will really work inside the fence: it was asked for, and this runner can do it. */
+  private willFence(cmd: StartCommand): boolean {
+    return !!cmd.fence && this.canFence();
+  }
+
+  /** BOS-4885: every run started outside the fence, whatever tools it was given; ended ones are dropped when it is read. */
+  private readonly unfencedRuns = new Set<string>();
+  /** An agent is working outside the fence right now, where it could read anything the runner keeps. */
+  unfencedRunLive(): boolean {
+    for (const id of this.unfencedRuns) if (!this.starting.has(id) && !this.runs.has(id)) this.unfencedRuns.delete(id);
+    return this.unfencedRuns.size > 0;
+  }
+
   private starting = new Set<string>();
   /** BOS-3475: run id -> agent (and the session it will reopen) of each run between run.start and the end of its setup (see liveAgentIds, liveSessionIds). */
   private startingAgents = new Map<string, { agentId: string; resumeSessionId: string | null }>();
@@ -1481,7 +1501,8 @@ export class SessionManager {
         }
         const work =
           command.type === "workspace.verify"
-            ? ws.verify({ projectId: command.projectId, ticketId: command.ticketId }, command.command, undefined, undefined, command.fence, command.scanList)
+            ? // BOS-4885: fenced as well while a ChatGPT login is saved here, so an ordinary merge check doesn't cost the owner the sign-in.
+              ws.verify({ projectId: command.projectId, ticketId: command.ticketId }, command.command, undefined, undefined, command.fence || (!!this.opts.chatgpt?.held() && ws.checkFence !== null), command.scanList)
             : (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets): Promise<unknown> =>
                 command.type === "workspace.detect"
                   ? ws.detect({ projectId: command.projectId, repoUrl: command.repoUrl, baseRef: command.baseRef }, secrets)
@@ -1587,6 +1608,31 @@ export class SessionManager {
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
           (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 500) }),
+        );
+        return;
+      }
+      case "chatgpt.signin.start":
+      case "chatgpt.signin.finish":
+      case "chatgpt.signout":
+      case "chatgpt.check": {
+        // BOS-4885. The pasted address holds a one-time code: only ChatgptSignin's own fixed sentences are ever sent back.
+        const reply = this.opts.reply ?? (() => {});
+        const chatgpt = this.opts.chatgpt;
+        if (!chatgpt) {
+          reply(command.requestId, { ok: false, error: "This runner can't sign in with ChatGPT." });
+          return;
+        }
+        const work: Promise<unknown> =
+          command.type === "chatgpt.signin.start"
+            ? chatgpt.start({ freshAccount: command.freshAccount })
+            : command.type === "chatgpt.signin.finish"
+              ? chatgpt.finish(command.address)
+              : command.type === "chatgpt.signout"
+                ? chatgpt.signOut()
+                : chatgpt.check();
+        work.then(
+          (data) => reply(command.requestId, { ok: true, data }),
+          (err) => reply(command.requestId, { ok: false, error: err instanceof ChatgptSigninError ? err.message : "The runner couldn't do that because of a fault of its own. Try again." }),
         );
         return;
       }
@@ -1886,10 +1932,23 @@ export class SessionManager {
 
     // Fail closed (BOS-373, DR-047): a run asked to be fenced never starts unfenced on its own. Unfenced, it runs as the
     // runner's own user and can read the runner's key and the git login of a daemon fetch. Only the owner's choice (fence
-    // Off, so no fence is asked for) runs agents unfenced. Board-tools-only runs (owner chat) have no file or shell tools.
-    if (cmd.fence && !cmd.boardToolsOnly && (this.opts.fence?.level ?? "unavailable") === "unavailable") {
+    // Off, so no fence is asked for) runs agents unfenced. A run limited to Boss Man's own tools (owner chat) may start
+    // unfenced on a runner that can't fence, so the owner can still talk to the CEO there.
+    if (cmd.fence && !cmd.boardToolsOnly && !this.canFence()) {
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: FENCE_UNAVAILABLE_ERROR });
       return;
+    }
+    // BOS-4885: an agent outside the fence could read the owner's ChatGPT login, so it goes first, and no new one is saved
+    // while this run lives. When it can't be removed, the run doesn't start. A run limited to Boss Man's own tools counts too:
+    // Codex, OpenCode and Google agents keep a way to read files, and Claude Code still runs the hooks a project's settings name.
+    if (!this.willFence(cmd)) {
+      this.unfencedRuns.add(runId);
+      try {
+        await this.opts.chatgpt?.removeForUnfenced();
+      } catch {
+        emit({ type: "run.ended", runId, stopReason: null, error: CHATGPT_NOT_REMOVED });
+        return;
+      }
     }
 
     // BOS-2182: no new run while the disk is almost full; it starts by itself once space is back. Runs already going are left alone.
@@ -1992,8 +2051,7 @@ export class SessionManager {
         return;
       }
       // A fenced run links it in the agent's own home instead (fenceRun).
-      const fencing = cmd.fence && (this.opts.fence?.level ?? "unavailable") !== "unavailable";
-      if (cmd.agentKind === "claude" && isClone(cmd.cwd) && !fencing) {
+      if (cmd.agentKind === "claude" && isClone(cmd.cwd) && !this.willFence(cmd)) {
         const configDir = env.CLAUDE_CONFIG_DIR ?? path.join(env.HOME ?? "", ".claude");
         try {
           linkSharedMemory(configDir, cmd.cwd, this.opts.workspaces.repoDir(spec.projectId));
@@ -2097,7 +2155,7 @@ export class SessionManager {
       let outer: FenceRules | null = null;
       if (cmd.fence) {
         fenced = false;
-        if ((this.opts.fence?.level ?? "unavailable") === "unavailable") {
+        if (!this.willFence(cmd)) {
           emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
         } else {
           const set = this.fenceRun(cmd, env, bin, launch.args, skillsDir, agyGrant);

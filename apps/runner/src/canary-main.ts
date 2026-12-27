@@ -1,8 +1,9 @@
-// `tsx src/canary-main.ts`: exits 0 when the image can run a session of each agent kind it holds (R52),
+// `node --disable-sigusr1 --import tsx src/canary-main.ts`: exits 0 when the image can run a session of each agent kind it holds (R52),
 // fenced wherever the host can fence agents (BOS-321), and every add-on it holds works (docs/12).
 // The image holds no Claude code (DR-050): a Claude session needs the ready Claude pack, which CI's
 // --network none run doesn't have, so Claude is skipped here and proven by the pack installer instead
 // (src/claude-pack-main.ts), which runs the same Claude canary once it has installed the pack.
+import "./sigusr1.js";
 import { existsSync } from "node:fs";
 import { addonList, canaryAddons } from "./addons.js";
 import { runCanary, type CanaryKind } from "./canary.js";
