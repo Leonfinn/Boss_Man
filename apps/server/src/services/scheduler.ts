@@ -414,7 +414,7 @@ export function schedulerService(
     /** The owner chat: its runs' folder and prompt. */
     chat?: { cwd(companyId: string, agentId: string): string; prompt(companyId: string, agentId: string): Promise<string>; claim(companyId: string, agentId: string, runId: string): Promise<unknown> };
     chapters?: { forLaunch(agent: typeof agents.$inferSelect, runId: string, wake: string): Promise<ChapterLaunch>; onLaunchFailed(runId: string): Promise<unknown> };
-    /** The head commit of a ticket's branch, read at launch for a stepped-down run so a commit is counted only if it moves (BOS-3726). */
+    /** The head commit of a ticket's branch: read at launch for a stepped-down run so a commit is counted only if it moves (BOS-3726), and for an unblocked wake note so it only names a change request still on that head (BOS-4580). */
     branchHead?: (ticketId: string) => Promise<string | null>;
     workspaceRoot?: string;
     /** A task of this feature started, so its status may need to follow. */
@@ -426,8 +426,6 @@ export function schedulerService(
     recordFiles?: (ticketId: string) => Promise<unknown>;
     /** BOS-3143: a ticket whose same-file hold lifted goes back to review by itself when its branch is unchanged and merges cleanly (true: done, no wake). */
     returnHeldToReview?: (ticketId: string, under?: HoldStamp) => Promise<boolean | ReturnHeldOutcome>;
-    /** BOS-4580: reads the branch head for an unblocked wake note so it only names a change request still on that head. */
-    branchHead?: (ticketId: string) => Promise<string | null>;
     now?: () => Date;
     /** The owner's quiet hours; agent wakes below high priority wait for them to end (R86). */
     quietHours?: () => Promise<QuietHours | null>;

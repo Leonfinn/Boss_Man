@@ -723,8 +723,6 @@ export async function buildApp(opts: AppOptions) {
     cancelRun: (runId, reason) => runsSvc.cancel(runId, undefined, reason),
     // BOS-2968: `review` is built further down; this only runs when a ticket's reviews are about to open.
     recordFiles: (ticketId) => review.recordFiles(ticketId),
-    // BOS-4580: `review` is built further down; this only runs when an unblocked wake is written.
-    branchHead: (ticketId) => (opts.branchHead ? opts.branchHead(ticketId) : review.head(ticketId)),
     // BOS-3143: `review`, `runners` and `checkHold` are built further down; this only runs when a same-file hold lifts.
     returnHeldToReview: (ticketId, under) =>
       releaseHeldOnce(ticketId, under, () =>
