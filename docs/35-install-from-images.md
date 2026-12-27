@@ -255,6 +255,68 @@ The restore steps were confirmed on a Debian 12 machine with Docker 29.1.2 (x86)
 
 The **Build and update runners** button in Settings builds images from source on the machine. It does not apply to this install, because there is no source here.
 
+#### Updating when the Install button fails (installs made from 0.1.0-beta.5, or any later release without the fix)
+
+On these installs the button cannot work until the owner does one step by hand (BOS-4805). To see which an install is, run `grep -c '/tmp:size=16m' docker-compose.images.yml` in the folder with `images.env`: 0 means it was made before the fix and needs the step, 1 or more means it has the fix. An updater from before the fix has a read-only disk and no temporary folder, so it cannot check a release's signature. In beta.5 and beta.6 it also has no network with a way out, so it cannot download a release either. An updater made by such a release has the same faults, so a repair on the machine holds only until the next update, unless that update is to a release with the fix.
+
+From the first release with the fix, the way out is one paste: it puts the new release's two files in place and the new updater moves the server by itself. The block is in the website guide [Updating and backups](../apps/site/src/guides/updates-and-backups.md), under "Updating when the Install button fails". `scripts/updater-press.sh --by-hand` runs that same block, taken from the guide, against a real older install. The block moved installs of beta.5 and of beta.6 to beta.7 on an x86 Debian 12 host (Docker 29.1.2) and on an arm64 Debian 13 host (a Raspberry Pi 4, Docker 29.10.2), 26 Dec 2026, with the fixed install file and updater supplied by the test because no release had them yet. Not yet confirmed: the Install button after this step, starting from beta.7 or later, TrueNAS and Proxmox.
+
+Nobody should have to repeat the step: an updater with the fix gives the next one its temporary folder, and one that finds itself without its network joins it when it starts. The joining part is covered by unit tests only and is not yet confirmed on a real install: in every real run so far the updater already had its network when it started.
+
+**Until a release with the fix is out**, these steps give the updater what it lacks. Confirmed exactly as written on one x86 Debian 12 host (Docker 29.1.2, Compose 5.0.0), 25 Dec 2026, on installs of beta.6 and beta.7. Not tested: beta.5 (its install file is the same as beta.6's), ARM, TrueNAS and Proxmox. Back up first, run them in the folder with `images.env`, and not during an update or its 15-minute watch. If you changed the project name, use yours in place of `boss-man`.
+
+1. **On beta.5 or beta.6**, paste this, then press **Install** and wait until the 15-minute watch is over:
+
+   ```
+   cat > update-fix.yml <<'EOF'
+   services:
+     updater:
+       networks: [updater, front, launcher, egress]
+       tmpfs:
+         - /tmp:size=16m
+       environment:
+         UPDATER_EGRESS_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_egress
+   networks:
+     egress: {}
+   EOF
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
+   ```
+
+2. **After that update**, the updater has replaced itself and lost the repair. This puts beta.7's own files in place, with your settings lines carried across, and repairs the new updater:
+
+   ```
+   V=v0.1.0-beta.7
+   mkdir -p before-update-fix && cp -n images.env docker-compose.images.yml before-update-fix/
+   curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.images.yml
+   curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env
+   awk -F= 'NR==FNR { if (/^[A-Za-z_]/) new[$1]=1; next } /^[A-Za-z_]/ && !($1 in new)' images.env before-update-fix/images.env >> images.env
+   cat > update-fix.yml <<'EOF'
+   services:
+     updater:
+       tmpfs:
+         - /tmp:size=16m
+   EOF
+   docker rm -f boss-man-updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env rm -sf updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
+   ```
+
+3. **On an install made from beta.7** (or from a later release without the fix, which is not tested), paste only this:
+
+   ```
+   cat > update-fix.yml <<'EOF'
+   services:
+     updater:
+       tmpfs:
+         - /tmp:size=16m
+   EOF
+   docker rm -f boss-man-updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env rm -sf updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
+   ```
+
+Added settings lines are carried over. A value you changed on a line the release also has is not, and changes made inside `docker-compose.images.yml` are replaced. Until you move to a release with the fix, add `-f update-fix.yml` to every later `docker compose` command, or the repair is dropped. The line that removes the updater is a stopgap: an updater that has replaced itself keeps its name, and compose then refuses to start another (BOS-4820).
+
 #### Moving an install made with an earlier compose file (server and launcher run by compose)
 
 Until this change compose itself started the server and the launcher. An install like that is moved once, by hand: not confirmed on a real host yet, so follow it on a quiet day and keep the volumes.
