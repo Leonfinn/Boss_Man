@@ -127,6 +127,37 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 5e5e9512f75636fe0d82b01221b38d5e82a62cc3 -->
 
+## 27 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Setup wizard: when you choose an account that isn't Claude, the wizard now also gives the CEO a program and a model that work with that account. Before, the CEO stayed on Claude Code and the first task couldn't start. **Google AI plan** is now in the list. **ChatGPT plan** and **Ollama Cloud plan** are marked "Not available yet", because agents can't use those sign-ins yet; an API key from the same provider works.
+- "Can't start yet" banner: when only some of your agents have no account to run on, the banner now names them. If the CEO isn't one of them, it links to **Agents**, where you change their account.
+- TrueNAS: Boss Man can now be installed by pasting one file into **Install via YAML**, with no commands to type. This has not yet been confirmed on a real TrueNAS machine.
+- Ready-made images install: the updater is repaired, so the **Install** button on the Updates page has what it needs to work. An install made from 0.1.0-beta.5 or later, before this fix, needs one step by hand first, once: see "Updating when the Install button fails" in the guide Updating and backups. If an update still can't start, the page gives a clearer reason.
+- Ready-made images install: after an update, the page no longer says the previous version is ready to go back to. It says when the 15-minute watch is over, and that going back after that means restoring a backup.
+- Settings → Team and CEO: **A cheaper model for look-only wakes** is new. Some runs that Boss Man starts by itself only read what is going on and reply. You can pick a cheaper model for each kind of these, and see how many runs there were, what they cost and how many only looked. If a cheaper run does real work, the next run on that task goes back to the agent's own model. It is off until you choose a model.
+- Agents' logins: agent programs now start from protected files. This closes one way that an agent's own commands could read a login, out of the running program. If the protected copy is missing, the run doesn't start, and it tells you to press **Build and update runners**. This takes effect after you update the runners.
+- Agents' commands: the safety check now catches short scripts that hide what they read by building a name from pieces. If such a script reads the environment settings, it needs permission first. For now, a few harmless scripts may ask too.
+- Used-up accounts: when Boss Man can't tell when an account's limit resets, it now tries again after 30 minutes, then 1, 2, 4 and 8 hours, then every 12 hours. Before, it tried every 30 minutes. The card and the task say when the next try is, and **Run now** tries at once.
+- Settings → Funding, Google AI plan: each group of models now shows its own limits, and agents wait only for the limits of the group their model is in. If Boss Man can't tell which group a model is in, the agent waits for all of them. A group you haven't used says "Not used yet". Before, it could show a date in 1970.
+- Settings → Funding: a dated note now says which older OpenCode figures are too low, and the Ollama Cloud card says "at least" for the weeks they fall in.
+- Settings → Permissions → **Second opinion**: the choice for a model on your own Ollama now fills in an example network address for you to change, instead of one that could never reach your computer. The help text says which Ollama setting to change.
+- Lessons: a lesson card now asks **Where should it apply?** Tick **Every project in this company** and agents on all your projects read it, including projects you add later. Left unticked, it stays with the one project, as before. A company can keep 20 of these. There is no screen for removing one yet.
+- Reviews: an agent can no longer ask for review while some of its work isn't saved to the task's branch. If such files turn up later, the **Changes** view names them, so nobody approves work that wouldn't be merged. This takes effect after you update the runners.
+- Merge queue: a row that is waiting for a place now says why, for example "every place in the merge queue is taken".
+- **Watching**: the board and the task page now show the same end date for a check that is made after going live. When that date passes, Boss Man closes the check as not observed. If the check needs a real reading, Boss Man first reminds the agent once and gives it 12 hours.
+- Settings → Server and runner → Updates: in **Updates and held starts**, "restarted" now counts only merges whose check was running when the update came and had to start again. Before, it also counted merges that were only waiting. Earlier days are counted again the same way.
+- Projects → **Edit settings** → **GitHub CI**: the message after you change this setting now describes the change from the choice you had before. In the first company on a server, the card about a merge waiting for GitHub also offers **Only before review of CI and image changes**.
+- Release window: a scheduled release run on GitHub that skips no longer closes an open release window. The window closes when a release run really makes a release or is refused, or at the time shown.
+- Cards about other websites: before a card asks you to press something on an outside website, it must quote the words seen on that page and give the date, or ask you for a screenshot first.
+- Model changes: a card that suggests a new model for an agent now also says what its thinking level stays at.
+- Agents' tools: each agent is now offered only the tools its role can use, and a reviewer is no longer told to save work or run the author's checks.
+- Your words in chat: the line Boss Man uses to mark your messages now counts only when Boss Man itself puts it there. The same words inside a task, page or file are not treated as yours.
+- The CEO: it is asked about idle agents again when the work changes or an agent could start something new, not each time another agent goes idle.
+- Feedback portal: in a company with no Support agent, new notes now reach the CEO together, at most every 10 minutes, instead of one at a time.
+- Disk space: a finished task's scratch folder, where its agent kept test files, is now cleared after about 6 quiet hours. Before, some stayed for a week. When Boss Man clears a task's folder, the clean-up is now locked to that one folder on machines that can fence agents. The second part takes effect after you update the runners.
+
 ## 26 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).

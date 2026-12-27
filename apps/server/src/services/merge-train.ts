@@ -603,6 +603,15 @@ export class MergeTrain {
   }
 
   /**
+   * BOS-4943: the git tree of the seated member whose prepared commit is `commit`, or null when `commit` is main's tip or
+   * unknown. Used to key narrowed merge-check reuse on the base's content rather than a timestamp-sensitive prepared commit id.
+   */
+  treeOf(commit: string | null | undefined): string | null {
+    if (!commit) return null;
+    return this.members.find((m) => m.commit === commit)?.tree ?? null;
+  }
+
+  /**
    * Prepare came back: `base` is the commit it was really built on (the runner's targetSha). `onMain`: it was prepared on main
    * (no base asked for), so `base` is main's tip as the runner just fetched it.
    */

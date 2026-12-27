@@ -315,4 +315,33 @@ describe("check dispatcher", () => {
     await s.d.cancel(a.id, "Cancelled by the owner.");
     expect(s.woken[0]!.note).toMatch(/Cancelled by the owner/);
   });
+
+  it("exports BOSSMAN_MERGE_BASE at dispatch only for merge jobs with a valid hex SHA, without mutating stored command (BOS-4943)", async () => {
+    const s = await setup();
+    const sha40 = "a1b2c3d4e5".repeat(4);
+    const sha64 = "0123456789abcdef".repeat(4);
+    await s.db.insert(settings).values({ key: "check_slots", value: 6 });
+
+    const m40 = await s.req("mb40", { kind: "merge", command: "scripts/check-quick.sh", mergeBase: sha40 });
+    const m64 = await s.req("mb64", { kind: "merge", command: "scripts/check-quick.sh", mergeBase: sha64 });
+    const mNull = await s.req("mbnull", { kind: "merge", command: "scripts/check-quick.sh" });
+    const mBad = await s.req("mbbad", { kind: "merge", command: "scripts/check-quick.sh", mergeBase: "HEAD^1; echo pwn" });
+    const pre = await s.req("mbpre", { kind: "pre_review", scope: "quick", command: "scripts/check-quick.sh", mergeBase: sha40 });
+    // Even if a pre_review row somehow had mergeBase set in DB, dispatch never exports BOSSMAN_MERGE_BASE on pre_review.
+    await s.db.update(checkJobs).set({ mergeBase: sha40 }).where(eq(checkJobs.id, pre.id));
+
+    await s.d.pump();
+
+    const cmdOf = (jobId: string) => s.sent.find((x) => x.command.jobId === jobId)?.command.command as string | undefined;
+    expect(cmdOf(m40.id)).toBe(`export BOSSMAN_MERGE_BASE=${sha40}; scripts/check-quick.sh`);
+    expect(cmdOf(m64.id)).toBe(`export BOSSMAN_MERGE_BASE=${sha64}; scripts/check-quick.sh`);
+    expect(cmdOf(mNull.id)).toBe("scripts/check-quick.sh");
+    expect(cmdOf(mBad.id)).toBe("scripts/check-quick.sh");
+    expect(cmdOf(pre.id)).toBe("export BOSSMAN_PRE_REVIEW_CHECK=1; scripts/check-quick.sh");
+    expect(cmdOf(pre.id)).not.toContain("BOSSMAN_MERGE_BASE");
+
+    // Stored command stays untouched for queue reuse, isGateRerun, and named().
+    const [stored] = await s.db.select({ command: checkJobs.command }).from(checkJobs).where(eq(checkJobs.id, m40.id));
+    expect(stored!.command).toBe("scripts/check-quick.sh");
+  });
 });

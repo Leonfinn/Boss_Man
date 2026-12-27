@@ -185,6 +185,43 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   const inReviewNow = async (id: string) => (await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, id)))[0]?.state === "review";
   type WaitEnd = { status: "left_review" } | { status: "handed_over" };
   /**
+   * BOS-4360, BOS-4596: a push (finish) cut off because the runner went away (a runner update or setting-change recreate) is
+   * tried again here once the runner is back, keeping the place, the prepared commit and its pass (both in the merge queue and
+   * with it switched off). On 17 Dec 04:49 UTC a setting-change recreate came 3 s after BOS-4331's full check passed: the throw
+   * left the train, the four members behind restacked, and BOS-4331 waited 51 minutes for a seat and ran its 72-minute check
+   * again on a new tree. finish is safe to repeat: the runner rebuilds the merge from its kept repo, pushes only when main is
+   * still the expected base and the merge still gives the checked tree (or can carry), and otherwise answers main_moved. A
+   * runner that is not back within RUNNER_BACK_MS, a copy no longer in charge, or a second loss: thrown as before, and land()
+   * retries. The wait can last minutes, so `call` reads the holds, the place and any restack marks again itself, every time it runs.
+   */
+  const runnerBackOnce = async <R>(checkGone: () => Promise<WaitEnd | null>, call: () => Promise<R>): Promise<R | WaitEnd> => {
+    try {
+      return await call();
+    } catch (err) {
+      if (!(err instanceof RunnerGone) || (deps.isLeader && !deps.isLeader())) throw err;
+      const phase = phases.get(ticketId);
+      phases.set(ticketId, "waiting_to_retry");
+      await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `Runner went away while the merge was being pushed (${err.message}); its check passed, so the same checked merge is pushed again once the runner is back, keeping its place. Nothing to do.` });
+      const end = Date.now() + RUNNER_BACK_MS;
+      while (!deps.runners.isConnected(runner.id)) {
+        if (Date.now() >= end) throw err;
+        await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
+        await touch();
+        const stop = await checkGone();
+        if (stop) return stop;
+      }
+      const stop = await checkGone();
+      if (stop) return stop;
+      if (phase) phases.set(ticketId, phase);
+      return call();
+    }
+  };
+  const goneOff = async (): Promise<WaitEnd | null> => {
+    if (deps.isLeader && !deps.isLeader()) return { status: "handed_over" };
+    if (await leftReview()) return { status: "left_review" };
+    return null;
+  };
+  /**
    * The wait while another ticket holds the project's landing turn (BOS-1762), shared by the push of a passed merge
    * (landPassed, then "push") and, since BOS-2119, by a merge in line for the turn before it builds its next round
    * (then "rebuild"). It ends (null) once no other ticket holds the turn: the holder landed or failed (done), left review
@@ -266,9 +303,38 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       const files = early.notCarried?.files;
       await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `Main changed ${files?.length ? files.slice(0, 3).join(", ") + (files.length > 3 ? ", …" : "") : "shared files"} while this merge waited for another ticket's landing turn, so it is rebuilt and checked again now rather than when that turn ends. Nothing to do.` });
     }
-    if (!early) await heldBeforePush();
-    let fin = early ?? (fin0 ? await fin0() : await finish(prep, undefined, carryOn));
-    for (let race = 0; fin?.status === "main_moved" && fin.carryEligible && race < 3; race++) fin = await finish(prep, undefined, carryOn);
+    let fin: MergeResult | WaitEnd | null = early;
+    if (!early) {
+      // BOS-4596: one try of the push, with holds read just before it. runnerBackOnce runs the whole of it again once the runner
+      // is back, so a hold placed during that wait (up to RUNNER_BACK_MS) stops the push, and a push that already reached main
+      // before the runner dropped is recorded without pushing twice.
+      let asked = false;
+      const push = async (): Promise<MergeResult | WaitEnd | null> => {
+        if (asked) {
+          const now = await this.diff(ticketId).catch((err: Error) => {
+            throw new RunnerGone(`The runner couldn't say whether the merge had reached ${defaultBranch} (${err.message}).`);
+          });
+          if (now.mergedInto?.commit === prep.commit) {
+            return await whilePushing(async () => ({ status: "merged" as const, commit: prep.commit, checked: { sha: prep.commit, tree: prep.tree, ms: 0 }, ...(prep.renamed ? { renamed: prep.renamed } : {}) }));
+          }
+          // BOS-4596: any other landed commit (e.g. a carried push whose answer was lost, or a branch head moved onto main
+          // while the runner was away) is not the checked commit. Hand back to land() via RunnerGone so recordLanded
+          // compares the reviewed head and records a real landing without claiming its tree passed checks.
+          if (now.mergedInto?.commit && !now.files.length) {
+            throw new RunnerGone(`The branch appears to have landed on ${defaultBranch} at a different commit (${now.mergedInto.commit.slice(0, 12)}) while the runner was away.`);
+          }
+        }
+        await heldBeforePush();
+        const stop = await goneOff();
+        if (stop) return stop;
+        await touch();
+        asked = true;
+        let r = fin0 ? await fin0() : await finish(prep, undefined, carryOn);
+        for (let race = 0; r?.status === "main_moved" && r.carryEligible && race < 3; race++) r = await finish(prep, undefined, carryOn);
+        return r;
+      };
+      fin = await runnerBackOnce(goneOff, push);
+    }
     if (fin?.status === "merged" && fin.carried) await lineEvent(db, t, { event: "carried_across", ...fin.carried });
     if (fin?.status === "main_moved") {
       const r = landingTurns.rebuilt(t.projectId, ticketId, turnCapMs);
@@ -371,7 +437,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       .limit(1);
     return answered.length ? null : last;
   };
-  const runRound = async (ref: { prep: Prepared },o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; onStarted?: (commit: string) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date }; notMine?: () => boolean; skip?: number }): Promise<RoundEnd> => {
+  const runRound = async (ref: { prep: Prepared; baseTree?: string | null },o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; onStarted?: (commit: string) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date }; notMine?: () => boolean; skip?: number }): Promise<RoundEnd> => {
     let lastRefresh = Date.now();
     // BOS-4388: the for-of below reads queuedChecks' length at every step, so a command added here is run in this same round.
     // `skip`: the checks already passed on this very tree (a round that runs only the full check added after the GitHub wait).
@@ -391,7 +457,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         const uncompiled = o.oom ? null : await unansweredCompileFailure(prep.tree, command);
         const { job, reused } = uncompiled
           ? { job: uncompiled, reused: "failed" as const }
-          : await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
+          : await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, mergeBase: prep.targetSha || null, mergeBaseTree: ref.baseTree ?? null, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
         // A recorded result ran before this attempt, so only its queued and ended rows are written, now.
         const recorded = reused === "passed" || reused === "failed";
         // BOS-1289: a merge that starts again after a restart has no waiter on the old process's job. It was adopted above when
@@ -510,10 +576,11 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             const fresh = await prepare(undefined, { commit: prep.commit, tree: prep.tree }).catch(() => null);
             if (fresh?.status === "branch_moved") return fresh;
             if (fresh?.status === "prepared" && fresh.tree !== cur.tree && fresh.carry?.ok === false) {
-              const moved = await queue.retarget(cur.id, { commit: fresh.commit, tree: fresh.tree });
+              const moved = await queue.retarget(cur.id, { commit: fresh.commit, tree: fresh.tree, mergeBase: fresh.targetSha || null, mergeBaseTree: null });
               // null: a runner claimed the job meanwhile, so it runs on the old tree and finish decides, as before.
               if (moved) {
                 ref.prep = fresh;
+                ref.baseTree = null;
                 await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "main changed files a pass couldn't be carried across; the job takes the new merge, keeping its place" });
                 return { status: "refreshed", prep: fresh };
               }
@@ -524,11 +591,12 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             // BOS-1413: a commit made while the check waited for a slot: the queued job is dropped and nothing is merged.
             if (fresh?.status === "branch_moved") return fresh;
             if (fresh?.status === "prepared" && fresh.tree !== cur.tree) {
-              const moved = await queue.retarget(cur.id, { commit: fresh.commit, tree: fresh.tree });
+              const moved = await queue.retarget(cur.id, { commit: fresh.commit, tree: fresh.tree, mergeBase: fresh.targetSha || null, mergeBaseTree: null });
               // null: a runner claimed the job meanwhile, so it runs on the old tree and "finish" decides.
               if (moved) {
                 prep = fresh;
                 ref.prep = fresh;
+                ref.baseTree = null;
                 o.onRetarget?.(fresh);
                 cur = moved;
                 await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: "Main moved while the merge check waited, so the check now runs on the current main. Nothing to do." });
@@ -613,12 +681,13 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         const w = await beforeRebuild(round);
         if (w) return w;
       }
-      const prep: MergeResult = refreshed ?? (adopted ? { status: "prepared", commit: adopted.commit, tree: adopted.tree, targetSha: "" } : await prepare());
+      const prep: MergeResult = refreshed ?? (adopted ? { status: "prepared", commit: adopted.commit, tree: adopted.tree, targetSha: adopted.mergeBase ?? "" } : await prepare());
       refreshed = undefined;
       if (prep.status !== "prepared") return prep;
       const wasAdopted = !!adopted;
+      const adoptedBaseTree = adopted?.mergeBaseTree ?? null;
       adopted = undefined;
-      const ref = { prep };
+      const ref = { prep, baseTree: wasAdopted ? adoptedBaseTree : null };
       // BOS-4239: GitHub gets this merge copy only once its check has started (alongsideCi), so a refresh while it waits for a
       // slot costs no push.
       const started = { started: false };
@@ -811,38 +880,6 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         if (stop) return stop;
         if (phase) phases.set(ticketId, phase);
         await setGitNote(ticketId, null, [GIT_RETRY_NOTE]).catch(() => undefined);
-        return call();
-      }
-    };
-    /**
-     * BOS-4360: the head's push (finish) cut off because the runner went away (a runner update or setting-change recreate) is
-     * tried again here once the runner is back, keeping the seat, the prepared commit and its pass. On 17 Dec 04:49 UTC a
-     * setting-change recreate came 3 s after BOS-4331's full check passed: the throw left the train, the four members behind
-     * restacked, and BOS-4331 waited 51 minutes for a seat and ran its 72-minute check again on a new tree. finish is safe to
-     * repeat: the runner rebuilds the merge from its kept repo, pushes only when main is still the expected base and the
-     * merge still gives the checked tree, and otherwise answers main_moved (restacked below as before). A runner that is not
-     * back within RUNNER_BACK_MS, a copy no longer in charge, or a second loss: thrown as before, and land() retries.
-     * The wait can last minutes, so `call` reads the holds, the place and the restack marks again itself, every time it runs.
-     */
-    const runnerBackOnce = async <R>(call: () => Promise<R>): Promise<R | Gone> => {
-      try {
-        return await call();
-      } catch (err) {
-        if (!(err instanceof RunnerGone) || (deps.isLeader && !deps.isLeader())) throw err;
-        const phase = phases.get(ticketId);
-        phases.set(ticketId, "waiting_to_retry");
-        await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `Runner went away while the merge was being pushed (${err.message}); its check passed, so the same checked merge is pushed again once the runner is back, keeping its place. Nothing to do.` });
-        const end = Date.now() + RUNNER_BACK_MS;
-        while (!deps.runners.isConnected(runner.id)) {
-          if (Date.now() >= end) throw err;
-          await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
-          await touch();
-          const stop = await gone();
-          if (stop) return stop;
-        }
-        const stop = await gone();
-        if (stop) return stop;
-        if (phase) phases.set(ticketId, phase);
         return call();
       }
     };
@@ -1189,6 +1226,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             if (train.movedBack(ticketId) || !train.place(ticketId)) continue seat;
             b = train.baseFor(ticketId);
           }
+          const baseTree = b.base ? train.treeOf(b.base) : null;
           const prep = await prepareOnce(b.base ?? undefined);
           if (isGone(prep)) return prep;
           // BOS-4336: a newer attempt took the place while this prepare ran: what came back is not written into its seat.
@@ -1231,7 +1269,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           }
           // onMain: prepared on main, so targetSha is main's tip and can never be a lost commit (BOS-1604).
           train.prepared(ticketId, { base: prep.targetSha, commit: prep.commit, tree: prep.tree, onMain: !b.base });
-          const ref = { prep };
+          const ref = { prep, baseTree: b.base && prep.targetSha === b.base ? baseTree : null };
           // BOS-2360: with CI gating, GitHub runs on this member's commit beside its own check; `halt` in `finally` stops
           // the wait whenever this member restacks or its attempt ends without landing.
           // BOS-4325: re-read the project's GitHub CI setting live on every merge slot and restack so changing it never pushes a new CI branch.
@@ -1471,7 +1509,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           };
           // BOS-3192: a network fault on the push is retried in place: same commit, same expectBase.
           // BOS-4360: a runner lost during the push is waited for and the same push tried again, keeping the seat.
-          const pushed = await runnerBackOnce(() => gitOnce(push));
+          const pushed = await runnerBackOnce(gone, () => gitOnce(push));
           if (pushed === "cancelled") return settle({ status: "left_review" as const });
           if (isGone(pushed)) return settle(pushed);
           if ("stop" in pushed) return pushed.stop!;
