@@ -135,12 +135,19 @@ export function harnessProviderProblem(harness: string, provider: string, kind?:
 }
 
 /**
- * Google's Antigravity allowance is per model group (BOS-3386: `agy usage` reports a 5-hour and a weekly
- * window for "Gemini Models" and one pair for the other models agy offers, Claude and GPT). An agent's
- * model is in the Gemini group when its id says gemini; anything else agy serves is in the partner group.
+ * Google's Antigravity allowance is per model group (BOS-3386, BOS-4098: `agy usage` reports a 5-hour and a
+ * weekly window for "Gemini Models", one pair for "Claude and GPT models", and potentially future groups).
+ * Maps known models to their group (`gemini` or `partner`); returns null for any unknown or unset model so
+ * the scheduler fails safe and holds it against every group's limits rather than running unheld.
  */
 export type AntigravityGroup = "gemini" | "partner";
-export const antigravityModelGroup = (model: string | null | undefined): AntigravityGroup => (!model || /gemini/i.test(model) ? "gemini" : "partner");
+export function antigravityModelGroup(model: string | null | undefined): AntigravityGroup | null {
+  if (!model?.trim()) return null;
+  const id = model.trim().toLowerCase();
+  if (/gemini/.test(id)) return "gemini";
+  if (/(?:^|[\s/_-])(?:claude|gpt)/.test(id)) return "partner";
+  return null;
+}
 export const ANTIGRAVITY_GROUP_LABELS: Record<AntigravityGroup, string> = { gemini: "Gemini models", partner: "Claude and GPT models" };
 /**
  * A Google subscription never runs past its allowance (BOS-3379 plan: Google's paid AI credits stay off), so its card

@@ -112,6 +112,13 @@ function writeOnce(file: string, body: string, chown: Chown, mode: number, gid: 
  */
 export function runSetup(dir: string, dbDir: string, chown: Chown = chownSync, rand: (n: number) => Buffer = randomBytes): SetupResult {
   for (const d of [dir, dbDir]) if (!existsSync(d) || !statSync(d).isDirectory()) throw new Error("Setup couldn't find its storage folder. Run docker compose up -d again; if it keeps failing, see the install guide's Setup section.");
+  const filled = (f: string) => existsSync(f) && statSync(f).size > 0;
+  // The master key is written first, so a password without it means the key was lost. Read the password first: a setup running
+  // at the same time then can't be mistaken for that.
+  if (filled(path.join(dbDir, "db_password")) && !filled(path.join(dir, "master.key")))
+    throw new Error(
+      "Setup stopped and made no new key. The database password is here but the master key is missing, so this install has run before and has lost its master key. A new key would leave every stored secret unreadable. Put your saved master.key back and start again, or remove the whole install and begin afresh. See \"If the master key is lost\" in docs/35-install-from-images.md.",
+    );
   const result: SetupResult = { created: [], kept: [] };
   const files: [string, string, () => string, number, number][] = [
     // Same shape as `openssl rand -base64 32`, which docs and the server already expect. Server only (0400).

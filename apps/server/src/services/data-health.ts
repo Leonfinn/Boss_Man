@@ -10,7 +10,7 @@ import { releaseAnsweredKey, REPEAT_AFTER_MS } from "./card-keys.js";
 import { closeClearedCard } from "./card-validity.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
 import type { OwnerRoutesLastDay } from "./owner-route-timing.js";
-import { SCRATCH_TICKET_CEILING_BYTES } from "@boss-man/shared";
+import { OVERLAP_NOTE, SCRATCH_TICKET_CEILING_BYTES, type Breakdown } from "@boss-man/shared";
 import { DEFAULT_GITHUB_WRITES_PER_HOUR, readGithubWriteHealth, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
 import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
 import type { ContainerPart } from "./host-facts.js";
@@ -135,6 +135,46 @@ export type DataHealth = {
   screenSpeed: OwnerRoutesLastDay | null;
 };
 
+/** BOS-4721: one line of the Server health disk card, as agent-readable data: the name, size, ceiling when it has one, what is inside it. */
+export type DiskCardLine = {
+  key: string;
+  kind: "part" | "apart" | "leftover";
+  name: string;
+  bytes: number;
+  gb: number;
+  /** The ceiling the card shows, when this line is watched against one (null: watched with no limit set yet). Absent on lines with no ceiling. */
+  ceilingBytes?: number | null;
+  ceilingGb?: number | null;
+  /** What is inside this folder (the split the runner reported), when it has parts. */
+  inside?: { name: string; bytes: number; gb: number }[];
+  note?: string | null;
+  weekAgoBytes?: number | null;
+  insideKey?: string;
+};
+
+/** BOS-4721: the disk card's figures from stored reports, read-only, in the shape server_status shows them. */
+export type DiskCardView =
+  | { reported: false; note: string }
+  | {
+      reported: true;
+      /** BOS-4721: when the oldest folder report counted on this disk was read; null when unknown (no folder report, or one saved before its time was kept). */
+      readAt: string | null;
+      ageSeconds: number | null;
+      note: string;
+      usedBytes: number;
+      usedGb: number;
+      totalBytes: number;
+      totalGb: number;
+      freeBytes: number;
+      freeGb: number;
+      sumBytes: number;
+      remainderBytes: number;
+      overlapBytes: number;
+      lines: DiskCardLine[];
+    };
+
+const cardGb = (bytes: number) => Math.round((bytes / 1024 ** 3) * 10) / 10;
+
 const DOCKER_NAMES: Record<DockerCategory["key"], string> = { images: "Docker images", buildCache: "Rebuild leftovers", volumes: "Volumes", containers: "Containers" };
 const DOCKER_COLUMNS: Record<DockerCategory["key"], { size: keyof typeof serverSizeReadings.$inferInsert; reclaimable: keyof typeof serverSizeReadings.$inferInsert; weekAgo: keyof typeof serverSizeReadings.$inferSelect }> = {
   images: { size: "dockerImagesBytes", reclaimable: "dockerImagesReclaimableBytes", weekAgo: "dockerImagesBytes" },
@@ -197,6 +237,7 @@ export function dataHealthService(
     });
 
   // BOS-3455: runners that reported their folder sizes in the last 3 days (an older report is of a runner that is gone).
+  // BOS-4721: the folders' own time lives inside diskFolders (diskCheckedAt moves on reports that carry no folders).
   const runnerFolders =
     deps.runnerFolders ??
     (async () => {
@@ -336,6 +377,53 @@ export function dataHealthService(
     }
   }
 
+  type SizeRow = typeof serverSizeReadings.$inferSelect;
+
+  async function weekRowFor(at: Date): Promise<SizeRow | null> {
+    const [row] = await db.select().from(serverSizeReadings).where(eq(serverSizeReadings.day, dayKey(new Date(at.getTime() - 7 * DAY_MS))));
+    return row ?? null;
+  }
+
+  /**
+   * BOS-4721: the disk card's inputs from stored reports (Docker and backup host reports, the runners' stored folder reports,
+   * the stored week-old reading), and the one `diskBreakdown` sum both the card and server_status use. Never writes.
+   */
+  async function diskInputs(d: ReturnType<typeof disk>, bytes: number | null, weekRow: SizeRow | null) {
+    const df = await dockerDf().catch(() => null);
+    const wsBytes = await workspacesBytes().catch(() => null);
+    const reports = await runnerFolders().catch(() => []);
+    const { here: folders, elsewhereBytes, opencode, foldersReadAt } = d ? foldersOnThisDisk(reports, d.totalBytes) : { here: [], elsewhereBytes: 0, opencode: undefined, foldersReadAt: null };
+    const backups = await backupsBytes().catch(() => null);
+    const bkReport = await backupsReport().catch(() => null);
+    const docker: DockerCategory[] = [];
+    for (const k of ["images", "buildCache", "volumes", "containers"] as const) {
+      const v = df?.[k];
+      if (!v) continue;
+      const weekAgoRaw = weekRow?.[DOCKER_COLUMNS[k].weekAgo] ?? null;
+      docker.push({ key: k, sizeBytes: v.size, reclaimableBytes: v.reclaimable, weekAgoBytes: weekAgoRaw === null ? null : Number(weekAgoRaw) });
+    }
+    const wsWeekRaw = weekRow?.workspacesBytes ?? null;
+    const workspaces = wsBytes === null ? null : { sizeBytes: wsBytes, weekAgoBytes: wsWeekRaw === null ? null : Number(wsWeekRaw) };
+    const backupsWeekRaw = weekRow?.parts?.allBackups ?? null;
+    const backupsWeekAgo = typeof backupsWeekRaw === "number" && Number.isFinite(backupsWeekRaw) ? backupsWeekRaw : null;
+    const breakdown = d
+      ? diskBreakdown({
+          usedBytes: d.totalBytes - d.freeBytes,
+          docker,
+          folders,
+          elsewhereBytes,
+          reservedBytes: d.reservedBytes,
+          backupsBytes: backups,
+          allBackupsBytes: bkReport ? bkReport.totalBytes : null,
+          backupsCeilingBytes: backupsLimit(bkReport),
+          databaseBytes: bytes,
+          weekAgoParts: weekRow?.parts ?? null,
+          ...(opencode ? { opencode } : {}),
+        })
+      : null;
+    return { df, wsBytes, reports, folders, elsewhereBytes, foldersReadAt, docker, workspaces, breakdown, backups, bkReport, backupsWeekAgo };
+  }
+
   /** Keeps today's reading (first one of the day wins) and returns the readings from `days` days ago and the day before. */
   async function recordAndRead(bytes: number | null, d: ReturnType<typeof disk>, tables: { name: string; bytes: number }[] = []) {
     const at = now();
@@ -343,8 +431,9 @@ export function dataHealthService(
     // BOS-2919: Docker's disk use and Boss Man's workspaces, when they are known. Their columns stay null when not
     // reported, which reads as "not measured" and is never compared. `dbBytes` is notNull, so a row is only written
     // when the database size reads.
-    const df = await dockerDf().catch(() => null);
-    const wsBytes = await workspacesBytes().catch(() => null);
+    const weekBefore = await weekRowFor(at);
+    const inputs = await diskInputs(d, bytes, weekBefore);
+    const { df, wsBytes, folders, backups, bkReport } = inputs;
     const dockerValues: Partial<typeof serverSizeReadings.$inferInsert> = {};
     if (df?.images) Object.assign(dockerValues, { dockerImagesBytes: df.images.size, dockerImagesReclaimableBytes: df.images.reclaimable });
     if (df?.buildCache) Object.assign(dockerValues, { dockerBuildCacheBytes: df.buildCache.size, dockerBuildCacheReclaimableBytes: df.buildCache.reclaimable });
@@ -353,9 +442,6 @@ export function dataHealthService(
     const extraValues: Partial<typeof serverSizeReadings.$inferInsert> = { ...dockerValues };
     if (wsBytes !== null) extraValues.workspacesBytes = wsBytes;
     // BOS-3455: the runner's folders on this disk and the daily backups, kept per day under their keys for the 7-day change.
-    const { here: folders, elsewhereBytes, opencode } = d ? foldersOnThisDisk(await runnerFolders().catch(() => []), d.totalBytes) : { here: [], elsewhereBytes: 0, opencode: undefined };
-    const backups = await backupsBytes().catch(() => null);
-    const bkReport = await backupsReport().catch(() => null);
     const parts: Record<string, number> = Object.fromEntries(folders.map((f) => [f.key, f.bytes]));
     if (backups !== null) parts.backups = backups;
     if (bkReport !== null) parts.allBackups = bkReport.totalBytes;
@@ -402,33 +488,73 @@ export function dataHealthService(
     const weekRow = rows.find((r) => r.day === dayKey(new Date(at.getTime() - 7 * DAY_MS)));
     const diskWeekAgoUsed = weekRow && weekRow.diskUsedBytes !== null ? Number(weekRow.diskUsedBytes) : null;
     // BOS-2919: today's Docker categories, each with the size it had 7 days ago (null when there is no week-old row for it).
-    const docker: DockerCategory[] = [];
-    for (const k of ["images", "buildCache", "volumes", "containers"] as const) {
-      const v = df?.[k];
-      if (!v) continue;
-      const weekAgoRaw = weekRow?.[DOCKER_COLUMNS[k].weekAgo] ?? null;
-      docker.push({ key: k, sizeBytes: v.size, reclaimableBytes: v.reclaimable, weekAgoBytes: weekAgoRaw === null ? null : Number(weekAgoRaw) });
-    }
-    const wsWeekRaw = weekRow?.workspacesBytes ?? null;
-    const workspaces = wsBytes === null ? null : { sizeBytes: wsBytes, weekAgoBytes: wsWeekRaw === null ? null : Number(wsWeekRaw) };
-    const backupsWeekRaw = weekRow?.parts?.allBackups ?? null;
-    const backupsWeekAgo = typeof backupsWeekRaw === "number" && Number.isFinite(backupsWeekRaw) ? backupsWeekRaw : null;
-    const breakdown = d
-      ? diskBreakdown({
-          usedBytes: d.totalBytes - d.freeBytes,
-          docker,
-          folders,
-          elsewhereBytes,
-          reservedBytes: d.reservedBytes,
-          backupsBytes: backups,
-          allBackupsBytes: bkReport ? bkReport.totalBytes : null,
-          backupsCeilingBytes: backupsLimit(bkReport),
-          databaseBytes: bytes,
-          weekAgoParts: weekRow?.parts ?? null,
-          ...(opencode ? { opencode } : {}),
-        })
-      : null;
-    return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, bkReport, backupsWeekAgo, weekAgoTables: weekRow?.tables ?? null };
+    // BOS-4721: the breakdown, Docker categories and workspaces come from the shared stored-report inputs above.
+    return {
+      dayAgo: near(1),
+      weekAgo: near(7),
+      history,
+      diskHistory,
+      diskWeekAgoUsed,
+      docker: inputs.docker,
+      workspaces: inputs.workspaces,
+      breakdown: inputs.breakdown,
+      bkReport,
+      backupsWeekAgo: inputs.backupsWeekAgo,
+      weekAgoTables: weekRow?.tables ?? null,
+    };
+  }
+
+  /**
+   * BOS-4721: the disk card's last stored figures, read-only (no daily reading is written and nothing is measured beyond the same
+   * stored reports the card reads). Every line of the card is returned with its name, size, ceiling when it has one and what is
+   * inside it, plus used and total and when the stored report was read. `reported: false` says so when no report is stored yet.
+   */
+  async function diskCard(): Promise<DiskCardView> {
+    const at = now();
+    const d = disk();
+    const bytes = await dbBytes();
+    const weekRow = await weekRowFor(at);
+    const inputs = await diskInputs(d, bytes, weekRow);
+    const stored = inputs.reports.length > 0 || inputs.df !== null || inputs.bkReport !== null || inputs.backups !== null;
+    if (!stored) return { reported: false, note: "No Server health disk report has been stored yet: the card's figures appear once the runner or the host has reported." };
+    if (!d || !inputs.breakdown) return { reported: false, note: "The Server health disk card could not be read: the server's disk figure was unavailable." };
+    const b = inputs.breakdown;
+    const line = (p: Breakdown["parts"][number], kind: "part" | "apart"): DiskCardLine => ({
+      key: p.key,
+      kind,
+      name: p.label,
+      bytes: p.value,
+      gb: cardGb(p.value),
+      ...(p.ceiling !== undefined ? { ceilingBytes: p.ceiling } : {}),
+      ...(typeof p.ceiling === "number" ? { ceilingGb: cardGb(p.ceiling) } : {}),
+      ...(p.inside?.length ? { inside: p.inside.map((i) => ({ name: i.name, bytes: i.bytes, gb: cardGb(i.bytes) })) } : {}),
+      ...(p.weekAgo !== undefined ? { weekAgoBytes: p.weekAgo } : {}),
+      ...(p.insideKey ? { insideKey: p.insideKey } : {}),
+      note: p.note ?? null,
+    });
+    const lines: DiskCardLine[] = [...b.parts.map((p) => line(p, "part")), ...b.apart.map((p) => line(p, "apart"))];
+    if (b.overlap > 0) lines.push({ key: "overlap", kind: "leftover", name: "Overlap", bytes: b.overlap, gb: cardGb(b.overlap), note: OVERLAP_NOTE });
+    else if (b.remainder > 0) lines.push({ key: "notItemised", kind: "leftover", name: b.remainderLabel, bytes: b.remainder, gb: cardGb(b.remainder), note: null });
+    const readAtMs = inputs.foldersReadAt ? Date.parse(inputs.foldersReadAt) : NaN;
+    const readAtKnown = Number.isFinite(readAtMs);
+    return {
+      reported: true,
+      readAt: readAtKnown ? new Date(readAtMs).toISOString() : null,
+      ageSeconds: readAtKnown ? Math.max(0, Math.round((at.getTime() - readAtMs) / 1000)) : null,
+      note: readAtKnown
+        ? "The Server health disk card's last stored figures from the same reports the card reads; no folder is measured again here. readAt is when the oldest runner folder report counted on this disk was read; the used and total figures are read from the server's disk now."
+        : "The Server health disk card's last stored figures from the same reports the card reads; no folder is measured again here. When the folder sizes were read is unknown: no runner folder report is stored, or a report was saved before its read time was kept, or did not carry one. readAt and ageSeconds are null for that reason; the used and total figures are read from the server's disk now.",
+      usedBytes: b.total,
+      usedGb: cardGb(b.total),
+      totalBytes: d.totalBytes,
+      totalGb: cardGb(d.totalBytes),
+      freeBytes: d.freeBytes,
+      freeGb: cardGb(d.freeBytes),
+      sumBytes: b.sum,
+      remainderBytes: b.remainder,
+      overlapBytes: b.overlap,
+      lines,
+    };
   }
 
   /** BOS-2918: the disk's 7-day rate, from today's used bytes against the reading 7 days ago. Null without a week-old reading. */
@@ -585,6 +711,9 @@ export function dataHealthService(
         screenSpeed: deps.screenSpeed ? deps.screenSpeed() : null,
       };
     },
+
+    /** BOS-4721: the disk card's last stored figures, read-only, from the same reports the card reads (no new measuring, no second sum). */
+    diskCard,
 
     /** Hourly: record the reading and raise one notice per company and kind of warning. Returns the number raised. */
     async checkWarnings(): Promise<number> {

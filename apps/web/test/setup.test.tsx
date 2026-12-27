@@ -993,7 +993,8 @@ describe("Before you go, leaving and the checklist count (BOS-2818)", () => {
     expect(await screen.findByText(/Start the runner/, { selector: "span" })).toBeTruthy();
     expect(screen.getByText(/Add a Claude sign-in code/, { selector: "span" })).toBeTruthy();
     expect(screen.queryByText(/Write a first ticket/, { selector: "span" })).toBeNull();
-    expect(screen.getByText(/treated as No/)).toBeTruthy();
+    // BOS-4818: an unanswered plan on a ticket stays open; the other requests still lapse.
+    expect(screen.getByText(/treated as No/).textContent).toContain("A plan on a ticket waits until you answer it. A request to run something, or a plan from a chat, is treated as No");
     expect(screen.getByText("Get a push on your phone when agents need you").getAttribute("href")).toBe("#/settings/notifications");
     fireEvent.click(screen.getByText("Fix this"));
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("How do you want to connect your first agent?");

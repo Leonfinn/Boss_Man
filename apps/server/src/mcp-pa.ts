@@ -10,6 +10,7 @@ import { markSearched, remember } from "./services/pa.js";
 import { fail, text, type Scope } from "./mcp-common.js";
 import type { Services } from "./mcp.js";
 import { guardSecrets } from "./mcp-secret-guard.js";
+import { PROFILE_TOOLS } from "./mcp-audience.js";
 
 /** The shared registrars still living in mcp.ts, handed in so this file never imports mcp.ts at run time. */
 export type PaTools = {
@@ -20,7 +21,7 @@ export type PaTools = {
 };
 
 /** The tools a PA may have (R87): all reads. Anything else is never registered for it. */
-const PA_READS = new Set(["tickets", "decisions", "list_my_work", "wiki", "whats_new", "board"]);
+const PA_READS = PROFILE_TOOLS.assistant;
 
 /**
  * A view of the server that registers only the PA's read tools. What they return is remembered

@@ -17,10 +17,11 @@ This is the short path from nothing to a working Boss Man on a Linux host with D
 - **On Proxmox, a VM, not an LXC container.** Install Docker in the VM and follow these steps inside it. Why: [docs/32-proxmox.md](32-proxmox.md). (These are the build-from-source steps. An LXC container is covered only by the one-command install from ready-made images in [docs/35](35-install-from-images.md).)
 - **These tools on the host:** `git`, `openssl`, `curl`, and a normal Linux shell with `stat`.
 - **A git host account and token.** GitHub (a fine-grained token) or Gitea. You make the token in step 9.
-- **An AI provider for at least one agent program.** The runner supports three:
+- **An AI provider for at least one agent program.** The runner supports four:
   - **Claude Code**: a Claude Pro or Max subscription, or an Anthropic API key.
-  - **Codex**: an OpenAI API key, or a ChatGPT plan.
+  - **Codex**: an OpenAI API key. A ChatGPT plan is planned but not available yet.
   - **OpenCode**: an OpenRouter, Ollama Cloud or Synthetic key (or an OpenAI or Anthropic key).
+  - **Antigravity (Google)**: a Google AI plan, signed in from Settings → Funding.
 
   The CEO is a Claude Code agent unless you change it, so the easiest start is a Claude subscription.
 - **A second computer** (or the host itself) with a web browser. It is also where you make the Claude token in step 9.
@@ -309,12 +310,12 @@ Check it worked: **Connected**. If not, see [docs/29, "The runner stays Offline"
 
 Make each secret in your browser or on your own computer, then paste it into the form. Boss Man encrypts it and never shows it again. Paste a token only into these forms, never into a chat or a ticket.
 
-**The connect step.** A plain list of every account an agent can run on, each the same: the Claude Pro or Max plan, an Anthropic API key, the ChatGPT plan, an OpenAI API key, the Ollama Cloud plan, an Ollama Cloud API key, Synthetic, OpenRouter, and one row for Amazon Bedrock, Microsoft Foundry and LLM gateways. Pick the one you already have; it opens its own short steps. Each row says whether it costs a fixed monthly price or is pay as you go, and whether it needs only a browser or one command on a computer.
+**The connect step.** A plain list of accounts, each the same: the Claude Pro or Max plan, an Anthropic API key, the ChatGPT plan (planned, not available yet), an OpenAI API key, the Ollama Cloud plan, an Ollama Cloud API key, Synthetic, OpenRouter, the Google AI plan (signed in from Settings → Funding), and one row for Amazon Bedrock, Microsoft Foundry and LLM gateways. Pick the one you already have; it opens its own short steps. Each row says whether it costs a fixed monthly price or is pay as you go, and whether it needs only a browser or one command on a computer.
 
 - **A setup token (Claude plan).** It is shown once and lasts a year. If Claude Code isn't installed yet, install it first (the step links the page for a Mac and a Windows PC), then run `claude setup-token`, sign in, and paste the token; it starts `sk-ant-oat01-`.
 - **An API key.** Everything happens in the browser, on the site the step links (for Anthropic, platform.claude.com). Add credit, set a spending limit where the site offers one, create the key, and paste it.
 - **The Ollama Cloud plan** also takes an Ollama API key made on ollama.com (the step links the page and says where), pasted into **Ollama key** in the browser. The plan's included credit is used first, then any purchased credit, which is real money. Saving it makes a fixed monthly plan funding source and points the CEO at OpenCode with an Ollama Cloud model.
-- **The ChatGPT plan** is signed in to in Codex itself: install Codex first (the step links its download page), sign in, then press **Pay for the CEO with …** on the row. That makes the plan's funding source and points the CEO at it, so **"What pays for the CEO" is skipped**. If you'd rather stay in the browser, pick OpenAI's API key instead.
+- **The ChatGPT plan** can't pay for agents yet, so its row can't be picked. Use OpenAI's API key instead. Don't sign in to Codex on the runner's computer: that sign-in doesn't reach an agent.
 
 Saving an API key or a setup token also makes the funding source and sets the CEO to run on it, so **"What pays for the CEO" is skipped**. The step then shows **Connected** once an API key or setup token is saved; to change it later, use **Settings → Money and access → Secrets**, in the section named after your company (for example "Acme's variables"). A key that starts the wrong way (for example an API key pasted as a setup token) is refused with what to copy and paste again.
 
