@@ -84,7 +84,7 @@ jobs:
             runner: ubuntu-24.04-arm
     name: install (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 50 # 30 for the install, 20 for the Update press at the end (BOS-4805)
     # After a Release run, only a successful one that made a release has one to test (BOS-4006: see the gate job).
     if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && needs.gate.outputs.release_skipped != 'true' }}
     env:
@@ -207,8 +207,30 @@ jobs:
           EXPECT_VERSION="$expect_version" \
             INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" \
             scripts/release-install-script.sh run-guide-command "$RUNNER_TEMP/site/guides/install-on-linux.html"
+      # BOS-4805: a release made before the Update fix (0.1.0-beta.7 and older, and any later one made without it) installs, but its
+      # Update button cannot work. Tested by hand it must not be recorded as "install test FAILED", and there is no working Update to
+      # press on it. Decided by the release's own commit, which has scripts/updater-press.sh since the fix, and not by its install
+      # file: a later release that lost the fix again must still fail. When GitHub gives no clear answer the strict rule stays.
+      - name: Was this release made before the Update fix?
+        if: ${{ env.INSTALLABLE == 'yes' }}
+        run: |
+          set -euo pipefail
+          before=no
+          for attempt in 1 2 3; do
+            if gh api "repos/$GITHUB_REPOSITORY/contents/scripts/updater-press.sh?ref=v$VERSION" --jq .path 2>"$RUNNER_TEMP/fix.err"; then break; fi
+            cat "$RUNNER_TEMP/fix.err"
+            if grep -qF 'Not Found (HTTP 404)' "$RUNNER_TEMP/fix.err"; then before=yes; break; fi
+            [ "$attempt" != 3 ] || echo "::warning::Could not tell whether v$VERSION was made before the Update fix (BOS-4805); testing it as a release that has it."
+            sleep "${FIX_RETRY_SLEEP:-5}"
+          done
+          if [ "$before" = yes ]; then
+            echo "::notice::v$VERSION was made before the Update fix (BOS-4805): it installs, but its Update button cannot work. That is only noted here, and the Update press is left out."
+          fi
+          echo "BEFORE_UPDATER_FIX=$before" >> "$GITHUB_ENV"
       - name: Install from the images (real Docker, ${{ matrix.arch }})
         if: ${{ env.INSTALLABLE == 'yes' }}
+        env:
+          INSTALL_BEFORE_UPDATER_FIX: ${{ env.BEFORE_UPDATER_FIX == 'yes' && '1' || '' }}
         run: |
           set -euo pipefail
           # The test reads the signed compose file from the release, not the one in this checkout, so it tests what people download.
@@ -261,6 +283,24 @@ jobs:
           path: ${{ runner.temp }}/out/result-${{ matrix.arch }}.json
           retention-days: 7
           if-no-files-found: error
+      # BOS-4805: 0.1.0-beta.6 and beta.7 were published with an Update button that could not work, because nothing had pressed it
+      # on a real install. This installs the release before this one, presses Update, and checks the server, the updater that
+      # replaced itself and the owner's data. After the result above on purpose: a failure here means "installs, but the release
+      # before it can't update to it", so the run is red (and reported like any failed run) without the release being marked as
+      # not installable. The new version is watched for 60 seconds instead of 15 minutes, to fit this job.
+      - name: Press Update from the release before this one (real Docker, ${{ matrix.arch }})
+        if: ${{ env.INSTALLABLE == 'yes' && env.LEGACY_PRE_SCRIPT != 'yes' && env.BEFORE_UPDATER_FIX != 'yes' }}
+        run: |
+          set -euo pipefail
+          # The newest published release older than this one. Releases before 0.1.0-beta.5 (no install-images.sh) have no updater to press.
+          tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName,publishedAt,isDraft \
+            | jq -r --arg v "v$VERSION" '[.[] | select(.isDraft | not)] | (map(select(.tagName == $v)) | first | .publishedAt) as $at
+                | map(select($at != null and .publishedAt < $at)) | sort_by(.publishedAt) | last | .tagName // empty')"
+          if [ -z "$tag" ] || ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -x 'install-images.sh'; then
+            echo "::notice::No release before v$VERSION has an updater, so there is no Update to press."
+            exit 0
+          fi
+          scripts/updater-press.sh --from "${tag#v}" --to "$VERSION" --soak 60 --wait 900
 
   # BOS-1488: joins the two machines' results into install-result.json (date, version, pass or fail, minutes), attaches it to
   # the release, and marks the release in its title and notes when the test failed. The install guide on the website reads

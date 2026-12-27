@@ -62,7 +62,7 @@ export function step(sentence: string, ...rest: Array<string | Command>): string
 }
 
 /** One thing the owner-step lint found (BOS-417, DR-008 Q1). `step` counts from 1. */
-export type LintFinding = { step: number; rule: "R1" | "R2" | "R3" | "R4" | "R6" | "R7" | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "R14" | "R15" | "R16" | "R17" | "R18" | "R18b" | "R19" | "R19d" | "R20" | "R21" | "R31" | "R32" | "R33" | "R88" | "warn"; problem: string };
+export type LintFinding = { step: number; rule: "R1" | "R2" | "R3" | "R4" | "R6" | "R7" | "R8" | "R9" | "R10" | "R11" | "R12" | "R13" | "R14" | "R15" | "R16" | "R17" | "R18" | "R18b" | "R19" | "R19d" | "R20" | "R21" | "R31" | "R32" | "R33" | "R34" | "R88" | "warn"; problem: string };
 
 /**
  * The words that mean a step relies on an add-on (R9, DR-023). A fixed table, so what triggers the rule
@@ -2103,7 +2103,7 @@ export function runnerUpdateFindings(step: number, text: string, commands: strin
 // R15 too (DR-036): the fix is to leave the update to Boss Man's own card, never to hand-write it.
 // R10 too (DR-024 D and its amendment): an override can't bypass a command that waits for typed input, pages
 // or never returns. R12 (prints nothing) and R21 (step location, BOS-4093) stay overridable: both are prose checks.
-export const NOT_OVERRIDABLE: ReadonlySet<LintFinding["rule"]> = new Set(["R3", "R4", "R10", "R14", "R15"]);
+export const NOT_OVERRIDABLE: ReadonlySet<LintFinding["rule"]> = new Set(["R3", "R4", "R10", "R14", "R15", "R34"]);
 
 /** One line per finding, for the agent's refusal or the CEO's list. */
 export const lintLines = (fs: LintFinding[]) => fs.map((f) => `- ${f.step > 0 ? `Step ${f.step}` : "The setup text"}: ${f.problem}.`).join("\n");

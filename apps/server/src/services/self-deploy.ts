@@ -28,6 +28,7 @@ import { DEPLOY_WAIT_KEY } from "./deploy-wait-hold.js";
 import { allMergeOrder, builtCommitIsLive, commitIsLive, liveServerRecord, serverContains, serverHas } from "./go-live-wait.js";
 import type { ReleaseHow, ReleaseLog } from "./release-log.js";
 import { runnerImageCommit, runnerOnlyTickets } from "./runner-image.js";
+import { syncRunnerSetupCards } from "./owner-setup-runner.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { withStagingLock } from "./staging-lock.js";
 import { runnerUpdateNeed, wakeCeoIfRunnerNeedUnknown, type RunnerNeed } from "./runner-update-need.js";
@@ -2650,6 +2651,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // Close any runner card, and drop any held offer, that the live image already has the change for (BOS-764).
       const need = await runnerNeed(a, { wake: true }).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
       await closeBuiltRunnerCards(need).catch((err) => deps.log?.(`self-deploy: closing built runner cards failed: ${(err as Error).message}`));
+      // BOS-4666: the runners' image also settles open setup cards' runner-update steps (a runner update does not run ownerSetupPass).
+      const setupCompanyId = await repoCompany();
+      if (setupCompanyId) await syncRunnerSetupCards(db, setupCompanyId, { notify: deps.notify, log: deps.log }).catch((err) => deps.log?.(`self-deploy: syncing runner setup cards failed: ${(err as Error).message}`));
       // BOS-1010 rule 7: never more than one open runner card; clears any duplicate a release left on the queue.
       await dedupeRunnerCards(a).catch((err) => deps.log?.(`self-deploy: de-duplicating runner cards failed: ${(err as Error).message}`));
       // BOS-1086: an open runner card stays open while a server update waits, is approved or runs (it used to be

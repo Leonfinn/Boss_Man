@@ -223,6 +223,10 @@ describe("plan-first tickets (R40)", () => {
     await c.scheduler.tick();
     const next = c.sent.find((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start")!;
     expect(next.mode).toBeUndefined();
+    // BOS-4818: a session that ended while still in plan mode is told to leave it.
+    expect(next.leavePlanMode).toBe(true);
+    expect(start.leavePlanMode).toBeUndefined();
+    expect([start.planWakes, next.planWakes]).toEqual([true, true]);
     expect(next.prompt).toContain("3. Burst case.");
   });
 

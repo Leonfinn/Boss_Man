@@ -266,6 +266,8 @@ export const runners = pgTable("runners", {
     folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode"; inside?: { name: string; bytes: number }[] }[];
     /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
     opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
+    /** BOS-4721: when the folder sizes were read (a report without folders keeps them, so diskCheckedAt may be newer); absent on rows saved before this was kept. */
+    foldersReadAt?: string;
   }>(),
   /**
    * BOS-4051: each ticket's kept scratch size (BOSSMAN_SCRATCH) from the runner's last report that had them (null until then), so
@@ -1090,8 +1092,8 @@ export const fundingSources = pgTable("funding_sources", {
   signinStopReason: text("signin_stop_reason"),
   /**
    * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
-   * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
-   * held wakes start spread out. Null: never used up, or a clean run since ended the hold.
+   * time (the reset the provider gave), or, when it gave none, until the next probe (30 minutes, then doubling up to
+   * 12 hours, BOS-4630). After it passes, the held wakes start spread out. Null: never used up, or a clean run since ended the hold.
    */
   usedUpUntil: timestamp("used_up_until", { withTimezone: true }),
   /** When the current used-up period began: one alert per source per period. Null once the hold has ended. */
