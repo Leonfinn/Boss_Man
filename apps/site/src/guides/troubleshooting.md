@@ -65,6 +65,7 @@ From: [Install Boss Man](/guides/install-boss-man).
 A new install needs a one-time setup code to create the owner account. To see the code again:
 
 - **Image install:** in the folder with `images.env`, run `docker compose --env-file images.env -f docker-compose.images.yml run --rm setup`. It prints the same code again and replaces nothing.
+- **TrueNAS app:** on the Apps screen, open the `boss-man` app, press **View Logs** on the `setup` row of its **Workloads** card, then **Connect**. The code is on the line that starts `One-time setup code:`. Not yet confirmed on a real TrueNAS screen.
 - **Build-from-source install:** in `$B/src`, run `docker compose logs server | grep "One-time setup code"`. If it prints nothing, see [Make the owner account](/guides/install-boss-man#6-make-the-owner-account).
 
 From: [Install Boss Man](/guides/install-boss-man).
@@ -210,7 +211,7 @@ From: [Reviews and the merge queue](/guides/reviews-and-merge-queue).
 
 ### A finished ticket sits in In review marked "Held".
 
-Boss Man tried the merge, and the ticket's changes clash with approved work in the merge queue. The tag names the other ticket and the file. Its reviews open by themselves when that work merges. You do not need to do anything.
+The ticket changes the same files as approved work in the merge queue, so it waits for that work to merge. The tag names the other ticket. Its reviews open by themselves when that work merges. You do not need to do anything.
 
 From: [The board and Decisions](/guides/board-and-decisions#held-in-review).
 
@@ -286,7 +287,7 @@ From: [Updating and backups](/guides/updates-and-backups).
 
 ### An update damaged my data.
 
-On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are not written yet, so do not delete any volume; keep a copy of the backups as [Backups made before each update](/guides/updates-and-backups#backups-made-before-each-update) shows.
+On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), under "Daily database backup, copy-off and restore"; they were confirmed on a Debian 12 machine with Docker on 20 December 2026. A restore loses everything Boss Man recorded after the backup, and the backup holds only the database, not agents' working files or work not yet merged or pushed to your git host. To go back to an earlier version, see [Go back to an earlier version](/guides/updates-and-backups#go-back-to-an-earlier-version); going back to an older release that way is not yet confirmed.
 
 On a build-from-source install: if only the code is wrong, run `scripts/deploy.sh --rollback`, which keeps your data. If the data itself is damaged, follow "Restore the live database" in [Updating and backups](/guides/updates-and-backups#restore-the-live-database). Test the backup first with `scripts/restore-test.sh <backup file>`. The last line must start with `OK:`.
 

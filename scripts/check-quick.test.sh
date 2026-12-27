@@ -1018,7 +1018,7 @@ grep -q "^FAIL  merge with origin/main is clean" "$t/out" || fail "conflict: mer
 ! grep -q "ratchet (on your branch merged" "$t/out" || fail "conflict: merged ratchet ran: $(cat "$t/out")"
 
 # BOS-4539: the test-clock guard runs when a test file changes, and fails only for a literal date in a file THIS branch changed:
-# a date already on main (that has just come into the 60-day window) is main's, not the branch's. Dates come from the clock now.
+# a date already on main is main's, not the branch's. Dates come from the clock now.
 cp "$here/check-test-clock.mjs" "$repo/scripts/"
 tc_main="$(g rev-parse origin/main)"
 tc_soon="$(date -u -d '+10 days' +%F)"

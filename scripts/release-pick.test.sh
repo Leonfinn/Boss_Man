@@ -22,9 +22,9 @@ fi
 case "$1 $2" in
   "release list") cat "$FAKE/releases.json" ;;
   "api repos/acme/boss-man/releases/tags/"*) cat "$FAKE/target" ;;
-  "api repos/acme/boss-man/actions/workflows/ci.yml/runs?head_sha="*)
-    sha="${2#*head_sha=}"; sha="${sha%%&*}"
-    if [ -e "$FAKE/ci/$sha" ]; then echo 1; else echo 0; fi ;;
+  "api repos/acme/boss-man/actions/"*)
+    if [ -n "${FAKE_CI_503:-}" ]; then echo "gh: HTTP 503: Service Unavailable" >&2; exit 1; fi
+    if [ "${3:-}" = --jq ]; then fake-github-ci.sh "${2#repos/acme/boss-man}" | jq -r "$4"; else fake-github-ci.sh "${2#repos/acme/boss-man}"; fi ;;
   *) echo "fake gh: unexpected: $*" >&2; exit 99 ;;
 esac
 EOF
@@ -65,6 +65,7 @@ fi
 [ ! -e "$FAKE/unsigned/${last##*@}" ]
 EOF
 chmod +x "$S/bin/gh" "$S/bin/docker" "$S/bin/cosign"
+ln -s "$REPO_ROOT/scripts/fake-github-ci.sh" "$S/bin/fake-github-ci.sh" # GitHub's CI runs, from $FAKE/ci (BOS-4846)
 # BOS-2666: the docs rule has its own tests (release-docs-gate.test.sh). Here a fake gate says "covered" unless the commit
 # is marked in fake/uncovered, so the pick's handling of an uncovered commit is tested on its own.
 mkdir -p "$S/fake/uncovered"
@@ -97,8 +98,10 @@ reset() {
   echo '[{"tagName":"v0.1.0-beta.1"},{"tagName":"v0.1.0-beta.3"},{"tagName":"v0.1.0-beta.10"},{"tagName":"v0.1.0-rc"}]' >"$S/fake/releases.json"
   echo "$C1" >"$S/fake/target"
 }
+green() { echo '{}' >"$S/fake/ci/$1"; } # CI ran every job on it and passed
+published() { touch "$S/fake/img/boss-man-server_$(tagof "$1")" "$S/fake/img/boss-man-launcher_$(tagof "$1")"; }
 # A commit that is fully good: CI passed, both images published.
-good() { touch "$S/fake/ci/$1" "$S/fake/img/boss-man-server_$(tagof "$1")" "$S/fake/img/boss-man-launcher_$(tagof "$1")"; }
+good() { green "$1"; published "$1"; }
 pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme REHEARSAL="${REHEARSAL:-0}" \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
 field() { echo "$1" | sed -n "s/^$2=//p"; }
@@ -118,7 +121,7 @@ out="$(pick)"
 grep -q "main CI has not passed" "$S/err" || fail "the reason for skipping the red commit should be printed"
 
 # 3. A missing image (launcher) on the head: skipped.
-reset; good "$C3"; touch "$S/fake/ci/$C4" "$S/fake/img/boss-man-server_$(tagof "$C4")"
+reset; good "$C3"; green "$C4"; touch "$S/fake/img/boss-man-server_$(tagof "$C4")"
 out="$(pick)"
 [ "$(field "$out" sha)" = "$C3" ] || fail "a commit with a missing image must be skipped, got: $out"
 grep -q "no boss-man-launcher image" "$S/err" || fail "the missing image should be named"
@@ -144,7 +147,7 @@ grep -q "kept failing" "$S/err" || fail "a verify outage must be explained: $(ca
 [ -z "$(field "$out" sha)" ] || fail "a verify outage must not choose an older commit, got: $out"
 
 # 4. No commit qualifies: one skip line, no sha, so no release.
-reset; touch "$S/fake/ci/$C4"
+reset; green "$C4"
 out="$(pick)"
 [ "$(echo "$out" | wc -l)" = 1 ] || fail "a skip is exactly one line, got: $out"
 case "$out" in skip=Weekly\ release\ skipped:*) ;; *) fail "should skip with a reason, got: $out" ;; esac
@@ -184,7 +187,7 @@ case "$out" in refuse=*"docs check"*) ;; *) fail "uncovered green commits must b
 [ "$(echo "$out" | wc -l)" = 1 ] || fail "a refusal is exactly one line, got: $out"
 [ -z "$(field "$out" sha)" ] || fail "a refusal must name no commit"
 # 8c. The only uncovered commit is the last release's own (nothing new anyway): a quiet skip, not a refusal.
-reset; good "$C1"; touch "$S/fake/uncovered/$C1" "$S/fake/ci/$C1"
+reset; good "$C1"; touch "$S/fake/uncovered/$C1"
 out="$(pick)"
 case "$out" in skip=*) ;; *) fail "nothing new since the release is a skip, got: $out" ;; esac
 
@@ -225,6 +228,7 @@ case "$out" in refuse=*"workflow files changed after it"*) ;; *) fail "a checked
 # GitHub's CI: an unauthenticated read gave a garbled reason that hid "workflow files changed after it").
 cat >"$S/bin/fake-candidate-10b" <<'EOF'
 #!/usr/bin/env bash
+[ "$1" != ci ] || exit 0 # every commit's CI passed
 [ "$1" = explain ] || exit 99; shift
 for sha in "$@"; do echo "${sha:0:12}: images missing (no boss-man-server image)"; done
 exit 0
@@ -368,7 +372,8 @@ awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /^    environment:/{print; e
 # reasons; every candidate in the walk is uncovered so the pick reaches the refusal.
 cat >"$S/bin/fake-candidate" <<'EOF'
 #!/usr/bin/env bash
-[ "$1" = explain ] || { echo "fake-candidate: only explain" >&2; exit 99; }
+[ "$1" != ci ] || exit 0 # every commit's CI passed
+[ "$1" = explain ] || { echo "fake-candidate: only ci and explain" >&2; exit 99; }
 shift
 first=1
 for sha in "$@"; do
@@ -409,5 +414,68 @@ if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" F
   fail "a persistent registry 503 must fail loudly, not skip"
 fi
 grep -q "the registry kept failing" "$S/err" || fail "persistent registry 503 must explain the outage: $(cat "$S/err")"
+
+# 15. BOS-4846: 25 December 2026. A commit fails check and web-browser; the next one touches nothing they test, so its CI run
+# skips them and ends "success". It must not be released on the strength of that run. C2 is the last release here.
+# shellcheck disable=SC2016 # GitHub lists a skipped matrix job by its literal name
+skipped='{"jobs":{"changes":"success","check":"skipped","web-browser":"skipped","images (${{ matrix.arch }})":"skipped"}}'
+broken='{"conclusion":"failure","jobs":{"changes":"success","check":"failure","web-browser":"failure","images (amd64)":"success"}}'
+broken_main() { reset; good "$C2"; echo "$C2" >"$S/fake/target"; published "$C3"; published "$C4"; echo "$broken" >"$S/fake/ci/$C3"; echo "$skipped" >"$S/fake/ci/$C4"; }
+broken_main; echo "$C1" >"$S/fake/target"
+out="$(pick)"
+[ "$(field "$out" sha)" = "$C2" ] || fail "a commit whose skipped tests last failed must be passed over, got: $out"
+grep -q "main CI has not passed on it.*check ended in failure on ${C3:0:12}.*web-browser ended in failure" "$S/err" || fail "the failing jobs should be named: $(cat "$S/err")"
+# Nothing else to release: a refusal (the run fails, so the CEO hears), naming the jobs, and not a quiet "nothing new".
+broken_main
+out="$(pick)"
+case "$out" in refuse=*"${C4:0:12}"*"check ended in failure on ${C3:0:12}"*) ;; *) fail "a checked commit on top of a failing test must be refused with the job named, got: $out" ;; esac
+[ "$(echo "$out" | wc -l)" = 1 ] || fail "the refusal is exactly one line, got: $out"
+# The same when an older green commit has no docs check: the failing test is the reason given, not the missing docs check.
+echo "$C1" >"$S/fake/target"; touch "$S/fake/uncovered/$C2"
+case "$(pick)" in refuse=*"check ended in failure"*) ;; *) fail "the failing test must be the reason given" ;; esac
+# A rehearsal passes it over too.
+broken_main
+[ "$(field "$(REHEARSAL=1 pick)" sha)" = "$C2" ] || fail "a rehearsal must pass the commit over as well"
+# The skipped tests last passed: the commit is released.
+broken_main; good "$C3"
+out="$(pick)"
+[ "$(field "$out" sha)" = "$C4" ] || fail "a commit whose skipped tests last passed should be released, got: $out ($(cat "$S/err"))"
+# No real run of the tests anywhere: refused, saying so.
+broken_main; for c in "$C1" "$C2" "$C3"; do echo "$skipped" >"$S/fake/ci/$c"; done
+out="$(pick)"
+case "$out" in refuse=*"no real run of check found"*) ;; *) fail "with no real run of the tests the commit must be refused, got: $out" ;; esac
+# The nightly on the commit is still going and has already failed check: an older pass must not release it.
+broken_main; good "$C3"; echo '{"event":"schedule","status":"in_progress","jobs":{"changes":"success","check":"failure","web-browser":null}}' >>"$S/fake/ci/$C4"
+out="$(pick)"
+[ "$(field "$out" sha)" != "$C4" ] || fail "a commit whose nightly has already failed a test must not be released, got: $out"
+# The run before it is merely still going, and nothing failed: a skip that says what it waits for (a green run), not a refusal.
+waits() { # <label>
+  out="$(pick)"
+  case "$out" in skip=*"${C4:0:12}"*"the CI run of ${C3:0:12} is"*) ;; *) fail "$1: should skip and name the run it waits for, got: $out" ;; esac
+  [ "$(echo "$out" | wc -l)" = 1 ] || fail "$1: the skip is exactly one line, got: $out"
+}
+broken_main; echo '{"status":"in_progress"}' >"$S/fake/ci/$C3"
+waits "earlier run still going"
+# The same with a newer green commit whose docs are not checked: a missing docs check is not what holds the release.
+reset; echo '{"status":"in_progress"}' >"$S/fake/ci/$C2"; echo "$skipped" >"$S/fake/ci/$C3"; published "$C3"; good "$C4"; touch "$S/fake/uncovered/$C4"
+out="$(pick)"
+case "$out" in skip=*"${C3:0:12}"*"the CI run of ${C2:0:12} is"*) ;; *) fail "a newer unchecked commit must not turn the wait into a refusal, got: $out" ;; esac
+# The same with an older failure the unfinished run may clear, and with a failed nightly being re-run.
+broken_main; echo '{"status":"in_progress"}' >"$S/fake/ci/$C3"; echo "$broken" >"$S/fake/ci/$C2"; echo "$C1" >"$S/fake/target"
+waits "an older commit failed"
+broken_main; echo "$skipped" >"$S/fake/ci/$C3"; echo '{"event":"schedule","status":"queued","attempt":2,"jobs":{}}' >>"$S/fake/ci/$C3"
+waits "the failed nightly is being re-run"
+# Something else can go meanwhile: it goes.
+broken_main; echo '{"status":"in_progress"}' >"$S/fake/ci/$C3"; echo "$C1" >"$S/fake/target"
+[ "$(field "$(pick)" sha)" = "$C2" ] || fail "an older checked commit that passed should still go while a newer one waits"
+# GitHub's CI list can't be read: the run stops as an outage and never chooses an older commit.
+broken_main
+if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_CI_503=1 RETRY_PAUSE=0 RETRY_TRIES=2 \
+  RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick) >"$S/out" 2>"$S/err"; then
+  fail "an unreadable CI list must stop the pick, got: $(cat "$S/out")"
+fi
+grep -q "could not read the CI runs of $C4" "$S/err" || fail "the outage should be explained: $(cat "$S/err")"
+grep -q "try 1/2" "$S/err" || fail "a 503 on the CI list should be retried: $(cat "$S/err")"
 
 echo "release-pick.test.sh: ok"
