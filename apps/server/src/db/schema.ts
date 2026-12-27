@@ -474,6 +474,59 @@ export const milestones = pgTable("milestones", {
   ceoPlan: text("ceo_plan"),
 });
 
+/**
+ * BOS-4925: a milestone's record over time. kind is created (the milestone was made), date_set (its first date),
+ * date_change (old date, new date, who, when, reason), done (the day it was marked done), joined or left (a ticket
+ * entered or left its scope). Backfilled figures carry estimated: true and are never shown as fact.
+ */
+export const milestoneHistory = pgTable(
+  "milestone_history",
+  {
+    id: id(),
+    milestoneId: uuid("milestone_id").notNull().references(() => milestones.id, { onDelete: "cascade" }),
+    kind: text("kind").notNull(),
+    ticketId: uuid("ticket_id").references(() => tickets.id, { onDelete: "set null" }),
+    at: timestamp("at", { withTimezone: true }).notNull(),
+    oldDate: date("old_date"),
+    newDate: date("new_date"),
+    /** owner, agent or system (Boss Man, or the one-time estimate). */
+    actorKind: text("actor_kind").notNull().default("system"),
+    agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
+    reason: text("reason"),
+    estimated: boolean("estimated").notNull().default(false),
+  },
+  (t) => [index("milestone_history_ms_at").on(t.milestoneId, t.at)],
+);
+
+/** BOS-4925: the tickets and points a milestone had the day its date was set or changed. */
+export const milestoneScopes = pgTable(
+  "milestone_scopes",
+  {
+    id: id(),
+    milestoneId: uuid("milestone_id").notNull().references(() => milestones.id, { onDelete: "cascade" }),
+    at: timestamp("at", { withTimezone: true }).notNull(),
+    /** date_set, date_change or backfill. */
+    kind: text("kind").notNull(),
+    tickets: jsonb("tickets").$type<Array<{ id: string; ref: string; size: number | null }>>().notNull().default(sql`'[]'::jsonb`),
+    ticketCount: integer("ticket_count").notNull(),
+    totalPoints: integer("total_points").notNull(),
+    estimated: boolean("estimated").notNull().default(false),
+  },
+  (t) => [index("milestone_scopes_ms_at").on(t.milestoneId, t.at)],
+);
+
+/** BOS-4925: which tickets are in a milestone now, so every join and leave is recorded as it happens. */
+export const milestoneMembers = pgTable(
+  "milestone_members",
+  {
+    milestoneId: uuid("milestone_id").notNull().references(() => milestones.id, { onDelete: "cascade" }),
+    ticketId: uuid("ticket_id").notNull().references(() => tickets.id, { onDelete: "cascade" }),
+    joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow(),
+    estimated: boolean("estimated").notNull().default(false),
+  },
+  (t) => [primaryKey({ columns: [t.milestoneId, t.ticketId] }), index("milestone_members_ticket").on(t.ticketId)],
+);
+
 export const riskTier = pgEnum("risk_tier", ["trivial", "low", "medium", "high", "critical"]);
 
 export const tickets = pgTable(

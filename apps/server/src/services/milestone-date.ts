@@ -8,6 +8,7 @@ import { agents, milestones, objectives } from "../db/schema.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
 import { APPROVE_MILESTONE_DATE, KEEP_MILESTONE_DATE, type DecisionContext } from "./decisions.js";
+import { recordMilestoneDateChange } from "./milestone-history.js";
 
 type Ctx = Extract<DecisionContext, { type: "milestone_date" }>;
 type Wake = (agentId: string, input: { reason: string; ticketId?: string | null; note: string }) => Promise<unknown>;
@@ -51,6 +52,8 @@ export function milestoneDateService(db: Db, deps: { wake: Wake; now?: () => Dat
               .returning({ id: milestones.id })
           : [];
         if (moved) {
+          // BOS-4925: the approved date change keeps the old and new date, who, when and the reason given.
+          await recordMilestoneDateChange(db, { milestoneId: m!.id, oldDate: ctx.oldTargetDate, newDate: ctx.targetDate, at: now(), actor: { kind: "owner" }, reason: ctx.reason });
           await log(`The owner approved moving the milestone "${title}" from ${oldText} to ${ctx.targetDate}`);
           await tell(card.raisedByAgentId, `The owner approved your proposed date change for the milestone ${name}: its target date is now ${ctx.targetDate} (it was ${oldText}). Boss Man changed it, recorded it in the activity log and there is nothing more for you to do.`);
           return { applied: true };

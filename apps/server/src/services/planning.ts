@@ -14,6 +14,7 @@ import { heldReadyTickets } from "./agent-wip.js";
 import { readingsFor } from "./key-result-readings.js";
 import { planSaveCheck, planShown } from "./plan-refs.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
+import { roadmapMilestoneHistory, recordMilestoneDateChange, type MilestoneActor } from "./milestone-history.js";
 import { burnupWeeks, paceFromBurnup } from "./roadmap-burnup.js";
 
 export const OBJECTIVE_STATUSES = ["active", "done", "dropped"] as const;
@@ -181,6 +182,8 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const krs = ids.length ? await db.select().from(keyResults).where(inArray(keyResults.objectiveId, ids)) : [];
       const readings = await readingsFor(db, krs.map((k) => k.id));
       const figures = await milestoneFigures(db, ms, today);
+      // BOS-4925: each milestone's date history, the scope when its date was set and what was added since.
+      const history = await roadmapMilestoneHistory(db, ms);
       // BOS-3953: a plan shown on the Roadmap is read against the live cards and tickets it names, so a card closed since
       // it was written reads "Out of date". Only the plans that are shown (At risk or Late) are looked up; nothing is stored.
       const plansShown = new Map<string, string | null>(); // local to one call, gone when it returns
@@ -226,6 +229,8 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
                     ceoManagesRisk: m.ceoManagesRisk,
                     /** BOS-2627: the CEO's plan line, shown under the reason while it is At risk or Late; null otherwise. */
                     ceoPlan: needsCeoPlan(f.status) ? (plansShown.get(m.id) ?? m.ceoPlan) : null,
+                    /** BOS-4925: the day its date was set, first date, every date change, done day, scope and added since. */
+                    history: history.get(m.id) ?? null,
                   };
                 }),
             })),
@@ -311,7 +316,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       return o;
     },
 
-    async updateMilestone(id: string, patch: { title?: string; targetDate?: string | null; objectiveId?: string; horizon?: Horizon | null; ceoManagesRisk?: boolean; ceoPlan?: string | null }) {
+    async updateMilestone(id: string, patch: { title?: string; targetDate?: string | null; objectiveId?: string; horizon?: Horizon | null; ceoManagesRisk?: boolean; ceoPlan?: string | null }, meta?: { by?: MilestoneActor; reason?: string | null }) {
       const [m] = await db.select().from(milestones).where(eq(milestones.id, id));
       if (!m) throw new WorkError(404, "No such milestone.");
       if (patch.objectiveId && (await companyOfObjective(patch.objectiveId)) !== (await companyOfObjective(m.objectiveId))) throw new WorkError(422, "A milestone can only move to an objective of the same company.");
@@ -332,6 +337,10 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         if (!ok.some(Boolean)) throw new WorkError(422, "A plan is shown under the reason while the milestone is At risk or Late, and this one isn't. Record it once it is.");
       }
       const [u] = await db.update(milestones).set(patch).where(eq(milestones.id, id)).returning();
+      // BOS-4925: every later date change records the old and new date, who, when and why, and its scope that day.
+      if (patch.targetDate !== undefined && patch.targetDate !== m.targetDate) {
+        await recordMilestoneDateChange(db, { milestoneId: id, oldDate: m.targetDate, newDate: patch.targetDate, at: new Date(), actor: meta?.by ?? { kind: "owner" }, reason: meta?.reason ?? "Changed on the Roadmap page" });
+      }
       return u!;
     },
 

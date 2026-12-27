@@ -21,6 +21,7 @@ import { backfillReadoutExtras, runCostRepairOnce } from "./services/cost-repair
 import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { repairRunSourcesOnce } from "./services/run-source-repair.js";
 import { linkUnpaidDefaultAgentsOnce } from "./services/agents.js";
+import { backfillMilestoneHistory } from "./services/milestone-history.js";
 import { repairOverwrittenPlansOnce } from "./services/plan-repair.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 import { installRejectionGuard } from "./process-guards.js";
@@ -263,6 +264,9 @@ leader.onPromote(async () => {
   // BOS-3586: once after this ships, link a default-model agent with no account (the built-in Wiki Maintainer, an
   // older Default hire) to a subscription that can run it, so its row names the plan. Once, guarded; never on a read.
   void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"));
+  // BOS-4925: once after this ships, fill the existing milestones' history from the milestone review log and ticket
+  // creation times, every figure marked estimated. Guarded by a setting so it runs once.
+  void backfillMilestoneHistory(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "milestone history backfill failed"));
   // BOS-4425: once after this ships, put the planner's plan back on approved plan-first tickets whose stored plan an
   // approver's note replaced. Guarded by a setting so it runs once; a failure leaves the guard unset for the next start.
   void repairOverwrittenPlansOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "plan repair failed"));

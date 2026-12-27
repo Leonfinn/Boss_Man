@@ -11,6 +11,7 @@ import { agentWipHold, cantMoveSql, countWip } from "./agent-wip.js";
 import { lineEvent } from "./merge-line.js";
 import { clearCeoCheckWatch, clearLiveFixTrusted } from "./ceo-check-watch.js";
 import { WorkError } from "./ticket-links.js";
+import { milestoneIdsOfTicket, syncMilestoneDone, syncMilestoneMembership, type MilestoneActor } from "./milestone-history.js";
 // A cycle (watching-state → ticket-transition → here), used only inside functions, so it is safe at load time.
 import { ensureWatchingColumn } from "./watching-state.js";
 
@@ -191,6 +192,16 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
       await opts.hooks?.onDone?.(updated);
     }
     if (target === "review" && (opts.reviewRound ?? "new") === "new") await opts.hooks?.onReview?.(updated);
+  }
+  // BOS-4925: record the day a milestone is marked done (or a cancelled ticket leaves its scope) when its last
+  // ticket finishes or leaves. Also covers moves that don't come through work.updateTicket (the merge path).
+  if (changed && (target === "done" || t.systemState === "done")) {
+    const ids = [...new Set([...(await milestoneIdsOfTicket(db, t)), ...(await milestoneIdsOfTicket(db, updated))])];
+    if (ids.length) {
+      const actor: MilestoneActor = { kind: opts.by ? "agent" : opts.internal ? "system" : "owner", agentId: opts.by ?? null };
+      await syncMilestoneMembership(db, ids, at, actor);
+      await syncMilestoneDone(db, ids, at);
+    }
   }
   // A task of the feature started, finished, reopened, moved or was added: the feature's status may need to follow.
   if (opts.hooks?.onFeature) for (const fid of new Set([t.featureId, updated.featureId])) if (fid) await opts.hooks.onFeature(fid);

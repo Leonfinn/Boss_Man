@@ -718,7 +718,20 @@ export type NotifySettings = {
 
 export type MilestoneStatus = "done" | "late" | "at_risk" | "on_track" | "live_checked" | "no_work" | "no_date";
 export type Horizon = "now" | "next" | "later";
-export type RoadmapMilestone = { id: string; title: string; targetDate: string | null; total: number; done: number; blocked: number; active: number; status: MilestoneStatus; /** The one line saying why (BOS-2579), worked out with the status on the server; null when the badge needs none. */ reason?: string | null; reasonTickets?: Array<{ ref: string; id: string }>; horizon: Horizon; pinned: Horizon | null; forecast: MilestoneForecast; /** When its last ticket was finished; null until it is done (BOS-2560). */ finishedAt?: string | null; /** 8 weekly points, oldest first (BOS-2397). */ burnup?: BurnupPoint[]; /** BOS-2581: the owner asked the CEO to plan a remedy when this turns At risk or Late; off unless turned on. */ ceoManagesRisk?: boolean; /** BOS-2627: the CEO's plan line, shown under the reason while it is At risk or Late; null or absent otherwise. */ ceoPlan?: string | null };
+/** BOS-4925: one date change on a milestone, with who, when and why; estimated marks a figure taken from the review log. */
+export type MilestoneDateChange = { at: string; oldDate: string | null; newDate: string | null; who: string | null; reason: string | null; estimated: boolean };
+/** BOS-4925: a milestone's history, the scope when its date was set and the tickets and points added since. */
+export type MilestoneHistory = {
+  dateSetAt: string | null;
+  firstTargetDate: string | null;
+  dateSetEstimated: boolean;
+  dateChanges: MilestoneDateChange[];
+  doneAt: string | null;
+  doneEstimated: boolean;
+  scope: { at: string; ticketCount: number; points: number; estimated: boolean } | null;
+  addedSince: { count: number; points: number; tickets: Array<{ id: string; ref: string; title: string; points: number }> } | null;
+};
+export type RoadmapMilestone = { id: string; title: string; targetDate: string | null; total: number; done: number; blocked: number; active: number; status: MilestoneStatus; /** The one line saying why (BOS-2579), worked out with the status on the server; null when the badge needs none. */ reason?: string | null; reasonTickets?: Array<{ ref: string; id: string }>; horizon: Horizon; pinned: Horizon | null; forecast: MilestoneForecast; /** When its last ticket was finished; null until it is done (BOS-2560). */ finishedAt?: string | null; /** 8 weekly points, oldest first (BOS-2397). */ burnup?: BurnupPoint[]; /** BOS-2581: the owner asked the CEO to plan a remedy when this turns At risk or Late; off unless turned on. */ ceoManagesRisk?: boolean; /** BOS-2627: the CEO's plan line, shown under the reason while it is At risk or Late; null or absent otherwise. */ ceoPlan?: string | null; /** BOS-4925: date history, the scope when its date was set and what was added since (absent from an older server). */ history?: MilestoneHistory | null };
 export type BurnupPoint = { weekEnd: string; done: number; total: number };
 export type MilestoneForecast = { pointsDone: number; pointsLeft: number; unsized: number; pace: number; expectedFinish: string | null; daysLate: number };
 export type RoadmapObjective = {

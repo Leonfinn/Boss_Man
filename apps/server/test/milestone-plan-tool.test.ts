@@ -74,6 +74,20 @@ describe("the CEO's plan for a milestone (BOS-2627)", () => {
     await c.close();
   });
 
+  it("BOS-4925: roadmap list shows each milestone's history, its scope at date set and the tickets and points added since", async () => {
+    await ctx.db.update(ticketsTable).set({ size: 3 }).where(eq(ticketsTable.companyId, ctx.company.id));
+    const c = await agent();
+    const listed = JSON.parse(textOf(await c.callTool({ name: "roadmap", arguments: { action: "list" } }))) as Array<{ milestones: Array<{ id: string; history: { dateSetAt: string | null; firstTargetDate: string | null; dateSetEstimated: boolean; scope: { ticketCount: number; points: number; estimated: boolean } | null; addedSince: { count: number; points: number; tickets: Array<{ ref: string; points: number }> } | null } }> }>;
+    const m = listed.flatMap((o) => o.milestones).find((x) => x.id === ctx.milestone.id)!;
+    expect(m.history.dateSetAt).toEqual(expect.any(String));
+    expect(m.history.firstTargetDate).toBe("2026-10-10");
+    expect(m.history.dateSetEstimated).toBe(false);
+    expect(m.history.scope).toMatchObject({ ticketCount: 0, points: 0, estimated: false });
+    expect(m.history.addedSince).toMatchObject({ count: 2, points: 6 });
+    expect(m.history.addedSince!.tickets.every((t) => t.points === 3)).toBe(true);
+    await c.close();
+  });
+
   it("set_plan is accepted on a milestone At risk only because a ticket waits on the owner's card, as list shows it (BOS-2627)", async () => {
     const c = await agent();
     const o = (await ctx.req("POST", `/api/companies/${ctx.company.id}/objectives`, { title: "Owner waits", priority: 2 })).json() as { id: string };

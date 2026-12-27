@@ -11,6 +11,7 @@ import { commitIsLive, goLiveWaitOf } from "./go-live-wait.js";
 import { featureForecasts } from "./feature-forecast.js";
 import { progressForGroups } from "./feature-progress.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
+import { syncMilestoneDone, syncMilestoneMembership } from "./milestone-history.js";
 import { agents, companies, deploys, deployTargets, feedbackCustomers, feedbackNotes, feedbackSettings, featureAreas, featureDrivers, features, insights, milestones, objectives, portalConfirmedAddresses, tickets } from "../db/schema.js";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -419,11 +420,24 @@ export function feedbackService(
         .where(eq(features.id, id))
         .returning();
       if (patch.status === "released" && f.status !== "released") await scheduleGoalCheck(db, u!, now());
+      // BOS-4925: moving a feature into or out of a milestone moves its tickets, so each join or leave is recorded.
+      if (patch.milestoneId !== undefined && patch.milestoneId !== f.milestoneId) {
+        const ids = [...new Set([f.milestoneId, u!.milestoneId].filter((x): x is string => !!x))];
+        if (ids.length) {
+          await syncMilestoneMembership(db, ids, now(), { kind: "system" });
+          await syncMilestoneDone(db, ids, now());
+        }
+      }
       return u!;
     },
     async removeFeature(id: string) {
       const [f] = await db.delete(features).where(eq(features.id, id)).returning();
       if (!f) throw new FeedbackError(404, "No such feature.");
+      // BOS-4925: its tickets lose the feature, so they leave the feature's milestone that day.
+      if (f.milestoneId) {
+        await syncMilestoneMembership(db, [f.milestoneId], now(), { kind: "system" });
+        await syncMilestoneDone(db, [f.milestoneId], now());
+      }
     },
     /** One feature with its score, the feedback behind it, its subfeatures and its tickets. */
     async featureDetail(id: string) {

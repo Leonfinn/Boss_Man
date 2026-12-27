@@ -23,7 +23,7 @@ export function registerRoadmap(server: McpServer, db: Db, work: Services["work"
     "roadmap",
     {
       description:
-        "For CEOs, managers and product managers: the company's roadmap, as the owner sees it on the Roadmap and Plan pages. action list (objectives with their ids, priority and milestones with dates, status and the CEO's plan where it has one), add_objective (title, priority 1 most important to 5, optional project by name or id), add_milestone (objectiveId, title, targetDate YYYY-MM-DD, optional horizon now, next or later), set (ticketId, milestoneId or null: put a ticket in a milestone or take it out), set_plan (milestoneId, plan: the CEO's short remedy for a milestone the owner put in the CEO's hands, shown under its reason line on the owner's Roadmap while it is At risk or Late; null clears it), and propose_date (milestoneId, targetDate YYYY-MM-DD, reason: CEO and product managers only; ask the owner to move a milestone's target date; it raises one owner card with Approve and Keep the old date, and on Approve Boss Man changes the date itself, so never ask the owner to edit dates by hand). Give a reason up to 240 characters for any change; it is kept in the activity log. List first, and reuse an objective or milestone that already fits rather than adding a near-duplicate.",
+        "For CEOs, managers and product managers: the company's roadmap, as the owner sees it on the Roadmap and Plan pages. action list (objectives with their ids, priority and milestones with dates, status, the CEO's plan where it has one, and each milestone's history: the day its date was set, its first target date, every later date change, the day it was marked done, the scope when its date was set, and for each open milestone the tickets and points added since), add_objective (title, priority 1 most important to 5, optional project by name or id), add_milestone (objectiveId, title, targetDate YYYY-MM-DD, optional horizon now, next or later), set (ticketId, milestoneId or null: put a ticket in a milestone or take it out), set_plan (milestoneId, plan: the CEO's short remedy for a milestone the owner put in the CEO's hands, shown under its reason line on the owner's Roadmap while it is At risk or Late; null clears it), and propose_date (milestoneId, targetDate YYYY-MM-DD, reason: CEO and product managers only; ask the owner to move a milestone's target date; it raises one owner card with Approve and Keep the old date, and on Approve Boss Man changes the date itself, so never ask the owner to edit dates by hand). Give a reason up to 240 characters for any change; it is kept in the activity log. List first, and reuse an objective or milestone that already fits rather than adding a near-duplicate.",
       inputSchema: {
         action: z.enum(["list", "add_objective", "add_milestone", "set", "set_plan", "propose_date"]),
         title: z.string().trim().min(1).max(200).optional(),
@@ -52,7 +52,7 @@ export function registerRoadmap(server: McpServer, db: Db, work: Services["work"
               title: o.title,
               priority: o.priority,
               projectId: o.projectId,
-              milestones: o.milestones.map((m) => ({ id: m.id, title: m.title, targetDate: m.targetDate, horizon: m.horizon, status: read.get(m.id)?.status ?? null, ceoManagesRisk: m.ceoManagesRisk, ceoPlan: read.get(m.id)?.ceoPlan ?? null })),
+              milestones: o.milestones.map((m) => ({ id: m.id, title: m.title, targetDate: m.targetDate, horizon: m.horizon, status: read.get(m.id)?.status ?? null, ceoManagesRisk: m.ceoManagesRisk, ceoPlan: read.get(m.id)?.ceoPlan ?? null, history: read.get(m.id)?.history ?? null })),
             })),
           ),
         );
@@ -73,7 +73,7 @@ export function registerRoadmap(server: McpServer, db: Db, work: Services["work"
           if (!objectiveId || !title) return fail("Give objectiveId and a title (and a targetDate if it has one).");
           const [o] = await db.select({ title: objectives.title }).from(objectives).where(and(eq(objectives.id, objectiveId), eq(objectives.companyId, scope.companyId)));
           if (!o) return fail("No objective with that id in your company. Call roadmap list for the ids.");
-          const m = await work.addMilestone(objectiveId, { title, targetDate, horizon });
+          const m = await work.addMilestone(objectiveId, { title, targetDate, horizon }, { by: { kind: "agent", agentId: scope.agentId }, reason });
           await log(`added the milestone "${m.title}"${targetDate ? ` (${targetDate})` : ""} under "${o.title}"`);
           return text(`Added the milestone "${m.title}" (id ${m.id}) under "${o.title}".`);
         }

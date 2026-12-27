@@ -763,10 +763,15 @@ code { font-family: var(--mono); font-size: 0.92em; }
 /* BOS-2627: the CEO's plan, under the milestone's reason line and lined up with it, so the two read together. */
 .rm-plan { margin: 0 10px 10px 172px; font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
 .rm-plan-label { font-weight: 600; }
+/* BOS-4925: what was added since the date was set, and the milestone's history in its open card. */
+.rm-added { margin: 0 10px 10px 172px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.rm-history ul { margin: 0; padding: 0 0 0 18px; display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.rm-history li { overflow-wrap: anywhere; }
+.rm-done-history { flex-basis: 100%; overflow-wrap: anywhere; }
 /* The switch is a tappable target, not a small text button (WCAG 2.2 target size). */
 .rm-risk .btn, .rm-risk-all .btn { min-height: 36px; }
 @media (max-width: 600px) {
-  .rm-risk, .rm-plan { margin-left: 10px; }
+  .rm-risk, .rm-plan, .rm-added { margin-left: 10px; }
 }
 .rm-chip.blue { background: var(--accent-soft); color: var(--accent-ink); }
 .rm-strip { position: relative; display: block; height: 16px; margin-top: 6px; border-radius: 4px; background: var(--ground); }
