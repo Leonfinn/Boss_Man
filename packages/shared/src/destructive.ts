@@ -637,6 +637,18 @@ const FIND_VALUED = new Set(
 
 /** Skips a program's options (and the values of those in `withValue`); returns what follows. */
 function afterOptions(args: Word[], withValue: string[] = []): Word[] {
+  const i = optionsEnd(args, withValue);
+  return i ? args.slice(i) : args;
+}
+
+/** What follows the options, read with each of `lists`. Lists that end at the same word give one tail, copied once: a long command has a chain of these. */
+function tailsAfterOptions(args: Word[], lists: string[][]): Word[][] {
+  const ends = new Set(lists.map((withValue) => optionsEnd(args, withValue)));
+  return [...ends].map((i) => (i ? args.slice(i) : args));
+}
+
+/** The position of the first word after a program's options (and the values of those in `withValue`). */
+function optionsEnd(args: Word[], withValue: string[]): number {
   let i = 0;
   while (i < args.length && /^[-+]./.test(args[i]!.text)) {
     const t = args[i]!.text;
@@ -644,7 +656,7 @@ function afterOptions(args: Word[], withValue: string[] = []): Word[] {
     if (t === "--") break;
     if (withValue.includes(t)) i++;
   }
-  return i ? args.slice(i) : args;
+  return i;
 }
 
 // Programs that run another program given as their arguments, with their options that take a value.
@@ -3067,7 +3079,9 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
               ...own.filter((a, i) => !a.text.startsWith("-") && !(i > 0 && own[i - 1]!.text.startsWith("-") && takesNext(own[i - 1]!.text))),
               ...given,
             ];
-            w = follow([without((o) => NPM_VALUED_LONG.includes(o)), without((o) => !o.includes("=")), without(() => false)]);
+            // With no option there, the three are the same.
+            const anyOption = own.some((a) => a.text.startsWith("-"));
+            w = follow(anyOption ? [without((o) => NPM_VALUED_LONG.includes(o)), without((o) => !o.includes("=")), without(() => false)] : [without(() => false)]);
             wrapped = true;
             continue;
           }
@@ -3090,10 +3104,11 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             else if (call < 0 && prog !== "bunx" && (t === "-c" || t === "--call" || t.startsWith("--call="))) call = i;
           }
           const dropSeps = (words: Word[]) => (sep && !isBun ? words.filter((a, i) => i === 0 || a.text !== "--") : words);
-          let readings = prog === "pnpx" ? dlxReadings(rest, lists) : lists.map((valued) => dropSeps(afterOptions(rest, valued)));
+          const tails = prog === "pnpx" ? [] : tailsAfterOptions(rest, lists);
+          let readings = prog === "pnpx" ? dlxReadings(rest, lists) : tails.map(dropSeps);
           // But npx puts its own "--" before the program, and so may the caller of npm exec; a later one then reaches the
           // program: `npx git checkout -- file` drops that file's edits (BOS-4843).
-          if (sep && (prog === "npx" || prog === "npm")) readings.push(...lists.map((valued) => afterOptions(rest, valued)));
+          if (sep && (prog === "npx" || prog === "npm")) readings.push(...tails);
           // bunx has no -c, but its words are read like pnpm's, so that a script isn't taken for a program's path.
           if (prog === "bunx") readings = withoutScripts(rest, readings);
           if (call >= 0) {

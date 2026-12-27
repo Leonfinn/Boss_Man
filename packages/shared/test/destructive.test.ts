@@ -3103,12 +3103,16 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
    * first look. One above 500 ms (a slow machine, or a quadratic scan: seconds here) is read again and compared with a command
    * half as long, the lowest of two each: twice the length may take 3 times as long, where a quadratic scan takes 4. The 2 s
    * cap catches a scan the ratio can't see, because a limit in the judge cuts the longer command short.
+   *
+   * Only this thread is timed, as the judge runs on it alone. The whole process also counts V8's garbage collection threads,
+   * which on a busy machine took one read from 144 to 701 ms (BOS-4843). Node before 22.19 can only time the process.
    */
+  const cpuUsage = (since?: NodeJS.CpuUsage): NodeJS.CpuUsage => (process.threadCpuUsage ?? process.cpuUsage).call(process, since);
   const readLinearly = <T>(build: (scale: number) => string, read: (cmd: string) => T): T => {
     const cpuOf = (cmd: string): { micros: number; result: T } => {
-      const start = process.cpuUsage();
+      const start = cpuUsage();
       const result = read(cmd);
-      const used = process.cpuUsage(start);
+      const used = cpuUsage(start);
       return { micros: used.user + used.system, result };
     };
     const first = cpuOf(build(1));
