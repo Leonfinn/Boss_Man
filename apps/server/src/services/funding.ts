@@ -45,6 +45,7 @@ import { lastCompleteDay, type ReadbackReading } from "./stuck-ledger-funding.js
 import { weeklyMeters, weeklyShares } from "./plan-share.js";
 import { readFundingShares } from "./funding-shares.js";
 import { shareStandings } from "./share-holds.js";
+import { agentsOutsideShares } from "./unshared-agents.js";
 import { majorAt, opencodeStoreTransitions, opencodeTransitions, storeCountedAt, type OpencodeStoreTransition, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingReadbacks, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
@@ -360,6 +361,17 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     } catch (err) {
       const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
       console.warn(`Funding: the shares between companies could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
+      return null;
+    }
+  }
+
+  /** The agents the shares don't cover because no account is chosen for them (BOS-4727); null when they can't be read, so the card still loads and says so. */
+  async function outsideOf(source: FundingRow) {
+    try {
+      return await agentsOutsideShares(db, source);
+    } catch (err) {
+      const why = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+      console.warn(`Funding: the agents outside the shares could not be read for source ${source.id}: ${why instanceof Error ? why.message : String(why)}`);
       return null;
     }
   }
@@ -1132,6 +1144,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         weeklyShares: await withShareStandings(source, weekly, shares, now, week.meters),
         /** The saved shares between companies and the lending switch (DR-099, BOS-4677). */
         shares,
+        /** Agents with no account chosen, by company: the shares don't count or hold their work (BOS-4727). */
+        outside: await outsideOf(source),
         whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
         unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
         /**

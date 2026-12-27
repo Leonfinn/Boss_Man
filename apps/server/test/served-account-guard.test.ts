@@ -50,6 +50,7 @@ const ABOUT_THE_AGENT: Record<string, { reads: number; why: string }> = {
   "services/run-source-repair.ts": { reads: 1, why: "BOS-3609: the repair report names the agent's CURRENT setting only to say why a past run sat on a source that can't serve its model (its own setting vs the account switch); the run is moved by its own source and cost rows, never counted by this read" },
   "services/scheduler.ts": { reads: 3, why: "choosing the account for the NEXT run: infinite-model sources, the CEO's own setting, and which Google model groups the agents set on a Google source will use (BOS-3379 per-group hold)" },
   "services/setup.ts": { reads: 3, why: "the setup checklist and first-run steps read the account agents are set to; no run involved" },
+  "services/unshared-agents.ts": { reads: 1, why: "BOS-4727: which agents have no account set, so shares can't hold their NEXT runs (named on the Funding card, or put on the plan their company's login is); no run is counted by it" },
   "services/watchdog.ts": { reads: 3, why: "a stuck wake names the account its agent is set to wait on, and the spare-capacity alert asks which agents' next runs would wait for the same subscription (read and join); no run is counted by it" },
 };
 

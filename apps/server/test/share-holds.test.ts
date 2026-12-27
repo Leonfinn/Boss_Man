@@ -167,6 +167,37 @@ async function overShare(opts: { lending?: boolean; shares?: boolean; acme?: num
   return Object.assign(c, { acme, birch, max, ada, ben });
 }
 
+describe("an agent with no account chosen (BOS-4727)", () => {
+  it("is named on the card and never held; choosing the plan takes the line away, and its next everyday run is counted and held", async () => {
+    const c = await overShare({ lending: false });
+    // The built-in agents have no account either; they are not what this is about.
+    const outside = async () => ((await c.req("GET", `/api/funding-sources/${c.max.id}/status`)).outside as Array<{ name: string; agents: Array<{ name: string }> }>).flatMap((o) => o.agents.filter((a) => a.name === "Bea").map((a) => `${o.name}: ${a.name}`));
+    const bea = await c.agent(c.acme, "Bea", c.max.id);
+    await c.db.update(agents).set({ fundingSourceId: null }).where(eq(agents.id, bea));
+    expect(await outside()).toEqual(["Acme: Bea"]);
+
+    // Nothing says whose login this is, so nothing is held, though Acme is over its share.
+    await c.wake(bea, "assigned", { ticketId: await c.ticket(c.acme, "Outside the share", bea) });
+    await c.tick();
+    expect(await c.held()).toEqual([]);
+    expect(await c.ran(bea)).toMatchObject([{ fundingSourceId: null }]);
+    await c.endAll();
+
+    await c.req("PATCH", `/api/agents/${bea}`, { fundingSourceId: c.max.id });
+    expect(await outside()).toEqual([]);
+    await c.wake(bea, "assigned", { ticketId: await c.ticket(c.acme, "Under the share", bea) });
+    await c.tick();
+    expect(await c.held()).toMatchObject([{ agentId: bea }]);
+    expect(await c.ran(bea)).toHaveLength(1);
+
+    // With room in its share it starts, on the plan.
+    await c.share(c.max.id, [[c.acme, 95]], false);
+    c.clock.t = new Date(c.clock.t.getTime() + 2 * MIN);
+    await c.tick();
+    expect((await c.ran(bea)).map((r) => r.fundingSourceId).sort()).toEqual([c.max.id, null].sort());
+  });
+});
+
 describe("a company at its share (BOS-4676)", () => {
   it("a stepped-down wake falls back to the agent's own model and account when the company is over its share of the step account (BOS-3726)", async () => {
     const c = await overShare();

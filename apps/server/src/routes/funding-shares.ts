@@ -15,7 +15,8 @@ const Body = z.object({
   lending: z.boolean().optional(),
 });
 
-export function fundingSharesRoutes(owner: FastifyInstance, db: Db) {
+/** `onSaved` runs before the save is answered, so the card's next read shows its result; it must never throw. */
+export function fundingSharesRoutes(owner: FastifyInstance, db: Db, onSaved?: () => Promise<unknown>) {
   owner.get("/api/funding-sources/:id/shares", async (req, reply) => {
     const { id } = Params.parse(req.params);
     return (await readFundingShares(db, id)) ?? reply.code(404).send({ error: "not_found" });
@@ -26,6 +27,7 @@ export function fundingSharesRoutes(owner: FastifyInstance, db: Db) {
     const stopped = await saveFundingShares(db, id, Body.parse(req.body));
     if (stopped === "not_found") return reply.code(404).send({ error: "not_found" });
     if (stopped) return reply.code(400).send({ error: "invalid_request", message: stopped.problem });
+    await onSaved?.();
     return (await readFundingShares(db, id)) ?? reply.code(404).send({ error: "not_found" });
   });
 }

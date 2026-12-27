@@ -127,7 +127,8 @@ const TRACKED: Array<[keyof AgentPatch, string]> = [
   ["paused", "paused"],
   ["workingHours", "working_hours"],
 ];
-const FIELD_COLUMN = Object.fromEntries(TRACKED.map(([col, field]) => [field, col])) as Record<string, keyof AgentPatch>;
+/** `funding_linked` is an account Boss Man chose itself (unshared-agents.ts, BOS-4727); undoing it is the owner's own "funding" change. */
+const FIELD_COLUMN = { ...Object.fromEntries(TRACKED.map(([col, field]) => [field, col])), funding_linked: "fundingSourceId" } as Record<string, keyof AgentPatch>;
 const OPEN = ["backlog", "ready", "in_progress", "blocked", "review"] as const;
 
 /** What the CEO may do to the team without asking the owner (R62). */
@@ -193,7 +194,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     const live: AgentModelConfig = { harness: a.agentKind, provider: source?.provider ?? "", model: a.model ?? "", fundingSourceId: a.fundingSourceId ?? "", fundingSourceName: source?.name };
     let at = changedAt;
     if (!at) {
-      const [last] = await db.select({ at: agentChanges.createdAt }).from(agentChanges).where(and(eq(agentChanges.agentId, a.id), inArray(agentChanges.field, ["model", "funding", "kind"]))).orderBy(desc(agentChanges.createdAt)).limit(1);
+      const [last] = await db.select({ at: agentChanges.createdAt }).from(agentChanges).where(and(eq(agentChanges.agentId, a.id), inArray(agentChanges.field, ["model", "funding", "funding_linked", "kind"]))).orderBy(desc(agentChanges.createdAt)).limit(1);
       at = last?.at ?? now();
     }
     return `${a.name}'s setup was changed to ${labelConfig(live)} on ${formatDate("en-GB", at, { day: "numeric", month: "short" })}; this proposal no longer applies.`;
@@ -1172,7 +1173,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       } else {
         const col = FIELD_COLUMN[c.field];
         if (!col) throw new AgentError(409, `A "${c.field}" change can't be undone.`);
-        if (JSON.stringify(a[col] ?? null) !== JSON.stringify(c.after ?? null)) throw new AgentError(409, `${a.name}'s ${c.field} has changed again since; edit it instead.`);
+        if (JSON.stringify(a[col] ?? null) !== JSON.stringify(c.after ?? null)) throw new AgentError(409, `${a.name}'s ${c.field === "funding_linked" ? "funding" : c.field} has changed again since; edit it instead.`);
         // Undo is the owner's own act on a change they can see in history, so it carries its own confirmation of a
         // move back onto pay-as-you-go; otherwise the update's confirm check turns it into a dead end (BOS-3335).
         await this.update(a.id, { [col]: c.before ?? null } as AgentPatch, null, { confirmFunding: true });
