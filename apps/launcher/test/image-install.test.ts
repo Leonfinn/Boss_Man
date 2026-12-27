@@ -53,6 +53,7 @@ describe("setup", () => {
   it("gives a kept key its owner again when an earlier run died between the link and the chown", () => {
     const dir = tmp();
     const dbDir = tmp();
+    writeFileSync(path.join(dir, "master.key"), "mine\n", { mode: 0o400 });
     writeFileSync(path.join(dbDir, "db_password"), "mine\n", { mode: 0o440 });
     const owner: string[] = [];
     runSetup(dir, dbDir, (f, uid, gid) => owner.push(`${path.basename(f)} ${uid}:${gid}`));
@@ -64,6 +65,17 @@ describe("setup", () => {
     writeFileSync(path.join(dir, "master.key"), "mine\n");
     expect(runSetup(dir, tmp(), () => {})).toEqual({ created: ["db_password", "setup.code"], kept: ["master.key"] });
     expect(readFileSync(path.join(dir, "master.key"), "utf8")).toBe("mine\n");
+  });
+  it("stops, and makes no new master key, when the database password is there but the key is lost", () => {
+    for (const leftBehind of [null, ""]) {
+      const dir = tmp();
+      const dbDir = tmp();
+      writeFileSync(path.join(dbDir, "db_password"), "mine\n");
+      if (leftBehind !== null) writeFileSync(path.join(dir, "master.key"), leftBehind);
+      expect(() => runSetup(dir, dbDir, () => {})).toThrow(/made no new key.*lost its master key.*Put your saved master\.key back/);
+      expect(existsSync(path.join(dir, "master.key")) ? readFileSync(path.join(dir, "master.key"), "utf8") : null).toBe(leftBehind);
+      expect(readFileSync(path.join(dbDir, "db_password"), "utf8")).toBe("mine\n");
+    }
   });
   it("makes again a key file left empty by a crashed run, and clears a stray temp file", () => {
     const dir = tmp();

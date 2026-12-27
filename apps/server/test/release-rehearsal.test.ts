@@ -98,7 +98,7 @@ describe("which runs are rehearsals", () => {
   it("starts on a push to main that touches the Release workflow, its scripts or its files, and on the CHANGELOG", () => {
     expect(wf.on.push.branches).toEqual(["main"]);
     const paths = wf.on.push.paths;
-    for (const p of [".github/workflows/release.yml", "scripts/release-*.sh", "scripts/publish-images.sh", "scripts/install-images.sh", "scripts/render-image-env.sh", "scripts/changelog-label*.sh", "docker-compose.images.yml", "deploy/penpot.yml", "CHANGELOG.md"]) {
+    for (const p of [".github/workflows/release.yml", "scripts/release-*.sh", "scripts/publish-images.sh", "scripts/install-images.sh", "scripts/render-image-env.sh", "scripts/render-truenas-compose.sh", "scripts/changelog-label*.sh", "docker-compose.images.yml", "deploy/penpot.yml", "deploy/truenas-apps.yml", "CHANGELOG.md"]) {
       expect(paths, p).toContain(p);
     }
     // Every script and file the Release steps name must be a start path, so a change to one of them is rehearsed.
@@ -200,6 +200,7 @@ describe("the steps are one list for both", () => {
     const script = read("scripts/release-publish.sh");
     expect(script).toContain("install-images.sh install-images.sh.sigstore.json");
     expect(script).toContain("penpot.yml penpot.yml.sigstore.json");
+    expect(script).toContain("docker-compose.truenas.yml docker-compose.truenas.yml.sigstore.json");
   });
 });
 

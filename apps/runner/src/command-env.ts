@@ -33,9 +33,10 @@ export function modelLoginNames(agentKind: string): string[] {
 }
 
 /**
- * The names to keep out of the commands the harness runs. Claude passes none of its logins on to its commands (its own
- * documented behaviour; the canary checks only the tool login for Claude, so Claude's model login names are not pinned), and agy has
- * no command shell of its own that the runner can set, so those two have none here.
+ * The names to keep out of the commands the harness runs. Claude Code keeps a subscription token (CLAUDE_CODE_OAUTH_TOKEN)
+ * out of its commands, but passes an API key (ANTHROPIC_API_KEY) on to its commands and hooks (Freddy, BOS-4449 round 1), and
+ * the runner has no way yet to take it out: that is BOS-4627 (the canary reports Claude's names in the command's own
+ * environment but does not fail on them). agy has no command shell of its own that the runner can set. Those two have none here.
  */
 export function commandStripNames(agentKind: string): string[] {
   return agentKind === "codex" || agentKind === "opencode" ? modelLoginNames(agentKind) : [];

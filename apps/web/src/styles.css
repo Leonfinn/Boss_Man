@@ -641,6 +641,18 @@ tbody tr { border-top: 1px solid var(--line); }
   table.stack-table td.stack-empty { display: none; }
 }
 
+/* BOS-3726: the wake-model picker table; on a phone the kind and the picker take the whole row so the chosen model and
+   its paying account are readable without scrolling sideways. */
+table.wake-models-table { min-width: 0; }
+.wake-models-table .wake-num { text-align: right; }
+@media (max-width: 640px) {
+  .wake-models-table .wake-num { text-align: left; }
+  table.stack-table.wake-models-table td.wake-kind-cell,
+  table.stack-table.wake-models-table td.wake-model-cell { display: block; }
+  table.stack-table.wake-models-table td.wake-kind-cell::before,
+  table.stack-table.wake-models-table td.wake-model-cell::before { display: block; margin-bottom: 4px; }
+}
+
 /* On a phone the sidebar becomes a compact bar above the page. */
 @media (max-width: 640px) {
   .side ul { flex-direction: row; flex-wrap: wrap; gap: 4px; }
@@ -2452,7 +2464,8 @@ html:has(.shortcuts-tip) { scroll-padding-bottom: 200px; }
 .connect-list { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
 .connect-row { border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
 .connect-pick { all: unset; box-sizing: border-box; display: flex; flex-direction: column; gap: 2px; width: 100%; min-height: 56px; padding: 10px 14px; border-radius: 10px; cursor: pointer; color: var(--ink); }
-.connect-pick:hover { border-color: var(--line-strong); }
+.connect-pick:not(:disabled):hover { border-color: var(--line-strong); }
+.connect-pick:disabled { cursor: default; }
 .connect-pick:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
 .connect-pick[aria-expanded="true"] { border-bottom: 1px solid var(--line); border-radius: 10px 10px 0 0; }
 .connect-name { font-size: 15px; font-weight: 600; }

@@ -42,7 +42,7 @@ export async function setup(opts: { release?: object; cfg?: Record<string, strin
     installLabel: cfg.installLabel,
     volume: cfg.packVolume,
     network: cfg.network,
-    networks: [cfg.network, sw.frontNetwork, sw.launcherNetwork, sw.selfNetwork],
+    networks: [cfg.network, sw.frontNetwork, sw.launcherNetwork, sw.selfNetwork, ...(sw.egressNetwork ? [sw.egressNetwork] : [])],
     volumes: [...sw.serverMounts, ...sw.selfMounts].map((m) => m.source),
     launcherVolumes: sw.helpers ? sw.helpers.launcherMounts.map((m) => m.source) : [],
     socketBind: `${sw.socketHostPath}:/var/run/docker.sock`,

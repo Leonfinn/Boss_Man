@@ -164,8 +164,10 @@ describe("the CEO builds the team (R62)", () => {
     // A Synthetic plan pays for an OpenCode agent on a Synthetic model.
     const synthetic = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };
     expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "E", harness: "opencode", provider: "synthetic", fundingSourceId: synthetic.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" }) }))).toMatch(/waiting for the owner's approval/);
-    // The Brian case on a hire, not just a model change: a DeepSeek model on a Claude account.
-    expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "F", harness: "opencode", provider: "anthropic", fundingSourceId: c.funding.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" }) }))).toContain("Anthropic serves Claude models only");
+    // The Brian case on a hire, not just a model change: a DeepSeek model on a Claude account. An API key (not a
+    // Claude plan, which only Claude Code can use) keeps this about the model.
+    const anthropicApi = (await c.req("POST", "/api/funding-sources", { name: "Anthropic API", kind: "api_payg", provider: "anthropic" })).json() as { id: string };
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "F", harness: "opencode", provider: "anthropic", fundingSourceId: anthropicApi.id, model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" }) }))).toContain("Anthropic serves Claude models only");
     // A real move: a Claude agent hired onto Claude Max 2 instead of Claude Max.
     const claude2 = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "G", fundingSourceId: claude2.id }) }))).toMatch(/waiting for the owner's approval/);
@@ -335,6 +337,37 @@ describe("the CEO builds the team (R62)", () => {
     await client.close();
   });
 
+  it("shows each agent's thinking level in model_options and says thinking stays on the model-change card (BOS-4871)", async () => {
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    const options = async (args: Record<string, unknown> = {}) => JSON.parse(textOf(await client.callTool({ name: "model_options", arguments: args })));
+    const before = await options({ section: "current" });
+    expect(before.current.find((a: { name: string }) => a.name === "Engineer")).toMatchObject({ thinking: "default" });
+
+    await c.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, c.worker.id));
+    const after = await options({ agent: "Engineer" });
+    expect(after.current[0]).toMatchObject({ name: "Engineer", thinking: "max" });
+    // A CEO sees only their own company's agents and their thinking levels.
+    const beta = (await c.req("POST", "/api/companies", { name: "Beta Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    const betaWorker = (await c.req("POST", `/api/companies/${beta.company.id}/agents`, { name: "Beta Engineer" })).json() as { id: string };
+    await c.db.update(agents).set({ thinking: "high" }).where(eq(agents.id, betaWorker.id));
+    expect((after.current as Array<{ name: string }>).map((a) => a.name)).not.toContain("Beta Engineer");
+    const betaClient = await c.mcpFor(beta.company.id, beta.ceo.id);
+    const betaOptions = JSON.parse(textOf(await betaClient.callTool({ name: "model_options", arguments: {} })));
+    expect(betaOptions.current.map((a: { name: string }) => a.name)).not.toContain("Engineer");
+    expect(betaOptions.current.find((a: { name: string }) => a.name === "Beta Engineer")).toMatchObject({ thinking: "high" });
+    await betaClient.close();
+    expect(textOf(await client.callTool({ name: "model_options", arguments: { agent: "Engineer" } }))).toMatch(/this is the level that is set/i);
+    const desc = (await client.listTools()).tools.find((t) => t.name === "model_options")!.description;
+    expect(desc).toMatch(/this is the level that is set/i);
+    expect(desc).toMatch(/If a model doesn't offer it, the run uses the model's default/i);
+
+    expect(textOf(await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", model: "claude-opus-4-5", reason: "Test." } }))).toMatch(/waiting for the owner/);
+    const [d] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change");
+    expect(d!.question).toContain("Thinking stays at max.");
+    await client.close();
+  });
+
   it("refuses a model change whose model the account can't serve, and accepts a real move (BOS-477)", async () => {
     const c = (ctx = await setup());
     const client = await c.mcp(c.ceo.id);
@@ -344,14 +377,16 @@ describe("the CEO builds the team (R62)", () => {
     // Brian's setup before the incident: OpenCode on Ollama paying Synthetic.
     await c.db.update(agents).set({ agentKind: "opencode", model: deepseek, fundingSourceId: synthetic.id }).where(eq(agents.id, c.worker.id));
 
-    // The Brian case: the same DeepSeek model moved onto a Claude account. Refused, and no card is raised.
-    const brian = await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", provider: "anthropic", fundingSourceId: claude2.id, reason: "Move everyone off the exhausted account." } });
+    // The Brian case: the same DeepSeek model moved onto a Claude account. An Anthropic API key (not a Claude plan,
+    // which only Claude Code can use) keeps this about the model. Refused, and no card is raised.
+    const anthropicApi = (await c.req("POST", "/api/funding-sources", { name: "Anthropic API", kind: "api_payg", provider: "anthropic" })).json() as { id: string };
+    const brian = await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", provider: "anthropic", fundingSourceId: anthropicApi.id, reason: "Move everyone off the exhausted account." } });
     expect(brian).toMatchObject({ isError: true });
     expect(textOf(brian)).toContain("Anthropic serves Claude models only");
     expect(await c.db.select().from(decisions)).toEqual([]);
 
     // A paid-from-only change keeps harness and model and is checked the same way.
-    const onlySource = await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", fundingSourceId: claude2.id, reason: "Same setup, new account." } });
+    const onlySource = await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", fundingSourceId: anthropicApi.id, reason: "Same setup, new account." } });
     expect(onlySource).toMatchObject({ isError: true });
     expect(textOf(onlySource)).toContain("Anthropic serves Claude models only");
 
@@ -362,7 +397,7 @@ describe("the CEO builds the team (R62)", () => {
     expect((d!.context as { proposed: unknown }).proposed).toMatchObject({ harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: claude2.id, fundingSourceName: "Claude Max 2" });
 
     // The owner's Edit dialog is checked the same way.
-    const edited = await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Edit", modelConfig: { harness: "opencode", provider: "anthropic", model: deepseek, fundingSourceId: claude2.id } });
+    const edited = await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Edit", modelConfig: { harness: "opencode", provider: "anthropic", model: deepseek, fundingSourceId: anthropicApi.id } });
     expect(edited.statusCode).toBe(422);
     expect(edited.json().message).toContain("Anthropic serves Claude models only");
     expect((await c.db.select().from(decisions).where(eq(decisions.id, d!.id)))[0]!.status).toBe("open");

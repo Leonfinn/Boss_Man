@@ -10,7 +10,7 @@ import { z, ZodError } from "zod";
 import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
-import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessProviders, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
+import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessReadsAccount, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
@@ -60,7 +60,7 @@ import { addonsService, mergeHostAddons, unknownAddons } from "./services/addons
 import { probeColours } from "./services/bluegreen.js";
 import { createStallMonitor } from "./services/stall-monitor.js";
 import { isHandlerTimeout, ownerRouteTiming, timeoutReply } from "./services/owner-route-timing.js";
-import { dailyBackupService } from "./services/daily-backup.js";
+import { dailyBackupService, trueNasProject } from "./services/daily-backup.js";
 import { tokenExpiryService } from "./services/token-expiry.js";
 import { hostWarningService } from "./services/host-warnings.js";
 import { openTicketNaming } from "./services/owner-follow-up.js";
@@ -126,11 +126,13 @@ import { portalRoutes, sendLogo, type PortalLimits } from "./portal.js";
 import { TicketImageError, ticketImagesService } from "./services/ticket-images.js";
 import { NOTE_KEEP_MAX, NOTE_PASTE_MAX, shrinkNote } from "./services/long-note.js";
 import { ChatError, chatService } from "./services/chat.js";
+import { chatgptSigninService } from "./services/chatgpt-signin.js";
 import { chatTraceService } from "./services/chat-trace.js";
 import type { TraceUpdate } from "./services/chat-trace.js";
 import { paService } from "./services/pa.js";
 import { dashboardService } from "./services/dashboard.js";
 import { mergeQueueService, runningCheckJobs, endedMergePlaces } from "./services/merge-queue.js";
+import { seatWaitReasonFor } from "./services/seat-wait-reason.js";
 import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
@@ -164,6 +166,7 @@ import { meaningBriefLines, ticketMeaningEmbedLoop } from "./services/ticket-mea
 import { SecondOpinionSettings, secondOpinionService } from "./services/second-opinion.js";
 import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
+import { checkWakeModel, wakeModelOverview, writeWakeModelKind, WakeModelError } from "./services/wake-models.js";
 import { checksRunHere, memoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
 import { applyPackage, checkImportPreconditions, fetchPointedSkills, ImportError, previewPackage, readPackage } from "./services/company-import.js";
@@ -195,6 +198,7 @@ import { wikiRoutes } from "./routes/wiki.js";
 import { skillRoutes } from "./routes/skills.js";
 import { policyRoutes } from "./routes/policy.js";
 import { projectRoutes } from "./routes/projects.js";
+import { chatgptSigninRoutes } from "./routes/chatgpt-signin.js";
 import { spendReportRoutes } from "./routes/spend-report.js";
 import { judgeReportRoutes } from "./routes/judge-report.js";
 import { featureRoutes } from "./routes/features.js";
@@ -716,6 +720,8 @@ export async function buildApp(opts: AppOptions) {
     limits: opts.limits,
     workspaceRoot: opts.workspaceRoot,
     now: opts.now,
+    // BOS-3726: record the branch head when a stepped-down run starts, so only a commit during the run counts.
+    branchHead: opts.branchHead ?? ((ticketId) => review.head(ticketId)),
     // BOS-2780: runsSvc is built further down; this only runs when a held Ready ticket ends an idle run.
     cancelRun: (runId, reason) => runsSvc.cancel(runId, undefined, reason),
     // BOS-2968: `review` is built further down; this only runs when a ticket's reviews are about to open.
@@ -970,6 +976,9 @@ export async function buildApp(opts: AppOptions) {
     planShares: () => planShareAccuracy(db, new Date()),
     addons: addonFacts,
     hostFacts: () => hostFacts.sync(),
+    // BOS-4721: the same stored host reports the Server health disk card reads.
+    dockerDf: () => hostFacts.dockerDf(),
+    backupsReport: () => hostFacts.backupsReport(),
     commit: process.env.BOSSMAN_COMMIT || "dev",
     startedAt: new Date(STARTED_AT),
     now: opts.now,
@@ -1521,6 +1530,10 @@ export async function buildApp(opts: AppOptions) {
     },
     now: opts.now,
   });
+  // The owner's ChatGPT sign-in (BOS-4885): its card, and what a runner that comes back is asked. A failure is logged, never retried as a bad event.
+  const chatgpt = chatgptSigninService(db, { runners, raise: (a) => alerts.raise(a), clear: () => clearing.check(), sync: () => notes.syncDecisions() });
+  runners.setChatgptSigninHook((companyId, lapsed) => chatgpt.afterReading(companyId, lapsed).catch((err) => app.log.error({ err, companyId }, "ChatGPT sign-in reading failed")));
+  runners.onConnect((runnerId) => chatgpt.onConnect(runnerId).catch((err) => app.log.error({ err, runnerId }, "asking a runner about its ChatGPT sign-in failed")));
   // The stuck-work ledger (DR-085, BOS-3245): deadlines from stored rows, one fault card per key on the ladder, the
   // delivering wake's receipt. main.ts runs its pass every minute on the leader.
   // BOS-4499: the live merge phases (review.runningMerges, built below); read lazily since review is built after the ledger.
@@ -1623,6 +1636,7 @@ export async function buildApp(opts: AppOptions) {
     },
     composeCmd: () => hostFacts.value("compose.cmd"),
     imageInstall: () => process.env.BOSSMAN_IMAGE_INSTALL === "1",
+    appProject: () => trueNasProject(process.env),
     log: (m) => app.log.warn(m),
   });
   // BOS-2825: a git or Claude token whose own end date is a week away gets one owner card, raised by main.ts's leader timer.
@@ -1712,6 +1726,7 @@ export async function buildApp(opts: AppOptions) {
     now: opts.now,
     log: (m) => app.log.warn(m),
   });
+  runners.setBranchHead(opts.branchHead ?? ((ticketId) => review.head(ticketId)));
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
   // BOS-4499: the merge phase words for a running slot's fault (the same holderPhase wording server_status and the Merges tab use).
   liveMergePhases = async () =>
@@ -1729,7 +1744,7 @@ export async function buildApp(opts: AppOptions) {
     notify: (agentId, input) => scheduler.notify(agentId, input),
     log: (m) => app.log.warn(m),
   });
-  // The release window (BOS-3211): from the docs-check record on main until the next Release run ends, workflow-file merges wait.
+  // The release window (BOS-3211): from the docs-check record on main until a Release run releases or is refused (skipped green runs leave it open), workflow-file merges wait.
   const releaseWindow = releaseWindowService(db, {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
@@ -1824,6 +1839,11 @@ export async function buildApp(opts: AppOptions) {
       const out = new Map<string, number>();
       for (const p of await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId))) (trainFacts(p.id)?.waiting ?? []).forEach((id, i) => out.set(id, i + 1));
       return out;
+    },
+    // BOS-4217: why a ticket waits for a place: its newest merge-line seat hold, or worked out now when it has none yet.
+    seatWaitReason: async (ticketId) => {
+      const a = await seatWaitReasonFor(db, ticketId).catch(() => null);
+      return a ? { reason: a.why, detail: a.detail } : null;
     },
     // BOS-1486: the live reasons a merge waits, so the screen never says "waiting for a slot" for another cause.
     runnerConnected: async (companyId) => {
@@ -2379,8 +2399,8 @@ export async function buildApp(opts: AppOptions) {
         const fundingRows = await tx.select().from(fundingSources);
         // BOS-3586 review: only an account this company can use is linked, never another company's.
         const usable = await usableFundingSources(tx, company!.id, fundingRows);
-        // BOS-4646: with only one funding source the CEO starts on it, but only if its provider can run the CEO's harness.
-        const singleSourceId = usable.length === 1 && harnessProviders(body.ceo.agentKind).includes(usable[0]!.provider) ? usable[0]!.id : null;
+        // BOS-4646/BOS-4794: with only one funding source the CEO starts on it, but only if its program reads that account's login.
+        const singleSourceId = usable.length === 1 && harnessReadsAccount(usable[0]!.provider, usable[0]!.kind, body.ceo.agentKind) ? usable[0]!.id : null;
         const [ceo] = await tx
           .insert(agents)
           .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, fundingSourceId: singleSourceId, instructions: CEO_TEMPLATE.instructions })
@@ -2831,6 +2851,8 @@ export async function buildApp(opts: AppOptions) {
       if (clash) return reply.code(409).send({ error: "already_exists", message: `There's already a funding source called ${b.name}.` });
       const problem = fundingComboError(b.kind ?? cur.kind, b.provider ?? cur.provider);
       if (problem) return reply.code(400).send({ error: "invalid_request", message: problem });
+      const signedIn = (b.kind ?? cur.kind) !== cur.kind || (b.provider ?? cur.provider) !== cur.provider ? await chatgpt.inUse(id) : null;
+      if (signedIn) return reply.code(409).send({ error: "chatgpt_signin", message: signedIn });
       // BOS-4260: a key attached for one provider belongs to that provider, so a provider change without a new key
       // clears it instead of sending the old provider's key to the new one.
       const providerChanged = b.provider !== undefined && b.provider !== cur.provider;
@@ -2871,6 +2893,7 @@ export async function buildApp(opts: AppOptions) {
     owner.delete("/api/funding-sources/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
       const [before] = await db.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));
+      const chatgptRunners = await chatgpt.signedInFor(id);
       const r = await funding.remove(id);
       if (!r) return reply.code(404).send({ error: "not_found" });
       if (r === "has_history") return reply.code(409).send({ error: "has_history", message: "This source has recorded spend or quota readings, and deleting it would erase them. Edit it instead, or move its agents to another source." });
@@ -2897,7 +2920,7 @@ export async function buildApp(opts: AppOptions) {
           },
         };
       }
-      return r;
+      return chatgptRunners.length ? { ...r, chatgptSignOut: await chatgpt.signOutAll(chatgptRunners) } : r;
     });
 
     owner.get("/api/funding-sources/:id/status", async (req, reply) => {
@@ -3069,6 +3092,8 @@ export async function buildApp(opts: AppOptions) {
 
     // Projects, their review policy, spend, checks and brief, and the setup wizard: routes/projects.ts, on this owner scope.
     projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, githubCi: { releasePreflight: (projectId, reason) => ciPreflight.releaseProject(projectId, reason), startCiWaiters: (projectId) => review.startCiWaiters(projectId), releaseHolds: () => review.releaseHolds(), notify: (n) => notes.notify(n) }, now: opts.now });
+
+    chatgptSigninRoutes(owner, chatgpt);
 
     // The Spend page's read (BOS-2194): routes/spend-report.ts.
     spendReportRoutes(owner, db, { now: opts.now });
@@ -3594,6 +3619,57 @@ export async function buildApp(opts: AppOptions) {
       const saved = await agentsSvc.setApprovals(id, approvals);
       return saved === null ? reply.code(404).send({ error: "not_found" }) : { approvals: saved };
     });
+    // BOS-3726: a model per wake kind (default: the agent's own model). Lists each kind with its look-only share and cost
+    // over the last 7 days from BOS-3705's record, and saves one kind's model after checking a funding source can pay for it.
+    owner.get("/api/companies/:id/wake-models", async (req) => {
+      const { id } = IdParam.parse(req.params);
+      const to = new Date();
+      const from = new Date(to.getTime() - 7 * 86_400_000);
+      const [options, agentRows] = await Promise.all([
+        agentsSvc.modelOptions(id),
+        db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt))),
+      ]);
+      // The harnesses the company's live agents run on: a stepped-down model is only ever used by an agent whose harness fits it.
+      const harnessesInUse = [...new Set(agentRows.map((a) => a.harness))];
+      const kinds = await wakeModelOverview(db, id, from, to, harnessesInUse);
+      return {
+        from: from.toISOString(),
+        to: to.toISOString(),
+        harnessesInUse,
+        kinds,
+        // The model choices, named as model_options names them, so the panel and the CEO pick real values.
+        harnesses: options.harnesses,
+        fundingSources: options.fundingSources,
+        models: { runner: options.models.runner, byFundingSource: options.models.byFundingSource },
+      };
+    });
+    owner.put("/api/companies/:id/wake-models", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      const body = z
+        .object({
+          kind: z.string().min(1).max(80),
+          // null clears the kind back to the agent's own model.
+          choice: z.object({ model: z.string().min(1).max(200), provider: z.string().min(1).max(40), fundingSourceId: z.string().uuid() }).nullable(),
+        })
+        .parse(req.body);
+      const to = new Date();
+      const from = new Date(to.getTime() - 7 * 86_400_000);
+      const agentRows = await db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt)));
+      const harnesses = [...new Set(agentRows.map((a) => a.harness))];
+      try {
+        if (body.choice) {
+          const options = await agentsSvc.modelOptions(id);
+          const checked = await checkWakeModel(db, harnesses, body.choice, { runner: options.models.runner, api: options.models.byFundingSource });
+          await writeWakeModelKind(db, id, body.kind, checked);
+        } else {
+          await writeWakeModelKind(db, id, body.kind, null);
+        }
+      } catch (err) {
+        if (err instanceof WakeModelError) return reply.code(422).send({ error: "wake_model", message: err.message });
+        throw err;
+      }
+      return { kinds: await wakeModelOverview(db, id, from, to, harnesses) };
+    });
     owner.get("/api/companies/:id/agents", async (req) => agentsSvc.list(IdParam.parse(req.params).id));
     owner.post("/api/companies/:id/agents", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
@@ -3723,10 +3799,12 @@ export async function buildApp(opts: AppOptions) {
 
     owner.post("/api/decisions/:id/answer", { bodyLimit: 15 * 1024 * 1024 }, async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      const { answer, assigneeAgentId, note: givenNote, reasonLink, custom, picks, modelConfig, alwaysScope, alwaysTtl } = z
+      const { answer, assigneeAgentId, note: givenNote, reasonLink, custom, picks, modelConfig, alwaysScope, alwaysTtl, company } = z
         .object({
           answer: z.string().trim().min(1).max(OWNER_MESSAGE_MAX),
           assigneeAgentId: Uuid.optional(),
+          // BOS-3462: the lesson card's "Every project in this company" tick.
+          company: z.boolean().optional(),
           // BOS-2798: a note can carry pasted command output, which the raiser's wake gets whole; 2000 refused most logs.
           // What reads it for a short field (a lesson, a change reason) caps or checks it there.
           // BOS-2874: one over NOTE_KEEP_MAX is never refused; the whole text is attached and the note keeps its start and end.
@@ -3749,7 +3827,7 @@ export async function buildApp(opts: AppOptions) {
         note = shrinkNote(note, file.markdown) ?? note;
       }
       try {
-        const result = await decisionsSvc.answer(id, answer, { assigneeAgentId, note, reasonLink, custom, picks, modelConfig, alwaysScope, alwaysTtl, by: await ownerName(req) });
+        const result = await decisionsSvc.answer(id, answer, { assigneeAgentId, note, reasonLink, custom, picks, modelConfig, alwaysScope, alwaysTtl, company, by: await ownerName(req) });
         return result ?? reply.code(404).send({ error: "not_open" });
       } catch (err) {
         if (err instanceof AnswerError) return reply.code(422).send({ error: "invalid_answer", message: err.message });

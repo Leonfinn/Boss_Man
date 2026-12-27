@@ -47,7 +47,7 @@ describe("first run (BOS-2826)", () => {
     fireEvent.change(box, { target: { value: "correct horse battery" } });
     fireEvent.change(screen.getByLabelText("Type the password again"), { target: { value: "correct horse batterx" } });
     const codeBox = screen.getByLabelText("Setup code");
-    expect(document.getElementById(codeBox.getAttribute("aria-describedby")!)!.textContent).toBe("Printed in your terminal when Boss Man installed.");
+    expect(document.getElementById(codeBox.getAttribute("aria-describedby")!)!.textContent).toBe("Printed when Boss Man installed.");
     fireEvent.change(codeBox, { target: { value: "ABCD-EFGH-JKLM-NPQR" } });
     fireEvent.click(screen.getByRole("button", { name: "Create owner account" }));
     expect((await screen.findByRole("alert")).textContent).toBe("The two passwords don't match.");
@@ -96,10 +96,12 @@ describe("first run refusals (BOS-3640)", () => {
     expect((await screen.findByRole("alert")).textContent).toBe(message);
   });
 
-  it("says how to print a lost setup code again, for both kinds of install, and not on sign-in (BOS-4208)", () => {
+  it("says how to see a lost setup code again, for each kind of install, and not on sign-in (BOS-4208, BOS-4545)", () => {
     const { rerender } = render(<Auth firstRun={true} onDone={() => {}} />);
     const help = screen.getByText("Can't find the code?").closest("details")!;
-    expect([...help.querySelectorAll("code")].map((c) => c.textContent)).toEqual([
+    // A TrueNAS app has no folder to run a command in: its route is the app's own log, with no shell.
+    expect(help.textContent).toContain("on the Apps screen, open boss-man. In Workloads, press View Logs on the setup row, then Connect.");
+    expect([...help.querySelectorAll("pre code")].map((c) => c.textContent)).toEqual([
       "docker compose --env-file images.env -f docker-compose.images.yml run --rm setup",
       'docker compose logs server | grep "One-time setup code"',
     ]);

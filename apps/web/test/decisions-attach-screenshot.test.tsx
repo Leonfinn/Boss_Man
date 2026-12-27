@@ -127,4 +127,109 @@ describe("an option that promises a screenshot (BOS-2742)", () => {
     expect(s.answers[0]).toMatchObject({ answer: "Keep planning" });
     expect(String(s.answers[0]!.note)).toContain(MARKDOWN);
   });
+
+  it("Attach file on the first card adds the file to THAT card even when another attachable card sits below it (BOS-4967)", async () => {
+    const s = stub();
+    const first = card({ id: "d1", blocks: [{ ticketId: "t1", title: "First", ref: "APP-11" }] as Decision["blocks"] });
+    const second = card({ id: "d2", question: "Second card needing a screenshot.", blocks: [{ ticketId: "t2", title: "Second", ref: "APP-12" }] as Decision["blocks"] });
+    render(<Decisions decisions={[first, second]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    const firstCard = document.getElementById("decision-d1")!;
+    const secondCard = document.getElementById("decision-d2")!;
+    const firstBtn = firstCard.querySelector<HTMLButtonElement>('button[title*="paste"]')!;
+    // Intercept which <input type="file"> the button actually clicks (what the browser opens its file picker for).
+    let openedInput: HTMLInputElement | null = null;
+    for (const inp of document.querySelectorAll<HTMLInputElement>('input[type="file"]')) {
+      inp.addEventListener("click", () => {
+        openedInput = inp;
+      });
+    }
+    fireEvent.click(firstBtn);
+    expect(openedInput).not.toBeNull();
+    expect(firstCard.contains(openedInput)).toBe(true);
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "phone-shot.png", { type: "image/png" });
+    fireEvent.change(openedInput!, { target: { files: [file] } });
+    await waitFor(() => expect(firstCard.querySelector('img[alt="live-test.png"]')).toBeTruthy());
+    expect(secondCard.querySelector("img")).toBeNull();
+    expect(s.uploads[0]).toMatchObject({ ticketId: "t1" });
+  });
+
+  it("Attach file in 'Write my own answer' on the first card works when another attachable card sits below it (BOS-4967)", async () => {
+    const s = stub();
+    const first = card({ id: "d1", options: ["Yes", "No"], recommendedOption: "Yes", blocks: [{ ticketId: "t1", title: "First", ref: "APP-11" }] as Decision["blocks"] });
+    const second = card({ id: "d2", question: "Another card with Attach file.", blocks: [{ ticketId: "t2", title: "Second", ref: "APP-12" }] as Decision["blocks"] });
+    render(<Decisions decisions={[first, second]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    const firstCard = document.getElementById("decision-d1")!;
+    fireEvent.click(firstCard.querySelector("button.linkish")!);
+    const firstBtn = firstCard.querySelector<HTMLButtonElement>('button[title*="paste"]')!;
+    let openedInput: HTMLInputElement | null = null;
+    for (const inp of document.querySelectorAll<HTMLInputElement>('input[type="file"]')) {
+      inp.addEventListener("click", () => {
+        openedInput = inp;
+      });
+    }
+    fireEvent.click(firstBtn);
+    expect(openedInput).not.toBeNull();
+    expect(firstCard.contains(openedInput)).toBe(true);
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "own-shot.png", { type: "image/png" });
+    fireEvent.change(openedInput!, { target: { files: [file] } });
+    await waitFor(() => expect(firstCard.querySelector('img[alt="live-test.png"]')).toBeTruthy());
+    expect(s.uploads[0]).toMatchObject({ ticketId: "t1" });
+    fireEvent.click(firstCard.querySelector('button[type="submit"]')!);
+    await waitFor(() => expect(s.answers).toHaveLength(1));
+    expect(String(s.answers[0]!.answer)).toContain(MARKDOWN);
+  });
+
+  it("Attach file on a card from another company uploads to that card's own company, not companies[0] (BOS-4967)", async () => {
+    const uploads: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const answers: Array<Record<string, unknown>> = [];
+    const other: Company = { id: "c2", name: "Other Co", mission: null, paused: false, agents: [] };
+    stubFetchByUrl({
+      "/api/decisions/tally*": { open: 1, waiting: 0 },
+      "/api/companies/c2/images": (url: string, init?: RequestInit) => {
+        uploads.push({ url, body: JSON.parse(String(init?.body)) });
+        return { id: IMAGE_ID, markdown: MARKDOWN };
+      },
+      "/api/companies/c1/images": () => new Response(JSON.stringify({ error: "rejected", message: "No ticket with that id in this company." }), { status: 422, headers: { "content-type": "application/json" } }),
+      "/api/decisions/d-other/answer": (_: string, init?: RequestInit) => {
+        answers.push(JSON.parse(String(init?.body)));
+        return { id: "d-other" };
+      },
+      "/api/decisions/d-other/opened": {},
+    });
+    const otherCard = card({ id: "d-other", companyId: "c2", companyName: "Other Co", blocks: [{ ticketId: "t-other", title: "Account check", ref: "OTH-11" }] as Decision["blocks"] });
+    render(<Decisions decisions={[otherCard]} companies={[company, other]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    const cardEl = document.getElementById("decision-d-other")!;
+    const input = cardEl.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "phone-screenshot.jpg", { type: "image/jpeg" });
+    fireEvent.change(input, { target: { files: [file] } });
+    await waitFor(() => expect(cardEl.querySelector('img[alt="live-test.png"]')).toBeTruthy());
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]).toMatchObject({ url: "/api/companies/c2/images", body: { ticketId: "t-other" } });
+  });
+
+  it("shows a plain error next to the card's Attach file button when a file can't be added (BOS-4967)", async () => {
+    stubFetchByUrl({
+      "/api/decisions/tally*": { open: 2, waiting: 0 },
+      "/api/companies/c1/images": () => new Response(JSON.stringify({ error: "rejected", message: "This ticket already has 100 images." }), { status: 422, headers: { "content-type": "application/json" } }),
+      "/api/decisions/d1/opened": {},
+      "/api/decisions/d2/opened": {},
+    });
+    const first = card({ id: "d1" });
+    const second = card({ id: "d2", question: "Second card" });
+    render(<Decisions decisions={[first, second]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    const firstCard = document.getElementById("decision-d1")!;
+    const secondCard = document.getElementById("decision-d2")!;
+    let openedInput: HTMLInputElement | null = null;
+    for (const inp of document.querySelectorAll<HTMLInputElement>('input[type="file"]')) {
+      inp.addEventListener("click", () => {
+        openedInput = inp;
+      });
+    }
+    fireEvent.click(firstCard.querySelector<HTMLButtonElement>('button[title*="paste"]')!);
+    expect(openedInput).not.toBeNull();
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+    fireEvent.change(openedInput!, { target: { files: [file] } });
+    await waitFor(() => expect(firstCard.querySelector('[role="alert"]')?.textContent).toContain("This ticket already has 100 images."));
+    expect(secondCard.querySelector('[role="alert"]')).toBeNull();
+  });
 });

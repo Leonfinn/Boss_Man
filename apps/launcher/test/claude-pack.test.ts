@@ -243,6 +243,13 @@ describe("the launcher runs the installer before a runner, and a failed pack nev
     const created = fake.calls.filter((c) => c.startsWith("create"));
     expect(created[0]).toBe("create boss-man-claude-pack-app-co");
     expect(created).toContain("create boss-man-runner-app-co");
+    // BOS-4449 (Dougal, condition 1): the installer has finished (it makes an existing pack's claude program execute-only and
+    // runs its canary again) before the new runner is even made, so no new runner takes a Claude run on a readable program.
+    const installerId = `id${created.indexOf("create boss-man-claude-pack-app-co") + 1}`;
+    const installerDone = fake.calls.indexOf(`wait ${installerId}`);
+    const runnerMade = fake.calls.indexOf("create boss-man-runner-app-co");
+    expect(installerDone).toBeGreaterThanOrEqual(0);
+    expect(installerDone).toBeLessThan(runnerMade);
     // The installer's own container is gone afterwards; the runner stays.
     expect(fake.containers.has("boss-man-claude-pack-app-co")).toBe(false);
     expect(fake.containers.has("boss-man-runner-app-co")).toBe(true);

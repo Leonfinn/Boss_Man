@@ -61,7 +61,7 @@ export const OWNER_CONTROLS = {
     // The connect, git-token and runner steps (BOS-1495, BOS-2815: one row per way to pay, then its Save; the connect
     // step's "How this works" links go in a new tab, so they are links, not buttons, and are not listed here), then
     // the credentials, funding and project panels Setup shares with Settings and Projects.
-    "Browser only", "One command on a computer", "Save and connect", "Go back to the connect step",
+    "Browser only", "One command on a computer", "Not available yet", "Save and connect", "Go back to the connect step",
     // The git-token step's box and Check button (BOS-2823).
     "Save the token",
     "Start the runner",
@@ -289,6 +289,8 @@ export const OWNER_CONTROLS = {
   // Spend, the hold and the Claude accounts' order, and adding or editing a funding source.
   // A Google subscription's card signs in to Google's agy on the runner (BOS-3379).
   Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV", "Sign in to Google", "Get a new link", "Send code", "Sign out of Google", "Check now", "Starting", "Sending",
+    // An OpenAI subscription's card signs in with ChatGPT (BOS-4885).
+    "Continue with ChatGPT", "Use a different account", "Finish sign-in", "Disconnect",
     // DR-099 (BOS-4677): the shares between companies on a subscription's card.
     "Set shares", "Change shares", "Save shares", "Remove all shares"],
   // Every stored credential: adding one (the Claude token included), granting and rotating it.
@@ -340,6 +342,7 @@ export const OWNER_FIELDS = {
     "Why (shown on the Changes table, required)", "Wiki page that explains it (optional)",
     "Your answer, in your own words. It goes to …", "What's unclear (optional, one line)",
     "Every agent in this company",
+    "Where should it apply", "Every project in this company",
     "Your one-line reason, or the corrected lesson (needed for Edit)",
     "Who answered", "Kind",
   ],
@@ -509,6 +512,8 @@ export const OWNER_FIELDS = {
     "Cap per month (USD)", "At the limit",
     // The code Google shows after its sign-in page (BOS-3379).
     "Code from Google",
+    // Signing in with ChatGPT (BOS-4885): the pasted address, and the tick box asked for before it.
+    "Address of the page that didn't load", "Agents may use my ChatGPT plan when I'm not here",
     // The shares between companies on a subscription's card (BOS-4677): the two choices for an unused share.
     "Lend it to the others as the week goes by (recommended)", "Keep it until the reset",
   ],
@@ -545,7 +550,7 @@ export const OWNER_SECTIONS = {
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],
   "Team and CEO": [
-    "Pause this company", "Standing rules", "CEO chapters", "Asking the CEO for advice", "Nudges", "Run time limit", "Workflow retros", "Ticket references",
+    "Pause this company", "Standing rules", "CEO chapters", "Asking the CEO for advice", "Nudges", "Run time limit", "A cheaper model for look-only wakes", "Workflow retros", "Ticket references",
     "What the CEO can do without asking", "Did it move the goal?", "Cleaning up temp files",
   ],
   Watchdog: ["Watchdog"],

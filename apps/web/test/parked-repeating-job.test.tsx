@@ -2,7 +2,7 @@
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
-import { dayWords } from "../src/dates";
+import { dayAndTimeWords, dayWords } from "../src/dates";
 import { Board } from "../src/pages/Board";
 import { Dashboard } from "../src/pages/Dashboard";
 import { Ticket } from "../src/pages/Ticket";
@@ -42,8 +42,16 @@ describe("blockedUntilWords and the wait line (BOS-3162)", () => {
 
   it("a real block with a date keeps its time and says Blocked until, and its reason's full stop is not doubled either", () => {
     const text = blockedUntilWords({ recurring: false, blockedUntil: ahead, blockedUntilReason: "Vendor fix lands." });
-    expect(text).toMatch(/^Blocked until \d{1,2} [A-Z][a-z]{2}, .*: Vendor fix lands\.$/);
+    expect(text).toBe(`Blocked until ${dayAndTimeWords(ahead)}: Vendor fix lands.`);
+    expect(text).toMatch(/^Blocked until \d{1,2} [A-Z][a-z]{2}( \d{4})?, .*: Vendor fix lands\.$/);
     expect(text).not.toContain("..");
+    // Same-year omits the year; crossing New Year names it (BOS-4940).
+    const midYear = new Date(2026, 5, 10, 12, 0).getTime();
+    const sameYear = new Date(2026, 5, 15, 14, 30).toISOString();
+    expect(blockedUntilWords({ recurring: false, blockedUntil: sameYear, blockedUntilReason: "Vendor fix lands." }, midYear)).toMatch(/^Blocked until 15 Jun, .*30( (AM|PM))?: Vendor fix lands\.$/);
+    const lateDec = new Date(2026, 11, 27, 12, 0).getTime();
+    const nextYear = new Date(2027, 0, 1, 14, 30).toISOString();
+    expect(blockedUntilWords({ recurring: false, blockedUntil: nextYear, blockedUntilReason: "Vendor fix lands." }, lateDec)).toMatch(/^Blocked until 1 Jan 2027, .*30( (AM|PM))?: Vendor fix lands\.$/);
     // A repeating job whose date has passed is not parked any more.
     expect(blockedUntilWords({ recurring: true, blockedUntil: behind })).toMatch(/^Blocked until /);
   });
