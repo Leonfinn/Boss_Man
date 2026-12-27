@@ -661,6 +661,47 @@ describe("stale blockers (R21)", () => {
     expect(row!.status).toBe("withdrawn");
   });
 
+  it("raises no card while a blocker's CEO plan deadline plus grace is still ahead, and flags it once that passes (BOS-4909)", async () => {
+    ctx = await setup();
+    const blocker = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
+    const tls = await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id });
+    await ctx.req("POST", `/api/tickets/${tls.id}/dependencies`, { ticketId: blocker.id });
+    await ctx.db
+      .update(tickets)
+      .set({ ceoPlan: "Refresh daily", ceoPlanDeadline: new Date(ctx.clock().getTime() + 25 * HOUR + 10 * 60_000) })
+      .where(eq(tickets.id, blocker.id));
+
+    // 10 minutes before the deadline: held by the plan.
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+
+    // 5 minutes past the deadline but inside the 30-minute grace: still held.
+    ctx.advance(15 * 60_000);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+
+    // Past the deadline plus grace: the usual idle rule applies.
+    ctx.advance(HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
+    expect(row!.question).toContain('"Buy domain"');
+  });
+
+  it("withdraws an open stale-blocker card when its blocker gets a CEO plan whose deadline is still ahead (BOS-4909)", async () => {
+    ctx = await setup();
+    const { domain } = await blockedPair(ctx.ceo.id);
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [card] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
+
+    await ctx.db
+      .update(tickets)
+      .set({ ceoPlan: "Refresh daily", ceoPlanDeadline: new Date(ctx.clock().getTime() + 48 * HOUR) })
+      .where(eq(tickets.id, domain.id));
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    const [row] = await ctx.db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, card!.id));
+    expect(row!.status).toBe("withdrawn");
+  });
+
   it("raises no card for a blocker merged and only in its after-merge watch, and frees its until-done links that give no reason (BOS-4056)", async () => {
     ctx = await setup();
     // A blocker merged yesterday, its after-merge criterion still open.
