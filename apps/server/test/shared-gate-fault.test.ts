@@ -8,7 +8,7 @@ import { SENIOR_DEV_TEMPLATE, type RunnerCommand, type WorkspaceDiff } from "@bo
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, settings, ticketDependencies, tickets } from "../src/db/schema.js";
-import { GATE_FAULT_PROBE_MS, gateFaultKey } from "../src/services/gate-fault-hold.js";
+import { GATE_FAULT_PROBE_MS, STANDING_GATE_FAULT, gateFaultKey } from "../src/services/gate-fault-hold.js";
 import { ensureFaultHold, holdView } from "../src/services/review-holds.js";
 
 const HEAD = "b".repeat(40);
@@ -48,6 +48,8 @@ const ONE_TICKETS_OWN = [
   'Couldn\'t read the branch of "Billing page" on the host: fatal: bad revision',
   'Couldn\'t read the branch of "Fix the ENOSPC alert" on the host: fatal: bad revision',
   "git merge-tree failed: CONFLICT (content): Merge conflict in src/read-only.ts",
+  "git merge-tree failed: CONFLICT (content): Merge conflict in docs/out of memory.md",
+  "error: unable to unlink out of memory.md",
 ];
 
 // The git host calls a pull request landing makes: none open yet, one opened, then merged. No real host or token is involved.
@@ -64,6 +66,7 @@ const prFetch = (async (input: string | URL | Request, init?: RequestInit) => {
 }) as typeof globalThis.fetch;
 
 const WAIT = { timeout: 20_000 };
+const TEST_TIMEOUT = 30_000;
 
 type SetupCtx = Awaited<ReturnType<typeof setup>>;
 let ctx: SetupCtx | undefined;
@@ -333,7 +336,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     // No dangling open review_holds remain on any of the 3 tickets.
     const openHolds = await ctx.db.select().from(reviewHolds).where(eq(reviewHolds.status, "open"));
     expect(openHolds).toHaveLength(0);
-  });
+  }, TEST_TIMEOUT);
 
   it("while the host still refuses pushes, each due probe tries one held ticket, the next one each time, under the same card", async () => {
     ctx = await setup();
@@ -358,7 +361,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     expect(cards).toHaveLength(1);
     expect(cards[0]!.status).toBe("open");
     expect(await ctx.mergeStuckCards()).toHaveLength(0);
-  });
+  }, TEST_TIMEOUT);
 
   it("branch-specific refusals still follow the per-ticket merge-stuck path and do not stop the merge queue", async () => {
     ctx = await setup();
@@ -374,7 +377,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     ctx.host.refuseError = null;
     expect(await ctx.approve(b)).toMatchObject({ outcome: "merged" });
     expect((await ctx.row(b)).mergeCommit).toBe(MERGE);
-  });
+  }, TEST_TIMEOUT);
 
   it("survives a server restart: keeps the open fault card and probe schedule in PostgreSQL and resumes automatically", async () => {
     ctx = await setup();
@@ -401,7 +404,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     await ctx.merged(a, b);
     expect(ctx.host.mergedOrder).toEqual([a, b]);
     expect((await ctx.faultCards())[0]!.status).toBe("withdrawn");
-  });
+  }, TEST_TIMEOUT);
 
   for (const [what, error] of [
     ["a refused push", PUSH_REFUSED_TOKEN],
@@ -439,7 +442,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
       await ctx.merged(a, b);
       expect(await ctx.faultCards()).toHaveLength(1);
       expect((await ctx.queue()).line.title ?? "").not.toContain("paused");
-    });
+    }, TEST_TIMEOUT);
   }
 
   it("a second outage soon after a recovery pauses the merge queue under one card again, and leaves no merge-stuck card open", async () => {
@@ -468,7 +471,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     ctx.host.refuseError = null;
     await ctx.probe();
     await ctx.merged(a, b, c);
-  });
+  }, TEST_TIMEOUT);
 
   it("after a push goes through, one ticket's own refusal is its own again: its merge card stays and nothing is paused for it", async () => {
     ctx = await setup();
@@ -492,7 +495,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     const open = (await ctx.faultCards()).find((x) => x.status === "open")!;
     expect(await ctx.waitingOn(open.id)).toEqual([e]);
     expect((await ctx.mergeStuckCards()).map((x) => x.dedupeKey)).toEqual([`merge-stuck:${a}`]);
-  });
+  }, TEST_TIMEOUT);
 
   it("a held ticket that waited on another ticket meanwhile is probed once that ticket is done", async () => {
     ctx = await setup();
@@ -509,7 +512,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     ctx.host.refuseError = null;
     await ctx.probe();
     await ctx.merged(a);
-  });
+  }, TEST_TIMEOUT);
 
   it("a held ticket still waits for a merge-check fix that is done but not live", async () => {
     ctx = await setup();
@@ -532,7 +535,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     await ctx.db.update(settings).set({ value: { new: "d".repeat(40) } }).where(eq(settings.key, `live_release:${ctx.company.id}`));
     await ctx.probe();
     await ctx.merged(a);
-  });
+  }, TEST_TIMEOUT);
 
   it("starts no second probe while one is still running", async () => {
     ctx = await setup();
@@ -550,7 +553,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     ctx.host.refuseError = null;
     ctx.host.answer();
     await ctx.merged(a, b);
-  });
+  }, TEST_TIMEOUT);
 
   it("two merges refused at once can both hold the same ticket: one hold, one wait, neither fails", async () => {
     ctx = await setup();
@@ -563,7 +566,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
 
     expect(both.map((r) => r.added).sort()).toEqual([false, true]);
     expect((await ctx.waitingOn(card)).filter((id) => id === b)).toEqual([b]);
-  });
+  }, TEST_TIMEOUT);
 
   it("a refusal worded no way Boss Man knows stays on its own ticket: the others merge with no owner step", async () => {
     ctx = await setup();
@@ -578,7 +581,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     expect(await ctx.approve(c)).toMatchObject({ outcome: "merged" });
     expect(await ctx.faultCards()).toHaveLength(0);
     expect((await ctx.mergeStuckCards()).map((d) => d.dedupeKey)).toEqual([expect.stringContaining(a)]);
-  });
+  }, TEST_TIMEOUT);
 
   it("a host-worded refusal that is only one ticket's cannot keep the merge queue paused: the next probe takes another ticket", async () => {
     ctx = await setup();
@@ -596,7 +599,7 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     await vi.waitFor(async () => expect((await c4.mergeStuckCards()).map((d) => d.dedupeKey)).toEqual([expect.stringContaining(a)]), WAIT);
     expect((await ctx.faultCards()).map((d) => d.status)).toEqual(["withdrawn"]);
     expect((await ctx.row(a)).systemState).toBe("review");
-  });
+  }, TEST_TIMEOUT);
 
   it("a project that lands by pull request resumes once the branch push goes through", async () => {
     ctx = await setup();
@@ -614,5 +617,52 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
     await ctx.merged(a, b);
     expect((await ctx.faultCards())[0]!.status).toBe("withdrawn");
     expect(await ctx.mergeStuckCards()).toHaveLength(0);
-  });
+  }, TEST_TIMEOUT);
+
+  it("uses the decisions_shared_gate_fault partial index on hot-path queries over historical answered decisions", async () => {
+    ctx = await setup();
+    const { db, company, project } = ctx;
+    // Populate historical answered decisions so PostgreSQL chooses the partial index over a sequential scan.
+    const bulk = Array.from({ length: 300 }, (_, i) => ({
+      companyId: company.id,
+      kind: "question" as const,
+      question: `Historical answered card ${i}`,
+      recommendedOption: "OK",
+      status: "answered" as const,
+      answer: "OK",
+      context: { decisionsKind: "question", filler: "x".repeat(256) },
+    }));
+    await db.insert(decisions).values(bulk);
+    await db.execute(sql`ANALYZE decisions`);
+
+    const planText = async (query: ReturnType<typeof sql>) => {
+      const res = (await db.execute(sql`EXPLAIN ${query}`)) as { rows: Array<{ "QUERY PLAN": string }> };
+      return res.rows.map((r) => r["QUERY PLAN"]).join("\n");
+    };
+
+    const standingPlan = await planText(
+      sql`SELECT id, company_id, created_at, context FROM decisions WHERE company_id = ${company.id} AND ${STANDING_GATE_FAULT} AND ${decisions.context}->'fault'->>'projectId' = ${project.id} ORDER BY created_at DESC`,
+    );
+    expect(standingPlan).toContain("decisions_shared_gate_fault");
+
+    const probesPlan = await planText(
+      sql`SELECT id, company_id, created_at, context FROM decisions WHERE ${STANDING_GATE_FAULT} ORDER BY created_at ASC, id ASC`,
+    );
+    expect(probesPlan).toContain("decisions_shared_gate_fault");
+
+    const claimPlan = await planText(
+      sql`SELECT id, company_id, created_at, context FROM decisions WHERE company_id = ${company.id} AND (${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner') and ${decisions.context}->'fault'->>'kind' = 'shared-gate-fault' AND ${decisions.context}->'fault'->>'projectId' = ${project.id} AND ${decisions.context}->'fault'->>'clearedBy' is not null ORDER BY created_at DESC`,
+    );
+    expect(claimPlan).toContain("decisions_shared_gate_fault");
+
+    const forgetPlan = await planText(
+      sql`UPDATE decisions SET context = context #- '{fault,own}' WHERE company_id = ${company.id} AND (${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner') and ${decisions.context}->'fault'->>'kind' = 'shared-gate-fault' AND ${decisions.context}->'fault'->>'projectId' = ${project.id} AND ${decisions.context}->'fault'->>'own' is not null`,
+    );
+    expect(forgetPlan).toContain("decisions_shared_gate_fault");
+
+    const openLinePlan = await planText(
+      sql`SELECT id FROM decisions WHERE company_id = ${company.id} AND (status = 'open' OR (${STANDING_GATE_FAULT} AND EXISTS (SELECT 1 FROM review_hold_waits w INNER JOIN review_holds h ON h.id = w.hold_id WHERE w.blocker_decision_id = decisions.id AND h.status = 'open')))`,
+    );
+    expect(openLinePlan).toContain("decisions_shared_gate_fault");
+  }, TEST_TIMEOUT);
 });

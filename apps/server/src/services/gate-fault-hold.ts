@@ -88,8 +88,8 @@ const HOST_REFUSALS: RegExp[] = [
 
 /** Runner machine faults that affect every merge on the host, not just one branch. */
 const RUNNER_INFRA: RegExp[] = [
-  /\bENOSPC\b|no space left on device/i,
-  /\bout of memory\b|\bENOMEM\b|cannot allocate memory/i,
+  /(?<![/\\])(?:\bENOSPC\b|\bno space left on device\b)(?![/\\]|\.[a-z0-9])/i,
+  /(?<![/\\])(?:\bout of memory\b|\bENOMEM\b|\bcannot allocate memory\b)(?![/\\]|\.[a-z0-9])/i,
 ];
 
 /** Text that can quote a ticket title or a path, and the git host's own lines: none says anything about the runner machine. */

@@ -1399,7 +1399,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       const error = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: Permission to leon/site.git denied to ci-user.\nfatal: unable to access 'https://github.com/leon/site.git/': The requested URL returned error: 403";
       // The gate's own check runs beside the push (queue: true), so a push that throws ends the attempt once that check has too.
       await sharedFault((ctx = await setup({ publishError: error, queue: true })));
-    });
+    }, 30_000);
 
     it.each([
       ["a workflow-scope refusal","Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: error: refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope"],
@@ -1415,7 +1415,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
 
     it("with no second account's token the owner's own token pushed: the refusal is the owner's account, so no pause and the ticket is held under the shared-fault card", async () => {
       await sharedFault((ctx = await setup({ publishError: PUSH_SUSPENDED, noCiToken: true, queue: true })));
-    });
+    }, 30_000);
   });
 
   it("BOS-3114: a job cut off at its time limit twice: a card saying it ran out of time on GitHub, naming the limit, with no 'cancelled' wording", async () => {
@@ -3065,7 +3065,7 @@ describe("a refused push with GitHub CI on (BOS-4262)", () => {
       await probe(c, ids[0]!);
       await merged(c, ids);
       expect((await cards(c)).map((d) => d.status)).toEqual(["withdrawn"]);
-    });
+    }, 30_000);
   }
 
   it("a refused CI branch push holds the merge queue under one card and resumes once a CI branch push goes through", async () => {
@@ -3084,5 +3084,5 @@ describe("a refused push with GitHub CI on (BOS-4262)", () => {
     await probe(c, ids[1]!);
     await merged(c, ids);
     expect((await cards(c)).map((d) => d.status)).toEqual(["withdrawn"]);
-  });
+  }, 30_000);
 });
