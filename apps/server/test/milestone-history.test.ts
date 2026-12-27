@@ -8,6 +8,7 @@ import { activity, features, milestoneHistory, milestoneMembers, milestoneScopes
 import { milestoneDateService } from "../src/services/milestone-date.js";
 import { backfillMilestoneHistory, parseMilestoneReviewEntries } from "../src/services/milestone-history.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
+import { daysFromToday } from "./helpers/today.js";
 
 let t: TestApp | undefined;
 afterEach(async () => {
@@ -84,7 +85,7 @@ describe("milestone history and scope (BOS-4925)", () => {
   it("records each ticket joining or leaving a milestone, directly or through its feature, and the day it is marked done", async () => {
     const c = await setup();
     const m = await c.milestone("Launch", "2026-11-30");
-    const m2 = await c.milestone("Later", "2026-12-31");
+    const m2 = await c.milestone("Later", daysFromToday(30));
     // Through a feature: creating the feature in the milestone after the ticket exists would not move the ticket until
     // the ticket gets the feature, so put the ticket in the feature.
     const feature = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Search", milestoneId: m.id })).json() as { id: string };
@@ -110,7 +111,7 @@ describe("milestone history and scope (BOS-4925)", () => {
   it("records a direct ticket join and leave", async () => {
     const c = await setup();
     const m = await c.milestone("Launch", "2026-11-30");
-    const m2 = await c.milestone("Later", "2026-12-31");
+    const m2 = await c.milestone("Later", daysFromToday(30));
     const ticket = await c.ticket("Direct", { milestoneId: m.id });
     expect((await c.history(m.id)).some((e) => e.kind === "joined" && e.ticketId === ticket.id)).toBe(true);
     await c.req("PATCH", `/api/tickets/${ticket.id}`, { milestoneId: m2.id });
