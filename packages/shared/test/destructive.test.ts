@@ -2563,6 +2563,150 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
   });
 });
 
+describe("names built from joined strings, extra escapes or a variable index go to the owner (BOS-4560)", () => {
+  // In every row the shell passes the backslashes on as written (single quotes), so `\\c` here is `\c` in the inline code.
+  it.each([
+    // Group 1: the name is built in a variable first.
+    `node -e 'const k="pro"+"cess", e="en"+"v"; console.log(typeof globalThis[k][e])'`,
+    `python3 -c 'import os; k="envi"+"ron"; print(type(vars(os)[k]))'`,
+    `python3 -c 'import os; k="envi"+"ron"; print(type(os.__dict__[k]))'`,
+    // Group 2: escapes, .get() and side-by-side literals.
+    `node -e 'console.log(typeof globalThis["pro\\cess"].env)'`,
+    `node -e 'console.log(typeof globalThis["\\160rocess"].env)'`,
+    `python3 -c 'import os; print(type(vars(os).get("envi"+"ron")))'`,
+    `python3 -c 'import os; print(type(os.__dict__.get("envi"+"ron")))'`,
+    `python3 -c 'import os; print(type(vars(os)["envi" "ron"]))'`,
+    `python3 -c 'import os; print(type(vars(os)["\\145nviron"]))'`,
+  ])("routes the ticket's form %j to the owner", (c) => {
+    expect(commandRisks(c).map((r) => r.why), c).not.toEqual([]);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    // An index by anything but one plain literal, on each name of the global object.
+    `node -e 'console.log(globalThis[k])'`,
+    `node -e 'console.log(global[k])'`,
+    `node -e 'console.log(this[k])'`,
+    `node -e 'console.log(self[k])'`,
+    `node -e 'console.log(globalThis?.[k])'`,
+    `node -e 'console.log((globalThis)[k])'`,
+    `node -e 'console.log(( globalThis ) [ k ])'`,
+    `node -e 'console.log(globalThis/* x */[k])'`,
+    `node -e 'console.log(global.global[k])'`,
+    `node -e 'console.log(globalThis[["pro","cess"].join("")])'`,
+    `node -e 'console.log(globalThis["pro".concat("cess")])'`,
+    `node -e 'console.log(globalThis["pro"+c])'`,
+    `node - <<'EOF'\nconst k = "pro" + "cess";\nconsole.log(typeof globalThis[k]);\nEOF`,
+    `tsx -e 'console.log(globalThis[k])'`,
+    `deno eval 'console.log(globalThis[k])'`,
+    // A joined name reaches the word lists wherever it is used, with any quotes, gap, brackets or empty piece.
+    `node -e 'const g=globalThis, k="pro"+"cess"; console.log(g[k])'`,
+    `node -e 'const {["pro"+"cess"]:p}=globalThis; console.log(p)'`,
+    `node -e 'const g=globalThis, k="pro" + \n "cess"; console.log(g[k])'`,
+    `node -e 'const g=globalThis, k="p"+"ro"+""+"cess"; console.log(g[k])'`,
+    `node -e 'const g=globalThis, k=("pro")+("cess"); console.log(g[k])'`,
+    `node -e 'const g=globalThis, k="pro"/* x */+/* y */"cess"; console.log(g[k])'`,
+    `node -e 'const g=globalThis, k="pro"// x\n+"cess"; console.log(g[k])'`,
+    `node -e 'const r=/"/, g=globalThis, k="pro"+"cess"; console.log(g[k])'`,
+    `node -e 'const s="+", g=globalThis, k="pro"+"cess"; console.log(g[k])'`,
+    `node -e 'const n=process.getBuiltinModule("v"+"m")'`,
+    `node -e 'console.log(require("fs").readFileSync("/run/sec"+"rets/db"))'`,
+    `python3 -c 'import os, operator; k="envi"+"ron"; print(operator.attrgetter(k)(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("envi" "ron")(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("envi" r"ron")(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("""envi""" "ron")(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("envi" # x\n"ron")(os))'`,
+    `pypy3 -c 'import os, operator; print(operator.attrgetter("envi"+"ron")(os))'`,
+    `python3 -c 'print(open("/run/sec" "rets/db").read())'`,
+    // Escapes the first decoding leaves: needless, octal, an escaped slash or dot, a line carried on, in any string.
+    // No `.env` after the bracket here: `].env)` already reads as a .env file, which would hide whether the name is seen.
+    `node -e 'const p=globalThis["pro\\cess"]; console.log(typeof p)'`,
+    `node -e 'const p=globalThis["\\160rocess"]; console.log(typeof p)'`,
+    `node -e 'const g=globalThis, p=g["pro\\cess"]; console.log(typeof p)'`,
+    `node -e 'const g=globalThis, p=g["\\160rocess"]; console.log(typeof p)'`,
+    `node -e 'const g=globalThis, k="\\160ro\\c"+"\\x65ss"; console.log(typeof g[k])'`,
+    `node -e 'const g=globalThis, p=g["pro\\\ncess"]; console.log(typeof p)'`,
+    `node - <<EOF\nconst g=globalThis, p=g["\\\\160rocess"]; console.log(typeof p, "$X")\nEOF`,
+    `node -e 'require("fs").writeFileSync("\\/etc/x", "y")'`,
+    `node -e 'require("fs").writeFileSync("\\57etc/x", "y")'`,
+    `node -e 'console.log(globalThis/*/ x */[k])'`,
+    `node -e 'console.log(globalThis // x\n[k])'`,
+    `node -e 'console.log(require("fs").readFileSync("/run\\/secrets/db"))'`,
+    `node -e 'console.log(require("fs").readFileSync("/run\\x2fsecrets/db"))'`,
+    `node -e 'console.log(require("fs").readFileSync("\\56env"))'`,
+    `python3 -c 'print(open("/run\\57secrets/db").read())'`,
+    `python3 -c 'print(open("/run/\\U00000073ecrets/db").read())'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("\\145nviron")(os))'`,
+  ])("routes the related form %j to the owner", (c) => {
+    expect(commandRisks(c).map((r) => r.why), c).not.toEqual([]);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  it("sends a template-literal script to the owner, not the CEO, when a joined or escaped name hides a run or a delete", () => {
+    // With the name whole, or no name at all, the outcome is the one main gives.
+    expect(commandRisks("node -e 'console.log(`ok`, \"a\"+\"b\", \"\\d\")'").every(isUncheckedInlineRisk)).toBe(true);
+    for (const c of [
+      "node -e 'console.log(`ok`); x(\"ev\"+\"al\")'",
+      "node -e 'console.log(`ok`); x(\"\\162mSync\")'",
+      "node -e 'console.log(`ok`); x(\"rm\\Sync\")'",
+    ]) {
+      expect(commandRisks(c).some((r) => !isUncheckedInlineRisk(r)), c).toBe(true);
+      expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    }
+  });
+
+  it.each([
+    `node -e 'console.log("a"+"b")'`,
+    `node -e 'console.log("Total: " + "x" + 1 + "\\n")'`,
+    `node -e 'const rows=[1], i=0; console.log(rows[i])'`,
+    `node -e 'const obj={a:1}, key="a"; console.log(obj[key])'`,
+    `node -e 'console.log(globalThis["foo"], this[0], globalThis.structuredClone(1))'`,
+    `node -e 'const opts={}; console.log(opts.globalThisName, notglobal[k], global_[k])'`,
+    `node -e 'console.log("one\\ntwo\\tthree", "\\d", "\\0", "\\033[1mbold\\033[0m")'`,
+    `node -e 'console.log(/^\\d+\\.\\w+\\s*\\/x$/.test("1.a /x"))'`,
+    `node -e 'console.log("a+b", "+", 1 + 2, "x" + y + "z")'`,
+    `node -e 'console.log("pro", "cess")'`,
+    `python3 -c 'print("a" "b", "a"+"b")'`,
+    `python3 -c 'print("one\\ntwo", "\\d", r"\\w+")'`,
+    `python3 -c 'rows=[1]; i=0; d={"a":1}; print(rows[i], d.get("a"), d[k])'`,
+    `python3 -c 'print("""a long\ntext""" "b", "")'`,
+    `python3 -c 'print("envi", "ron")'`,
+  ])("gives no card for the harmless %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // CPU time, not wall clock: a linear reading takes well under 200 ms here, so a GitHub machine 5 times slower still
+  // passes, and one that reads the rest of the line again from each quote or backslash takes many seconds.
+  it("keeps the joined and escaped readings linear on 100,000-character inputs", () => {
+    const LIMIT_MS = 1000;
+    const cases: Array<[string, string]> = [
+      ["joined pieces", `node -e 'x="a"${'+"a"'.repeat(25_000)}'`],
+      ["unclosed block comments", `node -e '${'"/*'.repeat(33_000)}'`],
+      ["block comments with one end and a long gap", `node -e '${'"/*'.repeat(16_000)}*/${" ".repeat(50_000)}'`],
+      ["line comments with a long gap", `node -e '${'"//'.repeat(16_000)}\n${" ".repeat(50_000)}'`],
+      ["python comments", `python3 -c '${'"#'.repeat(50_000)}'`],
+      ["side-by-side literals", `python3 -c 'x=${'"a" '.repeat(25_000)}'`],
+      ["brackets after a quote", `node -e '"${")".repeat(100_000)}'`],
+      ["backslashes", `node -e '"${"\\".repeat(100_000)}'`],
+      ["needless escapes", `node -e '"${"\\c".repeat(50_000)}"'`],
+      ["long code point", `node -e '"${"\\u{0000000".repeat(11_000)}"'`],
+      ["global names with a long gap", `node -e '${"this ".repeat(10_000)}${" ".repeat(50_000)}x'`],
+      ["global names with comments", `node -e '${"this/*".repeat(16_000)}'`],
+    ];
+    for (const [label, cmd] of cases) {
+      const start = process.cpuUsage();
+      commandRisks(cmd);
+      const used = process.cpuUsage(start);
+      const cpuMs = (used.user + used.system) / 1000;
+      expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(LIMIT_MS);
+    }
+  });
+});
+
 describe("tsx and ts-node flag spellings and package-runner forms (BOS-4568)", () => {
   // Round 3 B1: tsx's flag reader (type-flag) takes a value after `:` or `.` and the aliases written long (`--e`), and
   // runs the code (Freddy, tsx 4.23.15). Each row is allow with no risk on 1c9c5dd7d.
