@@ -47,16 +47,16 @@ describe("retargeting a queued merge job (BOS-1344)", () => {
     expect(await s.q.retarget(j.id, { commit: "c-new", tree: "t-new" })).toBeNull();
   });
 
-  it("updates mergeBase on retarget and clears any stale base when omitted or null (BOS-4943)", async () => {
+  it("updates mergeBase and mergeBaseTree on retarget and clears stale values when omitted or null (BOS-4943)", async () => {
     const s = await setup();
     const j = await s.job();
     const base1 = "1".repeat(40);
     const base2 = "2".repeat(40);
-    const r1 = await s.q.retarget(j.id, { commit: "c-1", tree: "t-1", mergeBase: base1 });
-    expect(r1).toMatchObject({ id: j.id, commit: "c-1", tree: "t-1", mergeBase: base1 });
-    const r2 = await s.q.retarget(j.id, { commit: "c-2", tree: "t-2", mergeBase: base2 });
-    expect(r2).toMatchObject({ id: j.id, commit: "c-2", tree: "t-2", mergeBase: base2 });
+    const r1 = await s.q.retarget(j.id, { commit: "c-1", tree: "t-1", mergeBase: base1, mergeBaseTree: "tree-1" });
+    expect(r1).toMatchObject({ id: j.id, commit: "c-1", tree: "t-1", mergeBase: base1, mergeBaseTree: "tree-1" });
+    const r2 = await s.q.retarget(j.id, { commit: "c-2", tree: "t-2", mergeBase: base2, mergeBaseTree: null });
+    expect(r2).toMatchObject({ id: j.id, commit: "c-2", tree: "t-2", mergeBase: base2, mergeBaseTree: null });
     const r3 = await s.q.retarget(j.id, { commit: "c-3", tree: "t-3" });
-    expect(r3).toMatchObject({ id: j.id, commit: "c-3", tree: "t-3", mergeBase: null });
+    expect(r3).toMatchObject({ id: j.id, commit: "c-3", tree: "t-3", mergeBase: null, mergeBaseTree: null });
   });
 });

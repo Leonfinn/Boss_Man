@@ -1,5 +1,5 @@
 {
-  "id": "39a56913-5bed-4f79-983b-3e97cb608735",
+  "id": "91605603-5ecd-4f25-bddd-740610787aa9",
   "prevId": "25689e62-dc85-4948-87aa-4c2d42046d14",
   "version": "7",
   "dialect": "postgresql",
@@ -1804,6 +1804,12 @@
         },
         "merge_base": {
           "name": "merge_base",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "merge_base_tree": {
+          "name": "merge_base_tree",
           "type": "text",
           "primaryKey": false,
           "notNull": false

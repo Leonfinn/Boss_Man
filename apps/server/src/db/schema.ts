@@ -1689,6 +1689,8 @@ export const checkJobs = pgTable(
     tree: text("tree").notNull(),
     /** BOS-4943: the merge-queue base commit (prep.targetSha, HEAD^1 of the prepared merge commit) for merge jobs built by prepare(); null for pre-review jobs, lifted pre-review jobs, and older rows. */
     mergeBase: text("merge_base"),
+    /** BOS-4943: the git tree of mergeBase when stacked on a merge-queue member (train.treeOf(base)); null on main (where main's commit SHA is already stable) or for un-narrowed jobs, so restart rebuilds of identical code still reuse the job. */
+    mergeBaseTree: text("merge_base_tree"),
     state: text("state").notNull().default("queued"),
     /** 0 urgent, 1 normal (see check-gate.ts checkPriority); lower goes first within a kind. */
     priority: integer("priority").notNull().default(1),

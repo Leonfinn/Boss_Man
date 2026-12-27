@@ -109,6 +109,8 @@ export type EnqueueInput = {
   tree: string;
   /** BOS-4943: the merge-queue base commit (`prep.targetSha`) for merge jobs built by `prepare()`; ignored for pre-review jobs and never set when lifting a queued pre-review job. */
   mergeBase?: string | null;
+  /** BOS-4943: the git tree of `mergeBase` when stacked on a merge-queue member (`train.treeOf(base)`), so a server restart that rebuilds identical code with a new commit timestamp still reuses the queued, running or passed job; ignored when `mergeBase` is null or for pre-review jobs. */
+  mergeBaseTree?: string | null;
   command?: string | null;
   priority?: number;
   fixesMain?: boolean;
@@ -295,11 +297,17 @@ export function checkQueue(db: Db) {
     // (A queued job lifted to merge below is dispatched as merge, so it does get the list.)
     const listScanned = (j: CheckJob) => input.kind !== "merge" || j.kind === "merge";
     // BOS-4943: a merge job with a non-null mergeBase narrowed its web browser tests to that base, so it can only answer
-    // a request with the exact same mergeBase. An un-narrowed job (mergeBase === null) compared against origin/main and
-    // still covers the whole tree. Pre-review requests want an un-narrowed check (wantMergeBase === null), so a narrowed
-    // merge job never answers them either.
+    // a merge request with the same base (either the same base commit SHA, e.g. main's tip, or the same base tree content
+    // when a server restart re-prepared identical code ahead in the merge queue with a new commit timestamp). An un-narrowed
+    // job (mergeBase === null) compared against origin/main and still covers the whole tree. Pre-review requests want an
+    // un-narrowed check (wantMergeBase === null), so a narrowed merge job never answers them either.
     const wantMergeBase = input.kind === "merge" ? (input.mergeBase ?? null) : null;
-    const sameBase = (j: CheckJob) => j.mergeBase === null || j.mergeBase === wantMergeBase;
+    const wantMergeBaseTree = wantMergeBase ? (input.mergeBaseTree ?? null) : null;
+    const sameBase = (j: CheckJob) =>
+      j.mergeBase === null ||
+      (wantMergeBase !== null &&
+        (j.mergeBase === wantMergeBase ||
+          (j.mergeBaseTree !== null && wantMergeBaseTree !== null && j.mergeBaseTree === wantMergeBaseTree)));
     const passed = sameTree.find((j) => j.state === "passed" && wide(j) && listScanned(j) && sameBase(j));
     if (passed) return { job: passed, reused: "passed" };
     // The same ticket already has a live job on this tree that can answer: it is the answer (BOS-1412). Asking again
@@ -354,6 +362,7 @@ export function checkQueue(db: Db) {
         commit: input.commit,
         tree: input.tree,
         mergeBase: wantMergeBase,
+        mergeBaseTree: wantMergeBaseTree,
         command: input.command ?? null,
         priority: input.priority ?? 1,
         fixesMain: input.fixesMain ?? false,
@@ -371,10 +380,12 @@ export function checkQueue(db: Db) {
    * guarded on state = 'queued': a job a runner has claimed is never changed under it (null then). The place in line (queuedAt)
    * stays. Nothing here pushes; "finish" still needs the tree to equal the checked one.
    */
-  async function retarget(jobId: string, to: { commit: string; tree: string; mergeBase?: string | null }): Promise<CheckJob | null> {
+  async function retarget(jobId: string, to: { commit: string; tree: string; mergeBase?: string | null; mergeBaseTree?: string | null }): Promise<CheckJob | null> {
+    const mergeBase = to.mergeBase ?? null;
+    const mergeBaseTree = mergeBase ? (to.mergeBaseTree ?? null) : null;
     const [row] = await db
       .update(checkJobs)
-      .set({ commit: to.commit, tree: to.tree, mergeBase: to.mergeBase ?? null })
+      .set({ commit: to.commit, tree: to.tree, mergeBase, mergeBaseTree })
       .where(and(eq(checkJobs.id, jobId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "merge")))
       .returning();
     return row ?? null;
