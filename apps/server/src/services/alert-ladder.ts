@@ -14,7 +14,7 @@
 // reason, it parks on the CEO's rung with its clock stopped and is offered again when the reason
 // is gone. Only a kind allowed to reach the owner goes past the CEO.
 import { and, asc, eq, gt, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { actsNext, readWatchdogSettings, sinceHours, splitOwnerSteps, untrusted } from "@boss-man/shared";
+import { actsNext, cleanRecommendedWhy, readWatchdogSettings, sinceHours, splitOwnerSteps, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runs, watchdogActions } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -101,6 +101,8 @@ export type AlertInput = {
   /** Defaults to a plain "Got it" question; the review loop and the stall sweep bring their own context. */
   options?: string[];
   recommended?: string;
+  /** BOS-3855: one-line reason for the recommended answer, shown as "Why: …" under it. */
+  recommendedWhy?: string;
   context?: Record<string, unknown>;
   dedupeKey?: string;
   /** BOS-4788: how soon after its answer the same key may raise again (default a day, or the kind's own). "once": never. */
@@ -570,6 +572,7 @@ export function alertLadder(
           question: input.question,
           options: input.options ?? [GOT_IT],
           recommendedOption: input.recommended ?? GOT_IT,
+          recommendedWhy: cleanRecommendedWhy(input.recommendedWhy),
           raisedByAgentId: input.raisedByAgentId ?? null,
           // Not on any rung's queue until place() puts it there; the owner is not notified before.
           tier: "ceo",

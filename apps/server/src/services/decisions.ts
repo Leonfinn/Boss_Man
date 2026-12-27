@@ -435,6 +435,8 @@ export const signoffWords = (noRepo: boolean) => (noRepo ? { approve: APPROVE_WO
 export const MOVE_AFTER_MERGE = "Move these checks to after the merge";
 /** An owner to-do (BOS-122): the approved deploy still needs the owner's own hand. */
 export const TODO_DONE = "Done, it's applied";
+/** BOS-3853 (D4): a card that only reports or asks for steps has no advice to tag: it saves no recommended answer. */
+export const NO_RECOMMENDATION = "";
 export const TODO_FAILED = "A step failed";
 /** The approval for a change that has to be applied by hand: approving it leaves a to-do rather than deploying. */
 export const APPROVE_HAND_APPLY = "Approve";
@@ -660,6 +662,7 @@ export async function raiseMergeStuck(db: Db, t: { id: string; title: string; co
       question: `"${t.title}" was approved, but its merge didn't finish (${why}). This isn't a problem with the agent's work.${fix}`,
       options: [CHECK_AGAIN, CHECK_SEND_BACK],
       recommendedOption: CHECK_AGAIN,
+      recommendedWhy: "the safe choice. This changes nothing and work carries on.",
       // The CEO first, like a stuck check (BOS-1015): it can run the check again or send the work back; skipping the check stays the owner's.
       tier: "ceo",
       dedupeKey: `merge-stuck:${t.id}`,
@@ -727,6 +730,7 @@ export async function raiseOwnerHandBack(
       question: `The owner answered a card ${input.why} and nobody was watching it:\n"${input.question.slice(0, 300)}"\n${said}\nMake a follow-up ticket for what they said, or reply to them on the ticket saying why none is needed, then answer this card. If neither happens within ${HAND_BACK_MINUTES / 60} hours it reaches the owner as an alert.`,
       options: [HAND_BACK_TICKETED, HAND_BACK_NO_TICKET],
       recommendedOption: HAND_BACK_TICKETED,
+      recommendedWhy: `the owner's note on "${input.question.replace(/\s+/g, " ").trim().slice(0, 70)}" has no agent watching it; a follow-up ticket keeps it tracked`,
       tier: "ceo",
       dedupeKey: handBackKey(input.decisionId),
       context: { type: "question", ticketId: input.ticketId ?? undefined, triedFirst: "The owner's note went to nobody: the card has no agent behind it.", ladder: { rung: "ceo", since: at, minutes: HAND_BACK_MINUTES, ticketId: input.ticketId, about: [] as string[], hops: [{ to: "ceo", at, why: "the owner's note on a card nobody watches is the CEO's to act on" }] } } as DecisionContext,
@@ -770,7 +774,8 @@ export async function raiseOwnerTodo(
       kind: "question",
       question: t.question,
       options,
-      recommendedOption: t.quietFirst ? QUIET_FIRST : TODO_DONE,
+      recommendedOption: t.quietFirst ? QUIET_FIRST : NO_RECOMMENDATION,
+      ...(t.quietFirst ? { recommendedWhy: "the machine may be busy; Boss Man waits for the reading that shows it is quiet enough before you run the update" } : {}),
       tier: "owner",
       raisedByAgentId: t.raisedByAgentId ?? null,
       dedupeKey: t.key,
@@ -1004,7 +1009,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
       kind: "question",
       question: `${heading}\n\n${whyLines}${check.where.length ? `\nWhere: ${check.where.join("; ")}` : ""}\n\n${others.length ? "Steps for them all:" : "Steps:"}\n\n${check.steps.map((x, i) => `${i + 1}. ${x}`).join("\n")}${unknownHost}${overridden}`,
       options: [TODO_DONE, TODO_PARTLY],
-      recommendedOption: TODO_DONE,
+      recommendedOption: NO_RECOMMENDATION,
       tier: "owner",
       dedupeKey: ownerSetupKey(first.ticketId),
       context: { type: "owner_setup", ticketId: first.ticketId, tickets: filledTickets, steps: check.steps, commit: t.commit, ...(check.readbacks.length ? { readbacks: check.readbacks } : {}) } satisfies DecisionContext,
@@ -1823,7 +1828,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           kind: "question",
           question: `${where}. The new lesson is "${text}", from ticket ${ctx.ticketId}. Adding it drops one: which? Judge overlap and value, or answer "${LESSON_DONT_ADD}". Give a one-line reason as the note.`,
           options: [...unique.map((l, i) => replaceOption(i, l)), LESSON_DONT_ADD],
-          recommendedOption: replaceOption(0, unique[0]!),
+          recommendedOption: LESSON_DONT_ADD,
+          recommendedWhy: `the list is full (${LESSONS_CAP}), so adding one drops another; not adding it drops nothing`,
           tier: "ceo",
           dedupeKey: ctx.company ? `company-lesson-replace:${d.companyId}:${text}` : `lesson-replace:${ctx.projectId}:${text}`,
           context: { type: "lesson_replace", projectId: ctx.projectId, projectName: ctx.projectName, lesson: text, ...(ctx.company ? { company: true } : {}) } satisfies DecisionContext,
@@ -1853,6 +1859,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           question: `${where} (${LESSONS_CAP}). The new lesson is "${ctx.lesson}". The owner was asked which line it replaces and answered in their own words: ${answer}\n\nPick the line their words point to, or "${LESSON_DONT_ADD}" if they ask for something else (then ask the owner).`,
           options: [...unique.map((l, i) => replaceOption(i, l)), LESSON_DONT_ADD],
           recommendedOption: LESSON_DONT_ADD,
+          recommendedWhy: "the list is full and the owner's answer doesn't pick a line; not adding it drops nothing",
           tier: "ceo",
           dedupeKey: `lesson-replace-ceo:${d.id}`,
           context: { type: "lesson_replace", projectId: ctx.projectId, projectName: ctx.projectName, lesson: ctx.lesson, ...(ctx.company ? { company: true } : {}) } satisfies DecisionContext,
@@ -2152,15 +2159,17 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         ladder = { rung: "ceo", since, minutes: CEO_HANDOVER_MINUTES, ticketId: t?.id ?? null, about: run?.agentId ? [run.agentId] : [], hops: [{ to: "ceo", at: since, why: "the plan is the CEO's to approve" }] };
       } else tier = "owner";
     }
+    const planMissingWalkthrough = !!t && usabilityGated(t) && !realUseWalkthrough(plan);
     const [row] = await db
       .insert(decisions)
       .values({
         companyId: runner.companyId,
         kind: "approval",
         // BOS-1571 & BOS-4428: a gated ticket's plan without a real-use walk-through, or an outcome that only reports a problem, says so on the card itself.
-        question: t ? `Approve ${agent?.name ?? "An agent"}'s plan for "${t.title}"?${amendsText(t.planApprovedAt)}${usabilityGated(t) && !realUseWalkthrough(plan) ? `\n\n${PLAN_REAL_USE_MISSING}` : ""}${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}` : `${agent?.name ?? "An agent"} has a plan and wants to start building. Approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}`,
+        question: t ? `Approve ${agent?.name ?? "An agent"}'s plan for "${t.title}"?${amendsText(t.planApprovedAt)}${planMissingWalkthrough ? `\n\n${PLAN_REAL_USE_MISSING}` : ""}${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}` : `${agent?.name ?? "An agent"} has a plan and wants to start building. Approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}`,
         options: [APPROVE_PLAN, KEEP_PLANNING],
-        recommendedOption: APPROVE_PLAN,
+        recommendedOption: planMissingWalkthrough ? KEEP_PLANNING : APPROVE_PLAN,
+        recommendedWhy: planMissingWalkthrough ? "the plan doesn't say how this works in real use (day 1, after updates, a week on)" : "Boss Man's plan checks found nothing missing. It has not judged the plan itself.",
         raisedByAgentId: run?.agentId ?? null,
         tier,
         forAgentId,
@@ -2614,6 +2623,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const context: DecisionContext = { type: "permission", runnerId: runner.id, runId: event.runId, requestId: event.requestId, ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}), toolTitle: event.title, toolInput: inputFingerprint(event.rawInput), explain, ...(judge ? { judge } : {}), ...(always.length ? { always, ...(run?.agentId ? { alwaysAgent: { id: run.agentId, name: agent?.name ?? "This agent" } } : {}) } : {}) };
       // workingCopy stays when it falls to the owner (CEO paused), so the card and the audit still say so.
       const stored = { ...context, rule, ...(workingCopy ? { workingCopy } : {}), ...(ladder ? { ...(rule === TEMP_CLEANUP_RULE ? { tempCleanup: true } : {}), ladder } : {}) };
+      const permissionVerdict = judge?.mode === "advise" ? (judge.second?.state === "pending" ? "deny" : judge.verdict) : recommendedVerdict(info);
+      const permissionWhy =
+        judge?.mode === "advise"
+          ? judge.second?.state === "pending"
+            ? "the rules judge allows it, but the second opinion is still pending, so Deny is the safe choice and leaves it unchanged"
+            : `${judge.verdict === "allow" ? "the rules judge allows it" : "the rules judge denies it"}: ${judge.reason}`
+          : `${permissionVerdict === "allow" ? "Boss Man's rule allows it" : "Boss Man's rule denies it"}: ${explain.summary}`;
       const [row] = await db
         .insert(decisions)
         .values({
@@ -2627,7 +2643,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           // The same allow-list as everywhere else: build output is Allow, source or anything else is
           // Deny, so the CEO is never handed a pre-selected Allow for rm -rf src (adversarial review).
           // While the second opinion is pending the card suggests Deny: it is advised Allow only once both judges allow (or the model fails, and the rules judge decides alone).
-          recommendedOption: (judge?.mode === "advise" ? (judge.second?.state === "pending" ? "deny" : judge.verdict) : recommendedVerdict(info)) === "allow" ? ALLOW : DENY,
+          recommendedOption: permissionVerdict === "allow" ? ALLOW : DENY,
+          recommendedWhy: permissionWhy,
           raisedByAgentId: run?.agentId ?? null,
           tier,
           dedupeKey: `permission:${event.requestId}`,
@@ -3059,9 +3076,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       ].join("\n\n");
       // A card that ended (kept, removed, withdrawn) must not block asking about the same skills again.
       await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, dedupeKey), ne(decisions.status, "open")));
+      const reason = input.why.replace(/\s+/g, " ").trim();
       const [row] = await db
         .insert(decisions)
-        .values({ companyId: input.companyId, kind: "approval", tier: "owner", question, options: [SKILL_REMOVE, SKILL_KEEP], recommendedOption: SKILL_REMOVE, raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill_removal", skills: input.skills, why: input.why, byAgentId: input.agentId, ...(input.ticketId ? { ticketId: input.ticketId } : {}) } })
+        .values({ companyId: input.companyId, kind: "approval", tier: "owner", question, options: [SKILL_REMOVE, SKILL_KEEP], recommendedOption: reason ? SKILL_REMOVE : NO_RECOMMENDATION, ...(reason ? { recommendedWhy: `the CEO asked for this: ${reason}` } : {}), raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill_removal", skills: input.skills, why: input.why, byAgentId: input.agentId, ...(input.ticketId ? { ticketId: input.ticketId } : {}) } })
         .onConflictDoNothing()
         .returning({ id: decisions.id });
       if (row) return { id: row.id, existing: false };
@@ -3074,12 +3092,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
      * without installing (answered after a crash, withdrawn or expired) keeps its dedupe key
      * only while it is open, so the same proposal can be put in front of the owner again.
      */
-    async raiseSkill(input: { companyId: string; proposalId: string; agentId: string | null; question: string; options: string[]; recommended: string }, dbc: Db = db) {
+    async raiseSkill(input: { companyId: string; proposalId: string; agentId: string | null; question: string; options: string[]; recommended: string; recommendedWhy?: string }, dbc: Db = db) {
       const dedupeKey = `skill:${input.proposalId}`;
       await dbc.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, dedupeKey), ne(decisions.status, "open")));
       const [row] = await dbc
         .insert(decisions)
-        .values({ companyId: input.companyId, kind: "skill", tier: "owner", question: input.question, options: input.options, recommendedOption: input.recommended, raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill", proposalId: input.proposalId } })
+        .values({ companyId: input.companyId, kind: "skill", tier: "owner", question: input.question, options: input.options, recommendedOption: input.recommended, recommendedWhy: cleanRecommendedWhy(input.recommendedWhy), raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill", proposalId: input.proposalId } })
         .onConflictDoNothing()
         .returning();
       if (row) return row;

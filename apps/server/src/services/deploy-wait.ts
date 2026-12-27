@@ -223,13 +223,16 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     const leak = q.serverIsShortage;
     const choice = leak
       ? hand
-        ? `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; applying the update replaces it. Keep waiting, or stop waiting and apply the update by hand (recommended)?`
-        : `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; the update replaces it (the old copy stops when the trial ends). Keep waiting, update now (recommended), or cancel the update?`
+        ? `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; applying the update replaces it. Keep waiting, or stop waiting and apply the update by hand?`
+        : `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; the update replaces it (the old copy stops when the trial ends). Keep waiting, update now, or cancel the update?`
       : hand
         ? `Keep waiting, or stop waiting (this lifts the hold; you can still apply the update by hand, at the risk of running short of memory as on 3 Nov)?`
         : `Keep waiting, update now anyway (it may run short of memory and be switched back, as on 3 Nov), or cancel the update?`;
     // For a hand-applied update, "stop waiting" is the cancel option: it lifts the hold so the owner can apply it.
     const recommended = leak ? (hand ? CANCEL_UPDATE : UPDATE_NOW_ANYWAY) : options[0]!;
+    const why = leak
+      ? `the running server uses ${gb(leak.liveMb)}, where a fresh one needs about ${gb(leak.freshMb)}, so waiting won't free the memory`
+      : `the update has waited ${w.minutes} minutes and the machine isn't quiet yet (${busy}); waiting keeps it safe`;
     await db
       .insert(decisions)
       .values({
@@ -240,6 +243,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         question: `${where}${mem} ${choice} Until you answer, new merge checks wait and at most ${quietRuns} runs go at once.`,
         options,
         recommendedOption: recommended,
+        recommendedWhy: why,
         dedupeKey: `deploy-wait:${w.approvedAt}:${w.deadline}`,
         context: { type: "deploy_wait", approvedAt: w.approvedAt },
       })

@@ -1709,7 +1709,8 @@ export function schedulerService(
         kind: "budget",
         question: `${named} used ${usd(status.usedMicros)} of a ${usd(status.limitMicros)} budget ${window}. Work carries on, because this limit only asks. Raise it by half, make it a hard stop, or leave it as it is?`,
         options: [RAISE_BUDGET, HARD_STOP, LEAVE_BUDGET],
-        recommendedOption: RAISE_BUDGET,
+        recommendedOption: LEAVE_BUDGET,
+        recommendedWhy: "the safe choice. Work carries on either way, and this spends no more.",
         dedupeKey: `budget-ask:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}:${policy.limitMicros}`,
         context: { type: "budget_limit", policyId: policy.id },
       })
@@ -3238,6 +3239,7 @@ export function schedulerService(
                 question: `${wt.projectName} reached its monthly cap of $${(wt.monthlyCap / 1e6).toFixed(2)} ($${(spent / 1e6).toFixed(2)} spent this month). Raise the cap by half, or keep it paused until next month?`,
                 options: ["Raise the cap by half", "Keep it paused"],
                 recommendedOption: "Keep it paused",
+                recommendedWhy: `the safe choice. ${wt.projectName} stays paused until next month and spends no more`,
                 dedupeKey: `project-cap:${wt.projectId}:${month.toISOString().slice(0, 7)}:${wt.monthlyCap}`,
                 context: { type: "project_cap", projectId: wt.projectId },
               })
@@ -3267,6 +3269,7 @@ export function schedulerService(
                 question: `"${wt!.title}" has used $${(total / 1e6).toFixed(2)} of its $${(ticketCap / 1e6).toFixed(2)} cap across all its runs. Raise the cap by half, or stop work on it?`,
                 options: ["Raise the cap by half", "Stop work on it"],
                 recommendedOption: "Stop work on it",
+                recommendedWhy: `the safe choice. "${wt!.title}" stops here and spends no more; other work carries on`,
                 dedupeKey: `ticket-cap:${w.ticketId}:${ticketCap}`,
                 context: { type: "ticket_cap", ticketId: w.ticketId },
               })

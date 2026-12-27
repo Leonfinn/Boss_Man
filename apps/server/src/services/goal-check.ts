@@ -59,6 +59,7 @@ export async function raiseDueGoalChecks(db: Db, at: Date) {
           question: `Did "${f.title}" move the goal? It was released ${Math.max(0, Math.round((at.getTime() - (f.releasedAt ?? f.goalCheckDueAt!).getTime()) / DAY))} days ago.\n${lines.join("\n")}\nKeep it as it is, change it, or drop it?`,
           options: GOAL_OPTIONS,
           recommendedOption: GOAL_KEEP,
+          recommendedWhy: `the safe choice. "${f.title}" and its goal stay as they are`,
           tier: "owner",
           dedupeKey: `goal-check:${f.id}`,
           context: { type: "goal_check", featureId: f.id },

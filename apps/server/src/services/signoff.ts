@@ -16,6 +16,18 @@ import { overlapHold } from "./overlap-hold.js";
 import { TRIAL_STEP_BUDGET_MS, trialWithin, type TrialRunners } from "./trial-clash.js";
 import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
+import { signoffFacts, type SignoffFacts } from "./signoff-facts.js";
+
+/** BOS-3855: the sign-off Why line, built from the ticket's own reviews and last quick check. */
+export function signoffWhy(f: Pick<SignoffFacts, "reviews" | "quickCheck">): string {
+  const passed = f.reviews.filter((r) => r.verdict === "passed" || r.verdict === "overruled");
+  const kinds = [...new Set(passed.map((r) => r.kind))];
+  const reviews = passed.length
+    ? `${passed.length} review${passed.length === 1 ? "" : "s"} passed${kinds.length ? ` (${kinds.join(", ")})` : ""}`
+    : "the reviews passed";
+  const check = f.quickCheck ? `the quick check ${f.quickCheck.result}` : "no quick check is recorded";
+  return `${reviews} and ${check}`;
+}
 
 type Ticket = typeof tickets.$inferSelect;
 export type SignedOff = { head: string; risk: string | null; at: string };
@@ -189,6 +201,7 @@ export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string;
   const question = o.question ?? (words && words.noRepo
     ? `${words.question(t.title)} ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`
     : `Merge "${t.title}"? ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`);
+  const why = signoffWhy(await signoffFacts(db, t.id, o.files ?? null));
   const id = await db.transaction(async (txn) => {
     const tx = txn as unknown as Db;
     await supersedeSignoffs(tx, t.id, { by: "system", note: "Replaced by a newer sign-off card after a new review round.", at: new Date().toISOString() }, deferred);
@@ -200,6 +213,7 @@ export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string;
         question,
         options,
         recommendedOption: options[0]!,
+        recommendedWhy: why,
         raisedByAgentId: o.reviewerAgentId,
         tier: "owner",
         dedupeKey: `risk-review:${t.id}:${Date.now()}`,

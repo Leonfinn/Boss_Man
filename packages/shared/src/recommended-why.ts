@@ -35,11 +35,15 @@ export function taggedRecommendation(d: CardShape): string | null {
   return options.includes(d.recommendedOption) ? d.recommendedOption : null;
 }
 
-/** The words under the recommended button: "Why: …", or null when the card saved no reason or tags no button. */
-export function recommendedWhyLine(d: CardShape & { recommendedWhy?: string | null }): string | null {
+type WhyShape = CardShape & { recommendedWhy?: string | null; context?: { whyView?: unknown } | Record<string, unknown> | null };
+
+/** The words under the recommended button: "Why: …" (or "Why (Kit's view): …" for an agent's own card), or null when the card saved no reason or tags no button. */
+export function recommendedWhyLine(d: WhyShape): string | null {
   if (!taggedRecommendation(d)) return null;
   const why = cleanRecommendedWhy(d.recommendedWhy);
-  return why ? `Why: ${why}` : null;
+  if (!why) return null;
+  const view = d.context && typeof d.context === "object" && typeof (d.context as { whyView?: unknown }).whyView === "string" ? (d.context as { whyView: string }).whyView.trim() : "";
+  return view ? `Why (${view}'s view): ${why}` : `Why: ${why}`;
 }
 
 /** A card the server must say a word about: a recommended answer that is not one of its buttons (the card is still raised). */
