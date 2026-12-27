@@ -1781,6 +1781,21 @@ live_is blue
 [[ $(cat "$W/role.blue") == leader && -e $W/running.blue && ! -e $W/running.green ]] || fail "17c: world after going back"
 has "$T/hook.out" '"result": "rolled_back"'
 
+# 17d. A machine restart mid-switch-back (between take_charge and flip_proxy, BOS-4810): finishes going back, never re-promotes the rejected copy.
+reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"
+b2d="$(push apps/server/bg2d)"; bgreq "$b2d"; bg
+[[ $(status result) == deployed ]] || fail "setup swap 17d: $(cat "$D/outbox/status.json")"
+printf 'old=blue new=green deadline=%s commit=%s prev=%s rolling_back=1\n' "$(($(date +%s) + 600))" "$b2d" "$P" >"$D/state/soak"
+echo leader >"$W/role.blue"; echo standby >"$W/role.green"; : >"$DL"; : >"$T/hook.out"
+bg
+[[ $(status result) == rolled_back ]] || fail "17d interrupted switch-back: $(cat "$D/outbox/status.json")"
+live_is blue
+[[ $(cat "$W/role.blue") == leader && -e $W/running.blue && ! -e $W/running.green && ! -e $D/state/soak ]] || fail "17d: world after interrupted switch-back"
+[[ $(git -C "$T/src" rev-parse HEAD) == "$P" ]] || fail "17d: checkout not put back to the old commit"
+hasnt "$DL" "signal USR2 green"
+hasnt "$DL" "signal USR1 blue"
+has "$T/hook.out" '"result": "rolled_back"'
+
 # 18. Checks fail right after the flip, during the swap itself: same reversal, same alert.
 reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"
 b3="$(push apps/server/bg3)"; bgreq "$b3"

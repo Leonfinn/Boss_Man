@@ -506,6 +506,121 @@ describe("test 9: a restart in the middle of a move resumes or cleans up", () =>
     expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
   });
 
+  test("soaking, after a machine restart where the served copy already leads: carries on with zero signals", async () => {
+    const s = await setup();
+    withGreen(s, "leader", ["server-green-front", "server-live"]);
+    s.daemon.find("server-blue")!.networks["test_front"] = ["server-blue-front"];
+    s.daemon.find("server-blue")!.role = "standby";
+    s.daemon.time = 1_000_000;
+    put(s, { stage: "soaking", soakUntil: new Date(1_000_000 + 120_000).toISOString() });
+    await (await recover(s.deps));
+    expect(s.state.get().stage).toBe("done");
+    expect(s.daemon.signals).toEqual([]);
+    expect(inCharge(s)).toEqual(["server-green"]);
+  });
+
+  test("soaking, after a machine restart past the trial deadline with an unhealthy new copy: rolls back, never demotes the healthy old copy", async () => {
+    const { s, g } = await rebootedInTrial();
+    put(s, { stage: "soaking", soakUntil: new Date(s.daemon.time - 60_000).toISOString() });
+    g.healthy = false;
+    await (await recover(s.deps));
+    expect(s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(s.state.get().report?.text).toMatch(/previous version/);
+    expect(inCharge(s)).toEqual(["server-blue"]);
+    expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(s.daemon.find("server-green")!.running).toBe(false);
+    expect(s.daemon.signals).not.toContain("server-blue SIGUSR1");
+  });
+
+  test("soaking, after a machine restart past the trial deadline with the new copy not answering: rolls back to blue", async () => {
+    const { s } = await rebootedInTrial();
+    put(s, { stage: "soaking", soakUntil: new Date(s.daemon.time - 60_000).toISOString() });
+    const { probe } = s.deps;
+    s.deps.probe = async (host) => (host === "server-green-front" ? null : probe(host));
+    await (await recover(s.deps));
+    expect(s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(s.state.get().report?.text).toMatch(/previous version/);
+    expect(inCharge(s)).toEqual(["server-blue"]);
+    expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(s.daemon.find("server-green")!.running).toBe(false);
+    expect(s.daemon.signals).not.toContain("server-blue SIGUSR1");
+  });
+
+  test("soaking, after a machine restart past the trial deadline with the new copy stopped: starts it and finishes if healthy, rolls back if it stays down", async () => {
+    // Healthy once started
+    const ok = await rebootedInTrial();
+    put(ok.s, { stage: "soaking", soakUntil: new Date(ok.s.daemon.time - 60_000).toISOString() });
+    ok.g.running = false;
+    await (await recover(ok.s.deps));
+    expect(ok.s.state.get().stage).toBe("done");
+    expect(inCharge(ok.s)).toEqual(["server-green"]);
+    expect(ok.s.daemon.find("server-blue")!.running).toBe(false);
+
+    // Fails to answer even after start -> rolls back to blue
+    const bad = await rebootedInTrial();
+    put(bad.s, { stage: "soaking", soakUntil: new Date(bad.s.daemon.time - 60_000).toISOString() });
+    bad.g.running = false;
+    bad.g.healthy = false;
+    await (await recover(bad.s.deps));
+    expect(bad.s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(inCharge(bad.s)).toEqual(["server-blue"]);
+    expect(bad.s.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(bad.s.daemon.find("server-green")!.running).toBe(false);
+  });
+
+  test("soaking, after a machine restart past the deadline where the new copy boots slowly then turns unhealthy: full judgement window still catches it and rolls back", async () => {
+    const { s, g } = await rebootedInTrial();
+    put(s, { stage: "soaking", soakUntil: new Date(s.daemon.time - 60_000).toISOString() });
+    const answersFrom = s.daemon.time + 90_000;
+    const { probe } = s.deps;
+    s.deps.probe = async (host) => {
+      if (host === "server-green-front" && s.daemon.time < answersFrom) return null;
+      if (host === "server-live" && s.daemon.time >= answersFrom) return { ok: false, role: g.role, commit: g.commit };
+      return probe(host);
+    };
+    await (await recover(s.deps));
+    expect(s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(inCharge(s)).toEqual(["server-blue"]);
+    expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(s.daemon.find("server-green")!.running).toBe(false);
+  });
+
+  test("soaking, restarted during an automatic switch-back (between flip and finish, or before flip): finishes going back, never re-promotes the rejected copy", async () => {
+    // Restarted between flipAlias back to blue + stopping green and state.finish("rolled-back")
+    const afterFlip = await setup();
+    const g1 = withGreen(afterFlip, "standby", ["server-green-front"]);
+    g1.running = false;
+    const blue1 = afterFlip.daemon.find("server-blue")!;
+    blue1.networks["test_front"] = ["server-blue-front", "server-live"];
+    blue1.role = "leader";
+    afterFlip.daemon.time = 1_000_000;
+    put(afterFlip, { stage: "soaking", switchingBack: true, soakUntil: new Date(1_000_000 + 100_000).toISOString() });
+    await (await recover(afterFlip.deps));
+    expect(afterFlip.state.get()).toMatchObject({ stage: "rolled-back", switchingBack: false, report: { level: "problem" } });
+    expect(afterFlip.state.get().report?.text).toMatch(/previous version/);
+    expect(inCharge(afterFlip)).toEqual(["server-blue"]);
+    expect(afterFlip.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(g1.running).toBe(false);
+    expect(afterFlip.daemon.signals).not.toContain("server-blue SIGUSR1");
+    expect(afterFlip.daemon.signals).not.toContain("server-green SIGUSR2");
+
+    // Restarted right after switchBack persisted switchingBack: true, before flipAlias moved server-live back to blue
+    const beforeFlip = await setup();
+    const g2 = withGreen(beforeFlip, "standby", ["server-green-front", "server-live"]);
+    const blue2 = beforeFlip.daemon.find("server-blue")!;
+    blue2.networks["test_front"] = ["server-blue-front"];
+    blue2.role = "leader";
+    beforeFlip.daemon.time = 1_000_000;
+    put(beforeFlip, { stage: "soaking", switchingBack: true, soakUntil: new Date(1_000_000 + 600_000).toISOString() });
+    await (await recover(beforeFlip.deps));
+    expect(beforeFlip.state.get()).toMatchObject({ stage: "rolled-back", switchingBack: false, report: { level: "problem" } });
+    expect(inCharge(beforeFlip)).toEqual(["server-blue"]);
+    expect(beforeFlip.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(g2.running).toBe(false);
+    expect(beforeFlip.daemon.signals).not.toContain("server-blue SIGUSR1");
+    expect(beforeFlip.daemon.signals).not.toContain("server-green SIGUSR2");
+  });
+
   test("stopping-old: the old colour is stopped and the move is done", async () => {
     const s = await setup();
     withGreen(s, "leader", ["server-green-front", "server-live"]);
@@ -516,6 +631,21 @@ describe("test 9: a restart in the middle of a move resumes or cleans up", () =>
     expect(s.daemon.find("server-blue")).toMatchObject({ running: false });
     expect(s.state.get().report?.text).toContain("The 15-minute watch is over");
     expect(s.state.get().report?.text).not.toMatch(/ready to go back to/i);
+  });
+
+  test("stopping-old, when the new copy no longer answers: rolls back instead of stopping the old copy and leaving both down", async () => {
+    const s = await setup();
+    withGreen(s, "standby", ["server-green-front", "server-live"]);
+    s.daemon.find("server-blue")!.networks["test_front"] = ["server-blue-front"];
+    s.daemon.find("server-blue")!.role = "standby";
+    const { probe } = s.deps;
+    s.deps.probe = async (host) => (host === "server-green-front" ? null : probe(host));
+    put(s, { stage: "stopping-old" });
+    await recover(s.deps);
+    expect(s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(inCharge(s)).toEqual(["server-blue"]);
+    expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(s.daemon.find("server-green")!.running).toBe(false);
   });
 
   test("the stopped standby is never started by a restart, and the live colour is never removed", async () => {

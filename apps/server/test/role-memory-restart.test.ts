@@ -2,7 +2,7 @@
 // signalled as the deployer signals it, is killed and started again on the same disk (HOME), with no updater or host
 // deployer running. Needs TEST_DATABASE_URL (CI provides it).
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import path from "node:path";
@@ -45,6 +45,18 @@ describe("the saved instruction", () => {
     expect(() => lost.save("leader")).not.toThrow();
     expect(lines.join("\n")).toContain("could not save");
     expect(lost.startRole()).toBe("auto");
+  });
+
+  it("clears an earlier saved instruction when saving a new one fails", () => {
+    const dir = fresh();
+    const lines: string[] = [];
+    const green = createRoleMemory({ BOSSMAN_COLOUR: "green", BOSSMAN_ROLE: "standby" }, (m) => lines.push(m));
+    green.save("leader");
+    expect(green.startRole()).toBe("auto");
+    mkdirSync(path.join(dir, ".bossman-role.tmp"));
+    expect(() => green.save("standby")).not.toThrow();
+    expect(lines.join("\n")).toContain("could not save");
+    expect(green.startRole()).toBe("standby");
   });
 });
 

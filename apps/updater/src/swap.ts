@@ -147,10 +147,11 @@ export async function flipAlias(d: SwapDeps, to: Colour, from: Colour): Promise<
 }
 
 /**
- * Says who does what until it holds (BOS-4810): `other` stands down, then `served` takes charge, resent until it answers as
- * leader, since after a reboot Docker may still be starting either copy. Only a copy that answers is told: a server listens
- * for the two signals before it listens on its port, and one sent earlier is lost. It has the boot time to answer, then the
- * ordinary hand-over time to take charge, and every telling is followed by another look.
+ * Says who does what until it holds (BOS-4810): checks `served` first and returns at once when it already leads; otherwise waits
+ * until `served` answers healthy (at `commit`, when given), then stands `other` down if it is not already standby and tells
+ * `served` to take charge, resent until it answers as leader. Only a healthy answering copy is promoted, so a running leader is
+ * never stood down for a copy that is down or unhealthy. It has the boot time to answer, then the ordinary hand-over time to take
+ * charge, and every telling is followed by another look.
  */
 export async function ensureLeader(d: SwapDeps, served: Colour, other: Colour, commit: string | null = null): Promise<boolean> {
   const clock = clockOf(d);
@@ -158,15 +159,19 @@ export async function ensureLeader(d: SwapDeps, served: Colour, other: Colour, c
   let end = clock.now() + sw(d).readySeconds * 1000;
   let answered = false;
   for (;;) {
-    if (await probeOf(d)(frontAlias(other))) await d.docker.signal(colourRef(d.cfg, cols, other), "SIGUSR1").catch(() => undefined);
     const r = await probeOf(d)(frontAlias(served));
     if (r?.ok && r.role === "leader" && (commit === null || r.commit === commit)) return true;
-    if (r && !answered) {
+    const ready = !!r && r.ok && (commit === null || r.commit === commit);
+    if (ready && !answered) {
       answered = true;
       end = clock.now() + sw(d).handoverSeconds * 1000;
     }
     if (clock.now() >= end) return false;
-    if (r) await d.docker.signal(colourRef(d.cfg, cols, served), "SIGUSR2").catch(() => undefined);
+    if (ready) {
+      const o = await probeOf(d)(frontAlias(other));
+      if (o && o.role !== "standby") await d.docker.signal(colourRef(d.cfg, cols, other), "SIGUSR1").catch(() => undefined);
+      await d.docker.signal(colourRef(d.cfg, cols, served), "SIGUSR2").catch(() => undefined);
+    }
     await clock.sleep(sw(d).pollSeconds * 1000);
   }
 }
@@ -184,14 +189,17 @@ export async function removeNewColour(d: SwapDeps, colour: Colour): Promise<void
 export async function switchBack(d: SwapDeps, to: Colour, from: Colour): Promise<boolean> {
   const docker = d.docker;
   try {
+    // Persist before touching any container (BOS-4810): a restart mid-rollback must finish going back, never promote `from`.
+    if (!d.state.get().switchingBack) d.state.update({ switchingBack: true });
     const cols = await findColours(docker);
     const toName = colourRef(d.cfg, cols, to);
     const fromName = colourRef(d.cfg, cols, from);
     if (!cols[to]?.State.Running) await docker.start(toName);
     // A hung copy holds the lock without answering, and `ensureLeader` only tells one that answers.
-    await docker.signal(fromName, "SIGUSR1").catch(() => undefined);
+    if (cols[from]?.State.Running) await docker.signal(fromName, "SIGUSR1").catch(() => undefined);
     if (!(await ensureLeader(d, to, from))) return false;
-    await flipAlias(d, to, from);
+    const hasLive = (c: ContainerInfo | undefined) => (c?.NetworkSettings?.Networks?.[sw(d).frontNetwork]?.Aliases ?? []).includes(LIVE_ALIAS);
+    if (!hasLive(cols[to]) || hasLive(cols[from])) await flipAlias(d, to, from);
     await docker.stop(fromName, sw(d).stopGraceSeconds).catch(() => undefined);
     return true;
   } catch {

@@ -62,7 +62,7 @@
 #   WATCH_MAX_ATTEMPTS          max automatic recovery tries per outage before alerting only (default 2, 0-10)
 #   WATCH_MAX_DAILY             max automatic recovery tries in any rolling 24-hour window (default 3, 0-50)
 #   WATCH_DEPLOY_STUCK_SECONDS  seconds a deploy may stay "running" before one stuck-deploy alert (default BG_BUILD_SECONDS+1800 = 4200s)
-#   WATCH_CMD_TIMEOUT_SECONDS   optional timeout (seconds, 1-600) for recovery compose commands; empty = 60s for up/kill, BG_STOP_SECONDS+60 for restart
+#   WATCH_CMD_TIMEOUT_SECONDS   optional timeout (seconds, 1-600) for recovery compose commands; empty = 60s for up/exec, BG_STOP_SECONDS+60 for restart
 #   WATCH_NOTIFY_ON_RECOVERY    1 = also send a priority-3 phone/webhook notice when auto-recovery succeeds (default 0)
 #   WATCH_NTFY                  auto (default) = cache local bundled ntfy publish route; off = disable local ntfy caching
 #   WATCH_NTFY_PORT             port on the local bundled ntfy container IP (default 80)
@@ -2509,8 +2509,12 @@ do_deploy_bluegreen() {
   [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not switch to the new version."
   [[ -n $why ]] || stack_check "$COMMIT" "$BG_READY_SECONDS" swap standby || why="${VERIFY_WHY:-The checks through the proxy failed.}"
   if [[ -n $why ]]; then
-    if switch_back; then bg_fail rolled_back "$why Boss Man switched back to the old version automatically and is running normally on it.$(backup_words)"
-    else bg_fail failed "$why $(recovery_hint)$(backup_words)"; fi
+    # Keep state/soak marked rolling_back=1 across switch_back (BOS-4810): a reboot between take_charge and flip_proxy keeps
+    # the watch standing aside and lets soak_tick finish going back instead of promoting the rejected copy.
+    printf 'old=%s new=%s deadline=0 commit=%s prev=%s rolling_back=1\n' "$BG_LIVE" "$BG_IDLE" "$COMMIT" "$BG_PREV" >"$STATE/soak.tmp"
+    mv "$STATE/soak.tmp" "$STATE/soak"
+    if switch_back; then rm -f "$STATE/soak"; bg_fail rolled_back "$why Boss Man switched back to the old version automatically and is running normally on it.$(backup_words)"
+    else rm -f "$STATE/soak"; bg_fail failed "$why $(recovery_hint)$(backup_words)"; fi
     return 1
   fi
   mem_sample after-handover
@@ -2546,12 +2550,25 @@ soak_end() { # old commit prev soakfile: time is up and the live colour is fine
 # Runs every tick, before any request: while an old colour soaks, re-check the live one and switch back if it fails;
 # stop the old colour once the time is up.
 soak_tick() {
-  local f="$STATE/soak" old="" new="" deadline="" commit="" prev=""
+  local f="$STATE/soak" old="" new="" deadline="" commit="" prev="" rolling_back=""
   [[ -f $f && ! -L $f ]] || return 0
   # The file is ours, but it is parsed strictly anyway: only this exact shape is accepted.
-  eval "$(sed -n 's/^old=\(blue\|green\) new=\(blue\|green\) deadline=\([0-9]\{1,12\}\) commit=\([0-9a-f]\{40\}\) prev=\([0-9a-f]\{40\}\)$/old=\1 new=\2 deadline=\3 commit=\4 prev=\5/p' "$f" | head -1)"
+  eval "$(sed -En 's/^old=(blue|green) new=(blue|green) deadline=([0-9]{1,12}) commit=([0-9a-f]{40}) prev=([0-9a-f]{40})( rolling_back=1)?$/old=\1 new=\2 deadline=\3 commit=\4 prev=\5\6/p' "$f" | head -1)"
   [[ -n $commit && $old != "$new" ]] || { log "Ignoring a malformed $f."; ((DRY)) || rm -f "$f"; return 0; }
   if ((DRY)); then log "[dry-run] a soak is running: $new live, $old standby until $deadline"; return 0; fi
+  if [[ $rolling_back == 1 ]]; then
+    log "Resuming an interrupted switch-back from $new to $old."
+    BG_LIVE="$old" BG_IDLE="$new" BG_PREV="$prev"
+    REQ_ID="auto-rollback-$(date +%s)" TARGET=server STARTED="$(now)" FROM="$prev" COMMIT="$commit"
+    VERIFY_WHY="the earlier switch-back was interrupted before it finished"
+    if [[ $commit == "$prev" ]]; then
+      TARGET=restart
+      if switch_back; then rm -f "$f"; finish rolled_back "The fresh copy started by the restart was switched back: $VERIFY_WHY. Boss Man went back to the copy it ran before (same version, ${commit:0:8}) automatically and is running normally on it."
+      else rm -f "$f"; finish failed "The checks on the restarted copy failed: $VERIFY_WHY. $(recovery_hint)"; fi
+    fi
+    if switch_back; then rm -f "$f"; finish rolled_back "The update to ${commit:0:8} was switched back: $VERIFY_WHY. Boss Man went back to the previous version (${prev:0:8}) automatically and is running normally on it."
+    else rm -f "$f"; finish failed "The checks on the new version failed: $VERIFY_WHY. $(recovery_hint)"; fi
+  fi
   [[ $(live_colour || true) == "$new" ]] || { log "The proxy no longer points at $new; ending the soak."; rm -f "$f"; return 0; }
   mem_sample window
   clear_stop_mark "$new"
@@ -2574,15 +2591,18 @@ soak_tick() {
   BG_LIVE="$old" BG_IDLE="$new" BG_PREV="$prev"
   # The record names the commit that failed (to_commit), as a swap-time rollback does, and the one we are back on (from_commit).
   REQ_ID="auto-rollback-$(date +%s)" TARGET=server STARTED="$(now)" FROM="$prev" COMMIT="$commit"
-  rm -f "$f"
+  # Mark rolling_back=1 and keep state/soak until switch_back finishes (BOS-4810): a reboot mid-switch-back keeps the watch
+  # standing aside and resumes going back on the next tick instead of promoting the rejected copy.
+  printf 'old=%s new=%s deadline=%s commit=%s prev=%s rolling_back=1\n' "$old" "$new" "$deadline" "$commit" "$prev" >"$f.tmp"
+  mv "$f.tmp" "$f"
   # A restart's window (BOS-647) has the same commit on both sides: the old copy runs the same version.
   if [[ $commit == "$prev" ]]; then
     TARGET=restart
-    if switch_back; then finish rolled_back "The fresh copy started by the restart was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the copy it ran before (same version, ${commit:0:8}) automatically and is running normally on it."
-    else finish failed "The checks on the restarted copy failed: $VERIFY_WHY. $(recovery_hint)"; fi
+    if switch_back; then rm -f "$f"; finish rolled_back "The fresh copy started by the restart was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the copy it ran before (same version, ${commit:0:8}) automatically and is running normally on it."
+    else rm -f "$f"; finish failed "The checks on the restarted copy failed: $VERIFY_WHY. $(recovery_hint)"; fi
   fi
-  if switch_back; then finish rolled_back "The update to ${commit:0:8} was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the previous version (${prev:0:8}) automatically and is running normally on it."
-  else finish failed "The checks on the new version failed: $VERIFY_WHY. $(recovery_hint)"; fi
+  if switch_back; then rm -f "$f"; finish rolled_back "The update to ${commit:0:8} was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the previous version (${prev:0:8}) automatically and is running normally on it."
+  else rm -f "$f"; finish failed "The checks on the new version failed: $VERIFY_WHY. $(recovery_hint)"; fi
 }
 
 # By hand, any time (also after the soak window): go back to the other colour, i.e. the previous release.
@@ -2661,7 +2681,7 @@ recover_interrupted() {
     if [[ $live =~ ^[0-9a-f]{40}$ && $live != "$head" ]] && g cat-file -e "$live^{commit}" 2>/dev/null; then
       g reset --quiet --hard "$live" && reset=" The checkout was put back on ${live:0:8}, which is what answers."
     fi
-    if [[ -f $STATE/soak && -n $live ]]; then
+    if [[ -f $STATE/soak && -n $live ]] && ! grep -q ' rolling_back=1$' "$STATE/soak"; then
       sc="$(sed -n 's/.* commit=\([0-9a-f]\{40\}\) .*/\1/p' "$STATE/soak" | head -1)"
       if [[ $sc != "$live" ]]; then rm -f "$STATE/soak"; reset+=" A trial window for ${sc:0:8} was dropped because that version is not the one running."; fi
     fi
