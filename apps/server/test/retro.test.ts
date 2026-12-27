@@ -456,6 +456,14 @@ describe("proposing a change", () => {
     expect((await changes(c, c.eng2.id))[0]).toMatchObject({ field: "model", after: "claude-sonnet-4-5" });
   });
 
+  it("a model move card says the thinking level stays as it is (BOS-4871)", async () => {
+    const { c, p } = await ready();
+    await c.db.update(agents).set({ thinking: "max" }).where(eq(agents.id, c.eng2.id));
+    await p({ lever: "model", target: "Ed", change: { model: "claude-sonnet-4-5" } });
+    const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
+    expect(d!.question).toContain("Thinking stays at max.");
+  });
+
   it("Skip changes nothing", async () => {
     const { c, p } = await ready();
     await p();

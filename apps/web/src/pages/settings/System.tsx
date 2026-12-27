@@ -18,7 +18,7 @@ import { SaveButton } from "../../components/SaveButton";
 import { Section, useAction } from "./shared";
 import { GuideLink } from "../../guide-links";
 import { CheckWorkers, type CheckWorkerView } from "./CheckWorkers";
-import { ReleaseNotice, type ReleaseWatchView } from "./ReleaseNotice";
+import { ReleaseNotice, releaseNoticeAsks, type ReleaseWatchView } from "./ReleaseNotice";
 import { DEFAULT_POLICY, policyLine, policyValid, SlotSplitFields, type SlotPolicy } from "./SlotSplit";
 import { screenName, speedMs, slowestScreens, type OwnerRouteSpeed } from "./screen-speed";
 import { LiveState, RUNNER_APPROVED_REPLY, RUNNER_QUEUED_REPLY, atTime, historyTag, HistoryReason, historyWaitingOn, historyWhat, holdWordsLocal, inAbout, runnerProgress, trialRunnerLine, updateStatus, type RunnerProgress, type DeployWaitView, type HistoryRow, type MaintenanceView, type Report, type SelfDeployView, type UpdateStatus, type WrapUpRun, type WrapUpStatus } from "./updates";
@@ -718,6 +718,11 @@ export function TrialLines({ trial, wait, now, queue, cancelled, held, failureHo
   );
 }
 
+/** BOS-4811: the plain line under the release notice on an image install. */
+export function updatesImageLine(rw: Extract<ReleaseWatchView, { active: true }>): string {
+  return `You run ${rw.current}. New releases appear here; ${releaseNoticeAsks(rw) ? "see the notice above for what to do now." : "nothing to do now."}`;
+}
+
 /** What the host deployer last did, and a button to ask for the newest main (docs/09-self-deploy.md). Hidden when self-deploy is off. */
 export function SelfDeploy({ go }: { go: (to: string) => void }) {
   const view = usePoll((signal) => api<SelfDeployView>("/api/self-deploy", { signal }), 10_000, "self-deploy");
@@ -740,14 +745,13 @@ export function SelfDeploy({ go }: { go: (to: string) => void }) {
     // BOS-2821 (F27): on an image install the updater delivers releases, so there is no deployer, no scripts/update-runner.sh
     // and nothing to press here. The release notice above already says what is new; one plain line says whether to act.
     if (rw?.active === true) {
-      const up = rw.install?.updater;
-      // BOS-4180: never "nothing to do" right under a notice that asks for something.
-      const asks = (up?.composeLogCaps?.uncapped.length ?? 0) > 0 || (up?.watch?.configWarnings?.length ?? 0) > 0;
+      // BOS-4180 and BOS-4811: never "nothing to do" right under a notice that asks for something (a newer release, an update
+      // running or failed, or a command to run).
       return (
         <Section id="deploy-h" title="Updates">
           <ReleaseNotice />
           <p className="muted" style={{ fontSize: 14 }} data-testid="updates-image-line">
-            You run {rw.current}. New releases appear here; {asks ? "see the notice above for what to do now." : "nothing to do now."}
+            {updatesImageLine(rw)}
           </p>
           <p style={{ fontSize: 14 }}>
             <GuideLink slug="how-updates-work">What happens in an update?</GuideLink>
