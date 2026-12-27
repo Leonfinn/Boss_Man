@@ -134,14 +134,14 @@ describe("check queue", () => {
   it("slots is a setting", async () => {
     const s = await setup();
     await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 2 });
-    await s.req({ tree: "a" });
-    await s.req({ tree: "b" });
-    await s.req({ tree: "c" });
+    await s.req({ tree: "a", kind: "pre_review", scope: "quick" });
+    await s.req({ tree: "b", kind: "pre_review", scope: "quick" });
+    await s.req({ tree: "c", kind: "pre_review", scope: "quick" });
     expect(await s.q.claimNext(null)).toHaveLength(2);
     await s.close();
   });
 
-  it("with 3 slots, merge checks leave the last slot to a waiting quick check (BOS-1264), and use it when none waits", async () => {
+  it("with 3 slots, merge checks leave the last slot to a waiting quick check (BOS-1264), and keep it open when none waits (BOS-4581)", async () => {
     const s = await setup();
     await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 3 });
     const merges = [await s.req({ tree: "m1" }), await s.req({ tree: "m2" }), await s.req({ tree: "m3" })].map((r) => r.job);
@@ -149,8 +149,64 @@ describe("check queue", () => {
     // Two merges start, then the quick check takes the third slot ahead of the third merge.
     expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([merges[0]!.id, merges[1]!.id, quick.id]);
     await s.q.complete(quick.id, { commit: quick.commit, exitCode: 0, logTail: "", runnerId: null });
-    // No quick check waits any more, so the last merge may use the free slot.
-    expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([merges[2]!.id]);
+    // No quick check waits any more: the last slot stays open for an incoming quick check, so the third merge cannot take it.
+    expect(await s.q.claimNext(null)).toEqual([]);
+    const q2 = (await s.req({ tree: "q2", kind: "pre_review", scope: "quick" })).job;
+    expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([q2.id]);
+    await s.close();
+  });
+
+  it("BOS-4581: with 2 or more slots, stacked full merge checks leave one slot open with no quick check waiting, even right after a post-deploy hold lifts", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 5 });
+    // During a deploy/update hold idle slots are not spare capacity for the merge train.
+    await s.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase: "waiting", approvedAt: T(0).toISOString() } });
+    expect(await s.q.spareSlots(s.companyId, 5, T(1))).toBe(0);
+    expect(await s.q.claimNext(null, T(1))).toEqual([]);
+    await s.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+    // With 2+ slots the kept quick-check slot is not spare capacity for another merge (BOS-4202).
+    expect(await s.q.spareSlots(s.companyId, 5, T(1))).toBe(4);
+    const merges = [] as string[];
+    for (let i = 0; i < 5; i++) merges.push((await s.req({ tree: `m${i}` })).job.id);
+    // Right after the hold lifts and with no quick check waiting, four full merge checks start and the fifth waits:
+    // one slot is left free for an incoming quick check.
+    expect((await s.q.claimNext(null, T(2))).map((j) => j.id)).toEqual(merges.slice(0, 4));
+    expect(await s.q.spareSlots(s.companyId, 5, T(2))).toBe(0);
+    const [left] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, merges[4]!));
+    expect(left!.state).toBe("queued");
+    const quick = (await s.req({ tree: "q1", kind: "pre_review", scope: "quick" })).job;
+    expect((await s.q.claimNext(null, T(3))).map((j) => j.id)).toEqual([quick.id]);
+    await s.close();
+  });
+
+  it("BOS-4581 (Rex): spareSlots does not count the kept quick-check slot: 5 slots with 4 merge checks running and nothing queued is 0 spare", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 5 });
+    const merges = [] as string[];
+    for (let i = 0; i < 4; i++) merges.push((await s.req({ tree: `m${i}` })).job.id);
+    expect((await s.q.claimNext(null, T(1))).map((j) => j.id)).toEqual(merges);
+    expect(await s.q.spareSlots(s.companyId, 5, T(1))).toBe(0);
+    await s.close();
+  });
+
+  it("BOS-4581: a fixesMain merge may still take the last slot with no quick check waiting", async () => {
+    const s = await setup();
+    await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 2 });
+    const fix1 = (await s.req({ tree: "f1", fixesMain: true })).job;
+    const fix2 = (await s.req({ tree: "f2", fixesMain: true })).job;
+    expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([fix1.id, fix2.id]);
+    await s.close();
+  });
+
+  it("BOS-4581: a single-slot setup still admits and runs merge checks without deadlocking", async () => {
+    const s = await setup();
+    const m1 = (await s.req({ tree: "m1" })).job;
+    const m2 = (await s.req({ tree: "m2" })).job;
+    expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([m1.id]);
+    await s.q.complete(m1.id, { commit: m1.commit, exitCode: 0, logTail: "", runnerId: null });
+    expect((await s.q.claimNext(null)).map((j) => j.id)).toEqual([m2.id]);
+    await s.q.complete(m2.id, { commit: m2.commit, exitCode: 0, logTail: "", runnerId: null });
+    expect(await s.q.claimNext(null)).toEqual([]);
     await s.close();
   });
 
@@ -507,13 +563,27 @@ describe("check queue", () => {
     });
 
     // BOS-1938 (the two tests BOS-1923's review noted as missing): complete() saves the step times, pruneLogs clears them after 14 days.
-    it("saves the step times and whether the full check ran, and pruneLogs clears the times after 14 days", async () => {
+    // BOS-4026: complete() also saves per-file squeeze results and pruneLogs clears them after 14 days.
+    it("saves the step times, squeeze results and whether the full check ran, and pruneLogs clears them after 14 days", async () => {
       const s = await setup();
       const j = (await s.req({ tree: "st1", kind: "pre_review", scope: "quick" })).job;
       await s.q.claimNext(null);
-      await s.q.complete(j.id, { commit: j.commit, exitCode: 0, logTail: "", runnerId: null, stages: [{ name: "typecheck", seconds: 90 }, { name: "related tests", seconds: 120 }], ranFull: true }, T(0));
+      await s.q.complete(
+        j.id,
+        {
+          commit: j.commit,
+          exitCode: 0,
+          logTail: "",
+          runnerId: null,
+          stages: [{ name: "typecheck", seconds: 90 }, { name: "related tests", seconds: 120 }],
+          squeeze: [{ file: "apps/server/test/a.test.ts", result: "pass" }, { file: "apps/server/test/b.test.ts", result: "failed" }],
+          ranFull: true,
+        },
+        T(0),
+      );
       const [saved] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, j.id));
       expect(JSON.parse(saved!.stages!)).toEqual([{ name: "typecheck", seconds: 90 }, { name: "related tests", seconds: 120 }]);
+      expect(JSON.parse(saved!.squeeze!)).toEqual([{ file: "apps/server/test/a.test.ts", result: "pass" }, { file: "apps/server/test/b.test.ts", result: "failed" }]);
       expect(saved!.ranFull).toBe(true);
       // BOS-4296: a test step's file count and a skipped related-test step are saved with the step.
       const k = (await s.req({ tree: "st2", kind: "pre_review", scope: "quick" })).job;
@@ -522,10 +592,13 @@ describe("check queue", () => {
       const [counted] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, k.id));
       expect(JSON.parse(counted!.stages!)).toEqual([{ name: "related tests (apps/server)", seconds: 0, files: 0, skipped: true }, { name: "tests near x", seconds: 80, files: 14 }]);
       await s.q.pruneLogs(new Date(T(0).getTime() + 13 * 86_400_000));
-      expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, j.id)))[0]!.stages).not.toBeNull();
+      const [day13] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, j.id));
+      expect(day13!.stages).not.toBeNull();
+      expect(day13!.squeeze).not.toBeNull();
       await s.q.pruneLogs(new Date(T(0).getTime() + 15 * 86_400_000));
       const [pruned] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, j.id));
       expect(pruned!.stages).toBeNull();
+      expect(pruned!.squeeze).toBeNull();
       expect(pruned!.ranFull).toBe(true);
       await s.close();
     });
@@ -581,6 +654,160 @@ describe("check queue", () => {
     expect(list[0]).toMatchObject({ kind: "merge", firstLine: 'step "typecheck (server)" failed' });
     expect(list[1]).toMatchObject({ kind: "pre_review", scope: "quick", firstLine: "test/a.test.ts > suite > breaks", logChars: 5 });
     expect(await s.q.failedJobs(OTHER_RUNNER, ticketId)).toEqual([]);
+    await s.close();
+  });
+
+  // BOS-4943: mergeBase and mergeBaseTree are stored only for merge jobs created from prepare(), never for pre_review or lifted pre_review jobs.
+  it("stores mergeBase and mergeBaseTree only on merge jobs and leaves them null on pre_review and lifted pre_review jobs (BOS-4943)", async () => {
+    const s = await setup();
+    const baseSha = "a".repeat(40);
+    const mergeJob = (await s.req({ tree: "mb1", kind: "merge", mergeBase: baseSha, mergeBaseTree: "tree-base" })).job;
+    expect(mergeJob.mergeBase).toBe(baseSha);
+    expect(mergeJob.mergeBaseTree).toBe("tree-base");
+
+    const noBase = (await s.req({ tree: "mb1b", kind: "merge", mergeBase: null, mergeBaseTree: "tree-base" })).job;
+    expect(noBase.mergeBase).toBeNull();
+    expect(noBase.mergeBaseTree).toBeNull();
+
+    const preJob = (await s.req({ tree: "mb2", kind: "pre_review", scope: "quick", mergeBase: baseSha, mergeBaseTree: "tree-base" })).job;
+    expect(preJob.mergeBase).toBeNull();
+    expect(preJob.mergeBaseTree).toBeNull();
+
+    // A queued full pre_review job lifted to merge keeps its own branch commit, so mergeBase and mergeBaseTree must stay null.
+    const tId = await s.ticket();
+    const queuedPre = (await s.req({ ticketId: tId, tree: "mb3", kind: "pre_review", scope: "full" })).job;
+    expect(queuedPre.mergeBase).toBeNull();
+    expect(queuedPre.mergeBaseTree).toBeNull();
+    const lifted = await s.q.enqueue({
+      companyId: s.companyId,
+      projectId: s.projectId,
+      ticketId: tId,
+      kind: "merge",
+      scope: "full",
+      commit: queuedPre.commit,
+      tree: "mb3",
+      mergeBase: baseSha,
+      mergeBaseTree: "tree-base",
+    });
+    expect(lifted.reused).toBe("live");
+    expect(lifted.job.id).toBe(queuedPre.id);
+    expect(lifted.job.kind).toBe("merge");
+    expect(lifted.job.mergeBase).toBeNull();
+    expect(lifted.job.mergeBaseTree).toBeNull();
+    await s.close();
+  });
+
+  // BOS-4943: a narrowed merge pass (non-null mergeBase) covers only the browser tests for that base, so it can only answer
+  // a merge request with the same base commit or same base tree (e.g. a restart rebuild of identical code ahead), never a
+  // different base, an un-narrowed merge request, or a pre-review request on the same tree.
+  it("only reuses a passed merge job on the same tree when mergeBase is null or matches by commit or base tree (BOS-4943)", async () => {
+    const s = await setup();
+    const baseA1 = "a".repeat(40);
+    const baseA2 = "c".repeat(40);
+    const baseB = "b".repeat(40);
+    const cmd = "scripts/check-quick.sh";
+
+    const narrowed = (await s.req({ tree: "same-tree", kind: "merge", command: cmd, mergeBase: baseA1, mergeBaseTree: "tree-A" })).job;
+    await s.q.claimNext(null);
+    await s.q.complete(narrowed.id, { commit: narrowed.commit, exitCode: 0, logTail: "ok", runnerId: null });
+
+    // Same mergeBase commit: safe to reuse (even when mergeBaseTree is null, e.g. head on main after A landed).
+    const sameCommit = await s.req({ tree: "same-tree", kind: "merge", command: cmd, mergeBase: baseA1, mergeBaseTree: null });
+    expect(sameCommit.reused).toBe("passed");
+    expect(sameCommit.job.id).toBe(narrowed.id);
+
+    // Different mergeBase commit SHA (re-prepared after restart) with the exact same base tree: safe to reuse.
+    const sameBaseTree = await s.req({ tree: "same-tree", kind: "merge", command: cmd, mergeBase: baseA2, mergeBaseTree: "tree-A" });
+    expect(sameBaseTree.reused).toBe("passed");
+    expect(sameBaseTree.job.id).toBe(narrowed.id);
+
+    // Different mergeBase and different base tree (e.g. A stacked on B instead of B stacked on A): must NOT reuse.
+    const diffTree = await s.req({ tree: "same-tree", kind: "merge", command: cmd, mergeBase: baseB, mergeBaseTree: "tree-B" });
+    expect(diffTree.reused).toBeNull();
+    expect(diffTree.job.id).not.toBe(narrowed.id);
+    expect(diffTree.job.mergeBase).toBe(baseB);
+    expect(diffTree.job.mergeBaseTree).toBe("tree-B");
+
+    // Different mergeBase with null base tree (e.g. head on a new main): must NOT reuse.
+    const diffNoTree = await s.req({ tree: "same-tree", kind: "merge", command: cmd, mergeBase: baseB, mergeBaseTree: null });
+    expect(diffNoTree.reused).toBeNull();
+    expect(diffNoTree.job.id).not.toBe(narrowed.id);
+    expect(diffNoTree.job.mergeBase).toBe(baseB);
+    expect(diffNoTree.job.mergeBaseTree).toBeNull();
+
+    // Un-narrowed merge request (mergeBase: null): must NOT reuse a narrowed pass.
+    const unnarrowedReq = await s.req({ tree: "same-tree", kind: "merge", command: cmd, mergeBase: null });
+    expect(unnarrowedReq.reused).toBeNull();
+    expect(unnarrowedReq.job.id).not.toBe(narrowed.id);
+    expect(unnarrowedReq.job.mergeBase).toBeNull();
+
+    // Pre-review request on the same tree: must NOT reuse a narrowed merge pass.
+    const preReq = await s.req({ tree: "same-tree", kind: "pre_review", scope: "quick", command: cmd });
+    expect(preReq.reused).toBeNull();
+    expect(preReq.job.id).not.toBe(narrowed.id);
+    expect(preReq.job.mergeBase).toBeNull();
+
+    // An un-narrowed merge pass (mergeBase: null, compared against origin/main) still answers any mergeBase on the same tree.
+    const fullPass = (await s.req({ tree: "full-tree", kind: "merge", command: cmd, mergeBase: null })).job;
+    await s.db.update(checkJobs).set({ state: "passed", exitCode: 0, endedAt: new Date() }).where(eq(checkJobs.id, fullPass.id));
+    const afterFull = await s.req({ tree: "full-tree", kind: "merge", command: cmd, mergeBase: baseA1, mergeBaseTree: "tree-A" });
+    expect(afterFull.reused).toBe("passed");
+    expect(afterFull.job.id).toBe(fullPass.id);
+    await s.close();
+  });
+
+  it("reuses a ticket's live merge job when base tree matches across commit rebuilds, and refuses when base differs (BOS-4943)", async () => {
+    const s = await setup();
+    const tId = await s.ticket();
+    const baseA1 = "a".repeat(40);
+    const baseA2 = "c".repeat(40);
+    const baseB = "b".repeat(40);
+    const cmd = "scripts/check-quick.sh";
+
+    const q1 = (await s.req({ ticketId: tId, commit: "1".repeat(40), tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA1, mergeBaseTree: "tree-A" })).job;
+    const sameLive = await s.req({ ticketId: tId, commit: "2".repeat(40), tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA2, mergeBaseTree: "tree-A" });
+    expect(sameLive.reused).toBe("live");
+    expect(sameLive.job.id).toBe(q1.id);
+    // Queued reuse via mergeBaseTree moves commit and mergeBase together (like retarget) so HEAD^1 === BOSSMAN_MERGE_BASE.
+    expect(sameLive.job.mergeBase).toBe(baseA2);
+    expect(sameLive.job.commit).toBe("2".repeat(40));
+
+    // Same ticket, same tree, genuinely different base while queued: supersedes q1 and queues a fresh job with baseB.
+    const diffQueued = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseB, mergeBaseTree: "tree-B" });
+    expect(diffQueued.reused).toBeNull();
+    expect(diffQueued.job.id).not.toBe(q1.id);
+    expect(diffQueued.job.mergeBase).toBe(baseB);
+    expect(diffQueued.job.mergeBaseTree).toBe("tree-B");
+    const [q1Row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, q1.id));
+    expect(q1Row!.state).toBe("cancelled");
+
+    // While running with (baseB, tree-B), a rebuilt commit with the same base tree reuses it without mutating commit/mergeBase,
+    // while a different base does not.
+    await s.q.claimNext(null);
+    const sameRunning = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: "d".repeat(40), mergeBaseTree: "tree-B" });
+    expect(sameRunning.reused).toBe("live");
+    expect(sameRunning.job.id).toBe(diffQueued.job.id);
+    expect(sameRunning.job.commit).toBe(diffQueued.job.commit);
+    expect(sameRunning.job.mergeBase).toBe(baseB);
+
+    // After the rebuilt base ("d"*40) lands on main with tree-B, a head-on-main request (mergeBaseTree: null) still reuses
+    // the running job via projects.mainStateTree; a different main commit does not.
+    await s.q.setMainState(s.projectId, "green", "d".repeat(40), new Date(), "tree-B");
+    const afterLand = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: "d".repeat(40), mergeBaseTree: null });
+    expect(afterLand.reused).toBe("live");
+    expect(afterLand.job.id).toBe(diffQueued.job.id);
+
+    // Updating mainStateCommit without a tree clears mainStateTree so an older tree never attaches to a new commit.
+    await s.q.setMainState(s.projectId, "green", "e".repeat(40));
+    const afterOtherMain = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: "e".repeat(40), mergeBaseTree: null });
+    expect(afterOtherMain.reused).toBeNull();
+    expect(afterOtherMain.job.id).not.toBe(diffQueued.job.id);
+
+    const diffRunning = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA1, mergeBaseTree: "tree-A" });
+    expect(diffRunning.reused).toBeNull();
+    expect(diffRunning.job.id).not.toBe(diffQueued.job.id);
+    expect(diffRunning.job.mergeBase).toBe(baseA1);
+    expect(diffRunning.job.mergeBaseTree).toBe("tree-A");
     await s.close();
   });
 });

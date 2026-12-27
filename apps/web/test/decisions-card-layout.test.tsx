@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // BOS-1236: one card layout for every kind: the question, what it is about, "Your answer" with a line under each
-// button saying what it does, the sign-off facts, the plan preview, the re-check strip and the closed list's verbs.
+// button saying what it does, the sign-off facts, the plan preview and the closed list's verbs.
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AdvisedDecision, Company, Decision } from "../src/api";
@@ -58,6 +58,13 @@ describe("the line under each button", () => {
     expect(screen.getByLabelText('Note for Parsley, sent with "Send it back"')).toBeTruthy();
   });
 
+  it("a sign-off card for a project with no code repo (BOS-4017) says it finishes the work, never a merge", () => {
+    show(decision({ options: ["Approve", "Send it back"], recommendedOption: "Approve", context: { type: "risk_review", ticketId: "t1", builder: "Parsley" } }));
+    expect(screen.getByText("Boss Man finishes the work in the same press. It has no code to merge.")).toBeTruthy();
+    expect(screen.queryByText(/runs the full check and merges it/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve" }).className).toContain("primary");
+  });
+
   it("a lesson card has a note box for the reason or the corrected lesson, and a plain question has none", () => {
     show(decision({ kind: "question", question: "Add this lesson to App's brief?", options: ["Add", "Edit", "Don't add it"], recommendedOption: "Add", context: { type: "question" } }));
     expect(screen.getByLabelText("Your one-line reason, or the corrected lesson (needed for Edit)")).toBeTruthy();
@@ -104,7 +111,7 @@ describe("the sign-off facts", () => {
   });
 });
 
-describe("the question, the plan and the strips", () => {
+describe("the question and the plan", () => {
   it("cuts a long question after its first sentence; a short one stays whole", () => {
     const long = "Merge \"Export CSV\" now and run the live deploy straight after it? Ada approved it, and it is rated high risk. The full check has not run yet on this commit.";
     expect(firstSentence(long)[0]).toBe("Merge \"Export CSV\" now and run the live deploy straight after it?");
@@ -123,17 +130,6 @@ describe("the question, the plan and the strips", () => {
     fireEvent.click(open);
     expect(screen.getByText(/Step 21:/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "▾ Show less" })).toBeTruthy();
-  });
-
-  it("the re-check strip says 'you', and the lapsed one starts with 'Not re-checked.'", () => {
-    show(decision({ rechecking: { by: "Ivy", stage: "author" }, staleReason: "the owner answered 'Ship APP-201?', 40 min ago" }));
-    const strip = screen.getByTestId("rechecking-note");
-    expect(strip.getAttribute("role")).toBe("status");
-    expect(strip.textContent).toBe("Being re-checked. Ivy is confirming this is still needed, because you answered 'Ship APP-201?', 40 min ago. If it isn't, the card closes by itself. You can still answer now.");
-    expect(strip.textContent).not.toMatch(/the owner/);
-    cleanup();
-    show(decision({ notRechecked: "Nobody confirmed it within the hour." }));
-    expect(screen.getByTestId("not-rechecked-note").textContent).toBe("Not re-checked. Nobody confirmed it within the hour.");
   });
 });
 

@@ -5,7 +5,7 @@
 // Nothing live depends on the updater, so a failure costs a notice. The Docker daemon starts the new one, so it outlives the old.
 import http from "node:http";
 import { UpdaterError, type Config } from "./config.js";
-import type { ContainerInfo } from "./docker.js";
+import { DockerError, type ContainerInfo } from "./docker.js";
 import type { MoveDeps } from "./move.js";
 import { imageRef } from "./pull.js";
 import type { Release } from "./schema.js";
@@ -146,6 +146,40 @@ export async function healSelfNetwork(
   }
 }
 
+const egressProblem = (network: string, e: unknown): string =>
+  e instanceof DockerError && e.status === 404
+    ? `this install has no network called ${network}, so the updater may have no way to reach GitHub: follow "Updating" in the update guide`
+    : `could not join ${network}, the updater's way out: ${e instanceof Error ? e.message : String(e)}`;
+
+/** What was last said about the way out, so a missing network is one log line and not one every 5 minutes. */
+export type EgressNote = { said: string | null };
+
+/**
+ * BOS-4805: joins this updater to its one way out when it is not on it. An updater made by an older one, or whose join failed at the
+ * hand-over, starts on internal networks only and could never download a release again. Never throws and never stops anything: an
+ * install file without the network simply has no such network to join.
+ */
+export async function healEgress(d: Pick<MoveDeps, "cfg" | "docker">, note: EgressNote): Promise<"skipped" | "ok" | "joined" | "failed"> {
+  const sw = d.cfg.swap;
+  if (!sw?.egressNetwork) return "skipped";
+  try {
+    const info = await d.docker.inspectOurs(sw.selfName);
+    if (!info) return "skipped";
+    const joined = !!info.NetworkSettings?.Networks?.[sw.egressNetwork];
+    if (!joined) {
+      await d.docker.connect(sw.egressNetwork, sw.selfName, []);
+      console.log(`[updater] joined ${sw.egressNetwork}, the updater's way out`);
+    }
+    note.said = null;
+    return joined ? "ok" : "joined";
+  } catch (e) {
+    const text = egressProblem(sw.egressNetwork, e);
+    if (text !== note.said) console.error(`[updater] ${text}`);
+    note.said = text;
+    return "failed";
+  }
+}
+
 /** The one place a /handover request is matched with what the old updater is waiting for. */
 export type HandoverGate = { expecting: { digest: string; run: (beforeNetworkSwap?: () => Promise<void>) => Promise<void> } | null };
 export const newGate = (): HandoverGate => ({ expecting: null });
@@ -180,8 +214,9 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
     await docker.connect(cfg.swap.frontNetwork, nextName, []);
     // BOS-1227: the next updater asks the launcher whether a run is starting, so it needs the launcher's network (and key, a self mount).
     if (cfg.swap.helpers) await docker.connect(cfg.swap.launcherNetwork, nextName, []);
-    // BOS-4040: connect the next updater to the dedicated egress network when the install defines one (best-effort so older installs without it still self-update).
-    if (cfg.swap.egressNetwork) await docker.connect(cfg.swap.egressNetwork, nextName, []).catch(() => undefined);
+    // BOS-4040: connect the next updater to the dedicated egress network (best-effort so older installs without it still self-update).
+    // BOS-4805: said in the log, and the next updater tries again itself when it starts and every 5 minutes (healEgress).
+    if (cfg.swap.egressNetwork) await docker.connect(cfg.swap.egressNetwork, nextName, []).catch((e: unknown) => console.error(`[updater] ${egressProblem(cfg.swap.egressNetwork!, e)}`));
     await docker.start(nextName);
   } catch (e) {
     await docker.remove(nextName).catch(() => undefined);
@@ -214,7 +249,14 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
           resolve("error");
           throw e;
         }
-        state.update({ stage: "idle", nextUpdater: null, pending, ...(pending ? {} : { report: { level: "info", text: `The updater itself was updated to ${release.version}.`, at: new Date().toISOString(), acknowledged: false } }) });
+        // BOS-4610: keep the end-of-release report (a launcher or add-ons note) instead of replacing it with this line.
+        const prior = state.get().report;
+        const selfUpdated = `The updater itself was updated to ${release.version}.`;
+        const report =
+          prior && !prior.acknowledged
+            ? { level: prior.level, text: prior.text.includes(selfUpdated) ? prior.text : `${prior.text} ${selfUpdated}`, at: new Date().toISOString(), acknowledged: false }
+            : { level: "info" as const, text: selfUpdated, at: new Date().toISOString(), acknowledged: false };
+        state.update({ stage: "idle", nextUpdater: null, pending, ...(pending ? {} : { report }) });
         // Send the 200 handover reply BEFORE touching selfNetwork (BOS-4285): POST /handover arrived over selfNetwork,
         // so disconnecting `self` before sending 200 severs the live TCP socket and leaves updater-next retrying until timeout.
         // After 200 goes out, the new updater is the sole writer of state.json: log only on failure here; the new updater

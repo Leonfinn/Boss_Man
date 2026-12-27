@@ -29,7 +29,7 @@
 #   REPO               the git checkout          ($BOSSMAN_DEPLOYER/../src)
 #   WEBHOOK_URL        POSTed on failure; empty = off
 #   ROOT_SCRIPTS       approve (default) = a change to the scripts root runs (deploy.sh, rebuild-live.sh, update-runner.sh,
-#                      host-deployer.sh, install-deployer.sh, daily-backup.sh) is deployed after Approve, and this copy replaces
+#                      host-deployer.sh, install-deployer.sh, daily-backup.sh, prune-backups.sh) is deployed after Approve, and this copy replaces
 #                      itself from the deployed commit (BOS-2884); hand = the owner applies those by hand, as before.
 #                      approve only takes effect when deployer-run.sh started this run (BOSSMAN_RUN_WRAPPER=1): that is the way back.
 #   WEBHOOK_ON_SUCCESS 1 = also POST on success  (0)
@@ -148,13 +148,13 @@ INBOX="$D/inbox" OUTBOX="$D/outbox" STATE="$D/state" LOG="$D/deployer.log"
 # images the deploy builds itself, so they are not on the list (but a changed "# syntax=" line is hand-only, BOS-2910). .dockerignore stays on it (BOS-2908): it keeps the host's .env
 # out of every image, so a merged change to it is applied by the owner's hand. So does any *.dockerignore in a folder, such as
 # apps/runner/Dockerfile.dockerignore: Docker lets it replace the top-level one for that build.
-INFRA='^(scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup)\.sh$|([^/]*/)*[^/]*\.dockerignore$|\.env|deploy/)' # deploy/ files that are Compose files are taken out again in needs_hand (COMPOSE_FILES)
+INFRA='^(scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup|prune-backups)\.sh$|([^/]*/)*[^/]*\.dockerignore$|\.env|deploy/)' # deploy/ files that are Compose files are taken out again in needs_hand (COMPOSE_FILES)
 COMPOSE_FILES='^(docker-compose[^/]*\.ya?ml$|deploy/([^/]+/)*[^/]*\.ya?ml$)'
 # Under deploy/ but never used by Boss Man's own containers: the Penpot add-on is its own Compose project (docs/15).
 NOT_INFRA='^deploy/(penpot|ntfy|ntfy-bluegreen)\.yml$'
 # BOS-2884: the scripts root runs. With ROOT_SCRIPTS=approve (the default; host.conf) they are no longer "by hand": Approve takes
 # them in, and the deployer then swaps its own copy from the deployed commit (self_update). ROOT_RE is also what the card names.
-ROOT_RE='^scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup)\.sh$'
+ROOT_RE='^scripts/(deploy|rebuild-live|update-runner|host-deployer|install-deployer|daily-backup|prune-backups)\.sh$'
 ROOT_REASON=""
 case $ROOT_SCRIPTS in approve | hand) ;; *) echo "ERROR: ROOT_SCRIPTS in host.conf must be approve or hand." >&2; exit 1 ;; esac
 # The way back (deployer-run.sh) is what makes approve safe: it puts the old copy back when a new one fails. A tick that
@@ -1221,6 +1221,41 @@ report_docker_facts() { # dir
     # shellcheck disable=SC2086 # docker's own ids, one per line
     dkr inspect -f '{{.RestartCount}}' $ids
   fi
+  # BOS-4108: memory in use per container (one `docker stats --no-stream`), then each container's memory limit, log
+  # path, driver and configured size. Root makes the same reads the reporter makes (container_facts in host-report.sh),
+  # over every container on the host (one unfiltered listing, with state and labels, so network guards, helpers and
+  # containers outside Compose are included and a failed inspect still leaves the labels known).
+  # Root also stats the log file itself, which the reporter (the checkout's owner) may not open, and hands its size
+  # over as BOSSMAN_REPORT_LOG_SIZES: one "<id> <bytes>" line per container whose log has a file.
+  local fmt_c='{{.ID}}\t{{.Names}}\t{{.State}}\t{{or (.Label "com.docker.compose.project") "-"}}\t{{or (.Label "com.docker.compose.service") "-"}}\t{{or (.Label "boss-man.stack") "-"}}\t{{or (.Label "boss-man.launcher") "-"}}\t{{or (.Label "com.bossman.install") "-"}}'
+  dkr ps -a --format "$fmt_c"
+  local c_lst
+  dk_read ps -a --format "$fmt_c"; c_lst=$DK_OUT
+  local -a cids=()
+  local seen_c="" ccid ccname
+  while IFS=$'\t' read -r ccid ccname _; do
+    [[ $ccid =~ ^[0-9a-f]+$ && ${#ccid} -ge 6 && ${#ccid} -le 64 ]] || continue
+    [[ $ccname =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
+    [[ " $seen_c " == *" $ccname "* ]] && continue
+    seen_c+=" $ccname"; cids+=("$ccid")
+  done < <(printf '%s\n' "$c_lst")
+  local state_dir="${STATE:-$dir}"
+  # Reset every tick, so log sizes from containers that are gone are never handed over as today's.
+  : >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
+  if ((${#cids[@]})); then
+    dkr stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}"
+    local inspect_fmt='{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.HostConfig.Memory}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "boss-man.stack"}}|{{index .Config.Labels "boss-man.launcher"}}|{{index .Config.Labels "com.bossman.install"}}'
+    local loginfo logpath logsize
+    for ccid in "${cids[@]}"; do
+      dkr inspect -f "$inspect_fmt" "$ccid"
+      dk_read inspect -f "$inspect_fmt" "$ccid"; loginfo=$DK_OUT
+      logpath="${loginfo%%|*}"
+      if [[ -n $logpath && $logpath != "<no value>" ]]; then
+        logsize="$(stat -c %s "$logpath" 2>/dev/null)" || logsize=""
+        [[ $logsize =~ ^[0-9]+$ ]] && printf '%s %s\n' "$ccid" "$logsize"
+      fi
+    done >"$state_dir/report-log-sizes.txt" 2>/dev/null || true
+  fi
   # The ntfy add-on: its name, its networks and start time, its subscriber count, and whether a server shares a network.
   dkr ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'
   dk_read ps --filter label=com.docker.compose.service=ntfy --format '{{.Names}}'; ncont=${DK_OUT%%$'\n'*} # the first line
@@ -1234,6 +1269,8 @@ report_docker_facts() { # dir
   for svcname in server server-blue server-green; do # label filters are ANDed, so one call each
     dkr ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}'
   done
+  # BOS-4512: the commit the running launcher image was built from (its label), for a by-hand update's launcher step.
+  dkr ps --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=launcher --format '{{or (.Label "boss-man.stack") "-"}} {{or (.Label "org.opencontainers.image.revision") "-"}}'
   sids=""
   for svcname in server server-blue server-green; do
     dk_read ps --filter "label=com.docker.compose.service=$svcname" --format '{{.ID}}'; sids+="$DK_OUT "
@@ -1246,6 +1283,12 @@ report_docker_facts() { # dir
   for pair in $ADDON_SERVICES; do
     name="${pair%%:*}" svc="${pair#*:}"
     dkr ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'
+    # BOS-4485: Penpot's Compose volumes, so a deliberate stop (containers gone, volumes kept) is reported as stopped
+    # rather than not set up. Filtered by the volume label deploy/penpot.yml gives them, never by project or host name.
+    if [[ $name == penpot ]]; then
+      dkr volume ls --filter label=com.docker.compose.volume=penpot_postgres_v15 --format '{{.Name}}'
+      dkr volume ls --filter label=com.docker.compose.volume=penpot_assets --format '{{.Name}}'
+    fi
     if [[ $name == tailscale ]] && ! command -v tailscale >/dev/null 2>&1; then
       local tids tre=$' running(\n|$)' tfirst # a line ending in " running" (it was a grep, a head and a cut)
       dk_read ps -a --filter "label=com.docker.compose.service=$svc" --format '{{.ID}} {{.State}}'; tids=$DK_OUT
@@ -1297,10 +1340,46 @@ report_env_block() {
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
       BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
       BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES \
-      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR; do
+      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_LOG_SIZES BOSSMAN_REPORT_PROJECT BOSSMAN_REPORT_STACK BOSSMAN_REPORT_PENPOT_CONFIGURED BOSSMAN_REPORT_BACKUPS; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
+}
+# BOS-4485: whether Penpot's settings exist, read by root and handed to the reporter as one yes/no value
+# (BOSSMAN_REPORT_PENPOT_CONFIGURED=yes, empty otherwise), never the file or any secret. The reporter of a root-owned
+# checkout runs as `nobody` and cannot open a private .env, so without this a Penpot whose settings remain would only be
+# found by its volumes (and would read not_set_up if its volumes were removed). Root opens the file ONCE and checks the
+# open file, not the path, exactly as report_netguard_facts does: it must be a plain file root itself owns and no one
+# else can write. Only the presence of a non-empty PENPOT_SECRET_KEY, PENPOT_DB_PASSWORD, PENPOT_BIND or
+# PENPOT_PUBLIC_URI line is recorded. Sets the variable (empty when nothing is handed over); never fails.
+report_penpot_facts() {
+  # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads it with ${!k}
+  BOSSMAN_REPORT_PENPOT_CONFIGURED=""
+  if [[ -n ${PENPOT_SECRET_KEY:-} || -n ${PENPOT_DB_PASSWORD:-} || -n ${PENPOT_BIND:-} || -n ${PENPOT_PUBLIC_URI:-} ]]; then
+    # shellcheck disable=SC2034 # as above
+    BOSSMAN_REPORT_PENPOT_CONFIGURED=yes
+    return 0
+  fi
+  local st mode nl v
+  {
+    st="$(stat -L -c '%F %u %a' /dev/stdin 2>/dev/null)" || return 0
+    [[ $st =~ ^regular\ (empty\ )?file\ 0\ ([0-7]{3,4})$ ]] || return 0
+    mode="${BASH_REMATCH[2]}"
+    (((8#$mode & 8#022) == 0)) || return 0
+    while IFS= read -r nl || [[ -n $nl ]]; do
+      if [[ $nl =~ ^[[:space:]]*(export[[:space:]]+)?PENPOT_(SECRET_KEY|DB_PASSWORD|BIND|PUBLIC_URI)[[:space:]]*=(.*)$ ]]; then
+        v="${BASH_REMATCH[3]}"
+        v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+        v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
+        if [[ -n $v ]]; then
+          # shellcheck disable=SC2034 # as above
+          BOSSMAN_REPORT_PENPOT_CONFIGURED=yes
+          break
+        fi
+      fi
+    done
+  } 2>/dev/null <"$REPO/.env" || true
+  return 0
 }
 # BOS-3347: the network guard's allow lines, read by root and handed to the reporter as facts. The reporter of a root-owned
 # checkout runs as `nobody` (BOS-3336) and cannot open a private `.env`, so without this the panel said the `.env` was not
@@ -1352,6 +1431,20 @@ report_bluegreen_facts() {
     # shellcheck disable=SC2034 # as above
     BOSSMAN_REPORT_LIVE_COLOUR="$(live_colour 2>/dev/null || true)"
   fi
+  return 0
+}
+# BOS-4053: database backup folder sizes and the size limit in use (numbers only — never paths or file names), read by root
+# and handed to host-report.sh so even a private backup folder reports its sizes when the reporter runs as nobody. The
+# clean-up itself is asked (--facts), so the report always counts the folders and names the limit the clean-up works with.
+# With no root-owned copy of it nothing is handed over, and the reporter reads what it can by itself.
+report_backup_facts() {
+  # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
+  BOSSMAN_REPORT_BACKUPS="none" # not empty: empty means "run by hand", and the reporter would then ask the checkout's script
+  local facts
+  facts="$(run_pruner "${BOSSMAN_BACKUP_DIR:-$D/..}" --facts 2>/dev/null)" || return 0
+  [[ $facts =~ ^[0-9]+(:[0-9]+){6}$ ]] || return 0
+  # shellcheck disable=SC2034 # as above
+  BOSSMAN_REPORT_BACKUPS="$facts"
   return 0
 }
 report_env() { # $@ = a command; runs it with the reporter's short environment: PATH, the settings it reads, the facts' block
@@ -1562,6 +1655,20 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   # never the owner's) and hands it over, so the panel keeps the "hold" size when a release is held after a rollback.
   BOSSMAN_REPORT_HOLD_SIZE="$(stat -c %s "$STATE/hold" 2>/dev/null)" || BOSSMAN_REPORT_HOLD_SIZE=""
   [[ $BOSSMAN_REPORT_HOLD_SIZE =~ ^[0-9]{1,15}$ ]] || BOSSMAN_REPORT_HOLD_SIZE=""
+  # BOS-4108: the containers' log files' sizes root read from report_docker_facts (the reporter may not open them).
+  if [[ -r "$STATE/report-log-sizes.txt" ]]; then
+    # shellcheck disable=SC2034 # read by name in report_env_block
+    BOSSMAN_REPORT_LOG_SIZES="$(cat "$STATE/report-log-sizes.txt" 2>/dev/null)" || BOSSMAN_REPORT_LOG_SIZES=""
+  else
+    # shellcheck disable=SC2034 # read by name in report_env_block
+    BOSSMAN_REPORT_LOG_SIZES=""
+  fi
+  # BOS-4108: this install's live Compose project and stack, so the report labels only its own server/database/runners.
+  # shellcheck disable=SC2034 # read by name in report_env_block
+  BOSSMAN_REPORT_PROJECT="$(compose_project 2>/dev/null || true)"
+  # shellcheck disable=SC2034 # read by name in report_env_block
+  BOSSMAN_REPORT_STACK="${BOSSMAN_STACK:-$(env_file_value BOSSMAN_STACK)}"
+  BOSSMAN_REPORT_STACK="${BOSSMAN_REPORT_STACK//[\'\"]/}"
   # BOS-3347: root hands over the network guard's allow lines, but only for a checkout root owns: there the reporter runs as
   # `nobody` and cannot open a private .env, and only root could have put a link or another file at that path. An ordinary owner's
   # reporter runs as that owner and reads its own .env; a by-hand run is the file's reader already.
@@ -1569,6 +1676,8 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   BOSSMAN_REPORT_NETGUARD_ENV="" BOSSMAN_REPORT_NETGUARD_LINES=""
   ((root_owned == 0)) || report_netguard_facts # sets both (empty when nothing is handed over)
   report_bluegreen_facts # BOS-3364: root's own reading of blue/green and the live colour, whoever the reporter runs as
+  report_penpot_facts # BOS-4485: whether Penpot's settings exist, handed over as yes/no (never the .env or a secret)
+  report_backup_facts # BOS-4053: database backup folder sizes (integers only), so a private backup folder still reports
   # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then
@@ -1976,16 +2085,55 @@ wait_ready() { # service role commit seconds
   done
 }
 
+# BOS-4053: runs the shared backup clean-up. This happens on ordinary ticks, with nobody approving anything, so it is root's
+# own copy beside this script ($D/prune-backups.sh, written from the deployed commit by install-deployer.sh), never the
+# checkout's file, which the checkout's owner can edit. The child gets no inherited file (fd 9 is the deploy lock), no
+# stdin, and only the settings it reads. Returns the clean-up's own exit code; 4 when there is no copy it may run.
+run_pruner() { # dir [flags]
+  local copy="$D/prune-backups.sh" dir=$1 st k
+  shift
+  [[ -f $copy && ! -L $copy ]] || return 4
+  st="$(stat -c '%u %a' "$copy" 2>/dev/null)" || return 4
+  [[ $st =~ ^([0-9]+)\ ([0-7]{3,4})$ && ${BASH_REMATCH[1]} == "$EUID" ]] || return 4
+  (((8#${BASH_REMATCH[2]} & 8#022) == 0)) || return 4
+  local -a vars=(PATH="$PATH" BOSSMAN_CHECKOUT="$REPO" BOSSMAN_BACKUP_DIR="$dir")
+  for k in BOSSMAN_DAILY_DIR BOSSMAN_BACKUP_KEEP BOSSMAN_BACKUP_MAX_GB BOSSMAN_BACKUP_MAX_BYTES BOSSMAN_REBUILD_MAX_DAYS BOSSMAN_DAILY_MAX_HOURS; do
+    [[ -z ${!k:-} ]] || vars+=("$k=${!k}")
+  done
+  (close_inherited_fds; cd "$REPO" && exec env -i "${vars[@]}" timeout 120 bash "$copy" "$@" </dev/null)
+}
+prune_backups() { # [dir]: 0 when the clean-up ran, else its exit code (3: it kept everything, there is no fresh daily backup)
+  local rc=0
+  run_pruner "${1:-${BOSSMAN_BACKUP_DIR:-$D/..}}" >>"$LOG" 2>&1 || rc=$?
+  ((rc != 4)) || log "Note: no old backups were removed: $D/prune-backups.sh is missing, or is not a file only this user can write. Run scripts/install-deployer.sh as root to put it in."
+  return "$rc"
+}
+
+# BOS-4053: run the clean-up once per UTC day on a normal tick so old rebuild-* dumps and over-ceiling backups clear even
+# when no server deploy runs for days. The day counts as done only when it ran: a run that kept everything (no fresh daily
+# backup yet), or failed, is tried again the next hour. Never runs on --dry-run or --rollback; never fails the tick.
+daily_prune_backups() {
+  ((!DRY && !ROLLBACK && !ACK)) || return 0
+  local today hour stamp="$STATE/prune-backups.day" last=""
+  today="$(date -u +%Y-%m-%d)" hour="$(date -u +%Y-%m-%dT%H)"
+  # `read` fails on an empty file, which would end every tick here. Anything but today or this hour means "not done yet".
+  if [[ -f $stamp ]]; then read -r last <"$stamp" || true; fi
+  [[ $last != "$today" && $last != "$hour" ]] || return 0
+  mkdir -p "$STATE" 2>/dev/null || return 0
+  if prune_backups; then last="$today"; else last="$hour"; fi
+  # Written beside it and renamed, so a full disk leaves the old file, never an empty one.
+  { printf '%s\n' "$last" >"$stamp.new" && mv -fT "$stamp.new" "$stamp"; } 2>/dev/null || rm -f "$stamp.new" 2>/dev/null || true
+}
+
 backup_database() {
-  local dir="${BOSSMAN_BACKUP_DIR:-$D/..}" old f
+  local dir="${BOSSMAN_BACKUP_DIR:-$D/..}"
   mkdir -p "$dir"
   BG_BACKUP="$dir/bossman-$(date +%F-%H%M).sql.gz"
   (set -o pipefail; umask 077; compose exec -T db pg_dump -U bossman bossman | gzip >"$BG_BACKUP.partial") || { rm -f "$BG_BACKUP.partial"; return 1; }
   { [[ -s $BG_BACKUP.partial ]] && gzip -t "$BG_BACKUP.partial"; } || { rm -f "$BG_BACKUP.partial"; return 1; }
   mv "$BG_BACKUP.partial" "$BG_BACKUP"
-  # Same retention as deploy.sh: only bossman-*.sql.gz, newest 14 kept.
-  old="$(find "$dir" -maxdepth 1 -type f -name 'bossman-*.sql.gz' -printf '%T@ %p\n' | sort -rn | tail -n +15 | cut -d' ' -f2-)"
-  [[ -z $old ]] || while IFS= read -r f; do rm -f -- "$f"; done <<<"$old"
+  # BOS-4053: unified retention and byte-ceiling prune across bossman-*, rebuild-* and daily/*.
+  prune_backups "$dir" || true
   ensure_daily_backup
 }
 
@@ -2921,6 +3069,8 @@ handle_phone_login() {
 
 main() {
   local req="$INBOX/request.json"
+  # BOS-4053: once a day, prune old rebuild-* dumps and enforce the backup byte ceiling before the host report reads them.
+  daily_prune_backups
   # What this host says about itself (BOS-427), refreshed every tick, so an owner card's steps can be
   # checked against the real folders before they reach the owner. BOS-2890: the report itself is
   # scripts/host-report.sh, which runs without root; this hands it the settings and log. A failure here
@@ -3178,10 +3328,26 @@ watch_ready_url() {
   printf 'http://%s:%s/api/ready' "$bind" "$port"
 }
 
-watch_check_ready_body() { # body: sets WATCH_PROBE_WHY; 0 if healthy leader
+WATCH_HELD=0
+WATCH_HELD_WORDS="This copy was moved away and is held on purpose: the watch does not restart it, send alerts or ping the heartbeat until the mark is cleared."
+
+# A moved-away copy (BOS-4041): standby with a reason. Standby with a null, missing or empty one is still a failure.
+watch_body_held() { # body
+  local flat
+  flat="$(LC_ALL=C tr -d '\n\r' <<<"$1")"
+  [[ $flat == \{*\} && $(jfield ok <<<"$flat") == True && $(jfield role <<<"$flat") == standby ]] || return 1
+  # The reason may hold escaped quotes, which jfield does not read.
+  LC_ALL=C grep -qE '"standbyReason"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)+"' <<<"$flat"
+}
+
+watch_check_ready_body() { # body: sets WATCH_PROBE_WHY and WATCH_HELD; 0 if healthy leader
   local body=$1 ok role
   ok="$(jfield ok <<<"$body")"
   role="$(jfield role <<<"$body")"
+  if watch_body_held "$body"; then
+    WATCH_HELD=1 WATCH_PROBE_WHY="this copy was moved away and is held on purpose"
+    return 1
+  fi
   if bluegreen_enabled; then
     if [[ $ok == True && $role == leader ]]; then return 0; fi
     if [[ $ok == True && $role == standby ]]; then WATCH_PROBE_WHY="server answered in standby mode instead of leader"; return 1; fi
@@ -3196,7 +3362,7 @@ watch_check_ready_body() { # body: sets WATCH_PROBE_WHY; 0 if healthy leader
 }
 
 watch_probe() { # Docker-free host probe first; Docker exec fallback only if host port unreachable and Docker responds
-  WATCH_PROBE_WHY=""
+  WATCH_PROBE_WHY="" WATCH_HELD=0
   local url out code body
   url="$(watch_ready_url)"
   out="$(curl -sS --max-time 5 -w '\n%{http_code}' "$url" 2>/dev/null)" || true
@@ -3243,11 +3409,24 @@ watch_cstate() { # service: timeout-bounded cstate
   timeout 10 docker inspect -f '{{.Id}} {{.State.StartedAt}} {{.RestartCount}} {{.State.OOMKilled}} {{.State.Running}} {{.State.ExitCode}}' "$id" 2>/dev/null || echo none
 }
 
-watch_colour_role() { # colour: timeout-bounded probe of a colour container
+watch_service_role() { # service: timeout-bounded probe of a server container; "held" for a moved-away copy
   local body
-  body="$(watch_compose exec -T "server-$1" node -e "fetch('http://127.0.0.1:3100/api/ready').then(async r=>{console.log(await r.text());process.exit(r.ok?0:1)}).catch(()=>process.exit(1))" 2>/dev/null || true)"
+  body="$(watch_compose exec -T "$1" node -e "fetch('http://127.0.0.1:3100/api/ready').then(async r=>{console.log(await r.text());process.exit(r.ok?0:1)}).catch(()=>process.exit(1))" 2>/dev/null || true)"
   [[ -n $body ]] || return 0
+  if watch_body_held "$body"; then echo held; return 0; fi
   jfield role <<<"$body"
+}
+
+watch_colour_role() { watch_service_role "server-$1"; } # colour
+
+watch_live_server_held() {
+  local live
+  if ! bluegreen_enabled; then
+    [[ $(watch_service_role server) == held ]]
+    return
+  fi
+  live="$(live_colour 2>/dev/null || true)"
+  [[ -n $live && $(watch_colour_role "$live") == held ]]
 }
 
 watch_db_healthy() {
@@ -3479,10 +3658,11 @@ watch_record_restart() { # epoch
   (umask 077; printf '%s\n' "$1" >>"$WATCH_RESTARTS_FILE"; chmod 600 "$WATCH_RESTARTS_FILE" 2>/dev/null || true) 2>/dev/null || true
 }
 
-watch_wait_leader() { # seconds
+watch_wait_leader() { # seconds: 0 leader, 1 not yet, 3 held on purpose
   local end=$((SECONDS + $1))
   while :; do
     if watch_probe; then return 0; fi
+    ((WATCH_HELD == 0)) || return 3
     ((SECONDS < end)) || return 1
     sleep "$BG_POLL_SECONDS"
   done
@@ -3525,6 +3705,7 @@ watch_wait_green_promote() { # colour seconds: wait for standby ready, then SIGU
   while :; do
     role="$(watch_colour_role "$c")"
     if [[ $role == leader ]]; then return 0; fi
+    if [[ $role == held ]]; then return 3; fi
     if [[ $role == standby ]]; then
       if [[ $(watch_colour_role "$other") != leader ]]; then
         log "Watch: server-$c started in standby; sending SIGUSR2 to promote it."
@@ -3542,7 +3723,7 @@ watch_wait_green_promote() { # colour seconds: wait for standby ready, then SIGU
   done
 }
 
-watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACTION W_RECOVERED W_TIMEOUT
+watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACTION W_RECOVERED W_TIMEOUT; 3 if held on purpose
   local cmd_to="${WATCH_CMD_TIMEOUT_SECONDS:-60}"
   local restart_to="${WATCH_CMD_TIMEOUT_SECONDS:-$((BG_STOP_SECONDS + 60))}"
   local cmd_rc=0 now_s
@@ -3579,6 +3760,7 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
       fi
       sleep "$BG_POLL_SECONDS"
       if watch_probe; then W_RECOVERED=1; return 0; fi
+      ((WATCH_HELD == 0)) || return 3
     fi
     lst="$(watch_cstate "server-$live")"
     lrun="$(running_of "$lst")"
@@ -3596,9 +3778,11 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
         cmd_rc=0
         watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
         if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
+        ((cmd_rc != 3)) || return 3
       fi
     else
       lrole="$(watch_colour_role "$live")"
+      [[ $lrole != held ]] || return 3
       if [[ $lrole == standby ]]; then
         orole="$(watch_colour_role "$other")"
         if [[ $orole == leader ]]; then
@@ -3629,6 +3813,7 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
           cmd_rc=0
           watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
           if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
+          ((cmd_rc != 3)) || return 3
         fi
       fi
     fi
@@ -3647,6 +3832,7 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
         return 1
       fi
     else
+      [[ $(watch_service_role server) != held ]] || return 3
       W_CAUSE="server_unresponsive" W_ACTION="restart_server"
       log "Watch: server is running but unresponsive; restarting server."
       cmd_rc=0
@@ -3658,11 +3844,10 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
       fi
     fi
   fi
-  if watch_wait_leader "$WATCH_RECOVERY_WAIT_SECONDS"; then
-    W_RECOVERED=1
-    return 0
-  fi
-  return 1
+  cmd_rc=0
+  watch_wait_leader "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
+  if ((cmd_rc == 0)); then W_RECOVERED=1; fi
+  return "$cmd_rc"
 }
 
 watch_write_state() {
@@ -3687,6 +3872,7 @@ watch_write_state() {
       printf 'last_paged=%s\n' "$WS_LAST_PAGED"
       printf 'last_alert_failed=%s\n' "$WS_LAST_ALERT_FAILED"
       printf 'last_evidence_file=%s\n' "$WS_LAST_EVIDENCE"
+      printf 'held=%s\n' "$WS_HELD"
     } >"$WATCH_STATE_FILE.tmp"
     chmod 600 "$WATCH_STATE_FILE.tmp"
     mv -f "$WATCH_STATE_FILE.tmp" "$WATCH_STATE_FILE"
@@ -3709,8 +3895,10 @@ watch_write_outbox() { # state(healthy|degraded|down|paused)
       "$(jstr "$WS_LAST_ID")" "$(jstr "$WS_LAST_STARTED")" "$rec_json" "$(jstr "$WS_LAST_CAUSE")" \
       "$(jstr "$WS_LAST_ACTION")" "$(jstr "$WS_LAST_OUTCOME")" "$p_bool" "$af_bool" "$ev_json")"
   fi
-  printf '{"version": 1, "checkedAt": %s, "state": %s, "consecutiveFails": %s, "alertChannel": %s, "heartbeatConfigured": %s, "downSince": %s, "pausedUntil": %s, "lastIncident": %s}\n' \
-    "$(jstr "$(now)")" "$(jstr "$st")" "$WS_FAILS" "$(jstr "$chan")" "$hb" "$ds_json" "$pu_json" "$inc_json" >"$OUTBOX/watch.json.tmp"
+  local held_json=""
+  [[ $WS_HELD != 1 || $st == paused ]] || held_json=", \"heldOnPurpose\": $(jstr "$WATCH_HELD_WORDS")"
+  printf '{"version": 1, "checkedAt": %s, "state": %s, "consecutiveFails": %s, "alertChannel": %s, "heartbeatConfigured": %s, "downSince": %s, "pausedUntil": %s, "lastIncident": %s%s}\n' \
+    "$(jstr "$(now)")" "$(jstr "$st")" "$WS_FAILS" "$(jstr "$chan")" "$hb" "$ds_json" "$pu_json" "$inc_json" "$held_json" >"$OUTBOX/watch.json.tmp"
   chmod 644 "$OUTBOX/watch.json.tmp"
   mv -f "$OUTBOX/watch.json.tmp" "$OUTBOX/watch.json"
 }
@@ -3737,8 +3925,23 @@ watch_deliver_down_alert() { # title body: sets WS_PAGED/WS_LAST_PAGED only when
   fi
 }
 
+# Held on purpose: no alert, no "back up" notice and no heartbeat; an open outage is dropped unreported.
+watch_close_held() { # uses watch_tick_inner's WS_* locals
+  ((WS_HELD == 1)) || log "Watch: $WATCH_HELD_WORDS"
+  [[ -z $WS_ACTIVE_ID ]] || WS_LAST_ID=""
+  WS_HELD=1 WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0
+  watch_write_state
+  watch_write_outbox "healthy"
+}
+
+watch_end_hold() {
+  ((WS_HELD == 1)) || return 0
+  WS_HELD=0
+  log "Watch: this copy is no longer held on purpose; watching normally again."
+}
+
 watch_tick_inner() {
-  local WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0 WS_STUCK_ALERTED=""
+  local WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0 WS_STUCK_ALERTED="" WS_HELD=0
   local WS_LAST_ID="" WS_LAST_STARTED="" WS_LAST_RECOVERED="" WS_LAST_CAUSE="" WS_LAST_ACTION="" WS_LAST_OUTCOME="" WS_LAST_PAGED=0 WS_LAST_ALERT_FAILED=0 WS_LAST_EVIDENCE=""
   local WATCH_PAUSED_UNTIL="" WATCH_PAUSED_REASON=""
   if [[ -f $WATCH_STATE_FILE && ! -L $WATCH_STATE_FILE ]]; then
@@ -3762,6 +3965,7 @@ watch_tick_inner() {
         last_paged) [[ $v == 1 ]] && WS_LAST_PAGED=1 ;;
         last_alert_failed) [[ $v == 1 ]] && WS_LAST_ALERT_FAILED=1 ;;
         last_evidence_file) WS_LAST_EVIDENCE=$v ;;
+        held) [[ $v == 1 ]] && WS_HELD=1 ;;
       esac
     done <"$WATCH_STATE_FILE"
   fi
@@ -3829,6 +4033,7 @@ watch_tick_inner() {
 
   # 1. Probe /api/ready (Docker-free first).
   if watch_probe; then
+    watch_end_hold
     watch_ntfy_refresh 0 || true
     if ((WS_PAGED == 1)); then
       log "Watch: Boss Man is answering again (was down since ${WS_DOWN_SINCE:-unknown}); sending recovery notice."
@@ -3848,6 +4053,13 @@ watch_tick_inner() {
     fi
     return 0
   fi
+
+  # Once held, a proxy that stops answering is no outage while the server itself still says it is held.
+  if ((WATCH_HELD == 1)) || { ((WS_HELD == 1)) && watch_live_server_held; }; then
+    watch_close_held
+    return 0
+  fi
+  watch_end_hold
 
   # Probe failed. Stand aside during deploys or active blue/green soak window.
   if ((deploy_active == 1)); then
@@ -3948,6 +4160,10 @@ watch_tick_inner() {
     if [[ -f $STATE/watch-rec.$$ ]]; then
       IFS=$'\t' read -r W_CAUSE W_ACTION W_RECOVERED W_TIMEOUT <"$STATE/watch-rec.$$" || true
       rm -f "$STATE/watch-rec.$$"
+    fi
+    if ((rec_rc == 3)); then
+      watch_close_held
+      return 0
     fi
     if ((rec_rc == 75 || rec_rc == 2)); then
       # Deploy lock, maintenance pause, or soak became active just before recovery; stand aside.

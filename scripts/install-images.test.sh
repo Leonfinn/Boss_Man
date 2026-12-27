@@ -17,6 +17,9 @@
 # BOS-2804: after the runner check it starts a second install (project "<project>b", own ports, front subnet and network) beside the
 # first, checks both answer and share no container name or pack volume, removes the second by its install label, and checks the first
 # and its runner are untouched.
+# BOS-4100: before the restore drill it runs the guide's one-off log-limit command for an install made before the limit (read out of
+# the guide's "Container log limit" section) on the first install, after giving db, backup and proxy a different cap to stand in for an
+# older install, and checks they take the 30 MB cap, the updater is not touched and /api/health still answers.
 # BOS-3838: last of all it runs the guide's backup and restore commands as written (the restore drill, read out of the guide's own code
 # blocks): made-up rows, a fresh backup, the keys archive, the copied backups, then steps 1 to 5 on a fresh third install, and checks the
 # rows, the keys and /api/health. Each command prints works or fails with its seconds; the ::notice line at the end has them all.
@@ -62,6 +65,35 @@ sock="$(BOSSMAN_DOCKER_SOCK=/run/user/1000/docker.sock docker compose --env-file
 echo "$cfg" | jq -e '.services.setup.network_mode == "none" and (.services.setup.cap_add == ["CHOWN"])' >/dev/null && ok "setup has no network and one capability" || bad "setup is not locked down"
 echo "$cfg" | jq -e '[.services.setup.volumes[] | select(.target == "/updater-key")] | length == 1' >/dev/null && ok "setup makes the updater's key" || bad "setup does not mount the updater key volume"
 echo "$cfg" | jq -e '.services.updater.cap_add == ["SETGID","SETUID"] or .services.updater.cap_add == ["SETUID","SETGID"]' >/dev/null && ok "the updater keeps only SETUID and SETGID" || bad "updater capabilities"
+# BOS-4805: the Update button needs an updater that can reach GitHub and write a temporary file, on a disk that is otherwise
+# read-only. beta.6 had no way out and beta.7 no temporary folder, so every button update failed on both. Prints one line per
+# problem; the two published files below prove it sees each of them.
+updater_problems() {
+  jq -r '. as $c | .services.updater as $u
+    | (if [$u.networks // {} | keys[] | select($c.networks[.].internal != true)] | length > 0 then empty else "no way out to the internet" end),
+      (if [$u.tmpfs // [] | .[] | select(test("^/tmp:(.*,)?size=[0-9]+[kmKM](,|$)"))] | length == 1 then empty else "no temporary folder with a size limit" end),
+      (if ($u.tmpfs // []) | length <= 1 then empty else "more than one writable folder in memory" end),
+      (if $u.read_only == true then empty else "its disk is not read-only" end)'
+}
+# Always a failure, with one exception: a release made before the fix does install, only its Update button cannot work, so a hand-started
+# Install test of it must not mark it "install test FAILED". .github/workflows/install-test.yml sets INSTALL_BEFORE_UPDATER_FIX=1 for
+# exactly those (it looks at the release's own commit); nothing else sets it, so this branch's own file is always held to the rule.
+updater_verdict() { # <problems> <1 when the release was made before the fix>: ok, note or fail
+  if [ -z "$1" ]; then echo ok; elif [ "$2" = 1 ]; then echo note; else echo fail; fi
+}
+probs="$(echo "$cfg" | updater_problems)"
+case "$(updater_verdict "$probs" "${INSTALL_BEFORE_UPDATER_FIX:-}")" in
+  ok) ok "the updater has a way out, one temporary folder with a size limit and a read-only disk" ;;
+  note) echo "NOTE the updater: $(echo "$probs" | tr '\n' ';' | sed 's/;$//; s/;/; /g'). This release was made before the fix (BOS-4805): it installs, but its Update button cannot work" ;;
+  *) bad "the updater: $probs" ;;
+esac
+for f in "beta6|no way out to the internet
+no temporary folder with a size limit" "beta7|no temporary folder with a size limit"; do
+  old="$(docker compose --env-file "$T/images.env" -f "scripts/fixtures/images-updater-${f%%|*}.yml" config --format json 2>&1 | updater_problems 2>&1)"
+  [ "$old" = "${f#*|}" ] && ok "that check fails on the ${f%%|*} updater ($(echo "$old" | tr '\n' ';' | sed 's/;$//; s/;/; /g'))" || bad "the updater check on ${f%%|*} says: $old"
+  [ "$(updater_verdict "$old" "") $(updater_verdict "$old" 1)" = "fail note" ] && ok "the ${f%%|*} updater is a failure, and only a note when the Install test says the release was made before the fix" \
+    || bad "the ${f%%|*} updater is judged '$(updater_verdict "$old" "")', and '$(updater_verdict "$old" 1)' for a release made before the fix"
+done
 # BOS-1227 (941c): compose owns the database, the proxy, the updater and setup, and nothing else. A server or launcher service here
 # would let `docker compose up` bring an old one back beside the updater's, which is the fight the design rules out.
 svcs="$(echo "$cfg" | jq -r '.services | keys | join(" ")')"
@@ -208,6 +240,14 @@ c_keys="$(pick 'tar czf -')" && c_cp="$(pick 'docker compose .* cp backup:/backu
   && c_untar="$(pick 'tar xzpf')" && c_dbup="$(pick 'up -d db$')" && c_load="$(pick '^gunzip -c .*exec -T db psql')" && c_up="$(pick 'docker compose .* up -d$')" \
   || { bad "restore drill: could not find all seven backup and restore commands in the guide"; exit 1; }
 [ "$(printf '%s\n' "$drill_cmds" | grep -c .)" = 7 ] && ok "the guide's backup and restore section has the 7 commands the restore drill runs, each found once" || { bad "the guide's backup and restore section has $(printf '%s\n' "$drill_cmds" | grep -c .) commands, not 7 (a new command needs a place in the restore drill)"; exit 1; }
+
+# BOS-4100: the guide's one-off command for an install made before the container log limit, read out of its own code block. It is part of
+# the no-Docker half too, so a guide edit that drops or rewords it fails the merge check and not only the real half below. It must be the
+# one command naming db, backup and proxy (never the updater, which a bare "up -d" could start again from an older image).
+log_cmds="$(awk '/^#### Container log limit/{s=1;next} /^##/{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+[ "$(printf '%s\n' "$log_cmds" | grep -c .)" = 1 ] && printf '%s\n' "$log_cmds" | grep -qE '^docker compose --env-file images\.env -f docker-compose\.images\.yml up -d db backup proxy$' \
+  && ok "the guide's container log limit section has one command: up -d db backup proxy" \
+  || { bad "the guide's 'Container log limit' section has $(printf '%s\n' "$log_cmds" | grep -c .) commands (want exactly 1: docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy)"; exit 1; }
 
 # ---- The real install ----
 if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then
@@ -358,6 +398,15 @@ if ! inst > "$T/inst1.log" 2>&1; then
 fi
 ok "install-images.sh installed and the server answers /api/health"
 grep -q 'made the keys' "$T/inst1.log" && ok "the script made the keys" || bad "the script did not say it made the keys: $(tr '\n' ';' < "$T/inst1.log" | cut -c1-500)"
+grep -Eq 'One-time setup code: [23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}(-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}){3}' "$T/inst1.log" && ok "the script printed the one-time setup code" || bad "the script did not print the one-time setup code: $(tr '\n' ';' < "$T/inst1.log" | cut -c1-500)"
+# BOS-4208: the really started server refuses a sign-up without the code (no account is made), and the guides' "print it again"
+# command, exactly as pasted, prints the same code. Its output is shown with the code masked.
+setup_refused="$(curl -sS -o "$T/setup-403.log" -w '%{http_code}' -H 'content-type: application/json' -d '{"username":"ci","password":"correct horse battery"}' "http://127.0.0.1:${INSTALL_HOST_PORT:-31100}/api/setup" 2>&1)"
+[ "$setup_refused" = 403 ] && ok "the server refuses a sign-up without the setup code" || bad "a sign-up without the setup code gave '$setup_refused', wanted 403"
+(cd "$T/install" && COMPOSE_PROJECT_NAME="$P" && export COMPOSE_PROJECT_NAME && docker compose --env-file images.env -f docker-compose.images.yml run --rm setup) > "$T/setup-again.log" 2>&1 || bad "running setup again"
+echo "--- setup run again (code masked):"; sed -E 's/(One-time setup code: ).*/\1XXXX-XXXX-XXXX-XXXX/' "$T/setup-again.log"
+code_line() { grep -oE 'One-time setup code: [A-Z0-9-]+' "$1" | tail -n 1; }
+[ -n "$(code_line "$T/setup-again.log")" ] && [ "$(code_line "$T/setup-again.log")" = "$(code_line "$T/inst1.log")" ] && ok "setup run again prints the same setup code" || bad "setup run again did not print the same setup code"
 grep -qxF 'BOSSMAN_BIND=127.0.0.1' "$T/install/images.env" && ok "the script wrote the address into images.env" || bad "images.env lacks BOSSMAN_BIND"
 # Read the files as uid 1000, the server's user (root without capabilities cannot read them), and compare only a hash.
 limg="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-launcher@$(grep '^BOSSMAN_LAUNCHER_DIGEST=' "$T/run.env" | cut -d= -f2)"
@@ -539,6 +588,37 @@ fi
 [ "$(docker inspect --format '{{.State.Running}}' "$R1")" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
 curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health" && ok "the first install still answers after the second was removed" || bad "the first install stopped answering after the second was removed"
 [ -n "$(docker volume ls -q --filter "name=^${P}_claude-pack\$")" ] && ok "the first install's pack volume is untouched" || bad "the first install's pack volume is gone"
+
+# BOS-4100: the guide's one-off command for an install made before the container log limit, run as written (read out of the guide, in the
+# install's own folder and project, the way the owner runs it). The first install already has the cap, so the older state is made first:
+# db, backup and proxy are recreated with a different cap (50m x 5, through the environment, which beats images.env), which stands in for
+# an install whose containers were made before the limit existed. Then the guide's command runs unchanged and must give all three
+# json-file 10m x 3, leave the updater's container alone (same id, still running) and leave /api/health answering. The 30 MB ceiling itself
+# is Docker's: this proves the owner's command reaches the three compose services, and that it does not recreate the updater.
+echo "--- container log limit: the guide's command for an install made before it (BOS-4100)"
+log_of() { docker inspect --format '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' "$1" 2>&1; }
+logs_of_three() { local s id out=""; for s in db backup proxy; do id="$(dc ps -q "$s")"; out="${out}${s}=$(log_of "${id:-none}"); "; done; echo "$out"; }
+updater_id_before="$(docker inspect --format '{{.Id}}' "${P}-updater")"
+( cd "$T/install" && COMPOSE_PROJECT_NAME="$P" BOSSMAN_LOG_MAX_SIZE=50m BOSSMAN_LOG_MAX_FILE=5 docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy ) > "$T/logcap-old.log" 2>&1 \
+  || { cat "$T/logcap-old.log"; bad "log limit: could not give db, backup and proxy the older cap"; exit 1; }
+older="$(logs_of_three)"
+case "$older" in "db=json-file 50m 5; backup=json-file 50m 5; proxy=json-file 50m 5; ") ok "log limit: db, backup and proxy now stand in for an older install (50m x 5)" ;; *) bad "log limit: the older cap was not applied: $older"; exit 1 ;; esac
+logcap_t0=$SECONDS
+( cd "$T/install" && COMPOSE_PROJECT_NAME="$P" bash -o pipefail -c "$log_cmds" ) > "$T/logcap-run.log" 2>&1; logcap_rc=$?
+logcap_secs=$((SECONDS - logcap_t0))
+cat "$T/logcap-run.log"
+[ "$logcap_rc" = 0 ] && ok "log limit: the guide's command works as written (${logcap_secs}s)" || { bad "log limit: the guide's command failed, exit $logcap_rc: $(tail -n 8 "$T/logcap-run.log" | tr '\n' ' ' | cut -c1-400)"; exit 1; }
+newer="$(logs_of_three)"
+[ "$newer" = "db=json-file 10m 3; backup=json-file 10m 3; proxy=json-file 10m 3; " ] && ok "log limit: db, backup and proxy now keep 3 files of 10 MB (30 MB): $newer" || bad "log limit: after the command: $newer"
+[ "$(docker inspect --format '{{.Id}}' "${P}-updater")" = "$updater_id_before" ] && ok "log limit: the updater's container was not recreated" || bad "log limit: the guide's command recreated the updater"
+[ "$(docker inspect --format '{{.State.Running}}' "${P}-updater")" = true ] && ok "log limit: the updater is still running" || bad "log limit: the updater is not running after the command"
+deadline=$((SECONDS + 120))
+until curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health"; do
+  [ "$SECONDS" -lt "$deadline" ] || { dc logs --tail 15 db; bad "log limit: /api/health did not answer within 2 minutes of the command"; exit 1; }
+  sleep 2
+done
+ok "log limit: the server answers /api/health after the command"
+echo "::notice title=container log limit (BOS-4100)::the guide's command, as written, took db, backup and proxy from 50m x 5 to json-file 10m x 3 in ${logcap_secs}s; updater untouched; /api/health answers; $(uname -m)"
 
 # BOS-3838: the restore drill. docs/35-install-from-images.md, "Daily database backup, copy-off and restore", gives copy-and-paste Docker
 # commands; this runs each one AS WRITTEN (read out of the guide's own code blocks, so a change to the guide changes what is run), with

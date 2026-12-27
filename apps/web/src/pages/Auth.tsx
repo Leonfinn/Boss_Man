@@ -9,6 +9,7 @@ export function Auth({ firstRun: firstRunProp, onDone }: { firstRun: boolean; on
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [again, setAgain] = useState("");
+  const [setupCode, setSetupCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -21,11 +22,15 @@ export function Auth({ firstRun: firstRunProp, onDone }: { firstRun: boolean; on
     setBusy(true);
     setError(null);
     try {
-      const res = await api<{ username: string }>(firstRun ? "/api/setup" : "/api/login", { method: "POST", body: { username, password } });
+      const res = await api<{ username: string }>(firstRun ? "/api/setup" : "/api/login", {
+        method: "POST",
+        body: firstRun ? { username, password, setupCode: setupCode.trim() } : { username, password },
+      });
       // The password is no longer needed, and the form can stay on screen while the app re-reads the
       // session (BOS-2689), so it isn't left holding a password and a full box blocks the resubmit.
       setPassword("");
       setAgain("");
+      setSetupCode("");
       onDone(res.username);
     } catch (err) {
       const status = err instanceof ApiError ? err.status : 0;
@@ -39,7 +44,10 @@ export function Auth({ firstRun: firstRunProp, onDone }: { firstRun: boolean; on
               : (err as Error).message,
       );
       // An owner account exists already: offer the sign-in form instead of a dead end.
-      if (err instanceof ApiError && err.code === "already_set_up") setSignIn(true);
+      if (err instanceof ApiError && err.code === "already_set_up") {
+        setSignIn(true);
+        setSetupCode("");
+      }
     } finally {
       setBusy(false);
     }
@@ -69,10 +77,34 @@ export function Auth({ firstRun: firstRunProp, onDone }: { firstRun: boolean; on
           )}
         </div>
         {firstRun && (
-          <div className="field">
-            <label htmlFor="password-again">Type the password again</label>
-            <input id="password-again" type="password" autoComplete="new-password" required value={again} onChange={(e) => setAgain(e.target.value)} />
-          </div>
+          <>
+            <div className="field">
+              <label htmlFor="password-again">Type the password again</label>
+              <input id="password-again" type="password" autoComplete="new-password" required value={again} onChange={(e) => setAgain(e.target.value)} />
+            </div>
+            <div className="field">
+              <label htmlFor="setup-code">Setup code</label>
+              <input id="setup-code" autoComplete="one-time-code" required placeholder="XXXX-XXXX-XXXX-XXXX" aria-describedby="setup-code-hint" value={setupCode} onChange={(e) => setSetupCode(e.target.value)} />
+              <small id="setup-code-hint" className="muted">
+                Printed when Boss Man installed.
+              </small>
+              <details>
+                <summary>Can't find the code?</summary>
+                <p className="muted">You can see it again. The code stays the same.</p>
+                <p>If you installed from ready-made images with a command, run this in the folder you installed it in:</p>
+                <pre className="chapter-text">
+                  <code>docker compose --env-file images.env -f docker-compose.images.yml run --rm setup</code>
+                </pre>
+                <p>If you built Boss Man from its code, run this in its folder:</p>
+                <pre className="chapter-text">
+                  <code>docker compose logs server | grep "One-time setup code"</code>
+                </pre>
+                <p>
+                  If you installed it as an app on TrueNAS, there is nothing to run: on the Apps screen, open <code>boss-man</code>. In <strong>Workloads</strong>, press <strong>View Logs</strong> on the <code>setup</code> row, then <strong>Connect</strong>.
+                </p>
+              </details>
+            </div>
+          </>
         )}
         {error && (
           <p className="error" role="alert">

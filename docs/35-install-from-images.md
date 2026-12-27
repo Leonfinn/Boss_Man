@@ -14,7 +14,7 @@ You need:
 
 - A **64-bit** machine (x86-64 or arm64) with **at least 4 GB of RAM**, running Linux. Docker Engine with Docker Compose v2; "Install Docker" below installs it.
 - Internet access from that machine.
-- A Claude account (a Pro or Max plan, or an Anthropic API key) for the first start: the CEO is a Claude Code agent. Other AI providers can be added later, under Settings → Secrets.
+- An AI account: a Claude Pro or Max plan, a Google AI plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A ChatGPT plan is planned but not available yet: use an OpenAI API key for now. A Claude Pro or Max plan is the easiest start, because the CEO is a Claude Code agent unless you change it.
 - A GitHub or Gitea account, only if your agents will work on code. A team that works on documents and research does not need one.
 - A browser on any computer that can reach the machine.
 
@@ -68,22 +68,22 @@ hostname -I
 It prints one or more addresses; use the first (usually `192.168.…` or `10.…`; the `172.…` ones belong to Docker). Then paste this one command. It finds the newest release (pre-releases included) and runs the `install-images.sh` file that release published:
 
 ```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash
+V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ]; then curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$V/install-images.sh" | bash -s -- --version "$V"; else echo "Nothing was downloaded: the newest Boss Man release could not be found. Wait a few minutes and paste the command again."; false; fi
 ```
 
 It needs only Docker with Compose, `curl` and `bash`: no `openssl`, `git`, `sudo` or source code. It makes `~/boss-man`, downloads `docker-compose.images.yml` and `images.env` from the release (and checks their signatures when `cosign` is installed; it says so when it is not), asks one question (the address the web page listens on: the address from above, or Enter for `127.0.0.1`, this machine only), writes `BOSSMAN_BIND` into `images.env` (with `BOSSMAN_INSECURE_COOKIES=1` when it is not `127.0.0.1`: login over plain `http://` on your own network; keep the port off the internet), makes the keys (section 3, step 1), starts the stack (step 3) and waits until `/api/health` answers, up to 15 minutes. It ends by printing the link to open and the command that copies the two keys to a file (see "Back up two volumes").
 
-For an unattended run, give the address after `bash -s --`; the command below fills in this machine's own address (the first one `hostname -I` prints), so it can be pasted as it is (BOS-4137: it used to show a `<host-ip>` placeholder, which a shell reads as a redirect). A machine without `hostname -I` uses the plain command above, or types an address after `--host`. With no `--host` and no terminal to ask on, the command stops at once with a sentence saying how to give it, before it makes the folder or downloads anything, so nothing is left half-installed. Use `127.0.0.1` for this machine only, or `0.0.0.0` for every address:
+For an unattended run, give the address with `--host`; the command below fills in this machine's own address (the first one `hostname -I` prints), so it can be pasted as it is (BOS-4137: it used to show a `<host-ip>` placeholder, which a shell reads as a redirect). A machine without `hostname -I` uses the plain command above, or types an address after `--host`. With no `--host` and no terminal to ask on, the command stops at once with a sentence saying how to give it, before it makes the folder or downloads anything, so nothing is left half-installed. Use `127.0.0.1` for this machine only, or `0.0.0.0` for every address:
 
 ```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --host "$(hostname -I | cut -d ' ' -f 1)"
+V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ]; then curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$V/install-images.sh" | bash -s -- --version "$V" --host "$(hostname -I | cut -d ' ' -f 1)"; else echo "Nothing was downloaded: the newest Boss Man release could not be found. Wait a few minutes and paste the command again."; false; fi
 ```
 
 The other options are `--port <port>` (default 3100), `--dir <folder>` (default `~/boss-man`), `--version <x.y.z>` (a release other than the newest) and `--yes` (ask nothing and, with no `--host`, listen on `127.0.0.1`). `BOSSMAN_DOCKER_SOCK=<path>` in front of `bash` is for a Docker whose socket is not `/var/run/docker.sock`; it is written into `images.env`.
 
 **Running it again is safe** (a week on, or after it stopped half way). With `docker-compose.images.yml` and `images.env` already in the folder, it keeps both (and ignores `--host` and `--port`: edit `images.env`), runs the keys step, which never replaces a key that exists, and the start command, which changes nothing that is running. It ends with a "kept as it was" list: the two files and each key it found, then the key copy command again ("if you have not copied them yet"): a first run that stopped at the wait for the server would otherwise never have shown it. It never installs a newer release over a running one: use Settings → Server and runner → Updates. A folder with only one of the two files is refused, because they must come from the same release.
 
-**The file is a release file.** It is signed in the release workflow like `images.env`, and is taken from the commit the release is made from. A release made before this one has no `install-images.sh`: the command then prints a `curl: (22)` error, and you use "Do it by hand" below. The same error appears if GitHub's release list does not answer (60 asks an hour per address): the newest release's name is then empty, so wait and paste it again. The pasted command itself fetches the script unchecked (that is how a pasted command works); `cosign verify-blob` on the downloaded file works as in section 1 if you want to check it first: download `install-images.sh` and `install-images.sh.sigstore.json` from the release page and verify the first with the second, with the same issuer and identity as the other two files.
+**The file is a release file.** It is signed in the release workflow like `images.env`, and is taken from the commit the release is made from. A release made before this one has no `install-images.sh`: the command then prints a `curl: (22)` error, and you use "Do it by hand" below. If GitHub does not name the newest release, the command downloads nothing, says so and ends with an error: wait and paste it again. The command finds the name in GitHub's releases feed (`releases.atom`), not GitHub's API, which answers one address only 60 times an hour, so everyone behind one office or VPN address shared that allowance (BOS-4825). It hands that name to the script with `--version`, so the script does not ask GitHub a second time (the `install-images.sh` of `v0.1.0-beta.7` and earlier would ask the API). The pasted command itself fetches the script unchecked (that is how a pasted command works); `cosign verify-blob` on the downloaded file works as in section 1 if you want to check it first: download `install-images.sh` and `install-images.sh.sigstore.json` from the release page and verify the first with the second, with the same issuer and identity as the other two files.
 
 Not yet confirmed by a person on a real host (5 Dec 2026). Covered by `scripts/install-images-script.test.sh` (a fake Docker, no daemon) and by the real install test below, which installs by running this script.
 
@@ -111,15 +111,20 @@ Go into one: type `cd`, a space and the pool's name (for example `cd tank`), the
 mkdir -p boss-man && cd boss-man
 ```
 
-Then find the newest release (the first line prints its tag, such as `v0.1.0-beta.3`; the same list is on the [release page](https://github.com/Leonfinn/Boss_Man/releases)) and download its two files, `docker-compose.images.yml` and `images.env`:
+Then find the newest release (these lines print its tag, which starts with `v`; every release is listed on the [release page](https://github.com/Leonfinn/Boss_Man/releases)) and download its two files, `docker-compose.images.yml` and `images.env`:
 
 ```
-V=$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4) && echo $V
-curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.images.yml
-curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env
+V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3)
+if [ -n "$V" ]; then
+  echo "$V"
+  curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.images.yml
+  curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env
+else
+  echo "Nothing was downloaded: the newest Boss Man release could not be found. Wait a few minutes and paste these lines again."
+fi
 ```
 
-The API lists releases newest first, pre-releases included (GitHub's `releases/latest` link skips pre-releases, so it does not work while every release is a beta). Both files are made and signed by the release. `images.env` holds the registry and the exact digest of every image; do not edit the digests.
+The releases feed lists them newest first, pre-releases included (GitHub's `releases/latest` link skips pre-releases, so it does not work while every release is a beta). Both files are made and signed by the release. `images.env` holds the registry and the exact digest of every image; do not edit the digests.
 
 Optional: check the signature before you trust them. This needs [cosign](https://docs.sigstore.dev/cosign/installation/) and is the only step that does. Download the two signature files of the same release into the same folder:
 
@@ -161,7 +166,9 @@ Run these in the folder with the two files.
    docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
    ```
 
-   It writes the master key into a Docker volume called `config` and the database password into a second one called `db-secret` (in a project named `boss-man`, they are `boss-man_config` and `boss-man_db-secret`). The database container gets only `db-secret`, so it never sees the master key. **Back up both volumes.** Without `master.key`, the secrets Boss Man stores cannot be read again, and without the database password the server cannot reach its database.
+   It writes the master key and a **one-time setup code** into a Docker volume called `config` and the database password into a second one called `db-secret` (in a project named `boss-man`, they are `boss-man_config` and `boss-man_db-secret`). The database container gets only `db-secret`, so it never sees the master key. The `setup` step prints the one-time setup code (`One-time setup code: XXXX-XXXX-XXXX-XXXX`); you will enter it on the "Create owner account" page so nobody else who reaches the server can claim it first. Once your owner account exists, the setup code stops working. **Back up both volumes.** Without `master.key`, the secrets Boss Man stores cannot be read again, and without the database password the server cannot reach its database.
+
+   When you use `install-images.sh`, it repeats the one-time setup code right below the web address at the end of the install, and prints a warning if the address you chose is a public internet address (rather than a private network address, loopback, or Tailscale `100.64.0.0/10`) because plain HTTP exposes sign-in traffic on the internet.
 
 2. If Boss Man is on a server or NAS, do this step. By default Boss Man listens only on the machine itself (`127.0.0.1`), so another computer cannot open it. This adds `BOSSMAN_BIND=0.0.0.0` (the page on every address of the machine) and `BOSSMAN_INSECURE_COOKIES=1` (login over plain `http://` on your home network; without it, login needs HTTPS) to the end of `images.env`, with no text editor. Keep the port off the internet.
 
@@ -203,7 +210,13 @@ Run these in the folder with the two files.
    hostname -I
    ```
 
-   Open `http://<that address>:3100` in a browser, for example `http://192.168.1.20:3100`, and create the owner account.
+   Open `http://<that address>:3100` in a browser, for example `http://192.168.1.20:3100`, enter the one-time setup code printed by `setup` (or `install-images.sh`), and create the owner account. Once the owner account exists, the setup code stops working.
+
+   Can't find the code? Run the command of step 1 again in the folder with `images.env`. It prints the same code and replaces nothing:
+
+   ```
+   docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
+   ```
 
 Company data (workspaces, agent sessions) lives in Docker volumes created by Boss Man's launcher, not in a folder you choose. List them with `docker volume ls`.
 
@@ -211,9 +224,98 @@ Company data (workspaces, agent sessions) lives in Docker volumes created by Bos
 
 Nothing installs by itself: Boss Man tells you about a new release (docs/23, "How you are told about a new release") and you press **Install** in Settings → Server and runner → Updates. Take a release from Boss Man's own update screen: the updater checks the signed release, downloads every image of it by digest, backs up the database, switches the server over, watches it for 15 minutes (going back by itself if it fails), and then moves the rest of the release: it checks the new network guard, replaces the launcher once no run is starting (it waits up to 10 minutes; if a run is still starting it tries again later and says so on the screen), and removes the previous release's runner and guard images that no container uses any more. Runners that are working are not touched; each one moves to the new runner and guard when it next restarts, and until then keeps the guard it has, so nothing opens up. Your data and keys stay, because they are in volumes.
 
-You do not run `docker compose pull` or `up -d` for a release any more, and you must not put an older `images.env` back over a running install: compose would start the older updater, which then moves itself forward to the release it recorded (it takes the release it last finished as the truth), but it is cleaner to leave the files alone. Do not run `setup` again; it is only for the first install (running it again is harmless, it keeps what exists).
+You do not run `docker compose pull` or `up -d` for a release any more, and you must not put an older `images.env` back over a running install: compose would start the older updater, which then moves itself forward to the release it recorded (it takes the release it last finished as the truth), but it is cleaner to leave the files alone. You do not need `setup` again; it is only for the first install, or to print a lost setup code before the owner account exists (running it again is harmless, it keeps what exists).
+
+**Going back after an update.** For 15 minutes after the switch, the updater watches the new version. If it stops answering for about a minute, the updater switches back to the previous version by itself. After those 15 minutes there is no switch back in the app: the previous version stays on the machine, stopped, until the next update removes it.
+
+To return to an earlier version after that, restore a backup into a fresh install of that version. **You lose everything Boss Man recorded after that backup. The backup holds the database only. Agents' working files and any work not yet merged or pushed to your git host are not in it, whatever their age, so merge or push what you want to keep first. Clearing this machine deletes them for good; using a new machine keeps the old copy until you are happy.**
+
+1. Copy the two key volumes and the database backups off the machine, as "Daily database backup, copy-off and restore" below shows. Do this first: "Start again from nothing" deletes the backups too.
+2. If you are using a new machine, stop the old install before starting the new one, so only one Boss Man is live. Stop the updater first, because its watch starts a stopped server again, then the launcher, then everything else with the install label. `docker compose down` is not enough: Compose does not own the server or the launcher. These commands use the default project name `boss-man`; if you set `COMPOSE_PROJECT_NAME`, use your name in place of `boss-man`. An install first made with 0.1.0-beta.1 or 0.1.0-beta.3 may name the updater and launcher containers `updater` and `launcher` instead of `boss-man-updater` and `boss-man-launcher`: use those names in the first two commands, stopping the updater first. **Not yet confirmed on a real Docker host.**
+
+   ```
+   docker stop boss-man-updater
+   ```
+
+   ```
+   docker stop boss-man-launcher
+   ```
+
+   ```
+   docker ps -q --filter label=com.bossman.install=boss-man | xargs -r docker stop -t 60
+   ```
+
+3. Use the new machine, or clear this one with "Start again from nothing".
+4. Follow section 1 by hand, not the one command, which would start Boss Man before the restore. In place of the line that starts `V=$(curl`, type `V=` and the earlier release's tag, for example `V=v0.1.0-beta.6`. Then do section 2, and section 3, step 2 if you need it.
+5. Follow "Restore onto a fresh install" below. At its step 4, load the `bossman-` file made just before the update (its name holds the date and time in UTC), not the newest `daily-` file. The updater keeps the last 3.
+
+The restore steps were confirmed on a Debian 12 machine with Docker 29.1.2 (x86) on 20 December 2026, with a 0.1.0-beta.5 backup restored into the newer 0.1.0-beta.6. Going back to an older release this way is not yet confirmed.
+
+**The updater updates itself last, and repairs its own network connection.** The new updater checks that its container is on the updater's own Docker network, under the right names, as soon as it has taken over from the old one, at every later start, and every 5 minutes while it runs. If it is not, it reconnects itself; you do nothing. If a reconnect fails, the updater records one notice: "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." The notice never replaces a different problem already recorded, and it clears by itself once the connection is back. The Updates screen shows the notice too, even after the updater has updated itself and is idle, until the connection is back or you press **Got it**. The updater's log stays useful for diagnosis: `ensuring self-network failed` is a failed try, and `re-attached` means it is connected again.
 
 The **Build and update runners** button in Settings builds images from source on the machine. It does not apply to this install, because there is no source here.
+
+#### Updating when the Install button fails (installs made from 0.1.0-beta.5, or any later release without the fix)
+
+On these installs the button cannot work until the owner does one step by hand (BOS-4805). To see which an install is, run `grep -c '/tmp:size=16m' docker-compose.images.yml` in the folder with `images.env`: 0 means it was made before the fix and needs the step, 1 or more means it has the fix. An updater from before the fix has a read-only disk and no temporary folder, so it cannot check a release's signature. In beta.5 and beta.6 it also has no network with a way out, so it cannot download a release either. An updater made by such a release has the same faults, so a repair on the machine holds only until the next update, unless that update is to a release with the fix.
+
+From the first release with the fix, the way out is one paste: it puts the new release's two files in place and the new updater moves the server by itself. The block is in the website guide [Updating and backups](../apps/site/src/guides/updates-and-backups.md), under "Updating when the Install button fails". `scripts/updater-press.sh --by-hand` runs that same block, taken from the guide, against a real older install. The block moved installs of beta.5 and of beta.6 to beta.7 on an x86 Debian 12 host (Docker 29.1.2) and on an arm64 Debian 13 host (a Raspberry Pi 4, Docker 29.10.2), 26 Dec 2026, with the fixed install file and updater supplied by the test because no release had them yet. Not yet confirmed: the Install button after this step, starting from beta.7 or later, TrueNAS and Proxmox.
+
+Nobody should have to repeat the step: an updater with the fix gives the next one its temporary folder, and one that finds itself without its network joins it when it starts. The joining part is covered by unit tests only and is not yet confirmed on a real install: in every real run so far the updater already had its network when it started.
+
+**Until a release with the fix is out**, these steps give the updater what it lacks. Confirmed exactly as written on one x86 Debian 12 host (Docker 29.1.2, Compose 5.0.0), 25 Dec 2026, on installs of beta.6 and beta.7. Not tested: beta.5 (its install file is the same as beta.6's), ARM, TrueNAS and Proxmox. Back up first, run them in the folder with `images.env`, and not during an update or its 15-minute watch. If you changed the project name, use yours in place of `boss-man`.
+
+1. **On beta.5 or beta.6**, paste this, then press **Install** and wait until the 15-minute watch is over:
+
+   ```
+   cat > update-fix.yml <<'EOF'
+   services:
+     updater:
+       networks: [updater, front, launcher, egress]
+       tmpfs:
+         - /tmp:size=16m
+       environment:
+         UPDATER_EGRESS_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_egress
+   networks:
+     egress: {}
+   EOF
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
+   ```
+
+2. **After that update**, the updater has replaced itself and lost the repair. This puts beta.7's own files in place, with your settings lines carried across, and repairs the new updater:
+
+   ```
+   V=v0.1.0-beta.7
+   mkdir -p before-update-fix && cp -n images.env docker-compose.images.yml before-update-fix/
+   curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.images.yml
+   curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env
+   awk -F= 'NR==FNR { if (/^[A-Za-z_]/) new[$1]=1; next } /^[A-Za-z_]/ && !($1 in new)' images.env before-update-fix/images.env >> images.env
+   cat > update-fix.yml <<'EOF'
+   services:
+     updater:
+       tmpfs:
+         - /tmp:size=16m
+   EOF
+   docker rm -f boss-man-updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env rm -sf updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
+   ```
+
+3. **On an install made from beta.7** (or from a later release without the fix, which is not tested), paste only this:
+
+   ```
+   cat > update-fix.yml <<'EOF'
+   services:
+     updater:
+       tmpfs:
+         - /tmp:size=16m
+   EOF
+   docker rm -f boss-man-updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env rm -sf updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
+   ```
+
+Added settings lines are carried over. A value you changed on a line the release also has is not, and changes made inside `docker-compose.images.yml` are replaced. Until you move to a release with the fix, add `-f update-fix.yml` to every later `docker compose` command, or the repair is dropped. The line that removes the updater is a stopgap: an updater that has replaced itself keeps its name, and compose then refuses to start another (BOS-4820).
 
 #### Moving an install made with an earlier compose file (server and launcher run by compose)
 
@@ -238,6 +340,32 @@ Runners keep their company data (it is in volumes); the new launcher picks them 
 
 Back up `config` (the master key) and `db-secret` (the database password) after the first install, and keep the copies somewhere other than this machine. They are small. Keep them together with the database volume's backup: if you lose only `db-secret`, `setup` would make a new password, which the existing database refuses, and the server could not start. If that happens, restore `db-secret` from your backup. Without a backup the database password cannot be recovered, and the database volume would have to be recreated, which loses its data.
 
+#### If the master key is lost
+
+If `master.key` is missing or empty while the database password is still there, `setup` stops with "Setup stopped and made no new key": a new key could not read any stored secret. Put the saved key back from your `boss-man-keys.tgz`, in the folder that holds it. Only the master key is taken out; the database password on the machine stays as it is:
+
+```
+docker run --rm -v boss-man_config:/to/config -v "$PWD":/from:ro pgvector/pgvector:0.8.7-pg17-bookworm tar xzpf /from/boss-man-keys.tgz -C /to ./config
+```
+
+Then restart Boss Man's running containers (stopped ones, such as a standby server, stay stopped):
+
+```
+docker ps -q --filter label=com.bossman.install=boss-man | xargs -r docker restart
+```
+
+On TrueNAS, in **System → Shell**, the project name is `ix-boss-man`. Run the same two steps with that name. If the app is not on the Apps screen because its install failed on this message, run only the first one, then install it again with Install via YAML.
+
+```
+docker run --rm -v ix-boss-man_config:/to/config -v "$PWD":/from:ro pgvector/pgvector:0.8.7-pg17-bookworm tar xzpf /from/boss-man-keys.tgz -C /to ./config
+```
+
+```
+docker ps -q --filter label=com.bossman.install=ix-boss-man | xargs -r docker restart
+```
+
+Without a saved copy the key cannot be recovered: remove the install ("Start again from nothing") and begin afresh. Not yet confirmed on a real host (22 Dec 2026).
+
 ### Runner add-ons: the browser tools (optional)
 
 The browser add-ons (agent-browser and WebKit, see [docs/12-runner-add-ons.md](12-runner-add-ons.md)) need no source checkout and no command on the machine. Each release also publishes a second runner image, `boss-man-runner-addons`, with both add-ons built in. It is much bigger than the plain runner, so it is downloaded only when you ask for it. *Confirmed on: nothing yet. Not yet confirmed on a real image install on any host kind, including arm64.*
@@ -261,7 +389,7 @@ Boss Man builds this image only for a release (not for every change), on both am
 
 Compose runs a small `backup` service (the database's own image). Every 15 minutes it checks the newest `daily-*.sql.gz` file in the `backups` volume and, when that is over 24 hours old, makes a new one. It keeps the newest 14 (`BOSSMAN_BACKUP_KEEP` in `images.env` changes that), writes the time to Settings → Server, and so the "backup overdue" card closes by itself once the first backup exists (within about 15 minutes of the first start). The updater's own pre-update dumps (`bossman-*.sql.gz`, the last 3) live in the same volume and are never deleted by it. The files stay on this machine, so a disk that fails takes them too: copy them off.
 
-An install made before this service existed gets it by downloading the new `docker-compose.images.yml` from the release page and running the start command again (section 3, step 2). Nothing else changes.
+An install made before this service existed gets it by downloading the new `docker-compose.images.yml` from the release page and running the start command again (section 3, step 3). Nothing else changes.
 
 These commands use the default project name `boss-man`, so the volumes are `boss-man_config`, `boss-man_db-secret` and `boss-man_backups`. If you set `COMPOSE_PROJECT_NAME`, use that name instead. Run them in the folder with the two files. The key copy, the backup copy and all five restore steps below were confirmed on a real host: a Debian 12 machine with Docker 29.1.2 (x86), on 20 December 2026. A backup the install made by itself, from release 0.1.0-beta.5 with a company, two tickets and a wiki page in it, was restored into a clean install on release 0.1.0-beta.6. The server came up healthy and the company, both tickets and the wiki page were in the database afterwards. Signing in through the browser with the old owner account was not tried in that test.
 
@@ -279,7 +407,7 @@ docker compose --env-file images.env -f docker-compose.images.yml cp backup:/bac
 
 Move `boss-man-keys.tgz` and the `boss-man-backups` folder to another machine or an external disk. `boss-man-keys.tgz` holds the master key and the database password, so keep it as private as a password manager export. Keep the keys file together with the database backups from the same time.
 
-**Restore onto a fresh install.** Install as in sections 1 and 2 on the new machine, but do not run step 5 (start) yet, and put your two copies in the folder. Then, one at a time:
+**Restore onto a fresh install.** Install as in sections 1 and 2 on the new machine, but do not start Boss Man yet (section 3, step 3), and put your two copies in the folder. Then, one at a time:
 
 1. Make the volumes with a new key (the next step replaces it):
 
@@ -299,7 +427,7 @@ Move `boss-man-keys.tgz` and the `boss-man-backups` folder to another machine or
    docker compose --env-file images.env -f docker-compose.images.yml up -d db
    ```
 
-4. Load the newest database file (replace the file name with yours from `boss-man-backups`):
+4. Load the database file you chose (replace the file name with yours from `boss-man-backups`; for a backup from before an update, see "Going back after an update" above):
 
    ```
    gunzip -c boss-man-backups/daily-2026-01-01-0300.sql.gz | docker compose --env-file images.env -f docker-compose.images.yml exec -T db psql -U bossman -d bossman
@@ -321,12 +449,16 @@ Pushes to your phone through your own ntfy server come as one more release file,
 
 The built-in `updater` container checks Boss Man every minute (through `proxy` at `/api/ready`, requiring a leader answer). It stands aside during initial boot, updates, colour switches, soaking trials and rollbacks.
 
+**Not yet confirmed on a real host (24 Dec 2026).** The automatic restart, the promotion and the limit on a server that keeps crashing, as described below, have been tested against a fake Docker only.
+
 If Boss Man stops answering for 3 consecutive minutes (about 3 minutes):
 
 - The updater saves redacted diagnostics (container states, exit codes and the last 40 log lines of the live server) into its `updater-state` volume (`watch-evidence.log`, rotated once to `watch-evidence.prev.log`, capped at 256 KiB per file / 512 KiB total).
 - If the database container is stopped or unhealthy, the updater does **not** restart the server or database — it alerts your phone straight away.
-- Otherwise, it makes up to 2 automatic start or restart attempts per outage (at most 3 in any rolling 24-hour window), promoting a restarted server colour if it boots in standby.
-- If automatic recovery does not restore Boss Man, the updater sends **one** urgent alert to your phone (and **one** notice when Boss Man answers again). Once you configure ntfy in Settings → Notifications, Boss Man automatically shares that publish route with the updater; you can also set `NTFY_ALERT_URL` or `WEBHOOK_URL` in `images.env`.
+- Otherwise, it makes up to 2 automatic start or restart attempts per outage (at most 3 in any rolling 24-hour window), promoting a restarted server colour if it boots in standby. A server that starts and stops again and again counts as the same outage: after the 2 attempts you are alerted.
+- If automatic recovery does not restore Boss Man, the updater sends **one** urgent alert to your phone (and **one** notice when Boss Man answers again; if a back-up notice fails to send, the updater retries it automatically on subsequent healthy minutes up to 10 times). Once you configure ntfy in Settings → Notifications, Boss Man automatically shares that publish route with the updater; you can also set `NTFY_ALERT_URL` or `WEBHOOK_URL` in `images.env`. With both a phone route and a webhook, either one taking the message counts as told, so you are not sent it twice.
+- Settings → Server and runner → Updates shows **Route saved** until a real alert has been delivered on the route it names, then **Connected**. A webhook taking the message does not make ntfy read Connected, and a later failure on the route turns it back to Route saved.
+- A typo or invalid value in an optional watch setting in `images.env` (`HEARTBEAT_URL`, `WEBHOOK_URL`, `NTFY_ALERT_*`, `WATCH_*`, or `UPDATER_EGRESS_NETWORK`) never stops the updater from starting: only that setting is ignored or falls back to its default, and a warning names the setting on Settings → Server and runner → Updates.
 
 **Known limit — stuck Docker daemon or dead host:** because the updater runs inside Docker, it cannot see or report a stuck Docker daemon or a dead host. An outside dead-man-switch heartbeat (`HEARTBEAT_URL` in `images.env`, pinged on every healthy minute) is the only cover for a stuck Docker daemon or a dead host on an images install. Settings → Server and runner → Updates shows whether your outside heartbeat is set. The `updater` container joins a dedicated `egress` network so it can reach outside heartbeat and alert addresses (even when `HEARTBEAT_URL` is not set).
 
@@ -352,10 +484,32 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 | `BOSSMAN_DOCKER_SOCK` | The Docker socket on this machine. Default `/var/run/docker.sock`. Set it if your Docker's socket is somewhere else (for example Docker Desktop on macOS keeps one in your home folder). |
 | `BOSSMAN_BIND`, `BOSSMAN_HOST_PORT` | Which address and port the web page uses. |
 | `BOSSMAN_RUNNER_MEMORY` and the other `BOSSMAN_RUNNER_*` | Runner limits; see "Memory limits" in [docs/00-first-time-install.md](00-first-time-install.md). |
+| `BOSSMAN_LOG_MAX_SIZE`, `BOSSMAN_LOG_MAX_FILE` | How much log Docker keeps for each compose service (default 10m and 3 files, so at most 30 MB each). Docker enforces it, so a container cannot pass it. The containers Boss Man makes itself keep the fixed 10m × 3. |
 | `HEARTBEAT_URL` | Optional dead-man-switch URL pinged by the updater on every healthy minute. Covers a stuck Docker daemon or dead host (the updater itself runs inside Docker and cannot see those). Settings → Server and runner → Updates shows whether this is set. Installs made before this release must download the newer `docker-compose.images.yml` from the release page first. |
-| `WATCH_ENABLED` | `1` (default) keeps the updater's server watchman on; `0` turns it off. |
+| `WATCH_ENABLED` | `1` (default) keeps the updater's server watchman on; `0` turns it off. `true`/`false`, `yes`/`no` and `on`/`off` work too. |
 | `WATCH_DOWN_TICKS`, `WATCH_RECOVERY_WAIT_SECONDS`, `WATCH_MAX_ATTEMPTS`, `WATCH_MAX_DAILY`, `WATCH_NOTIFY_ON_RECOVERY` | Optional watchman limits: consecutive missed minutes before recovery (`3`, range `1`–`30`), recovery wait (`45`, range `5`–`300`), max restarts per outage (`2`, range `0`–`10`), max restarts per 24 hours (`3`, range `0`–`50`), and whether to send a phone notice even on silent auto-recovery (`0` or `1`). |
 | `NTFY_ALERT_URL`, `NTFY_ALERT_TOPIC`, `NTFY_ALERT_TOKEN`, `WEBHOOK_URL` | Optional explicit phone/webhook outage alert targets for the updater watchman (used instead of or alongside the ntfy route synced automatically from Settings → Notifications). |
+
+#### Container log limit: when an existing install gets it
+
+Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) of log; Docker enforces it once applied, so no runtime growth alert is needed.
+
+- **A new install** has the 30 MB limit on every container from the first start, and keeps it across restarts and updates. Nothing extra is needed from you.
+- **An install made before it existed** is checked automatically by the updater (read-only: it never touches your database volume or backups). If `db`, `backup` or `proxy` has no log limit at all, Docker keeps its log until the disk fills, so Boss Man shows a notice on **Settings → Server and runner → Updates** and sends one alert, both naming the containers and the exact one-off command below (`setup` is named beside them if its container is still there). A limit you set yourself with `BOSSMAN_LOG_MAX_SIZE` and `BOSSMAN_LOG_MAX_FILE`, larger or smaller than 30 MB, is a limit: no notice. An older install picks the limit up in three parts, because different things recreate different containers:
+  1. **`db`, `backup`, `proxy`:** compose owns them, and pressing **Install** never recreates them. Download the new `docker-compose.images.yml` from the [release page](https://github.com/Leonfinn/Boss_Man/releases) into the install folder and run this once. **It restarts the database, so Boss Man is offline while that happens**, usually under a minute (16 and 17 seconds on GitHub's two test machines, 23 Dec 2026): pick a quiet moment. It names the three services so it cannot touch the updater, which the updater replaces itself and which a bare `up -d` could start again from an older image, and it leaves your `db-data` volume and `backups` volume untouched. Once applied, the Updates-page notice clears by itself on the next check, about 5 minutes later. (`setup` is not in the list: it only runs when you ask for it, so it takes the limit the next time you run it.)
+
+     ```
+     docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy
+     ```
+
+     On a [TrueNAS app install](#truenas-scale) this changes the containers but not the file saved on the Apps screen. If TrueNAS makes the app again from that file, the limit is lost and the notice comes back: run the command again. Read from TrueNAS's documentation and code, not yet confirmed on a real TrueNAS machine (24 Dec 2026).
+
+  2. **Each company's network guard:** it gets the limit when that company's runner next restarts after the update that brings the new launcher.
+  3. **`launcher` and `updater`:** the updater recreates them, and the first update after this change is still made by the older updater, so they get the limit at the next update after that one. Pressing **Install** as usual does steps 2 and 3; only step 1 needs the one-off command.
+
+  The server's two colours and the runners already had the limit.
+
+*Not yet confirmed on a real host by hand, 24 Dec 2026.* Every GitHub run of `scripts/install-images.test.sh` runs the command in step 1 as written, on clean plain-Linux machines (amd64 and arm64). It first gives `db`, `backup` and `proxy` a different cap, then runs the command and checks they keep 3 files of 10 MB, the updater is not recreated and the server still answers.
 
 ## Claude Code is downloaded from Anthropic on first start
 
@@ -378,72 +532,115 @@ On Ubuntu or Debian, install Docker with the lines under "Install Docker" above,
 
 ### TrueNAS SCALE
 
-**TrueNAS installs Boss Man as an app, from its Apps screen (Install via YAML, which takes a Docker Compose file).** Why (BOS-3735, 13 Dec 2026): the owner asked that TrueNAS follow TrueNAS's own guidelines, which put an app on the Apps screen, not in a shell, so TrueNAS shows it, starts it with the machine and lists its logs. The one command is no longer the lead (it has never run on a real TrueNAS machine). **Nothing on this route has been run on a real TrueNAS machine yet: the screen steps are checked against TrueNAS's own documentation for 25.10 "Goldeye" (the Custom App screens, 13 Dec 2026) and its source code, and every one is "not yet confirmed" until someone sees it on a real screen.** The file the steps make was checked here with `docker compose config` (the check TrueNAS runs on it); nothing was started, because the runner has no Docker daemon.
+**TrueNAS installs Boss Man as an app, from its Apps screen (Install via YAML, which takes a Docker Compose file).** Why (BOS-3735, 13 Dec 2026): the owner asked that TrueNAS follow TrueNAS's own guidelines, which put an app on the Apps screen, not in a shell, so TrueNAS shows it, starts it with the machine and lists its logs. The one command is no longer the lead (it has never run on a real TrueNAS machine). **Nothing on this route has been run on a real TrueNAS machine yet: the screen steps are checked against TrueNAS's own documentation for 25.10 "Goldeye" (the Custom App screens, 13 Dec 2026) and its source code, and every one is "not yet confirmed" until someone sees it on a real screen.** **No shell is needed to install (BOS-4545, 22 Dec 2026).** The owner's ruling that day: TrueNAS recommends installing a custom Compose app through its web page, not from a shell. Each release therefore carries one more file, `docker-compose.truenas.yml`, made and signed by the release workflow from the signed `release.json` (`scripts/render-truenas-compose.sh`, with the overlay `deploy/truenas-apps.yml`). Everything TrueNAS would otherwise ask a shell to fill in is already written into it: the registry, every image digest, the project name `ix-boss-man`, `BOSSMAN_BIND=0.0.0.0` and `BOSSMAN_INSECURE_COOKIES=1`, port 3100, and no `${...}` left, so TrueNAS's own `docker compose config` accepts it with no settings file (the release's `docker-compose.images.yml` fails that check with "required variable BOSSMAN_REGISTRY is missing a value", seen with Compose 5.7). The one-off `setup`, which makes the master key, the database password and the one-time setup code for the owner account, is part of the file: it runs at every start, **never replaces a key that exists** (`apps/launcher/src/setup.ts`, `writeOnce`), and the database and the updater start only after it has finished. It then shows as an exited container, `ix-boss-man-setup-1`, with exit code 0; that is normal, not a fault. **Checked here (22 Dec 2026): the file passes `docker compose config` with an empty environment, and its key step, project name and start order are tested (`scripts/render-truenas-compose.test.sh`). Not yet confirmed on a real TrueNAS machine: that the Apps screen accepts it, and how its app card shows the exited key step.** Only releases made after this change carry the file; an older release does not, and the guide for those is "Older release or no file" below.
 
-What you need: TrueNAS SCALE 24.10 or newer, with a pool chosen for apps (Apps → Configuration → Choose Pool; Docker answers only after that), and a shell: **System → Shell** (root; not yet confirmed that a newer TrueNAS still gives root there).
+What you need: TrueNAS SCALE 24.10 or newer, with a pool chosen for apps (Apps → Configuration → Choose Pool; Docker answers only after that), and a browser on any computer that can reach the NAS. No shell, no dataset and no download to the NAS.
 
-**Why the shell is still needed once.** TrueNAS accepts a pasted file only if `docker compose config` accepts it with no settings file next to it. The release's `docker-compose.images.yml` gets its image names from `images.env`, so TrueNAS refuses it as it is ("required variable BOSSMAN_REGISTRY is missing a value", seen here with Compose 5.7). The steps below make the shell fill those names in, once, and give you a file that has them all. The keys are made in the shell too, because the file TrueNAS runs has no one-off key step.
+1. In your browser, open the [releases page](https://github.com/Leonfinn/Boss_Man/releases). The newest release is at the top, pre-releases included. Under **Assets** of that release, open `docker-compose.truenas.yml`. If your browser shows the text, select all of it and copy it. If it saves the file instead, open the saved file in any text editor, select all of it and copy it. (Not yet confirmed which of the two GitHub does for this file.) Copy the whole file, about 400 lines, starting at the comment lines `# Boss Man ... for TrueNAS SCALE`. If the release has no such file, see "Older release or no file" below.
 
-1. Make the folder on a dataset and download the release's two files into it: section 1 above, "On TrueNAS, make it on a dataset instead". Run every later command in that folder.
+2. In the TrueNAS web page: **Apps → Discover Apps**, then the three-dot menu beside **Custom App**, then **Install via YAML**. Type `boss-man` as the **Name**; it must be exactly that, because TrueNAS runs the app as the Compose project `ix-boss-man` and every volume, network and container name of Boss Man comes from that name. Paste the file into **Custom Config** and press **Save**. The first start downloads the images, so it takes a few minutes. (Screen names from TrueNAS's 25.10 documentation; not yet confirmed on a real screen, and not yet confirmed where 24.10 puts the button.)
 
-2. TrueNAS runs every app as a Compose project named `ix-` and then the name you give the app, and every Docker volume, network and container name of Boss Man comes from that project name. So the app must be called `boss-man`, and the file must say `ix-boss-man`. This adds that name, and the two settings of section 3, step 2, to `images.env`:
+3. Wait for the app to be up. On the Apps screen the `boss-man` app should show it running. Its **Workloads** card lists `db`, `proxy`, `updater`, `backup` and `setup`. The server (`ix-boss-man-server-blue`) and the launcher (`ix-boss-man-launcher`) are **not** on it: the updater makes them without Compose's project label, which is what TrueNAS lists by. The key step, `setup`, shows **Exited** (exit code 0). (Read from TrueNAS's source for 24.10, 25.04 and 25.10, not seen on a real screen. If the card says the app failed because that container exited, that is a fault of the card, not of Boss Man: open its log, which says "Setup is done", and tell the Boss Man team, without the line that holds the setup code.)
 
-   ```
-   printf '\nCOMPOSE_PROJECT_NAME=ix-boss-man\nBOSSMAN_BIND=0.0.0.0\nBOSSMAN_INSECURE_COOKIES=1\n' >> images.env
-   ```
+4. Open `http://<NAS address>:3100` in a browser (your NAS's address is the one you use for the TrueNAS page) and create the owner account. The first page can take a few minutes to answer. The page asks for the **one-time setup code**, which `setup` wrote in its log: open the `boss-man` app, and in the **Workloads** card press **View Logs** on the `setup` row, then **Connect**. Copy the code from the line that starts `One-time setup code:`. Once the owner account exists, the code stops working. (Not yet confirmed on a real screen.)
 
-   Boss Man listens on port 3100. TrueNAS's own web page uses 80 and 443. This prints nothing when 3100 is free; if it prints a line, see [docs/06](06-install-truenas.md) for another port:
+That is the whole install: no shell, no dataset, no download to the NAS.
 
-   ```
-   ss -tlnp | grep -E ':3100\b'
-   ```
+**If port 3100 is already in use** the install fails. TrueNAS's message only says that the `up` action failed and names a log file; the usual cause is "port is already allocated". TrueNAS takes an app whose first start failed off the Apps screen again (read from its source code, not run), so run Install via YAML again, with the same name, and before you press Save change the number in quotes on the line `published: "3100"` (under `target: 3100`) to a free one, such as `3102`. Then use that port in the browser. Do not change `target`.
 
-3. Make the keys (section 3, step 1; the same command, which now makes the volumes `ix-boss-man_config` and `ix-boss-man_db-secret`):
+**Check the file's signature (optional).** Do this on your own computer, before you paste. It needs [cosign](https://docs.sigstore.dev/cosign/installation/). Download `docker-compose.truenas.yml` and `docker-compose.truenas.yml.sigstore.json` from the same release into one folder, run this there, and copy the text to paste from that saved file. It should print `Verified OK`:
 
-   ```
-   docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
-   ```
+```
+cosign verify-blob --bundle docker-compose.truenas.yml.sigstore.json --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity https://github.com/Leonfinn/Boss_Man/.github/workflows/release.yml@refs/heads/main docker-compose.truenas.yml
+```
 
-4. Make the file for the Apps screen. This writes it to `boss-man-app.yaml` (the first line is `name: ix-boss-man`), then prints it:
+#### TrueNAS: copy the keys and database backups off
 
-   ```
-   docker compose --env-file images.env -f docker-compose.images.yml config > boss-man-app.yaml
-   ```
+This is not part of the install. Do it before you rely on Boss Man: without the master key every stored secret is unreadable, and a copy that stays on the NAS is lost with it. The Apps screen has no button for copying a Docker volume (not yet confirmed), so this is done in **System → Shell**. If Docker answers "permission denied", type `sudo -i` first. Go to a folder in one of your pools (`cd /mnt && ls` lists them), then:
 
-   ```
-   cat boss-man-app.yaml
-   ```
+```
+(umask 077 && docker run --rm -v ix-boss-man_config:/from/config:ro -v ix-boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
+```
 
-   Select all of the printed text and copy it. It is about 300 lines.
+```
+docker cp ix-boss-man-backup-1:/backups/. ./boss-man-backups
+```
 
-5. In the TrueNAS web page: **Apps → Discover Apps**, then the three-dot menu beside **Custom App**, then **Install via YAML**. Type `boss-man` as the **Name**, paste the file into **Custom Config**, and press **Save**. The first start downloads the images, so it takes a few minutes. (Screen names from TrueNAS's 25.10 documentation; not yet confirmed on a real screen, and not yet confirmed where 24.10 puts the button.)
+`boss-man-keys.tgz` holds the master key and the database password, so keep it as private as a password manager export. Move it and the `boss-man-backups` folder to another machine or disk. The first database backup is made within about 15 minutes of the first start. Not yet confirmed on a real TrueNAS machine (22 Dec 2026).
 
-6. Check that it runs. The first line lists Boss Man's containers: straight away `ix-boss-man-db-1`, `ix-boss-man-proxy-1` and `ix-boss-man-updater`, and within a few minutes `ix-boss-man-server-blue` and `ix-boss-man-launcher`. The second prints a line starting `{"ok":true`:
+#### TrueNAS: restore onto a fresh install
 
-   ```
-   docker ps --filter label=com.bossman.install=ix-boss-man --format '{{.Names}}  {{.Status}}'
-   ```
+First install Boss Man from the Apps screen as above, with the same release as your backup or a newer one, and wait until it runs. Do not make an owner account. Then open **System → Shell** (`sudo -i` if needed), go to the folder that holds `boss-man-keys.tgz` and `boss-man-backups`, and run these in order.
 
-   ```
-   curl -sS http://127.0.0.1:3100/api/health
-   ```
+Stop Boss Man, then start only the database and wait until it says "accepting connections":
 
-   Then open `http://<NAS address>:3100` in a browser and create the owner account, as in section 3, step 4.
+```
+docker ps -q --filter label=com.bossman.install=ix-boss-man | xargs -r docker stop
+docker stop ix-boss-man-backup-1
+docker start ix-boss-man-db-1
+until docker exec ix-boss-man-db-1 pg_isready -U bossman; do sleep 2; done
+```
 
-7. Copy the two key volumes off the machine (the command of "Back up two volumes", with the TrueNAS volume names). `boss-man-keys.tgz` holds the master key and the database password, so keep it as private as a password manager export:
+Put your saved master key back (only the key: the new install's database password already matches its database):
 
-   ```
-   (umask 077 && docker run --rm -v ix-boss-man_config:/from/config:ro -v ix-boss-man_db-secret:/from/db-secret:ro pgvector/pgvector:0.8.7-pg17-bookworm tar czf - -C /from . > boss-man-keys.tgz)
-   ```
+```
+docker run --rm -v ix-boss-man_config:/to/config -v "$PWD":/from:ro pgvector/pgvector:0.8.7-pg17-bookworm tar xzpf /from/boss-man-keys.tgz -C /to ./config
+```
 
-**Updates, and the app's own buttons (read before you press one).** Updates work as on any host: Settings → Server and runner → Updates → Install. The updater does them through the Docker API, by label (`com.bossman.install=ix-boss-man`), and does not use Compose, so it does not matter that TrueNAS started the stack. The server, launcher, runners and network guards it makes carry no Compose project label, so TrueNAS's "remove orphans" step does not remove them (read from the code, not run). **But do not use the app card's Stop, Start, Redeploy, Edit or Delete (a stopgap until BOS-4279 is fixed: remove this warning then).** In TrueNAS's source (25.10, 25.04 and 24.10 alike) Start, Redeploy and Edit run `docker compose down` and then `up --force-recreate --remove-orphans`, and Stop and Delete run `down --remove-orphans`. After its first update the updater is a container Compose does not own, so a later `up` would try to make `ix-boss-man-updater` again and Docker would refuse the name; Stop would stop the database and the proxy and leave the server, launcher and updater running. This comes from reading the code of both sides, not from a run: no TrueNAS machine or Docker daemon was available. To remove an install, use "Start again from nothing" below with `ix-boss-man` as the project name, then delete the app card. The compose file keeps its data in Docker volumes in TrueNAS's apps pool, not in your dataset: copy the keys (step 7) and the daily database backups ("Daily database backup, copy-off and restore") off the machine; it is not yet confirmed how TrueNAS's own app backups treat them.
+Empty the new database and load your newest daily backup into it:
+
+```
+docker exec ix-boss-man-db-1 dropdb -U bossman --force bossman
+docker exec ix-boss-man-db-1 createdb -U bossman bossman
+gunzip -c "$(ls -1 boss-man-backups/daily-*.sql.gz | tail -n 1)" | docker exec -i ix-boss-man-db-1 psql -q -U bossman -d bossman -v ON_ERROR_STOP=1
+```
+
+Start everything again, then sign in with your old owner account:
+
+```
+docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker start
+docker start ix-boss-man-backup-1
+```
+
+Not yet confirmed on a real TrueNAS machine (22 Dec 2026). The install test that runs after each release (`scripts/truenas-file-live.sh`) is written to run these commands as printed here, on a plain Docker host.
+
+#### TrueNAS: remove Boss Man completely
+
+**This deletes your company data, your keys and the database.** Copy off what you want to keep first. Deleting the app card alone is not enough: the server, launcher and runners are not the card's to remove. In **System → Shell** (`sudo -i` if needed):
+
+```
+docker ps -aq --filter label=com.bossman.install=ix-boss-man | xargs -r docker rm -f
+docker ps -aq --filter label=com.docker.compose.project=ix-boss-man | xargs -r docker rm -f
+```
+
+Now delete the `boss-man` app on the Apps screen. Then remove its storage and networks:
+
+```
+docker volume ls -q --filter name=^ix-boss-man_ | xargs -r docker volume rm
+docker network ls -q --filter name=^ix-boss-man_ | xargs -r docker network rm
+```
+
+Both of these only list, and both must print nothing:
+
+```
+docker ps -a --format '{{.Names}}' --filter label=com.bossman.install=ix-boss-man
+docker volume ls -q --filter name=ix-boss-man
+```
+
+Not yet confirmed on a real TrueNAS machine (22 Dec 2026).
+
+#### TrueNAS: releases, updates and the app's buttons
+
+**Older release or no file.** 0.1.0-beta.7 and older releases do not list `docker-compose.truenas.yml` under their Assets. Until one exists, wait for the next release (the weekly one): the shell route that made the same file by hand (appending three settings to `images.env`, running `setup`, printing `docker compose config`) was removed with this change, because it is what the owner asked not to need, and a second route would only go stale. The one command below still works as a preview.
+
+**Updates, and the app's own buttons (read before you press one).** Updates work as on any host: Settings → Server and runner → Updates → Install. The updater does them through the Docker API, by label (`com.bossman.install=ix-boss-man`), and does not use Compose, so it does not matter that TrueNAS started the stack. The server, launcher, runners and network guards it makes carry no Compose project label, so TrueNAS's "remove orphans" step does not remove them (read from the code, not run). **But do not use the app card's Stop, Start, Redeploy, Edit or Delete (a stopgap: BOS-4280 tries them on a real machine, and this warning is removed or reworded then).** In TrueNAS's source (25.10, 25.04 and 24.10 alike) Start, Redeploy and Edit run `docker compose down` and then `up --force-recreate --remove-orphans`, and Stop and Delete run `down --remove-orphans`. After its first update the updater is a container Compose does not own, so a later `up` would try to make `ix-boss-man-updater` again and Docker would refuse the name; Stop would stop the database and the proxy and leave the server, launcher and updater running. This comes from reading the code of both sides, not from a run: no TrueNAS machine or Docker daemon was available. (The key step in the file is not the problem: a Redeploy runs it again, and it never replaces a key that exists, so a Redeploy before the first update is harmless to the keys. The warning stays because of the updater's name clash after an update; the real-machine test, BOS-4280, takes the update and the restart.) To remove an install, use "TrueNAS: remove Boss Man completely" above. The compose file keeps its data in Docker volumes in TrueNAS's apps pool, not in your dataset: copy the keys and the daily database backups off the machine ("TrueNAS: copy the keys and database backups off" above); it is not yet confirmed how TrueNAS's own app backups treat them.
 
 #### Preview: the one command, from TrueNAS's shell
 
-This is the older route. It has been tested only against a fake Docker and a pretend pool folder (5 Dec 2026), never on a real TrueNAS machine, and it makes a Compose project named `boss-man` that the Apps screen does not list. Open **System → Shell** and paste the one command with `--dir` after `bash -s --`, naming a folder inside a storage pool. The command names the folder from where you stand, so the path never needs typing out: `cd /mnt && ls` lists your pools; go into one by typing `cd` and its name (for example `cd tank`). Then:
+This is the older route. It has been tested only against a fake Docker and a pretend pool folder (5 Dec 2026), never on a real TrueNAS machine, and it makes a Compose project named `boss-man` that the Apps screen does not list. Open **System → Shell** and paste the one command with `--dir`, naming a folder inside a storage pool. The command names the folder from where you stand, so the path never needs typing out: `cd /mnt && ls` lists your pools; go into one by typing `cd` and its name (for example `cd tank`). Then:
 
 ```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
+V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ]; then curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$V/install-images.sh" | bash -s -- --version "$V" --dir "$PWD/boss-man"; else echo "Nothing was downloaded: the newest Boss Man release could not be found. Wait a few minutes and paste the command again."; false; fi
 ```
 
 `/mnt` holds your pools. The command notices a TrueNAS shell, has **no default folder** (the home folder is on the boot disk), and refuses a folder that is not inside a pool that exists (a pool's top, a typo in the pool's name, a folder made straight in `/mnt`, a hidden folder) or is TrueNAS's own `.ix-apps` folder, before it makes anything. With no `--dir` it asks on a terminal, or stops and says how to give it (`--yes` never asks, so with it `--dir` is required). Add `--host <address>` after `--dir` to skip the address question. If Docker does not answer, it says to choose the apps pool. The compose file does not assume TrueNAS: it uses Docker volumes, which TrueNAS's Docker keeps in its own storage pool (the folder holds only the two release files and `images.env`). For backups, snapshots and the self-update helper, the fuller worked example is [docs/06-install-truenas.md](06-install-truenas.md), which builds on the NAS. This route has not been run on a real TrueNAS machine (5 Dec 2026): the script is tested with a fake Docker and a pretend pool folder only. If TrueNAS's shell turns out not to run it, "Do it by hand" (section 1, "On TrueNAS, make it on a dataset instead") is the fallback.
@@ -464,7 +661,7 @@ The launcher finds where Docker keeps its data volume inside Docker Desktop's ow
 
 - **`sudo: command not found`** (Debian): type `su -` and the root password, then run the "Install Docker" lines without `sudo`.
 - **`permission denied` on `docker.sock`**: your login has no Docker rights yet. Type `exit`, open the terminal again, and run the command again.
-- **`curl: (22)` while getting the files, or the first line of section 1's download prints no version**: GitHub did not answer the version question, often because it limits how often one address can ask. Wait a few minutes and run the three download lines again in the folder.
+- **`curl: (22)` while getting the files, or "the newest Boss Man release could not be found"**: GitHub did not answer, or is turning away too many requests from your address. Wait a few minutes and paste the same lines again in the folder.
 - **`no configuration file provided`** or **`required variable BOSSMAN_REGISTRY is missing`**: you are not in the folder with the two files, or part of the command is missing (`-f docker-compose.images.yml` or `--env-file images.env`). `cd` into the folder and copy the whole command again.
 - **The server cannot read `master.key`** or the database says its password file is missing: run step 1 first.
 - **A pull is refused or "denied"**: the package may be private, or you hit Docker Hub's limit (section 2). Run `docker login` for that registry.
@@ -558,7 +755,7 @@ What the others dial does not change: the launcher still answers to `launcher` o
 
 ## Blue/green updates (the only way this install runs, since BOS-1227)
 
-Compose holds the database, the daily `backup` service, a small Caddy `proxy` that owns the host ports and the name `server`, the `updater` and the one-shot `setup`. The updater makes `server-blue` (and later `server-green`) and the `launcher` itself, from the release `images.env` pins, and takes over from there. The updater swaps the server's two colours through the Docker API: it checks the signed release, backs up the database (the last 3 dumps stay in the `backups` volume), migrates while the old colour serves, starts the idle colour, hands over, moves the `server-live` alias on the private `front` network (the proxy dials it, so no file or reload is involved), watches for 15 minutes and switches back by itself if the new colour fails, then stops the old colour and keeps it as the standby. Going back to the standby's release needs no download; any other older release is refused. The updater replaces itself last, through a hand-over (`updater-next` must report in within 60 seconds, else it is removed and "Updater update failed" is recorded). Migrations must be expand-only so the old release runs on the new schema (docs/10-migrations.md). The first server and the launcher are made at the updater's first start with no backup and no soak. This has been tested against a fake Docker API only; **not yet confirmed on a real host** (the real-Docker proof runs in staging). The launcher is replaced one at a time: the new one is created, the old one stopped, the new one started and waited for; if it never becomes healthy it is removed and the old one starts again. Never delete the `backups` or `updater-state` volumes or remove the standby colour. Because compose no longer owns a server or launcher, `docker compose up -d` cannot bring an older one back; the updater, if compose starts it from an older digest than the release it recorded, moves itself forward again. Removing the install (section "Start again from nothing") still deletes the volumes, and with them the updater's records.
+Compose holds the database, the daily `backup` service, a small Caddy `proxy` that owns the host ports and the name `server`, the `updater` and the one-shot `setup`. The updater makes `server-blue` (and later `server-green`) and the `launcher` itself, from the release `images.env` pins, and takes over from there. The updater swaps the server's two colours through the Docker API: it checks the signed release, backs up the database (the last 3 dumps stay in the `backups` volume), migrates while the old colour serves, starts the idle colour, hands over, moves the `server-live` alias on the private `front` network (the proxy dials it, so no file or reload is involved), watches for 15 minutes and switches back by itself if the new colour fails, then stops the old colour and keeps it as the standby. The automatic switch back needs no download. Once the 15-minute watch is over there is no switch back in the app, because the Updates page offers only newer releases (see "Going back after an update" above). The updater replaces itself last, through a hand-over (`updater-next` must report in within 60 seconds, else it is removed and "Updater update failed" is recorded). Migrations must be expand-only so the old release runs on the new schema (docs/10-migrations.md). The first server and the launcher are made at the updater's first start with no backup and no soak. This has been tested against a fake Docker API only; **not yet confirmed on a real host** (the real-Docker proof runs in staging). The launcher is replaced one at a time: the new one is created, the old one stopped, the new one started and waited for; if it never becomes healthy it is removed and the old one starts again. Never delete the `backups` or `updater-state` volumes or remove the standby colour. Because compose no longer owns a server or launcher, `docker compose up -d` cannot bring an older one back; the updater, if compose starts it from an older digest than the release it recorded, moves itself forward again. Removing the install (section "Start again from nothing") still deletes the volumes, and with them the updater's records.
 
 ## How the install is tested
 

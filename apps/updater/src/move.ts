@@ -12,7 +12,8 @@ import { ADDONS_IMAGE, compareVersions, REQUIRED_IMAGE_NAMES, type Instruction }
 import { healSelfNetwork, NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
-import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
+import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, updatedMessage, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
+import type { ComposeLogCaps } from "./log-caps.js";
 import type { Watchman } from "./watch.js";
 
 export type MoveDeps = {
@@ -30,6 +31,10 @@ export type MoveDeps = {
   launcherBusy?: () => Promise<boolean>;
   /** BOS-4040: always-on liveness watchman (present on swap-enabled installs). */
   watch?: Watchman;
+  /** BOS-4126: read-only cached compose log-cap inspection snapshot for GET /status. */
+  logCaps?: () => ComposeLogCaps | null;
+  /** BOS-4126: refreshes the cached compose log-cap snapshot after moves. */
+  refreshLogCaps?: () => Promise<void>;
 };
 
 /** The release the install runs now: the live colour's label once a swap has run, else what was last recorded, else the setting. */
@@ -47,6 +52,9 @@ export async function currentVersion(deps: MoveDeps): Promise<string> {
 export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
   const { cfg, docker, state } = deps;
   try {
+    // BOS-4212: state.begin() has already moved the stage into RUNNING_STAGES, so a recovery under way stops at its next isMoving()
+    // check (never between stopping and starting the server); wait for it to end before touching containers.
+    await deps.watch?.waitIdle();
     const current = await currentVersion(deps);
     const cmp = compareVersions(ins.version, current);
     let restore = false;
@@ -125,6 +133,8 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
   } catch (e) {
     const err = e instanceof UpdaterError ? e : new UpdaterError("move_failed", "The update stopped because of an unexpected problem. The version that was serving keeps serving.");
     state.fail(err);
+  } finally {
+    await deps.refreshLogCaps?.().catch(() => undefined);
   }
 }
 
@@ -183,7 +193,7 @@ export async function recover(deps: MoveDeps, opts: { skipSelfNetwork?: boolean 
   if (s.stage === "soaking") return soakAndFinish(d, live, idle, commit ?? "", s.version ?? "the new version").then(() => undefined);
   if (s.stage === "stopping-old") {
     await docker.stop(await colourRefOf(d, live), d.cfg.swap.stopGraceSeconds).catch(() => undefined);
-    state.finish("done", `Updated to ${s.version ?? "the new version"}. The previous version is kept stopped, ready to go back to.`, "info", { currentVersion: s.version, live: idle, idle: live, soakUntil: null });
+    state.finish("done", updatedMessage(s.version ?? "the new version"), "info", { currentVersion: s.version, live: idle, idle: live, soakUntil: null });
     return null;
   }
   if (s.stage === "updating-updater" && !cfg.rawEnv["UPDATER_IS_NEXT"]) {

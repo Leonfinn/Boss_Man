@@ -1,7 +1,7 @@
 // The brief an agent gets at every wake (R84): built by code from live tables, no model call.
 // Every section is capped, and says how many more there are.
 import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
-import { DEVICE_UNITS, featureHorizon, isRenderableProfile, runLabel, staleNoteWhy, tallestReading, untrusted } from "@boss-man/shared";
+import { DEVICE_UNITS, featureHorizon, isRenderableProfile, recommendedWhyLine, runLabel, staleNoteWhy, tallestReading, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { getHold } from "./maintenance.js";
 import { ceoPlanText } from "./ceo-plan.js";
@@ -13,6 +13,7 @@ import { activity, agents, decisions, deviceProfiles, engagements, features, mil
 import { runOriginQuery } from "./runs.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
 import { CHECK_REUSED_KIND } from "./check-request.js";
+import { UNDELIVERED_MESSAGE_KIND } from "./undelivered-messages.js";
 import { ownerSetupFacts, ownerSetupLines, workerSetupLines } from "./owner-record.js";
 import { getStandingRules, standingRulesSection } from "./standing-rules.js";
 
@@ -20,6 +21,11 @@ const MORE = (n: number) => `- +${n} more: use whats_new or tickets`;
 const one = (s: string, n = 160) => {
   const t = s.replace(/\s+/g, " ").trim();
   return t.length > n ? `${t.slice(0, n)}…` : t;
+};
+/** BOS-3849: "; Why: …" after a card's recommended answer when it saved a reason (at most 160 characters), else nothing. */
+const whyTail = (d: { options: unknown; recommendedOption: string; recommendedWhy: string | null }) => {
+  const line = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+  return line ? `; ${line}` : "";
 };
 const capped = (lines: string[], max: number) => (lines.length > max ? [...lines.slice(0, max), MORE(lines.length - max)] : lines);
 const section = (title: string, lines: string[]) => (lines.length ? ["", `## ${title}`, ...lines] : []);
@@ -34,6 +40,17 @@ type BriefInput = {
   /** For the owner's page: no untrusted framing. */
   plain?: boolean;
 };
+
+/**
+ * BOS-4386: the merge line's banner text for a company, as the owner reads it on Decisions (null when the line shows no banner).
+ * The CEO's brief carries it so the CEO never tells the owner merges are fine while the banner says they are stuck.
+ */
+export type MergeLineBanner = (companyId: string) => Promise<string | null>;
+// shortcut: one source per server process, set once by app.ts at start-up; lost on restart, harmless because start-up registers it again.
+let mergeLineBanner: MergeLineBanner | null = null;
+export function setMergeLineBanner(fn: MergeLineBanner | null): void {
+  mergeLineBanner = fn;
+}
 
 export async function buildBrief(db: Db, { companyId, agentId, role, since, now, plain }: BriefInput): Promise<string> {
   const age = (d: Date) => {
@@ -66,21 +83,49 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
   };
 
   const from = since ?? new Date(now.getTime() - 24 * 3_600_000);
-  const notMe = agentId ? sql`${activity.agentId} is distinct from ${agentId}` : undefined;
+  // BOS-4289: undelivered nudges / chain-cut wakes addressed to this agent (or chain-cut wakes they sent)
+  // always appear in Changes even if the ticket isn't in their open list or has no ticket.
+  const undeliveredToMe = agentId
+    ? sql`${activity.kind} = ${UNDELIVERED_MESSAGE_KIND} and ${activity.detail}->>'toAgentId' = ${agentId}`
+    : undefined;
+  const undeliveredForMe = agentId
+    ? sql`${activity.kind} = ${UNDELIVERED_MESSAGE_KIND} and (${activity.detail}->>'toAgentId' = ${agentId} or (${activity.detail}->>'fromAgentId' = ${agentId} and ${activity.detail}->>'dropKind' = 'chain_guard'))`
+    : undefined;
+  const notMe = agentId
+    ? undeliveredForMe
+      ? or(sql`${activity.agentId} is distinct from ${agentId}`, undeliveredForMe)
+      : sql`${activity.agentId} is distinct from ${agentId}`
+    : undefined;
 
-  const changeLine = (c: { at: Date; agent: string | null; summary: string; title: string | null }) =>
-    `- ${age(c.at)} ${c.agent ?? "owner"}${c.title ? `, "${one(c.title, 40)}"` : ""}: ${one(c.summary, 100)}`;
-  const changes = (relevant: string[] | null) =>
-    relevant && !relevant.length
-      ? Promise.resolve([])
-      : db
-          .select({ at: activity.at, agent: agents.name, summary: activity.summary, title: tickets.title })
-          .from(activity)
-          .leftJoin(agents, eq(agents.id, activity.agentId))
-          .leftJoin(tickets, eq(tickets.id, activity.ticketId))
-          // The merge-line timeline (BOS-769) is a record for measuring jams, not news: the "state" rows already say it moved.
-          .where(and(eq(activity.companyId, companyId), gt(activity.at, from), notInArray(activity.kind, [MERGE_LINE_KIND, CHECK_REUSED_KIND]), notMe, relevant ? inArray(activity.ticketId, relevant) : undefined))
-          .orderBy(desc(activity.at));
+  const changeLine = (c: { at: Date; agent: string | null; fromCompanyName?: string | null; kind: string; summary: string; title: string | null }) =>
+    `- ${age(c.at)} ${c.agent ?? (c.fromCompanyName ? `company ${c.fromCompanyName}` : "owner")}${c.title ? `, "${one(c.title, 40)}"` : ""}: ${one(c.summary, c.kind === UNDELIVERED_MESSAGE_KIND ? 220 : 100)}`;
+  const changes = async (relevant: string[] | null) => {
+    if (relevant && !relevant.length && !undeliveredForMe) return [];
+    const scope = relevant === null ? undefined : relevant.length ? (undeliveredForMe ? or(inArray(activity.ticketId, relevant), undeliveredForMe) : inArray(activity.ticketId, relevant)) : undeliveredForMe;
+    // BOS-4289: an agent that has never run (since null) can still have an old message held by a guard.
+    // Lift the 24-hour limit for undelivered messages addressed to that agent; ordinary changes keep it.
+    const timeScope = !since && undeliveredToMe ? or(gt(activity.at, from), undeliveredToMe) : gt(activity.at, from);
+    const rows = await db
+      .select({
+        at: activity.at,
+        agent: agents.name,
+        kind: activity.kind,
+        toAgentId: sql<string | null>`${activity.detail}->>'toAgentId'`,
+        fromCompanyName: sql<string | null>`${activity.detail}->>'fromCompanyName'`,
+        summary: activity.summary,
+        title: tickets.title,
+      })
+      .from(activity)
+      .leftJoin(agents, eq(agents.id, activity.agentId))
+      .leftJoin(tickets, eq(tickets.id, activity.ticketId))
+      // The merge-line timeline (BOS-769) is a record for measuring jams, not news: the "state" rows already say it moved.
+      .where(and(eq(activity.companyId, companyId), timeScope, notInArray(activity.kind, [MERGE_LINE_KIND, CHECK_REUSED_KIND]), notMe, scope))
+      .orderBy(desc(activity.at));
+    if (!agentId) return rows;
+    // Prioritise undelivered messages addressed to this agent ahead of the Changes cap so busy activity cannot hide them.
+    const forMe = (r: (typeof rows)[number]) => r.kind === UNDELIVERED_MESSAGE_KIND && r.toAgentId === agentId;
+    return [...rows.filter(forMe), ...rows.filter((r) => !forMe(r))];
+  };
 
   /** Other agents' live runs that aren't owner chat: what each is doing, in the same words the dashboard uses (BOS-118). */
   const flightLines = async () => {
@@ -117,7 +162,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .orderBy(asc(tickets.lastActivityAt));
     const open = await db.select().from(decisions).where(and(eq(decisions.companyId, companyId), eq(decisions.tier, "ceo"), eq(decisions.status, "open"))).orderBy(asc(decisions.createdAt));
     const needLines = [
-      ...open.map((d) => `- Decision: "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)})`),
+      ...open.map((d) => `- Decision: "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})`),
       ...needs
         .sort((a, b) => Number(b.t.systemState === "review") - Number(a.t.systemState === "review"))
         .map(({ t, who }) => `- ${t.systemState === "review" ? "In review" : t.systemState === "blocked" ? "Blocked" : `Silent ${age(t.lastActivityAt)}`}: "${one(t.title, 60)}" (${who ?? "unassigned"}).${noteOf(t)}`),
@@ -152,8 +197,8 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "backlog"), isNull(tickets.assigneeAgentId), eq(tickets.assignedToOwner, false)))
       .orderBy(asc(tickets.createdAt));
     const nowBacklog = backlog.filter((t) => (t.featureStatus != null && t.featureStatus !== "declined" && featureHorizon({ status: t.featureStatus, horizon: t.featureHorizon }) === "now") || (nearestMilestoneId != null && (t.milestoneId ?? t.featureMilestoneId) === nearestMilestoneId));
-    // Sign-off cards whose owner sees a real conflict with a branch ahead in the merge line (BOS-1411): the same
-    // line the owner reads, so the CEO can order the two tickets. A warning only; nothing is linked.
+    // Sign-off cards whose owner sees a real conflict with another branch in the merge queue (BOS-1411, BOS-4662): the
+    // same line the owner reads, so the CEO can order the two tickets. A warning only; nothing is linked.
     const conflictCards = await db
       .select({ question: decisions.question, context: decisions.context })
       .from(decisions)
@@ -172,16 +217,18 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     const companyRefused = heldReady.filter((h) => h.scope === "company").length;
     const queueHeld = heldReady.filter((h) => h.scope === "queue");
     const queueWhy = queueHeld[0] ? queueHeld[0].ticket.stateNote?.replace(/\. It starts by itself.*$/, "") : null;
+    const banner = role === "ceo" && mergeLineBanner ? await mergeLineBanner(companyId).catch(() => null) : null;
     body = [
       ...(hold ? [`UPDATE PENDING: Boss Man is waiting for runs to finish so it can update the runners (${hold.reason}, since ${hold.since.slice(0, 16).replace("T", " ")} UTC). No new run starts anywhere until it is done: do not delegate new work or open new tickets for now, finish what is in flight, and leave the rest for after.`, ""] : []),
       // BOS-1636: "blocked" counts real blocks only; merged work waiting for its live check is shown apart.
       // DR-080: "watching" is its own stored state (merged work on its after-merge checks), shown like the others.
       `Tickets: ${["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"].map((s) => `${s} ${s === "blocked" ? blockedNow.blocked : n(s)}`).join(", ")}${blockedNow.liveCheck ? `, merged and waiting for a live check ${blockedNow.liveCheck} (not stuck)` : ""}.`,
+      ...(banner ? [`Merge queue, the banner the owner sees (say nothing about merges that this contradicts): ${banner}`] : []),
       ...(companyRefused ? [`At company limit: ${companyRefused} Ready ticket${companyRefused === 1 ? "" : "s"} refused. Agents may sit idle until one in-progress ticket finishes or the owner raises the limit in Settings.`] : []),
       ...(queueHeld.length ? [`New starts held: ${queueHeld.length} Ready ticket${queueHeld.length === 1 ? "" : "s"} wait${queueHeld.length === 1 ? "s" : ""} while the merge line or check queue is long${queueWhy ? ` (${queueWhy.replace(/^Held: /, "")})` : ""}. Finish and merge work in flight; they start by themselves when it is shorter.`] : []),
       ...section("Owner's setup (from the record: say nothing about it that this contradicts)", [...ownerSetupLines(await ownerSetupFacts(db, companyId)), ...(await workerSetupLines(db, companyId).catch(() => []))]),
       ...section("Needs you", capped(needLines, 8)),
-      ...section("Merge-line conflicts (warnings, nothing linked)", capped(conflictLines, 6)),
+      ...section("Merge-queue conflicts (warnings, nothing linked)", capped(conflictLines, 6)),
       ...section("PA answers to check", capped(audit.map((a) => `- ${a.id}: asked "${one(a.question, 100)}"; the PA said "${one(a.reply ?? "", 200)}" citing ${(a.cites as Array<{ kind: string; id: string }>).map((c) => `${c.kind} ${c.id}`).join(", ")}. Mark it with pa_verdict.`), 3)),
       ...section("In flight", capped(await flightLines(), 8)),
       ...section("Last done", [...done.map((t) => `- "${one(t.title, 60)}" (${t.outcome ?? "done"}, ${age(t.lastActivityAt)} ago).${noteOf(t)}`), ...(n("done") > done.length ? [MORE(n("done") - done.length)] : [])]),
@@ -194,7 +241,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     const ids = mine.map((t) => t.id);
     const deps = ids.length
       ? await db
-          .select({ blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, ticket: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, eng: engagements.title, engStatus: engagements.status, dec: decisions.question, decId: decisions.id, decStatus: decisions.status })
+          .select({ blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, ticket: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, checks: tickets.checksTicketId, until: ticketDependencies.until, eng:engagements.title, engStatus: engagements.status, dec: decisions.question, decId: decisions.id, decStatus: decisions.status })
           .from(ticketDependencies)
           .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
           .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
@@ -203,7 +250,8 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       : [];
     const waitsOn = (id: string) =>
       deps
-        .filter((d) => d.blocked === id)
+        // A build is not blocked by its own check (BOS-4632, notOwnCheck).
+        .filter((d) => d.blocked === id && d.checks !== id)
         .flatMap((d) => (d.blocker ? (!ticketBlockerFinished(d) ? [`"${one(d.ticket ?? "", 60)}"`] : []) : d.eng ? (d.engStatus !== "signed_off" ? [`engagement "${one(d.eng, 60)}"`] : []) : d.decStatus === "open" ? [`decision "${one(d.dec ?? "", 60)}"`] : []));
     const myLines = mine.map((t) => {
       const w = waitsOn(t.id);
@@ -223,7 +271,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     body = [
       ...section("My open tickets", capped(myLines, 5)),
       ...section("Your devices (layout tickets: check at these, not a guessed size)", capped(await deviceLines(mine.length > 0), 4)),
-      ...section("Open decisions on my tickets", capped(asked.map((d) => `- "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)})`), 3)),
+      ...section("Open decisions on my tickets", capped(asked.map((d) => `- "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})`), 3)),
       ...section("Changed since my last run", capped((await changes(relevant)).map(changeLine), 10)),
       ...section("In flight elsewhere", capped(await flightLines(), 8)),
     ];

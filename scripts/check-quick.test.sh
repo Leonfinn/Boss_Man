@@ -53,6 +53,8 @@ if [[ "${1:-}" == *web-browser-tests.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 echo "node $*" >>"$LOG"
 # REAL_TEST_LINES=1 (BOS-3007): the ratchet runs for real, so its verdict on the merged tree is the script's own.
 if [ -n "${REAL_TEST_LINES:-}" ] && [[ "$1" == *check-test-lines.mjs ]]; then exec "$REAL_NODE" "$@"; fi
+# REAL_TEST_CLOCK=1 (BOS-4539): the test-clock scan runs for real, so a planted literal date is found by the script itself.
+if [ -n "${REAL_TEST_CLOCK:-}" ] && [[ "$1" == *check-test-clock.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 # scripts/rebase-migrations.mjs: REBASE_OUT is what it prints, REBASE_RC its exit code (BOS-1048).
 if [[ "$1" == *rebase-migrations.mjs ]]; then printf '%s\n' "${REBASE_OUT:-none: nothing to renumber.}"; exit "${REBASE_RC:-0}"; fi
 if [ -n "${FAIL_ON:-}" ] && [[ "$*" == *"$FAIL_ON"* ]]; then echo "boom"; exit 1; fi
@@ -366,6 +368,29 @@ g checkout -q -B wr3 origin/main; commit packages/shared/src/other.ts
 run 0 "a shared change at the gate" env BOSSMAN_MERGE_CHECK=1
 logged "@boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "gate shared server"
 logged "@boss-man/web exec vitest run" "gate shared web"
+# BOS-4792: when the typechecks pass, nothing is left out of a merge check.
+logged "@boss-man/shared exec vitest related --run src/other.ts" "passing typechecks: related tests run"
+! grep -q "a typecheck failed" "$t/out" || fail "passing typechecks left a step out: $(cat "$t/out")"
+
+# BOS-4792: in a merge check a failed typecheck lets the other typechecks finish, then ends the check without the tests.
+g checkout -q -B compile1 wr3; mkdir -p "$repo/scripts"; echo 'exit 0' >"$repo/scripts/compiled.test.sh"; commit apps/server/src/other.ts
+run 1 "a typecheck fails in a merge check" env BOSSMAN_MERGE_CHECK=1 "FAIL_ON=server typecheck" "FAIL_MSG=src/a.ts(1,2): error TS2304: Cannot find name 'x'."
+for p in server web shared other; do logged "pnpm --filter @boss-man/$p typecheck" "the other typechecks still run"; done
+! sed -n '/^pnpm --filter .* typecheck$/,$p' "$LOG" | grep -q "exec vitest" || fail "a test step ran after a failed typecheck: $(cat "$LOG")"
+wrt "FAIL  typecheck @boss-man/server (exit 1)" "compile failure named"
+wrt "error TS2304: Cannot find name 'x'." "compile error shown"
+for s in "tests related to @boss-man/shared changes" "tests related to @boss-man/server changes" "whole-repo tests (apps/server," "whole-repo tests (apps/web," "shell tests (1: scripts/compiled.test.sh)" "build web"; do
+  grep -F "SKIP  $s" "$t/out" | grep -qF ": a typecheck failed, so this merge check ends without it" || fail "no SKIP line with the reason for '$s': $(cat "$t/out")"
+done
+! grep -q "^PASS  shell tests" "$t/out" || fail "shell tests ran after a failed typecheck: $(cat "$t/out")"
+wrt "check-quick: FAILED" "compile failure ends the check as failed"
+# The same branch by hand still runs its tests.
+run 1 "a typecheck fails in a hand run" env "FAIL_ON=server typecheck"
+logged "@boss-man/shared exec vitest related --run" "hand run keeps its tests"
+# A failing test step is handled as before: the steps after it still run.
+run 1 "a failed test step stops nothing" env BOSSMAN_MERGE_CHECK=1 "FAIL_ON=vitest related"
+logged "@boss-man/server exec vitest run" "whole-repo tests after a failed related run"
+! grep -q "a typecheck failed" "$t/out" || fail "a failed test step left a step out: $(cat "$t/out")"
 
 # BOS-3878: a test file runs once per check. The server's whole-repo test that also imports the changed file is already in the
 # related run, so the whole-repo step leaves it out and says so; a browser test is never left out (it skips without the built
@@ -563,16 +588,22 @@ st scripts/whole.test.sh 'git -C "$here/.." ls-files >/dev/null'
 # shellcheck disable=SC2016
 st scripts/own-temp.test.sh 'T="$(mktemp -d)"; (cd "$T" && git ls-files >/dev/null 2>&1) || true'
 st scripts/check-x.test.sh 'test -n "check-x.sh"'
+# BOS-4539: a test that reads files by a glob (deploy-image-pins.test.sh loops deploy/*.yml) is picked by a changed file the glob matches,
+# not only by a file it names; a glob only in a comment does not count.
+st scripts/reads-glob.test.sh 'for f in deploy/*.yml; do :; done'
+st scripts/comment-glob.test.sh '# for f in deploy/*.yml; do :; done'
 # Only a code line counts as reading the repo: one in a quoted string (a fixture) or a comment does not.
 st scripts/quoted.test.sh "echo 'git ls-files' # git ls-files"
 # A changed file named only on a comment line does not pick the test (BOS-3012), by repo path (sh2) or by file name (sh3).
 st scripts/comment-ntfy.test.sh '  # reads deploy/ntfy.yml'
 st scripts/comment-x.test.sh '# runs x.sh'
 # A test marked fixture-paths-only (BOS-4516) names real repo paths in fixtures it never reads: the repo-path rule skips it (sh2),
-# but the file-name rule for its own folder still picks it when a script it names changes (sh3).
+# but the file-name rule for its own folder still picks it when a script it names changes (sh3). test-lines-baseline.json in
+# the same folder (scripts/test-lines-baseline.json, BOS-4564) does not pick it: the test only names it in a fixture. A data
+# file the test really reads (scripts/squeeze-skip.txt) still picks it (sh5).
 # shellcheck disable=SC2016
 st scripts/fixture-only.test.sh '# shell-tests-for-changes: fixture-paths-only
-: "deploy/ntfy.yml" "$here/x.sh"'
+: "deploy/ntfy.yml" "$here/x.sh" "$here/test-lines-baseline.json" "$here/squeeze-skip.txt"'
 g add -A; g commit -q -m "shell tests"; g update-ref refs/remotes/origin/main HEAD
 marks() { find "$t/marks" -maxdepth 1 -name 'ran-*' -printf '%f\n' | sed 's/^ran-//' | sort | tr '\n' ' '; }
 g checkout -q -B sh1 origin/main; commit scripts/subject.sh
@@ -590,10 +621,16 @@ grep -qF "test-shell: FAILED scripts/subject.test.sh" "$t/out" || fail "planted:
 # A changed compose file runs the shell test that names it by path, and a server change only the whole-repo one.
 g checkout -q -B sh2 origin/main; commit deploy/ntfy.yml
 rm -f "$t/marks"/*; run 0 "a queued check runs the shell test naming a changed compose file" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
-[ "$(marks)" = "reads-ntfy.test.sh whole.test.sh " ] || fail "shell tests for a compose change: ran $(marks)"
+[ "$(marks)" = "reads-glob.test.sh reads-ntfy.test.sh whole.test.sh " ] || fail "shell tests for a compose change: ran $(marks)"
 g checkout -q -B sh3 origin/main; commit apps/server/src/s.ts scripts/x.sh
 rm -f "$t/marks"/*; run 0 "x.sh does not pick check-x.test.sh" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
 [ "$(marks)" = "fixture-only.test.sh whole.test.sh " ] || fail "shell tests for a server change and x.sh: ran $(marks)"
+g checkout -q -B sh4 origin/main; commit scripts/test-lines-baseline.json
+rm -f "$t/marks"/*; run 0 "a scripts data file does not pick a fixture-paths-only test" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
+[ "$(marks)" = "whole.test.sh " ] || fail "shell tests for a baseline data-file change: ran $(marks)"
+g checkout -q -B sh5 origin/main; commit scripts/squeeze-skip.txt
+rm -f "$t/marks"/*; run 0 "a data file the fixture-paths-only test reads still picks it" env BOSSMAN_MERGE_CHECK=1 TMPDIR="$t/marks"
+[ "$(marks)" = "fixture-only.test.sh whole.test.sh " ] || fail "shell tests for a read data-file change: ran $(marks)"
 # The full check that runs next runs every shell test itself: none here.
 g checkout -q sh1
 rm -f "$t/marks"/*; run 0 "full check next runs no shell tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_FULL_CHECK_NEXT=1 TMPDIR="$t/marks"
@@ -980,6 +1017,53 @@ run 1 "ratchet, merge conflict" env REAL_TEST_LINES=1
 grep -q "^FAIL  merge with origin/main is clean" "$t/out" || fail "conflict: merge step not FAIL: $(cat "$t/out")"
 ! grep -q "ratchet (on your branch merged" "$t/out" || fail "conflict: merged ratchet ran: $(cat "$t/out")"
 
+# BOS-4539: the test-clock guard runs when a test file changes, and fails only for a literal date in a file THIS branch changed:
+# a date already on main is main's, not the branch's. Dates come from the clock now.
+cp "$here/check-test-clock.mjs" "$repo/scripts/"
+tc_main="$(g rev-parse origin/main)"
+tc_soon="$(date -u -d '+10 days' +%F)"
+g checkout -q -B tcbad origin/main
+mkdir -p "$repo/apps/server/test"
+printf 'const at = Date.now();\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g add -A; g commit -q -m "a new test with a literal date 10 days ahead"
+run 1 "test clock: a new test with a near date" env REAL_TEST_CLOCK=1
+grep -q "^FAIL  guard: test clock" "$t/out" || fail "test clock: no FAIL line: $(cat "$t/out")"
+grep -qF "apps/server/test/clock-bomb.test.ts:2" "$t/out" || fail "test clock: file and line not named: $(cat "$t/out")"
+grep -qF "daysFromToday" "$t/out" || fail "test clock: no fix named: $(cat "$t/out")"
+# The same file with the marker passes.
+printf 'const at = Date.now();\n// test-clock-ok: rendered text only\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g commit -q -am "marked"
+run 0 "test clock: a marked date" env REAL_TEST_CLOCK=1
+grep -q "^PASS  guard: test clock" "$t/out" || fail "test clock: marked date not a PASS: $(cat "$t/out")"
+# A near date in a file main already has is not this branch's: another test file changed, the step passes.
+g checkout -q -B tcmain origin/main
+cp "$here/check-test-clock.mjs" "$repo/scripts/" # main has the guard (the branch above carried it)
+printf 'const at = Date.now();\nconst until = "%sT09:00:00Z";\n' "$tc_soon" >"$repo/apps/server/test/clock-bomb.test.ts"
+g add -A; g commit -q -m "main: a near date"; g update-ref refs/remotes/origin/main HEAD
+commit apps/server/test/other.test.ts
+run 0 "test clock: main's own near date" env REAL_TEST_CLOCK=1
+grep -q "^PASS  guard: test clock" "$t/out" || fail "test clock: main's date blamed on the branch: $(cat "$t/out")"
+# A branch that changes no test file does not run the scan at all.
+g checkout -q -B tcnone origin/main; commit apps/server/src/s.ts
+run 0 "test clock: no test file changed" env REAL_TEST_CLOCK=1
+! grep -q "guard: test clock" "$t/out" || fail "test clock ran with no test file changed: $(cat "$t/out")"
+g update-ref refs/remotes/origin/main "$tc_main"
+
+# BOS-4539: the owner-controls guard runs for a .tsx outside pages/ and components/ (the test walks all of apps/web/src), and the
+# commands gate for a changed README or install guide.
+g checkout -q -B ocapp origin/main; commit apps/web/src/App.tsx
+run 0 "owner controls: a .tsx outside pages and components" env
+logged "pnpm --filter @boss-man/server exec vitest run test/owner-control-list.test.ts" "guard: owner controls for App.tsx"
+g checkout -q -B cgdoc origin/main; commit docs/35-install-from-images.md
+run 0 "commands gate: an install guide changed" env
+logged "pnpm --filter @boss-man/site exec vitest run test/commands-gate.test.ts" "guard: commands gate for an install guide"
+run 1 "commands gate guard fails" env FAIL_ON=commands-gate.test
+grep -q "^FAIL  guard: commands gate" "$t/out" || fail "commands gate FAIL line: $(cat "$t/out")"
+grep -qF "RECORDED_PLACEHOLDERS" "$t/out" || fail "commands gate hint names the list: $(cat "$t/out")"
+g checkout -q -B cgnone origin/main; commit apps/server/src/s.ts
+run 0 "commands gate: not for a server-only change" env
+notlogged "commands-gate.test.ts" "guard: commands gate not for a server-only change"
+
 # BOS-2484: the report-only squeeze. A fresh repo with a stub scripts/squeeze-test.sh that logs its file and answers by name.
 repo="$t/sq"; mkdir -p "$repo/scripts"
 cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/squeeze-skip.txt" "$repo/scripts/"
@@ -1254,5 +1338,161 @@ logged "pnpm --filter @boss-man/web exec vitest run test/removed-browser.test.ts
 grep -qF "SKIP  whole-repo browser tests (apps/web, 3 files): skipped on a pre-review check, the merge gate and GitHub CI run them" "$t/out" \
   || fail "removed-string browser test: skipped count should be 3: $(cat "$t/out")"
 notlogged "shell-layout.test.ts" "removed-string browser test skips unrelated browser tests"
+
+# BOS-4597: a queued pre-review check skips the blanket apps/server whole-repo sweep. It keeps the branch's own tests, a test
+# reading another package the branch changed (reads-web.test.ts, apps/web) and a test naming a changed file outside the
+# packages (names-caddy.test.ts, deploy/Caddyfile, which starts no other step); a test that only reads the server itself (guard-a.test.ts) waits for
+# the merge check. The merge check and CHECK_QUICK_WHOLE_REPO=1 still run all of them.
+g checkout -q -B prb-server-base origin/main
+wr apps/server/src/svc.ts 'export const svc = 1;'
+wr apps/server/test/guard-a.test.ts 'import { readdirSync } from "node:fs"; readdirSync(new URL("../src/", import.meta.url));'
+wr apps/server/test/names-caddy.test.ts 'import { readFileSync } from "node:fs"; readFileSync(new URL("../../../deploy/Caddyfile", import.meta.url));'
+wr deploy/Caddyfile 'example.com {}'
+g add -A; g commit -q -m "server whole-repo fixtures"; g update-ref refs/remotes/origin/main HEAD
+
+# 8. Server change plus the branch's own whole-repo test: only that test is kept, the other 3 are skipped.
+g checkout -q -B prb-server-own origin/main
+wr apps/server/test/own-guard.test.ts 'import { existsSync } from "node:fs"; existsSync(new URL("../src/svc.ts", import.meta.url));'
+g add -A; g commit -q -m "own server guard"; commit apps/server/src/svc.ts
+run 0 "pre-review server change skips blanket server sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP  whole-repo tests (apps/server, 3 of 4 files): skipped on a pre-review check, the merge check and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)" "$t/out" \
+  || fail "pre-review server: missing SKIP line: $(cat "$t/out")"
+logged "own-guard.test.ts" "pre-review server runs the branch's own whole-repo test"
+logged "pnpm --filter @boss-man/server exec vitest related --run" "pre-review server still runs the related tests"
+grep -q "^PASS  merge with origin" "$t/out" || fail "pre-review server: the cheap steps did not run: $(cat "$t/out")"
+notlogged "guard-a.test.ts" "pre-review server skips a test reading only the server"
+notlogged "names-caddy.test.ts" "pre-review server skips a Caddyfile test when the Caddyfile did not change"
+notlogged "reads-web.test.ts" "pre-review server skips a web-reading test when web did not change"
+
+# 9. Server, web and Caddyfile changes: the web-reading and Caddyfile-naming tests are kept, guard-a.test.ts is skipped.
+g checkout -q -B prb-server-cross origin/main; commit apps/server/src/svc.ts apps/web/src/lib/format.ts deploy/Caddyfile
+run 0 "pre-review server change keeps tests tied to the change" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP  whole-repo tests (apps/server, 1 of 3 files)" "$t/out" || fail "pre-review server cross: missing SKIP line: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/names-caddy.test.ts test/reads-web.test.ts" "pre-review server keeps tied tests"
+notlogged "guard-a.test.ts" "pre-review server cross skips guard-a"
+
+# 10. The merge check, and a pre-review check with CHECK_QUICK_WHOLE_REPO=1, run the whole server set with no SKIP line.
+run 0 "merge check runs the whole server sweep" env BOSSMAN_MERGE_CHECK=1
+! grep -q "SKIP  whole-repo tests (apps/server" "$t/out" || fail "merge check printed server SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/guard-a.test.ts test/names-caddy.test.ts test/reads-web.test.ts" "merge check runs all server whole-repo tests"
+run 0 "pre-review with CHECK_QUICK_WHOLE_REPO=1 runs the whole server sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_WHOLE_REPO=1
+! grep -q "SKIP  whole-repo tests (apps/server" "$t/out" || fail "CHECK_QUICK_WHOLE_REPO=1 printed server SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/server exec vitest run test/guard-a.test.ts test/names-caddy.test.ts test/reads-web.test.ts" "CHECK_QUICK_WHOLE_REPO=1 runs all server whole-repo tests"
+
+# BOS-4943: on a real merge-queue commit (HEAD^1 = merge-queue base, HEAD^2 = this ticket's branch), pick apps/web browser
+# tests from this ticket's own change against BOSSMAN_MERGE_BASE rather than origin/main, so a non-web ticket stacked behind
+# a web-changing ticket does not repeat the web ticket's browser tests. Every fallback (hand run, pre-review check, lifted
+# pre-review check, missing/mismatched/invalid BOSSMAN_MERGE_BASE, single-parent commit, explicit BASE) stays on origin/main.
+g checkout -q -B mb-base origin/main
+cp "$here/web-browser-tests.mjs" "$repo/scripts/"
+wr apps/web/src/lib/render-a.ts 'export const a = 1;'
+wr apps/web/src/lib/render-b.ts 'export const b = 1;'
+wr apps/web/test/zz-render-a.test.ts 'import { a } from "../src/lib/render-a"; import { chromium } from "playwright"; it("x", () => [a, chromium]);'
+wr apps/web/test/zz-render-b.test.ts 'import { b } from "../src/lib/render-b"; import { chromium } from "playwright"; it("x", () => [b, chromium]);'
+wr apps/web/test/zz-render-css.test.ts 'import { readFileSync } from "node:fs"; import { chromium } from "playwright"; const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8"); it("x", () => [css, chromium]);'
+wr apps/web/test/zz-vite.test.ts 'import { chromium } from "playwright"; const vite = await import("vite"); const server = await vite.createServer({}); it("x", () => [chromium, server]);'
+wr apps/web/test/zz-reads-server.test.ts 'import { readFileSync } from "node:fs"; import { chromium } from "playwright"; readFileSync(new URL("../../server/src/svc.ts", import.meta.url)); it("x", () => chromium);'
+wr packages/shared/src/tabs.ts 'export const OWNER_TABS = ["a"];'
+wr packages/shared/src/other-shared.ts 'export const OTHER_SHARED = "ok";'
+wr packages/shared/src/index.ts 'export * from "./tabs.js";
+export * from "./other-shared.js";'
+wr apps/web/test/zz-shared-tabs-browser.test.ts 'import { OWNER_TABS } from "@boss-man/shared"; import { chromium } from "playwright"; it("x", () => [OWNER_TABS, chromium]);'
+wr apps/web/test/zz-shared-other-browser.test.ts 'import { OTHER_SHARED } from "@boss-man/shared"; import { chromium } from "playwright"; it("x", () => [OTHER_SHARED, chromium]);'
+g add -A; g commit -q -m "BOS-4943 browser-base fixtures"; g update-ref refs/remotes/origin/main HEAD
+mb_main="$(g rev-parse HEAD)"
+
+# Helper: build a real merge-queue commit with parent 1 = base, parent 2 = branch, matching workspace.ts mergePhase("prepare").
+make_queue_commit() {
+  local base_sha=$1 branch_sha=$2 tree_sha
+  tree_sha="$(g merge-tree --write-tree "$base_sha" "$branch_sha")"
+  g commit-tree "$tree_sha" -p "$base_sha" -p "$branch_sha" -m "Merge ticket into queue"
+}
+
+# Ticket A (ahead in the merge queue) changes apps/web/src/styles.css (which would trigger ALL browser tests against origin/main).
+g checkout -q -B mb-a "$mb_main"; commit apps/web/src/styles.css
+mb_a="$(make_queue_commit "$mb_main" "$(g rev-parse HEAD)")"
+
+# 1. Non-web Ticket B stacked on web-changing Ticket A: skips apps/web-own browser tests, keeps non-browser and cross-package tests.
+g checkout -q -B mb-b-server "$mb_main"; commit apps/server/src/svc.ts
+mb_b_server="$(make_queue_commit "$mb_a" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb_b_server"
+run 0 "BOS-4943: non-web ticket stacked on styles.css ticket skips web-own browser tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb_a"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/zz-reads-server.test.ts" "stacked non-web: keeps non-browser and server-reading browser tests"
+notlogged "zz-render-a.test.ts" "stacked non-web: skips render-a browser test"
+notlogged "zz-render-b.test.ts" "stacked non-web: skips render-b browser test"
+notlogged "zz-render-css.test.ts" "stacked non-web: skips styles.css browser test from ticket ahead"
+notlogged "shell-layout.test.ts" "stacked non-web: skips whole-app shell-layout browser test"
+wrt "INFO  browser tests (apps/web): 1 of " "stacked non-web: logs narrowed browser count"
+wrt "against merge-queue base ${mb_a:0:12}" "stacked non-web: names merge-queue base short SHA"
+
+# 2. Ticket B changing one web file (render-a.ts) stacked on styles.css Ticket A: runs only its own affected browser tests.
+g checkout -q -B mb-b-web "$mb_main"; commit apps/web/src/lib/render-a.ts
+mb_b_web="$(make_queue_commit "$mb_a" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb_b_web"
+run 0 "BOS-4943: single-file web ticket stacked on styles.css ticket runs only its affected browser tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb_a"
+logged "test/zz-render-a.test.ts" "stacked web: runs its own render-a browser test"
+logged "test/zz-vite.test.ts" "stacked web: runs whole-app browser test"
+notlogged "zz-render-b.test.ts" "stacked web: skips unrelated render-b browser test"
+notlogged "zz-render-css.test.ts" "stacked web: skips styles.css browser test from ticket ahead"
+wrt "against merge-queue base ${mb_a:0:12}" "stacked web: names merge-queue base short SHA"
+
+# 3. Ticket B changing styles.css itself stacked on a non-web Ticket A: still runs ALL browser tests.
+g checkout -q -B mb-a-server "$mb_main"; commit apps/server/src/svc.ts
+mb_a_server="$(make_queue_commit "$mb_main" "$(g rev-parse HEAD)")"
+g checkout -q -B mb-b-css "$mb_main"; commit apps/web/src/styles.css
+mb_b_css="$(make_queue_commit "$mb_a_server" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb_b_css"
+run 0 "BOS-4943: ticket changing styles.css itself still runs all browser tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb_a_server"
+logged "test/zz-render-a.test.ts" "own styles.css: runs render-a"
+logged "test/zz-render-b.test.ts" "own styles.css: runs render-b"
+logged "test/zz-render-css.test.ts" "own styles.css: runs render-css"
+wrt "INFO  browser tests (apps/web): all of them run, because apps/web/src/styles.css changed" "own styles.css: logs all browser tests"
+
+# 4. Shared change stacked on a different shared change: WEB_SHARED_NAMES comes from browser_changed, not tickets ahead.
+g checkout -q -B mb-a-tabs "$mb_main"; commit packages/shared/src/tabs.ts
+mb_a_tabs="$(make_queue_commit "$mb_main" "$(g rev-parse HEAD)")"
+g checkout -q -B mb-b-other "$mb_main"; commit packages/shared/src/other-shared.ts
+mb_b_other="$(make_queue_commit "$mb_a_tabs" "$(g rev-parse HEAD)")"
+g checkout -q --detach "$mb_b_other"
+run 0 "BOS-4943: shared change behind another shared change uses only its own exported names for browser tests" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb_a_tabs"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/zz-reads-server.test.ts test/zz-shared-other-browser.test.ts" "stacked shared: whole-repo step runs only browser test for own shared export"
+wrt "INFO    test/zz-shared-other-browser.test.ts: uses a name the shared change exports" "stacked shared: browser pick explains own shared export"
+! grep -qF "INFO    test/zz-shared-tabs-browser.test.ts" "$t/out" || fail "stacked shared: browser pick must not inherit ticket ahead's shared export: $(cat "$t/out")"
+
+# 5. Pre-review check and hand run on a branch whose latest commit is a merge of origin/main still compare with origin/main.
+g checkout -q -B mb-branch "$mb_main"; commit apps/web/src/styles.css
+mb_branch_p1="$(g rev-parse HEAD)"
+g checkout -q -B mb-main2 "$mb_main"; commit apps/server/src/svc.ts
+g update-ref refs/remotes/origin/main HEAD
+g checkout -q mb-branch
+g merge -q --no-ff -m "Merge origin/main into branch" origin/main
+run 0 "BOS-4943: hand run on merge-of-main branch compares with origin/main even if BOSSMAN_MERGE_BASE is set" env CHECK_QUICK_WHOLE_REPO=1 BOSSMAN_MERGE_BASE="$mb_branch_p1"
+logged "test/zz-render-css.test.ts" "hand run merge-of-main: runs styles.css browser test against origin/main"
+! grep -q "against merge-queue base" "$t/out" || fail "hand run must not use merge-queue base: $(cat "$t/out")"
+run 0 "BOS-4943: pre-review check on merge-of-main branch compares with origin/main even if BOSSMAN_MERGE_BASE is set" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_WHOLE_REPO=1 BOSSMAN_MERGE_BASE="$mb_branch_p1"
+logged "test/zz-render-css.test.ts" "pre-review merge-of-main: runs styles.css browser test against origin/main"
+! grep -q "against merge-queue base" "$t/out" || fail "pre-review must not use merge-queue base: $(cat "$t/out")"
+run 0 "BOS-4943: lifted pre-review merge check (no BOSSMAN_MERGE_BASE) on merge-of-main branch compares with origin/main" env BOSSMAN_MERGE_CHECK=1
+logged "test/zz-render-css.test.ts" "lifted merge check: falls back to origin/main and runs styles.css browser test"
+! grep -q "against merge-queue base" "$t/out" || fail "lifted merge check without BOSSMAN_MERGE_BASE must not use merge-queue base: $(cat "$t/out")"
+
+# 6. Merge check fallbacks: missing, malformed, stale/mismatched BOSSMAN_MERGE_BASE, explicit BASE, or single-parent commit all fall back to origin/main.
+g update-ref refs/remotes/origin/main "$mb_main"
+g checkout -q --detach "$mb_b_server"
+run 0 "BOS-4943: merge check without BOSSMAN_MERGE_BASE falls back to origin/main" env BOSSMAN_MERGE_CHECK=1
+logged "test/zz-render-css.test.ts" "missing BOSSMAN_MERGE_BASE: falls back to origin/main"
+run 0 "BOS-4943: merge check with malformed BOSSMAN_MERGE_BASE falls back to origin/main" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="HEAD^1"
+logged "test/zz-render-css.test.ts" "malformed BOSSMAN_MERGE_BASE: falls back to origin/main"
+run 0 "BOS-4943: merge check with stale/non-HEAD^1 BOSSMAN_MERGE_BASE falls back to origin/main" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb_main"
+logged "test/zz-render-css.test.ts" "stale BOSSMAN_MERGE_BASE: falls back to origin/main"
+run 0 "BOS-4943: merge check with explicit BASE ignores BOSSMAN_MERGE_BASE" env BOSSMAN_MERGE_CHECK=1 BASE=origin/main BOSSMAN_MERGE_BASE="$mb_a"
+logged "test/zz-render-css.test.ts" "explicit BASE: ignores BOSSMAN_MERGE_BASE"
+# Single-parent commit whose parent matches BOSSMAN_MERGE_BASE (not a merge commit): must fall back to origin/main.
+g checkout -q -B mb-single "$mb_main"; commit apps/web/src/styles.css
+mb_single_p1="$(g rev-parse HEAD)"
+commit apps/server/src/svc.ts
+run 0 "BOS-4943: merge check on single-parent commit falls back to origin/main" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_MERGE_BASE="$mb_single_p1"
+logged "test/zz-render-css.test.ts" "single-parent commit: falls back to origin/main"
+! grep -q "against merge-queue base" "$t/out" || fail "single-parent commit must not use merge-queue base: $(cat "$t/out")"
 
 echo "check-quick.test.sh: ok"

@@ -5,12 +5,13 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { parseAgyUsageText, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, fundingSources, quotaSamples, runners, wakes } from "../src/db/schema.js";
+import { agents, decisions, fundingSources, notifications, quotaSamples, runners, runs, wakes } from "../src/db/schema.js";
+import { weeklyMeters } from "../src/services/plan-share.js";
 
-const CODE = "4/0-made-up-one-time-code";
+const CODE ="4/0-made-up-one-time-code";
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
   await ctx?.app.close();
@@ -42,18 +43,22 @@ async function setup(features: string[] = ["antigravity"]) {
   );
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event });
-  const reading = (signedIn: boolean | "unknown", left: Partial<Record<"gemini.five_hour" | "gemini.weekly" | "partner.five_hour" | "partner.weekly", number>> = {}) =>
+  const reading = (signedIn: boolean | "unknown", left: Record<string, number> = {}, resetsAtOverride?: Record<string, string | null>) =>
     emit({
       type: "runner.antigravity",
       version: "1.5.23",
       signedIn,
-      windows: Object.entries(left).map(([k, v]) => ({ group: k.split(".")[0] as "gemini", window: k.split(".")[1] as "weekly", remainingFraction: v, resetsAt: new Date(Date.now() + 3 * 3_600_000).toISOString() })),
+      windows: Object.entries(left).map(([k, v]) => {
+        const [group = "other", window = "weekly"] = k.split(".");
+        const resetsAt = resetsAtOverride && k in resetsAtOverride ? resetsAtOverride[k]! : new Date(Date.now() + 3 * 3_600_000).toISOString();
+        return { group, window: window as "five_hour" | "weekly", remainingFraction: v, resetsAt };
+      }),
       readAt: new Date().toISOString(),
     });
   const google = async () => (await req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" })).json() as { id: string };
   /** A Gemini (or other) agent on the Google source, with one queued wake. */
-  const agentOn = async (sourceId: string, model: string) => {
-    const a = (await req("POST", `/api/companies/${company.id}/agents`, { name: `Agent ${model}` })).json() as { id: string };
+  const agentOn = async (sourceId: string, model: string | null) => {
+    const a = (await req("POST", `/api/companies/${company.id}/agents`, { name: `Agent ${model ?? "unset"}` })).json() as { id: string };
     await db.update(agents).set({ agentKind: "antigravity", fundingSourceId: sourceId, model }).where(eq(agents.id, a.id));
     await db.delete(wakes);
     const [w] = await db.insert(wakes).values({ companyId: company.id, agentId: a.id, reason: "assigned", note: "work" }).returning();
@@ -272,6 +277,172 @@ describe("agy's readings", () => {
   });
 });
 
+// BOS-4616: the runner starts no agy that lets other programs at its sign-in. Its reading carries the reason, apart from the sign-in.
+describe("a runner that isn't starting agy", () => {
+  const OPEN = "Google agents are waiting because Google's agy tool 1.5.24 no longer keeps other programs on this machine away from its sign-in. Other agents are not affected.";
+  const UNSURE = "Google agents are waiting because Boss Man couldn't confirm that Google's agy tool 1.5.24 keeps other programs on this machine away from its sign-in: its local port gave no clear answer. Other agents are not affected.";
+  const stopped = (c: NonNullable<typeof ctx>, reason: string, sure: boolean, extra: { ownerSignedOut?: boolean } = {}) =>
+    c.emit({ type: "runner.antigravity", version: "1.5.24", signedIn: "unknown", windows: [], readAt: new Date().toISOString(), error: reason.slice(0, 300), stopped: { reason, sure }, ...extra });
+  const cards = (c: NonNullable<typeof ctx>) => c.db.select().from(decisions).where(sql`${decisions.question} like 'Google agents are waiting%'`);
+  const lapseCards = (c: NonNullable<typeof ctx>) => c.db.select().from(decisions).where(sql`${decisions.dedupeKey} like 'google-signin:%'`);
+  const closed = async (c: NonNullable<typeof ctx>, id: string) => {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const [d] = await c.db.select().from(decisions).where(eq(decisions.id, id));
+      if (d!.status !== "open" || Date.now() > deadline) return d!.status;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  /** The stop's own end is handled after the reading is stored, so wait for the answered card's key to go. */
+  const keyGone = async (c: NonNullable<typeof ctx>, id: string) => {
+    const deadline = Date.now() + 10_000;
+    while ((await c.db.select().from(decisions).where(eq(decisions.id, id)))[0]!.dedupeKey && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  };
+
+  it("holds the work with the reason, shows it on the Google source and tells the CEO once; never says to sign in", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    const w = await c.agentOn(g.id, "gemini-3-pro");
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await stopped(c, OPEN, true);
+    await stopped(c, OPEN, true);
+    await c.scheduler.tickOnce();
+    expect(await c.wake(w)).toMatchObject({ status: "deferred", statusReason: OPEN });
+    const [src] = (await c.req("GET", "/api/funding-sources")).json() as Array<Record<string, unknown>>;
+    // The sign-in is still there, so the card goes on saying so (and Sign out goes on reaching the runner).
+    expect(src).toMatchObject({ signinState: "signed_in", signinStopReason: OPEN });
+    const made = await cards(c);
+    expect(made).toHaveLength(1);
+    expect(made[0]!.question).toContain(OPEN);
+    expect(made[0]!.question).toContain("Agent gemini-3-pro");
+    expect(made[0]!.question).not.toMatch(/press Sign in/i);
+    expect(made[0]!.tier).toBe("ceo");
+
+    // A runner that starts agy again: the card closes by itself and the work starts.
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    expect(await closed(c, made[0]!.id)).not.toBe("open");
+    await c.scheduler.tickOnce();
+    expect((await c.wake(w)).status).toBe("launched");
+    expect((await c.db.select().from(fundingSources).where(eq(fundingSources.id, g.id)))[0]!.signinStopReason).toBeNull();
+    expect(await lapseCards(c)).toHaveLength(0);
+  });
+
+  it("holds at once on one 'couldn't confirm', but tells the CEO only when the next reading says it again", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    const w = await c.agentOn(g.id, "gemini-3-pro");
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await stopped(c, UNSURE, false);
+    await c.scheduler.tickOnce();
+    expect(await c.wake(w)).toMatchObject({ status: "deferred", statusReason: UNSURE });
+    expect(await cards(c)).toHaveLength(0);
+    await stopped(c, UNSURE, false);
+    expect(await cards(c)).toHaveLength(1);
+  });
+
+  it("a stop after the CEO answered the last card makes a new one", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    await stopped(c, OPEN, true);
+    const [first] = await cards(c);
+    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, first!.id));
+    await stopped(c, OPEN, true); // the same stop: answered, so not asked again
+    expect(await cards(c)).toHaveLength(1);
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await keyGone(c, first!.id);
+    await stopped(c, OPEN, true);
+    expect(await cards(c)).toHaveLength(2);
+  });
+
+  // Freddy's round 2 blocker: the same stop holds a CEO on Google, so its card waited unread and nobody was told.
+  const ceoIs = (c: NonNullable<typeof ctx>, set: Partial<typeof agents.$inferInsert>) => c.db.update(agents).set(set).where(and(eq(agents.companyId, c.company.id), eq(agents.role, "ceo")));
+  const told = async (c: NonNullable<typeof ctx>, id: string) => (await c.db.select().from(notifications).where(eq(notifications.decisionId, id))).length;
+
+  it("the CEO on Google: the owner is told, once, with the steps; the CEO takes over once it is moved off Google", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    await ceoIs(c, { name: "Morgan", agentKind: "antigravity", fundingSourceId: g.id, model: "gemini-3-pro" });
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await stopped(c, OPEN, true);
+    await stopped(c, OPEN, true);
+    await c.alerts.sweep();
+    const made = await cards(c);
+    expect(made).toHaveLength(1);
+    expect(made[0]).toMatchObject({ tier: "owner", status: "open" });
+    expect(made[0]!.question).toContain("Your CEO, Morgan, is one of them");
+    expect(made[0]!.question).toContain("open the menu on Morgan's row and press Edit Morgan, choose an Agent other than Antigravity (Google), a Model and a Paid from account, then press Save");
+    expect(await told(c, made[0]!.id)).toBe(1);
+
+    // The owner moves the CEO: their card closes, and the next reading gives the CEO its own, for the agents still waiting.
+    await ceoIs(c, { agentKind: "claude_code", fundingSourceId: null, model: null });
+    await stopped(c, OPEN, true);
+    await c.alerts.sweep();
+    expect(await closed(c, made[0]!.id)).not.toBe("open");
+    await stopped(c, OPEN, true);
+    const open = (await cards(c)).filter((d) => d.status === "open");
+    expect(open.map((d) => d.tier)).toEqual(["ceo"]);
+    expect(open[0]!.question).not.toContain("Morgan");
+  });
+
+  it("the CEO on Google: the owner's card closes when the stop ends, and an answered one doesn't silence the next stop", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await ceoIs(c, { agentKind: "antigravity", fundingSourceId: g.id, model: "gemini-3-pro" });
+    await stopped(c, OPEN, true);
+    const [first] = await cards(c);
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    expect(await closed(c, first!.id)).not.toBe("open");
+    await stopped(c, OPEN, true);
+    const second = (await cards(c)).find((d) => d.status === "open")!;
+    await c.db.update(decisions).set({ status: "answered" }).where(eq(decisions.id, second.id));
+    await stopped(c, OPEN, true);
+    expect(await cards(c)).toHaveLength(2);
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await keyGone(c, second.id);
+    await stopped(c, OPEN, true);
+    expect((await cards(c)).filter((d) => d.status === "open").map((d) => d.tier)).toEqual(["owner"]);
+  });
+
+  it("a paused CEO: the owner is told; a CEO that can work: the owner is not", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    await stopped(c, OPEN, true);
+    const [forCeo] = await cards(c);
+    expect(forCeo!.tier).toBe("ceo");
+    expect(await told(c, forCeo!.id)).toBe(0);
+    await c.db.delete(decisions).where(eq(decisions.id, forCeo!.id));
+    await ceoIs(c, { name: "Morgan", paused: true });
+    await stopped(c, OPEN, true);
+    const [forOwner] = await cards(c);
+    expect(forOwner!.tier).toBe("owner");
+    expect(forOwner!.question).toContain("Your CEO, Morgan, is paused");
+    expect(forOwner!.question).not.toContain("is one of them");
+  });
+
+  it("no card when nobody works on the Google source, or after the owner's own Sign out", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await stopped(c, OPEN, true);
+    expect(await cards(c)).toHaveLength(0);
+    await c.agentOn(g.id, "gemini-3-pro");
+    await stopped(c, OPEN, true, { ownerSignedOut: true });
+    expect(await cards(c)).toHaveLength(0);
+  });
+
+  it("the runner lost its sign-in during the stop: the lapse card still comes once agy is asked again", async () => {
+    const c = (ctx = await setup());
+    await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await stopped(c, UNSURE, false);
+    expect(await lapseCards(c)).toHaveLength(0);
+    await c.reading(false);
+    expect(await lapseCards(c)).toHaveLength(1);
+  });
+});
+
 describe("holding Google work", () => {
   it("waits while agy is signed out, and starts once signed in", async () => {
     const c = (ctx = await setup());
@@ -326,23 +497,142 @@ describe("holding Google work", () => {
     expect((await c.wake(wB)).status).toBe("launched");
   });
 
-  it("a used-up Claude/GPT group never holds a Gemini agent; a used-up Gemini group does", async () => {
+  it("holds claude-sonnet-5-5 when the Claude/GPT group passes the hold % while Gemini is low, and lets gemini-4-neon run (BOS-4098)", async () => {
     const c = (ctx = await setup());
     const g = await c.google();
-    await c.reading(true, { "gemini.five_hour": 0.5, "partner.five_hour": 0 });
-    const gemini = await c.agentOn(g.id, "gemini-3-pro");
+    // Default hold threshold is 95%: partner 5h at 96% used (4% left), Gemini 5h at 10% used (90% left).
+    await c.reading(true, { "gemini.five_hour": 0.9, "gemini.weekly": 0.8, "partner.five_hour": 0.04, "partner.weekly": 0.6 });
+    const gemini = await c.agentOn(g.id, "gemini-4-neon");
     await c.scheduler.tickOnce();
     expect((await c.wake(gemini)).status).toBe("launched");
 
     await c.db.update(agents).set({ fundingSourceId: null }).where(eq(agents.fundingSourceId, g.id));
-    const partner = await c.agentOn(g.id, "claude-sonnet-4-5");
+    const claude = await c.agentOn(g.id, "claude-sonnet-5-5");
     await c.scheduler.tickOnce();
-    expect(await c.wake(partner)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/partner\.five_hour/) });
+    expect(await c.wake(claude)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/partner\.five_hour/) });
 
     await c.db.update(agents).set({ fundingSourceId: null }).where(and(eq(agents.fundingSourceId, g.id)));
-    await c.reading(true, { "gemini.five_hour": 0, "partner.five_hour": 1 });
-    const geminiFull = await c.agentOn(g.id, "gemini-3-flash");
+    await c.reading(true, { "gemini.five_hour": 0.02, "partner.five_hour": 0.9 });
+    const geminiFull = await c.agentOn(g.id, "gemini-4-neon");
     await c.scheduler.tickOnce();
     expect(await c.wake(geminiFull)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/gemini\.five_hour/) });
+  });
+
+  it("fails safe: a model with no known group is held by every group's limits, including unknown future groups (BOS-4098)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    // Held when Claude/GPT passes hold % while Gemini is low.
+    await c.reading(true, { "gemini.five_hour": 0.9, "partner.five_hour": 0.02 });
+    const unknown1 = await c.agentOn(g.id, "mistral-large");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(unknown1)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/partner\.five_hour/) });
+
+    // Held when Gemini passes hold % while Claude/GPT is low.
+    await c.db.update(agents).set({ fundingSourceId: null }).where(eq(agents.fundingSourceId, g.id));
+    await c.reading(true, { "gemini.five_hour": 0.02, "partner.five_hour": 0.9 });
+    const unknown2 = await c.agentOn(g.id, "mistral-large");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(unknown2)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/gemini\.five_hour/) });
+
+    // Held when an unknown future group passes hold % while both Gemini and Claude/GPT are low.
+    await c.db.update(agents).set({ fundingSourceId: null }).where(eq(agents.fundingSourceId, g.id));
+    await c.reading(true, { "gemini.five_hour": 0.9, "partner.five_hour": 0.9, "future_models.five_hour": 0.03 });
+    const unknown3 = await c.agentOn(g.id, "future-model-1");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(unknown3)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/future_models\.five_hour/) });
+
+    // An agent with no model set also fails safe against every group's limits.
+    await c.db.update(agents).set({ fundingSourceId: null }).where(eq(agents.fundingSourceId, g.id));
+    const unset = await c.agentOn(g.id, null);
+    await c.scheduler.tickOnce();
+    expect(await c.wake(unset)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/future_models\.five_hour/) });
+  });
+
+  /** What the runner sends for this `agy usage` output, read by the runner's own parser. */
+  const usageRows = async (c: NonNullable<typeof ctx>, rows: Array<[group: string, left: string]>) => {
+    const reset = new Date(Date.now() + 3 * 3_600_000).toISOString();
+    const usage = parseAgyUsageText(rows.map(([group, left]) => `${group}\tFive Hour Limit Remaining\t${left}\t${reset}`).join("\n"));
+    if (usage.signedIn !== true) throw new Error("the made-up report could not be read");
+    await c.emit({ type: "runner.antigravity", version: "1.5.23", signedIn: true, windows: usage.windows.map((w) => ({ ...w, resetsAt: w.resetsAt?.toISOString() ?? null })), readAt: new Date().toISOString() });
+  };
+
+  it("fails safe: a Claude agent whose own group the report leaves out is held by the limits it does have (BOS-4098)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    // An older runner reads Gemini only.
+    await c.reading(true, { "gemini.five_hour": 0.02 });
+    const claude = await c.agentOn(g.id, "claude-sonnet-5-5");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(claude)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/gemini\.five_hour/) });
+    // The owner's notice asks with no model: the source's only agent is that one, so it names the same limit.
+    await c.scheduler.slow();
+    const paused = (await c.db.select().from(notifications)).filter((n) => /^Routine work paused/.test(n.title));
+    expect(paused.map((n) => n.body)).toEqual([expect.stringContaining("Google AI Pro's Gemini models: 5-hour window is at 98%")]);
+    // With room left on every limit it has, the work starts.
+    await c.reading(true, { "gemini.five_hour": 0.9 });
+    await c.scheduler.tickOnce();
+    expect((await c.wake(claude)).status).toBe("launched");
+  });
+
+  it("fails safe: Google renames the Claude and GPT group, and a used-up limit still holds the Claude agent but not the Gemini one (BOS-4098)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    // The old name was reported before; the latest report no longer has it.
+    await usageRows(c, [["Gemini Models", "90%"], ["Claude and GPT models", "80%"]]);
+    await c.db.update(quotaSamples).set({ observedAt: new Date(Date.now() - 600_000) }); // ten minutes ago, as reports come
+    await usageRows(c, [["Gemini Models", "90%"], ["Third-party models", "0%"]]);
+    const claude = await c.agentOn(g.id, "claude-sonnet-5-5");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(claude)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/third_party_models\.five_hour/) });
+    const gemini = await c.agentOn(g.id, "gemini-4-neon");
+    await c.scheduler.tickOnce();
+    expect((await c.wake(gemini)).status).toBe("launched");
+  });
+
+  it("the shares block counts runs by the same latest report as the hold (BOS-4098)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9, "partner.weekly": 0.8 });
+    await c.db.update(quotaSamples).set({ observedAt: new Date(Date.now() - 600_000) });
+    await c.reading(true, { "gemini.weekly": 0.8, "third_party_models.weekly": 0.5 });
+    const meters = await weeklyMeters(c.db, { id: g.id, provider: "google" }, new Date(Date.now() + 1000));
+    expect(meters.map((m) => [m.window, [...m.reported].sort()]).sort()).toEqual(["gemini.weekly", "partner.weekly", "third_party_models.weekly"].map((w) => [w, ["gemini.weekly", "third_party_models.weekly"]]));
+  });
+
+  it("holds the Claude agent when Google splits its group and only the GPT half has room (BOS-4098)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await usageRows(c, [["Gemini Models", "90%"], ["GPT models", "100%"], ["Claude models", "0%"]]);
+    const claude = await c.agentOn(g.id, "claude-sonnet-5-5");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(claude)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/partner\.five_hour/) });
+  });
+
+  it("reports all groups in order, strips 1970 reset dates, and splits 7-day tokens/runs by model group (BOS-4098)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(
+      true,
+      { "acme.weekly": 0.8, "partner.weekly": 1, "partner.five_hour": 1, "gemini.weekly": 0.64, "gemini.five_hour": 0.92 },
+      { "partner.weekly": "1970-01-01T00:00:00Z", "partner.five_hour": null },
+    );
+    const a1 = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Gemini Dev" })).json() as { id: string };
+    const a2 = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Claude Dev" })).json() as { id: string };
+    const now = new Date();
+    await c.db.insert(runs).values([
+      { companyId: c.company.id, agentId: a1.id, fundingSourceId: g.id, model: "gemini-4-neon", startedAt: now, endedAt: now, outcome: "completed", inputTokens: 1000, outputTokens: 500, cachedReadTokens: 8500, cachedWriteTokens: 0 },
+      { companyId: c.company.id, agentId: a2.id, fundingSourceId: g.id, model: "claude-sonnet-5-5", startedAt: now, endedAt: now, outcome: "completed", inputTokens: 2000, outputTokens: 1000, cachedReadTokens: 0, cachedWriteTokens: 0 },
+    ]);
+    const st = (await c.req("GET", `/api/funding-sources/${g.id}/status`)).json() as {
+      quota: Array<{ window: string; resetsAt: string | null }>;
+      windowsSeen: string[];
+      byGroup: Array<{ group: string; label: string; runs: number; tokens: { total: number } }>;
+    };
+    expect(st.windowsSeen).toEqual(["gemini.five_hour", "gemini.weekly", "partner.five_hour", "partner.weekly", "acme.weekly"]);
+    expect(st.quota.find((q) => q.window === "partner.weekly")?.resetsAt).toBeNull();
+    expect(st.byGroup).toEqual([
+      { group: "gemini", label: "Gemini models", runs: 1, tokens: expect.objectContaining({ total: 10_000 }) },
+      { group: "partner", label: "Claude and GPT models", runs: 1, tokens: expect.objectContaining({ total: 3_000 }) },
+    ]);
   });
 });

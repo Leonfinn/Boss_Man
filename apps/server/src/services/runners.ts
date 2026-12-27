@@ -2,19 +2,20 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, isInfiniteModel, OPENCODE_STORE_USAGE_FEATURE, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
 import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
+import { recordChatgpt } from "./chatgpt-signin.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
-import { opencodeMajor, recordOpencodeMajor } from "./opencode-version.js";
+import { opencodeMajor, recordOpencodeMajor, recordOpencodeStore } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
 import { agents, costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
-import { endUsedUpOnCleanRun, recordUsedUp } from "./account-used-up.js";
+import { endUsedUpOnCleanRun, giveBackProbe, recordUsedUp } from "./account-used-up.js";
 import { lastRealReset, limitWindowKey } from "./limit-requeue.js";
 
 /** How many times one event may fail with an unexplained (uncoded) error before it is stored, marked and acked (BOS-606). */
@@ -37,18 +38,41 @@ export class RunnerGone extends Error {
   }
 }
 
+/** BOS-4495: the runner did not answer within the wait (a silent runner, not an error reply about one request). */
+export class RunnerTimeout extends Error {
+  constructor(message = "The runner didn't answer in time.") {
+    super(message);
+    this.name = "RunnerTimeout";
+  }
+}
+
 export type CommandSender = (command: RunnerCommand) => boolean;
 
 export type PermissionHook = (runner: Runner, event: Extract<RunnerEvent, { type: "run.permission_request" }>) => Promise<unknown>;
 
+/**
+ * What a stored Google agy reading means for the cards. `lapsed`: the runner went from signed in to signed out unasked (BOS-3379).
+ * `stopped`: the runner isn't starting agy, and why; `wasStopped`: the reading before this one said so too (BOS-4616).
+ */
+export type GoogleReading = { signedIn: boolean | "unknown"; lapsed?: boolean; stopped?: { reason: string; sure: boolean }; wasStopped?: boolean; ownerSignedOut?: boolean };
+
 /** How long after a runner connects its queued runs are still starting up. */
 export const RUNNER_SETTLE_MS = 10 * 60_000;
 
+/**
+ * Timeout for runner workspace requests that may wait on the repo lock, reopen a worktree or fetch origin (BOS-4333).
+ * Matches the runner's 60 s fetch timeout; fast local-only reads (workspace.head, workspace.file, workspace.image) keep the 15 s default.
+ */
+export const RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS = 60_000;
+
 export function runnersService(db: Db, funding: ReturnType<typeof fundingService>) {
   let onPermission: PermissionHook | null = null;
+  // BOS-3726: reads a ticket's branch head when a stepped-down run ends, so a commit is noticed at once (run-changes.ts).
+  let branchHead: ((ticketId: string) => Promise<string | null>) | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
-  let onGoogleSignin: ((companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) | null = null;
+  let onGoogleSignin: ((companyId: string, reading: GoogleReading) => Promise<unknown>) | null = null;
+  let onChatgptSignin: ((companyId: string, lapsed: boolean) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -89,7 +113,15 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   const restartedAt = new Map<string, number>();
 
   /** Marks a run ended and logs it. Runs inside the caller's transaction so a failed apply rolls the stored event back. */
-  async function markEnded(tx: Tx, runId: string, at: Date, outcome: string | null, usage?: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number }) {
+  async function markEnded(
+    tx: Tx,
+    runId: string,
+    at: Date,
+    outcome: string | null,
+    usage?: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number },
+    storeCounted?: boolean,
+    memory?: { agentPeakBytes: number; childrenPeakBytes: number },
+  ) {
     // A run Boss Man stopped on purpose (the run time limit, BOS-846) says why. A real finish keeps the outcome
     // the runner reported (BOS-866): a run that finished in the gap before the runner confirmed the stop was not
     // cut off, so only a runner that really stopped it (outcome "cancelled", or none) takes the stored reason over.
@@ -98,32 +130,38 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       if (r?.stopReason) outcome = `stopped: ${r.stopReason}`;
     }
     const tokens = usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {};
+    // BOS-4618: per-run OpenCode store-counted mark (true/false); absent on an older runner, leaving the column null.
+    const storeMark = storeCounted !== undefined ? { opencodeStoreCounted: storeCounted } : {};
+    const mem = memory ? { peakAgentMemoryBytes: memory.agentPeakBytes, peakChildrenMemoryBytes: memory.childrenPeakBytes } : {};
     // BOS-4404: a run is ended once. The never-started sweep ends a run "lost: never started" and then asks the runner
     // to drop it; the runner's "cancelled" answer arrived later and rewrote the outcome, and fired the end hooks (chat's
-    // "asked again" wake among them) a second time. A later end now only adds the tokens it carries.
+    // "asked again" wake among them) a second time. A later end now only adds the tokens and memory it carries.
     const [ended] = await tx
       .update(runs)
-      .set({ endedAt: at, outcome, ...tokens })
+      .set({ endedAt: at, outcome, ...tokens, ...storeMark, ...mem })
       .where(and(eq(runs.id, runId), isNull(runs.endedAt)))
       .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome, startedAt: runs.startedAt });
     if (!ended) {
-      if (usage) await tx.update(runs).set(tokens).where(eq(runs.id, runId));
+      if (usage || memory || storeCounted !== undefined) await tx.update(runs).set({ ...tokens, ...storeMark, ...mem }).where(eq(runs.id, runId));
       return undefined;
     }
     // BOS-3701: a refusal for a usage limit marks the account used up until the reset the provider gave (else the next
-    // 30-minute probe), so the scheduler holds its agents' wakes instead of starting runs that fail at once; a clean run
-    // on it ends the hold. Any funding source kind.
-    if (ended?.fundingSourceId && outcome?.startsWith("error:")) {
+    // probe, 30 minutes on and then doubling up to 12 hours), so the scheduler holds its agents' wakes instead of starting
+    // runs that fail at once; a clean run on it ends the hold. Any funding source kind. BOS-4630: a probe that ended with
+    // neither (cut off, or some other error) said nothing about the account, so it gives back the longer wait it claimed.
+    const hdb = tx as unknown as Db;
+    const failed = !!outcome?.startsWith("error:");
+    const cutOff = /^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "");
+    if (ended.fundingSourceId) {
       const sourceId = ended.fundingSourceId;
-      await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
-    } else if (ended?.fundingSourceId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
-      await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: ended.fundingSourceId, startedAt: ended.startedAt }, at);
-    } else if (ended && !ended.fundingSourceId && ended.agentId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
+      if (!failed && !cutOff) await endUsedUpOnCleanRun(hdb, { fundingSourceId: sourceId, startedAt: ended.startedAt }, at);
+      else if (!failed || !(await recordUsedUp(hdb, { fundingSourceId: sourceId, text: outcome!, at }, (window) => lastRealReset(hdb, sourceId, limitWindowKey(window.replace(/^the /, "")), at)))) await giveBackProbe(hdb, { fundingSourceId: sourceId }, ended.startedAt, at);
+    } else if (ended.agentId) {
       // BOS-3730: a run with no account used its company's default login; a Claude one records or ends that login's hold.
       const [agent] = await tx.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, ended.agentId));
       if (agent && agent.agentKind === "claude") {
-        if (outcome?.startsWith("error:")) await recordUsedUp(tx as unknown as Db, { companyId: ended.companyId, text: outcome, at });
-        else await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: null, companyId: ended.companyId, startedAt: ended.startedAt }, at);
+        if (!failed && !cutOff) await endUsedUpOnCleanRun(hdb, { fundingSourceId: null, companyId: ended.companyId, startedAt: ended.startedAt }, at);
+        else if (!failed || !(await recordUsedUp(hdb, { companyId: ended.companyId, text: outcome!, at }))) await giveBackProbe(hdb, { companyId: ended.companyId }, ended.startedAt, at);
       }
     }
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it
@@ -344,6 +382,12 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     if (event.type !== "run.update") return event;
     const u = event.update as Record<string, unknown>;
     if (!u) return event;
+    // BOS-4755: the reasoning text is never read back from runner_events (the live Thinking trace uses this event
+    // before storage, and the Run page shows only the reasoning marker); store an empty marker so an older runner
+    // image sending one event per thought chunk cannot keep growing the table.
+    if (u.kind === "reasoning") {
+      return { ...event, update: { kind: "reasoning", ...(typeof u.at === "string" ? { at: u.at } : {}) } } as RunnerEvent;
+    }
     const redacted: Record<string, unknown> = { ...u };
     let changed = false;
     for (const k of ["inputSummary", "resultSummary", "text", "title"] as const) {
@@ -379,9 +423,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
           .onConflictDoUpdate({ target: runs.id, set: { acpSessionId: event.acpSessionId, model: event.model, lastEventAt: at } });
         return [];
       case "run.ended":
-        const ended = await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
+        const ended = await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage, event.storeCounted, event.memory);
         if (!ended) {
-          // Already ended here (BOS-4404): its tokens are kept and costed, but its outcome stands and its end hooks
+          // Already ended here (BOS-4404): its tokens and memory are kept and costed, but its outcome stands and its end hooks
           // (chat's "asked again", the scheduler's next launch) have already run once.
           await reconcileEndedRunCost(tx, event.runId, runner.companyId, at);
           return endedAlready();
@@ -400,7 +444,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         const unpriced = await checkUnpricedRun(tx, event.runId);
         return [
           // Whether the run changed anything (BOS-3441): read after the commit and never able to fail the run's end.
-          async () => recordRunChangeAfterEnd(db, event.runId),
+          async () => recordRunChangeAfterEnd(db, event.runId, branchHead ?? undefined),
           ...(costAlert && onCostAlert ? [async () => onCostAlert?.(costAlert)] : []),
           ...(unpriced && onUnpricedAlert ? [async () => onUnpricedAlert?.(unpriced)] : []),
         ];
@@ -454,7 +498,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
                 question: `"${eng.title}" has used its $${(eng.budgetCapMicros / 1e6).toFixed(2)} cost cap. Further work on it is charged to the providing company.`,
                 options: ["Got it"],
                 recommendedOption: "Got it",
-                dedupeKey: `engagement-cap:${eng.id}`,
+                // Once per cap: the cap never moves by itself, so a new one is the only way to reach it again.
+                dedupeKey: `engagement-cap:${eng.id}:${eng.budgetCapMicros}`,
                 context: { type: "question" },
               })
               .onConflictDoNothing();
@@ -473,7 +518,12 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "runner.antigravity": {
         // BOS-3379: the sign-in state and what is left; the lapse card (or its closing) follows after commit (app.ts).
         const r = await funding.recordAntigravity(runner.id, event, tx);
-        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, event.signedIn, r.lapsed)] : [];
+        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, { signedIn: event.signedIn, lapsed: r.lapsed, wasStopped: r.wasStopped, stopped: event.stopped, ownerSignedOut: event.ownerSignedOut })] : [];
+      }
+      case "runner.chatgpt": {
+        // BOS-4885: what the runner says about the owner's ChatGPT sign-in; the card (or its closing) follows after commit.
+        const { lapsed } = await recordChatgpt(tx, runner.id, event);
+        return onChatgptSignin ? [async () => onChatgptSignin?.(runner.companyId, lapsed)] : [];
       }
       case "run.permission_request":
         // Kept out of the transaction: it may send a verdict over the socket and wake the CEO. Its
@@ -607,10 +657,18 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     async endRun(runId: string, outcome: string, at: Date = new Date(), how: { interrupted?: boolean } = {}): Promise<boolean> {
       const [run] = await db.select().from(runs).where(and(eq(runs.id, runId), isNull(runs.endedAt)));
       if (!run) return false;
-      const ended = await db.transaction(async (tx) => markEnded(tx, runId, at, outcome));
+      // BOS-4618: an OpenCode run the server ends after its session opened carries no runner mark, and its store was
+      // not read for the turn still open, so mark it not store-counted instead of letting the runner's history file it
+      // under the title-call note. A run that never started made no model call and keeps the history fallback.
+      let storeCounted: boolean | undefined;
+      if (run.agentId && run.acpSessionId) {
+        const [agent] = await db.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, run.agentId));
+        if (agent?.agentKind === "opencode") storeCounted = false;
+      }
+      const ended = await db.transaction(async (tx) => markEnded(tx, runId, at, outcome, undefined, storeCounted));
       // Ended by someone else since the read above (BOS-4404): their end already ran the hooks.
       if (!ended) return false;
-      await recordRunChangeAfterEnd(db, runId);
+      await recordRunChangeAfterEnd(db, runId, branchHead ?? undefined);
       const [runner] = await db.select().from(runners).where(eq(runners.companyId, run.companyId));
       const endedRunner = runner ?? ({ companyId: run.companyId } as Runner);
       const event = { type: "run.ended" as const, runId, stopReason: null, error: null, ...(how.interrupted ? { interrupted: true } : {}) };
@@ -668,7 +726,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       timer.unref();
     },
 
-    async touch(runner: Runner, imageVersion: string | null, harnessVersions?: Record<string, string>, imageCommit?: string, toolchain?: { fingerprint: string; tools: Record<string, string> }) {
+    async touch(runner: Runner, imageVersion: string | null, harnessVersions?: Record<string, string>, imageCommit?: string, toolchain?: { fingerprint: string; tools: Record<string, string> }, features?: string[]) {
       // An older runner sends none: keep what we last knew rather than blanking it. A new image with no
       // commit (built outside a checkout) clears the old one, so a stale commit never vouches for it (BOS-764).
       const [before] = await db.select({ commit: runners.imageCommit }).from(runners).where(eq(runners.id, runner.id));
@@ -676,6 +734,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       await db.update(runners).set({ lastSeenAt: new Date(), imageVersion, imageCommit: next, toolchain: toolchain ?? null, ...(harnessVersions ? { harnessVersions } : {}) }).where(eq(runners.id, runner.id));
       // BOS-3540: keep when this runner's OpenCode major changed, so a run is judged by the version that served it.
       if (harnessVersions) await recordOpencodeMajor(db, runner.id, opencodeMajor(harnessVersions.opencode)).catch(() => {});
+      // BOS-4508: keep since when this runner counts OpenCode runs from OpenCode's own store, so the Funding note
+      // does not call store-counted 1.x runs last-call-only (they miss only the one title call per session).
+      await recordOpencodeStore(db, runner.id, !!features?.includes(OPENCODE_STORE_USAGE_FEATURE)).catch(() => {});
       // BOS-1161: a hello that brings a different image commit is a finished rebuild; the caller flags the cards it makes moot.
       return { imageChanged: !!next && next !== (before?.commit ?? null) };
     },
@@ -787,7 +848,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(requestId);
-          reject(new Error("The runner didn't answer in time."));
+          reject(new RunnerTimeout());
         }, timeoutMs);
         pending.set(requestId, { resolve: resolve as (d: unknown) => void, reject, timer, runnerId });
         if (!connected.get(runnerId)?.(build(requestId))) {
@@ -847,10 +908,18 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
       onUnpricedAlert = hook;
     },
-    /** BOS-3379: a Google agy reading after it is stored; `lapsed` says the runner went from signed in to signed out unasked. */
-    setGoogleSigninHook(hook: (companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) {
+    /** BOS-3379: a Google agy reading after it is stored. */
+    setGoogleSigninHook(hook: (companyId: string, reading: GoogleReading) => Promise<unknown>) {
       onGoogleSignin = hook;
     },
+    /** BOS-4885: a runner's ChatGPT reading after it is stored, and whether it was a lapse. */
+    setChatgptSigninHook(hook: (companyId: string, lapsed: boolean) => Promise<unknown>) {
+      onChatgptSignin = hook;
+    },
+    setBranchHead(reader: (ticketId: string) => Promise<string | null>) {
+      branchHead = reader;
+    },
+
     setPermissionHook(hook: PermissionHook) {
       onPermission = hook;
     },

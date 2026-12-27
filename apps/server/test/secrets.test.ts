@@ -3,12 +3,13 @@ import { summariseUse } from "../src/services/secrets.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { decryptSecret, encryptSecret } from "../src/crypto.js";
 import { and, eq } from "drizzle-orm";
-import { activity, agents, runs, secretAccessLog, secrets } from "../src/db/schema.js";
+import { activity, agents, runs, secretAccessLog, secretGrantAgents, secrets } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 // Made-up key shapes, joined at run time so this file holds no key-shaped line for the secret scans (BOS-1932).
 const TOKEN = ["sk-ant-oat01", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("-");
 const PEM_BEGIN = ["-----BEGIN", "OPENSSH PRIVATE KEY-----"].join(" ");
+const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
 
 let t: TestApp;
 let cookie: string;
@@ -108,21 +109,54 @@ describe("secrets store", () => {
   });
 
   it("drops the old end date when a token's value is replaced without a new one, and takes a new date when given (BOS-2825)", async () => {
-    const saved = await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude setup-token date", kind: "claude_oauth_token", value: TOKEN, endsOn: "2027-11-27" } });
+    const first = day(40);
+    const second = day(60);
+    const saved = await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude setup-token date", kind: "claude_oauth_token", value: TOKEN, endsOn: first } });
     expect(saved.statusCode).toBe(201);
     const secretId = saved.json().secret.id;
-    expect(saved.json().secret.expiresAt).toBe("2027-11-27");
+    expect(saved.json().secret.expiresAt).toBe(first);
     // A new value with no date drops the old one: that date belonged to the token it replaced, and keeping it would
     // raise a fresh "ends soon" card right after the owner replaced it.
     const dropped = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}1111` } });
     expect(dropped.json().secret.expiresAt).toBeNull();
     expect(dropped.json().secret.version).toBe(2);
     // A new date given with the new value is stored.
-    const changed = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}2222`, endsOn: "2028-01-15" } });
-    expect(changed.json().secret.expiresAt).toBe("2028-01-15");
+    const changed = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}2222`, endsOn: second } });
+    expect(changed.json().secret.expiresAt).toBe(second);
     // An empty date clears it, so the token stops reminding (e.g. one that never expires).
     const cleared = await t.app.inject({ method: "PUT", url: `/api/secrets/${secretId}/value`, headers: { cookie }, payload: { value: `${TOKEN.slice(0, -4)}3333`, endsOn: null } });
     expect(cleared.json().secret.expiresAt).toBeNull();
+  });
+
+  it("changes a stored secret's end date on its own, and a cleared date stores null (BOS-4012)", async () => {
+    const first = day(30);
+    const second = day(60);
+    const third = day(90);
+    const saved = await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude setup-token edit", kind: "claude_oauth_token", value: TOKEN, endsOn: first } });
+    expect(saved.statusCode).toBe(201);
+    const secretId = saved.json().secret.id;
+    expect(saved.json().secret.expiresAt).toBe(first);
+    // A PATCH sets a new date without touching the value; the version stays (the value didn't change).
+    const changed = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: { endsOn: second } });
+    expect(changed.statusCode).toBe(200);
+    expect(changed.json().secret.expiresAt).toBe(second);
+    expect(changed.json().secret.version).toBe(1);
+    // A PATCH with the date cleared stores null: this is what unticking "This secret expires" sends.
+    const cleared = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: { endsOn: null } });
+    expect(cleared.json().secret.expiresAt).toBeNull();
+    // A PATCH without endsOn is refused, so a malformed request can't silently clear a saved date.
+    const reshaped = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: { endsOn: third } });
+    expect(reshaped.json().secret.expiresAt).toBe(third);
+    const empty = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: {} });
+    expect(empty.statusCode).toBe(400);
+    const still = await t.app.inject({ method: "GET", url: "/api/secrets", headers: { cookie } });
+    expect(still.json().find((s: { id: string }) => s.id === secretId).expiresAt).toBe(third);
+    // The value itself is untouched: a PATCH only changes the end date.
+    const [row] = await t.db.select().from(secrets).where(eq(secrets.id, secretId));
+    expect(decryptSecret(t.master, row!)).toBe(TOKEN);
+    expect(row!.version).toBe(1);
+    // A missing secret says so.
+    expect((await t.app.inject({ method: "PATCH", url: `/api/secrets/${randomUUID()}`, headers: { cookie }, payload: { endsOn: null } })).statusCode).toBe(404);
   });
 
   it("keeps companies' secrets apart and refuses two grants on one variable", async () => {
@@ -222,6 +256,70 @@ describe("which agents get a key", () => {
     expect((await s.put(g, [s.a, s.foreign])).statusCode).toBe(400);
     expect((await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json()[0].agentIds).toEqual([]);
     expect((await s.put(crypto.randomUUID(), [])).statusCode).toBe(404);
+  });
+
+  // BOS-4444: no agent is handed GIT_TOKEN, but its list still says whose runs Boss Man uses it for (BOS-1891).
+  it("still limits whose runs a git login is used for", async () => {
+    const s = await setup();
+    const g = await s.grant("Git", "GIT_TOKEN");
+    expect((await s.put(g, [s.a])).statusCode).toBe(204);
+    expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.ra)).toEqual({ GIT_TOKEN: "v-GIT_TOKEN" });
+    expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.rb)).toEqual({});
+  });
+
+  // BOS-4444: the owner's Add form says who gets a new key in the same call that makes the grant.
+  describe("a new key names its agents when it is made", () => {
+    const post = async (c: string, envName: string, extra: Record<string, unknown>) => {
+      const sid = (await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: `Key ${envName}`, kind: "generic", value: `v-${envName}` } })).json().secret.id;
+      return t.app.inject({ method: "POST", url: `/api/secrets/${sid}/grants`, headers: { cookie }, payload: { companyId: c, envName, ...extra } });
+    };
+
+    it("holds a key only for the named agents from the first moment, with no step where every agent has it", async () => {
+      const s = await setup();
+      const made = await post(s.c, "NAMED_KEY", { agentIds: [s.a] });
+      expect(made.statusCode).toBe(201);
+      // The very first read after the grant exists already excludes B: grant and agent rows were written together.
+      expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.ra)).toEqual({ NAMED_KEY: "v-NAMED_KEY" });
+      expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.rb)).toEqual({});
+      const listed = (await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json();
+      expect(listed.find((g: { id: string }) => g.id === made.json().id).agentIds).toEqual([s.a]);
+    });
+
+    it("everyAgent: true is the owner's explicit choice and leaves no agent rows", async () => {
+      const s = await setup();
+      const made = await post(s.c, "WIDE_KEY", { everyAgent: true, agentIds: [] });
+      expect(made.statusCode).toBe(201);
+      expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.rb)).toEqual({ WIDE_KEY: "v-WIDE_KEY" });
+      expect((await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json()[0].agentIds).toEqual([]);
+    });
+
+    it("refuses 'only these agents' with none named, and both choices at once, without saving a grant", async () => {
+      const s = await setup();
+      expect((await post(s.c, "EMPTY_KEY", { agentIds: [] })).statusCode).toBe(422);
+      expect((await post(s.c, "BOTH_KEY", { agentIds: [s.a], everyAgent: true })).statusCode).toBe(422);
+      expect((await post(s.c, "NOT_EVERY_KEY", { everyAgent: false })).statusCode).toBe(422);
+      expect((await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json()).toEqual([]);
+    });
+
+    it("refuses an agent from another company and writes no grant, no agent row and no activity line", async () => {
+      const s = await setup();
+      const bad = await post(s.c, "FOREIGN_KEY", { agentIds: [s.a, s.foreign] });
+      expect(bad.statusCode).toBe(400);
+      expect((await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json()).toEqual([]);
+      expect(await t.db.select().from(secretGrantAgents)).toEqual([]);
+      expect((await t.db.select().from(activity).where(and(eq(activity.companyId, s.c), eq(activity.kind, "settings")))).map((r) => r.summary)).toEqual([]);
+    });
+
+    it("a key made before this change, with no agent list, still goes to every agent (no key changes hands)", async () => {
+      const s = await setup();
+      // Made the old way: no choice in the call.
+      const old = await s.grant("Old", "OLD_KEY");
+      await post(s.c, "NEW_KEY", { agentIds: [s.a] });
+      expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.rb)).toEqual({ OLD_KEY: "v-OLD_KEY" });
+      expect(await t.secrets.resolveCompanyEnv(s.c, "run", s.ra)).toEqual({ OLD_KEY: "v-OLD_KEY", NEW_KEY: "v-NEW_KEY" });
+      const listed = (await t.app.inject({ method: "GET", url: `/api/companies/${s.c}/grants`, headers: { cookie } })).json();
+      expect(listed.find((g: { id: string }) => g.id === old).agentIds).toEqual([]);
+    });
   });
 });
 

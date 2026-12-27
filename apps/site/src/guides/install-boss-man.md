@@ -1,7 +1,7 @@
 ---
 title: Install Boss Man
 seoTitle: Install Boss Man: self-hosted AI agents with Docker
-description: Download two release files and run three Docker commands. Pick your machine (Linux, Proxmox or TrueNAS) and follow its page.
+description: Install Boss Man from ready-made Docker images. Pick your machine (Linux, Proxmox or TrueNAS) and follow its page.
 group: Start here
 order: 2
 lead: Pick the machine you are installing on. Each choice opens one page with only that machine's steps, from an empty machine to the Boss Man web page in your browser.
@@ -16,11 +16,11 @@ Still deciding? [What can go wrong with AI agent teams](/what-can-go-wrong) matc
 
 Coming from Paperclip? Install Boss Man first, then follow [Moving a company from Paperclip](/guides/move-from-paperclip) to bring your company, its tickets and its wiki pages across.
 
-![What you install: the Boss Man server, its database, a launcher and one runner per company. Runners connect out to the server, so nothing needs an open port.](/img/what-you-install.svg =1160x800 narrow=/img/what-you-install-narrow.svg:360x1530 "What you are installing. Everything runs on one machine, and the runners dial out, so you open no ports for them.")
+![What you install: the Boss Man server, its database, a launcher and one runner per company. Runners connect out to the server, so you open no ports for them. A network guard checks what agents try to reach, a master key encrypts your secrets, and add-ons are optional.](/img/what-you-install.svg =1160x800 narrow=/img/what-you-install-narrow.svg:360x1530 "What you are installing. Everything runs on one machine, and the runners dial out, so you open no ports for them.")
 
 ## Which machine are you installing on?
 
-- **[TrueNAS SCALE](/guides/install-on-truenas).** You manage your disks in a TrueNAS web page, and it already runs Docker apps. Version 24.10 or newer.
+- **[TrueNAS SCALE](/guides/install-on-truenas).** You manage your disks in a TrueNAS web page, and it already runs Docker apps. Boss Man goes in as an app on its Apps screen (not yet confirmed on a real machine). Version 24.10 or newer.
 - **[Proxmox](/guides/install-on-proxmox).** You log in to a Proxmox VE web page (it opens on port 8006) and make virtual machines there. Boss Man goes in a new virtual machine. A container that shares the Proxmox machine's own system (an LXC container) also works, with two settings turned on (not yet confirmed on a real machine).
 - **[Any other Linux machine with Docker](/guides/install-on-linux).** A server, a mini PC, a cloud server or a virtual machine you made some other way, running Ubuntu, Debian or another 64-bit Linux.
 
@@ -66,7 +66,7 @@ The second option: build every image on your own machine from the code. Use it i
 - a 64-bit Linux machine with Docker Engine and Docker Compose v2 (check with `docker compose version`)
 - `git`, `openssl` and `curl` on that machine
 - only if your agents will work on code: a GitHub or Gitea account, for the repositories they work in. A team that works on documents and research does not need one.
-- an AI account: a Claude or ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A Claude Pro or Max plan is the easiest start, because the CEO is a Claude Code agent unless you change it. You pay for this account. Boss Man itself is free. To choose between a Claude plan and a key, see [Connect a Claude account](/guides/connect-a-claude-account).
+- an AI account: a Claude Pro or Max plan, a Google AI plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A ChatGPT plan is planned but not available yet: use an OpenAI API key for now. A Claude Pro or Max plan is the easiest start, because the CEO is a Claude Code agent unless you change it. You pay for this account. Boss Man itself is free. See [which accounts work](/guides/agents-and-models#agent-programs-and-accounts), or [how to choose between a Claude plan and a key](/guides/connect-a-claude-account).
 - a computer with a web browser on the same network
 
 Boss Man needs Linux because two safety features use the Linux kernel: the network guard keeps agents off your home network, and the agent fence keeps each agent in its own folder. **Settings → Permissions → Agent fence** shows whether each one is working on your machine. See [What keeps agents fenced in](/guides/what-keeps-agents-fenced-in).
@@ -191,7 +191,13 @@ If you see `Connection refused`, the server has not started yet or the port is w
 
 ### 6. Make the owner account
 
-In your browser, open `http://`, the address from step 4 and `:3100`, for example `http://192.168.1.20:3100`. Type a username and a password of at least 12 characters, and choose **Create owner account**.
+On a fresh install, Boss Man requires a **one-time setup code** so nobody else can claim the owner account first. Read it from the server log. The server writes the same code there at every start until the owner account exists, so if the command prints nothing, run `docker compose restart server`, wait a minute and try again:
+
+```sh Run in the boss-man source folder
+docker compose logs server | grep "One-time setup code"
+```
+
+In your browser, open `http://`, the address from step 4 and `:3100`, for example `http://192.168.1.20:3100`. Type a username, a password of at least 12 characters, and the **Setup code** from your terminal, then choose **Create owner account**. Once your owner account exists, the setup code stops working.
 
 There is only one owner account, and it controls every company on the server. The setup wizard opens next. Carry on with [Your first company and task](/guides/first-company-and-ticket).
 

@@ -9,6 +9,8 @@ import { openPglite } from "../src/db/client.js";
 import { activity, agents, decisions, deployTargets, runners, settings, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { RELEASE_REASON, releaseLogService } from "../src/services/release-log.js";
 import { RUNNER_NEED_UNKNOWN_REASON } from "../src/services/runner-update-need.js";
+import { RUNNER_UPDATE_STEP } from "../src/services/runner-image.js";
+import { syncRunnerSetupCards } from "../src/services/owner-setup-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setupApp>> | undefined;
 afterEach(async () => {
@@ -21,6 +23,7 @@ afterEach(async () => {
 const A = "1".repeat(40);
 const B = "2".repeat(40);
 const C = "3".repeat(40);
+const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000);
 
 async function setupApp() {
   const dir = await mkdtemp(path.join(tmpdir(), "bm-releaselog-"));
@@ -417,6 +420,34 @@ describe("owner setup cards (DR-011)", () => {
     expect(again.filter((d) => d.status === "open")).toHaveLength(1);
   });
 
+  it("BOS-4235: a [reread] marker on a ticket's step reaches the card as a fact to read, and never the owner", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    const step = "Settings → Funding → Add funding source";
+    // Two tickets with the same step, only one of them marked: one card, one step, still read back.
+    const at = Date.now() - 3_600_000;
+    await doneTicket(c, projectId, { title: "Unmarked", mergeCommit: B, ownerSetup: step, at: new Date(at) });
+    await doneTicket(c, projectId, { title: "Marked", mergeCommit: B, ownerSetup: `[reread runner memory cap removed] ${step}`, at: new Date(at + 60_000) });
+    await c.releaseLog.note(companyId, A);
+    await c.releaseLog.note(companyId, B);
+    await c.releaseLog.releaseManagerWakes("deployed");
+
+    const cards = await setupCards(c);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).not.toContain("[reread");
+    expect(cards[0]!.context).toMatchObject({ steps: [step], readbacks: [{ step: 1, fact: "runner memory cap removed" }] });
+  });
+
+  it("BOS-4235: a marked runner-update step still gets no setup card", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await doneTicket(c, projectId, { title: "Runners only", mergeCommit: B, ownerSetup: "[reread runner memory cap removed] Build and update runners", at: new Date(Date.now() - 3_600_000) });
+    await c.releaseLog.note(companyId, A);
+    await c.releaseLog.note(companyId, B);
+    await c.releaseLog.releaseManagerWakes("deployed");
+    expect(await setupCards(c)).toHaveLength(0);
+  });
+
   it("leaves a ticket alone when it has no setup steps", async () => {
     const c = (ctx = await setupApp());
     const { companyId, projectId } = await withReleaseManager(c);
@@ -461,6 +492,18 @@ describe("go-live setup cards get the host facts and the full card check (DR-052
     await c.releaseLog.releaseManagerWakes("deployed");
   };
   const fixCard = async (c: Awaited<ReturnType<typeof setupApp>>, ticketId: string) => (await c.db.select().from(decisions).where(like(decisions.dedupeKey, `owner-setup-fix:${ticketId}`)))[0];
+
+  it("asks the CEO again when the steps are still wrong a day after the fix card was answered (BOS-4788)", async () => {
+    const c = (ctx = await setupApp());
+    await hostReport(c);
+    const { companyId, projectId } = await withReleaseManager(c);
+    const t = await doneTicket(c, projectId, { title: "Checks at once", mergeCommit: B, ownerSetup: "Restart the notifications add-on", at: new Date("2026-11-03T12:00:00Z") });
+    await live(c, companyId);
+    const first = await fixCard(c, t.id);
+    await c.db.update(decisions).set({ status: "answered", answer: "Got it", answeredAt: new Date(Date.now() - 25 * 60 * 60_000) }).where(eq(decisions.id, first!.id));
+    await c.releaseLog.releaseManagerWakes("deployed");
+    expect(await fixCard(c, t.id)).toMatchObject({ status: "open" });
+  });
 
   it("a step with {{host.env.file}} shows the reported path on the owner's card, and a compose token the command", async () => {
     const c = (ctx = await setupApp());
@@ -630,6 +673,31 @@ describe("one setup card per go-live: identical steps grouped (BOS-741, DR-039 f
     expect(runnerCard!.question).toBe(`Update the runners to ${C.slice(0, 8)}?`);
   });
 
+  it("BOS-4666: a new setup card carries only the steps its own tickets still need, not steps of an answered bigger card", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    const extra = "Settings → Funding → Add funding source";
+    const shared = "Agents → Refresh models";
+    // The bigger ticket went live first and its card was answered; its two steps stay on record.
+    await doneTicket(c, projectId, { title: "Add the new model", mergeCommit: B, ownerSetup: `${extra}\n${shared}`, at: ago(120) });
+    await c.releaseLog.note(companyId, A);
+    await c.releaseLog.note(companyId, B);
+    await c.releaseLog.releaseManagerWakes("deployed");
+    const [answered] = await openCards(c);
+    expect(answered).toBeDefined();
+    expect((await c.req("POST", `/api/decisions/${answered!.id}/answer`, { answer: "Done, it's applied" })).statusCode).toBe(200);
+    // A later ticket needs only one of those steps: its new card must not copy the bigger ticket's other step.
+    const fresh = await doneTicket(c, projectId, { title: "Refresh the models again", mergeCommit: C, ownerSetup: shared, at: ago(60) });
+    await c.releaseLog.note(companyId, C);
+    await c.releaseLog.releaseManagerWakes("deployed");
+    const [card] = await openCards(c);
+    expect(card).toBeDefined();
+    expect(card!.question).toContain(shared);
+    expect(card!.question).not.toContain(extra);
+    expect((card!.context as { steps: string[] }).steps).toEqual([shared]);
+    expect((card!.context as { tickets: { ticketId: string }[] }).tickets.map((t) => t.ticketId)).toEqual([fresh.id]);
+  });
+
   it("steps that differ still get their own card", async () => {
     const c = (ctx = await setupApp());
     const { companyId, projectId } = await withReleaseManager(c);
@@ -657,6 +725,19 @@ describe("one setup card per go-live: identical steps grouped (BOS-741, DR-039 f
     expect(cards[0]!.question).toContain("Add funding source");
     // The runner-only step is taken out of that card (the runner card covers it).
     expect(cards[0]!.question).not.toContain("Build and update runners");
+  });
+
+  it("BOS-4666: a step that asks for the runner update and something else still gets its own setup card", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    const combined = `${RUNNER_UPDATE_STEP}, then restart the server`;
+    await doneTicket(c, projectId, { title: "Runner and restart", mergeCommit: B, ownerSetup: combined, at: ago(30) });
+    await c.releaseLog.note(companyId, A);
+    await c.releaseLog.note(companyId, B);
+    await c.releaseLog.releaseManagerWakes("deployed");
+    const cards = await openCards(c);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain(combined);
   });
 
   it("a later deploy with the earlier grouped tickets still live still raises a card for a new differing ticket", async () => {
@@ -721,7 +802,7 @@ describe("runner-update asks close themselves when the live runner image already
   /** Three merged tickets A < B < C, the merge order the image's commit is placed in. */
   async function merged(c: Awaited<ReturnType<typeof setupApp>>, projectId: string) {
     const t = [];
-    for (const [i, sha] of [A, B, C].entries()) t.push(await doneTicket(c, projectId, { title: `Ticket ${i}`, mergeCommit: sha, at: new Date(`2026-11-08T1${i}:00:00Z`) }));
+    for (const [i, sha] of [A, B, C].entries()) t.push(await doneTicket(c, projectId, { title: `Ticket ${i}`, mergeCommit: sha, at: ago(30 - i * 10) }));
     return t;
   }
   const states = async (c: Awaited<ReturnType<typeof setupApp>>) => Object.fromEntries((await c.db.select().from(decisions)).map((d) => [d.question.slice(0, 40), d.status]));
@@ -729,6 +810,21 @@ describe("runner-update asks close themselves when the live runner image already
   const available = (c: Awaited<ReturnType<typeof setupApp>>, deployed: string) => writeFile(availableFile(c), JSON.stringify({ version: 1, checkedAt: new Date().toISOString(), deployed, tip: deployed, commits: [], paths: [], infraPaths: [], runnerChanged: false }));
   const dueNow = (c: Awaited<ReturnType<typeof setupApp>>, value: object) => c.db.insert(settings).values({ key: "self_deploy_runner_due", value: { commit: C, fromCommit: A, after: new Date(Date.now() - 1000).toISOString(), ...value } });
   const lastServer = (c: Awaited<ReturnType<typeof setupApp>>) => c.db.insert(settings).values({ key: "self_deploy_last_server", value: { result: "deployed", from: A, to: C, ended: new Date().toISOString() } });
+  const setupCard = async (c: Awaited<ReturnType<typeof setupApp>>, companyId: string, ticketIds: string[], steps: string[]) => {
+    const [row] = await c.db.insert(decisions).values({
+      companyId,
+      kind: "question",
+      question: `${ticketIds.map((id) => `"Ticket ${id.slice(0, 4)}"`).join(" and ")} is live.\n\nSteps:\n\n${steps.map((s, i) => `${i + 1}. ${s}`).join("\n")}`,
+      options: ["Done, it's applied", "Partly"],
+      recommendedOption: "Done, it's applied",
+      tier: "owner",
+      dedupeKey: `owner-setup:${ticketIds[0]}`,
+      context: { type: "owner_setup", ticketId: ticketIds[0], tickets: ticketIds.map((id) => ({ ticketId: id, title: `Ticket ${id.slice(0, 4)}` })), steps, commit: C },
+    }).returning();
+    for (const id of ticketIds) await c.db.update(tickets).set({ ownerSetupDecisionId: row!.id }).where(eq(tickets.id, id));
+    return row!;
+  };
+  const cardRow = async (c: Awaited<ReturnType<typeof setupApp>>, id: string) => (await c.db.select().from(decisions).where(eq(decisions.id, id)))[0]!;
 
   // BOS-1648: the panel, the automatic card and the button all read the one answer (runner-update-need.ts).
   describe("one answer to 'is a runner update needed?' (BOS-1648)", () => {
@@ -816,6 +912,207 @@ describe("runner-update asks close themselves when the live runner image already
     expect(card.question.match(/It also carries/g)).toHaveLength(1);
     expect(card.question).toContain('"Needs new tooling"');
     expect(card.question).not.toContain("Also set up a bucket");
+  });
+
+  it("BOS-4666: the full button path raises no setup card and is named on the runner card", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, A);
+    const t = await doneTicket(c, projectId, { title: "Needs the full runner path", mergeCommit: B, ownerSetup: RUNNER_UPDATE_STEP, at: ago(20) });
+    await doneTicket(c, projectId, { title: "Newest merge", mergeCommit: C, at: ago(10) });
+    await c.releaseLog.note(companyId, A);
+    await c.releaseLog.note(companyId, C);
+    await c.releaseLog.releaseManagerWakes("deployed");
+    expect((await setupCards(c)).filter((d) => d.status === "open")).toEqual([]);
+    await dueNow(c, { offer: true, needs: C });
+    await lastServer(c);
+    await available(c, C);
+    await c.selfDeploy.sync();
+    const card = (await c.db.select().from(decisions)).find((d) => d.dedupeKey === `self-deploy:runner:${C}`)!;
+    expect((card.context as { tickets?: { ticketId: string; title: string }[] }).tickets).toEqual([{ ticketId: t.id, title: "Needs the full runner path" }]);
+  });
+
+  it("BOS-4666: an open setup card whose only step is the runner update closes once the live runner image has every card ticket's merge, and is not raised again", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, A);
+    const [, b] = await merged(c, projectId);
+    await c.db.update(tickets).set({ ownerSetup: RUNNER_UPDATE_STEP }).where(eq(tickets.id, b!.id));
+    const card = await setupCard(c, companyId, [b!.id], [RUNNER_UPDATE_STEP]);
+    // Image A is before B's merge: the card stays open.
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 0 });
+    expect((await cardRow(c, card.id)).status).toBe("open");
+    // Image B has the merge, so the card closes by itself with the reason on the self-deploy pass.
+    await c.db.update(runners).set({ imageCommit: B }).where(eq(runners.companyId, companyId));
+    await available(c, C);
+    await c.selfDeploy.sync();
+    const closed = await cardRow(c, card.id);
+    expect(closed.status).toBe("withdrawn");
+    expect((closed.context as { withdrawn: { note: string } }).withdrawn.note).toMatch(/runners already have this change/i);
+    // The next go-live does not raise it again.
+    const D = "4".repeat(40);
+    await doneTicket(c, projectId, { title: "A later merge", mergeCommit: D, at: ago(5) });
+    await c.releaseLog.note(companyId, D);
+    await c.releaseLog.releaseManagerWakes("deployed");
+    expect((await setupCards(c)).filter((d) => d.status === "open")).toHaveLength(0);
+  });
+
+  it("BOS-4666: the runner-only setup card stays open while any card ticket's merge is missing or can't be placed", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, A);
+    const [a, b, newest] = await merged(c, projectId);
+    // Shared card: image A has A but not B, so it stays open; image B has both, so it closes.
+    const shared = await setupCard(c, companyId, [a!.id, b!.id], [RUNNER_UPDATE_STEP]);
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 0 });
+    expect((await cardRow(c, shared.id)).status).toBe("open");
+    await c.db.update(runners).set({ imageCommit: B }).where(eq(runners.companyId, companyId));
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 1, marked: 0 });
+    expect((await cardRow(c, shared.id)).status).toBe("withdrawn");
+    // A ticket with no merge commit keeps its card open.
+    const missing = (await c.work.createTicket(projectId, { title: "No merge recorded", noCode: false, state: "done" })).id;
+    const noMerge = await setupCard(c, companyId, [missing], [RUNNER_UPDATE_STEP]);
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 0 });
+    expect((await cardRow(c, noMerge.id)).status).toBe("open");
+    // An image commit Boss Man can't place among the recorded merges keeps the card open too.
+    await c.db.update(tickets).set({ ownerSetup: RUNNER_UPDATE_STEP }).where(eq(tickets.id, newest!.id));
+    const unplaced = await setupCard(c, companyId, [newest!.id], [RUNNER_UPDATE_STEP]);
+    await c.db.update(runners).set({ imageCommit: "9".repeat(40) }).where(eq(runners.companyId, companyId));
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 0 });
+    expect((await cardRow(c, unplaced.id)).status).toBe("open");
+  });
+
+  it("BOS-4666: on a setup card with other steps too, the runner step shows as done and the other steps stay", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, A);
+    const [, b] = await merged(c, projectId);
+    const other = "Settings → Funding → Add funding source";
+    const card = await setupCard(c, companyId, [b!.id], [RUNNER_UPDATE_STEP, other]);
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 0 });
+    expect((await cardRow(c, card.id)).question).not.toContain("Already done");
+    await c.db.update(runners).set({ imageCommit: C }).where(eq(runners.companyId, companyId));
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 1 });
+    const row = await cardRow(c, card.id);
+    const cardCtx = row.context as { steps: string[]; doneSteps?: { step: string }[] };
+    expect(row.status).toBe("open");
+    expect(cardCtx.steps).toEqual([other]);
+    expect(cardCtx.doneSteps?.map((d) => d.step)).toEqual([RUNNER_UPDATE_STEP]);
+    expect(row.question).toContain(`1. ${other}`);
+    expect(row.question).toContain(`Already done for you: ${RUNNER_UPDATE_STEP}`);
+    expect(row.question).toMatch(/runners already have this change/i);
+    expect(row.question.match(/Already done for you/g)).toHaveLength(1);
+    // A later pass doesn't add the done note again.
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 0 });
+  });
+
+  it("BOS-4666: a copied step proven to come from another ticket not on the card is dropped, so a runner-only card closes", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, C);
+    const [a, b] = await merged(c, projectId);
+    await c.db.update(tickets).set({ ownerSetup: "Agents → Refresh models" }).where(eq(tickets.id, a!.id));
+    await c.db.update(tickets).set({ ownerSetup: RUNNER_UPDATE_STEP }).where(eq(tickets.id, b!.id));
+    // As the old grouping bug raised it: the runner step plus "Refresh models" from a bigger answered ticket.
+    const card = await setupCard(c, companyId, [b!.id], [RUNNER_UPDATE_STEP, "Agents → Refresh models"]);
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 1, marked: 0 });
+    const row = await cardRow(c, card.id);
+    expect(row.status).toBe("withdrawn");
+    expect((row.context as { withdrawn: { note: string } }).withdrawn.note).toMatch(/runners already have this change/i);
+  });
+
+  it("BOS-4666: an unexplained card step is kept (no other ticket asks for it), so the card stays open", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, C);
+    const [, b] = await merged(c, projectId);
+    await c.db.update(tickets).set({ ownerSetup: RUNNER_UPDATE_STEP }).where(eq(tickets.id, b!.id));
+    const card = await setupCard(c, companyId, [b!.id], [RUNNER_UPDATE_STEP, "Settings → Secrets → replace the old deploy key"]);
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 1 });
+    const row = await cardRow(c, card.id);
+    expect(row.status).toBe("open");
+    expect((row.context as { steps: string[] }).steps).toEqual(["Settings → Secrets → replace the old deploy key"]);
+  });
+
+  it("BOS-4666: a host-filled command on a card stays for the owner when the runner step is marked done", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, C);
+    const [, b] = await merged(c, projectId);
+    const fence = (line: string) => `Run this:\n\n\`\`\`${line}\nid\n\`\`\``;
+    const ticketFence = fence('sh as="root"');
+    const shownFence = fence('sh host="nas01" as="root"');
+    await c.db.update(tickets).set({ ownerSetup: `${RUNNER_UPDATE_STEP}\n${ticketFence}` }).where(eq(tickets.id, b!.id));
+    const card = await setupCard(c, companyId, [b!.id], [RUNNER_UPDATE_STEP, shownFence]);
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 1 });
+    const row = await cardRow(c, card.id);
+    expect(row.status).toBe("open");
+    expect((row.context as { steps: string[] }).steps).toEqual([shownFence]);
+    expect((row.context as { doneSteps?: { step: string }[] }).doneSteps?.map((d) => d.step)).toEqual([RUNNER_UPDATE_STEP]);
+  });
+
+  it("BOS-4666: a card the CEO reissued keeps its reworded step when the runner step is marked done", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, C);
+    const [, b] = await merged(c, projectId);
+    const oldStep = "Settings → Funding → Add funding source";
+    await c.db.update(tickets).set({ ownerSetup: `${RUNNER_UPDATE_STEP}\n${oldStep}` }).where(eq(tickets.id, b!.id));
+    const card = await setupCard(c, companyId, [b!.id], [RUNNER_UPDATE_STEP, oldStep]);
+    await c.db.update(decisions).set({ context: { ...(card.context as object), advice: { state: "asking", askedAt: new Date().toISOString() } } }).where(eq(decisions.id, card.id));
+    const newStep = "Settings → Secrets → replace the old deploy key";
+    const reissued = await c.decisions.advise({ id: card.id, companyId, agentId: null, outcome: "reissue", question: `"Ticket" is live.\n\nSteps:\n\n1. ${RUNNER_UPDATE_STEP}\n2. ${newStep}`, options: ["Done, it's applied", "Partly"], recommended: "Done, it's applied", triedFirst: "Checked the live runner image and these steps are already done.", steps: [RUNNER_UPDATE_STEP, newStep] });
+    expect(reissued && "inPlace" in reissued && reissued.inPlace).toBe(true);
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 1 });
+    const row = await cardRow(c, card.id);
+    expect(row.status).toBe("open");
+    expect((row.context as { steps: string[] }).steps).toEqual([newStep]);
+    expect(row.question).toContain(newStep);
+    expect((row.context as { steps: string[]; doneSteps?: { step: string }[] }).doneSteps?.map((d) => d.step)).toEqual([RUNNER_UPDATE_STEP]);
+  });
+
+  it("BOS-4666: removing the runner step renumbers stepSources and lint finding step numbers", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, C);
+    const [, b] = await merged(c, projectId);
+    const one = "Settings → Funding → Add funding source";
+    const two = "Agents → Refresh models";
+    await c.db.update(tickets).set({ ownerSetup: `${RUNNER_UPDATE_STEP}\n${one}\n${two}` }).where(eq(tickets.id, b!.id));
+    const card = await setupCard(c, companyId, [b!.id], [RUNNER_UPDATE_STEP, one, two]);
+    const s1 = { kind: "seen" as const, imageId: "img-1" };
+    const s2 = { kind: "seen" as const, imageId: "img-2" };
+    await c.db.update(decisions).set({
+      context: {
+        ...(card.context as object),
+        stepSources: [null, s1, s2],
+        lint: { warn: [{ step: 1, rule: "warn", problem: "on runner" }, { step: 3, rule: "warn", problem: "on second" }], override: { reason: "ok", findings: [{ step: 3, rule: "R19", problem: "second" }] } },
+      },
+    }).where(eq(decisions.id, card.id));
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 1 });
+    const row = await cardRow(c, card.id);
+    const cardCtx = row.context as { steps: string[]; stepSources?: unknown[]; lint?: { warn: { step: number }[]; override?: { findings: { step: number }[] } } };
+    expect(cardCtx.steps).toEqual([one, two]);
+    expect(cardCtx.stepSources).toEqual([s1, s2]);
+    expect(cardCtx.lint?.warn).toEqual([{ step: 2, rule: "warn", problem: "on second" }]);
+    expect(cardCtx.lint?.override?.findings).toEqual([{ step: 2, rule: "R19", problem: "second" }]);
+  });
+
+  it("BOS-4666: on a mixed card, the other step its ticket does ask for stays while the runner step is marked done", async () => {
+    const c = (ctx = await setupApp());
+    const { companyId, projectId } = await withReleaseManager(c);
+    await withImage(c, companyId, C);
+    const [, b] = await merged(c, projectId);
+    const other = "Settings → Funding → Add funding source";
+    await c.db.update(tickets).set({ ownerSetup: `${RUNNER_UPDATE_STEP}\n${other}` }).where(eq(tickets.id, b!.id));
+    const card = await setupCard(c, companyId, [b!.id], [RUNNER_UPDATE_STEP, other]);
+    expect(await syncRunnerSetupCards(c.db, companyId)).toEqual({ closed: 0, marked: 1 });
+    const row = await cardRow(c, card.id);
+    expect(row.status).toBe("open");
+    expect((row.context as { steps: string[] }).steps).toEqual([other]);
+    expect(row.question).toContain(`1. ${other}`);
+    expect(row.question).toContain(`Already done for you: ${RUNNER_UPDATE_STEP}`);
+    expect(row.question).not.toContain("Agents → Refresh models");
   });
 
   it("a runner-only ticket the image already has is not named", async () => {

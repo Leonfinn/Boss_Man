@@ -143,11 +143,12 @@ export function parseSyntheticQuota(resp: unknown): SyntheticQuota | null {
 }
 
 /**
- * One window of Google's Antigravity allowance, as `agy usage` reports it (BOS-3386, agy 1.5.23): what is
- * LEFT (0..1), not used, and when the window resets. An unused group reports a reset of 1970-01-01, which
- * means "no window running", so it is kept as null.
+ * One window of Google's Antigravity allowance, as `agy usage` reports it (BOS-3386, BOS-4098, agy 1.5.23):
+ * what is LEFT (0..1), not used, and when the window resets. `group` is `"gemini"`, `"partner"` (Claude and
+ * GPT models), or a lowercase slug for any future group Google adds. An unused group reports a reset of
+ * 1970-01-01, which means "no window running", so it is kept as null.
  */
-export type AgyWindow = { group: "gemini" | "partner"; window: "five_hour" | "weekly"; remainingFraction: number; resetsAt: Date | null };
+export type AgyWindow = { group: string; window: "five_hour" | "weekly"; remainingFraction: number; resetsAt: Date | null };
 /** A reading of `agy usage`: signed in with windows, signed out, or not readable (never taken as 0 left). */
 export type AgyUsage = { signedIn: true; windows: AgyWindow[] } | { signedIn: false } | { signedIn: "unknown"; error: string };
 
@@ -157,10 +158,53 @@ export type AgyUsage = { signedIn: true; windows: AgyWindow[] } | { signedIn: fa
  */
 export const AGY_SIGNIN_NEEDED = "Google sign-in needed:";
 
+/**
+ * How a Google run's end error starts when the runner would not start agy (BOS-4616). The runner reports the reason beside it
+ * (`stopped` on runner.antigravity), which holds the next wake and makes the one card, so such a run is put back like a passing error.
+ */
+export const AGY_RUN_STOPPED = "This Google run didn't start";
+
 /** "Please sign in to view account usage" is what agy prints when no one is signed in (BOS-3379 spike, agy 1.5.23). */
 export const AGY_SIGNED_OUT = /please sign in|sign in to view|not signed in|authentication required/i;
 
-const agyGroup = (label: string): AgyWindow["group"] => (/gemini/i.test(label) ? "gemini" : "partner");
+/** Wrapper keys in `agy`'s JSON that hold structure, not a model-group name (BOS-4098). */
+const AGY_STRUCTURAL_KEYS = new Set([
+  "command",
+  "data",
+  "groups",
+  "buckets",
+  "limits",
+  "windows",
+  "quotas",
+  "quota",
+  "usage",
+  "result",
+  "response",
+  "items",
+  "entries",
+]);
+
+const AGY_PARTNER = /claude|gpt|anthropic|openai|(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])|partner/i;
+const AGY_KNOWN_GROUP = new RegExp(`gemini|${AGY_PARTNER.source}`, "i");
+
+/**
+ * Canonical group key for a Google Antigravity usage group label (BOS-4098): `"gemini"` for Gemini models,
+ * `"partner"` for Claude and GPT models (kept as `"partner"` for wire/DB compatibility with BOS-3379), and a
+ * clean lowercase slug for any unknown future group so it is stored, shown and held instead of collapsed.
+ */
+export function agyGroupKey(label: string): string {
+  const clean = label.trim();
+  if (!clean) return "other";
+  if (/gemini/i.test(clean)) return "gemini";
+  if (AGY_PARTNER.test(clean)) return "partner";
+  const slug = clean
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+  return slug || "other";
+}
+
 const agyWindow = (label: string): AgyWindow["window"] | null => (/week/i.test(label) ? "weekly" : /five|5[\s-]*h/i.test(label) ? "five_hour" : null);
 const agyReset = (v: unknown): Date | null => {
   const d = toDate(v);
@@ -173,56 +217,108 @@ const fraction = (v: unknown): number | null => {
   return Math.min(v > 1 ? v / 100 : v, 1);
 };
 
-/** Keep one window per group and window kind: the first one read wins, so a repeat can't flip a figure. */
+/**
+ * Keep one window per group and window kind: the one with the least left, with its own reset time. Google may split a group
+ * ("GPT models", "Claude models") that Boss Man holds as one, and the fuller half must not hide the used-up one (BOS-4098).
+ * On a tie the later reset stands.
+ */
 const dedupeWindows = (ws: AgyWindow[]) => {
-  const seen = new Set<string>();
-  return ws.filter((w) => {
-    const k = `${w.group}.${w.window}`;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
+  const kept = new Map<string, AgyWindow>();
+  for (const w of ws) {
+    const k = agyWindowKey(w);
+    const had = kept.get(k);
+    const less = had ? w.remainingFraction - had.remainingFraction || (had.resetsAt?.getTime() ?? 0) - (w.resetsAt?.getTime() ?? 0) : -1;
+    if (less < 0) kept.set(k, w);
+  }
+  return [...kept.values()];
+};
+
+/** Whether a string is a candidate group label (not empty, not a structural wrapper word, not a window label). */
+const isGroupLabel = (s: unknown): s is string => {
+  if (typeof s !== "string") return false;
+  const t = s.trim();
+  if (!t || AGY_STRUCTURAL_KEYS.has(t.replace(/^\/+/, "").toLowerCase())) return false;
+  return agyWindow(t) === null;
 };
 
 /**
- * Read `agy usage --output-format json`. BOS-3386 saw `remaining_fraction` and `reset_time` on every window,
- * with the group and window named in text beside them ("Gemini Models", "Weekly Limit Remaining"); the
- * nesting around them was not recorded, so this walks the whole value and takes every object that has a
- * remaining fraction, naming it from its own text fields and those of the objects above it. A window it
- * can't name is left out rather than guessed. No window at all is "unknown", never "0 left".
+ * Read `agy usage --output-format json` (and `agy -p "/usage" --output-format json`).
+ * Real agy 1.5.23 output (BOS-3387) has a root `response` text table containing every group alongside
+ * `command.data.groups: [{ name, buckets: [{ id, name, window, remaining_fraction, reset_time }] }]`.
+ * BOS-4098: ancestor `response` and `description` strings must NEVER bleed into child groups (before this fix,
+ * `"Gemini Models"` in root `response` caused every bucket in `"Claude and GPT models"` to be tagged `"gemini"`
+ * and dropped by dedupe). Each group is named from the nearest enclosing group label or explicit group field.
+ * No window at all is "unknown", never "0 left".
  */
 export function parseAgyUsageJson(raw: unknown): AgyUsage {
   const found: AgyWindow[] = [];
-  const texts = (o: Record<string, unknown>) =>
-    Object.entries(o)
-      .filter(([k, v]) => typeof v === "string" && !/reset|time/i.test(k))
-      .map(([k, v]) => `${k} ${String(v)}`)
-      .join(" ");
-  const walk = (v: unknown, context: string, depth: number) => {
+  const windowLabelFrom = (o: Record<string, unknown>, key: string): AgyWindow["window"] | null => {
+    for (const field of [o["window"], o["name"], o["label"], o["title"], o["id"], key]) {
+      if (typeof field === "string") {
+        const w = agyWindow(field);
+        if (w) return w;
+      }
+    }
+    return null;
+  };
+  const explicitGroup = (o: Record<string, unknown>): string | null => {
+    for (const field of [o["group"], o["group_name"], o["groupName"]]) {
+      if (typeof field === "string" && field.trim()) return field.trim();
+    }
+    return null;
+  };
+  const containerGroup = (o: Record<string, unknown>, key: string): string | null => {
+    const exp = explicitGroup(o);
+    if (exp) return exp;
+    for (const field of [o["name"], o["label"], o["title"]]) {
+      if (isGroupLabel(field)) return field.trim();
+    }
+    if (isGroupLabel(key)) return key.trim();
+    return null;
+  };
+  const walk = (v: unknown, groupStack: readonly string[], key: string, depth: number) => {
     if (depth > 8) return;
     if (Array.isArray(v)) {
-      for (const x of v) walk(x, context, depth + 1);
+      const nextStack = isGroupLabel(key) ? [...groupStack, key.trim()] : groupStack;
+      for (const x of v) walk(x, nextStack, "", depth + 1);
       return;
     }
     if (!isRecord(v)) return;
-    const here = `${context} ${texts(v)}`;
     const left = fraction(v["remaining_fraction"] ?? v["remainingFraction"]);
     if (left !== null) {
-      const window = agyWindow(texts(v)) ?? agyWindow(here);
-      if (window) found.push({ group: agyGroup(here), window, remainingFraction: left, resetsAt: agyReset(v["reset_time"] ?? v["resetTime"]) });
+      const window = windowLabelFrom(v, key);
+      if (window) {
+        const inlineGroup = [v["id"], v["name"], v["label"], v["title"], key].find(
+          (f): f is string => typeof f === "string" && AGY_KNOWN_GROUP.test(f),
+        );
+        const rawGroup = explicitGroup(v) ?? groupStack.at(-1) ?? inlineGroup ?? null;
+        found.push({
+          group: rawGroup ? agyGroupKey(rawGroup) : "other",
+          window,
+          remainingFraction: left,
+          resetsAt: agyReset(v["reset_time"] ?? v["resetTime"]),
+        });
+      }
       return;
     }
-    // Keys name the group or window too ({"gemini": {"weekly": {...}}}).
-    for (const [k, x] of Object.entries(v)) walk(x, `${here} ${k}`, depth + 1);
+    const ownGroup = containerGroup(v, key);
+    const nextStack = ownGroup ? [...groupStack, ownGroup] : groupStack;
+    for (const [k, x] of Object.entries(v)) walk(x, nextStack, k, depth + 1);
   };
-  walk(raw, "", 0);
+  walk(raw, [], "", 0);
   const windows = dedupeWindows(found);
-  return windows.length ? { signedIn: true, windows } : { signedIn: "unknown", error: "agy's usage report had no window Boss Man could read" };
+  if (windows.length) return { signedIn: true, windows };
+  if (isRecord(raw) && typeof raw["response"] === "string") {
+    const fromResponse = parseAgyUsageText(raw["response"]);
+    if (fromResponse.signedIn !== "unknown") return fromResponse;
+  }
+  return { signedIn: "unknown", error: "agy's usage report had no window Boss Man could read" };
 }
 
 /**
- * Read the text form of `agy usage` (one tab-separated row per window, BOS-3386:
- * `Gemini Models\tWeekly Limit Remaining\t99%\t2026-12-10T10:33:50Z`), the fallback when the JSON form
+ * Read the text form of `agy usage` (one tab-separated row per window, BOS-3386 / BOS-3387:
+ * `Gemini Models\tWeekly Limit Remaining\t99%\t2026-12-10T10:33:50Z`,
+ * `Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z`), the fallback when the JSON form
  * can't be read. A percentage here is what is left.
  */
 export function parseAgyUsageText(text: string): AgyUsage {
@@ -235,7 +331,9 @@ export function parseAgyUsageText(text: string): AgyUsage {
     const window = agyWindow(line);
     if (!window) continue;
     const when = cells.find((c) => /^\d{4}-\d\d-\d\dT/.test(c));
-    found.push({ group: agyGroup(line), window, remainingFraction: fraction(pct)!, resetsAt: agyReset(when) });
+    const groupCell = cells.find((c) => c !== pct && c !== when && agyWindow(c) === null);
+    const groupText = groupCell ?? (AGY_KNOWN_GROUP.test(line) ? line : null);
+    found.push({ group: groupText ? agyGroupKey(groupText) : "other", window, remainingFraction: fraction(pct)!, resetsAt: agyReset(when) });
   }
   const windows = dedupeWindows(found);
   return windows.length ? { signedIn: true, windows } : { signedIn: "unknown", error: "agy's usage report had no window Boss Man could read" };
@@ -266,12 +364,121 @@ export function parseAgyUsage(out: { code: number | null; stdout: string; stderr
 /** The quota_samples window key for one Antigravity window: the group, then the window (`gemini.five_hour`). */
 export const agyWindowKey = (w: { group: string; window: string }) => `${w.group}.${w.window}`;
 
+/** A real reset time for an Antigravity window, or null for unset / pre-2000 sentinel dates like 1970-01-01 (BOS-4098). */
+export const agyRealResetDate = (v: unknown): Date | null => {
+  const d = v instanceof Date ? (Number.isNaN(v.getTime()) ? null : v) : toDate(v);
+  return d && d.getUTCFullYear() >= 2000 ? d : null;
+};
+
+/** Plain label for an Antigravity group key (`gemini`, `partner`, or any future slug, BOS-4098). */
+export function agyGroupLabel(group: string): string {
+  if (group === "gemini") return "Gemini models";
+  if (group === "partner") return "Claude and GPT models";
+  if (group === "other") return "Other models";
+  const words = group.replace(/_/g, " ").trim();
+  return words ? `${words[0]!.toUpperCase()}${words.slice(1)}` : "Other models";
+}
+
+/** Stable display order for Antigravity window keys: Gemini first, Claude & GPT second, future groups alphabetically; 5-hour before weekly. */
+export function compareAgyWindowKeys(a: string, b: string): number {
+  const rank = (k: string) => {
+    const [g = "", w = ""] = k.split(".");
+    const gr = g === "gemini" ? 0 : g === "partner" ? 1 : 2;
+    const wr = w === "five_hour" ? 0 : w === "weekly" ? 1 : 2;
+    return [gr, g, wr, w] as const;
+  };
+  const ra = rank(a);
+  const rb = rank(b);
+  return ra[0] - rb[0] || ra[1].localeCompare(rb[1]) || ra[2] - rb[2] || ra[3].localeCompare(rb[3]);
+}
+
 /**
  * The secret each provider's usage probe reads (BOS-3337): the env name the connect step grants, so the
  * probe finds the same key the runs use. Only providers with a read-only usage endpoint a plain key may
- * read are here; every other provider gets no figure rather than a guessed one.
+ * read are here; every other provider gets no figure rather than a guessed one. Ollama's serves both the
+ * card's balance (BOS-4260) and the daily readback of a complete day (BOS-3545).
  */
-export const PROVIDER_USAGE_ENV: Partial<Record<string, string>> = { openrouter: "OPENROUTER_API_KEY" };
+export const PROVIDER_USAGE_ENV: Partial<Record<string, string>> = { openrouter: "OPENROUTER_API_KEY", ollama: "OLLAMA_API_KEY" };
+
+/**
+ * The providers whose read-only figure is this cycle's own spend and balance, not all-time usage (BOS-4260): Ollama
+ * Cloud's plan resets monthly, so its figures name the period they cover. An all-time figure (OpenRouter) can't be
+ * read as this cycle's spend, so the card shows those two kinds differently.
+ */
+export const PROVIDER_ACCOUNT_SOURCES = ["ollama"] as const;
+
+/**
+ * Ollama Cloud's own balance: `GET https://ollama.com/api/balance` sends
+ * `{included: {balance_usd, allowance_usd, period: {from, until}}, purchased: {balance_usd}}`. `balance_usd` is what
+ * is left of the plan's included credits and `allowance_usd` the whole period's, so spent = allowance − balance.
+ * A legacy plan's `included` is `{session, weekly}` with `remaining_percent`, which has no dollar figure here, so it
+ * reads as "no dollar balance" (null) rather than a guessed one. Anything unrecognised is null, never 0.
+ */
+export type OllamaBalance = {
+  /** What is left of the plan's included credits for the period, in micro-dollars. */
+  remainingMicros: number | null;
+  /** The period's whole included allowance, in micro-dollars. */
+  allowanceMicros: number | null;
+  /** Spent of the included allowance (allowance − remaining), in micro-dollars; null when either is unknown. */
+  spentMicros: number | null;
+  /** The included period's start and end (Ollama's own reset schedule); null when not sent. */
+  periodStart: string | null;
+  periodEnd: string | null;
+  /** Remaining unexpired purchased (top-up) credits, in micro-dollars; null when not sent. */
+  purchasedMicros: number | null;
+};
+
+export function parseOllamaBalance(resp: unknown): OllamaBalance | null {
+  if (!isRecord(resp) || !isRecord(resp["included"])) return null;
+  const included = resp["included"];
+  const money = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? usdToMicros(v) : null);
+  const remaining = money(included["balance_usd"]);
+  const allowance = money(included["allowance_usd"]);
+  const period = isRecord(included["period"]) ? included["period"] : null;
+  const purchased = isRecord(resp["purchased"]) ? money(resp["purchased"]["balance_usd"]) : null;
+  // A legacy plan (session/weekly percentages) has no dollar balance; its included object has neither field.
+  if (remaining === null && allowance === null && purchased === null) return null;
+  return {
+    remainingMicros: remaining,
+    allowanceMicros: allowance,
+    spentMicros: remaining !== null && allowance !== null ? Math.max(0, allowance - remaining) : null,
+    periodStart: period && typeof period["from"] === "string" ? period["from"] : null,
+    periodEnd: period && typeof period["until"] === "string" ? period["until"] : null,
+    purchasedMicros: purchased,
+  };
+}
+
+/**
+ * Ollama Cloud's own usage: `GET https://ollama.com/api/usage?range=7d` sends
+ * `{totals: {request_count, usage_usd, ...}, from, until, ...}`, where `usage_usd` is the total value of the requests
+ * (plan-covered and purchased alike). `totals.usage_usd` is what the account spent in the range; null when absent.
+ * The same response's buckets are the account's own days, which is how BOS-4260 draws the card's headline.
+ */
+export type OllamaUsage = {
+  /** The account's own spend in the range, in micro-dollars (totals.usage_usd); null when not sent. */
+  usageMicros: number | null;
+  /** The number of requests the account recorded in the range; null when not sent. */
+  requestCount: number | null;
+  /** The range's start and end as Ollama reports them; null when not sent. */
+  from: string | null;
+  until: string | null;
+};
+
+export function parseOllamaUsage(resp: unknown): OllamaUsage | null {
+  if (!isRecord(resp) || !isRecord(resp["totals"])) return null;
+  const totals = resp["totals"];
+  const money = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? usdToMicros(v) : null);
+  const count = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
+  const usage = money(totals["usage_usd"]);
+  const requests = count(totals["request_count"]);
+  if (usage === null && requests === null) return null;
+  return {
+    usageMicros: usage,
+    requestCount: requests,
+    from: typeof resp["from"] === "string" ? resp["from"] : null,
+    until: typeof resp["until"] === "string" ? resp["until"] : null,
+  };
+}
 
 /**
  * A provider's own read-only spend figure, beside Boss Man's own count (BOS-3337). It is never the same
@@ -317,6 +524,31 @@ export function parseOpenRouterCredits(resp: unknown): ProviderUsage | null {
   return { scope: "account", usedMicros: used, limitMicros: null };
 }
 
+/** One complete UTC day of a provider's own usage (BOS-3545). `tokens` counts input (cached included) and output. */
+export type ProviderDay = { day: string; usedMicros: number | null; tokens: number | null; requests: number | null };
+
+/**
+ * Ollama's own usage for one complete UTC day (BOS-3545): `GET https://ollama.com/api/usage?range=7d` sends
+ * `{granularity: "day", buckets: [{from, until, partial?, request_count, usage_usd, input_tokens, cached_input_tokens,
+ * output_tokens}]}` (docs.ollama.com/api/cloud-usage, read 4 Dec 2026; not yet called with a real key). `input_tokens`
+ * already includes the cached ones. Null when the day is missing, still partial, or the reply isn't daily buckets. Usage that
+ * includes legacy-plan requests comes back with a request count only: its dollars and tokens are null, which is no figure.
+ */
+export function parseOllamaUsageDay(resp: unknown, day: string): ProviderDay | null {
+  if (!isRecord(resp) || resp["granularity"] !== "day" || !Array.isArray(resp["buckets"])) return null;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  for (const b of resp["buckets"]) {
+    if (!isRecord(b) || b["partial"] === true) continue;
+    const from = toDate(b["from"]);
+    if (!from || from.toISOString().slice(0, 10) !== day) continue;
+    const usd = num(b["usage_usd"]);
+    const input = num(b["input_tokens"]);
+    const output = num(b["output_tokens"]);
+    return { day, usedMicros: usd === null ? null : usdToMicros(usd), tokens: input === null || output === null ? null : input + output, requests: num(b["request_count"]) };
+  }
+  return null;
+}
+
 export type UsageCost = { costMicros: number; currency: string; model: string | null; contextUsed: number | null };
 
 /**
@@ -348,9 +580,9 @@ export function windowLabel(key: string): { name: string; note?: string } {
   // Synthetic's own reading, fed into the hold by the server (BOS-852).
   if (key === "synthetic_weekly") return { name: "Weekly credit allowance" };
   if (key === "synthetic_requests") return { name: "Synthetic request window" };
-  // Google's Antigravity allowance, one pair of windows per model group (BOS-3379).
-  const agy = /^(gemini|partner)\.(five_hour|weekly)$/.exec(key);
-  if (agy) return { name: `${agy[1] === "gemini" ? "Gemini models" : "Claude and GPT models"}: ${agy[2] === "weekly" ? "this week" : "5-hour window"}` };
+  // Google's Antigravity allowance, one pair of windows per model group (BOS-3379, BOS-4098).
+  const agy = /^([a-z0-9_]+)\.(five_hour|weekly)$/.exec(key);
+  if (agy) return { name: `${agyGroupLabel(agy[1]!)}: ${agy[2] === "weekly" ? "this week" : "5-hour window"}` };
   if (/fable|overage_included/.test(key))
     return { name: "Fable (this week)", note: "Fable can use up to 50% of your weekly limit." };
   const m = /^(\d+)_min$/.exec(key);

@@ -55,8 +55,9 @@ const facts: [string, string][] = [
 ];
 
 // The same structure ThisHost renders: the intro, the folded reported-facts block, then the owner's boxes.
-const HTML = (open: boolean) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}
-body { margin: 0; } .app { flex-wrap: nowrap; } .app > nav { flex: 0 0 232px; } main { padding: 32px 40px 56px; }
+// A phone keeps the styles.css layout (the menu above the page, phone padding) rather than the desktop overrides.
+const HTML = (open: boolean, phone = false) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}
+body { margin: 0; } ${phone ? "" : ".app { flex-wrap: nowrap; } .app > nav { flex: 0 0 232px; } main { padding: 32px 40px 56px; }"}
 </style></head><body><div class="app"><nav class="side" aria-label="Main"></nav><main>
 <section class="card" aria-labelledby="this-host-h" style="display: flex; flex-direction: column; gap: 14px">
 <h2 id="this-host-h" style="font-size: 17px; font-weight: 600">This host</h2>
@@ -130,25 +131,36 @@ async function launch(): Promise<Browser | null> {
   return null;
 }
 
+async function launchWebkit(): Promise<Browser | null> {
+  try {
+    const webkit = createRequire(import.meta.url)("playwright").webkit;
+    return await webkit.launch();
+  } catch {
+    return null;
+  }
+}
+
 const browser = await launch();
+const webkitBrowser = await launchWebkit();
 afterAll(async () => {
   await browser?.close();
+  await webkitBrowser?.close();
 });
 
 type Measured = {
   panelRight: number;
   panelOverflow: number;
   pageOverflow: number;
-  rows: { key: string; dtRight: number; ddRight: number; ddLeft: number; dtTop: number; ddTop: number; lines: number }[];
+  rows: { key: string; dtLeft: number; dtRight: number; ddRight: number; ddLeft: number; dtTop: number; ddTop: number; lines: number }[];
   ownerVisible: boolean;
   ownerBoxesVisible: boolean;
   factsVisible: boolean;
   troubleVisible: boolean;
 };
 
-async function measure(page: Page, width: number, height: number, open: boolean): Promise<Measured> {
+async function measure(page: Page, width: number, height: number, open: boolean, phone = false): Promise<Measured> {
   await page.setViewportSize({ width, height });
-  await page.setContent(HTML(open), { waitUntil: "load" });
+  await page.setContent(HTML(open, phone), { waitUntil: "load" });
   return page.evaluate<Measured, void>(() => {
     const panelEl = document.querySelector("section.card") as HTMLElement;
     const panel = panelEl.getBoundingClientRect();
@@ -168,6 +180,7 @@ async function measure(page: Page, width: number, height: number, open: boolean)
       const valueBox = value.getBoundingClientRect();
       return {
         key: dt.textContent!,
+        dtLeft: dt.getBoundingClientRect().left,
         dtRight: dt.getBoundingClientRect().right,
         ddRight: dd.getBoundingClientRect().right,
         ddLeft: dd.getBoundingClientRect().left,
@@ -219,6 +232,32 @@ function check(name: string, m: Measured, open: boolean) {
   }
 }
 
+/** BOS-4563: on a phone each value sits under its name and keeps the panel's width, so short values stay on one line. */
+function checkPhone(name: string, m: Measured, open: boolean) {
+  expect(m.panelOverflow, `${name}: nothing overflows the panel`).toBeLessThanOrEqual(0);
+  expect(m.pageOverflow, `${name}: nothing runs off the page`).toBeLessThanOrEqual(0);
+  expect(m.ownerVisible, `${name}: the intro line is visible`).toBe(true);
+  expect(m.ownerBoxesVisible, `${name}: "Facts only you can give" stays visible`).toBe(true);
+  expect(m.troubleVisible, `${name}: the problem shows in the header`).toBe(true);
+  expect(m.factsVisible, `${name}: facts ${open ? "show" : "stay folded"}`).toBe(open);
+  if (!open) return;
+  const panelWidth = Math.max(...m.rows.map((r) => r.ddRight)) - Math.min(...m.rows.map((r) => r.ddLeft));
+  for (const r of m.rows) {
+    expect(Math.abs(r.ddLeft - r.dtLeft), `${name}: ${r.key} value starts at the label's left`).toBeLessThanOrEqual(1);
+    // The value is below its label, not squeezed into a sliver beside it.
+    expect(r.ddTop, `${name}: ${r.key} value sits under its label`).toBeGreaterThanOrEqual(r.dtTop);
+    expect(r.ddRight - r.ddLeft, `${name}: ${r.key} value keeps the row's width`).toBeGreaterThanOrEqual(panelWidth - 1);
+    expect(r.ddRight, `${name}: ${r.key} inside the panel`).toBeLessThanOrEqual(m.panelRight);
+  }
+  // A short value like "running" stays on one line instead of breaking into two-letter pieces.
+  for (const key of ["addon.ntfy", "addon.penpot", "addon.tailscale", "compose.liveColour"]) {
+    expect(m.rows.find((r) => r.key === key)!.lines, `${name}: ${key} stays on one line`).toBe(1);
+  }
+  for (const key of ["compose.files", "network.addresses"]) {
+    expect(m.rows.find((r) => r.key === key)!.lines, `${name}: ${key} wraps onto more than one line`).toBeGreaterThan(1);
+  }
+}
+
 // Opt-in proof for BOS-986: with BOSSMAN_SCRATCH set, save the panel open at a desktop window and at the owner's
 // foldable profile, so the "Worth a look" wording can be seen. Never a repo file (proofs live in scratch).
 const scratch = process.env.BOSSMAN_SCRATCH;
@@ -232,6 +271,27 @@ describe.skipIf(!browser)("This host facts layout (BOS-924)", () => {
       await desk.screenshot({ path: `${shot}-desktop.png`, fullPage: true });
     } finally {
       await desk.close();
+    }
+    for (const width of [380, 390]) {
+      const pp = await browser!.newPage({ viewport: { width, height: 844 }, deviceScaleFactor: 2, hasTouch: true });
+      try {
+        await pp.setContent(HTML(true, true), { waitUntil: "load" });
+        await pp.screenshot({ path: `${shot}-phone-${width}.png`, fullPage: true });
+      } finally {
+        await pp.close();
+      }
+    }
+    const engines: [string, Browser][] = [["chrome", browser!], ...(webkitBrowser ? [["webkit", webkitBrowser] as [string, Browser]] : [])];
+    for (const [label, width, phone] of [["phone-390", 390, true], ["laptop-1280", 1280, false]] as const) {
+      for (const [engineName, engine] of engines) {
+        const ep = await engine.newPage({ viewport: { width, height: 844 }, deviceScaleFactor: 2, hasTouch: phone });
+        try {
+          await ep.setContent(HTML(true, phone), { waitUntil: "load" });
+          await ep.screenshot({ path: `${shot}-${label}-${engineName}.png`, fullPage: true });
+        } finally {
+          await ep.close();
+        }
+      }
     }
     const foldable = profiles.find((p) => p.file.startsWith("owner-")) ?? profiles[0];
     if (foldable) {
@@ -250,6 +310,28 @@ describe.skipIf(!browser)("This host facts layout (BOS-924)", () => {
     const page = await browser!.newPage();
     try {
       for (const open of [false, true]) check(`desktop ${open ? "open" : "folded"}`, await measure(page, 1280, 800, open), open);
+    } finally {
+      await page.close();
+    }
+  });
+
+  for (const width of [380, 390]) {
+    it(`puts each value under its name at phone ${width}px, folded and open`, async () => {
+      const page = await browser!.newPage({ viewport: { width, height: 844 }, deviceScaleFactor: 2, hasTouch: true });
+      try {
+        for (const open of [false, true]) checkPhone(`phone ${width} ${open ? "open" : "folded"}`, await measure(page, width, 844, open, true), open);
+      } finally {
+        await page.close();
+      }
+    });
+  }
+
+  it.skipIf(!webkitBrowser)("keeps the phone stack in WebKit at 390px and the two columns at laptop 1280px", async () => {
+    const page = await webkitBrowser!.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true });
+    try {
+      for (const open of [false, true]) checkPhone(`webkit 390 ${open ? "open" : "folded"}`, await measure(page, 390, 844, open, true), open);
+      await page.setViewportSize({ width: 1280, height: 844 });
+      for (const open of [false, true]) check(`webkit 1280 ${open ? "open" : "folded"}`, await measure(page, 1280, 844, open), open);
     } finally {
       await page.close();
     }

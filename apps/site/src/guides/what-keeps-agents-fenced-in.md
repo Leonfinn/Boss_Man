@@ -40,6 +40,8 @@ An agent **cannot reach**:
 - the runner's own key and your company's git login
 - other runs' temporary folders, and the shared temporary folder (`/tmp`)
 
+On a Google model, the agent's commands also can't open the run's copy of your Google sign-in. [Who can read this sign-in](/guides/agents-and-models#google-ai-subscription-antigravity) says what is left open, and what changes with the fence off.
+
 When the fence refuses something, the agent sees "Permission denied", and Boss Man writes it to the permission log. The fence never asks you anything and does not change which permission cards you get. Permission cards are a separate check: see [Permissions: who is asked first](/guides/permissions).
 
 ### Where to see it
@@ -50,7 +52,7 @@ Open **Settings → Permissions** and find **Agent fence**. A line says how well
 - "This host fences agents partly", with what is not covered.
 - "This host can't fence agents": see [If a lock can't be proven](#if-a-lock-can-t-be-proven) below.
 
-The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence, and then they can read the runner's key and your company's git login. A stricter **Enforce** setting is listed but not available yet.
+The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence, and then they can read the runner's key and your company's git login. If you signed in with ChatGPT, the runner removes that sign-in before anything works outside the fence, so you are signed out. A stricter **Enforce** setting is listed but not available yet.
 
 ## The network guard: agents stay off your home network
 
@@ -82,7 +84,7 @@ Sometimes agents need a service at home, such as a design tool. Boss Man opens e
 
 ## If a lock can't be proven
 
-The runner tests both locks each time it starts. If either one can't be proven on your machine, Boss Man holds agent work: no task starts. Chat with the CEO still works, because it cannot run commands or touch files.
+The runner tests both locks each time it starts. If either one can't be proven on your machine, Boss Man holds agent work: no task starts. Chat with the CEO still works, because there the CEO is limited to Boss Man's own tools. If the fence is the missing lock, your next chat also signs you out of ChatGPT, if you signed in with it.
 
 A card on **Decisions** asks what to do:
 
@@ -109,4 +111,4 @@ To check your own machine, look at **Settings → Permissions → Agent fence** 
 
 ## What the locks don't cover
 
-The locks limit where an agent can go. They don't judge what it does there. An agent with a git token can still push to that repository, and an agent with an API key can still spend on it. Those are covered by reviews, permission cards and spending limits. See [Permissions: who is asked first](/guides/permissions), [Reviews and the merge queue](/guides/reviews-and-merge-queue) and [What agents cost](/guides/what-agents-cost). For a wider look at the risks, see [What can go wrong with AI agent teams](/what-can-go-wrong).
+The locks limit where an agent can go. They don't judge what it does there. An agent with an API key can still spend on it, an agent can still ask to publish something, and its work can still be wrong. Those are covered by spending limits, permission cards and reviews. See [Permissions: who is asked first](/guides/permissions), [Reviews and the merge queue](/guides/reviews-and-merge-queue) and [What agents cost](/guides/what-agents-cost). For a wider look at the risks, see [What can go wrong with AI agent teams](/what-can-go-wrong).

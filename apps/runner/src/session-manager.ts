@@ -4,28 +4,36 @@
 // and cost is reported as deltas (R34).
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, CHATGPT_NOT_REMOVED, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
+import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
+import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
+import { agyPermissionGuard } from "./agy-permission-guard.js";
+import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
-import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
+import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { NO_OPENCODE_TOKENS, opencodeDataHomeOf, opencodeRunUsage, opencodeTokenDelta, readOpencodeSessionTokens, type OpencodeTokens } from "./opencode-usage.js";
-import { withoutCoreDumps } from "./no-core.js";
+import { oomRefusalReader, withoutCoreDumps } from "./no-core.js";
+import { adapterCommand, programLaunchFromEnv, programProcessNames, type ProgramLaunch } from "./program-launch.js";
+import { checkRunPrograms, type ProcSource } from "./program-check.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
-import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
 import { addonList, checkAddons } from "./addons.js";
+import { AGY_SERVER_ENV_NAME, hideAgyToken, newAgyServerToken } from "./agy-server-check.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
+import { ChatgptSigninError, type ChatgptSignin } from "./chatgpt-signin.js";
 import { MessageBlocks } from "./message-blocks.js";
-import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
+import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel, type FenceRules } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 import { PlainGitError } from "./git-config-guard.js";
+import { storeEnv } from "./store.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
 
@@ -87,8 +95,20 @@ export type SessionManagerOptions = {
   atNextStep?: { waitMs?: number; pollMs?: number };
   /** Override adapter executables, e.g. in tests. */
   adapterBins?: Partial<Record<string, string>>;
+  /**
+   * BOS-4449: how agent programs start on a hardened image (the private execute-only Node, OpenCode's fixed path). Unset: read
+   * from the image (BOSSMAN_HARDENED_PROGRAMS=1); null: start them as before (a dev checkout, a test with fake adapters).
+   */
+  programLaunch?: ProgramLaunch | null;
+  /**
+   * BOS-4449: the start-up check that the adapter and the program refuse a /proc environ read. Unset: on when programLaunch is;
+   * true or an object: on (a test may pass its own /proc and a shorter wait); false: off.
+   */
+  programCheck?: boolean | { proc?: ProcSource; waitMs?: number };
   /** Google's agy tool on this runner (BOS-3379): installs it, signs in, reads usage, and sets up Google runs. */
   antigravity?: Antigravity;
+  /** The owner's ChatGPT sign-in on this runner (BOS-4885): signs in, keeps it renewed, and gives it up before unfenced work. */
+  chatgpt?: ChatgptSignin;
   /** Where active runs are recorded, so a restart can report them as interrupted (R42). */
   stateFile?: string;
   /** Git copies per ticket (R38). Without it, runs use the cwd they're given. */
@@ -99,8 +119,6 @@ export type SessionManagerOptions = {
   lockRetryMs?: number;
   /** The pause between those retries (default 5-10 seconds, random so queued runs don't move in step). */
   lockRetryDelayMs?: number;
-  /** BOS-4089: how many times the container's OOM killer has acted (run-mem-guard.ts oomKillCount); null or unset = unknown. */
-  oomKills?: () => number | null;
   /** The company's granted secrets outside a run, e.g. a GIT_TOKEN for pushing a merge. */
   resolveCompanyEnv?: (purpose: "merge" | "check" | "deploy_tag") => Promise<Record<string, string>>;
   /** Where each run's skills are written for the agent to load (R71). */
@@ -122,6 +140,15 @@ export type SessionManagerOptions = {
   checkJobs?: import("./check-jobs.js").CheckJobs;
   /** BOS-2182: holds a new run while the workspace volume is almost full. */
   diskGuard?: import("./disk-guard.js").DiskGuard;
+  /** BOS-4036: reads a run's sampled peak memory and the container's cgroup oom_kill counter (backed by RunMemGuard). */
+  memory?: {
+    peekPeak: (runId: string) => import("./run-mem-guard.js").RunMemPeak | null;
+    takePeak: (runId: string, root?: number | RunRoot) => import("./run-mem-guard.js").RunMemPeak | null;
+    oomKillCount: () => number | null;
+    checkOomKill: () => number | null;
+    /** True when the harness an ACP adapter runs (Claude Code, Codex) has gone and oom_kill rose since it was last seen alive. */
+    harnessKilled: (runId: string, root: RunRoot) => boolean;
+  };
   log?: (msg: string) => void;
 };
 
@@ -173,6 +200,237 @@ export function traceToolFields(rawInput: unknown, rawText: string, title: strin
     ...(input ? { inputSummary: redact(input) } : {}),
     ...(result.text ? { resultSummary: result } : {}),
   };
+}
+
+/** How many characters of one reasoning streak are coalesced into a run.update before flushing (BOS-4755). */
+export const REASONING_FLUSH_CHARS = 500;
+/** BOS-4755: while a streak is past its cap, keep the run's last-event clock fresh with an empty marker at most this often. */
+export const REASONING_MARKER_MS = 60_000;
+
+const SECRET_ASSIGNMENT = /^[ \t]*[A-Za-z0-9_.-]*(?:password|passwd|secret|token|key|api[_-]?key|apikey|auth[_-]?token)[A-Za-z0-9_.-]*\s*[:=]/i;
+const SECRET_LINE_REST = /\b(?:cookie\s*[:=]|bm_session=)/i;
+const COOKIE_START = /\bcookie\s*[:=]/i;
+const SECRET_QUOTED_NAME = /"(?:password|passwd|secret|token|api[_-]?key|apikey|authorization|cookie)"/gi;
+const FAILED_QUERY = "failed query:";
+
+type ReasoningBoundary = { cut: number; openStart: number | null };
+
+/**
+ * BOS-4755: where the current raw reasoning can safely be split for redaction. Anything that may still
+ * grow into a secret (a trailing token, the word after Bearer/Basic, an open PEM block, a sensitive line
+ * whose value could be on the next line, a quoted key waiting for its closing quote, or a failed query)
+ * is held back so redaction always sees the whole secret, never a half of it. `openStart` names a held
+ * construct that redaction cannot match when it is unfinished (an open PEM, an unclosed quoted value or
+ * a failed query), so reset and the cap can emit a [redacted] marker instead of the raw text.
+ */
+function reasoningBoundary(raw: string): ReasoningBoundary {
+  let cut = raw.length;
+  let openStart: number | null = null;
+  const protectedRanges: Array<[number, number]> = [];
+  const hold = (at: number, open = false) => {
+    const pos = Math.max(0, at);
+    cut = Math.min(cut, pos);
+    if (open && (openStart === null || pos < openStart)) openStart = pos;
+  };
+
+  const endRe = /-----END [A-Z ]*PRIVATE KEY-----/;
+  for (const m of raw.matchAll(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g)) {
+    const beginAt = m.index!;
+    const endMatch = endRe.exec(raw.slice(beginAt + m[0].length));
+    if (!endMatch) hold(beginAt, true);
+    else protectedRanges.push([beginAt, beginAt + m[0].length + endMatch.index + endMatch[0].length]);
+  }
+  const partialBegin = /-----BEGIN(?: [A-Z ]*)?-{0,4}$/.exec(raw);
+  if (partialBegin?.index != null) hold(partialBegin.index, true);
+
+  for (const m of raw.matchAll(SECRET_QUOTED_NAME)) {
+    const nameStart = m.index!;
+    let p = nameStart + m[0].length;
+    while (p < raw.length && /\s/.test(raw[p]!)) p++;
+    if (p >= raw.length) {
+      hold(nameStart, true);
+      continue;
+    }
+    if (raw[p] !== ":") continue;
+    p++;
+    while (p < raw.length && /\s/.test(raw[p]!)) p++;
+    if (p >= raw.length) {
+      hold(nameStart, true);
+      continue;
+    }
+    if (raw[p] !== '"') continue;
+    const close = raw.indexOf('"', p + 1);
+    if (close < 0) hold(nameStart, true);
+    else protectedRanges.push([nameStart, close + 1]);
+  }
+
+  const failed = /failed query:/i.exec(raw);
+  if (failed?.index != null) hold(failed.index, true);
+  for (let len = Math.min(FAILED_QUERY.length, raw.length); len >= 1; len--) {
+    if (FAILED_QUERY.startsWith(raw.slice(raw.length - len).toLowerCase())) {
+      hold(raw.length - len);
+      break;
+    }
+  }
+
+  const lines: Array<{ start: number; end: number; text: string; nl: boolean }> = [];
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "\n") {
+      lines.push({ start, end: i, text: raw.slice(start, i), nl: true });
+      start = i + 1;
+    }
+  }
+  lines.push({ start, end: raw.length, text: raw.slice(start), nl: false });
+
+  const pendingSecretLine = (text: string) => {
+    const assign = SECRET_ASSIGNMENT.exec(text);
+    if (assign && text.slice(assign[0].length).trim() === "") return true;
+    const cookie = COOKIE_START.exec(text);
+    return !!cookie && text.slice(cookie.index + cookie[0].length).trim() === "";
+  };
+  for (let i = 0; i < lines.length; i++) {
+    if (!pendingSecretLine(lines[i]!.text)) continue;
+    const next = lines.slice(i + 1).find((l) => l.text.trim() !== "");
+    if (!next || !next.nl) hold(lines[i]!.start);
+  }
+
+  const lineStart = raw.lastIndexOf("\n") + 1;
+  const tail = raw.slice(lineStart);
+  if (SECRET_ASSIGNMENT.test(tail)) hold(lineStart);
+  if (SECRET_LINE_REST.test(tail)) hold(lineStart);
+
+  for (const m of raw.matchAll(/(^|[^A-Za-z0-9_])(bearer|basic)\b/gi)) {
+    const at = m.index! + m[1]!.length;
+    const rest = raw.slice(m.index! + m[0].length);
+    if (/^\s*(?:[A-Za-z0-9._~+/-]+=*)?\s*$/.test(rest)) hold(at);
+  }
+  const token = raw.match(/(\S+)[ \t]*$/);
+  if (token?.index != null) hold(token.index);
+
+  for (const [from, to] of protectedRanges) {
+    if (cut <= from || cut >= to) continue;
+    if (openStart !== null && openStart >= from && openStart <= to) hold(from, true);
+    else cut = to;
+  }
+  return { cut, openStart };
+}
+
+/**
+ * BOS-4755: coalesces the adapter's agent_thought_chunk deltas into a few run.update events instead of one per
+ * chunk, capped at TRACE_CLIP.reasoning chars per reasoning streak (the amount the live Thinking trace can show).
+ * Redaction runs only on whole tokens/lines so a secret split across a chunk or flush boundary cannot leak its
+ * tail. A timer flushes a short partial thought so the live trace stays responsive; past the cap an empty
+ * reasoning marker is sent at most once a minute so the run still counts as alive; reset() flushes and starts a
+ * new streak. Exported so tests can check the cap and redaction without an agent.
+ */
+export class ReasoningBuffer {
+  private raw = "";
+  private seen = 0;
+  private sent = 0;
+  private lastMarkerAt = -Infinity;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  constructor(
+    private readonly send: (text: string) => void,
+    private readonly opts: { flushChars?: number; maxChars?: number; flushMs?: number; markerMs?: number; now?: () => number } = {},
+  ) {}
+  private get maxChars() {
+    return this.opts.maxChars ?? TRACE_CLIP.reasoning;
+  }
+  private get flushAt() {
+    return this.opts.flushChars ?? REASONING_FLUSH_CHARS;
+  }
+  private now() {
+    return (this.opts.now ?? Date.now)();
+  }
+  private sendPiece(text: string) {
+    let rest = text;
+    while (rest && this.sent < this.maxChars) {
+      const room = this.maxChars - this.sent;
+      const take = rest.slice(0, Math.min(room, this.flushAt));
+      rest = rest.slice(take.length);
+      this.sent += take.length;
+      if (take.trim()) this.send(take);
+    }
+  }
+  private maybeMarker() {
+    const at = this.now();
+    if (at - this.lastMarkerAt < (this.opts.markerMs ?? REASONING_MARKER_MS)) return;
+    this.lastMarkerAt = at;
+    this.send("");
+  }
+  private emitStable(force: boolean) {
+    const { cut } = reasoningBoundary(this.raw);
+    if (cut <= 0) return;
+    if (!force && cut < this.flushAt) return;
+    const segment = this.raw.slice(0, cut);
+    this.raw = this.raw.slice(cut);
+    if (this.sent >= this.maxChars) return;
+    this.sendPiece(redact(segment));
+  }
+  private finalize() {
+    if (!this.raw) return;
+    const { openStart } = reasoningBoundary(this.raw);
+    const text = openStart !== null ? `${redact(this.raw.slice(0, openStart))}[redacted]` : redact(this.raw);
+    this.raw = "";
+    if (this.sent < this.maxChars) this.sendPiece(text);
+  }
+  add(chunk: string) {
+    if (!chunk) return;
+    const room = this.maxChars - this.seen;
+    if (room <= 0) {
+      this.maybeMarker();
+      return;
+    }
+    const take = chunk.slice(0, room);
+    const overflow = take.length < chunk.length;
+    this.seen += take.length;
+    this.raw += take;
+    this.emitStable(false);
+    if (overflow || this.seen >= this.maxChars) {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+      this.finalize();
+      this.maybeMarker();
+      return;
+    }
+    if (this.sent >= this.maxChars) {
+      this.raw = "";
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
+      this.maybeMarker();
+      return;
+    }
+    if (this.raw && !this.timer) {
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        this.emitStable(true);
+      }, this.opts.flushMs ?? 750);
+      this.timer.unref?.();
+    }
+  }
+  flush() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.emitStable(true);
+  }
+  reset() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.finalize();
+    this.raw = "";
+    this.seen = 0;
+    this.sent = 0;
+    this.lastMarkerAt = -Infinity;
+  }
 }
 
 /** The permission option kinds ACP defines; the runner answers with these only. */
@@ -386,6 +644,7 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     }),
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_DISABLE_CLAUDE_CODE: "1", // don't read ~/.claude as OpenCode config
+    OPENCODE_DISABLE_PROJECT_CONFIG: "1", // the project folder adds no settings, tool servers or approvals (BOS-4629)
   };
 }
 
@@ -459,6 +718,7 @@ export function withoutGitCredentials(secrets: Record<string, string>): Record<s
 }
 
 const require = createRequire(import.meta.url);
+const CODEX_HOOK = new URL("./codex-untrusted-hook.mjs", import.meta.url).href;
 /** OpenCode is its own ACP agent: `opencode acp`, from the opencode-ai npm package (the Dockerfile puts it on PATH). */
 export const adapterArgs = (agentKind: string): string[] => (agentKind === "opencode" ? ["acp"] : []);
 /**
@@ -498,6 +758,13 @@ function runTmpRoot(fence: { agentsRoot: string; runTmpRoot?: string }): string 
   return fence.runTmpRoot ?? path.join(path.dirname(fence.agentsRoot), "run-tmp");
 }
 
+/** "lapsed": nobody answered a plan in time, or its turn ended first. That is not a refusal, and the card stays open. */
+type Verdict = "allow" | "deny" | "lapsed";
+
+const PLAN_WAIT_ENDED = "The plan is still waiting for an answer on its card, so the agent stops waiting here. It is woken when the plan is answered.";
+const PLAN_STILL_WAITING = "Boss Man: your plan is still waiting for an answer on its card, so don't send the same plan again. Deal with what follows without building anything, then end your run: you'll be woken when the plan is answered. Present a new plan only if what follows changes it.";
+const PLAN_NOW_APPROVED = "Your plan was approved: start building it now.";
+
 type RunState = {
   child: ChildProcess;
   /** BOS-4084: the mark in this run's environment, which every program it starts inherits (run-procs.ts). */
@@ -506,12 +773,26 @@ type RunState = {
   agentKind: string;
   fenced: boolean;
   sessionId: string | null;
+  /** BOS-4102: the session this run was asked to reopen, known before `sessionId` is (see liveSessionIds). */
+  resumeSessionId: string | null;
   cancel: () => void;
   /** BOS-4032: ends the run with this error (set once the run's finish exists); the memory guard uses it. */
   end?: (error: string) => void;
   /** BOS-4404: ends the run as cancelled and kills its agent; what a stop does before the session is open. */
   abort?: () => void;
-  pendingPermissions: Map<string, (verdict: "allow" | "deny") => void>;
+  pendingPermissions: Map<string, (verdict: Verdict) => void>;
+  /** BOS-4818: the pending requests that are plan approvals. */
+  planWaits: Set<string>;
+  /** Plan requests this run stopped waiting for, whose cards are still unanswered. */
+  lapsedPlans: Set<string>;
+  /** Messages kept from steering during a plan wait, so a cancel of that turn can't lose them. */
+  planHeld: string[];
+  /** The running turn stopped waiting for a plan. */
+  planCut?: boolean;
+  /** A lapsed plan was approved while the run was still going, so the next turn leaves plan mode. */
+  leavePlan?: boolean;
+  /** A stop was asked for, so the run ends as cancelled whatever its plan did. */
+  stopped?: boolean;
   /** Owner or CEO messages waiting to be sent as the next prompt (R37). */
   queued: string[];
   /**
@@ -523,6 +804,8 @@ type RunState = {
   openCalls: Set<string>;
   /** BOS-3731: the poll that sends session/cancel for a queued atNextStep message; set while one waits, so the cancel goes out once. */
   nextStepPoll?: ReturnType<typeof setInterval>;
+  /** BOS-4755: this run's emit wrapper, so steered messages flush pending reasoning before themselves. */
+  emit?: (event: RunnerEvent) => void;
 };
 
 /**
@@ -598,13 +881,26 @@ export class SessionManager {
     const file = this.opts.stateFile;
     if (!file || !existsSync(file)) return [];
     let leftover: string[] = [];
+    let kinds: Record<string, string> = {};
     try {
-      leftover = (JSON.parse(readFileSync(file, "utf8")) as { runs?: string[] }).runs ?? [];
+      const saved = JSON.parse(readFileSync(file, "utf8")) as { runs?: string[]; kinds?: Record<string, string> };
+      leftover = saved.runs ?? [];
+      kinds = saved.kinds ?? {};
     } catch {
       this.opts.log?.("couldn't read the active-runs file; starting clean");
     }
     for (const runId of leftover) {
-      this.opts.emit({ type: "run.ended", runId, stopReason: null, error: "The runner restarted while this run was going.", interrupted: true });
+      // BOS-4618: an OpenCode run cut off by a restart may have lost the turn it was in, so its tokens were not read
+      // from the store; mark it not store-counted unless it is known not to be OpenCode.
+      const storeCounted = kinds[runId] === "opencode" ? false : undefined;
+      this.opts.emit({
+        type: "run.ended",
+        runId,
+        stopReason: null,
+        error: "The runner restarted while this run was going.",
+        interrupted: true,
+        ...(storeCounted !== undefined ? { storeCounted } : {}),
+      });
     }
     this.saveState();
     return leftover;
@@ -658,8 +954,12 @@ export class SessionManager {
   private saveState() {
     const file = this.opts.stateFile;
     if (!file) return;
+    // BOS-4618: keep each live run's agent kind beside its id, so a restart can mark a cut-off OpenCode run not store-counted.
+    // The `kinds` map is left out when empty, so an older reader that only knows `runs` is unaffected.
+    const kinds: Record<string, string> = {};
+    for (const [runId, state] of this.runs) kinds[runId] = state.agentKind;
     // Write-then-rename so a crash mid-write can't leave a torn file.
-    writeFileSync(`${file}.tmp`, JSON.stringify({ runs: [...this.runs.keys()] }));
+    writeFileSync(`${file}.tmp`, JSON.stringify({ runs: [...this.runs.keys()], ...(Object.keys(kinds).length ? { kinds } : {}) }));
     renameSync(`${file}.tmp`, file);
   }
 
@@ -718,13 +1018,21 @@ export class SessionManager {
     agentId: string | null,
     fn: (ctx: { shouldYield: () => boolean }) => Promise<T>,
     maxHoldMs?: number,
+    /**
+     * BOS-4519: a bounded window for a database whose agent never goes idle by itself. The hold goes on at once (new runs
+     * for that database wait), the live run is given up to `waitMs` to end, then fn runs and shouldYield turns true after
+     * `workMs` (not when a run waits, since runs are already waiting by design). Resolves null, with the hold let go, when
+     * the live run did not end in time.
+     */
+    bounded?: { waitMs: number; workMs: number; pollMs?: number },
   ): Promise<T | null> {
     if (this.opencodeHeld) return null;
-    if (agentId !== null) {
-      if (this.opencodeAgentHolds.has(agentId) || [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)) return null;
-    } else {
-      if (this.opencodeSharedHold || [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced)) return null;
-    }
+    const live = () =>
+      agentId !== null
+        ? [...this.runs.values()].some((r) => r.agentKind === "opencode" && r.fenced && r.agentId === agentId)
+        : [...this.runs.values()].some((r) => r.agentKind === "opencode" && !r.fenced);
+    if (agentId !== null ? this.opencodeAgentHolds.has(agentId) : this.opencodeSharedHold) return null;
+    if (!bounded && live()) return null;
     let release = () => {};
     const hold = { promise: new Promise<void>((r) => (release = r)), waiting: false };
     if (agentId !== null) this.opencodeAgentHolds.set(agentId, hold);
@@ -739,11 +1047,38 @@ export class SessionManager {
     };
     const backstop = maxHoldMs === undefined ? null : setTimeout(letGo, maxHoldMs);
     try {
+      if (bounded) {
+        const deadline = Date.now() + bounded.waitMs;
+        while (live()) {
+          if (Date.now() >= deadline) return null;
+          await new Promise((r) => setTimeout(r, bounded.pollMs ?? 1000));
+        }
+        const workEnds = Date.now() + bounded.workMs;
+        return await fn({ shouldYield: () => Date.now() >= workEnds });
+      }
       return await fn({ shouldYield: () => hold.waiting });
     } finally {
       if (backstop) clearTimeout(backstop);
       letGo();
     }
+  }
+
+  /**
+   * The agents that have a run live now, or one still in setup after run.start (the agent history clean-up skips their homes,
+   * BOS-3475: a starting run is about to reopen its session, so its transcript must not go). A run is in `startingAgents` from
+   * run.start until start() settles, and in `runs` from before start() settles until it ends, so there is no gap.
+   */
+  liveAgentIds(): string[] {
+    return [...new Set([...[...this.runs.values()].map((r) => r.agentId), ...[...this.startingAgents.values()].map((s) => s.agentId)])];
+  }
+
+  /**
+   * BOS-4102: the session ids in use now, or that a run was asked to reopen (counted from run.start until the run ends). The
+   * shared Claude history clean-up never removes these: a run that waited weeks reopens a transcript older than the keep-for.
+   */
+  liveSessionIds(): string[] {
+    const ids = [...[...this.runs.values()].flatMap((r) => [r.sessionId, r.resumeSessionId]), ...[...this.startingAgents.values()].map((s) => s.resumeSessionId)];
+    return [...new Set(ids.filter((id): id is string => !!id))];
   }
 
   /** The agent session ids live runs are using (the OpenCode prune leaves these alone). */
@@ -766,7 +1101,7 @@ export class SessionManager {
    * of the run (run-procs.ts), including commands in a session of their own. Keyed by the same group id as runGroups().
    */
   runRoots(): RunRoot[] {
-    return [...this.runs.values()].flatMap((r) => (r.child.pid ? [{ pid: r.child.pid, mark: r.mark }] : []));
+    return [...this.runs.values()].flatMap((r) => (r.child.pid ? [{ pid: r.child.pid, mark: r.mark, harnessDepth: harnessDepthOf(r.agentKind, this.programLaunch !== null) }] : []));
   }
 
   /**
@@ -798,7 +1133,26 @@ export class SessionManager {
     if (moved.length) this.opts.emit({ type: "runner.log", level: "info", message: `Moved ${moved.length} leftover file(s) of ticket ${ticketId} from /tmp into its kept scratch.` });
   }
 
+  /** Whether this runner can fence an agent at all. */
+  private canFence(): boolean {
+    return (this.opts.fence?.level ?? "unavailable") !== "unavailable";
+  }
+  /** Whether this run will really work inside the fence: it was asked for, and this runner can do it. */
+  private willFence(cmd: StartCommand): boolean {
+    return !!cmd.fence && this.canFence();
+  }
+
+  /** BOS-4885: every run started outside the fence, whatever tools it was given; ended ones are dropped when it is read. */
+  private readonly unfencedRuns = new Set<string>();
+  /** An agent is working outside the fence right now, where it could read anything the runner keeps. */
+  unfencedRunLive(): boolean {
+    for (const id of this.unfencedRuns) if (!this.starting.has(id) && !this.runs.has(id)) this.unfencedRuns.delete(id);
+    return this.unfencedRuns.size > 0;
+  }
+
   private starting = new Set<string>();
+  /** BOS-3475: run id -> agent (and the session it will reopen) of each run between run.start and the end of its setup (see liveAgentIds, liveSessionIds). */
+  private startingAgents = new Map<string, { agentId: string; resumeSessionId: string | null }>();
   private cancelledEarly = new Set<string>();
   /** BOS-4404: the setup step each starting run is on, and its repeat timer, until run.started or its end. */
   private setupSteps = new Map<string, { step: RunSetupStep; timer: ReturnType<typeof setInterval> }>();
@@ -844,13 +1198,64 @@ export class SessionManager {
   }
   /** BOS-4032: the host refused an agent's oom_score_adj once already (logged then, not on every run). */
   private oomScoreRefused = false;
+  /** BOS-4449: a Google run with no fence failed the start-up check once already (agy is a readable download): said once. */
+  private agyCheckWarned = false;
+
+  /** BOS-4449: the hardened launch (see opts.programLaunch). */
+  private get programLaunch(): ProgramLaunch | null {
+    return this.opts.programLaunch === undefined ? programLaunchFromEnv() : this.opts.programLaunch;
+  }
+
+  /**
+   * BOS-4449: the start-up check (program-check.ts). `program`: false checks the adapter alone (as soon as it answers), true
+   * also the program it started. A failure ends the run with the plain message and returns false. Google's agy is a readable
+   * file the runner downloads, under a readable start gate, so this check can't pass for it. With a fence, its commands run in
+   * an inner one that refuses /proc reads of both (BOS-4549, checked by agy's own canary), so it isn't asked. With no fence
+   * they can be read, as BOS-4549 says: logged once, and the run goes on.
+   */
+  private async checkPrograms(cmd: StartCommand, child: ChildProcess, env: NodeJS.ProcessEnv, program: boolean, finish: (stopReason: string | null, error: string | null) => void): Promise<boolean> {
+    const setting = this.opts.programCheck;
+    if (setting === false || (setting === undefined && !this.programLaunch)) return true;
+    if (!child.pid || !this.runs.has(cmd.runId)) return true;
+    if (cmd.agentKind === "antigravity" && this.runs.get(cmd.runId)!.fenced) return true;
+    const tuning = typeof setting === "object" ? setting : {};
+    const r = await checkRunPrograms({
+      adapterPid: child.pid,
+      program: agentProgram(cmd.agentKind),
+      // The program is found by its process name, so a fork, a tool server or a slow git is never taken for it (round 1).
+      programNames: program ? programProcessNames(cmd.agentKind, env) : [],
+      secretNames: modelLoginNames(cmd.agentKind),
+      ...(tuning.proc ? { proc: tuning.proc } : {}),
+      ...(tuning.waitMs !== undefined ? { waitMs: tuning.waitMs } : {}),
+    });
+    // Stopped, or ended, while the check waited (Rod, round 2): the run is over, and nothing after the check may run.
+    if (!this.runs.has(cmd.runId)) return false;
+    if (r.ok) {
+      // Not the program: a project's local tool server, a hook or a helper holding a login name. Logged, names only; taking the
+      // login out of those processes is not this check's job (program-check.ts), so the run goes on.
+      if (r.readableWithLogin.length) this.opts.log?.(`run ${cmd.runId}: processes the agent program started can be read by its commands and hold a login name (${r.readableWithLogin.join("; ").slice(0, 300)})`);
+      return true;
+    }
+    if (cmd.agentKind === "antigravity") {
+      if (!this.agyCheckWarned) {
+        this.agyCheckWarned = true;
+        this.opts.log?.(`with the fence off, an agent's own commands can read the logins of a Google run's agy program (${r.reason}); its runs go on`);
+      }
+      return true;
+    }
+    this.opts.log?.(`run ${cmd.runId} stopped by the start-up check: ${r.reason}`);
+    finish(null, r.message);
+    return false;
+  }
 
   handle(command: RunnerCommand) {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
+        this.startingAgents.set(command.runId, { agentId: command.agentId, resumeSessionId: command.resumeSessionId ?? null });
         void this.start(command).finally(() => {
           this.starting.delete(command.runId);
+          this.startingAgents.delete(command.runId);
           this.setupDone(command.runId);
         });
         return;
@@ -893,6 +1298,8 @@ export class SessionManager {
         }
         // A stop means stop: queued messages don't start another turn.
         run.queued.length = 0;
+        run.planHeld.length = 0;
+        run.stopped = true;
         // BOS-4404: no session yet (the agent is still starting, checking tools or opening it): end the run here.
         if (!run.sessionId && run.abort) run.abort();
         else run.cancel();
@@ -900,13 +1307,20 @@ export class SessionManager {
       }
       case "permission.decide":
         // A verdict for a request that is no longer waiting (the run was cancelled or ended, or the runner restarted) reaches nothing: say so, so a card that was answered but never ran can be traced.
-        const settle = this.runs.get(command.runId)?.pendingPermissions.get(command.requestId);
+        const asked = this.runs.get(command.runId);
+        const settle = asked?.pendingPermissions.get(command.requestId);
         if (settle) settle(command.verdict);
-        else this.opts.emit({ type: "runner.log", level: "warn", message: `A "${command.verdict}" verdict for permission request ${command.requestId} of run ${command.runId} arrived, but nothing is waiting for it.` });
+        else if (asked?.lapsedPlans.delete(command.requestId)) {
+          // Answered while this run is still going: no wake follows, so it is told here. A refusal's feedback arrives as its own message.
+          if (command.verdict === "allow") {
+            asked.leavePlan = true;
+            asked.queued.push(PLAN_NOW_APPROVED);
+          }
+        } else this.opts.emit({ type: "runner.log", level: "warn", message: `A "${command.verdict}" verdict for permission request ${command.requestId} of run ${command.runId} arrived, but nothing is waiting for it.` });
         return;
       case "workspace.release":
         void this.opts.workspaces
-          ?.release({ projectId: command.projectId, ticketId: command.ticketId })
+          ?.release({ projectId: command.projectId, ticketId: command.ticketId }, { keepScratch: command.keepScratch })
           .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${command.ticketId}: ${String((err as Error)?.message ?? err)}` }));
         return;
       case "workspace.file": {
@@ -940,11 +1354,13 @@ export class SessionManager {
         const spec = { projectId: command.projectId, ticketId: command.ticketId };
         const ws = this.opts.workspaces;
         // A base diff with a default branch needs origin fetched: the merge secrets give that fetch its credential.
+        // BOS-4656: a later page of a review diff carries the base and head page 1 used, so the runner diffs that exact pair.
+        const pin = command.pinnedBase && command.pinnedHead ? { baseCommit: command.pinnedBase, head: command.pinnedHead } : undefined;
         const work = command.range === "last_turn"
           ? ws.lastTurnDiff(spec)
           : command.baseRef
-            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets))
-            : ws.diff(spec);
+            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets, pin))
+            : ws.diff(spec, undefined, undefined, {}, pin);
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
           (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err) }),
@@ -989,6 +1405,22 @@ export class SessionManager {
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
           .then((secrets) => ws.mergeLineConflicts({ projectId: command.projectId, ticketId: command.ticketId }, command.target, command.branches, secrets))
+          .then(
+            (data) => reply(command.requestId, { ok: true, data }),
+            (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+          );
+        return;
+      }
+      case "workspace.trialMerge": {
+        // BOS-4470: the read-only trial merge the same-files hold asks before it holds anything.
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
+          .then((secrets) => ws.trialMerge(command.projectId, command.target, command.items, command.fetch, secrets))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
@@ -1069,7 +1501,8 @@ export class SessionManager {
         }
         const work =
           command.type === "workspace.verify"
-            ? ws.verify({ projectId: command.projectId, ticketId: command.ticketId }, command.command, undefined, undefined, command.fence, command.scanList)
+            ? // BOS-4885: fenced as well while a ChatGPT login is saved here, so an ordinary merge check doesn't cost the owner the sign-in.
+              ws.verify({ projectId: command.projectId, ticketId: command.ticketId }, command.command, undefined, undefined, command.fence || (!!this.opts.chatgpt?.held() && ws.checkFence !== null), command.scanList)
             : (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets): Promise<unknown> =>
                 command.type === "workspace.detect"
                   ? ws.detect({ projectId: command.projectId, repoUrl: command.repoUrl, baseRef: command.baseRef }, secrets)
@@ -1136,7 +1569,8 @@ export class SessionManager {
         const reply = this.opts.reply ?? (() => {});
         (this.opts.resolveCompanyEnv?.("check") ?? Promise.resolve({} as Record<string, string>))
           .then(async (env) => {
-            while (command.agentKind === "opencode" && this.opencodeHeld) await this.opencodeHeld.promise; // BOS-616
+            // BOS-616, BOS-4519: the probe opens an OpenCode database too (the shared one), so it waits for that hold as well.
+            for (let h = this.opencodeHeld ?? this.opencodeSharedHold; command.agentKind === "opencode" && h; h = this.opencodeHeld ?? this.opencodeSharedHold) await h.promise;
             return env;
           })
           .then((env) => probeModels(command.agentKind, env, { baseEnv: this.opts.baseEnv, adapterBin: this.opts.adapterBins?.[command.agentKind] }))
@@ -1177,35 +1611,64 @@ export class SessionManager {
         );
         return;
       }
+      case "chatgpt.signin.start":
+      case "chatgpt.signin.finish":
+      case "chatgpt.signout":
+      case "chatgpt.check": {
+        // BOS-4885. The pasted address holds a one-time code: only ChatgptSignin's own fixed sentences are ever sent back.
+        const reply = this.opts.reply ?? (() => {});
+        const chatgpt = this.opts.chatgpt;
+        if (!chatgpt) {
+          reply(command.requestId, { ok: false, error: "This runner can't sign in with ChatGPT." });
+          return;
+        }
+        const work: Promise<unknown> =
+          command.type === "chatgpt.signin.start"
+            ? chatgpt.start({ freshAccount: command.freshAccount })
+            : command.type === "chatgpt.signin.finish"
+              ? chatgpt.finish(command.address)
+              : command.type === "chatgpt.signout"
+                ? chatgpt.signOut()
+                : chatgpt.check();
+        work.then(
+          (data) => reply(command.requestId, { ok: true, data }),
+          (err) => reply(command.requestId, { ok: false, error: err instanceof ChatgptSigninError ? err.message : "The runner couldn't do that because of a fault of its own. Try again." }),
+        );
+        return;
+      }
       case "run.message": {
         const run = this.runs.get(command.runId);
         if (!run) {
           this.opts.emit({ type: "runner.log", level: "warn", message: `A message for run ${command.runId} arrived after it ended.` });
           return;
         }
-        const steer = run.steer;
-        if (command.steer && steer && !command.interrupt) {
-          // Not awaited, so handle stays synchronous. Queue only when the steer didn't inject, so the
-          // message is never delivered twice; a run that ended meanwhile gets nothing.
-          const runId = command.runId;
-          const text = command.text;
-          void steer(text).then((outcome) => {
-            if (outcome === "injected") {
-              this.opts.emit({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length, steered: true } });
-            } else if (this.runs.get(runId) === run) {
-              run.queued.push(text);
-            } else {
-              this.opts.emit({ type: "runner.log", level: "warn", message: `A message for run ${runId} arrived after it ended.` });
-            }
-          });
+        if (command.steer && run.steer && !command.interrupt) {
+          if (run.planWaits.size) run.planHeld.push(command.text);
+          else if (run.planCut) run.queued.push(command.text);
+          else this.steerInto(command.runId, run, command.text);
           return;
         }
         run.queued.push(command.text);
         if (command.interrupt) run.cancel();
-        else if (command.atNextStep && !steer) this.cancelAtNextStep(command.runId, run);
+        else if (command.atNextStep && !run.steer) this.cancelAtNextStep(command.runId, run);
         return;
       }
     }
+  }
+
+  private steerInto(runId: string, run: RunState, text: string) {
+    // Not awaited, so handle stays synchronous. Queue only when the steer didn't inject, so the
+    // message is never delivered twice; a run that ended meanwhile gets nothing.
+    const runEmit = run.emit ?? this.opts.emit;
+    void run.steer!(text).then((outcome) => {
+      if (outcome === "injected") {
+        runEmit({ type: "run.update", runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length, steered: true } });
+      } else if (this.runs.get(runId) === run) {
+        run.queued.push(text);
+      } else {
+        this.opts.emit({ type: "runner.log", level: "warn", message: `A message for run ${runId} arrived after it ended.` });
+      }
+    });
   }
 
   /**
@@ -1251,6 +1714,10 @@ export class SessionManager {
     // The git credential stays with the daemon, which pushes and fetches itself (BOS-322): the session gets
     // every other granted secret, and a push from inside it fails fast instead of prompting.
     Object.assign(env, withoutGitCredentials(secrets), { GIT_TERMINAL_PROMPT: "0", DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
+    // BOS-4439: a tool server's login is never in the program's start-up environment, which every command inherits and which a
+    // command can read from /proc. The program gets it as a header from the runner's own copy of the secret (session set-up).
+    const toolLogins = leaveToolLoginsOut(env, cmd.agentKind, cmd.mcpServers);
+    for (const name of toolLogins.kept) this.opts.log?.(`run ${cmd.runId}: tool-server login ${name} is also this agent's own model login, so it stays in the program's environment`);
     if (cmd.agentKind === "claude" && cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
       // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
       env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
@@ -1259,12 +1726,26 @@ export class SessionManager {
       // Codex's default mode sends approvals to its own reviewer instead of Boss Man (spike S2).
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
-      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}) });
+      // BOS-4439: Codex keeps its own model login in the commands it runs unless its shell environment policy says otherwise.
+      env.CODEX_CONFIG = JSON.stringify({
+        ...existing,
+        ...(cmd.model ? { model: cmd.model } : {}),
+        shell_environment_policy: codexShellPolicy(existing.shell_environment_policy),
+        // BOS-4629: a skill in the project can't have Codex add a tool server.
+        features: { ...(existing.features as Record<string, unknown> | undefined), skill_mcp_dependency_install: false },
+      });
+      // BOS-4629: the adapter otherwise drops an attached server when a config file already uses its name.
+      env.DISABLE_MCP_CONFIG_FILTERING = "true";
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
-    if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
+    if (cmd.agentKind === "opencode") {
+      Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
+      // BOS-4439: OpenCode starts its commands through $SHELL, so the wrapper takes the model login names out of them.
+      Object.assign(env, openCodeShellEnv(base.SHELL));
+    }
     // BOS-3379: Google's agy never updates itself; a new version is a reviewed change to agy-pin.ts.
-    if (cmd.agentKind === "antigravity") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+    // BOS-4616: and its local server answers only a caller with this run's own token. Both after the secrets, so none overrides them.
+    if (cmd.agentKind === "antigravity") Object.assign(env, { AGY_CLI_DISABLE_AUTO_UPDATE: "true", [AGY_SERVER_ENV_NAME]: newAgyServerToken() });
     if (this.opts.coordDir) Object.assign(env, checkQueueEnv(this.opts.coordDir, base.BOSSMAN_CHECK_SLOT));
     // Kept scratch (BOS-592): proofs and check logs that /tmp loses on every restart. Made here so a command
     // that only wants to write into it never has to, and reported as a warning when it can't be made.
@@ -1281,8 +1762,18 @@ export class SessionManager {
       try {
         mkdirSync(dir, { recursive: true });
         env.BOSSMAN_SCRATCH = dir;
+        // The sweep ages a scratch folder by its own mtime, so a run starting on it keeps it.
+        const now = new Date();
+        utimesSync(dir, now, now);
       } catch (err) {
-        this.opts.log?.(`couldn't make the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
+        this.opts.log?.(`couldn't make or refresh the kept scratch for ticket ${cmd.workspace.ticketId}: ${String((err as Error)?.message ?? err)}`);
+      }
+    } else if (!cmd.workspace && cmd.scratchId && typeof this.opts.workspaces?.openNoCheckoutScratch === "function") {
+      // BOS-4472: a run with no checkout (a no-repo ticket, or no ticket) had no BOSSMAN_SCRATCH at all, and the fence refuses /tmp.
+      try {
+        env.BOSSMAN_SCRATCH = this.opts.workspaces.openNoCheckoutScratch(cmd.scratchId);
+      } catch (err) {
+        this.opts.log?.(`couldn't make the kept scratch ${cmd.scratchId}: ${String((err as Error)?.message ?? err)}`);
       }
     }
     // Which ticket this run is for, so a check script that can't write the scratch itself (a fenced run) leaves its log
@@ -1345,7 +1836,7 @@ export class SessionManager {
     if (fence.pnpmStore) {
       // pnpm keeps the store's location in HOME's config; without this it starts a new store in the worktree.
       mkdirSync(fence.pnpmStore, { recursive: true });
-      env.npm_config_store_dir = fence.pnpmStore;
+      Object.assign(env, storeEnv(fence.pnpmStore));
       readWrite.push(fence.pnpmStore);
     }
     // The ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): the agent writes its proofs and logs there, and
@@ -1388,6 +1879,8 @@ export class SessionManager {
       skillsDir,
       real(onPath(bin)) && path.dirname(real(onPath(bin))!),
       real(base.CLAUDE_CODE_EXECUTABLE) && path.dirname(real(base.CLAUDE_CODE_EXECUTABLE)!),
+      // BOS-4449: Codex's native program, which its adapter starts directly on a hardened runner (under /usr in the image).
+      real(env.CODEX_PATH) && path.dirname(real(env.CODEX_PATH)!),
       // The Claude pack (DR-050): the adapter and Claude Code live here, mounted read-only into the
       // container. Granted read-only, so an agent can't change the binary it runs (BOS-972).
       real(base.BOSSMAN_CLAUDE_PACK),
@@ -1401,11 +1894,23 @@ export class SessionManager {
     // BOS-3379: a Google run is granted its own agy folder (with its private copy of the sign-in), never the shared one.
     if (extra) readWrite.push(...extra.readWrite);
     const rules = fenceProfile({ cwd: cmd.cwd, home, tmp, repo, readOnly, readWrite });
-    return { command: fencedCommand(rules, bin, args), tmp };
+    return { command: fencedCommand(rules, bin, args), tmp, rules };
   }
 
   private async start(cmd: StartCommand) {
-    const { emit } = this.opts;
+    const rawEmit = this.opts.emit;
+    const runId = cmd.runId;
+    const reasoning = new ReasoningBuffer((text) => rawEmit({ type: "run.update", runId, update: { kind: "reasoning", text, at: new Date().toISOString() } }));
+    const emit = (event: RunnerEvent) => {
+      if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "reasoning") {
+        reasoning.add(String((event.update as { text?: unknown }).text ?? ""));
+        return;
+      }
+      // A non-reasoning run.update (a tool call, reply, checkpoint or message) or the run's own boundary flushes the
+      // pending reasoning first and starts a new streak, so the Thinking trace keeps its step order (BOS-4755).
+      if (event.type === "run.update" || event.type === "run.ended" || event.type === "run.started" || event.type === "run.workspace" || event.type === "run.permission_request") reasoning.reset();
+      rawEmit(event);
+    };
     let lastCostMicros = 0;
     let costBaselineNeeded = false;
     let lastContextUsed = -Infinity;
@@ -1427,10 +1932,23 @@ export class SessionManager {
 
     // Fail closed (BOS-373, DR-047): a run asked to be fenced never starts unfenced on its own. Unfenced, it runs as the
     // runner's own user and can read the runner's key and the git login of a daemon fetch. Only the owner's choice (fence
-    // Off, so no fence is asked for) runs agents unfenced. Board-tools-only runs (owner chat) have no file or shell tools.
-    if (cmd.fence && !cmd.boardToolsOnly && (this.opts.fence?.level ?? "unavailable") === "unavailable") {
+    // Off, so no fence is asked for) runs agents unfenced. A run limited to Boss Man's own tools (owner chat) may start
+    // unfenced on a runner that can't fence, so the owner can still talk to the CEO there.
+    if (cmd.fence && !cmd.boardToolsOnly && !this.canFence()) {
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: FENCE_UNAVAILABLE_ERROR });
       return;
+    }
+    // BOS-4885: an agent outside the fence could read the owner's ChatGPT login, so it goes first, and no new one is saved
+    // while this run lives. When it can't be removed, the run doesn't start. A run limited to Boss Man's own tools counts too:
+    // Codex, OpenCode and Google agents keep a way to read files, and Claude Code still runs the hooks a project's settings name.
+    if (!this.willFence(cmd)) {
+      this.unfencedRuns.add(runId);
+      try {
+        await this.opts.chatgpt?.removeForUnfenced();
+      } catch {
+        emit({ type: "run.ended", runId, stopReason: null, error: CHATGPT_NOT_REMOVED });
+        return;
+      }
     }
 
     // BOS-2182: no new run while the disk is almost full; it starts by itself once space is back. Runs already going are left alone.
@@ -1482,9 +2000,10 @@ export class SessionManager {
       if (cmd.agentKind === "opencode" && secrets.SYNTHETIC_API_KEY) await refreshSyntheticModels();
       env = this.launchEnv(cmd, secrets);
     } catch (err) {
-      // The keys arrived; what failed is the agent's own settings: the OpenCode settings text says what to fix, and any
+      // BOS-4439: a tool-server list the strip can't read ends the run here, in its own words; it never starts with the login passed on.
+      // Otherwise the keys arrived and what failed is the agent's own settings: the OpenCode settings text says what to fix, and any
       // other fault (a bad CODEX_CONFIG in the runner's environment) gets a plain sentence before its raw message.
-      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: agentSettingsError(err) });
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: err instanceof CommandEnvError ? `This run was not started: ${err.message}.` : agentSettingsError(err) });
       return;
     }
 
@@ -1532,8 +2051,7 @@ export class SessionManager {
         return;
       }
       // A fenced run links it in the agent's own home instead (fenceRun).
-      const fencing = cmd.fence && (this.opts.fence?.level ?? "unavailable") !== "unavailable";
-      if (cmd.agentKind === "claude" && isClone(cmd.cwd) && !fencing) {
+      if (cmd.agentKind === "claude" && isClone(cmd.cwd) && !this.willFence(cmd)) {
         const configDir = env.CLAUDE_CONFIG_DIR ?? path.join(env.HOME ?? "", ".claude");
         try {
           linkSharedMemory(configDir, cmd.cwd, this.opts.workspaces.repoDir(spec.projectId));
@@ -1566,21 +2084,56 @@ export class SessionManager {
     let bin: string;
     // BOS-3379: a Google run's own agy folder (its tool-server config and its copy of the sign-in), removed when it ends.
     let agyDir: string | null = null;
+    // BOS-4549: the folder with the run's own `bash`, which agy starts its commands with (agy-command-fence.ts).
+    let agyCommands = "";
     let agyGrant: { readWrite: string[]; readOnly: string[] } | undefined;
     let launchArgs = adapterArgs(cmd.agentKind);
-    const dropAgy = () => agyDir && rmSync(agyDir, { recursive: true, force: true });
+    const dropAgy = () => {
+      for (const d of [agyDir, agyCommands]) if (d) rmSync(d, { recursive: true, force: true });
+    };
     try {
       mkdirSync(cmd.cwd, { recursive: true });
+      // BOS-4629: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start.
+      if (cmd.agentKind === "opencode") {
+        const refusal = opencodeAddOnRefusal(cmd.cwd);
+        if (refusal) throw new Error(refusal);
+        env.OPENCODE_CONFIG_CONTENT = withProjectInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
+      }
+      if (cmd.agentKind === "codex" || cmd.agentKind === "opencode") {
+        const note = unloadedSettingsNote(cmd.agentKind, cmd.cwd);
+        if (note) emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_settings", text: note } });
+      }
       if (cmd.agentKind === "antigravity") {
         const agy = this.opts.antigravity;
-        if (!agy?.installed()) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
+        if (!agy || (!agy.installed() && !agy.updateDue())) throw new Error("Google's agy tool isn't on this runner yet: sign in to Google on Settings → Funding, then this run starts again.");
         bin = agy.binPath();
+        // BOS-4616: before the sign-in is copied anywhere, this agy must be known to keep other programs out of its local server.
+        const blocked = await agy.blocked(AGY_RUN_STOPPED);
+        if (this.cancelledEarly.delete(cmd.runId)) {
+          dropSkills();
+          emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
+          return;
+        }
+        if (blocked) {
+          agy.reportStop(); // before run.ended, so the server holds the put-back work with the reason instead of starting it again
+          throw new Error(blocked);
+        }
         agyDir = agy.runDir(cmd.runId);
         // agy reads its tool servers from its own config file, not from session/new (it advertises no MCP capability).
         const set = agy.launch(agyDir, antigravityServers(this.opts.mcpUrl, cmd, secrets, (m) => emit({ type: "runner.log", level: "warn", message: m })));
         launchArgs = set.args;
-        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: set.readOnly };
-      } else bin = this.opts.adapterBins?.[cmd.agentKind] ?? defaultBin(cmd.agentKind);
+        agyCommands = agy.commandsDir(cmd.runId);
+        agyGrant = { readWrite: [agyDir, ...set.readWrite], readOnly: [...set.readOnly, agyCommands] };
+      } else {
+        const given = this.opts.adapterBins?.[cmd.agentKind];
+        // BOS-4629: the real Codex adapter starts behind the hook that stops it trusting the project folder.
+        const nodeOptions = cmd.agentKind === "codex" && !given ? ["--import", CODEX_HOOK] : [];
+        // BOS-4449: on a hardened runner the adapter starts through the private execute-only Node, OpenCode from its fixed path,
+        // and Codex's adapter is pointed at Codex's native program (CODEX_PATH), set last so a granted secret can't change it.
+        const set = adapterCommand(cmd.agentKind, given ?? defaultBin(cmd.agentKind), launchArgs, this.programLaunch, nodeOptions);
+        ({ bin, args: launchArgs } = set);
+        if (set.env) Object.assign(env, set.env);
+      }
     } catch (err) {
       dropSkills();
       dropAgy();
@@ -1592,31 +2145,49 @@ export class SessionManager {
     let launch = { bin, args: launchArgs };
     let fenced: boolean | undefined;
     let runTmp: string | null = null;
-    if (cmd.fence) {
-      fenced = false;
-      if ((this.opts.fence?.level ?? "unavailable") === "unavailable") {
-        emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
-      } else {
-        try {
+    const dropTmp = () => {
+      dropAgy();
+      if (!runTmp) return;
+      rmSync(runTmp, { recursive: true, force: true });
+      this.liveTmpNames.delete(path.basename(runTmp));
+    };
+    try {
+      let outer: FenceRules | null = null;
+      if (cmd.fence) {
+        fenced = false;
+        if (!this.willFence(cmd)) {
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
+        } else {
           const set = this.fenceRun(cmd, env, bin, launch.args, skillsDir, agyGrant);
           launch = set.command;
           runTmp = set.tmp;
+          outer = set.rules;
           fenced = true;
-        } catch (err) {
-          dropSkills();
-          dropAgy();
-          emit({
-            type: "run.ended",
-            runId: cmd.runId,
-            stopReason: null,
-            error: withDetails(
-              "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
-              String((err as Error)?.message ?? err).slice(0, 500),
-            ),
-          });
-          return;
         }
       }
+      // BOS-4549: fence on or off, agy may start only the run's own `bash` and `sh`; with a fence, commands get one of their own
+      // inside it, without the run's agy folder (agy-command-fence.ts).
+      if (agyDir) {
+        writeAgyCommandFence({ dir: agyCommands, outer, agyDir, binDir: path.dirname(bin), stripNames: toolLoginNames(cmd.mcpServers) });
+        launch = gatedAgyCommand({ bin, dir: agyCommands }, launch);
+      }
+    } catch (err) {
+      dropSkills();
+      dropTmp();
+      emit({
+        type: "run.ended",
+        runId: cmd.runId,
+        stopReason: null,
+        // BOS-4549: a Google run whose commands can't be kept from its logins never starts.
+        error:
+          err instanceof CommandEnvError
+            ? `This run was not started: ${err.message}.`
+            : withDetails(
+                "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
+                String((err as Error)?.message ?? err).slice(0, 500),
+              ),
+      });
+      return;
     }
     // BOS-4044: an unfenced OpenCode run (owner chat on a runner that can't fence) reads the runner's own config folder; closed the same way.
     if (cmd.agentKind === "opencode" && !fenced) {
@@ -1636,12 +2207,6 @@ export class SessionManager {
     // A proof or log an older run of this ticket left in /tmp moves into its kept scratch, which the restart
     // and the tmp sweep leave alone: /tmp is gone at the next restart, and so is the session's own temp folder.
     if (cmd.workspace) this.rescueTmp(cmd.workspace.ticketId, [tmpdir(), ...(runTmp ? [runTmp] : [])]);
-    const dropTmp = () => {
-      dropAgy();
-      if (!runTmp) return;
-      rmSync(runTmp, { recursive: true, force: true });
-      this.liveTmpNames.delete(path.basename(runTmp));
-    };
     // Where this run's MCP config file lives (Claude only): its own 0700 folder, removed when the run ends.
     let mcpDir: string | null = null;
     const dropMcp = () => mcpDir && rmSync(mcpDir, { recursive: true, force: true });
@@ -1667,33 +2232,40 @@ export class SessionManager {
     // Its own process group: the adapter runs Claude Code as a child, and if the adapter dies
     // Claude Code carries on headless with every permission denied (spike S4). Ending the run
     // kills the whole group.
+    // BOS-4036 & BOS-4089: snapshot the container's OOM-kill counter before launch so a SIGKILL after it rose says killed for memory.
+    const oomStart = this.opts.memory?.oomKillCount() ?? null;
     // BOS-4084: but a shell command leaves that group (OpenCode and Claude Code start each one in a session of its own), so the
     // run also carries a mark every program it starts inherits; the stop and the memory and CPU figures find the run by both.
     const mark = newRunMark();
     env[RUN_MARK_ENV] = mark;
-    const noCore = withoutCoreDumps(launch);
-    const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
     // BOS-4032: if the runner's own memory limit is reached anyway, the kernel should pick an agent, never the runner process that
     // keeps every other run going; its children inherit the score. Best effort only: the kernel allows it, but Docker's default
     // AppArmor profile (Debian, Ubuntu, Proxmox, TrueNAS hosts) refuses the write (infra review, 10 Dec 2026: EACCES on a live
     // runner). The guard that counts on every host is the per-agent memory ceiling (run-mem-guard.ts), set below the runner's limit.
-    if (child.pid) {
-      try {
-        writeFileSync(`/proc/${child.pid}/oom_score_adj`, "1000");
-      } catch (err) {
-        // ENOENT: no /proc (macOS) or the process has already gone. Anything else is the host refusing it: said once per runner.
-        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT" && (err as NodeJS.ErrnoException)?.code !== "ESRCH" && !this.oomScoreRefused) {
-          this.oomScoreRefused = true;
-          this.opts.log?.(`agent runs can't be given the first place for the kernel's out-of-memory stop on this host (${(err as NodeJS.ErrnoException)?.code ?? String(err)}); the per-agent memory ceiling still applies`);
-        }
-      }
-    }
+    // BOS-4449: the start wrapper writes it before the fence and the program start (no-core.ts), not the runner after the spawn.
+    const noCore = withoutCoreDumps(launch, { oomScoreAdj: 1000 });
+    const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
     let stderr = "";
+    let gateText = "";
+    const readOomRefusal = oomRefusalReader();
     child.stderr?.on("data", (d) => {
-      stderr = (stderr + String(d)).slice(-4000);
+      const { rest, refused } = readOomRefusal(String(d));
+      // The host refused it: said once per runner.
+      if (refused && !this.oomScoreRefused) {
+        this.oomScoreRefused = true;
+        this.opts.log?.("agent runs can't be given the first place for the kernel's out-of-memory stop: this host refuses the write to /proc/self/oom_score_adj; the per-agent memory ceiling still applies");
+      }
+      stderr = hideAgyToken(stderr + rest, env).slice(-4000);
+      if (!agyDir) return;
+      // BOS-4549: what the start gate kept agy from starting, so an owner whose project has hooks or tool servers of its own can see why they don't run.
+      gateText += rest;
+      for (const name of gateSkips(gateText)) {
+        emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: Google's agy tried to start ${name === "sh" ? "a hook" : `"${name}"`} by itself, which a hook or tool server in the project's files can ask for. Boss Man skipped it: it would run without a permission request, where this run's logins can be read.` });
+      }
+      gateText = gateText.slice(gateText.lastIndexOf("\n") + 1).slice(-200);
     });
 
-    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
+    const state: RunState = { child, mark, agentId: cmd.agentId, agentKind: cmd.agentKind, fenced: fenced === true, sessionId: null, resumeSessionId: cmd.resumeSessionId ?? null, cancel: () => {}, pendingPermissions: new Map(), planWaits: new Set(), lapsedPlans: new Set(), planHeld: [], queued: [], openCalls: new Set(), emit };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();
@@ -1711,14 +2283,34 @@ export class SessionManager {
       // and text (e.g. the plan when the agent asks to leave plan mode) from what was seen then.
       const seen = toolCalls.get(id);
       const rawInput = isEmpty(req.toolCall.rawInput) ? (seen?.rawInput ?? req.toolCall.rawInput ?? null) : req.toolCall.rawInput;
-      const detail = (textOf(req.toolCall.content) || seen?.text || planOf(rawInput) || "").slice(0, 20_000);
+      const detail = cutPermissionDetail(textOf(req.toolCall.content) || seen?.text || planOf(rawInput) || "");
       const offeredMeta = (req._meta as Record<string, unknown> | null | undefined)?.[OFFERED_KINDS_META];
       const offeredKinds = Array.isArray(offeredMeta) ? offeredMeta.map(String) : req.options.map((o) => o.kind as string);
+      // BOS-4549: on a Google run, run_workflow and a tool naming the run's agy folder (its sign-in copy, its tool-server logins)
+      // are refused here, before the request is sent: no company rule, approval or card ever sees it (agy-permission-guard.ts).
+      if (agyDir) {
+        const guard = agyPermissionGuard({ name: req.toolCall.name, title: req.toolCall.title, kind: req.toolCall.kind, rawInput, locations: req.toolCall.locations }, { agyDir, cwd: cmd.cwd, home: env.HOME });
+        if (guard.refuse) {
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${(req.toolCall.title ?? req.toolCall.kind ?? "a tool").slice(0, 120)} was refused: ${guard.reason}.` });
+          const reject = pick("reject_once") ?? pick("reject_always");
+          return reject ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } };
+        }
+      }
       // Register for the verdict before announcing the request, so a fast verdict can't be lost.
       const verdict = new Promise<RequestPermissionResponse>((resolve) => {
-        const settle = (v: "allow" | "deny") => {
+        const settle = (v: Verdict) => {
           clearTimeout(timer);
           state.pendingPermissions.delete(requestId);
+          if (state.planWaits.delete(requestId)) {
+            const held = state.planHeld.splice(0);
+            if (v !== "lapsed") for (const text of held) this.steerInto(cmd.runId, state, text);
+            else {
+              state.planCut = true;
+              state.lapsedPlans.add(requestId);
+              state.queued.push(...held);
+            }
+          }
+          if (v === "lapsed") return resolve({ outcome: { outcome: "cancelled" } });
           const option = v === "allow" ? pick("allow_once") ?? pick("allow_always") : pick("reject_once") ?? pick("reject_always");
           // A cancel is the safe answer when no known kind fits (never guess which unknown option means allow),
           // but say so: a harness update that renamed its kinds would otherwise turn every approval into a refusal with no clue (BOS-895).
@@ -1728,8 +2320,16 @@ export class SessionManager {
           }
           resolve(option ? { outcome: { outcome: "selected", optionId: option.optionId } } : { outcome: { outcome: "cancelled" } });
         };
-        const timer = setTimeout(() => settle("deny"), this.opts.permissionTimeoutMs ?? 10 * 60_000);
+        const timer = setTimeout(() => {
+          if (!state.planWaits.has(requestId)) return settle("deny");
+          // BOS-4818: an unanswered plan answered "deny" is sent again by the agent, a new card each time. End the turn
+          // instead, cancel first so the agent never reads the answer as a refusal.
+          emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: PLAN_WAIT_ENDED } });
+          state.cancel();
+          settle("lapsed");
+        }, this.opts.permissionTimeoutMs ?? 10 * 60_000);
         state.pendingPermissions.set(requestId, settle);
+        if (cmd.planWakes && req.toolCall.kind === "switch_mode") state.planWaits.add(requestId);
       });
       emit({
         type: "run.permission_request",
@@ -1803,10 +2403,11 @@ export class SessionManager {
         case "agent_thought_chunk": {
           // The model's own reasoning (ACP's thought chunk; Claude Code, and some OpenCode and Codex
           // models, send it; where they don't, the tool calls still record). Sent as a separate
-          // reasoning update; the server joins consecutive chunks into one step.
+          // reasoning update; the server joins consecutive chunks into one step. BOS-4755 coalesces chunks
+          // and caps one streak at the Thinking trace's clip size, so a token stream is not thousands of rows.
           const content = u.content as { type?: string; text?: string } | undefined;
-          // Redacted before it is sent: this text is stored in runner_events whole (security review BOS-1368).
-          if (content?.type === "text" && content.text) emit({ type: "run.update", runId: cmd.runId, update: { kind: "reasoning", text: redact(content.text.slice(0, 4000)), at: new Date().toISOString() } });
+          // Redacted in ReasoningBuffer before it leaves the runner.
+          if (content?.type === "text" && content.text) emit({ type: "run.update", runId: cmd.runId, update: { kind: "reasoning", text: content.text, at: new Date().toISOString() } });
           return;
         }
         case "agent_message_chunk": {
@@ -1886,6 +2487,14 @@ export class SessionManager {
     // covers those turns, so they count only if the run ends without one.
     let storeTokens: OpencodeTokens | null = null;
     let unreadUsage: RunUsage | undefined;
+    // BOS-4618: per-run mark for the server's Funding note. True only while every token figure came from the store's
+    // growth; false once a turn used the reply's last-call figure (no starting reading), the store stayed unread, or
+    // the run was cut off with a turn still open. `promptSent` keeps a run that never sent a turn (session/new refused)
+    // from being marked as reading low, and `turnOpen` covers a turn the run ended before its store reading was taken.
+    let storeComplete = cmd.agentKind === "opencode";
+    let unreadTurns = false;
+    let promptSent = false;
+    let turnOpen = false;
     const readStore = async () => {
       if (cmd.agentKind !== "opencode" || !state.sessionId) return null;
       const dataHome = opencodeDataHomeOf(env);
@@ -1903,29 +2512,69 @@ export class SessionManager {
         if (reply) usage = addUsage(usage, reply);
         return;
       }
+      // No prompt was ever sent (e.g. session/new was refused): there is no turn to read and nothing to fall back for.
+      if (!promptSent) {
+        turnOpen = false;
+        return;
+      }
       const now = await readStore();
       if (!now) {
+        unreadTurns = true;
+        turnOpen = false;
         if (reply) unreadUsage = addUsage(unreadUsage, reply);
         return;
       }
       unreadUsage = undefined;
-      if (storeTokens) usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
-      else if (reply) usage = addUsage(usage, reply);
+      if (storeTokens) {
+        usage = addUsage(usage, opencodeRunUsage(opencodeTokenDelta(now, storeTokens)));
+      } else {
+        // No starting reading: this total is only a baseline, so the turn falls back to the reply's last-call figure.
+        storeComplete = false;
+        if (reply) usage = addUsage(usage, reply);
+      }
+      unreadTurns = false;
+      turnOpen = false;
       storeTokens = now;
       if (state.sessionId) this.rememberSessionTokens(state.sessionId, now);
     };
+    const memRoot: RunRoot | undefined = child.pid ? { pid: child.pid, mark, harnessDepth: harnessDepthOf(cmd.agentKind, this.programLaunch !== null) } : undefined;
+    // BOS-4036 & BOS-4089: the run's reason when the kernel killed its agent for memory (with the peak sizes), else null. Called
+    // while the run is still listed as live, so the runner.oom_kill event checkOomKill may send names it too. Two ways to tell:
+    // the started program itself got the SIGKILL after the count rose; or, for Claude Code and Codex, which run under an ACP
+    // adapter that outlives them, the harness went as the count rose (the run then ends on the adapter's error or exit code).
+    const memoryKill = (code: number | null, signal: string | null, tail: string): string | null => {
+      const memory = this.opts.memory;
+      if (!memory) return null;
+      const oomNow = memory.checkOomKill();
+      const started = (signal === "SIGKILL" || code === 137) && oomStart !== null && oomNow !== null && oomNow > oomStart;
+      if (!started && !(memRoot && memory.harnessKilled(cmd.runId, memRoot))) return null;
+      const oomKill = memory.peekPeak(cmd.runId) ?? true;
+      return started ? agentProcessExitedError(code, tail, { signal, oomKill }) : agentProcessExitedError(null, tail, { signal: "SIGKILL", oomKill });
+    };
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036: sample one last time before killGroup so short runs still record their peak memory (including marked children, BOS-4084).
+      const memory = this.opts.memory?.takePeak(cmd.runId, memRoot) ?? null;
       this.runs.delete(cmd.runId);
       this.setupDone(cmd.runId);
       this.saveState();
       if (state.nextStepPoll) clearInterval(state.nextStepPoll);
       state.nextStepPoll = undefined;
+      state.planHeld.length = 0;
       for (const settle of state.pendingPermissions.values()) settle("deny");
       const reply = message.update();
       if (reply) emit({ type: "run.update", runId: cmd.runId, update: reply });
       const counted = unreadUsage ? addUsage(usage, unreadUsage) : usage;
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(counted ? { usage: counted } : {}) });
+      const storeCounted = cmd.agentKind === "opencode" ? storeComplete && !unreadTurns && !turnOpen : undefined;
+      emit({
+        type: "run.ended",
+        runId: cmd.runId,
+        stopReason,
+        error,
+        ...(counted ? { usage: counted } : {}),
+        ...(storeCounted !== undefined ? { storeCounted } : {}),
+        ...(memory ? { memory } : {}),
+      });
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();
@@ -1936,8 +2585,6 @@ export class SessionManager {
     // BOS-4404: a stop before the session opens ends the run as cancelled and kills the agent's group. Until then the
     // session cancel has nothing to cancel, and the stuck start used to stay on the runner after the server gave up on it.
     state.abort = () => finish("cancelled", null);
-    // BOS-4089: the container's OOM kills so far, so a run whose agent dies by SIGKILL after it rose ends with a plain reason.
-    const oomAtStart = this.opts.oomKills?.() ?? null;
     // A tool that can't be started (missing, not executable) emits "error" and, with no listener, throws and takes the
     // whole runner down. End just this run with the reason; finish() ignores a run already ended, so a following "close"
     // does not end it twice.
@@ -1947,21 +2594,17 @@ export class SessionManager {
     });
     // "close", not "exit": by then stderr is fully read, and it holds the reason the agent died.
     child.on("close", (code, signal) => {
-      // BOS-4089: killed by the container's own OOM killer (the memory guard's backstop): say so, not "exited (code null)".
-      if (code === null && signal === "SIGKILL" && oomAtStart !== null && this.runs.has(cmd.runId)) {
-        const now = this.opts.oomKills?.() ?? null;
-        if (now !== null && now > oomAtStart) {
-          finish(null, OOM_KILLED_MESSAGE);
-          return;
-        }
-      }
       // The no-core-dump shell wrapper (BOS-1059) turns a tool that can't be started into exit 127 / 126, not an "error".
       const noStart = (code === 127 && /exec: .*not found/.test(stderr)) || (code === 126 && /exec: .*(Permission denied|not executable)/i.test(stderr));
       if (noStart && this.runs.has(cmd.runId)) {
         finish(null, couldNotStartAgent(cmd.agentKind, code === 127 ? "not found" : "not allowed to run"));
         return;
       }
-      if (this.runs.has(cmd.runId)) finish(null, agentProcessExitedError(code, stderrTail(stderr)));
+      if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036 & BOS-4089: check the container's cgroup oom_kill counter while this run is still listed as live so any
+      // runner.oom_kill event includes it, and keep the exit signal (and memory-kill reason with peak size) on the run's end.
+      const tail = stderrTail(stderr);
+      finish(null, memoryKill(code, signal, tail) ?? agentProcessExitedError(code, tail, { signal }));
     });
 
     try {
@@ -1975,6 +2618,9 @@ export class SessionManager {
       if (authIds.includes("api-key") && (env.CODEX_API_KEY || env.OPENAI_API_KEY)) {
         await this.setupStep(cmd.runId, "agent start", () => agent.request(methods.agent.authenticate, { methodId: "api-key" } as never));
       }
+      // BOS-4449: the adapter answered, so it is running (the wrapper and the fence helper have exec'd into it). Checked now,
+      // before the session opens and any tool server or start-up hook of the program runs; the program itself is checked below.
+      if (!(await this.checkPrograms(cmd, child, env, false, finish))) return;
       this.setupReport(cmd.runId, "tools check");
 
       const mcpServers: McpServer[] = [{ type: "http", name: "bossman", url: this.opts.mcpUrl, headers: [{ name: "Authorization", value: `Bearer ${cmd.mcpToken}` }] }];
@@ -1984,7 +2630,7 @@ export class SessionManager {
         let pre = await mcpPreflight(this.opts.mcpUrl, cmd.mcpToken, { budgetMs, ...tuning });
         if (pre.ok || !this.runs.has(cmd.runId)) return pre;
         emit({ type: "runner.log", level: "warn", message: `mcp-preflight: Boss Man tools unreachable for run ${cmd.runId} after ${pre.attempts} tries over ${Math.round(pre.waitedMs / 1000)}s (${pre.lastError}); retrying once.` });
-        emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: "Boss Man tools didn't load, retrying." } });
+        emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: TOOLS_RETRY_NOTICE } });
         pre = await mcpPreflight(this.opts.mcpUrl, cmd.mcpToken, { budgetMs, ...tuning });
         if (!pre.ok) emit({ type: "runner.log", level: "error", message: `mcp-preflight: Boss Man tools still unreachable for run ${cmd.runId} (${pre.lastError}).` });
         return pre;
@@ -1993,7 +2639,7 @@ export class SessionManager {
         // An older server that doesn't send mcpRequired: wait, then start the turn anyway, saying so.
         const pre = await waitForBossMan(this.opts.mcpPreflightMs, this.opts.mcpPreflightTuning);
         if (!this.runs.has(cmd.runId)) return;
-        if (!pre.ok) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: "Boss Man tools could not be reached after a retry; this turn may run without them." } });
+        if (!pre.ok) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: TOOLS_UNREACHABLE_NOTICE } });
       }
       // agy advertises no MCP capability: its tool servers are in its own config file, written before it started (BOS-3379).
       const supported = cmd.agentKind === "antigravity" ? { http: true } : (init.agentCapabilities as { mcpCapabilities?: Record<string, boolean | undefined> } | undefined)?.mcpCapabilities;
@@ -2073,13 +2719,14 @@ export class SessionManager {
       const extraDirs = skillsDir ? { additionalDirectories: [skillsDir] } : {};
       // Recovery (R42): reopen the interrupted session if the agent can, else start fresh.
       // A crash before Claude Code flushes its transcript leaves nothing to load (spike S4).
-      const openSession = async (): Promise<{ sessionId: string; configOptions?: unknown[] | null; resumed: boolean }> => {
+      const openSession = async (): Promise<{ sessionId: string; configOptions?: unknown[] | null; resumed: boolean; mode?: string }> => {
         if (cmd.resumeSessionId && (init.agentCapabilities as { loadSession?: boolean } | undefined)?.loadSession) {
           try {
             replaying = true;
             const loaded = await agent.request(methods.agent.session.load, { sessionId: cmd.resumeSessionId, cwd: cmd.cwd, mcpServers: sentServers, ...extraDirs, ...sessionMeta }).finally(() => (replaying = false));
             emit({ type: "run.update", runId: cmd.runId, update: { kind: "resumed", mode: "load" } });
-            return { sessionId: cmd.resumeSessionId, configOptions: (loaded as { configOptions?: unknown[] | null } | null)?.configOptions ?? null, resumed: true };
+            const held = loaded as { configOptions?: unknown[] | null; modes?: { currentModeId?: string } | null } | null;
+            return { sessionId: cmd.resumeSessionId, configOptions: held?.configOptions ?? null, resumed: true, mode: held?.modes?.currentModeId };
           } catch (err) {
             this.opts.log?.(`couldn't reopen session ${cmd.resumeSessionId}: ${String((err as Error)?.message ?? err)}; starting fresh`);
           }
@@ -2089,9 +2736,24 @@ export class SessionManager {
         return { ...(fresh as { sessionId: string; configOptions?: unknown[] | null }), resumed: false };
       };
       const session = await this.setupStep(cmd.runId, "session open", openSession);
+      // BOS-4616: agy's local server is up now and nothing has been asked of it yet. It must refuse a caller without the token.
+      if (cmd.agentKind === "antigravity") {
+        const open = await this.setupStep(cmd.runId, "session open", () => this.opts.antigravity!.checkRun(child.pid!, agyDir!, () => this.runs.has(cmd.runId)));
+        if (!this.runs.has(cmd.runId)) return;
+        if (open) {
+          killGroup(child, 0, mark); // at once: finish() gives a well-behaved agent 5 s, and this one is answering strangers
+          finish(null, open);
+          return;
+        }
+      }
       // Claude Code has read the file by now. Production runs are unfenced and share one user, so don't leave the token readable for the whole run (BOS-553 review).
       if (cmd.agentKind === "claude") dropMcp();
       state.sessionId = session.sessionId;
+      // BOS-4449: the program has started (Claude Code and Codex start theirs by session/new): checked before it gets any work.
+      // The session id is set first (the OpenCode prune leaves a live run's session alone), so a Stop now goes to cancel,
+      // not abort: until the prompt there is no turn to cancel, so a Stop ends the run (Rod, round 2: it was lost).
+      state.cancel = () => finish("cancelled", null);
+      if (!(await this.checkPrograms(cmd, child, env, true, finish))) return;
       if (session.resumed) {
         const earlier = this.sessionCosts.get(session.sessionId);
         if (earlier === undefined) costBaselineNeeded = true;
@@ -2105,6 +2767,7 @@ export class SessionManager {
         if (!session.resumed) storeTokens = NO_OPENCODE_TOKENS;
         else storeTokens = this.sessionTokens.get(session.sessionId) ?? (await readStore());
       }
+      if (!this.runs.has(cmd.runId)) return; // stopped (or ended) during the check or the read above: no prompt
       state.cancel = () => void agent.notify(methods.agent.session.cancel, { sessionId: session.sessionId });
       // Steering (BOS-1016): claude-agent-acp and codex-acp advertise it; OpenCode doesn't, so its messages wait for the turn to end.
       // promptRequired makes the adapter hand an idle session's message back to us instead of starting a detached turn,
@@ -2144,11 +2807,12 @@ export class SessionManager {
         const set = t && (await setOption(t.configId, t.value).then(() => true, () => false));
         if (!set) emit({ type: "runner.log", level: "warn", message: `${cmd.agentKind} doesn't offer the "${cmd.thinking}" thinking level for this model, so run ${cmd.runId} uses its default.` });
       }
+      const setMode = (modeId: string) => this.setupStep(cmd.runId, "options", () => agent.request(methods.agent.session.setMode, { sessionId: session.sessionId, modeId }));
       // Plan-first tickets (R40) start in plan mode; a reopened session keeps the mode it had.
       // shortcut: OpenCode's plan mode has no approval step Boss Man understands, so plan-first tickets run in build mode for it; add one if wanted.
-      if (cmd.mode === "plan" && !session.resumed && cmd.agentKind === "claude") {
-        await this.setupStep(cmd.runId, "options", () => agent.request(methods.agent.session.setMode, { sessionId: session.sessionId, modeId: "plan" }));
-      }
+      if (cmd.mode === "plan" && !session.resumed && cmd.agentKind === "claude") await setMode("plan");
+      // BOS-4818: a run woken by its plan's approval reopens a session that ended in plan mode.
+      if (cmd.leavePlanMode && session.mode === "plan" && cmd.agentKind === "claude") await setMode("default");
       if (!model) {
         const opt = (session.configOptions ?? []).find((o) => (o as { category?: string }).category === "model") as { currentValue?: string } | undefined;
         model = opt?.currentValue ?? null;
@@ -2180,31 +2844,43 @@ export class SessionManager {
       // BOS-3731: when a turn ends, no call of it is open and a cancel still waiting for it has nothing left to cancel
       // (it would otherwise land on the next turn, the one that carries the queued message).
       const turnEnded = () => {
+        // A turn can end around a plan wait (an interrupt): its card stays open, and its timer must not cancel a later turn.
+        for (const id of [...state.planWaits]) state.pendingPermissions.get(id)?.("lapsed");
         state.openCalls.clear();
         if (state.nextStepPoll) clearInterval(state.nextStepPoll);
         state.nextStepPoll = undefined;
       };
+      promptSent = true;
+      turnOpen = true;
       let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: first }] });
       turnEnded();
       await countTokens(result);
       await checkpoint("after a turn");
       // Messages that arrived during the turn continue the same session (R37).
       while (state.queued.length && this.runs.has(cmd.runId)) {
-        const text = state.queued.splice(0).join("\n\n");
+        const held = state.queued.splice(0);
+        const text = [...(state.planCut && state.lapsedPlans.size ? [PLAN_STILL_WAITING] : []), ...held].join("\n\n");
+        state.planCut = false;
+        if (state.leavePlan && cmd.agentKind === "claude") await setMode("default");
+        state.leavePlan = false;
         // The step shown on the ticket's feed is short (the full text is in the conversation anyway),
         // but a long owner message should still be recognisable rather than cut after a couple of lines.
-        emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length } });
+        // One report per message (BOS-3656): a joined one is cut, and the chat would answer a message past the cut again.
+        for (const m of held) emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: m.slice(0, 4000), fullLength: m.length } });
         message.split();
+        promptSent = true;
+        turnOpen = true;
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
         turnEnded();
         await countTokens(result);
         await checkpoint("after a turn");
       }
-      finish(result.stopReason, null);
+      // A run that stopped waiting for its plan finished what it could: nobody stopped it.
+      finish(state.planCut && !state.stopped ? "end_turn" : result.stopReason, null);
     } catch (err) {
       // A dying agent shows first as "ACP connection closed"; wait briefly so its exit message (with stderr) is reported instead.
       if (child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 2000));
-      let message = String((err as Error)?.message ?? err);
+      let message = hideAgyToken(String((err as Error)?.message ?? err), env);
       if (cmd.agentKind === "antigravity") {
         // BOS-3379: any failure of a Google run gets a fresh reading at once (a used-up window or a lapsed sign-in
         // shows there; what agy says when a window runs out was never seen). agy's -32000 "Authentication required"
@@ -2216,7 +2892,10 @@ export class SessionManager {
       // BOS-4505: a turn that failed (the provider refused a call, the agent died) still ran the calls before it, and
       // OpenCode's store holds them; the reply that would have carried a figure never came.
       if (cmd.agentKind === "opencode" && this.runs.has(cmd.runId)) await countTokens(undefined);
-      if (this.runs.has(cmd.runId)) finish(null, sessionError(cmd.agentKind, message));
+      if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036: also here, not only on "close": a killed harness's adapter answers with an error of its own and stays, and a
+      // command that still holds a dead agent's stderr keeps "close" from coming.
+      finish(null, memoryKill(child.exitCode, child.signalCode, message) ?? sessionError(cmd.agentKind, message));
     }
   }
 }

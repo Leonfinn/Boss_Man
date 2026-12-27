@@ -39,6 +39,7 @@ describe("MERGE_LINE_COLUMNS", () => {
       "at",
       "event",
       "hold",
+      "why",
       "heldMs",
       "check",
       "passed",
@@ -58,6 +59,14 @@ describe("MERGE_LINE_COLUMNS", () => {
     const row = exportRow({ ticketId: "t-1", at, detail: { event: "merged" } });
     expect(Object.keys(row)).toEqual([...MERGE_LINE_COLUMNS]);
   });
+
+  // BOS-4217: a seat hold's reason leaves the server, so the after-merge reading can tell a cap wait from an update or a restart.
+  it("exports a seat hold's reason, and its detail for 'other'", () => {
+    expect(exportRow({ ticketId: "t-1", at, detail: { event: "hold_started", hold: "train", why: "slots_full" } }).why).toBe("slots_full");
+    expect(exportRow({ ticketId: "t-1", at, detail: { event: "hold_started", hold: "train", why: "other", whyText: "the fix is landing first" } }).why).toBe("other: the fix is landing first");
+    // Another event's detail is not leaked into the column.
+    expect(exportRow({ ticketId: "t-1", at, detail: { event: "merged", why: "main_moved" } }).why).toBeNull();
+  });
 });
 
 describe("CHECK_JOB_COLUMNS", () => {
@@ -76,6 +85,7 @@ describe("CHECK_JOB_COLUMNS", () => {
       "busy_at_start",
       "ran",
       "steps",
+      "squeeze",
       "repeats",
       "reason",
     ]);

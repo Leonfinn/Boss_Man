@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { STARTER_LESSONS, STARTER_RULES_ALL } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, fundingSources, projects, tickets, wikiPages } from "../src/db/schema.js";
+import { activity, agents, companies, fundingSources, projects, settings, tickets, wikiPages } from "../src/db/schema.js";
 import { briefSlug } from "../src/services/project-brief.js";
 import { lessonsFrom } from "../src/services/wiki.js";
 
@@ -103,6 +103,8 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
   it("adds the 4 starter lessons to a brief that lacks them on Apply, and removes them on Undo", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Brief Co");
+    // BOS-3864: the rest of the list (lessons included) appears once a purpose is chosen.
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
     const [project] = await c.db.insert(projects).values({ companyId: co.id, name: "App", defaultBranch: "main" }).returning();
     await c.db.insert(wikiPages).values({ companyId: co.id, slug: briefSlug(project!.id), folder: "Projects/App", title: "App — project brief", body: "Describes commit abc1234 on main.\n\n## Lessons\n\n- Check the migration number first.\n" });
     const key = `lessons:${project!.id}`;
@@ -116,27 +118,23 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     expect(lessonsFrom(await body())).toEqual(["Check the migration number first."]);
   });
 
-  it("starts a starter job only on Apply, and Undo cancels it and frees it to start again", async () => {
+  it("lists only jobs a purpose's roles can run but that were not started for it, and the CEO's jobs start when the purpose is picked", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Jobs Co");
-    const noProject = (await c.list(co.id)).find((i) => i.key === "job:spend-check")!;
-    expect(noProject.canApply).toBe(false);
+    // BOS-3864: the rest of the list appears only once a purpose is chosen. BOS-3264 then starts the jobs the roles on
+    // the team can do (the CEO's two), so they are not offered as Apply rows; the Product Manager's jobs are listed as
+    // blocked until one is hired, and hiring one starts them (BOS-3264), so a job is never started by the list itself.
     await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    expect((await c.list(co.id)).some((i) => i.kind === "job")).toBe(false);
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
     const pm = (await c.list(co.id)).find((i) => i.key === "job:feature-review")!;
     expect(pm.canApply).toBe(false);
     expect(pm.blockedBy).toContain("Product Manager");
-    const row = (await c.list(co.id)).find((i) => i.key === "job:spend-check")!;
-    expect(row.canApply).toBe(true);
-    expect((await c.db.select().from(tickets).where(eq(tickets.companyId, co.id))).some((t) => t.title === "Monthly spend check")).toBe(false);
-    expect((await c.apply(co.id, row.key)).statusCode).toBe(200);
+    // The CEO's jobs were started by the purpose (BOS-3264), with their schedules, and are not offered for another Apply.
+    expect((await c.list(co.id)).some((i) => i.key === "job:spend-check")).toBe(false);
     const made = (await c.db.select().from(tickets).where(eq(tickets.companyId, co.id))).filter((t) => t.title === "Monthly spend check");
     expect(made.length).toBe(1);
     expect(made[0]!.recurSchedule).not.toBeNull();
-    expect((await c.undo(co.id, row.key)).statusCode).toBe(200);
-    const after = (await c.db.select().from(tickets).where(eq(tickets.id, made[0]!.id)))[0]!;
-    expect(after.recurSchedule).toBeNull();
-    expect(after.systemState).toBe("done");
-    expect((await c.list(co.id)).find((i) => i.key === row.key)!.status).toBe("todo");
   });
 
   it("BOS-3877: a company that picks its purpose through the API gets the CEO's jobs by itself, so the list doesn't offer them, and the PM job waits for a PM", async () => {
@@ -182,9 +180,11 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     expect(await read()).toBe(false);
   });
 
-  it("lists a company rule that repeats built-in guidance, removes only that line on Apply, and puts it back on Undo", async () => {
+  it("lists a company rule that repeats built-in guidance, names the line it removes, removes only that line on Apply, and puts it back on Undo", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Rules Co");
+    // BOS-3864: rule rows list only once a purpose is chosen, along with the rest of the recommended setup.
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
     const dup = STARTER_RULES_ALL[0]!.slice(2);
     const own = "Always greet the owner by first name in chat.";
     const text = `${own}\n${dup}\nNever deploy on a Friday.`;
@@ -193,11 +193,95 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     const rows = items.filter((i) => i.kind === "rule");
     expect(rows.length).toBe(1);
     expect(rows[0]!.lines[0]).toBe(dup);
+    // BOS-3864: the heading names the rule line, so several such rows don't read as one repeated heading.
+    expect(rows[0]!.title).toContain(dup.slice(0, 40));
     const read = async () => (await c.db.select({ t: companies.standingRules }).from(companies).where(eq(companies.id, co.id)))[0]!.t;
     expect((await c.apply(co.id, rows[0]!.key)).statusCode).toBe(200);
     expect(await read()).toBe(`${own}\nNever deploy on a Friday.`);
     expect((await c.undo(co.id, rows[0]!.key)).statusCode).toBe(200);
     expect(await read()).toBe(text);
+  });
+
+  it("lists no apply rows at all until a purpose is chosen (BOS-3864)", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("No Purpose Co");
+    const dup = STARTER_RULES_ALL[0]!.slice(2);
+    await c.req("PUT", `/api/companies/${co.id}/standing-rules`, { text: dup });
+    const items = await c.list(co.id);
+    expect(items.map((i) => i.kind)).toEqual(["purpose"]);
+    // Once a purpose is picked the rest fills in, including the rule row.
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    expect((await c.list(co.id)).some((i) => i.kind === "rule")).toBe(true);
+  });
+
+  it("a company made with a purpose from the create form stores and records it, with the real merge-train switch (BOS-3864)", async () => {
+    const c = (ctx = await setup());
+    await c.db.insert(settings).values({ key: "merge_train", value: true });
+    const r = (await c.req("POST", "/api/companies", { name: "Born With Purpose", purpose: "documents" })).json() as { company: { id: string; purpose: string; purposeToggles: Record<string, unknown> } };
+    expect(r.company.purpose).toBe("documents");
+    expect(r.company.purposeToggles?.documentsCloseWithoutRepo).toBe(true);
+    // BOS-3941: the server-wide merge train switch stays what it really is, not the preset's "off".
+    expect(r.company.purposeToggles?.mergeTrain).toBe(true);
+    // BOS-3864: giving a purpose on create leaves the same activity record as picking it later.
+    const records = await c.db.select({ summary: activity.summary }).from(activity).where(and(eq(activity.companyId, r.company.id), eq(activity.kind, "settings")));
+    expect(records.some((x) => x.summary.includes("Owner picked the purpose Documents and wiki"))).toBe(true);
+    // Its recommended setup is the purpose-gated list from the start, not the lone prompt.
+    expect((await c.list(r.company.id)).some((i) => i.kind === "team")).toBe(true);
+  });
+
+  it("BOS-4645: applying the starter team starts no regular jobs or wiki pages, and Undo puts everything back", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Team Only Co");
+    await c.withModel(co);
+    await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    // The purpose is written straight to the row, as before BOS-3264: no starter job has run yet.
+    await c.db.update(companies).set({ purpose: "code" }).where(eq(companies.id, co.id));
+    const ticketIds = async () => (await c.db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, co.id))).map((t) => t.id).sort();
+    const pageIds = async () => (await c.db.select({ id: wikiPages.id }).from(wikiPages).where(eq(wikiPages.companyId, co.id))).map((p) => p.id).sort();
+    const ticketsBefore = await ticketIds();
+    const pagesBefore = await pageIds();
+    expect((await c.apply(co.id, "team")).statusCode).toBe(200);
+    // Only the roles were hired: no regular-job tickets and no log wiki pages.
+    expect(await ticketIds()).toEqual(ticketsBefore);
+    expect(await pageIds()).toEqual(pagesBefore);
+    // The job rows stay on the list, now applyable with the Product Manager hired.
+    const rows = await c.list(co.id);
+    expect(rows.find((i) => i.key === "job:feature-review")).toMatchObject({ status: "todo", canApply: true });
+    expect(rows.find((i) => i.key === "job:milestone-review")).toMatchObject({ status: "todo", canApply: true });
+    expect(rows.find((i) => i.key === "team")!.status).toBe("applied");
+    expect((await c.undo(co.id, "team")).statusCode).toBe(200);
+    expect(await ticketIds()).toEqual(ticketsBefore);
+    expect(await pageIds()).toEqual(pagesBefore);
+    expect((await c.list(co.id)).find((i) => i.key === "team")!.status).toBe("todo");
+  });
+
+  it("BOS-4645: with the purpose set through the API, team Apply hands the cock-ups review to the senior developer and Undo gives it back to the CEO", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Handover Co");
+    await c.withModel(co);
+    await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    expect((await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" })).statusCode).toBe(200);
+    const cockUps = async () => (await c.db.select().from(tickets).where(and(eq(tickets.companyId, co.id), eq(tickets.title, "Weekly cock-ups review"))))[0]!;
+    expect((await cockUps()).assigneeAgentId).toBe(co.ceoId);
+    const jobsBefore = (await c.db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, co.id))).map((t) => t.id).sort();
+    expect((await c.apply(co.id, "team")).statusCode).toBe(200);
+    const senior = (await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, co.id), eq(agents.template, "senior-dev"))))[0]!;
+    expect((await cockUps()).assigneeAgentId).toBe(senior.id);
+    // Apply added no jobs beyond the two the purpose already started for the CEO.
+    expect((await c.db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, co.id))).map((t) => t.id).sort()).toEqual(jobsBefore);
+    expect((await c.undo(co.id, "team")).statusCode).toBe(200);
+    expect((await cockUps()).assigneeAgentId).toBe(co.ceoId);
+  });
+
+  it("BOS-4645: the team row is disabled with the reason when the CEO has no funding", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Unfunded Co");
+    await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    const row = (await c.list(co.id)).find((i) => i.key === "team")!;
+    expect(row.canApply).toBe(false);
+    expect(row.blockedBy).toContain("Set what pays for the CEO first");
+    expect((await c.apply(co.id, "team")).statusCode).toBe(409);
   });
 
   it("refuses an item that is not on the list", async () => {

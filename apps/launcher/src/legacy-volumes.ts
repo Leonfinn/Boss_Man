@@ -11,6 +11,7 @@
 // so nothing the owner has not seen can go. Docker still refuses a volume that is in use, and nothing is forced.
 import { createHash } from "node:crypto";
 import type { dockerClient } from "./docker.js";
+import { LOG_CONFIG } from "./spec.js";
 import { ANONYMOUS_VOLUME } from "./volume-sweep.js";
 
 type Docker = Pick<ReturnType<typeof dockerClient>, "unusedVolumes" | "volumeSizes" | "removeVolume" | "create" | "start" | "wait" | "remove">;
@@ -45,6 +46,7 @@ export const probeSpec = (image: string, volume: string) => ({
     Devices: [],
     Memory: 256 * 1024 ** 2,
     PidsLimit: 64,
+    LogConfig: LOG_CONFIG,
     RestartPolicy: { Name: "no" },
   },
 });

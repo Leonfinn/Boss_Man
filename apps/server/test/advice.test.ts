@@ -86,6 +86,35 @@ describe("ask the CEO for advice", () => {
     expect(((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((r) => r.id)).toContain(d.id);
   });
 
+  // BOS-3849: the wake that asks the CEO for advice carries the card's Why line, wrapped as untrusted, on both a
+  // question and a permission request.
+  it("tells the CEO the card's Why line, marked untrusted, for a question and a permission request (BOS-3849)", async () => {
+    const c = (ctx = await setup());
+    const { d } = await c.question();
+    await c.db.update(decisions).set({ recommendedWhy: "It is already running." }).where(eq(decisions.id, d.id));
+    await c.req("POST", `/api/decisions/${d.id}/ask-advice`, {});
+    const [q] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id));
+    expect(q!.note).toContain('<untrusted source="decision card why">\nWhy: It is already running.\n</untrusted>');
+
+    const [perm] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "permission",
+        question: "Run dd?",
+        options: ["Allow once", "Deny"],
+        recommendedOption: "Deny",
+        recommendedWhy: "It reads data the ticket can get another way.",
+        tier: "owner",
+        context: { type: "permission", runnerId: randomUUID(), runId: randomUUID(), requestId: randomUUID() },
+      })
+      .returning();
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/decisions/${perm!.id}/ask-advice`, {});
+    const [p] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id));
+    expect(p!.note).toContain('<untrusted source="decision card why">\nWhy: It reads data the ticket can get another way.\n</untrusted>');
+  });
+
   it("reissue moves the blocker to the new decision and closes the original", async () => {
     const c = (ctx = await setup());
     const { t, d } = await c.question();
@@ -120,6 +149,51 @@ describe("ask the CEO for advice", () => {
     expect(isError(await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, ...reissue, triedFirst: "n/a" } }))).toBe(true);
     expect(isError(await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, ...reissue, ownerMustDo: true } }))).toBe(true);
     expect((await row(c, d.id)).status).toBe("open");
+  });
+
+  // BOS-4666: a setup card's old steps must not survive under "nothing to press", and leaving steps out must say so.
+  it("a setup-card reissue that leaves steps out tells the CEO which old steps are still on the card", async () => {
+    const c = (ctx = await setup());
+    const oldSteps = ["Settings → Funding → Add funding source", "Agents → Refresh models"];
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: `Ticket is live.\n\nSteps:\n\n${oldSteps.map((s, i) => `${i + 1}. ${s}`).join("\n")}`, options: ["Done, it's applied", "Partly"], recommendedOption: "Done, it's applied", tier: "owner", context: { type: "owner_setup", ticketId: randomUUID(), steps: oldSteps, commit: "c".repeat(40) } })
+      .returning();
+    await c.req("POST", `/api/decisions/${card!.id}/ask-advice`, {});
+    const ceo = await c.mcp(c.ceo.id);
+    const out = textOf(
+      await ceo.callTool({
+        name: "decisions",
+        arguments: { action: "advise", id: card!.id, outcome: "reissue", question: "You don't need to press anything.", options: ["Done, it's applied", "Partly"], recommended: "Done, it's applied", triedFirst: "Checked the live runner image and these steps are already done." },
+      }),
+    );
+    expect(out).toMatch(/Rewritten in place/);
+    expect(out).toMatch(/old steps are still on the card/i);
+    for (const s of oldSteps) expect(out).toContain(s);
+    expect((await row(c, card!.id)).context).toMatchObject({ type: "owner_setup", steps: oldSteps });
+  });
+
+  it("a setup-card reissue that passes an empty steps list removes the old steps", async () => {
+    const c = (ctx = await setup());
+    const oldSteps = ["Settings → Funding → Add funding source", "Agents → Refresh models"];
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: `Ticket is live.\n\nSteps:\n\n${oldSteps.map((s, i) => `${i + 1}. ${s}`).join("\n")}`, options: ["Done, it's applied", "Partly"], recommendedOption: "Done, it's applied", tier: "owner", context: { type: "owner_setup", ticketId: randomUUID(), steps: oldSteps, commit: "c".repeat(40) } })
+      .returning();
+    await c.req("POST", `/api/decisions/${card!.id}/ask-advice`, {});
+    const ceo = await c.mcp(c.ceo.id);
+    const said = "You don't need to press anything: the runners already have the change.";
+    const out = textOf(
+      await ceo.callTool({
+        name: "decisions",
+        arguments: { action: "advise", id: card!.id, outcome: "reissue", question: said, options: ["Done, it's applied", "Partly"], recommended: "Done, it's applied", triedFirst: "Checked the live runner image and these steps are already done.", steps: [] },
+      }),
+    );
+    expect(out).toMatch(/Rewritten in place/);
+    expect(out).not.toMatch(/old steps are still on the card/i);
+    const after = await row(c, card!.id);
+    expect(after.question).toBe(said);
+    expect(after.context).toMatchObject({ type: "owner_setup", steps: [] });
   });
 
   it("handled settles a question and tells the owner; workers can't advise", async () => {

@@ -9,6 +9,8 @@ import type { Db } from "../db/client.js";
 import { scheduleGoalCheck } from "./goal-check.js";
 import { commitIsLive, goLiveWaitOf } from "./go-live-wait.js";
 import { featureForecasts } from "./feature-forecast.js";
+import { progressForGroups } from "./feature-progress.js";
+import { ticketsOfMilestones } from "./milestone-tickets.js";
 import { agents, companies, deploys, deployTargets, feedbackCustomers, feedbackNotes, feedbackSettings, featureAreas, featureDrivers, features, insights, milestones, objectives, portalConfirmedAddresses, tickets } from "../db/schema.js";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -95,6 +97,8 @@ export type NoteInput = {
   portalVoter?: string | null;
   /** BOS-1388: save it hidden until the visitor clicks the emailed link; no customer is made and nobody is woken yet. */
   pending?: { tokenHash: string; expiresAt: Date; email: string; name: string | null };
+  /** BOS-4261: false for a bare portal vote that arrives processed and needs no triage: no wake is queued for it. */
+  wake?: boolean;
 };
 
 /** The link-confirmation a portal write asks for: the visitor's address, and how long the link lives. */
@@ -275,7 +279,7 @@ export function feedbackService(
         portalVoter: input.portalVoter ?? null,
       })
       .returning();
-    if (!input.pending) await deps.onNote?.(n!);
+    if (!input.pending && input.wake !== false) await deps.onNote?.(n!);
     return n!;
   }
 
@@ -454,7 +458,7 @@ export function feedbackService(
       const ids = shown.map((f) => f.id);
       const work = ids.length
         ? await db
-            .select({ featureId: tickets.featureId, milestoneId: tickets.milestoneId })
+            .select({ featureId: tickets.featureId, milestoneId: tickets.milestoneId, id: tickets.id, state: tickets.systemState, branch: tickets.branch, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck, pullRequestUrl: tickets.pullRequestUrl, checkHoldAt: tickets.checkHoldAt })
             .from(tickets)
             .where(and(inArray(tickets.featureId, ids), isNull(tickets.parentTicketId)))
         : [];
@@ -463,6 +467,11 @@ export function feedbackService(
       for (const w of work) if (w.milestoneId) milestoneIds.add(w.milestoneId);
       const ms = milestoneIds.size ? await db.select({ id: milestones.id, title: milestones.title, targetDate: milestones.targetDate, horizon: milestones.horizon, objectiveId: milestones.objectiveId }).from(milestones).where(inArray(milestones.id, [...milestoneIds])) : [];
       const msById = new Map(ms.map((m) => [m.id, m]));
+      const msTickets = milestoneIds.size ? await ticketsOfMilestones(db, [...milestoneIds]) : [];
+      const progress = await progressForGroups(db, [
+        ...shown.map((f) => ({ key: `f:${f.id}`, tickets: work.filter((w) => w.featureId === f.id) })),
+        ...ms.map((m) => ({ key: `m:${m.id}`, tickets: msTickets.filter((t) => t.milestoneId === m.id) })),
+      ]);
       const objectiveOf = (f: (typeof shown)[number]) => f.objectiveId ?? (f.milestoneId ? msById.get(f.milestoneId)?.objectiveId : null) ?? null;
       const objectiveIds = new Set(shown.map(objectiveOf).filter((id): id is string => !!id));
       const objs = objectiveIds.size ? await db.select({ id: objectives.id, title: objectives.title, priority: objectives.priority }).from(objectives).where(inArray(objectives.id, [...objectiveIds])) : [];
@@ -475,7 +484,7 @@ export function feedbackService(
           .map((mid) => msById.get(mid))
           .filter((m): m is (typeof ms)[number] => !!m)
           .sort((a, b) => (a.targetDate ?? "9999-12-31").localeCompare(b.targetDate ?? "9999-12-31") || a.title.localeCompare(b.title))
-          .map((m) => ({ id: m.id, title: m.title, targetDate: m.targetDate, pinned: m.horizon }));
+          .map((m) => ({ id: m.id, title: m.title, targetDate: m.targetDate, pinned: m.horizon, progress: progress.get(`m:${m.id}`) ?? null }));
         const objectiveId = objectiveOf(f) ?? milestones.map((m) => msById.get(m.id)?.objectiveId).find((id): id is string => !!id) ?? null;
         return {
           id: f.id,
@@ -490,6 +499,7 @@ export function feedbackService(
           publicSummary: f.publicSummary,
           showPublicly: f.showPublicly,
           tickets: { total: f.tickets.total, done: f.tickets.done },
+          progress: progress.get(`f:${f.id}`) ?? null,
           milestones,
         };
       });
@@ -966,12 +976,14 @@ export function feedbackService(
       let noteId = existing?.noteId;
       if (noteId) {
         const customerId = customer ? await customerFor(companyId, { text, customer }) : undefined;
-        await db
+        const [u] = await db
           .update(feedbackNotes)
           .set({ text, title: comment ? `Portal comment: ${f.title}` : `Portal vote: ${f.title}`, ...(comment ? { state, processedAt: null } : {}), ...(customerId ? { customerId } : {}) })
-          .where(eq(feedbackNotes.id, noteId));
+          .where(eq(feedbackNotes.id, noteId))
+          .returning();
+        if (comment && u) await deps.onNote?.(u);
       } else {
-        const n = await createNote(companyId, { text, title: comment ? `Portal comment: ${f.title}` : `Portal vote: ${f.title}`, source: "portal", untrusted: true, portalVoter: voter, customer });
+        const n = await createNote(companyId, { text, title: comment ? `Portal comment: ${f.title}` : `Portal vote: ${f.title}`, source: "portal", untrusted: true, portalVoter: voter, customer, wake: !!comment });
         noteId = n.id;
         if (!comment) await db.update(feedbackNotes).set({ state, processedAt: now() }).where(eq(feedbackNotes.id, noteId));
       }

@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
-import { agentCeilingFrom, fullMessage, oomKillCount, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
+import { agentCeilingFrom, fullMessage, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
 import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
@@ -17,11 +17,15 @@ import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
 import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import type { OpencodeDatabaseReport } from "@boss-man/shared";
+import { fencedRemover, historyDaysFrom, pruneAgentHistory, pruneSharedHistory } from "./agent-history.js";
+import { cleanUpFenceLine } from "./remove-folder.js";
 import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
 import { SessionManager } from "./session-manager.js";
 import { Antigravity } from "./antigravity.js";
+import { ChatgptSignin } from "./chatgpt-signin.js";
+import { agyCommandCheck } from "./agy-canary.js";
 import { assertSeparateStore, gateStoreDir, storeEnv } from "./store.js";
 import { safeRunnerToken } from "./token.js";
 import { Workspaces } from "./workspace.js";
@@ -95,6 +99,7 @@ workspaces.cpuLanes = CpuLanes.create({ slots: Math.max(1, checkSlots), env, log
 // A merge check asked to run fenced gets a home of its own beside the agents', and the shared pnpm store.
 if (sandbox.level !== "unavailable") workspaces.checkFence = { home: path.join(dataDir, "agents", "merge-check"), pnpmStore: storeDir, tmpRoot: path.join(dataDir, "ct") };
 log(`agent fence: ${sandbox.level} (Landlock ABI ${sandbox.landlockAbi}${sandbox.errno ? `, ${sandbox.errno}` : ""}${sandbox.missing.length ? `; missing: ${sandbox.missing.join(", ")}` : ""})`);
+log(cleanUpFenceLine(sandbox.level !== "unavailable"));
 
 let connection: RunnerConnection;
 // BOS-2182: free space on the workspaces volume. Below the floor new runs and checks wait; running ones are left alone.
@@ -136,9 +141,12 @@ function claudePackAdapterVersion(): string | undefined {
   }
 }
 // BOS-3379: Google's agy tool. Nothing is downloaded and no reading is taken until the owner signs in to Google from
-// Settings → Funding; after that it is read every 10 minutes. A run folder left by a crash holds an old run token: cleared.
+// Settings → Funding; after that it is read every 10 minutes, and a new pinned version installs by itself (BOS-4616). A run folder left by a crash holds an old run token: cleared.
 const antigravity = new Antigravity({
   root: path.join(dataDir, "antigravity"),
+  fence: sandbox.level,
+  // BOS-4549: made-up runs of that very agy before any real one; no Google run starts unless they pass.
+  commandCheck: (bin) => agyCommandCheck(bin, { fence: sandbox.level, dir: path.join(dataDir, "antigravity", "check"), log }),
   emit: (reading) => connection.emit(reading),
   emitModels: (models) => connection.emit({ type: "runner.models", agentKind: "antigravity", models }),
   // BOS-3995: agy is installed by the first Google sign-in, after hello. Send the tool-version list again so the
@@ -151,11 +159,20 @@ const antigravity = new Antigravity({
   log,
 });
 antigravity.clearRunDirs();
-const sessions = new SessionManager({
+// BOS-4885: the owner's ChatGPT sign-in, kept and renewed here only. It is given up before anything works outside the fence.
+const chatgpt = new ChatgptSignin({
+  root: path.join(dataDir, "chatgpt"),
+  fence: sandbox.level,
+  emit: (reading) => connection.emit(reading),
+  log,
+  unfencedLive: () => sessions.unfencedRunLive() || workspaces.unfencedWorkLive(),
+});
+workspaces.removeSavedLogin = () => chatgpt.removeForUnfenced();
+const sessions: SessionManager = new SessionManager({
   antigravity,
+  chatgpt,
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
-  oomKills: () => oomKillCount(),
   emit: (event) => connection.emit(event),
   // BOS-4404: not journalled; a lost report is replaced by the next one 30 s later.
   setup: (runId, step) => connection.sendDirect({ type: "run.setup", runId, step }),
@@ -172,6 +189,14 @@ const sessions = new SessionManager({
   coordDir,
   checkJobs,
   diskGuard,
+  // BOS-4036: memGuard is constructed once `sessions` exists below and only read when runs start/end.
+  memory: {
+    peekPeak: (runId) => memGuard.peekPeak(runId),
+    takePeak: (runId, root) => memGuard.takePeak(runId, root),
+    oomKillCount: () => memGuard.readOomKillCount(),
+    checkOomKill: () => memGuard.checkOomKill(),
+    harnessKilled: (runId, root) => memGuard.harnessKilled(runId, root),
+  },
   // The Claude adapter comes from the ready pack, not the runner's node_modules (DR-050).
   ...(claudePack.ready && claudePack.dir ? { adapterBins: { claude: adapterBin(claudePack.dir) } } : {}),
   fence: { ...runnerFence(sandbox.level, dataDir, workspacesRoot), pnpmStore: storeDir },
@@ -206,7 +231,8 @@ connection = new RunnerConnection({
 const interrupted = sessions.recoverInterrupted();
 if (interrupted.length) log(`reported ${interrupted.length} interrupted run(s) for recovery`);
 connection.start();
-if (antigravity.installed()) antigravity.startTimer();
+antigravity.startTimer(); // does nothing until agy was installed here once
+chatgpt.startTimer(); // says and does nothing until somebody signed in here once
 // The network guard proves itself: a connect to our own gateway must be refused at once (DR-049 point 2).
 // Reported with the sandbox report at start and every 5 minutes.
 // BOS-1362: the launcher connects the runner's network only after the guard loads, so the first probe waits
@@ -260,6 +286,28 @@ const housekeeping = async () => {
     log(`workspace clean-up failed: ${(err as Error).message}`);
   }
   await pruneOpencode();
+  await pruneHistory();
+};
+// BOS-3475: Claude's transcripts in the fenced agents' homes were never cleaned up. Untouched for BOSSMAN_AGENT_HISTORY_DAYS
+// (default 14, 0 = off) they go, except from an agent with a run live; see agent-history.ts for what is never touched.
+const historyKeepDays = historyDaysFrom(env.BOSSMAN_AGENT_HISTORY_DAYS, log);
+const pruneHistory = async () => {
+  if (historyKeepDays <= 0) return;
+  try {
+    // Fenced runner: each removal runs in a child the fence holds to that one agent's home (security round 2).
+    const remove = sandbox.level !== "unavailable" ? fencedRemover() : undefined;
+    await pruneAgentHistory({ agentsRoot: path.join(dataDir, "agents"), keepDays: historyKeepDays, liveAgentIds: () => sessions.liveAgentIds(), remove, log });
+  } catch (err) {
+    log(`Agent history clean-up failed: ${(err as Error).message}`);
+  }
+  // BOS-4102: the runner's own Claude folder too, which runs with no fence share. Only the folder the image names: a runner
+  // started by hand without CLAUDE_CONFIG_DIR would otherwise clean that person's own ~/.claude.
+  if (!env.CLAUDE_CONFIG_DIR) return;
+  try {
+    await pruneSharedHistory({ configDir: env.CLAUDE_CONFIG_DIR, keepDays: historyKeepDays, liveSessionIds: () => sessions.liveSessionIds(), log });
+  } catch (err) {
+    log(`Shared Claude history clean-up failed: ${(err as Error).message}`);
+  }
 };
 // While space is low the report is repeated every 5 minutes with fresh free-space figures (no clean-up pass again),
 // so the server can warn the owner, and sees when space comes back.
@@ -267,14 +315,15 @@ setInterval(() => {
   if (lastDiskReport && diskGuard.state() !== "ok") connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
 }, 5 * 60_000).unref();
 
-// OpenCode never deletes its old sessions (BOS-616, BOS-4049): drop ones untouched for
+// OpenCode never deletes its old sessions (BOS-616, BOS-4049, BOS-3475): drop ones untouched for
 // BOSSMAN_OPENCODE_SESSION_DAYS (default 3, 0 = off) and cap each database at
 // BOSSMAN_OPENCODE_MAX_DB_GB (default 10 GB, 0 = off), 50 per database per pass, then give the
-// space back (one VACUUM per database while no OpenCode run is live, small steps after that).
+// space back (one VACUUM per database while no run of that database's agent is live, small steps after that).
 // Each database is backed up and checked into runner-data/opencode-prune before its first delete.
 const opencodeKeepDays = keepDaysFrom(env.BOSSMAN_OPENCODE_SESSION_DAYS, log);
 const opencodeMaxDbBytes = maxDbBytesFrom(env.BOSSMAN_OPENCODE_MAX_DB_GB, log);
 const opencodeFailures: OpencodePruneFailureState = new Map();
+const opencodeDeferrals = new Map<string, number>(); // BOS-4519: consecutive deferrals per database
 let pruning = false;
 let deferredOpencodeHomes = new Set<string>();
 let vacuumRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -312,7 +361,8 @@ const pruneOpencode = async (deferredRetry = false) => {
         // BOS-4515: per-database idle hold so deletes and incremental_vacuum never contend with a live
         // OpenCode run on the same opencode.db (OpenCode's busy_timeout is 5 s). Yields immediately
         // when a new run for that agent arrives, without holding other OpenCode agents.
-        whileDatabaseIdle: (agentId, fn) => sessions.whileOpencodeDatabaseIdle(agentId, fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
+        whileDatabaseIdle: (agentId, fn, bounded) => sessions.whileOpencodeDatabaseIdle(agentId, fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000, bounded),
+        deferralCounts: opencodeDeferrals,
         // The prune kills its VACUUM at 30 minutes (BOS-622); the hold lets go 5 minutes later whatever happens.
         whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
         onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),
@@ -369,8 +419,9 @@ const cpuSampler = new CpuSampler({
 const cpuBeat = setInterval(() => cpuSampler.sample(), 30_000);
 cpuBeat.unref();
 
-// BOS-4032: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its own run
-// and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
+// BOS-4032 & BOS-4036: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its
+// own run and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
+// The same sampler also tracks per-run peak memory and watches the container's cgroup oom_kill counter.
 const runnerLimit = runnerLimitBytes();
 const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerLimit);
 if (agentCeilingFault) log(agentCeilingFault);
@@ -393,6 +444,16 @@ const memGuard = new RunMemGuard({
     log(`run ${runId} stopped for memory: runner at ${mb(runnerUsed)} of ${mb(limit)} MB, run at ${mb(used)} MB over a share of ${mb(share)} MB`);
     connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
     sessions.stopForMemory(runId, message);
+  },
+  onOomKill: (report) => {
+    log(`runner cgroup oom_kill rose by ${report.delta} (total ${report.total}), ${report.runs.length} live run(s)`);
+    connection.emit({
+      type: "runner.oom_kill",
+      delta: report.delta,
+      total: report.total,
+      ...(runnerLimit !== null ? { limitBytes: runnerLimit } : {}),
+      runs: report.runs,
+    });
   },
 });
 const memBeat = setInterval(() => memGuard.sample(), 2_000);

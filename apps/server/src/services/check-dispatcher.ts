@@ -11,7 +11,8 @@ import { bookCeoCheckWatch, ceoCheckWatchNote, consumeCeoCheckWatch, LIVE_CHECK_
 import { FIX_FIRST_WAKE, fixFirstNote, syncFixFirst, type FixFirstPick } from "./fix-first.js";
 import { isMainRerun } from "./main-rerun.js";
 import type { CheckBundleStore } from "./check-bundles.js";
-import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView } from "./check-queue.js";
+import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, MERGE_CANCELLED_CHECK_TEXT, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView, type SlotMachine } from "./check-queue.js";
+import { CANCELLED, lastLineLeft } from "./merge-line.js";
 
 /** R46: one machine with a free check slot that is not taking a queued job it could take. */
 export type IdleSlot = CheckDecline & { companyId: string; machineKey: string; machine: string; since: Date; minutes: number };
@@ -71,6 +72,9 @@ export type CheckDispatcherDeps = {
    */
   drainPending?: () => Promise<WaitKind | boolean | null>;
 };
+
+/** BOS-4943: valid 40-char SHA-1 or 64-char SHA-256 commit SHA for BOSSMAN_MERGE_BASE. */
+const MERGE_BASE_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
 
 /** A quick check's time limit; exported so the stuck-work ledger's check-over-limit rule reads the same figure (BOS-3247). */
 export const DEFAULT_TIMEOUT = 30 * 60_000;
@@ -231,7 +235,17 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     // BOS-1043: only the merge gate's job carries the list. An agent-requested check reports its scan result back to the
     // agent, so a listed value named by file and line would let it test guesses against the owner's list.
     const sendList = !!list && job.kind === "merge";
-    const command = job.command ?? deps.defaultCommand?.(job) ?? (job.scope === "full" ? "scripts/check-all.sh" : "scripts/check-quick.sh");
+    const baseCommand = job.command ?? deps.defaultCommand?.(job) ?? (job.scope === "full" ? "scripts/check-all.sh" : "scripts/check-quick.sh");
+    // BOS-4943: pass the merge-queue base commit in the command so scripts/check-quick.sh can pick affected web browser
+    // tests from the ticket's own change rather than tickets ahead in the merge queue, on both the company runner and
+    // existing check workers without rebuilding worker images (same dispatch-only pattern as BOS-3145).
+    const mergeBase = job.kind === "merge" && job.mergeBase && MERGE_BASE_SHA.test(job.mergeBase) ? job.mergeBase : null;
+    const command =
+      job.kind === "pre_review"
+        ? `export BOSSMAN_PRE_REVIEW_CHECK=1; ${baseCommand}`
+        : mergeBase
+          ? `export BOSSMAN_MERGE_BASE=${mergeBase}; ${baseCommand}`
+          : baseCommand;
     return {
       type: "check.run" as const,
       jobId: job.id,
@@ -243,7 +257,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       // code isn't compared, docs/34-check-workers.md): the Truenas worker kept running pre-review checks without it and
       // five ran out of their 30 minutes in a day. The command runs under `sh -c`, so the export reaches the script on any
       // runner or worker version. Sent only, never stored: the queue still compares the job's own command.
-      command: job.kind === "pre_review" ? `export BOSSMAN_PRE_REVIEW_CHECK=1; ${command}` : command,
+      command,
       timeoutMs: deps.timeoutMs ?? (job.scope === "full" ? FULL_TIMEOUT : DEFAULT_TIMEOUT),
       ...(sendList ? { scanList: list } : {}),
       ...(limits ? { limits } : {}),
@@ -334,16 +348,22 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       // sit queued with no card. A merge or full job needs a machine that takes merges and is not draining; a worker also
       // needs the job's code (noCodeOn). A quick job is never avoided (only merge jobs carry an avoid).
       const runnerPolicy = runnerUp ? await queue.runnerPolicy() : null;
+      // BOS-4581: the company's ready machines, so the queue keeps the last quick-capable slot open across them all.
+      const runnerLimit = runnerUp ? Math.min(await queue.slots(), runnerSlots.get(runner!.id) ?? Infinity) : 0;
+      const companyMachines: SlotMachine[] = [
+        ...(runnerLimit > 0 && runnerPolicy ? [{ key: MACHINE_RUNNER, limit: runnerLimit, policy: runnerPolicy }] : []),
+        ...workers.map((w) => ({ key: w.id, limit: w.limit, policy: w.policy ?? DEFAULT_SLOT_POLICY })),
+      ];
       const otherTakes = (job: CheckJob, thisKey: string): boolean => {
         const long = job.kind === "merge" || job.scope === "full";
-        if (thisKey !== MACHINE_RUNNER && runnerUp && (!long || runnerPolicy!.takes !== "checks")) return true;
-        return workers.some((w) => w.id !== thisKey && w.limit > 0 && (!long || (!workerQuickOnly && w.policy?.takes !== "checks")) && !noCodeOn.get(job.id)?.has(w.id));
+        if (thisKey !== MACHINE_RUNNER && runnerUp && job.avoidMachine !== MACHINE_RUNNER && (!long || runnerPolicy!.takes !== "checks")) return true;
+        return workers.some((w) => w.id !== thisKey && w.id !== job.avoidMachine && w.limit > 0 && (!long || (!workerQuickOnly && w.policy?.takes !== "checks")) && !noCodeOn.get(job.id)?.has(w.id));
       };
       for (const dedicatedOnly of split ? [true, false] : [false]) {
         // The company runner first, so a worker only gets what the runner has no free slot for. BOS-1471: the runner's
         // limit is also capped by the slots it reported in hello.
         if (runnerUp) {
-          const r = await queue.claimNextWhy(runner!.id, new Date(), companyId, runnerSlots.get(runner!.id), { dedicatedOnly, othersUp: otherTakes });
+          const r = await queue.claimNextWhy(runner!.id, new Date(), companyId, runnerSlots.get(runner!.id), { dedicatedOnly, othersUp: otherTakes, machines: companyMachines });
           if (!dedicatedOnly) declined.set(`runner:${runner!.id}`, { machine: "the company runner", why: r.declined });
           for (const job of r.jobs) {
             const sent = deps.send(runner!.id, runCommand(job, list));
@@ -355,7 +375,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         // BOS-1436: the job starts on the worker once the runner has packed its code (not awaited, so a 190 MB first bundle
         // never holds up the line); a job this worker couldn't get the code for is left to the others.
         for (const w of workers) {
-          const r = await queue.claimOnWhy({ workerId: w.id }, w.limit, new Date(), companyId, (id) => !!noCodeOn.get(id)?.has(w.id), { policy: w.policy, dedicatedOnly, quickOnly: workerQuickOnly, othersUp: otherTakes });
+          const r = await queue.claimOnWhy({ workerId: w.id }, w.limit, new Date(), companyId, (id) => !!noCodeOn.get(id)?.has(w.id), { policy: w.policy, dedicatedOnly, quickOnly: workerQuickOnly, othersUp: otherTakes, machines: companyMachines });
           if (!dedicatedOnly) declined.set(`worker:${w.id}`, { machine: `check worker "${w.name}"`, why: r.declined });
           for (const job of r.jobs) track(codeFor(job, w, list, packer!, false));
         }
@@ -398,7 +418,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     return (await queue.slots()) + workers.reduce((n, w) => n + w.limit, 0);
   }
 
-  async function done(machine: string | { workerId: string }, msg: { jobId: string; commit: string; exitCode: number | null; timedOut: boolean; tail: string; fullLog?: string; stages?: Array<{ name: string; seconds: number; files?: number; skipped?: boolean }>; ranFull?: boolean }) {
+  async function done(machine: string | { workerId: string }, msg: { jobId: string; commit: string; exitCode: number | null; timedOut: boolean; tail: string; fullLog?: string; stages?: Array<{ name: string; seconds: number; files?: number; skipped?: boolean }>; ranFull?: boolean; squeeze?: Array<{ file: string; result: "pass" | "failed" | "no_answer" | "error" }> }) {
     // BOS-1628: the install died of the machine (EAGAIN, ENOSPC, EMFILE), not the branch. Back in line, never a failed check for
     // the agent, up to MACHINE_FAULT_RETRIES times for one job; after that it fails with the reason in the log, so it can't loop.
     if (msg.exitCode === 75 && !msg.timedOut && msg.tail.includes(MACHINE_FAULT_MARKER)) {
@@ -416,7 +436,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         }
       }
     }
-    const job = await queue.complete(msg.jobId, { runnerId: machine, commit: msg.commit, exitCode: msg.exitCode, logTail: msg.tail, timedOut: msg.timedOut, fullLog: msg.fullLog, stages: msg.stages, ranFull: msg.ranFull });
+    const job = await queue.complete(msg.jobId, { runnerId: machine, commit: msg.commit, exitCode: msg.exitCode, logTail: msg.tail, timedOut: msg.timedOut, fullLog: msg.fullLog, stages: msg.stages, ranFull: msg.ranFull, squeeze: msg.squeeze });
     // The machine may forget the result once the server has seen the job end, whether or not this answer counted.
     const ack = { type: "check.ack" as const, jobId: msg.jobId };
     if (typeof machine === "string") deps.send(machine, ack);
@@ -439,9 +459,9 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     return job;
   }
 
-  /** BOS-1757: the message recorded on a merge check whose ticket is no longer in review. */
+  /** BOS-1757 / BOS-4110: the messages recorded on an orphaned merge check whose ticket left review or whose merge was stopped. */
   const NEWER_COMMIT_TEXT = "A newer commit of this ticket was queued for checking, so this running merge check was stopped.";
-  const LEFT_REVIEW_TEXT ="The ticket left review, so its merge check was stopped.";
+  const LEFT_REVIEW_TEXT = "The ticket left review, so its merge check was stopped.";
 
   return {
     pump,
@@ -588,15 +608,26 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         forgetCode(job.id, true);
         await ended(job);
       }
-      // BOS-1757: a merge check (queued or running) whose ticket is no longer in review can't merge: sent back, GitHub bounce,
-      // cancelled, or moved by hand. The landing that waited on it normally stops it itself; this catches the rest (a landing
-      // lost to a restart, a CI stop that left the job running). Its slot frees at once and the next check starts.
-      const orphans = await db
-        .select({ id: checkJobs.id })
+      // BOS-1757 / BOS-4110: a merge check (queued or running) lives only while a landing owns it. Cancel any merge job
+      // whose ticket is no longer in review, or whose merge-line rows say it left with no approval or attempt since (any `to`:
+      // a stopped merge whose ticket stayed in review, or a ticket that went out and came back). The landing or cancel_merge
+      // normally stops it itself; this catches the rest (a landing lost to a restart, a race during cancel, a CI stop that
+      // left the job running). Its slot frees at once.
+      const openMerge = await db
+        .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, systemState: tickets.systemState })
         .from(checkJobs)
         .innerJoin(tickets, eq(tickets.id, checkJobs.ticketId))
-        .where(and(eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]), ne(tickets.systemState, "review")));
-      for (const o of orphans) await cancelJob(o.id, LEFT_REVIEW_TEXT).catch(() => null);
+        .where(and(eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
+      for (const o of openMerge) {
+        if (o.systemState !== "review") {
+          await cancelJob(o.id, LEFT_REVIEW_TEXT).catch(() => null);
+          continue;
+        }
+        const left = await lastLineLeft(db, o.ticketId); // read just before the cancel, so a fresh attempt written meanwhile keeps its check
+        if (left) {
+          await cancelJob(o.id, left.to === CANCELLED ? MERGE_CANCELLED_CHECK_TEXT : LEFT_REVIEW_TEXT).catch(() => null);
+        }
+      }
       // BOS-1757: a running merge check for an older commit is stale once the same ticket has a later check queued or running
       // for a different commit (the branch moved on). The queue only drops queued jobs; stop the running one and free the slot.
       const liveMerge = await db

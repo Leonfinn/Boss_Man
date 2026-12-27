@@ -12,6 +12,7 @@ import { ticketRef, type WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, companies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { diffChangesDocsRecord, recordDocsRecordChange } from "./release-window.js";
 
 /** Open work as the merge line names it: in progress, in review, or blocked (BOS-1411). Nothing else is compared. */
 export const OPEN_STATES = ["in_progress", "blocked", "review"] as const;
@@ -87,7 +88,7 @@ const stateWords = (s: string) => (s === "review" ? "in review" : s === "blocked
 
 export function overlapNoteText(other: { ref: string | null; title: string; state: string }, files: string[]): string {
   const name = other.ref ? `${other.ref} "${other.title}"` : `"${other.title}"`;
-  return `Changes the same files as ${name} (${stateWords(other.state)}): ${namedFiles(files)}. Nothing is held yet. Once one is approved, the other waits for it to merge before its reviews open. If one should land first sooner, agree the order with the CEO and add a waits-on link.`;
+  return `Changes the same files as ${name} (${stateWords(other.state)}): ${namedFiles(files)}. Nothing is held yet. Once one is approved, the later one waits for it to merge only if their changes really clash (Boss Man tries the merge first). If one should land first sooner, agree the order with the CEO and add a waits-on link.`;
 }
 
 /** The files already noted on `ticketId` about `otherId`: the newest branch_overlap row's list. */
@@ -155,7 +156,17 @@ export async function recordBranchFiles(db: Db, ticketId: string, paths: string[
  * merge-base with the default branch, so the list holds main's changes since the ticket's recorded start). Then the last
  * good list stands and no note is posted: on 29 Nov one such list gave a test-only branch 15+ false same-files notes.
  */
-export async function recordDiffFiles(db: Db, ticketId: string, d: Pick<WorkspaceDiff, "files" | "staleBase"> | null | undefined): Promise<void> {
+export async function recordDiffFiles(
+  db: Db,
+  ticketId: string,
+  d: (Pick<WorkspaceDiff, "files" | "staleBase"> & Partial<Pick<WorkspaceDiff, "diff" | "truncated">>) | null | undefined,
+): Promise<void> {
   if (!d?.files.length || d.staleBase) return;
-  await recordBranchFiles(db, ticketId, d.files.map((f) => f.path));
+  const paths = d.files.map((f) => f.path);
+  await recordBranchFiles(db, ticketId, paths);
+  try {
+    await recordDocsRecordChange(db, ticketId, diffChangesDocsRecord(d.diff, paths, !!d.truncated));
+  } catch {
+    // Advisory: the next move, approval or merge attempt records again.
+  }
 }

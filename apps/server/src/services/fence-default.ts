@@ -13,10 +13,11 @@
 //    unchosen Watch was set to Off here, which let agents run unfenced with nobody choosing it.)
 // The sweep runs with the others (about once a minute), so it covers a boot as well as each runner report.
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { FENCE_OFF_CONSEQUENCE, platformFingerprint, type SandboxReport } from "@boss-man/shared";
+import { CHAT_OUTSIDE_FENCE, CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, platformFingerprint, type SandboxReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, notifications, runners } from "../db/schema.js";
 import { record } from "./activity.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 
 export const FENCE_TO_WATCH = "Switch to Watch";
 export const FENCE_KEEP_OFF = "Keep Off";
@@ -96,9 +97,9 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
         kind: "question",
         tier: "owner",
         question:
-          `${c.name}'s agent work is held: its fence setting is ${c.fenceMode === "off" ? "Off by Boss Man's old default, which nobody chose" : "on"}, but its runner can't fence agents (the host's kernel has no usable Landlock, or the container blocks it). Chat with the CEO still works.` +
+          `${c.name}'s agent work is held: its fence setting is ${c.fenceMode === "off" ? "Off by Boss Man's old default, which nobody chose" : "on"}, but its runner can't fence agents (the host's kernel has no usable Landlock, or the container blocks it). ${CHAT_OUTSIDE_FENCE}` +
           ` Either fix the host (Settings → Permissions → Agent fence → Setting up a host) and restart the runner; work starts again by itself once the runner can fence, and this card goes.` +
-          ` Or run agents without the fence. ${FENCE_OFF_CONSEQUENCE} Agent runs can also read each other's memory and start-up keys.`,
+          ` Or run agents without the fence. ${FENCE_OFF_CONSEQUENCE} Agent runs can also read each other's memory and start-up keys. ${CHATGPT_FENCE_OFF_WARNING}`,
         options: [FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED],
         recommendedOption: FENCE_KEEP_STOPPED,
         dedupeKey: fenceUnavailableKey(c.id),
@@ -162,6 +163,7 @@ export async function closeFenceUnavailableCard(db: Db, companyId: string, now: 
     .returning({ id: decisions.id });
   for (const r of open) await db.update(notifications).set({ readAt: now }).where(and(eq(notifications.decisionId, r.id), isNull(notifications.readAt)));
   await db.update(decisions).set({ dedupeKey: null }).where(eq(decisions.dedupeKey, key));
+  for (const r of open) await notifyCeoPlansCardClosed(db, companyId, r.id, { how: "closed by Boss Man", detail: note });
   return open.length;
 }
 
@@ -194,13 +196,15 @@ export async function applyFenceAnswer(db: Db, companyId: string, answer: string
  * rather than through its helper.)
  */
 export async function closeFenceCard(db: Db, companyId: string, now: Date) {
-  const withdrawn = { by: "system", note: "The owner chose the fence mode in Settings.", at: now.toISOString() };
+  const note = "The owner chose the fence mode in Settings.";
+  const withdrawn = { by: "system", note, at: now.toISOString() };
   const rows = await db
     .update(decisions)
     .set({ status: "withdrawn", answeredAt: now, context: sql`${decisions.context} || ${JSON.stringify({ withdrawn })}::jsonb` })
     .where(and(eq(decisions.dedupeKey, fenceCardKey(companyId)), eq(decisions.status, "open")))
     .returning({ id: decisions.id });
   for (const r of rows) await db.update(notifications).set({ readAt: now }).where(and(eq(notifications.decisionId, r.id), isNull(notifications.readAt)));
+  for (const r of rows) await notifyCeoPlansCardClosed(db, companyId, r.id, { how: "closed by Boss Man", detail: note });
 }
 
 // ---------- The network guard and the owner's choices (DR-049 point 1, BOS-938) ----------
@@ -264,6 +268,7 @@ export async function closeGuardCard(db: Db, companyId: string, now: Date, note:
     .returning({ id: decisions.id });
   for (const r of open) await db.update(notifications).set({ readAt: now }).where(and(eq(notifications.decisionId, r.id), isNull(notifications.readAt)));
   await db.update(decisions).set({ dedupeKey: null }).where(eq(decisions.dedupeKey, key));
+  for (const r of open) await notifyCeoPlansCardClosed(db, companyId, r.id, { how: "closed by Boss Man", detail: note });
   return open.length;
 }
 

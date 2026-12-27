@@ -46,7 +46,7 @@ function fakeHost(kind: Kind) {
   return { fetch, state };
 }
 
-async function setup(kind: Kind, opts: { token?: boolean } = {}) {
+async function setup(kind: Kind, opts: { token?: boolean; githubCi?: string } = {}) {
   const host = fakeHost(kind);
   const { db, close } = await openPglite();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: host.fetch });
@@ -55,7 +55,7 @@ async function setup(kind: Kind, opts: { token?: boolean } = {}) {
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
-  await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", gitHost: kind, gitApiBase: BASE[kind] }).where(eq(projects.id, project.id));
+  await db.update(projects).set({ repoUrl: "https://example.com/leon/site.git", gitHost: kind, gitApiBase: BASE[kind], githubCi: opts.githubCi ?? "every_merge" }).where(eq(projects.id, project.id));
   if (opts.token !== false) {
     const { secret } = (await req("POST", "/api/secrets", { name: "Git", kind: "generic", value: "example-token-value" })).json();
     await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
@@ -235,5 +235,70 @@ describe("when there is nothing to show", () => {
     await x.req("GET", `/api/tickets/${x.ticketId}/ci`);
     await x.req("GET", `/api/tickets/${x.ticketId}/ci`);
     expect(x.host.state.calls).toBe(1);
+  });
+});
+
+describe("a project that does not use GitHub CI (BOS-4625)", () => {
+  for (const githubCi of ["before_release", "off"] as const) {
+    it(`${githubCi}: the page, the board lookup and the read line make no GitHub call`, async () => {
+      const x = (ctx = await setup("github", { githubCi }));
+      x.host.state.checks.body = { check_runs: [ghRun("build", "completed", "success", 1)] };
+      const board = (await x.req("GET", `/api/projects/${x.project.id}/board`)).json() as { columns: { tickets: { id: string; build: unknown }[] }[] };
+      expect(board.columns.flatMap((c) => c.tickets).find((t) => t.id === x.ticketId)?.build).toBeNull();
+      expect((await x.req("GET", `/api/tickets/${x.ticketId}/ci`)).json()).toEqual({ ci: null });
+      expect(await x.review.branchChecksOrThrow(x.ticketId)).toBeNull();
+      expect(await x.review.branchChecks(x.ticketId, x.companyId)).toBeNull();
+      expect(await x.review.branchChecksLine(x.ticketId, x.companyId)).toContain("GitHub CI is not used for this project");
+      expect(x.host.state.branchReads).toEqual([]);
+      expect(x.host.state.calls).toBe(0);
+    });
+  }
+
+  for (const githubCi of ["before_release", "off"] as const) {
+    it(`${githubCi}: an open pull request still reads the pushed ticket branch`, async () => {
+      const x = (ctx = await setup("github", { githubCi }));
+      x.host.state.checks.body = { check_runs: [ghRun("build", "completed", "success", 1)] };
+      await x.db.update(tickets).set({ pullRequestNumber: 12 }).where(eq(tickets.id, x.ticketId));
+      const board = (await x.req("GET", `/api/projects/${x.project.id}/board`)).json() as { columns: { tickets: { id: string; build: { state: string } | null }[] }[] };
+      expect(board.columns.flatMap((c) => c.tickets).find((t) => t.id === x.ticketId)?.build).toMatchObject({ state: "passed" });
+      expect(x.host.state.branchReads).toContain("/branches/feature-x");
+      expect((await x.req("GET", `/api/tickets/${x.ticketId}/ci`)).json().ci).toMatchObject({ state: "passed", sha: SHA });
+      expect(x.host.state.calls).toBeGreaterThan(0);
+    });
+  }
+
+  it("review_only: the read line still reads the copy pushed before review (BOS-4370)", async () => {
+    const x = (ctx = await setup("github", { githubCi: "review_only" }));
+    x.host.state.branch = { status: 404 };
+    const sha = "c0ffee00".padEnd(40, "d");
+    x.host.state.copy = { sha, checks: { check_runs: [ghRun("lint", "completed", "failure", 2)] } };
+    expect(await x.review.branchChecksLine(x.ticketId, x.companyId)).toBe(`CI on the merge copy bossman-ci/${x.ticketId} ${sha.slice(0, 8)}: FAILED (lint).`);
+  });
+
+  it("review_only: with no copy, says merges send none rather than 'not used'", async () => {
+    const x = (ctx = await setup("github", { githubCi: "review_only" }));
+    x.host.state.branch = { status: 404 };
+    expect(await x.review.branchChecksLine(x.ticketId, x.companyId)).toContain(`CI on the merge copy bossman-ci/${x.ticketId}: none. This project's merges send no copy to GitHub`);
+  });
+
+  it("gitea keeps reading even with a stored GitHub CI setting", async () => {
+    const x = (ctx = await setup("gitea", { githubCi: "off" }));
+    x.host.state.checks.body = { statuses: [giteaStatus("build", "success", 1)] };
+    expect((await x.req("GET", `/api/tickets/${x.ticketId}/ci`)).json().ci).toMatchObject({ state: "passed", sha: SHA });
+    expect(x.host.state.calls).toBe(1);
+  });
+
+  it("every merge still reads the board and the ticket page, and a merged ticket makes no call", async () => {
+    const x = (ctx = await setup("github", { githubCi: "every_merge" }));
+    x.host.state.checks.body = { check_runs: [ghRun("build", "completed", "success", 1)] };
+    const board = (await x.req("GET", `/api/projects/${x.project.id}/board`)).json() as { columns: { tickets: { id: string; build: { state: string } | null }[] }[] };
+    expect(board.columns.flatMap((c) => c.tickets).find((t) => t.id === x.ticketId)?.build).toMatchObject({ state: "passed" });
+    expect(x.host.state.branchReads).toContain("/branches/feature-x");
+    expect(x.host.state.calls).toBe(1);
+    expect((await x.req("GET", `/api/tickets/${x.ticketId}/ci`)).json().ci).toMatchObject({ state: "passed", sha: SHA });
+    expect(x.host.state.calls).toBe(2);
+    await x.db.update(tickets).set({ mergeCommit: "f".repeat(40) }).where(eq(tickets.id, x.ticketId));
+    expect(await x.review.branchChecksOrThrow(x.ticketId)).toBeNull();
+    expect(x.host.state.calls).toBe(2);
   });
 });

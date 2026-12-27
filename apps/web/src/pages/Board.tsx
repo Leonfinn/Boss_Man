@@ -2,12 +2,12 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, readShareHold, shareHoldLine, mergedLaneCounts, REVIEW_STAGE_WORDS, reviewStageWords, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
 import { art } from "../brand";
-import { watchingWords } from "../ticket-wait-line";
+import { checkDeferredReason, checkDeferredStarts, watchingWords } from "../ticket-wait-line";
 import { dayWords } from "../dates";
 import { RiskHelp, useRiskTiers, type RiskTiers } from "../components/RiskHelp";
 import { State } from "../components/State";
@@ -22,6 +22,7 @@ import { away } from "../server-watch";
 import { GoalSelect, STATUS_TONE, type GoalLink, type Tree } from "./Features";
 import { StarButton } from "./Agents";
 import { ProjectBudget } from "./ProjectBudget";
+import { FirstScreenSetup, needsFirstScreen } from "./Setup";
 import { WatchdogHealth } from "../components/WatchdogHealth";
 import { QueuedBehindLine } from "../components/QueuedBehindLine";
 import { ArchiveProject, ProjectBrief, ProjectRow } from "./settings/Projects";
@@ -45,7 +46,11 @@ const PARKED_SHOWN = 4;
 /** A merged ticket whose watch has run past its end date (the agent's date, or the 14-day default): it sorts first in the Merged lane. */
 const watchPastEnd = (t: { watchEndsAt?: string | null }) => !!t.watchEndsAt && Date.parse(t.watchEndsAt) < Date.now();
 /** Past the 14-day default with no date from the agent: the amber "No date" tag; whole days since the watch began. */
-const watchNoDateDays = (t: { watchEndsAt?: string | null; watchUntil?: string | null }) => (t.watchEndsAt && !t.watchUntil && watchPastEnd(t) ? 14 + Math.floor((Date.now() - Date.parse(t.watchEndsAt)) / 86_400_000) : null);
+const watchNoDateDays = (t: { watchEndsAt?: string | null; watchEndDefault?: boolean; watchStartedAt?: string | null }, now = Date.now()) => {
+  if (!t.watchEndDefault || !t.watchEndsAt || Date.parse(t.watchEndsAt) >= now) return null;
+  const start = t.watchStartedAt ? Date.parse(t.watchStartedAt) : Date.parse(t.watchEndsAt) - 14 * 86_400_000;
+  return Math.floor((now - start) / 86_400_000);
+};
 /** "3 days", or hours when it has been less than a day. */
 const stuckFor = (ms: number) => {
   const days = Math.floor(ms / 86_400_000);
@@ -606,6 +611,17 @@ export function buildTitle(b: BuildResult): string {
   return b.state === "failed" && b.failing.length ? `Failing: ${b.failing.join(", ")}` : buildWords(b);
 }
 
+/** BOS-4470: the server's line for a held ticket, with the clashing file's folders left out: "clashes with BOS-12 in app.ts". */
+export function heldWords(line: string): string {
+  return line.replace(/^(clashes with .+ in )(?:.*\/)([^/]+)$/, "$1$2");
+}
+
+/** The tag's tooltip: what the hold is, with the file's full path. A hold from before the trial merge has no clash to name. */
+export function heldTitle(line: string): string {
+  const why = line.startsWith("clashes with ") ? `Boss Man tried the merge, and this branch ${line}` : `this ticket ${line}`;
+  return `Finished, and held before review: ${why}. Its reviews open after that merges.`;
+}
+
 /** The Board's "Download CSV": one row per ticket shown, in the order the lanes show them. */
 export function boardToCsv(rows: Array<{ t: BoardTicket; column: string; assignee: string; ref: string; waiting?: number }>): string {
   return buildCsv(
@@ -693,7 +709,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   const titleRef = useRef<HTMLAnchorElement>(null);
   const noteRef = useRef<HTMLSpanElement>(null);
   const waitsRef = useRef<HTMLSpanElement>(null);
-  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
+  const noteText = t.ownerQuestion ? `Waiting on your decision: ${t.ownerQuestion}` : t.noReviewer ? "No agent can review this. Open it to approve or send it back." : t.noRepo ? `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your approval to finish it.` : `${t.approvedBy ? `${t.approvedBy} approved.` : "Approved."} Needs your sign-off to merge.`;
   const blockers = t.blockedBy.filter((b) => b.ticketId);
   const refOf = (b: (typeof blockers)[number]) => {
     const n = b.ticketNumber ?? numberOf(b.ticketId!);
@@ -713,6 +729,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   const waitsCut = useCut(waitsRef, waitsFull, open);
   const ticketRefText = t.number ? ticketRef(prefix, t.number) : t.title;
   const hover = (cut: boolean, text: string) => (cut && !open ? text : undefined);
+  const shareHold = readShareHold(t.quotaHeldReason); // DR-099
   const first = who ? name.split(" ")[0]! : name;
   return (
     <article className={`ticket${quiet ? " quietcard" : ""}${mine ? " mine" : ""}${t.working?.length ? " live" : ""}${open ? " open" : ""}`} id={bodyId} data-ticket-id={t.id} data-shortcut-card tabIndex={-1}>
@@ -744,10 +761,16 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         )}
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
-        {t.reviewStage === "checking" && <span className="tag" title={reviewStageWords("checking")}>Being checked</span>}
+        {t.reviewStage === "checking" && (t.checkDeferred ? (
+          <span className="tag" title={`${checkDeferredReason(t.checkDeferred)}. ${checkDeferredStarts(t.checkDeferred)}`}>
+            {t.checkDeferred.why === "fix" ? `Held · waits on ${t.checkDeferred.fixes.length ? t.checkDeferred.fixes.join(", ") : "a fix"}` : "Held · GitHub CI"}
+          </span>
+        ) : (
+          <span className="tag" title={reviewStageWords("checking")}>Being checked</span>
+        ))}
         {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
-          <span className="tag amber" title="Finished, and held before review: approved work in the merge queue changes the same files. Its reviews open after that merges.">
-            Held · {t.heldBeforeReview}
+          <span className="tag amber wraps" title={heldTitle(t.heldBeforeReview)}>
+            Held · {heldWords(t.heldBeforeReview)}
           </span>
         )}
         {t.systemState === "review" && t.build && (
@@ -779,7 +802,6 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       </h3>
       {mine && <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>{noteText}</span>}
       {mine && sameAs && sameAs.length > 0 && <SameQuestionLine text={sameQuestionText(sameAs, (n) => ticketRef(prefix, n) ?? `#${n}`)} />}
-      {t.recheckingBy && !mine && <span className="note" data-testid="board-rechecking">Card being re-checked by {t.recheckingBy}</span>}
       {mine && (
         <a className="btn primary small" href={t.ownerQuestion ? (t.ownerQuestionId ? `#/decisions/${t.ownerQuestionId}` : "#/decisions") : `#/tickets/${t.id}`} style={{ justifyContent: "center" }}>
           {t.ownerQuestion ? "Answer in Decisions" : "Review and approve"}
@@ -856,8 +878,8 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         ))}
       {t.quotaHeldUntil && !t.working?.length && (
-        <span className="note" role="status">
-          Held by the quota hold{t.quotaHeldReason ? ` (${t.quotaHeldReason.replace(/^subscription /, "").replace(/ window nearly used up$/, "")})` : ""}.{" "}
+        <span className="note" role="status" data-testid="board-quota-hold">
+          {shareHold ? shareHoldLine(shareHold) : `Held by the quota hold${t.quotaHeldReason ? ` (${t.quotaHeldReason.replace(/^subscription /, "").replace(/ window nearly used up$/, "")})` : ""}.`}{" "}
           <button type="button" className="linkish" disabled={runState?.busy} onClick={() => onRunNow(t.id)}>
             Run now
           </button>
@@ -870,7 +892,11 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       {t.reviewStage === "checking" && (
         <span className="state-line" data-testid="board-being-checked-note">
           <span className="ico" aria-hidden="true">⧗</span>
-          <span>Quick check: {t.checkLine ?? "waiting"}. Reviewers are woken when it passes.</span>
+          {t.checkDeferred ? (
+            <span>Quick check passed, held for GitHub CI: {checkDeferredReason(t.checkDeferred)}. {checkDeferredStarts(t.checkDeferred)}</span>
+          ) : (
+            <span>Quick check: {t.checkLine ?? "waiting"}. Reviewers are woken when it passes.</span>
+          )}
         </span>
       )}
       {mergeLine && <span className="note" data-testid="board-merge-line">{statusLineText(mergeLine)}</span>}
@@ -895,7 +921,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
                 Merged and live. Waiting for your answer on a card. <a href={`#/decisions/${t.ownerQuestionId}`}>Open the card</a>
               </>
             ) : (
-              `${watchingWords(t)}.${watchNoDateDays(t) !== null ? " Past 14 days with no date. The watchdog and then the CEO are told, not you." : ""}`
+              `${watchingWords(t)}.${watchNoDateDays(t) !== null ? " Past the watch end with no date from the agent. The watchdog and then the CEO are told, not you." : ""}`
             )}
           </span>
         </span>
@@ -1315,6 +1341,17 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const openForm = (a: Adding) => setAdding({ ...a, n: (adding?.n ?? 0) + 1 });
   const agents = new Map(companies.flatMap((c) => c.agents.map((a) => [a.id, a] as const)));
   const tiers = useRiskTiers(current?.companyId);
+  const [setupLeft, setSetupLeft] = useState<string | null>(null);
+  const [firstScreenId, setFirstScreenId] = useState<string | null>(null);
+  // BOS-3864: a company made from the company list lands here before any project exists. This is the company's first
+  // screen, so it offers the purpose (when skipped) and then the starter team here rather than asking for a project
+  // name first (and rather than burying the purpose in Settings).
+  // BOS-4646: hooks stay above the empty-company early return; companies load as [] then [company], so a hook after
+  // the return would throw "Rendered more hooks than during the previous render".
+  const neededFirstScreen = needsFirstScreen(companies, !!current, setupLeft);
+  useEffect(() => {
+    if (neededFirstScreen) setFirstScreenId(neededFirstScreen.id);
+  }, [neededFirstScreen?.id]);
 
   if (companies.length === 0) {
     return (
@@ -1330,6 +1367,13 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
         />
       </State>
     );
+  }
+  // BOS-4646: hiring the starter team makes the company "already hired", so needsFirstScreen would drop the screen at
+  // once (and show "No projects yet") before the owner saw who was hired. Hold it until the owner moves on.
+  const heldFirstScreen = !current && !setupLeft && companies.length === 1 && firstScreenId === companies[0]!.id ? companies[0]! : null;
+  const firstScreen = neededFirstScreen ?? heldFirstScreen;
+  if (projects.data && firstScreen) {
+    return <FirstScreenSetup key={firstScreen.id} company={firstScreen} onChanged={onCompaniesChanged} onDone={() => { setSetupLeft(firstScreen.id); setFirstScreenId(null); }} />;
   }
   if (projects.data && !current) {
     return (
@@ -1691,7 +1735,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <h2 id="lane-being-checked" tabIndex={-1}>Being checked</h2>
                       <span className="mono">{shown.length}</span>
                     </div>
-                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.</span>
+                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.{shown.some((t) => t.checkDeferred) ? " A task held for GitHub CI has passed its quick check and starts by itself once the hold clears." : ""}</span>
                   </header>
                 ) : liveCheck ? (
                   <WatchLaneHead tickets={shown} />
