@@ -49,7 +49,7 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
-type Memory = { totalBytes: number; parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[]; noLogLimit: string[]; missingMemory?: string[]; logSizeNotMeasured?: boolean };
+type Memory = { totalBytes: number; parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[]; noLogLimit: string[]; missingMemory?: string[]; logSizeNotMeasured?: boolean; readAt?: string | null };
 const memory: Memory = {
   totalBytes: 5 * GB,
   parts: [
@@ -62,7 +62,7 @@ const memory: Memory = {
   noLogLimit: ["bm-runner-main", "penpot-frontend"],
 };
 
-const html = (m: Memory | null | undefined, missing?: "image-install" | "host-report" | null) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+const html = (m: Memory | null | undefined, missing?: "image-install" | "host-report" | null, staleSince?: string | null) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <section className="card" data-testid="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
     <h2 style={{ fontSize: 17, fontWeight: 600 }}>Server health</h2>
     <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
@@ -70,13 +70,13 @@ const html = (m: Memory | null | undefined, missing?: "image-install" | "host-re
       <li>Database: 3.00 GB. 1 day ago 2.90 GB, 7 days ago 1.50 GB (growth: +100% in 7 days).</li>
       <li>Database parts: tickets 800 MB, runs 700 MB, other records 500 MB.</li>
       <li>Slow queries: No query is running over 60 seconds.</li>
-      <MemoryByPart memory={m} missing={missing} />
+      <MemoryByPart memory={m} missing={missing} staleSince={staleSince} />
     </ul>
   </section>,
 )}</main></body></html>`;
 
 const read = () => {
-  const line = document.querySelector('[data-testid="health-memory"]') as HTMLElement | null;
+  const line = (document.querySelector('[data-testid="health-memory"]') ?? document.querySelector('[data-testid="health-memory-stale"]')) as HTMLElement | null;
   const card = document.querySelector('[data-testid="card"]') as HTMLElement;
   const noLimit = document.querySelector('[data-testid="health-log-no-limit"]') as HTMLElement | null;
   const noLogSize = document.querySelector('[data-testid="health-log-size-not-measured"]') as HTMLElement | null;
@@ -122,14 +122,15 @@ describe.skipIf(!browser)("server health memory by part in a real browser (BOS-4
     });
   }
 
-  it("BOS-4655: on an image install, shows memory by part, uncapped logs and that log size is not measured, staying inside the card on all devices", async () => {
-    const imageMemory: Memory = { ...memory, noLogLimit: ["boss-man-db-1"], logSizeNotMeasured: true };
+  it("BOS-4655: on an image install, shows memory by part with reading time, uncapped logs and that log size is not measured, staying inside the card on all devices", async () => {
+    const imageMemory: Memory = { ...memory, noLogLimit: ["boss-man-db-1"], logSizeNotMeasured: true, readAt: new Date(Date.now() - 60_000).toISOString() };
     for (const d of devices) {
       const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await page.setContent(html(imageMemory), { waitUntil: "load" });
         const got = await page.evaluate(read);
         expect(got.hasLine).toBe(true);
+        expect(got.text).toContain("as last read");
         expect(got.text).toContain("5.00 GB in all");
         expect(got.noLimitText).toContain("boss-man-db-1");
         expect(got.noLogSizeText).toContain("Log size is not measured on this install.");
@@ -137,6 +138,27 @@ describe.skipIf(!browser)("server health memory by part in a real browser (BOS-4
         expect(got.cardRight).toBeLessThanOrEqual(got.pageWidth + 0.5);
         expect(got.scrollOverflow).toBeLessThanOrEqual(1);
         const path = await shotPath(`image-after-${d.name}`);
+        if (path) await page.screenshot({ path, fullPage: true });
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
+  it("BOS-4655: when container readings are stale, shows not read since inside the card on all devices", async () => {
+    const staleAt = new Date(Date.now() - 2 * 24 * 3_600_000).toISOString();
+    for (const d of devices) {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(html(null, "image-install", staleAt), { waitUntil: "load" });
+        const got = await page.evaluate(read);
+        expect(got.hasLine).toBe(true);
+        expect(got.text).toContain("not read since");
+        expect(got.text).toContain("Log size is not measured on this install.");
+        expect(got.lineRight).toBeLessThanOrEqual(got.cardRight + 0.5);
+        expect(got.cardRight).toBeLessThanOrEqual(got.pageWidth + 0.5);
+        expect(got.scrollOverflow).toBeLessThanOrEqual(1);
+        const path = await shotPath(`image-stale-${d.name}`);
         if (path) await page.screenshot({ path, fullPage: true });
       } finally {
         await page.close();

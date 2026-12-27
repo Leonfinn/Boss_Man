@@ -97,9 +97,12 @@ type ServerHealthView = {
     noLogLimit: string[];
     missingMemory?: string[];
     logSizeNotMeasured?: boolean;
+    readAt?: string | null;
   } | null;
   /** BOS-4108 / BOS-4655: why memory is null: the image-install updater has not reported yet, or the host report has not included it. */
   memoryMissing?: "image-install" | "host-report" | null;
+  /** BOS-4655: ISO timestamp when container memory was last read, when that reading is too old to present as current. */
+  memoryStaleSince?: string | null;
   /** BOS-4051: tickets whose kept scratch is over the per-ticket ceiling, biggest first. Absent from an older server. */
   scratch?: { ticketId: string; title: string; bytes: number }[];
   limits: { statementTimeouts: number; poolFull: number };
@@ -405,8 +408,18 @@ export function BiggestTables({ tables }: { tables: { name: string; bytes: numbe
 /** BOS-4108: what each part of Boss Man is using memory for (server, database, each runner, other containers) with
  * the total, and which containers' logs have no size limit and so can grow until the disk is full. Null: the host has
  * reported no per-container readings, so the line says it is not measured here (rather than showing a wrong zero). */
-export function MemoryByPart({ memory, missing }: { memory: ServerHealthView["memory"]; missing?: ServerHealthView["memoryMissing"] }) {
+export function MemoryByPart({ memory, missing, staleSince }: { memory: ServerHealthView["memory"]; missing?: ServerHealthView["memoryMissing"]; staleSince?: ServerHealthView["memoryStaleSince"] }) {
   if (!memory) {
+    if (staleSince) {
+      return (
+        <li data-testid="health-memory-stale">
+          Memory by part: not read since {when(staleSince)}
+          {missing === "image-install"
+            ? " (the last reading is out of date; the updater may be down or its Docker read is failing). Log size is not measured on this install."
+            : " (the last host report is out of date)."}
+        </li>
+      );
+    }
     if (!missing) return null;
     return (
       <li data-testid="health-memory-not-measured">
@@ -419,10 +432,11 @@ export function MemoryByPart({ memory, missing }: { memory: ServerHealthView["me
   }
   const memGb = (b: number) => (b < 1024 ** 2 ? `${(b / 1024).toFixed(0)} kB` : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(2)} GB`);
   const missingMemory = memory.missingMemory ?? [];
+  const readNote = memory.readAt ? `as last read ${when(memory.readAt)}` : "as the host last reported";
   if (memory.totalBytes === null) {
     return (
       <li data-testid="health-memory">
-        Memory in use by part: not read for {missingMemory.length ? missingMemory.join(", ") : "the containers"}.
+        Memory in use by part{memory.readAt ? ` (${readNote})` : ""}: not read for {missingMemory.length ? missingMemory.join(", ") : "the containers"}.
         {memory.noLogLimit.length ? (
           <span className="error" data-testid="health-log-no-limit"> Logs with no size limit, can grow until the disk is full: {memory.noLogLimit.join(", ")}.</span>
         ) : null}
@@ -436,7 +450,7 @@ export function MemoryByPart({ memory, missing }: { memory: ServerHealthView["me
   const parts = [...memory.parts].sort((a, b) => b.memoryBytes - a.memoryBytes);
   return (
     <li data-testid="health-memory">
-      Memory in use by part (as the host last reported; {memGb(memory.totalBytes)} in all{missingMemory.length ? ", partial" : ""}):{" "}
+      Memory in use by part ({readNote}; {memGb(memory.totalBytes)} in all{missingMemory.length ? ", partial" : ""}):{" "}
       {parts.map((p) => `${p.label} ${memGb(p.memoryBytes)}${p.memoryLimitBytes !== null ? ` of ${memGb(p.memoryLimitBytes)} allowed` : ""}`).join(" · ")}
       {missingMemory.length ? (
         <span className="error" data-testid="health-memory-partial"> Memory was not read for {missingMemory.join(", ")}, so the total leaves them out.</span>
@@ -593,7 +607,7 @@ export function ServerHealth() {
             <DiskBreakdown breakdown={v.breakdown} />
             <BiggestScratch scratch={v.scratch} />
             <DockerLine docker={v.docker} />
-            <MemoryByPart memory={v.memory} missing={v.memoryMissing} />
+            <MemoryByPart memory={v.memory} missing={v.memoryMissing} staleSince={v.memoryStaleSince} />
             <li data-testid="health-db">
               Database: {healthGb(v.database.bytes)}. 1 day ago {healthGb(v.database.dayAgoBytes)}, 7 days ago {healthGb(v.database.weekAgoBytes)}
               {v.database.growthPercent7d !== null ? ` (growth: ${v.database.growthPercent7d > 0 ? "+" : ""}${v.database.growthPercent7d}% in 7 days)` : " (growth: not enough history yet)"}. Earlier days fill in as the server keeps one reading a day.

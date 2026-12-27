@@ -157,7 +157,7 @@ describe("install through the updater", () => {
   });
   const LINKED = { ...IMAGE_ENV, BOSSMAN_UPDATER_URL: "http://updater:3106", BOSSMAN_UPDATER_KEY_FILE: "/run/updater/key" };
 
-  async function linkedSetup(env: Record<string, string> = LINKED, opts: { moveStatus?: number; releaseJson?: unknown; releaseStatus?: number; updaterDown?: boolean } = {}) {
+  async function linkedSetup(env: Record<string, string> = LINKED, opts: { moveStatus?: number; releaseJson?: unknown; releaseStatus?: number; updaterDown?: boolean; now?: () => Date } = {}) {
     // One database for the whole block (each PGlite takes about 0.7 CPU-seconds and real memory); the stored watch row is cleared per call.
     if (!shared) {
       const o = await openPglite();
@@ -176,7 +176,7 @@ describe("install through the updater", () => {
     const svc = releaseWatchService(db, {
       env,
       readKey: () => "the-key\n",
-      now: () => new Date("2026-11-26T10:00:00Z"),
+      now: opts.now ?? (() => new Date("2026-11-26T10:00:00Z")),
       fetch: (async (url: string, init?: RequestInit) => {
         const u = String(url);
         const headers = new Headers(init?.headers);
@@ -503,11 +503,12 @@ describe("install through the updater", () => {
     expect(t.sentNotes).toHaveLength(3);
   });
 
-  it("BOS-4655: parses per-container readings from updater /status, feeds hostFacts and dataHealth, and keeps the last reading if the updater briefly drops", async () => {
+  it("BOS-4655: parses per-container readings from updater /status, feeds hostFacts and dataHealth, keeps a recent reading across a brief drop, and expires old readings", async () => {
     const MB = 1024 ** 2;
     const GB = 1024 ** 3;
-    const AT = "2026-12-27T07:05:00.000Z";
-    const t = await linkedSetup();
+    let nowMs = Date.now();
+    const readAt = new Date(nowMs - 30_000).toISOString();
+    const t = await linkedSetup(LINKED, { now: () => new Date(nowMs) });
     t.setStatus({
       stage: "idle",
       version: null,
@@ -515,7 +516,7 @@ describe("install through the updater", () => {
       report: null,
       containers: {
         install: "boss-man",
-        checkedAt: AT,
+        checkedAt: readAt,
         containers: {
           "boss-man-server-blue": { memoryBytes: 800 * MB, memoryLimitBytes: 2 * GB, logDriver: "json-file", logLimitBytes: 10 * MB, logLimited: true, logBytes: 12345, service: "server-blue", install: "boss-man" },
           "boss-man-db-1": { memoryBytes: 250 * MB, logDriver: "json-file", logLimited: false, project: "boss-man", service: "db", install: "boss-man" },
@@ -530,7 +531,12 @@ describe("install through the updater", () => {
     // Any stray logBytes field is stripped by the parser.
     expect("logBytes" in parsed!.containers["boss-man-server-blue"]!).toBe(false);
 
-    const hostFacts = hostFactsService({ db: t.db, imageContainers: () => t.svc.containerReadings() });
+    const hostFacts = hostFactsService({
+      db: t.db,
+      now: () => new Date(nowMs),
+      imageContainers: () => t.svc.containerReadings(),
+      imageContainersLastAt: () => t.svc.lastContainerReadingsAt(),
+    });
     const synced = await hostFacts.sync();
     expect(synced.facts["container.boss-man-server-blue.memoryBytes"]?.value).toBe(String(800 * MB));
     expect(synced.facts["container.boss-man-server-blue.memoryLimitBytes"]?.value).toBe(String(2 * GB));
@@ -538,19 +544,38 @@ describe("install through the updater", () => {
     expect(synced.facts["container.boss-man-runner-acme.memoryBytes"]?.value).toBe(String(2 * GB));
     expect(Object.keys(synced.facts).filter((k) => k.endsWith(".logBytes"))).toEqual([]);
 
-    const health = await dataHealthService(t.db, {
+    const healthSvc = dataHealthService(t.db, {
+      now: () => new Date(nowMs),
       statfs: () => ({ bavail: 50 * 1024 ** 2, blocks: 100 * 1024 ** 2, bsize: 1024 }),
-      containers: () => hostFacts.containers(),
+      containersStatus: () => hostFacts.containersStatus(),
       imageInstall: () => true,
-    }).read();
+    });
+    const health = await healthSvc.read();
     expect(health.memoryMissing).toBeNull();
+    expect(health.memoryStaleSince).toBeNull();
+    expect(health.memory?.readAt).toBe(readAt);
     expect(health.memory?.totalBytes).toBe(800 * MB + 250 * MB + 2 * GB + 70 * MB);
     expect(health.memory?.noLogLimit).toEqual(["boss-man-db-1"]);
     expect(health.memory?.logSizeNotMeasured).toBe(true);
 
-    // If the updater briefly restarts (connection refused), containerReadings keeps the last good snapshot.
+    // If the updater briefly restarts (connection refused), containerReadings keeps the last good snapshot while fresh.
     t.setUpdaterDown(true);
     const cached = await t.svc.containerReadings();
     expect(cached).toEqual(parsed);
+
+    // Once the last reading ages past 15 minutes (updater still down, rolled back, or Docker reads failing), stop
+    // returning it as current and report memoryStaleSince instead of old figures.
+    nowMs += 20 * 60_000;
+    expect(await t.svc.containerReadings()).toBeNull();
+    expect(t.svc.lastContainerReadingsAt()).toBe(readAt);
+    const staleHealth = await healthSvc.read();
+    expect(staleHealth.memory).toBeNull();
+    expect(staleHealth.memoryStaleSince).toBe(readAt);
+
+    // Even if the updater answers HTTP 200 with an old checkedAt (e.g. Docker reads failing for a week), it stays stale.
+    t.setUpdaterDown(false);
+    expect(await t.svc.containerReadings()).toBeNull();
+    expect((await healthSvc.read()).memory).toBeNull();
+    expect((await healthSvc.read()).memoryStaleSince).toBe(readAt);
   });
 });

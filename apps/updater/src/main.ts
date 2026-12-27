@@ -89,7 +89,8 @@ async function main() {
   // deferred helper move. Never stops the updater: a failure is a note in the status and a retry.
   const timers: NodeJS.Timeout[] = [];
   // BOS-4655: per-container memory and log limits for Server health and host facts (read-only, every 60 s).
-  await containerReadings.refresh();
+  // Never awaited on startup, settle or move paths so a hung Docker /stats call cannot stall first start or outage recovery.
+  void containerReadings.refresh();
   const readingsTimer = setInterval(() => void containerReadings.refresh(), 60_000);
   readingsTimer.unref();
   timers.push(readingsTimer);
@@ -121,7 +122,7 @@ async function main() {
         } finally {
           // BOS-4126: read which compose containers have no log limit, also when a step above failed. Never throws.
           await logCaps?.refresh();
-          await containerReadings.refresh();
+          void containerReadings.refresh();
         }
       },
     });

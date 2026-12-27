@@ -4,7 +4,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, companies,decisions, projects, runners, serverSizeReadings, settings, tickets } from "../src/db/schema.js";
 import { limitCounts, recordLimitHit, resetLimitCounts } from "../src/db/limit-counts.js";
 import { makeLimitWatcher, dbPoolLimits } from "../src/db/client.js";
-import { maskQuery, dataHealthService, HEALTH_LIMITS, type BackupsReport, type DockerDf, type ContainerReading } from "../src/services/data-health.js";
+import { maskQuery, dataHealthService, HEALTH_LIMITS, type BackupsReport, type DockerDf, type ContainerReading, type ContainersStatus } from "../src/services/data-health.js";
 import type { RunnerFolders } from "../src/services/disk-breakdown.js";
 
 const GB = 1024 ** 3;
@@ -19,7 +19,7 @@ afterEach(async () => {
 // reservedGb: space the filesystem keeps back for root, as free blocks a normal user cannot use (bfree − bavail). Left out: no free-block count at all.
 const disk = (freeGb: number, totalGb = 100, reservedGb?: number) => () => ({ bsize: 1024, blocks: (totalGb * GB) / 1024, bavail: (freeGb * GB) / 1024, ...(reservedGb === undefined ? {} : { bfree: ((freeGb + reservedGb) * GB) / 1024 }) });
 
-async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null>; containers?: () => Promise<ContainerReading[] | null>; imageInstall?: () => boolean; backupsReport?: () => Promise<BackupsReport | null> } = {}) {
+async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null>; containers?: () => Promise<ContainerReading[] | null>; containersStatus?: () => Promise<ContainersStatus | null>; imageInstall?: () => boolean; backupsReport?: () => Promise<BackupsReport | null> } = {}) {
   const opened = await openPglite();
   close = opened.close;
   let clock = opts.at ?? new Date("2026-11-23T09:00:00Z");
@@ -33,6 +33,7 @@ async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: num
     runnerFolders: opts.runnerFolders ?? (async () => []),
     backupsBytes: opts.backupsBytes ?? (async () => null),
     containers: opts.containers,
+    containersStatus: opts.containersStatus,
     imageInstall: opts.imageInstall,
     backupsReport: opts.backupsReport ?? (async () => null),
   });
@@ -516,6 +517,18 @@ describe("memory by container part (BOS-4108)", () => {
     expect(by.db).toMatchObject({ label: "Database", memoryBytes: 300 * MB, memoryLimitBytes: null });
     expect(by["runner:boss-man-runner-acme"]).toMatchObject({ label: "Runner boss-man-runner-acme", memoryBytes: 2 * GB, memoryLimitBytes: 6 * GB });
     expect(by.other).toMatchObject({ label: "Other containers", memoryBytes: 140 * MB, memoryLimitBytes: 512 * MB });
+  });
+
+  it("withholds stale container readings and reports memoryStaleSince instead of showing old figures (BOS-4655)", async () => {
+    const readAt = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    const { svc } = await setup({
+      containersStatus: async () => ({ readings: [], readAt, stale: true }),
+      imageInstall: () => true,
+    });
+    const h = await svc.read();
+    expect(h.memory).toBeNull();
+    expect(h.memoryMissing).toBe("image-install");
+    expect(h.memoryStaleSince).toBe(readAt);
   });
 });
 

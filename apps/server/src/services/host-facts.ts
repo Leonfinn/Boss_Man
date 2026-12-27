@@ -166,6 +166,13 @@ export type ImageContainersReport = {
   containers: Record<string, ImageContainerEntry>;
 };
 
+/** BOS-4655: container readings together with when they were read and whether they are past HOST_REPORT_STALE_MS. */
+export type HostContainersStatus = {
+  readings: HostContainerReading[];
+  readAt: string | null;
+  stale: boolean;
+};
+
 /** BOS-4108: the part a container belongs to, using only labels that name this install's own project, install or
  * stack; anything from another project (Penpot, staging, an unrelated app) is "other". */
 export function containerPart(
@@ -347,8 +354,22 @@ export function flattenImageContainers(r: ImageContainersReport): Record<string,
 }
 
 /** The recorded hosts a card may name, for the lint (`lintOwnerSteps`). Falls back to an empty list. */
-export function hostFactsService(deps: { dir?: string; log?: (msg: string) => void; db?: Db; now?: () => Date; imageContainers?: () => Promise<ImageContainersReport | null> }) {
+export function hostFactsService(deps: { dir?: string; log?: (msg: string) => void; db?: Db; now?: () => Date; imageContainers?: () => Promise<ImageContainersReport | null>; imageContainersLastAt?: () => string | null }) {
   const now = deps.now ?? (() => new Date());
+  /** BOS-4655: serialises load -> merge -> save across sync() and confirm() so a slow external read never overwrites a concurrent confirmation. */
+  let writeChain: Promise<unknown> = Promise.resolve();
+  function withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = writeChain.then(fn, fn);
+    writeChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+  function isFreshReading(iso: string): boolean {
+    const at = Date.parse(iso);
+    return Number.isFinite(at) && now().getTime() - at <= HOST_REPORT_STALE_MS;
+  }
   /** Read the host's own record; null when there is none (an older deployer) or it is unreadable. */
   async function read(): Promise<HostRecord | null> {
     if (!deps.dir) return null;
@@ -383,34 +404,25 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     await deps.db.insert(settings).values({ key: HOST_FACTS_KEY, value: rec }).onConflictDoUpdate({ target: settings.key, set: { value: rec } });
   }
 
-  /** Fold the host's latest report into the settings record. Reported facts replace older ones; an owner-confirmed
-   * fact stays until the host reports the same key, and a different value there is kept as a conflict (the host's
-   * value wins). A fact the host stops reporting is dropped, so a card can't be filled from a stale one. */
-  async function sync(): Promise<HostFactsRecord> {
-    const prev = await load();
+  type ExternalFacts = { kind: "host"; record: HostRecord } | { kind: "image"; report: ImageContainersReport } | null;
+
+  /** Reads host.json or the image-install updater's container readings outside the write lock so slow I/O never blocks confirm(). */
+  async function readExternal(): Promise<ExternalFacts> {
     const r = await read();
-    if (r) {
-      const reported = flattenHostRecord(r);
-      const at = r.writtenAt;
-      const facts: Record<string, HostFact> = {};
-      for (const [k, v] of Object.entries(reported)) {
-        const old = prev.facts[k];
-        const confirmed = old?.source === "owner" ? old.value : old?.conflict?.confirmed;
-        facts[k] = confirmed !== undefined && confirmed !== v ? { value: v, source: "host", at, conflict: { confirmed, reported: v } } : { value: v, source: "host", at };
-      }
-      for (const [k, f] of Object.entries(prev.facts)) if (f.source === "owner" && !(k in reported)) facts[k] = f;
-      const rec: HostFactsRecord = { facts, hostName: r.name, reportedAt: at };
-      if (JSON.stringify(rec) !== JSON.stringify(prev)) await save(rec);
-      return rec;
-    }
-    // BOS-4655: on an image install there is no host.json; fold the updater's per-container readings into
-    // `container.<name>.memoryBytes`, `.memoryLimitBytes` and `.logLimitBytes` (never `.logBytes`). Keep `hostName: null`
-    // so host-deployer-only checks (like deployerScript) never fire on an image install.
-    if (!deps.imageContainers) return prev;
+    if (r) return { kind: "host", record: r };
+    if (!deps.imageContainers) return null;
     const img = await deps.imageContainers().catch(() => null);
-    if (!img) return prev;
-    const reported = flattenImageContainers(img);
-    const at = img.checkedAt;
+    if (!img || !isFreshReading(img.checkedAt)) return null;
+    return { kind: "image", report: img };
+  }
+
+  async function foldExternalLocked(ext: ExternalFacts): Promise<HostFactsRecord> {
+    const prev = await load();
+    if (!ext) return prev;
+    const reported = ext.kind === "host" ? flattenHostRecord(ext.record) : flattenImageContainers(ext.report);
+    const at = ext.kind === "host" ? ext.record.writtenAt : ext.report.checkedAt;
+    // BOS-4655: keep hostName null on image installs so host-deployer checks (deployerScript, host.checks, host warnings) never fire.
+    const hostName = ext.kind === "host" ? ext.record.name : null;
     const facts: Record<string, HostFact> = {};
     for (const [k, v] of Object.entries(reported)) {
       const old = prev.facts[k];
@@ -418,9 +430,17 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
       facts[k] = confirmed !== undefined && confirmed !== v ? { value: v, source: "host", at, conflict: { confirmed, reported: v } } : { value: v, source: "host", at };
     }
     for (const [k, f] of Object.entries(prev.facts)) if (f.source === "owner" && !(k in reported)) facts[k] = f;
-    const rec: HostFactsRecord = { facts, hostName: null, reportedAt: at };
+    const rec: HostFactsRecord = { facts, hostName, reportedAt: at };
     if (JSON.stringify(rec) !== JSON.stringify(prev)) await save(rec);
     return rec;
+  }
+
+  /** Fold the host's latest report into the settings record. Reported facts replace older ones; an owner-confirmed
+   * fact stays until the host reports the same key, and a different value there is kept as a conflict (the host's
+   * value wins). A fact the host stops reporting is dropped, so a card can't be filled from a stale one. */
+  async function sync(): Promise<HostFactsRecord> {
+    const ext = await readExternal();
+    return withWriteLock(() => foldExternalLocked(ext));
   }
 
   /** The owner confirms a fact the host can't detect. Only keys on OWNER_FACTS, or keys the host doesn't report. */
@@ -428,11 +448,14 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     if (!/^[A-Za-z0-9_.]{1,80}$/.test(key)) throw new Error("That isn't a fact name.");
     value = value.trim();
     if (!value || value.length > 500) throw new Error("A fact needs a value of 1 to 500 characters.");
-    const rec = await sync();
-    if (rec.facts[key]?.source === "host") throw new Error("The host reports that fact itself, so it can't be confirmed by hand.");
-    rec.facts[key] = { value, source: "owner", at: now().toISOString() };
-    await save(rec);
-    return rec;
+    const ext = await readExternal();
+    return withWriteLock(async () => {
+      const rec = await foldExternalLocked(ext);
+      if (rec.facts[key]?.source === "host") throw new Error("The host reports that fact itself, so it can't be confirmed by hand.");
+      const next: HostFactsRecord = { ...rec, facts: { ...rec.facts, [key]: { value, source: "owner", at: now().toISOString() } } };
+      await save(next);
+      return next;
+    });
   }
 
   /** A fact's value for a card token, or null when it is missing. */
@@ -517,6 +540,19 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return Object.keys(out).length ? out : null;
   }
 
+  function mapImageContainers(img: ImageContainersReport): HostContainerReading[] {
+    const ownProject = img.install.toLowerCase();
+    return Object.entries(img.containers).map(([name, c]) => ({
+      name,
+      memoryBytes: c.memoryBytes ?? null,
+      memoryLimitBytes: c.memoryLimitBytes ?? null,
+      logBytes: null,
+      logLimitBytes: c.logLimitBytes ?? null,
+      ...(c.logLimited !== undefined ? { logLimited: c.logLimited } : {}),
+      part: containerPart(name, c, ownProject, ""),
+    }));
+  }
+
   /** BOS-4108 / BOS-4655: each container's memory in use, memory limit, log size (source installs only) and log limit,
    * from the host's newest report or, on an image install, from the updater's Docker API readings. */
   async function containers(): Promise<HostContainerReading[]> {
@@ -535,17 +571,42 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     }
     if (!deps.imageContainers) return [];
     const img = await deps.imageContainers().catch(() => null);
-    if (!img) return [];
-    const ownProject = img.install.toLowerCase();
-    return Object.entries(img.containers).map(([name, c]) => ({
-      name,
-      memoryBytes: c.memoryBytes ?? null,
-      memoryLimitBytes: c.memoryLimitBytes ?? null,
-      logBytes: null,
-      logLimitBytes: c.logLimitBytes ?? null,
-      ...(c.logLimited !== undefined ? { logLimited: c.logLimited } : {}),
-      part: containerPart(name, c, ownProject, ""),
-    }));
+    if (!img || !isFreshReading(img.checkedAt)) return [];
+    return mapImageContainers(img);
+  }
+
+  /** BOS-4655: per-container readings together with when they were read and whether they are past HOST_REPORT_STALE_MS,
+   * so Server health withholds old figures and shows "not read since <time>" instead. */
+  async function containersStatus(): Promise<HostContainersStatus> {
+    const r = await read();
+    if (r?.containers) {
+      if (!isFreshReading(r.writtenAt)) return { readings: [], readAt: r.writtenAt, stale: true };
+      const ownProject = r.compose?.project?.toLowerCase() ?? "";
+      const ownStack = r.compose?.stack ?? "";
+      const readings = Object.entries(r.containers).map(([name, c]) => ({
+        name,
+        memoryBytes: c.memoryBytes ?? null,
+        memoryLimitBytes: c.memoryLimitBytes ?? null,
+        logBytes: c.logBytes ?? null,
+        logLimitBytes: c.logLimitBytes ?? null,
+        part: containerPart(name, c, ownProject, ownStack),
+      }));
+      return { readings, readAt: r.writtenAt, stale: false };
+    }
+    if (deps.imageContainers) {
+      const img = await deps.imageContainers().catch(() => null);
+      if (img) {
+        if (!isFreshReading(img.checkedAt)) return { readings: [], readAt: img.checkedAt, stale: true };
+        return { readings: mapImageContainers(img), readAt: img.checkedAt, stale: false };
+      }
+      let lastAt = deps.imageContainersLastAt?.() ?? null;
+      if (!lastAt && deps.db) {
+        const prev = await load();
+        if (!prev.hostName && prev.reportedAt && Object.keys(prev.facts).some((k) => k.startsWith("container."))) lastAt = prev.reportedAt;
+      }
+      if (lastAt) return { readings: [], readAt: lastAt, stale: true };
+    }
+    return { readings: [], readAt: null, stale: false };
   }
 
   /** BOS-4053: database backup folder sizes as the host last reported them, for the disk breakdown and alert. */
@@ -554,5 +615,5 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return r?.backups ?? null;
   }
 
-  return { read, hosts, serverHost, deployerScript, launcherImageCommit, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf, containers, backupsReport };
+  return { read, hosts, serverHost, deployerScript, launcherImageCommit, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf, containers, containersStatus, backupsReport };
 }

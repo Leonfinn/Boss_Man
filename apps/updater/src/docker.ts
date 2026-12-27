@@ -52,23 +52,33 @@ export class DockerError extends Error {
 
 export type Raw = { status: number; body: Buffer };
 /** The transport: a unix socket in production, a recording fake in tests. */
-export type Transport = (method: string, path: string, body: unknown) => Promise<Raw>;
+export type Transport = (method: string, path: string, body: unknown, opts?: { timeoutMs?: number }) => Promise<Raw>;
 
 export function socketTransport(socketPath: string, timeoutMs = 60_000): Transport {
-  return (method, path, body) =>
+  return (method, path, body, callOpts) =>
     new Promise((resolve, reject) => {
+      const limitMs = Math.max(1, callOpts?.timeoutMs ?? timeoutMs);
       const payload = body === undefined ? undefined : JSON.stringify(body);
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
       const req = http.request(
-        { socketPath, method, path, headers: { host: "docker", ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}) }, timeout: timeoutMs },
+        { socketPath, method, path, headers: { host: "docker", ...(payload ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}) }, timeout: limitMs },
         (res) => {
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
-          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
-          res.on("error", reject);
+          res.on("end", () => done(() => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) })));
+          res.on("error", (err) => done(() => reject(err)));
         },
       );
+      const timer = setTimeout(() => req.destroy(new Error(`Docker did not answer ${method} ${path}`)), limitMs);
+      timer.unref();
       req.on("timeout", () => req.destroy(new Error(`Docker did not answer ${method} ${path}`)));
-      req.on("error", reject);
+      req.on("error", (err) => done(() => reject(err)));
       if (payload) req.write(payload);
       req.end();
     });
@@ -172,12 +182,12 @@ export type DockerOptions = { installLabel: string; volume: string; network: str
 
 export function dockerClient(transport: Transport, opts: DockerOptions) {
   const [labelKey = "", labelValue = ""] = opts.installLabel.split("=", 2);
-  const call = async (method: Allowed["method"], path: string, body?: unknown): Promise<Raw> => {
+  const call = async (method: Allowed["method"], path: string, body?: unknown, callOpts?: { timeoutMs?: number }): Promise<Raw> => {
     if (!ALLOWED_CALLS.some((a) => a.method === method && a.pattern.test(path))) {
       console.error(`[updater] refused a Docker call it is not allowed to make: ${method} ${path}`);
       throw new UpdaterError("docker_refused", "Boss Man refused an unsafe step and changed nothing. Tell support.");
     }
-    return transport(method, path, body);
+    return transport(method, path, body, callOpts);
   };
   const json = <T>(r: Raw): T | null => {
     try {
@@ -253,9 +263,9 @@ export function dockerClient(transport: Transport, opts: DockerOptions) {
       return out;
     },
     /** BOS-4655: one-shot stats reading of a container of this install (never streams, never touches another install). */
-    async stats(id: string): Promise<ContainerStats | null> {
+    async stats(id: string, callOpts?: { timeoutMs?: number }): Promise<ContainerStats | null> {
       await ours(id);
-      const r = await call("GET", `/containers/${encodeURIComponent(id)}/stats?stream=false&one-shot=true`);
+      const r = await call("GET", `/containers/${encodeURIComponent(id)}/stats?stream=false&one-shot=true`, undefined, callOpts);
       if (r.status === 404) return null;
       if (r.status !== 200) fail(r, "Reading the container's memory usage failed");
       return json<ContainerStats>(r);

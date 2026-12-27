@@ -23,6 +23,8 @@ const DAY_MS = 24 * 3_600_000;
 const RETRY_MS = 3_600_000;
 const FETCH_TIMEOUT_MS = 15_000;
 const SUMMARY_CHARS = 280;
+/** BOS-4655: container readings older than this (updater down, rolled back, or Docker reads failing) are never shown as current. */
+export const CONTAINER_READINGS_MAX_AGE_MS = 15 * 60_000;
 
 /** Compares two release numbers; a pre-release is older than its release (0.1.0-beta.1 < 0.1.0). Same rule as the updater's. */
 export function compareVersions(a: string, b: string): number {
@@ -213,6 +215,13 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
   const downloadBase = (env.BOSSMAN_RELEASE_DOWNLOAD?.trim() || "https://github.com").replace(/\/$/, "");
   const readKey = deps.readKey ?? ((f: string) => readFileSync(f, "utf8"));
   let lastContainers: ImageContainersReport | null = null;
+  let lastContainersCheckedAt: string | null = null;
+
+  function isFreshContainers(rep: ImageContainersReport | null): boolean {
+    if (!rep) return false;
+    const at = Date.parse(rep.checkedAt);
+    return Number.isFinite(at) && now().getTime() - at <= CONTAINER_READINGS_MAX_AGE_MS;
+  }
 
   /** One call to the updater. Throws InstallError with a plain sentence when it cannot be reached or refuses. */
   async function callUpdater(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<{ status: number; json: Record<string, unknown> }> {
@@ -338,7 +347,10 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     const watch = parseWatchStatus(j.watch);
     const composeLogCaps = parseComposeLogCaps(j.composeLogCaps);
     const containers = parseUpdaterContainers(j.containers);
-    if (containers) lastContainers = containers;
+    if (containers) {
+      lastContainers = containers;
+      lastContainersCheckedAt = containers.checkedAt;
+    }
     return {
       stage: typeof j.stage === "string" ? j.stage : "idle",
       version: typeof j.version === "string" ? j.version : null,
@@ -361,11 +373,19 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     }
   }
 
-  /** BOS-4655: per-container memory and log-limit readings from the updater, keeping the last reading across a brief updater restart. */
+  /** BOS-4655: per-container memory and log-limit readings from the updater, keeping the last reading across a brief updater
+   * restart, but returning null once checkedAt is older than CONTAINER_READINGS_MAX_AGE_MS so old figures are never shown as current. */
   async function containerReadings(): Promise<ImageContainersReport | null> {
     if (!linked) return null;
     const up = await updaterProgress();
-    return up?.containers ?? lastContainers;
+    const rep = up?.containers ?? lastContainers;
+    if (rep) lastContainersCheckedAt = rep.checkedAt;
+    return isFreshContainers(rep) ? rep : null;
+  }
+
+  /** BOS-4655: ISO timestamp of the last container reading seen from the updater (even when now stale), for "not read since <time>". */
+  function lastContainerReadingsAt(): string | null {
+    return lastContainersCheckedAt;
   }
 
   /** BOS-4040: secret-free watchman status from the updater, or null when unlinked/unavailable/older updater. */
@@ -655,7 +675,7 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
             const up = await updaterProgress();
             await syncWatchIncident(up?.watch ?? null);
             await syncLogCapNotice(up?.composeLogCaps ?? null);
-            if (up?.containers) await deps.onContainers?.(up.containers).catch(() => undefined);
+            if (up?.containers && isFreshContainers(up.containers)) await deps.onContainers?.(up.containers).catch(() => undefined);
           },
           onError: (err, name, wait) => deps.log?.(`${name} failed: ${(err as Error)?.message ?? String(err)} (next try in ${Math.round(wait / 1000)} s)`),
         })
@@ -674,5 +694,5 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     };
   }
 
-  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons, watchStatus, containerReadings, syncAlertRoute, syncWatchIncident, syncLogCapNotice };
+  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons, watchStatus, containerReadings, lastContainerReadingsAt, syncAlertRoute, syncWatchIncident, syncLogCapNotice };
 }

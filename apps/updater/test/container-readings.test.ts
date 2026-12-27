@@ -3,14 +3,17 @@
 // projects on the same host are never touched or reported, no log contents are read, and readings are exposed on GET /status.
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 import { describe, expect, test } from "vitest";
 import { createContainerReadingsCache, inspectContainerReadings, memoryUsageBytes, parseLogLimitBytes } from "../src/container-readings.js";
+import { socketTransport, type ContainerStats } from "../src/docker.js";
+import { runMove } from "../src/move.js";
+import { createUpdaterCoordinator } from "../src/scheduler.js";
 import { createServer } from "../src/server.js";
 import { dockerClient, FakeDaemon, HELPER_CFG, LABEL, stateStore, swapConfig, tmpDir } from "./fake-daemon.js";
 
 const MB = 1024 ** 2;
 const GB = 1024 ** 3;
-const AT = "2026-12-27T07:00:00.000Z";
 const CAP = { Type: "json-file", Config: { "max-size": "10m", "max-file": "3" } };
 const NO_LIMIT = { Type: "json-file", Config: {} };
 
@@ -95,11 +98,12 @@ describe("BOS-4655: inspectContainerReadings against a stand-in Docker API", () 
 
     fake.failCall = (c) => (c.path === `/containers/${launcher.id}/stats?stream=false&one-shot=true` ? { status: 500, body: Buffer.from('{"message":"stats unavailable"}') } : undefined);
 
+    const at = new Date().toISOString();
     const docker = clientOf(fake);
-    const readings = await inspectContainerReadings(docker, { installLabel: cfg.installLabel, dbContainer: "test-db", nowIso: () => AT });
+    const readings = await inspectContainerReadings(docker, { installLabel: cfg.installLabel, dbContainer: "test-db", nowIso: () => at });
 
     expect(readings.install).toBe("test");
-    expect(readings.checkedAt).toBe(AT);
+    expect(readings.checkedAt).toBe(at);
     expect(Object.keys(readings.containers).sort()).toEqual([
       "boss-man-netguard-acme",
       "boss-man-runner-acme",
@@ -194,10 +198,11 @@ describe("BOS-4655: inspectContainerReadings against a stand-in Docker API", () 
     blue.logConfig = CAP;
     blue.memoryStats = { memory_stats: { usage: 512 * MB } };
 
+    const at = new Date().toISOString();
     const docker = clientOf(fake);
     const logs: string[] = [];
     const cache = createContainerReadingsCache(
-      () => inspectContainerReadings(docker, { installLabel: cfg.installLabel, nowIso: () => AT }),
+      () => inspectContainerReadings(docker, { installLabel: cfg.installLabel, nowIso: () => at }),
       (m) => void logs.push(m),
     );
 
@@ -232,5 +237,183 @@ describe("BOS-4655: inspectContainerReadings against a stand-in Docker API", () 
     } finally {
       await new Promise<void>((r) => srv.server.close(() => r()));
     }
+  });
+
+  test("bounds hung /stats calls with a per-container timeout over a real socket and caps the whole pass (BOS-4655)", async () => {
+    const dir = tmpDir("stats-timeout");
+    const sock = path.join(dir, "docker.sock");
+    const hungId = "a".repeat(64);
+    const okId = "b".repeat(64);
+    const infos: Record<string, object> = {
+      [hungId]: {
+        Id: hungId,
+        Name: "/test-hung",
+        Config: { Labels: { [LABEL]: "test", "com.docker.compose.service": "db" } },
+        HostConfig: { Memory: GB, LogConfig: CAP },
+        State: { Status: "running", Running: true },
+      },
+      [okId]: {
+        Id: okId,
+        Name: "/test-ok",
+        Config: { Labels: { [LABEL]: "test", "com.docker.compose.service": "proxy" } },
+        HostConfig: { Memory: 256 * MB, LogConfig: CAP },
+        State: { Status: "running", Running: true },
+      },
+    };
+    let resolveHungClosed: () => void = () => undefined;
+    const hungClosed = new Promise<void>((r) => (resolveHungClosed = r));
+    const srv = http.createServer((req, res) => {
+      const url = req.url ?? "";
+      if (url.startsWith("/containers/json")) {
+        res.end(JSON.stringify([{ Id: hungId }, { Id: okId }]));
+        return;
+      }
+      if (url === `/containers/${hungId}/stats?stream=false&one-shot=true`) {
+        // Never answers: the per-container timeout must close the socket and omit memoryBytes.
+        req.on("close", resolveHungClosed);
+        return;
+      }
+      if (url === `/containers/${okId}/stats?stream=false&one-shot=true`) {
+        res.end(JSON.stringify({ memory_stats: { usage: 128 * MB, stats: { inactive_file: 28 * MB } } }));
+        return;
+      }
+      for (const [id, info] of Object.entries(infos)) {
+        if (url === `/containers/${id}/json`) {
+          res.end(JSON.stringify(info));
+          return;
+        }
+      }
+      res.statusCode = 404;
+      res.end("{}");
+    });
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      const docker = dockerClient(socketTransport(sock, 60_000), { installLabel: cfg.installLabel, volume: cfg.packVolume, network: cfg.network });
+      const readings = await inspectContainerReadings(docker, {
+        installLabel: cfg.installLabel,
+        statsTimeoutMs: 120,
+        passTimeoutMs: 1_000,
+      });
+      await hungClosed;
+      expect(readings.containers["test-ok"]?.memoryBytes).toBe(100 * MB);
+      // Hung container omits memoryBytes (never 0) while keeping its configured limits.
+      expect("memoryBytes" in readings.containers["test-hung"]!).toBe(false);
+      expect(readings.containers["test-hung"]?.memoryLimitBytes).toBe(GB);
+      expect(readings.containers["test-hung"]?.logLimitBytes).toBe(10 * MB);
+    } finally {
+      srv.closeAllConnections();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+
+    // Whole-pass cap: once the pass budget expires, remaining containers skip /stats while keeping their limits and labels.
+    const fake = new FakeDaemon();
+    for (let i = 0; i < 9; i++) {
+      const c = fake.addPlain(`test-hung-${i}`, { [LABEL]: "test" });
+      c.memoryLimit = 512 * MB;
+      c.logConfig = CAP;
+    }
+    const baseDocker = clientOf(fake);
+    let virtualNow = 1_000;
+    let statsCalls = 0;
+    const hungDocker: Pick<typeof baseDocker, "listOurs" | "stats"> = {
+      listOurs: () => baseDocker.listOurs(),
+      stats: () => {
+        statsCalls++;
+        virtualNow += 60;
+        return new Promise(() => undefined);
+      },
+    };
+    const capped = await inspectContainerReadings(hungDocker, {
+      installLabel: cfg.installLabel,
+      nowMs: () => virtualNow,
+      statsTimeoutMs: 50,
+      passTimeoutMs: 180,
+    });
+    // After 3 calls virtualNow reaches passDeadline (1_000 + 180), so the remaining 6 containers skip /stats immediately.
+    expect(statsCalls).toBe(3);
+    expect(Object.keys(capped.containers)).toHaveLength(9);
+    for (const r of Object.values(capped.containers)) {
+      expect("memoryBytes" in r).toBe(false);
+      expect(r.memoryLimitBytes).toBe(512 * MB);
+    }
+  });
+
+  test("unanswered /stats never blocks startup, settle, outage recovery or move completion (BOS-4655)", async () => {
+    const fake = new FakeDaemon();
+    fake.addLive("blue", "0.1.0-beta.8", { running: true, live: true });
+    const baseDocker = clientOf(fake);
+    let statsSettled = false;
+    const neverStatsDocker: Pick<typeof baseDocker, "listOurs" | "stats"> = {
+      listOurs: () => baseDocker.listOurs(),
+      stats: () =>
+        new Promise<ContainerStats | null>(() => undefined).finally(() => {
+          statsSettled = true;
+        }),
+    };
+    const cache = createContainerReadingsCache(
+      () => inspectContainerReadings(neverStatsDocker, { installLabel: cfg.installLabel, statsTimeoutMs: 60_000, passTimeoutMs: 60_000 }),
+      () => undefined,
+    );
+
+    // Non-blocking startup + settle: watchman recovery starts immediately while /stats is still unanswered.
+    let recoveryTicks = 0;
+    let firstStartDone = false;
+    void cache.refresh();
+    const coordinator = createUpdaterCoordinator({
+      initialReady: false,
+      watch: {
+        tick: async () => {
+          recoveryTicks++;
+          return {
+            version: 1,
+            enabled: true,
+            checkedAt: new Date().toISOString(),
+            state: "healthy",
+            consecutiveFails: 0,
+            alertChannel: "none",
+            heartbeatConfigured: false,
+            downSince: null,
+            pausedUntil: null,
+            lastIncident: null,
+          };
+        },
+        waitIdle: async () => undefined,
+        isRecovering: () => false,
+      },
+      runSettle: async (atStart, markInitialReady) => {
+        if (atStart) {
+          firstStartDone = true;
+          markInitialReady();
+        }
+        void cache.refresh();
+      },
+    });
+    await coordinator.settle(true);
+    expect(statsSettled).toBe(false);
+    expect(firstStartDone).toBe(true);
+    expect(coordinator.isInitialReady()).toBe(true);
+    expect(coordinator.isBusy()).toBe(false);
+    expect(recoveryTicks).toBe(1);
+
+    // Non-blocking move finally: runMove finishes while refreshContainerReadings is still pending.
+    const state = stateStore(tmpDir("move-nonblock"));
+    let refreshTriggered = false;
+    let refreshSettled = false;
+    await runMove(
+      {
+        cfg,
+        docker: baseDocker,
+        state,
+        refreshContainerReadings: () => {
+          refreshTriggered = true;
+          return new Promise<void>(() => undefined).finally(() => {
+            refreshSettled = true;
+          });
+        },
+      },
+      { version: "0.1.0-beta.8", serverDigest: `sha256:${"0".repeat(64)}` },
+    );
+    expect(refreshTriggered).toBe(true);
+    expect(refreshSettled).toBe(false);
   });
 });

@@ -104,25 +104,54 @@ export type UpdaterContainerReadings = {
 };
 
 const STOPPED_STATES = new Set(["exited", "created", "dead"]);
+/** BOS-4655: per-container /stats timeout so one unanswered Docker call leaves memoryBytes out instead of stalling for 60 s. */
+export const DEFAULT_STATS_TIMEOUT_MS = 3_000;
+/** BOS-4655: cap on a full container-readings pass so multiple stuck containers cannot add up to minutes. */
+export const DEFAULT_PASS_TIMEOUT_MS = 15_000;
+const STATS_CONCURRENCY = 4;
 
 function containerName(c: ContainerInfo): string | null {
   const n = (c.Name ?? "").replace(/^\/+/, "");
   return NAME_RE.test(n) ? n : null;
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  const limit = Math.max(1, timeoutMs);
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`container stats timed out after ${limit} ms`)), limit);
+    timer.unref();
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
+}
+
 /**
  * Reads memory in use, configured memory limit, log driver and log limit for every container carrying this install's label.
- * Throws if listing containers fails so the caller keeps the previous snapshot; a per-container stats failure leaves that
- * container's `memoryBytes` out (never 0) while still reporting the other containers and configured limits.
+ * Throws if listing containers fails so the caller keeps the previous snapshot; a per-container stats failure or timeout
+ * leaves that container's `memoryBytes` out (never 0) while still reporting the other containers and configured limits.
+ * Each `/stats` call is bounded by `statsTimeoutMs` and the whole pass is capped by `passTimeoutMs`.
  */
 export async function inspectContainerReadings(
   docker: Pick<Docker, "listOurs" | "stats">,
-  opts: { installLabel: string; dbContainer?: string; nowIso?: () => string },
+  opts: { installLabel: string; dbContainer?: string; nowIso?: () => string; nowMs?: () => number; statsTimeoutMs?: number; passTimeoutMs?: number },
 ): Promise<UpdaterContainerReadings> {
+  const nowMs = opts.nowMs ?? Date.now;
+  const statsTimeoutMs = opts.statsTimeoutMs ?? DEFAULT_STATS_TIMEOUT_MS;
+  const passTimeoutMs = opts.passTimeoutMs ?? DEFAULT_PASS_TIMEOUT_MS;
+  const passDeadline = nowMs() + passTimeoutMs;
   const [, installValue = ""] = opts.installLabel.split("=", 2);
   const install = INSTALL_RE.test(installValue) ? installValue : "";
   const list = await docker.listOurs();
   const containers: Record<string, UpdaterContainerReading> = {};
+  const running: Array<{ id: string; reading: UpdaterContainerReading }> = [];
 
   for (const c of list) {
     const name = containerName(c);
@@ -133,12 +162,7 @@ export async function inspectContainerReadings(
     if (STOPPED_STATES.has(status) && c.State?.Running !== true) {
       reading.memoryBytes = 0;
     } else {
-      try {
-        const mem = memoryUsageBytes(await docker.stats(c.Id));
-        if (mem !== undefined) reading.memoryBytes = mem;
-      } catch {
-        // Failed stats read: leave memoryBytes out (never 0).
-      }
+      running.push({ id: c.Id, reading });
     }
 
     const memLimit = c.HostConfig?.Memory;
@@ -175,6 +199,24 @@ export async function inspectContainerReadings(
 
     containers[name] = reading;
   }
+
+  let next = 0;
+  const worker = async () => {
+    while (next < running.length) {
+      const idx = next++;
+      const item = running[idx]!;
+      const remaining = passDeadline - nowMs();
+      if (remaining <= 0) return;
+      const budget = Math.min(statsTimeoutMs, remaining);
+      try {
+        const mem = memoryUsageBytes(await withTimeout(docker.stats(item.id, { timeoutMs: budget }), budget));
+        if (mem !== undefined) item.reading.memoryBytes = mem;
+      } catch {
+        // Failed or timed-out stats read: leave memoryBytes out (never 0).
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(STATS_CONCURRENCY, running.length) }, () => worker()));
 
   return {
     install,

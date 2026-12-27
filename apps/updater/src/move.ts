@@ -140,7 +140,7 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
     state.fail(err);
   } finally {
     await deps.refreshLogCaps?.().catch(() => undefined);
-    await deps.refreshContainerReadings?.().catch(() => undefined);
+    void deps.refreshContainerReadings?.().catch(() => undefined);
   }
 }
 
