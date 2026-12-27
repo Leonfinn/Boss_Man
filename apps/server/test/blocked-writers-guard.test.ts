@@ -23,7 +23,7 @@ const WRITERS: Array<{ file: string; kind: Kind; count: number; why: string }> =
   { file: "services/ticket-links.ts", kind: "to-blocked", count: 1, why: "addTicketDependency with hold: moves the ticket a card holds to Blocked; every caller passes a decision (checked below), so it waits on an answer" },
   { file: "services/work.ts", kind: "update-state-blocked", count: 1, why: "a parent that asked for a sub-task's result waits on it until done; a sub-task is a short, named help request, the parent's own work already running or assigned" },
   { file: "mcp-tickets.ts", kind: "hold", count: 1, why: "raise_decision / plan card on a ticket: waits on the owner's answer" },
-  { file: "services/decisions.ts", kind: "hold", count: 4, why: "a card an agent raised with blocksTicketId (also the extra tickets it blocks, a plan card and the risk-review card): waits on the owner's answer" },
+  { file: "services/decisions.ts", kind: "hold", count: 5, why: "a card holding a ticket for an answer: raise_decision with blocksTicketId and alsoBlocksTicketIds, a new plan card, re-holding on the same open plan card when resent (BOS-4810), and re-holding when the owner takes back an answer" },
   { file: "services/loop-guards.ts", kind: "hold", count: 1, why: "the stuck-review guard's own card: the review loop stops until the owner answers" },
 ];
 
