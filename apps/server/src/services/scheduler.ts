@@ -1654,6 +1654,9 @@ export function schedulerService(
       // A plan-first ticket starts in plan mode until its plan is approved (R40). Plan mode is the assignee's: a reviewer is never put in it (BOS-371),
       // and neither is the approver woken to answer the plan card, or any other run that is not the planner's (BOS-4425).
       ...(ticket?.planFirst && !ticket.planApprovedAt && ticket.assigneeAgentId === agent.id && !reply && w.reason !== REVIEW_REASON ? { mode: "plan" as const } : {}),
+      ...(ticket?.planApprovedAt && ticket.assigneeAgentId === agent.id ? { leavePlanMode: true } : {}),
+      // A chat's plan request is an ordinary card, and a ticketless one has nothing to wake.
+      ...(!chat && runTicketId ? { planWakes: true } : {}),
       ...(ticket?.repoUrl && workTicketId && !copy ? { workspace: { projectId: ticket.projectId, ticketId: workTicketId, repoUrl: ticket.repoUrl, baseRef: ticket.defaultBranch } } : {}),
       ...(copy ? { workspace: { projectId: copy.projectId, ticketId: copy.ticketId, repoUrl: copy.repoUrl, baseRef: copy.baseRef, review: true } } : {}),
       // BOS-4472: a run with no checkout (a no-repo ticket, a run with no ticket) still gets a kept BOSSMAN_SCRATCH:
