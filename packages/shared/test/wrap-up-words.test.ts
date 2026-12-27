@@ -143,6 +143,12 @@ describe("wrapUpEndWords: the notice for every way a wrap-up ends (BOS-2672)", (
   it("says no update was waiting only for a wrap-up tied to nothing", () => {
     for (const e of ENDS) expect(/no update was waiting/i.test(wrapUpEndWords(e.end, "11:52").body)).toBe(e.end.how === "standalone");
   });
+
+  it("a gave-up wrap-up names the blocker when one is given (BOS-4751)", () => {
+    const w = wrapUpEndWords({ how: "gave-up", step: "runner", didNot: "start within 10 minutes of the trial's end", why: "waiting for BOS-7 to go live: it fixes the runner update itself." }, "11:52");
+    expect(w.title).toBe("Wrap-up lifted: the runner update did not start within 10 minutes of the trial's end");
+    expect(w.body).toContain("It was held up: waiting for BOS-7 to go live: it fixes the runner update itself. Work has restarted.");
+  });
 });
 
 // BOS-2786 row J: Boss Man started the wrap-up itself for a runner update queued behind a trial. It says so, when it asks

@@ -38,15 +38,15 @@ const RAISE_SERVER: Record<string, string> = {
   deployLatest: "the owner's own press: raise() heads the card Held and recommends Not now (holdCardLead)",
 };
 const RAISE_RUNNER: Record<string, string> = {
-  raiseRunner: "the one runner raise: runnerBlocker reports the hold (heldFor(runner_update)); askAnyway cards get the Held lead from raise()",
+  raiseRunner: "the one runner raise: runnerBlocker reports the hold (runnerBlockerDetail checks heldFor(runner_update)); askAnyway cards get the Held lead from raise()",
 };
 const RAISE_RUNNER_CALLERS: Record<string, string> = {
   releaseRunnerDue: "automatic: raiseRunner without askAnyway, so it waits while held",
-  updateRunners: "the owner's press: runnerBlocker queues it while held, before raiseRunner is reached",
+  updateRunners: "the owner's press: runnerBlocker (via runnerBlockerDetail) queues it while held, before raiseRunner is reached",
 };
 const SENDS: Record<string, string> = {
   releaseHeldServer: "an owner-approved deploy waiting behind a runner update: returns while heldFor(server_deploy)",
-  releaseRunnerDue: "the owner's queued press: returns while runnerBlocker (which reads the hold) says so",
+  releaseRunnerDue: "the owner's queued press: returns while runnerBlockerDetail (which reads the hold) reports a blocker",
   send: "the owner answered a card: their decision, made on a card that already carried the hold's wording",
   restartServer: "a restart of the live version, not an update: nothing to hold",
 };
@@ -68,10 +68,11 @@ describe("every update offer path asks the owner hold (DR-076 A)", () => {
     // BOS-3039: the finish-the-update card says "rebuild", so it waits on the hold too (raised via raiseOwnerTodo)
     expect(body("syncFinishRebuild")).toMatch(/heldFor\(db, "server_deploy", checkout\)[\s\S]*raiseOwnerTodo\(/);
     expect(body("raise")).toContain("holdCardLead(");
-    expect(body("runnerBlocker")).toContain('heldFor(db, "runner_update"');
+    expect(body("runnerBlockerDetail")).toContain('heldFor(db, "runner_update"');
+    expect(body("runnerBlocker")).toContain("runnerBlockerDetail(");
     expect(body("raiseRunner")).toMatch(/runnerBlocker\(a\)[\s\S]*raise\("runner"/);
     expect(body("releaseHeldServer")).toMatch(/heldFor\(db, "server_deploy"[\s\S]*writeRequest\(/);
-    expect(body("releaseRunnerDue")).toMatch(/runnerBlocker\(a\)\) return;[\s\S]*writeRequest\(/);
+    expect(body("releaseRunnerDue")).toMatch(/runnerBlockerDetail\(a\)[\s\S]*if \(blocker\)[\s\S]*return;[\s\S]*writeRequest\(/);
     expect(body("updateRunners")).toMatch(/runnerBlocker\(a\)[\s\S]*raiseRunner\(/);
   });
 });
