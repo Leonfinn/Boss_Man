@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
 import { ReleaseWindowLines, type ReleaseWindow } from "../src/pages/MergeQueue";
+import { windowClosesSentence, windowLabel, windowWhy, type ReleaseWindowOpen } from "../../server/src/services/release-window";
 
 // BOS-3211: while a release window is open, the Merges tab says so above the line: workflow-file changes wait, why (the
 // docs check on main) and when it closes. This renders the real component with the real styles.css in a headless browser at
@@ -49,19 +50,22 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `merge-queue-release-window-${name}.png`) : null);
 
-const one: ReleaseWindow = {
-  projectId: "p1",
-  project: "Development",
-  label: "release window (closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC)",
-  closes: "It closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC.",
-  why: "The docs check up to 0123456789ab reached main at 2 Dec 10:00 UTC. A Release can only use it while main's workflow files and the docs-check line in CHANGELOG.md stay as they are, so approved changes to .github/workflows/ and that line wait until a Release run releases or is refused.",
+const open = (over: Partial<ReleaseWindowOpen> = {}): ReleaseWindowOpen => ({
+  record: "0123456789abcdef0123456789abcdef01234567",
+  openedAt: "2026-12-02T10:00:00.000Z",
   closesBy: "2026-12-03T22:00:00.000Z",
+  ...over,
+});
+const win = (projectId: string, project: string, over: Partial<ReleaseWindowOpen> = {}): ReleaseWindow => {
+  const w = open(over);
+  return { projectId, project, label: windowLabel(w), closes: windowClosesSentence(w), why: windowWhy(w), closesBy: w.closesBy };
 };
-const two: ReleaseWindow = { ...one, projectId: "p2", project: "Website", closes: "It closes when the Release run going now releases or is refused, or at 3 Dec 22:00 UTC." };
+const hm = { runId: 12, url: "https://github.example.com/runs/12", version: "0.1.0-beta.5", failedAt: "2026-12-11T10:21:24.000Z" };
+const one = win("p1", "Development");
+const two = win("p2", "Website", { runGoing: { id: 7, url: "https://github.example.com/runs/7" } });
 // BOS-4881: the two half-made cases, with and without a Release run going now.
-const halfWhy = "A half-made release of 0.1.0-beta.5 is waiting to be finished: its Release run failed after adding the version tags to the images, so approved changes to .github/workflows/ and the docs-check line in CHANGELOG.md wait until a Release run finishes the release (record 0123456789ab).";
-const half: ReleaseWindow = { ...one, projectId: "p3", project: "Half", why: halfWhy, closes: "It closes when a Release run finishes the release, or at 3 Dec 22:00 UTC." };
-const halfGoing: ReleaseWindow = { ...half, projectId: "p4", project: "Half going", closes: "A Release run is going now. It closes when a Release run finishes the release, or at 3 Dec 22:00 UTC." };
+const half = win("p3", "Half", { halfMade: hm });
+const halfGoing = win("p4", "Half going", { halfMade: hm, runGoing: { id: 13, url: "https://github.example.com/runs/13" } });
 
 const page = (windows: ReleaseWindow[]) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseWindowLines windows={windows} />)}<p id="after">next</p></main></body></html>`;
 
@@ -96,7 +100,8 @@ describe.skipIf(!browser)("merge queue release window line in a real browser (BO
         const [line, ...rest] = await p.evaluate(read);
         expect(rest).toHaveLength(0);
         expect(line!.text).toMatch(/^Release window open: changes to workflow files or the docs-check line wait\. The docs check up to 0123456789ab reached main/);
-        expect(line!.text).toContain("It closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC.");
+        expect(line!.text.endsWith("wait until a Release run releases or is refused. It closes when a Release run releases or is refused, or at 3 Dec 22:00 UTC.")).toBe(true);
+        expect(line!.text).not.toContain("It It");
         expect(line!.role).toBe("status");
         expect(line!.inside).toBe(true);
         expect(line!.overflow).toBeLessThanOrEqual(1);
@@ -109,7 +114,8 @@ describe.skipIf(!browser)("merge queue release window line in a real browser (BO
         await p.setContent(page([one, two]), { waitUntil: "load" });
         const both = await p.evaluate(read);
         expect(both.map((l) => l.text.split(":")[0])).toEqual(["Release window open in Development", "Release window open in Website"]);
-        expect(both[1]!.text).toContain("It closes when the Release run going now releases or is refused, or at 3 Dec 22:00 UTC.");
+        expect(both[1]!.text.endsWith("wait until a Release run releases or is refused. It closes when the Release run going now releases or is refused, or at 3 Dec 22:00 UTC.")).toBe(true);
+        expect(both[1]!.text).not.toContain("It It");
         for (const l of both) {
           expect(l.inside).toBe(true);
           expect(l.overflow).toBeLessThanOrEqual(1);
@@ -121,13 +127,15 @@ describe.skipIf(!browser)("merge queue release window line in a real browser (BO
         expect(halves).toHaveLength(2);
         for (const l of halves) {
           expect(l.text).not.toContain("It a half-made");
+          expect(l.text).not.toContain("It It");
+          expect(l.text).not.toContain("; closes");
           expect(l.text.match(/half-made release/g)).toHaveLength(1);
-          expect(l.text).toContain("It closes when a Release run finishes the release, or at 3 Dec 22:00 UTC.");
           expect(l.inside).toBe(true);
           expect(l.overflow).toBeLessThanOrEqual(1);
         }
+        expect(halves[0]!.text.endsWith(". It closes when a Release run finishes the release, or at 3 Dec 22:00 UTC.")).toBe(true);
         expect(halves[0]!.text).not.toContain("A Release run is going now.");
-        expect(halves[1]!.text).toContain("A Release run is going now. It closes when a Release run finishes the release, or at 3 Dec 22:00 UTC.");
+        expect(halves[1]!.text.endsWith(". A Release run is going now. It closes when a Release run finishes the release, or at 3 Dec 22:00 UTC.")).toBe(true);
 
         // None open: nothing at all.
         await p.setContent(page([]), { waitUntil: "load" });
