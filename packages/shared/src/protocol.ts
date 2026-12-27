@@ -3,6 +3,7 @@
 // the runner's journal until the server acknowledges it, and is replayed after a
 // reconnect. The server stores events idempotently by (runner, seq).
 import { z } from "zod";
+import { CHATGPT_CALLBACK_MAX, ChatgptReading } from "./chatgpt-signin.js";
 import { RUN_MESSAGE_MAX } from "./owner-message.js";
 import { FOLDER_KEYS } from "./folder-ceilings.js";
 import { formatMemoryBytes, MIB_BYTES } from "./memory-bytes.js";
@@ -25,9 +26,9 @@ export function cutPermissionDetail(text: string): string {
   return text.slice(0, PERMISSION_DETAIL_MAX - DETAIL_TAIL - DETAIL_CUT_MARK.length) + DETAIL_CUT_MARK + text.slice(-DETAIL_TAIL);
 }
 
-/** One window of Google's Antigravity allowance on the wire (BOS-3379); `resetsAt` is ISO or null. */
+/** One window of Google's Antigravity allowance on the wire (BOS-3379, BOS-4098); `resetsAt` is ISO or null. */
 const AgyWindowWire = z.object({
-  group: z.enum(["gemini", "partner"]),
+  group: z.string().min(1).max(64).regex(/^[a-z0-9_]+$/),
   window: z.enum(["five_hour", "weekly"]),
   remainingFraction: z.number().min(0).max(1),
   resetsAt: z.string().max(40).nullable(),
@@ -149,7 +150,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     type: z.literal("runner.antigravity"),
     version: z.string().max(60).nullable(),
     signedIn: z.union([z.boolean(), z.literal("unknown")]),
-    windows: z.array(AgyWindowWire).max(8),
+    windows: z.array(AgyWindowWire).max(32),
     readAt: z.string().max(40),
     error: z.string().max(300).optional(),
     /** The owner pressed Sign out on this runner and hasn't signed in since: not signed in is expected, not a lapse. */
@@ -161,6 +162,11 @@ export const RunnerEvent = z.discriminatedUnion("type", [
      */
     stopped: z.object({ reason: z.string().min(1).max(700), sure: z.boolean() }).optional(),
   }),
+  /**
+   * BOS-4885: the runner's ChatGPT sign-in, on every change, each renewal and each check. Strict, with no field that could
+   * carry a token, a code or a link: the login itself never leaves the runner.
+   */
+  ChatgptReading,
   // The models an agent kind offers, from its ACP session's model option (R60).
   z.object({
     type: z.literal("runner.models"),
@@ -342,6 +348,10 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     boardToolsOnly: z.boolean().optional(),
     /** Start in plan mode (R40): the agent plans and asks for approval before changing anything. */
     mode: z.enum(["plan"]).optional(),
+    /** BOS-4818: the ticket's plan is approved, so a reopened session still in plan mode leaves it. An older runner ignores this. */
+    leavePlanMode: z.boolean().optional(),
+    /** BOS-4818: a plan answer wakes this run's ticket, so an unanswered plan ends the turn; absent, it is denied. */
+    planWakes: z.boolean().optional(),
     /** Git workspace (R38): the run works in the ticket's worktree instead of cwd. */
     workspace: z.object({ projectId: Uuid, ticketId: Uuid, repoUrl: z.string(), baseRef: z.string(), review: z.boolean().optional() }).optional(),
     /**
@@ -501,6 +511,16 @@ export const RunnerCommand = z.discriminatedUnion("type", [
   z.object({ type: z.literal("antigravity.signin.code"), requestId: z.string(), code: z.string().min(1).max(AGY_CODE_MAX) }),
   z.object({ type: z.literal("antigravity.signout"), requestId: z.string() }),
   z.object({ type: z.literal("antigravity.usage"), requestId: z.string() }),
+  /**
+   * BOS-4885, signing in with ChatGPT. `signin.start` replies with OpenAI's link and needs the owner's consent to unattended
+   * runs; `freshAccount` registers anew instead of reusing the account signed in with before. `signin.finish` takes the
+   * 127.0.0.1 address the owner's browser ended on: it holds a one-time code, so neither side logs or stores it. `signout`
+   * removes the login here and ends it at OpenAI; `check` renews it if OpenAI allows that now, and replies with a reading.
+   */
+  z.object({ type: z.literal("chatgpt.signin.start"), requestId: z.string(), unattendedConsent: z.literal(true), freshAccount: z.boolean().optional() }),
+  z.object({ type: z.literal("chatgpt.signin.finish"), requestId: z.string(), address: z.string().min(1).max(CHATGPT_CALLBACK_MAX) }),
+  z.object({ type: z.literal("chatgpt.signout"), requestId: z.string() }),
+  z.object({ type: z.literal("chatgpt.check"), requestId: z.string() }),
   /** Check the runner's add-ons (docs/12); answered with AddonReport[]. Sent only to runners with the "addons" feature. */
   z.object({ type: z.literal("addons.check"), requestId: z.string() }),
   /**
@@ -650,7 +670,9 @@ export type RunSetupStep = Extract<RunnerMessage, { type: "run.setup" }>["step"]
 export const RUN_SETUP_REPEAT_MS = 30_000;
 
 /** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. "opencode-store-usage" (BOS-4508): counts an OpenCode run's tokens from OpenCode's own session store, so the server records since when this runner's OpenCode 1.x runs read low only by the title call. */
-export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run"] as const;
+export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run", "chatgpt-signin"] as const;
+/** BOS-4885: the server sends ChatGPT sign-ins and checks only to a runner whose hello lists this. */
+export const CHATGPT_SIGNIN_FEATURE = "chatgpt-signin";
 /** BOS-4508: the runner counts OpenCode runs from OpenCode's own session store (BOS-4505), so the server tells runs after this from older last-call-only runs. */
 export const OPENCODE_STORE_USAGE_FEATURE = "opencode-store-usage";
 /**

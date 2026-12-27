@@ -60,7 +60,7 @@ import { addonsService, mergeHostAddons, unknownAddons } from "./services/addons
 import { probeColours } from "./services/bluegreen.js";
 import { createStallMonitor } from "./services/stall-monitor.js";
 import { isHandlerTimeout, ownerRouteTiming, timeoutReply } from "./services/owner-route-timing.js";
-import { dailyBackupService } from "./services/daily-backup.js";
+import { dailyBackupService, trueNasProject } from "./services/daily-backup.js";
 import { tokenExpiryService } from "./services/token-expiry.js";
 import { hostWarningService } from "./services/host-warnings.js";
 import { openTicketNaming } from "./services/owner-follow-up.js";
@@ -126,11 +126,13 @@ import { portalRoutes, sendLogo, type PortalLimits } from "./portal.js";
 import { TicketImageError, ticketImagesService } from "./services/ticket-images.js";
 import { NOTE_KEEP_MAX, NOTE_PASTE_MAX, shrinkNote } from "./services/long-note.js";
 import { ChatError, chatService } from "./services/chat.js";
+import { chatgptSigninService } from "./services/chatgpt-signin.js";
 import { chatTraceService } from "./services/chat-trace.js";
 import type { TraceUpdate } from "./services/chat-trace.js";
 import { paService } from "./services/pa.js";
 import { dashboardService } from "./services/dashboard.js";
 import { mergeQueueService, runningCheckJobs, endedMergePlaces } from "./services/merge-queue.js";
+import { seatWaitReasonFor } from "./services/seat-wait-reason.js";
 import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
@@ -196,6 +198,7 @@ import { wikiRoutes } from "./routes/wiki.js";
 import { skillRoutes } from "./routes/skills.js";
 import { policyRoutes } from "./routes/policy.js";
 import { projectRoutes } from "./routes/projects.js";
+import { chatgptSigninRoutes } from "./routes/chatgpt-signin.js";
 import { spendReportRoutes } from "./routes/spend-report.js";
 import { judgeReportRoutes } from "./routes/judge-report.js";
 import { featureRoutes } from "./routes/features.js";
@@ -972,6 +975,9 @@ export async function buildApp(opts: AppOptions) {
     planShares: () => planShareAccuracy(db, new Date()),
     addons: addonFacts,
     hostFacts: () => hostFacts.sync(),
+    // BOS-4721: the same stored host reports the Server health disk card reads.
+    dockerDf: () => hostFacts.dockerDf(),
+    backupsReport: () => hostFacts.backupsReport(),
     commit: process.env.BOSSMAN_COMMIT || "dev",
     startedAt: new Date(STARTED_AT),
     now: opts.now,
@@ -1518,6 +1524,10 @@ export async function buildApp(opts: AppOptions) {
     },
     now: opts.now,
   });
+  // The owner's ChatGPT sign-in (BOS-4885): its card, and what a runner that comes back is asked. A failure is logged, never retried as a bad event.
+  const chatgpt = chatgptSigninService(db, { runners, raise: (a) => alerts.raise(a), clear: () => clearing.check(), sync: () => notes.syncDecisions() });
+  runners.setChatgptSigninHook((companyId, lapsed) => chatgpt.afterReading(companyId, lapsed).catch((err) => app.log.error({ err, companyId }, "ChatGPT sign-in reading failed")));
+  runners.onConnect((runnerId) => chatgpt.onConnect(runnerId).catch((err) => app.log.error({ err, runnerId }, "asking a runner about its ChatGPT sign-in failed")));
   // The stuck-work ledger (DR-085, BOS-3245): deadlines from stored rows, one fault card per key on the ladder, the
   // delivering wake's receipt. main.ts runs its pass every minute on the leader.
   // BOS-4499: the live merge phases (review.runningMerges, built below); read lazily since review is built after the ledger.
@@ -1620,6 +1630,7 @@ export async function buildApp(opts: AppOptions) {
     },
     composeCmd: () => hostFacts.value("compose.cmd"),
     imageInstall: () => process.env.BOSSMAN_IMAGE_INSTALL === "1",
+    appProject: () => trueNasProject(process.env),
     log: (m) => app.log.warn(m),
   });
   // BOS-2825: a git or Claude token whose own end date is a week away gets one owner card, raised by main.ts's leader timer.
@@ -1727,7 +1738,7 @@ export async function buildApp(opts: AppOptions) {
     notify: (agentId, input) => scheduler.notify(agentId, input),
     log: (m) => app.log.warn(m),
   });
-  // The release window (BOS-3211): from the docs-check record on main until the next Release run ends, workflow-file merges wait.
+  // The release window (BOS-3211): from the docs-check record on main until a Release run releases or is refused (skipped green runs leave it open), workflow-file merges wait.
   const releaseWindow = releaseWindowService(db, {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
@@ -1822,6 +1833,11 @@ export async function buildApp(opts: AppOptions) {
       const out = new Map<string, number>();
       for (const p of await db.select({ id: projects.id }).from(projects).where(eq(projects.companyId, companyId))) (trainFacts(p.id)?.waiting ?? []).forEach((id, i) => out.set(id, i + 1));
       return out;
+    },
+    // BOS-4217: why a ticket waits for a place: its newest merge-line seat hold, or worked out now when it has none yet.
+    seatWaitReason: async (ticketId) => {
+      const a = await seatWaitReasonFor(db, ticketId).catch(() => null);
+      return a ? { reason: a.why, detail: a.detail } : null;
     },
     // BOS-1486: the live reasons a merge waits, so the screen never says "waiting for a slot" for another cause.
     runnerConnected: async (companyId) => {
@@ -2829,6 +2845,8 @@ export async function buildApp(opts: AppOptions) {
       if (clash) return reply.code(409).send({ error: "already_exists", message: `There's already a funding source called ${b.name}.` });
       const problem = fundingComboError(b.kind ?? cur.kind, b.provider ?? cur.provider);
       if (problem) return reply.code(400).send({ error: "invalid_request", message: problem });
+      const signedIn = (b.kind ?? cur.kind) !== cur.kind || (b.provider ?? cur.provider) !== cur.provider ? await chatgpt.inUse(id) : null;
+      if (signedIn) return reply.code(409).send({ error: "chatgpt_signin", message: signedIn });
       // BOS-4260: a key attached for one provider belongs to that provider, so a provider change without a new key
       // clears it instead of sending the old provider's key to the new one.
       const providerChanged = b.provider !== undefined && b.provider !== cur.provider;
@@ -2869,6 +2887,7 @@ export async function buildApp(opts: AppOptions) {
     owner.delete("/api/funding-sources/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
       const [before] = await db.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));
+      const chatgptRunners = await chatgpt.signedInFor(id);
       const r = await funding.remove(id);
       if (!r) return reply.code(404).send({ error: "not_found" });
       if (r === "has_history") return reply.code(409).send({ error: "has_history", message: "This source has recorded spend or quota readings, and deleting it would erase them. Edit it instead, or move its agents to another source." });
@@ -2895,7 +2914,7 @@ export async function buildApp(opts: AppOptions) {
           },
         };
       }
-      return r;
+      return chatgptRunners.length ? { ...r, chatgptSignOut: await chatgpt.signOutAll(chatgptRunners) } : r;
     });
 
     owner.get("/api/funding-sources/:id/status", async (req, reply) => {
@@ -3067,6 +3086,8 @@ export async function buildApp(opts: AppOptions) {
 
     // Projects, their review policy, spend, checks and brief, and the setup wizard: routes/projects.ts, on this owner scope.
     projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, githubCi: { releasePreflight: (projectId, reason) => ciPreflight.releaseProject(projectId, reason), startCiWaiters: (projectId) => review.startCiWaiters(projectId), releaseHolds: () => review.releaseHolds(), notify: (n) => notes.notify(n) }, now: opts.now });
+
+    chatgptSigninRoutes(owner, chatgpt);
 
     // The Spend page's read (BOS-2194): routes/spend-report.ts.
     spendReportRoutes(owner, db, { now: opts.now });

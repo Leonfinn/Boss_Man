@@ -382,8 +382,8 @@ export type Ticket = {
   checkLine?: string | null;
   /** BOS-4423: the words for a ticket whose push for GitHub's CI before review waits for GitHub write budget. */
   githubBudgetWait?: string | null;
-  /** BOS-4231: with reviewStage "checking", its quick check has passed and GitHub's CI before review is held: on a merge-check fix, or because the git host refused the push or was unreachable. */
-  checkDeferred?: { why: "push" | "fix"; fixes: string[] } | null;
+  /** BOS-4231: with reviewStage "checking", its quick check has passed and GitHub's CI before review is held: on a merge-check fix, or because the git host refused the push or was unreachable. BOS-4621 adds the host's own words for a refused push. */
+  checkDeferred?: { why: "push" | "fix"; fixes: string[]; hostWords?: string } | null;
   /** BOS-2435: the git host's build result for a card in Review; null with no git host or no branch. */
   build?: { state: "passed" | "failed" | "running" | "none" | "unavailable"; failing: string[] } | null;
   /** A reviewer passed it but holds the merge (BOS-808). */
@@ -503,6 +503,8 @@ export type FundingStatus = {
   } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
+  /** For a Google subscription, the last 7 days' tokens and runs split by allowance model group (BOS-4098). */
+  byGroup?: Array<{ group: string; label: string; runs: number; tokens: TokenBreakdown }>;
   /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the window) that were served by an OpenCode major below 2 and not counted from OpenCode's own store (1.x counts only the last model call; a run whose version is not known reads low too); null when every such run was counted from the store, served by 2.x (every call counted), or no run is OpenCode. Each run is judged by the histories in force when it started, not the runner's current version. The card says those runs read low and can't be corrected. */
   incompleteSince?: string | null;
   /** BOS-4508: the latest last-call-only OpenCode run in the window, so the old note can bound itself to its runs. */

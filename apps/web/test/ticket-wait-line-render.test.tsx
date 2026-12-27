@@ -15,7 +15,7 @@ const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
   evaluate: <T>(fn: () => T) => Promise<T>;
-  screenshot: (opts: { path: string }) => Promise<unknown>;
+  screenshot: (opts: { path: string; fullPage?: boolean }) => Promise<unknown>;
   close: () => Promise<void>;
 };
 type Browser = {
@@ -50,6 +50,11 @@ const mergedEnd = new Date(Date.now() + 3 * 86_400_000).toISOString();
 const merged: WaitLineTicket = { systemState: "watching", watchingFor: "No spam message reaches the inbox for three days", watchUntil: mergedEnd, watchEndsAt: mergedEnd, watchEndDefault: false };
 const blockedUntil: WaitLineTicket = { systemState: "blocked", blockedUntil: "2026-12-02T17:37:53Z", blockedUntilReason: "the vendor ships the fix on 12/2, then the agent retries the import" };
 const checking: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z" };
+// BOS-4621: a ticket held in review with its quick check passed and GitHub's CI deferred (a refused push, or an open fix).
+// The host words are real-shaped, as hostRefusalWords keeps them from the runner's push error.
+const checkingDeferredPush: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z", checkDeferred: { why: "push", fixes: [], hostWords: "Your account is suspended. Please visit https://support.github" } };
+const checkingDeferredUnreachable: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z", checkDeferred: { why: "push", fixes: [], hostWords: "Failed to connect to github.com port 443 after 75001 ms: Couldn't connect to server" } };
+const checkingDeferredFix: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z", checkDeferred: { why: "fix", fixes: ["BOS-4230"] } };
 // BOS-3157: the same watching facts, with an open owner card, in a block of its own.
 const card = { id: "card-1", question: "Shall I keep watching another week?" };
 // BOS-3163: a Blocked task that waits on another task (linked) or on an event.
@@ -63,6 +68,9 @@ const states: Record<string, [WaitLineTicket, WaitLineBlocker[], typeof card | n
   checking: [checking, [], null],
   // BOS-4423: the longest Being checked text, with the GitHub budget wait.
   "checking-budget": [{ ...checking, githubBudgetWait: "waiting for GitHub budget, next slot at 14:05 UTC" }, [], null],
+  "checking-deferred-push": [checkingDeferredPush, [], null],
+  "checking-deferred-unreachable": [checkingDeferredUnreachable, [], null],
+  "checking-deferred-fix": [checkingDeferredFix, [], null],
   "blocked-on-ticket": [onTask, onTaskLinks, null],
   "blocked-on-event": [onEvent, [], null],
 };
@@ -93,7 +101,7 @@ const read = () =>
 const devices = [
   { name: "brave-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
   { name: "safari-1550x1611", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
-  { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+  { name: "phone-380", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
 
 describe.skipIf(!browser)("the ticket page's wait line in a real browser (BOS-3077)", () => {
@@ -117,13 +125,26 @@ describe.skipIf(!browser)("the ticket page's wait line in a real browser (BOS-30
         }
         expect(got.find((g) => g.state === "blocked-on-ticket")?.text).toMatch(/^Blocked: waits on FERN-10 \(merged, watching\)\./);
         expect(got.find((g) => g.state === "blocked-on-event")?.text).toMatch(/^Blocked: waits for the next server update\./);
-        // BOS-3157: with a card open on the ticket, the line names the question and links to it, and never says nothing is needed.
+        // BOS-4621: a ticket really being checked keeps "Being checked"; a ticket held for deferred pre-review CI says its
+        // quick check passed and names why GitHub CI is held, on both causes.
+        expect(got.find((g) => g.state === "checking")?.text).toMatch(/^Being checked: its quick check is queued or running\./);
+        const deferredPush = got.find((g) => g.state === "checking-deferred-push")!;
+        expect(deferredPush.text).toMatch(/^Quick check passed, held for GitHub CI: GitHub refused Boss Man's push or could not be reached \(Your account is suspended\. Please visit https:\/\/support\.github\)\. Boss Man tries it again by itself\./);
+        expect(deferredPush.text).not.toContain("queued or running");
+        const deferredUnreachable = got.find((g) => g.state === "checking-deferred-unreachable")!;
+        expect(deferredUnreachable.text).toMatch(/^Quick check passed, held for GitHub CI: GitHub refused Boss Man's push or could not be reached \(Failed to connect to github\.com port 443 after 75001 ms: Couldn't connect to server\)\. Boss Man tries it again by itself\./);
+        expect(deferredUnreachable.text).not.toContain("queued or running");
+        expect(deferredUnreachable.text).not.toContain("Couldn't push the merge commit");
+        const deferredFix = got.find((g) => g.state === "checking-deferred-fix")!;
+        expect(deferredFix.text).toMatch(/^Quick check passed, held for GitHub CI: it waits on BOS-4230 \(which fixes the merge check\) to be merged and live\. It starts by itself once that is done\./);
+        expect(deferredFix.text).not.toContain("queued or running");
         expect(got.find((g) => g.state === "checking-budget")?.text).toContain("next slot at 14:05 UTC");
+        // BOS-3157: with a card open on the ticket, the line names the question and links to it, and never says nothing is needed.
         const withCard = got.find((g) => g.state === "watching-card")!;
         expect(withCard.text).toContain("One question needs your answer: Shall I keep watching another week?.");
         expect(withCard.text).not.toContain("asks anything of you");
         expect(got.find((g) => g.state === "watching")!.text).toContain("asks anything of you");
-        if (scratch) await page.screenshot({ path: `${scratch}/ticket-wait-line-${d.name}.png` });
+        if (scratch) await page.screenshot({ path: `${scratch}/ticket-wait-line-${d.name}.png`, fullPage: true });
       } finally {
         await page.close();
       }

@@ -1,10 +1,11 @@
-// `tsx src/claude-pack-main.ts`: the one-shot installer container (DR-050, BOS-972). Mounts the
+// `node --disable-sigusr1 --import tsx src/claude-pack-main.ts`: the one-shot installer container (DR-050, BOS-972). Mounts the
 // bossman-claude volume read-write at PACK_ROOT, reads the pinned package.json and lockfile from
 // the image at PACK_SOURCE, and installs the pack into a content-addressed folder: npm ci (integrity
 // hashes checked), `claude --version` (must match the pin), the canary (a real Claude session against
 // a local stand-in model, no network), and only then the READY marker. Exits 0 when a ready pack is
 // there afterwards, non-zero otherwise, so the launcher knows whether to mount the volume read-only.
 // Idempotent: a ready folder is left alone, and an update installs beside the old one.
+import "./sigusr1.js";
 import { copyFileSync } from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";

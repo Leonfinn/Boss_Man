@@ -354,6 +354,8 @@ jobs:
         run: scripts/image-tests.sh no-anthropic
       - name: Updater image - group 0 writes nothing, settings are required, /status needs the key (BOS-1225)
         run: scripts/image-tests.sh updater
+      - name: Updater downloads and verifies a real release from inside the container an install runs (BOS-4805)
+        run: UPDATER_FETCH_IMAGE=boss-man-updater:ci scripts/test-shell.sh scripts/updater-fetch.test.sh
       - name: Server image ships the separate migrate step
         run: docker run --rm --entrypoint sh boss-man-server:ci -c 'test -f dist/migrate.js && DATABASE_URL= node dist/migrate.js 2>&1 | grep -q "DATABASE_URL is required"'
       - name: Server image serves the web UI
@@ -551,7 +553,11 @@ jobs:
             git --version && pnpm --version && test "$(id -u)" = 1000
             # BOS-1606: the web tests need the playwright module; a worker image without it fails full checks on good code.
             playwright --version && node -e "require(\"playwright\")"
-            if command -v claude || command -v opencode; then echo "an agent binary is in the worker image"; exit 1; fi'
+            if command -v claude || command -v opencode; then echo "an agent binary is in the worker image"; exit 1; fi
+            # BOS-4449: no private Node (125 MB) and no hardened programs in a worker, which runs no agent.
+            if test -e /usr/local/lib/bossman/node-private || test -e /usr/local/lib/bossman/opencode; then echo "the worker image holds the private Node or OpenCode"; exit 1; fi
+            test "${BOSSMAN_HARDENED_PROGRAMS:-}" = 0'
+          docker image inspect --format 'check worker image: {{.Size}} bytes' boss-man-check-worker:ci
       - name: A worker refuses to start without a token file
         run: |
           if docker run --rm -e BOSSMAN_ROLE=check-worker -e BOSSMAN_URL=wss://example.com/api/check-worker/connect boss-man-check-worker:ci 2> err.txt; then echo "expected failure"; exit 1; fi
