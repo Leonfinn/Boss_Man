@@ -48,7 +48,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       // the runner's own database (agentId null) is in the OpenCode run history folder.
       const agentDatabases = (report.opencodeDatabases ?? []).filter((d) => d.agentId !== null);
       const opencodeSummary = agentDatabases.length ? summariseOpencodeDatabases(agentDatabases) : undefined;
-      const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders, ...(opencodeSummary ? { opencodeDatabases: opencodeSummary } : {}) } : undefined;
+      const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders, foldersReadAt: at.toISOString(), ...(opencodeSummary ? { opencodeDatabases: opencodeSummary } : {}) } : undefined;
       // BOS-4051: each ticket's kept scratch size, so a run on a ticket over the ceiling is told how big its folder is. A report
       // from an older runner has none and keeps the last ones.
       const diskScratch = report.scratch ? report.scratch.map((s) => ({ ticketId: s.ticketId, bytes: s.bytes })) : undefined;

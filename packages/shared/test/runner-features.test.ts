@@ -8,6 +8,7 @@ import { RUNNER_FEATURES } from "../src/protocol.js";
 // BOS-3681 adds "branch-state" (24): the runner answers workspace.branchState without reopening or diffing a copy.
 // BOS-4508 adds "opencode-store-usage" (25): the runner counts OpenCode runs from OpenCode's own store.
 // BOS-4618 adds "opencode-store-per-run" (26): the runner sends a per-run storeCounted mark on run.ended.
+// BOS-4885 adds "chatgpt-signin" (27): the runner can sign in with ChatGPT and keeps the login.
 const KNOWN_FEATURES = [
   "review-copy",
   "addons",
@@ -35,10 +36,11 @@ const KNOWN_FEATURES = [
   "trial-merge",
   "opencode-store-usage",
   "opencode-store-per-run",
+  "chatgpt-signin",
 ] as const;
 
 describe("RUNNER_FEATURES", () => {
-  it("lists exactly the 26 capability names the server and runner agree on", () => {
+  it("lists exactly the 27 capability names the server and runner agree on", () => {
     expect(RUNNER_FEATURES).toEqual([...KNOWN_FEATURES]);
   });
 

@@ -56,6 +56,28 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then scripts/check-awk.sh || true; fi
 changed="$(git diff --name-only "$base"...HEAD)" || { echo "FAIL  diff against $base"; return 1; }
 if [ -z "$changed" ]; then echo "PASS  nothing changed against $base"; return 0; fi
 
+# BOS-4943: on a real merge-queue commit (built by mergePhase("prepare") with HEAD^1 = merge-queue base and HEAD^2 = this
+# ticket's branch), pick affected apps/web browser tests from this ticket's own change against BOSSMAN_MERGE_BASE rather
+# than origin/main, so a non-web ticket stacked behind a web-changing ticket does not repeat the web ticket's browser tests.
+# Every other step stays on $base (origin/main). Only narrow when BOSSMAN_MERGE_CHECK is set without BOSSMAN_PRE_REVIEW_CHECK,
+# BASE was not explicitly set by the caller, BOSSMAN_MERGE_BASE is a valid 40- or 64-char hex SHA that resolves to HEAD^1,
+# HEAD has a second parent (HEAD^2), and git diff against it succeeds; anything else falls back to $base.
+browser_base="$base"
+browser_changed="$changed"
+browser_base_from_queue=0
+if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] && [ -z "${BASE:-}" ] \
+  && [[ "${BOSSMAN_MERGE_BASE:-}" =~ ^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$ ]]; then
+  mb_commit="$(git rev-parse --verify -q "${BOSSMAN_MERGE_BASE}^{commit}" 2>/dev/null || true)"
+  mb_p1="$(git rev-parse --verify -q 'HEAD^1^{commit}' 2>/dev/null || true)"
+  mb_p2="$(git rev-parse --verify -q 'HEAD^2^{commit}' 2>/dev/null || true)"
+  if [ -n "$mb_commit" ] && [ "$mb_p1" = "$mb_commit" ] && [ -n "$mb_p2" ] \
+    && mb_changed="$(git diff --name-only "$mb_commit"...HEAD 2>/dev/null)"; then
+    browser_base="$mb_commit"
+    browser_changed="$mb_changed"
+    browser_base_from_queue=1
+  fi
+fi
+
 failed=0 skipped=0 partial=0
 
 # Reuse (BOS-666): a pass is written to the slot log as a "quick-pass" line naming the git tree, the base commit and whether
@@ -286,26 +308,27 @@ web_browser_pick() { # sets web_browser_narrow (1 when only web_browser_keep may
   # for the log (web_browser_info) instead of throwing them away.
   errf="$(mktemp 2>/dev/null)" || errf=/dev/null
   # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-  out="$(WEB_BROWSER_TESTS_EXPLAIN=1 WEB_SHARED_NAMES="${shared_names:-}" node scripts/web-browser-tests.mjs $changed 2>"$errf")" || { rm -f "$errf"; return 0; }
+  out="$(WEB_BROWSER_TESTS_EXPLAIN=1 WEB_SHARED_NAMES="${browser_shared_names:-}" node scripts/web-browser-tests.mjs $browser_changed 2>"$errf")" || { rm -f "$errf"; return 0; }
   [ "$errf" = /dev/null ] || { web_browser_why="$(cat "$errf" 2>/dev/null || true)"; rm -f "$errf"; }
   [ "$out" != ALL ] || return 0
   web_browser_narrow=1 web_browser_keep="$out"
 }
 web_browser_info() { # web_browser_info <files>: say how many of apps/web's browser tests the narrowing left out of this run, and why each ran
-  local total ran first
+  local total ran first base_note=""
   web_browser_pick
+  [ "$browser_base_from_queue" -eq 0 ] || base_note=" against merge-queue base ${browser_base:0:12}"
   if [ "$web_browser_narrow" -ne 1 ]; then
     # nothing narrowed: say why, when the script said (CHECK_QUICK_BROWSER_ALL=1 says nothing: the owner asked for them all)
     if [ -n "$web_browser_why" ]; then
       first="${web_browser_why%%$'\n'*}"
-      echo "INFO  browser tests (apps/web): all of them run, because ${first#ALL: } (BOS-4294)"
+      echo "INFO  browser tests (apps/web): all of them run, because ${first#ALL: }${base_note} (BOS-4294)"
     fi
     return 0
   fi
   total="$(find apps/web -name node_modules -prune -o -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) -exec grep -lE "$whole_repo_browser" {} + | grep -c . || true)"
   # shellcheck disable=SC2086  # one argument per file; paths have no spaces
   ran="$( (cd apps/web && grep -lE "$whole_repo_browser" $1 2>/dev/null) | grep -c . || true)"
-  echo "INFO  browser tests (apps/web): $ran of $total run; the change cannot reach the other $((total - ran)) (GitHub CI and the full check run them all; CHECK_QUICK_BROWSER_ALL=1 runs them here too; BOS-4294)"
+  echo "INFO  browser tests (apps/web): $ran of $total run${base_note}; the change cannot reach the other $((total - ran)) (GitHub CI and the full check run them all; CHECK_QUICK_BROWSER_ALL=1 runs them here too; BOS-4294)"
   # which ones the pick chose, and why (at most 60 lines; the rest are counted)
   if [ -n "$web_browser_why" ]; then
     echo "INFO  browser tests (apps/web) the change can reach, and why:"
@@ -558,27 +581,33 @@ related_files() { # related_files <dir>
 # GitHub (the rest) still run them.
 # A short name (plan, rank) picks extra tests: too many is safe, too few is the risk.
 test_file_re='\.(test|spec)\.(ts|tsx|mts)$'
-shared_src_changed="$(grep -E '^packages/shared/src/.*\.(ts|tsx)$' <<<"$changed" | grep -vE "$test_file_re|\.d\.ts$|^packages/shared/src/index\.ts$" || true)"
-shared_names=""
-if [ -n "$shared_src_changed" ]; then
-  shared_seen=" " shared_queue=""
-  for f in $shared_src_changed; do [ ! -f "$f" ] || { shared_seen="$shared_seen$f "; shared_queue="$shared_queue $f"; }; done
-  shared_all="$(find packages/shared/src -type f \( -name '*.ts' -o -name '*.tsx' \) ! -name '*.test.*' ! -name '*.d.ts' ! -name index.ts -print 2>/dev/null | sort)" || shared_all=""
-  while [ -n "$shared_queue" ]; do
-    shared_next=""
-    for f in $shared_all; do
-      case "$shared_seen" in *" $f "*) continue ;; esac
-      for q in $shared_queue; do
-        if whole_repo_imports "$f" "$q"; then shared_seen="$shared_seen$f "; shared_next="$shared_next $f"; break; fi
+shared_names_for() { # shared_names_for <changed file list>: pipe-separated value names exported by changed shared source files (and shared files importing them)
+  local src seen=" " queue="" all next f q
+  src="$(grep -E '^packages/shared/src/.*\.(ts|tsx)$' <<<"$1" | grep -vE "$test_file_re|\.d\.ts$|^packages/shared/src/index\.ts$" || true)"
+  [ -n "$src" ] || return 0
+  for f in $src; do [ ! -f "$f" ] || { seen="$seen$f "; queue="$queue $f"; }; done
+  [ -n "$queue" ] || return 0
+  all="$(find packages/shared/src -type f \( -name '*.ts' -o -name '*.tsx' \) ! -name '*.test.*' ! -name '*.d.ts' ! -name index.ts -print 2>/dev/null | sort)" || all=""
+  while [ -n "$queue" ]; do
+    next=""
+    for f in $all; do
+      case "$seen" in *" $f "*) continue ;; esac
+      for q in $queue; do
+        if whole_repo_imports "$f" "$q"; then seen="$seen$f "; next="$next $f"; break; fi
       done
     done
-    shared_queue=$shared_next
+    queue=$next
   done
   # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-  shared_names="$({
-    sed -nE 's/^export +(declare +)?(async +)?(function\*?|const|let|var|class|abstract +class|enum|const +enum) +([A-Za-z_][A-Za-z0-9_]*).*/\4/p' $shared_seen
-    sed -nE 's/^export +\{([^}]*)\}.*/\1/p' $shared_seen | tr ',' '\n' | sed -E 's/^[[:space:]]*(type[[:space:]]+)?//; s/.*[[:space:]]as[[:space:]]+//; s/[[:space:]]*$//'
-  } 2>/dev/null | grep -E '^[A-Za-z_][A-Za-z0-9_]*$' | sort -u | tr '\n' '|' | sed 's/|$//')" || shared_names=""
+  {
+    sed -nE 's/^export +(declare +)?(async +)?(function\*?|const|let|var|class|abstract +class|enum|const +enum) +([A-Za-z_][A-Za-z0-9_]*).*/\4/p' $seen
+    sed -nE 's/^export +\{([^}]*)\}.*/\1/p' $seen | tr ',' '\n' | sed -E 's/^[[:space:]]*(type[[:space:]]+)?//; s/.*[[:space:]]as[[:space:]]+//; s/[[:space:]]*$//'
+  } 2>/dev/null | grep -E '^[A-Za-z_][A-Za-z0-9_]*$' | sort -u | tr '\n' '|' | sed 's/|$//' || true
+}
+shared_names="$(shared_names_for "$changed")"
+browser_shared_names="$shared_names"
+if [ "$browser_base_from_queue" -eq 1 ]; then
+  browser_shared_names="$(shared_names_for "$browser_changed")"
 fi
 shared_consumer_tests() { # shared_consumer_tests <package dir>: its test files that use what the shared change exports, relative to it
   local d=$1 users mods tests="" all m b hits

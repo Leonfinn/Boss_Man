@@ -328,10 +328,8 @@ export function matches(rule: PolicyMatch, info: PermissionInfo, cache?: MatchCa
   if (rule.tempCleanupOnly && !(typeof shellCmd === "string" && tempCleanup(shellCmd))) return false;
   if (rule.workingCopyOnly && !(typeof shellCmd === "string" && cleanupScope(shellCmd)?.workingCopy.length)) return false;
   if (rule.inlineCodeOnly) {
-    const raw = info.rawInput && typeof info.rawInput === "object" ? (info.rawInput as Record<string, unknown>) : {};
-    const argv = raw["command"] ?? raw["cmd"];
-    const cmd = Array.isArray(argv) && argv.every((x) => typeof x === "string") ? argv : commandOf(info.rawInput) ?? (info.kind === "execute" ? info.title : null);
-    if (!cmd || !isBenignInlineOnly(cmd)) return false;
+    const cmd = shellOf(info);
+    if (!cmd || !isBenignInlineOnly(cmd, cachedRisks(info, cache))) return false;
   }
   if (rule.reservedTmpRemoval) {
     // A string only, like the cleanup rules; an argv array is joined so a split `rm` `/tmp/bossman…` is still seen.

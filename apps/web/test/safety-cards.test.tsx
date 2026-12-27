@@ -46,7 +46,9 @@ describe("the safety cards", () => {
     const posts = stub({ fingerprint, fence: { proven: false, runWithout: false }, guard: { proven: false, runWithout: false, reason: null } });
     render(<Runner company={company} />);
     expect(await screen.findByTestId("safety-card-guard")).toBeTruthy();
-    expect(screen.getByTestId("safety-card-fence")).toBeTruthy();
+    // BOS-4885: working without the fence costs the owner the ChatGPT sign-in; the network guard's card says nothing of it.
+    expect(screen.getByTestId("safety-card-fence").textContent).toContain("if you signed in with ChatGPT, this also signs you out");
+    expect(screen.getByTestId("safety-card-guard").textContent).not.toContain("ChatGPT");
     fireEvent.click(screen.getByText("Run agents without the fence"));
     await waitFor(() => expect(posts).toEqual([{ feature: "fence", run: true }]));
   });

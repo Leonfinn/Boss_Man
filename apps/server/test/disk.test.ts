@@ -226,13 +226,18 @@ describe("workspace clean-up and disk caps (R54)", () => {
   });
 
   // BOS-3455: the whole size of the runner's folders is kept with the size of the disk they are on, and an older report that has none leaves them be.
-  it("keeps the runner's folder sizes with its disk size, and a report without them keeps the last ones", async () => {
+  // BOS-4721: the folder report keeps its own read time; a later report without folders leaves that time where it was.
+  it("keeps the runner's folder sizes with its disk size and read time, and a report without them keeps the last ones", async () => {
     const c = (ctx = await setup());
     const folders = [{ key: "opencode" as const, bytes: 80 * GB, inDockerVolume: false }, { key: "claude" as const, bytes: 3 * GB, inDockerVolume: true }];
     await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, folders);
-    expect((await c.db.select().from(runners))[0]!.diskFolders).toEqual({ totalBytes: 500 * GB, folders });
+    const first = (await c.db.select().from(runners))[0]!;
+    expect(first.diskFolders).toEqual({ totalBytes: 500 * GB, folders, foldersReadAt: first.diskCheckedAt!.toISOString() });
+    c.advance(3_600_000);
     await c.report([], 0, { freeBytes: 190 * GB, totalBytes: 500 * GB });
-    expect((await c.db.select().from(runners))[0]!.diskFolders).toEqual({ totalBytes: 500 * GB, folders });
+    const second = (await c.db.select().from(runners))[0]!;
+    expect(second.diskFolders).toEqual({ totalBytes: 500 * GB, folders, foldersReadAt: first.diskCheckedAt!.toISOString() });
+    expect(second.diskCheckedAt!.getTime()).toBeGreaterThan(first.diskCheckedAt!.getTime());
   });
 
   it("tells the owner once a day while a company is over its disk cap, naming the biggest workspaces", async () => {
