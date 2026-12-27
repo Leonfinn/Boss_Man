@@ -36,7 +36,8 @@ run_command() {
 # the rest queue in order, merge checks first. Each slot is a lock file held until this script exits.
 # A waiter prints its place and an estimated wait. Hand-run checks never give up. A merge check keeps its place for as
 # long as the queue moves, and gives up (exit 75) only when it stands still: neither its place nor who holds a slot has
-# changed for CHECK_ALL_STUCK_AFTER seconds (default 2 h, longer than a full check's 90-minute limit; BOS-4902: at 1 h a
+# changed for CHECK_ALL_STUCK_AFTER seconds (default 2 h, longer than a full check's 90-minute limit but below the runner's
+# no-progress limit VERIFY_QUEUE_MAX_MS, 2.5 h, so exit 75 is printed before the runner kills the job; BOS-4902: at 1 h a
 # healthy full check taking 36 to 89 min looked stuck); it then says so ("made no progress").
 # CHECK_ALL_LOCK_WAIT, when set, is a hard cap on the whole wait for a merge check (exit 75, which Boss Man retries).
 # The merge check queues like the rest but goes ahead of waiting hand-run checks; one already running is never interrupted.

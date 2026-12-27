@@ -35,7 +35,11 @@ async function setup(d: WorkspaceDiff = diff()) {
     (await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "T", number: ++n, assigneeAgentId: a!.id, systemState: state, ...patch } as never).returning())[0]!;
   const woken: Array<{ agentId: string; ticketId: string; note: string }> = [];
   const opened: string[] = [];
-  const hold = checkHoldService(db, { openReviews: async (id) => void opened.push(id), wake: async (agentId, w) => void woken.push({ agentId, ticketId: w.ticketId, note: w.note }) });
+  let wakeSeq = 0;
+  const hold = checkHoldService(db, {
+    openReviews: async (id) => void opened.push(id),
+    wake: async (agentId, w) => (woken.push({ agentId, ticketId: w.ticketId, note: w.note }), { id: `wake-${++wakeSeq}`, outcome: "ok" }),
+  });
   const svc = checkRequestService(db, { diff: async () => d });
   const job = (ticketId: string, state: string, extra: Partial<typeof checkJobs.$inferInsert> = {}) =>
     db.insert(checkJobs).values({ companyId: co!.id, projectId: p!.id, ticketId, kind: "pre_review", scope: "quick", commit: "headcommit1", tree: `tree-${Math.random()}`, state, ...extra }).returning().then((r) => r[0]!);

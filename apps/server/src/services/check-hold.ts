@@ -184,9 +184,12 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, "quick_check_slot_timeout"), sql`${activity.detail}->>'jobId' = ${job.id}`))
       .limit(1);
     if (had) return;
-    const message = `The quick check of ticket "${t.title}" (${job.commit.slice(0, 8)}) never ran: it waited for a check slot and gave up after ${SLOT_RETRY_ATTEMPTS} tries, so nothing in the code was tested or failed. The ticket stays in Review as Being checked; no reviewer was woken and its author was not sent back. Ask the author to request the check again once the check line has room, or send the ticket back to them from the ticket page.`;
+    const message = `The quick check of ticket "${t.title}" (${job.commit.slice(0, 8)}) never ran: it waited for a check slot and gave up after ${SLOT_RETRY_ATTEMPTS} tries, so nothing in the code was tested or failed. The ticket stays in Review as Being checked; no reviewer was woken and its author was not sent back. Ask the author to request the check again once the check line has room, or move the ticket back to In progress with set_ticket_state if it should be worked on again.`;
     const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, t.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-    if (ceo) await tellOnce(`check hold slot timeout ${job.id}`, async () => deps.wake(ceo.id, { ticketId, reason: "decision", priority: 2, note: message }), deps.log);
+    if (ceo) {
+      const told = await tellOnce(`check hold slot timeout ${job.id}`, async () => deps.wake(ceo.id, { ticketId, reason: "decision", priority: 2, note: message }), deps.log);
+      if (told === null) return; // BOS-2632: not recorded as told, so the next sweep tries the CEO wake again.
+    }
     await record(db, {
       companyId: t.companyId,
       ticketId,
