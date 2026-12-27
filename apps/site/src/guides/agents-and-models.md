@@ -14,9 +14,11 @@ lead: Each agent runs one of four agent programs, with a model and a thinking le
 | Agent program | Accounts it can use |
 |---|---|
 | Claude Code | a Claude Pro or Max plan (with a setup-token), an Anthropic API key, a service that passes your requests on to Claude, such as OpenRouter, Amazon Bedrock or Microsoft Foundry |
-| Codex | an OpenAI API key, or a ChatGPT plan |
-| OpenCode | an OpenRouter, Ollama Cloud or Synthetic key, an OpenAI or Anthropic key, an Ollama Cloud or Synthetic plan, or another OpenAI-compatible service |
+| Codex | an OpenAI API key. A ChatGPT plan is planned but not available yet. |
+| OpenCode | an OpenRouter, Ollama Cloud or Synthetic key, an OpenAI or Anthropic key, a Synthetic plan (through its API key), or another OpenAI-compatible service. An Ollama Cloud plan is planned but not available yet. |
 | Antigravity (Google) | a Google AI subscription only, signed in on the runner (see [Google AI subscription](#google-ai-subscription-antigravity)) |
+
+You can start a company with any account in this table that is available today. If you have a ChatGPT or Ollama Cloud plan, use an OpenAI or Ollama Cloud API key for now. OpenAI bills its API key separately from a ChatGPT plan.
 
 **Another OpenAI-compatible service.** OpenCode can use any service that speaks the OpenAI API. Add it under **Settings → Secrets** with the kind **Other**, named `OPENCODE_CONFIG_CONTENT`, whose value describes the service. **Settings → Funding → What the provider controls** shows an example for Ollama on your own machine. (Unverified: this route was not tried end to end for this guide, and the runner's network guard may refuse a service on your home network.)
 
@@ -35,7 +37,7 @@ For a Claude plan, run `claude setup-token` on your own computer and paste the t
 
 ## When a plan is nearly used up
 
-A plan (Claude, ChatGPT, Ollama Cloud, Synthetic or Google AI) has a usage allowance. Near the end of it, Boss Man pauses routine work: this is the pause. An API key has no pause: its runs just start.
+A plan (Claude, Synthetic or Google AI today; ChatGPT and Ollama Cloud plans are planned but not available yet) has a usage allowance. Near the end of it, Boss Man pauses routine work: this is the pause. An API key has no pause: its runs just start.
 
 Each plan's card on **Settings → Funding** has the hold settings, under **When the subscription is nearly used up**:
 
@@ -57,7 +59,7 @@ Agents on Synthetic's unlimited models (their names start `infinite:`) are never
 
 **More than one company on a plan.** The plan's card also shows what each company has used, under **By company**. See [Where to see what agents spend](/guides/what-agents-cost#where-to-see-what-agents-spend).
 
-**Agents with nothing under Paid from.** A Claude agent with no funding source chosen uses the company's default Claude login. When that login's plan is used up, Boss Man holds these agents too and sends you one card. They start again by themselves when the plan resets. If Boss Man can't tell when that is, it tries one run every 30 minutes, and the hold ends as soon as a run works. **Run now** and **Priority 1** start a task despite the hold.
+**Agents with nothing under Paid from.** A Claude agent with no funding source chosen uses the company's default Claude login. When that login's plan is used up, Boss Man holds these agents too and sends you one card. They start again by themselves when the plan resets. If Boss Man can't tell when that is, it tries one run after 30 minutes, then waits about twice as long after each refused try, up to 12 hours. The card and the ticket name the next try, and the hold ends as soon as a run works. **Run now** and **Priority 1** start a task despite the hold.
 
 ## Several Claude plans
 
@@ -161,6 +163,8 @@ Not sure which roles you need, or what the model and thinking settings mean for 
 ## Choose a model
 
 The **Model** list starts with **Default**, which uses the agent program's own default. Below that are the models the runner reports for that agent program, and the models your API key offers. Choose **Other…** to type a model name yourself. If the list is empty, choose **Refresh models**.
+
+**A cheaper model for runs that only look.** Boss Man starts some runs by itself, such as a scheduled re-check, and many of them only read what is going on and reply. From 0.1.0-beta.8, you can choose a cheaper model for each kind of these: open **Settings → Team and CEO** and find **A cheaper model for look-only wakes**. The table shows how many runs of each kind there were in the last 7 days and what they cost. It is off until you choose a model. If a cheaper run on a ticket does real work, the next run on that ticket goes back to the agent's own model.
 
 ## Choose a thinking level
 

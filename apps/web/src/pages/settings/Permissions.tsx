@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION, SECOND_OPINION_PRESETS } from "@boss-man/shared";
+import { CHAT_OUTSIDE_FENCE, CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION, SECOND_OPINION_PRESETS } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
@@ -23,7 +23,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
     : !sb
       ? "This host hasn't reported its fence level yet. It reports each time the runner starts."
       : sb.level === "unavailable"
-        ? `This host can't fence agents (its kernel doesn't offer Landlock, or the container blocks it). ${held ? "Agent work is held until the host can fence, or you choose Off. Chat with the CEO still works." : "Agents run unfenced, as you chose."}`
+        ? `This host can't fence agents (its kernel doesn't offer Landlock, or the container blocks it). ${held ? `Agent work is held until the host can fence, or you choose Off. ${CHAT_OUTSIDE_FENCE}` : "Agents run unfenced, as you chose."}`
         : `This host fences agents ${sb.level === "full" ? "fully" : "partly"}${sb.missing.length ? ` (not covered: ${sb.missing.join(", ")})` : ""}.${sb.probe === false ? " Its self-test did not see a write outside the agent's folders refused." : ""} Last checked ${status.data?.sandboxCheckedAt ? when(status.data.sandboxCheckedAt) : "never"}.`;
   // What the fence means for runs reading each other (BOS-555): said plainly, so Off never looks safe.
   const isolationLine =
@@ -46,7 +46,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
           ? `Nobody chose Off, so agent work is held while this host can't fence. Choose Off below only if you accept: ${FENCE_OFF_CONSEQUENCE}`
           : `Nobody chose Off: it was Boss Man's old default. ${FENCE_OFF_CONSEQUENCE}`;
   const chooseOff = () => {
-    if (!window.confirm(`Run agents without the fence? ${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION}`)) return;
+    if (!window.confirm(`Run agents without the fence? ${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION} ${CHATGPT_FENCE_OFF_WARNING}`)) return;
     void act.run(async () => {
       await api(`/api/companies/${company.id}`, { method: "PATCH", body: { fenceMode: "off" } });
       onChanged();
@@ -82,7 +82,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
           onChange={(e) => {
             const fenceMode = e.target.value;
             // Off is the owner's explicit choice, made after reading what it means (BOS-940).
-            if (fenceMode === "off" && !window.confirm(`Turn the agent fence off? ${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION}`)) return;
+            if (fenceMode === "off" && !window.confirm(`Turn the agent fence off? ${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION} ${CHATGPT_FENCE_OFF_WARNING}`)) return;
             void act.run(async () => {
               await api(`/api/companies/${company.id}`, { method: "PATCH", body: { fenceMode } });
               onChanged();
@@ -251,7 +251,7 @@ export function SecondOpinionSetting({ company }: { company: Company }) {
         <div className="field">
           <label htmlFor="second-url">Provider address</label>
           <input id="second-url" value={v.baseUrl} placeholder="https://openrouter.ai/api/v1" onChange={(e) => setV({ ...v, baseUrl: e.target.value })} />
-          <small className="muted">Any OpenAI-compatible service (it must accept /chat/completions): OpenRouter, Synthetic, or your own server such as Ollama.</small>
+          <small className="muted">Any OpenAI-compatible service (it must accept /chat/completions): OpenRouter, Synthetic, or your own server such as Ollama. For Ollama on your own machine, enter that computer's address on your network (not localhost), and make Ollama listen on all network interfaces (its OLLAMA_HOST=0.0.0.0:11434 setting). Boss Man's server makes this call, so no Network guard step is needed.</small>
         </div>
         <div className="field">
           <label htmlFor="second-model">Model</label>

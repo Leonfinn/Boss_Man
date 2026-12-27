@@ -2563,6 +2563,150 @@ describe("inline computed names, Python vars()/__dict__ and non-literal write ta
   });
 });
 
+describe("names built from joined strings, extra escapes or a variable index go to the owner (BOS-4560)", () => {
+  // In every row the shell passes the backslashes on as written (single quotes), so `\\c` here is `\c` in the inline code.
+  it.each([
+    // Group 1: the name is built in a variable first.
+    `node -e 'const k="pro"+"cess", e="en"+"v"; console.log(typeof globalThis[k][e])'`,
+    `python3 -c 'import os; k="envi"+"ron"; print(type(vars(os)[k]))'`,
+    `python3 -c 'import os; k="envi"+"ron"; print(type(os.__dict__[k]))'`,
+    // Group 2: escapes, .get() and side-by-side literals.
+    `node -e 'console.log(typeof globalThis["pro\\cess"].env)'`,
+    `node -e 'console.log(typeof globalThis["\\160rocess"].env)'`,
+    `python3 -c 'import os; print(type(vars(os).get("envi"+"ron")))'`,
+    `python3 -c 'import os; print(type(os.__dict__.get("envi"+"ron")))'`,
+    `python3 -c 'import os; print(type(vars(os)["envi" "ron"]))'`,
+    `python3 -c 'import os; print(type(vars(os)["\\145nviron"]))'`,
+  ])("routes the ticket's form %j to the owner", (c) => {
+    expect(commandRisks(c).map((r) => r.why), c).not.toEqual([]);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    // An index by anything but one plain literal, on each name of the global object.
+    `node -e 'console.log(globalThis[k])'`,
+    `node -e 'console.log(global[k])'`,
+    `node -e 'console.log(this[k])'`,
+    `node -e 'console.log(self[k])'`,
+    `node -e 'console.log(globalThis?.[k])'`,
+    `node -e 'console.log((globalThis)[k])'`,
+    `node -e 'console.log(( globalThis ) [ k ])'`,
+    `node -e 'console.log(globalThis/* x */[k])'`,
+    `node -e 'console.log(global.global[k])'`,
+    `node -e 'console.log(globalThis[["pro","cess"].join("")])'`,
+    `node -e 'console.log(globalThis["pro".concat("cess")])'`,
+    `node -e 'console.log(globalThis["pro"+c])'`,
+    `node - <<'EOF'\nconst k = "pro" + "cess";\nconsole.log(typeof globalThis[k]);\nEOF`,
+    `tsx -e 'console.log(globalThis[k])'`,
+    `deno eval 'console.log(globalThis[k])'`,
+    // A joined name reaches the word lists wherever it is used, with any quotes, gap, brackets or empty piece.
+    `node -e 'const g=globalThis, k="pro"+"cess"; console.log(g[k])'`,
+    `node -e 'const {["pro"+"cess"]:p}=globalThis; console.log(p)'`,
+    `node -e 'const g=globalThis, k="pro" + \n "cess"; console.log(g[k])'`,
+    `node -e 'const g=globalThis, k="p"+"ro"+""+"cess"; console.log(g[k])'`,
+    `node -e 'const g=globalThis, k=("pro")+("cess"); console.log(g[k])'`,
+    `node -e 'const g=globalThis, k="pro"/* x */+/* y */"cess"; console.log(g[k])'`,
+    `node -e 'const g=globalThis, k="pro"// x\n+"cess"; console.log(g[k])'`,
+    `node -e 'const r=/"/, g=globalThis, k="pro"+"cess"; console.log(g[k])'`,
+    `node -e 'const s="+", g=globalThis, k="pro"+"cess"; console.log(g[k])'`,
+    `node -e 'const n=process.getBuiltinModule("v"+"m")'`,
+    `node -e 'console.log(require("fs").readFileSync("/run/sec"+"rets/db"))'`,
+    `python3 -c 'import os, operator; k="envi"+"ron"; print(operator.attrgetter(k)(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("envi" "ron")(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("envi" r"ron")(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("""envi""" "ron")(os))'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("envi" # x\n"ron")(os))'`,
+    `pypy3 -c 'import os, operator; print(operator.attrgetter("envi"+"ron")(os))'`,
+    `python3 -c 'print(open("/run/sec" "rets/db").read())'`,
+    // Escapes the first decoding leaves: needless, octal, an escaped slash or dot, a line carried on, in any string.
+    // No `.env` after the bracket here: `].env)` already reads as a .env file, which would hide whether the name is seen.
+    `node -e 'const p=globalThis["pro\\cess"]; console.log(typeof p)'`,
+    `node -e 'const p=globalThis["\\160rocess"]; console.log(typeof p)'`,
+    `node -e 'const g=globalThis, p=g["pro\\cess"]; console.log(typeof p)'`,
+    `node -e 'const g=globalThis, p=g["\\160rocess"]; console.log(typeof p)'`,
+    `node -e 'const g=globalThis, k="\\160ro\\c"+"\\x65ss"; console.log(typeof g[k])'`,
+    `node -e 'const g=globalThis, p=g["pro\\\ncess"]; console.log(typeof p)'`,
+    `node - <<EOF\nconst g=globalThis, p=g["\\\\160rocess"]; console.log(typeof p, "$X")\nEOF`,
+    `node -e 'require("fs").writeFileSync("\\/etc/x", "y")'`,
+    `node -e 'require("fs").writeFileSync("\\57etc/x", "y")'`,
+    `node -e 'console.log(globalThis/*/ x */[k])'`,
+    `node -e 'console.log(globalThis // x\n[k])'`,
+    `node -e 'console.log(require("fs").readFileSync("/run\\/secrets/db"))'`,
+    `node -e 'console.log(require("fs").readFileSync("/run\\x2fsecrets/db"))'`,
+    `node -e 'console.log(require("fs").readFileSync("\\56env"))'`,
+    `python3 -c 'print(open("/run\\57secrets/db").read())'`,
+    `python3 -c 'print(open("/run/\\U00000073ecrets/db").read())'`,
+    `python3 -c 'import os, operator; print(operator.attrgetter("\\145nviron")(os))'`,
+  ])("routes the related form %j to the owner", (c) => {
+    expect(commandRisks(c).map((r) => r.why), c).not.toEqual([]);
+    expect(commandRisks(c).some(isUncheckedInlineRisk), c).toBe(false);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+
+  it("sends a template-literal script to the owner, not the CEO, when a joined or escaped name hides a run or a delete", () => {
+    // With the name whole, or no name at all, the outcome is the one main gives.
+    expect(commandRisks("node -e 'console.log(`ok`, \"a\"+\"b\", \"\\d\")'").every(isUncheckedInlineRisk)).toBe(true);
+    for (const c of [
+      "node -e 'console.log(`ok`); x(\"ev\"+\"al\")'",
+      "node -e 'console.log(`ok`); x(\"\\162mSync\")'",
+      "node -e 'console.log(`ok`); x(\"rm\\Sync\")'",
+    ]) {
+      expect(commandRisks(c).some((r) => !isUncheckedInlineRisk(r)), c).toBe(true);
+      expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    }
+  });
+
+  it.each([
+    `node -e 'console.log("a"+"b")'`,
+    `node -e 'console.log("Total: " + "x" + 1 + "\\n")'`,
+    `node -e 'const rows=[1], i=0; console.log(rows[i])'`,
+    `node -e 'const obj={a:1}, key="a"; console.log(obj[key])'`,
+    `node -e 'console.log(globalThis["foo"], this[0], globalThis.structuredClone(1))'`,
+    `node -e 'const opts={}; console.log(opts.globalThisName, notglobal[k], global_[k])'`,
+    `node -e 'console.log("one\\ntwo\\tthree", "\\d", "\\0", "\\033[1mbold\\033[0m")'`,
+    `node -e 'console.log(/^\\d+\\.\\w+\\s*\\/x$/.test("1.a /x"))'`,
+    `node -e 'console.log("a+b", "+", 1 + 2, "x" + y + "z")'`,
+    `node -e 'console.log("pro", "cess")'`,
+    `python3 -c 'print("a" "b", "a"+"b")'`,
+    `python3 -c 'print("one\\ntwo", "\\d", r"\\w+")'`,
+    `python3 -c 'rows=[1]; i=0; d={"a":1}; print(rows[i], d.get("a"), d[k])'`,
+    `python3 -c 'print("""a long\ntext""" "b", "")'`,
+    `python3 -c 'print("envi", "ron")'`,
+  ])("gives no card for the harmless %j", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  // CPU time, not wall clock: a linear reading takes well under 200 ms here, so a GitHub machine 5 times slower still
+  // passes, and one that reads the rest of the line again from each quote or backslash takes many seconds.
+  it("keeps the joined and escaped readings linear on 100,000-character inputs", () => {
+    const LIMIT_MS = 1000;
+    const cases: Array<[string, string]> = [
+      ["joined pieces", `node -e 'x="a"${'+"a"'.repeat(25_000)}'`],
+      ["unclosed block comments", `node -e '${'"/*'.repeat(33_000)}'`],
+      ["block comments with one end and a long gap", `node -e '${'"/*'.repeat(16_000)}*/${" ".repeat(50_000)}'`],
+      ["line comments with a long gap", `node -e '${'"//'.repeat(16_000)}\n${" ".repeat(50_000)}'`],
+      ["python comments", `python3 -c '${'"#'.repeat(50_000)}'`],
+      ["side-by-side literals", `python3 -c 'x=${'"a" '.repeat(25_000)}'`],
+      ["brackets after a quote", `node -e '"${")".repeat(100_000)}'`],
+      ["backslashes", `node -e '"${"\\".repeat(100_000)}'`],
+      ["needless escapes", `node -e '"${"\\c".repeat(50_000)}"'`],
+      ["long code point", `node -e '"${"\\u{0000000".repeat(11_000)}"'`],
+      ["global names with a long gap", `node -e '${"this ".repeat(10_000)}${" ".repeat(50_000)}x'`],
+      ["global names with comments", `node -e '${"this/*".repeat(16_000)}'`],
+    ];
+    for (const [label, cmd] of cases) {
+      const start = process.cpuUsage();
+      commandRisks(cmd);
+      const used = process.cpuUsage(start);
+      const cpuMs = (used.user + used.system) / 1000;
+      expect(cpuMs, `${label} took ${cpuMs.toFixed(1)} ms CPU`).toBeLessThan(LIMIT_MS);
+    }
+  });
+});
+
 describe("tsx and ts-node flag spellings and package-runner forms (BOS-4568)", () => {
   // Round 3 B1: tsx's flag reader (type-flag) takes a value after `:` or `.` and the aliases written long (`--e`), and
   // runs the code (Freddy, tsx 4.23.15). Each row is allow with no risk on 1c9c5dd7d.
@@ -2805,13 +2949,20 @@ describe("tsx and ts-node flag spellings and package-runner forms (BOS-4568)", (
 
 describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
   /**
-   * Runs `read` on the command at full length and fails when its processor time shows it is not linear (BOS-4917). Processor
-   * time, not time on the clock, so other work on the machine doesn't count. A linear read takes 10 to 200 ms and stops at the
-   * first look. One above 500 ms (a slow machine, or a quadratic scan: seconds here) is read again and compared with a command
-   * half as long, the lowest of two each: twice the length may take 3 times as long, where a quadratic scan takes 4. The 2 s
-   * cap catches a scan the ratio can't see, because a limit in the judge cuts the longer command short.
+   * Runs `read` on the command at full length and fails when its processor time shows it is not linear (BOS-4917, BOS-4948).
+   * Processor time, not time on the clock, so other work on the machine doesn't count. A linear read takes 10 to 200 ms and
+   * stops at the first look. One above 500 ms (a slow machine, or a quadratic scan: seconds here) is compared against a second
+   * length (`compareScale`, 0.5 by default, or 2 where half length would fall below a judge cap and take a cheaper path) over
+   * three interleaved warm pairs, taking the lowest of each so JIT/GC/contention affect both lengths evenly: twice the length
+   * may take 3 times as long, where a quadratic scan takes 4. The 2 s cap on the 1× command catches a scan the ratio can't
+   * see, because a limit in the judge cuts the longer command short.
    */
-  const readLinearly = <T>(build: (scale: number) => string, read: (cmd: string) => T): T => {
+  const readLinearly = <T>(
+    build: (scale: number) => string,
+    read: (cmd: string) => T,
+    compareScale: 0.5 | 2 = 0.5,
+  ): T => {
+    const thresholdMicros = 500_000;
     const cpuOf = (cmd: string): { micros: number; result: T } => {
       const start = process.cpuUsage();
       const result = read(cmd);
@@ -2819,18 +2970,28 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
       return { micros: used.user + used.system, result };
     };
     const first = cpuOf(build(1));
-    if (first.micros > 500_000) {
-      const half = Math.min(cpuOf(build(0.5)).micros, cpuOf(build(0.5)).micros);
-      const full = Math.min(first.micros, cpuOf(build(1)).micros);
-      const figures = `processor time: ${full} µs, and ${half} µs at half the length`;
+    if (first.micros > thresholdMicros) {
+      const smallScale = Math.min(1, compareScale);
+      const bigScale = Math.max(1, compareScale);
+      const smallCmd = build(smallScale);
+      const bigCmd = build(bigScale);
+      let small = smallScale === 1 ? first.micros : Infinity;
+      let big = bigScale === 1 ? first.micros : Infinity;
+      for (let i = 0; i < 3; i++) {
+        small = Math.min(small, cpuOf(smallCmd).micros);
+        big = Math.min(big, cpuOf(bigCmd).micros);
+      }
+      const full = smallScale === 1 ? small : big;
+      const figures = `processor time: ${big} µs at ${bigScale}×, and ${small} µs at ${smallScale}×`;
       expect(full, figures).toBeLessThan(2_000_000);
-      expect(full, figures).toBeLessThanOrEqual(Math.max(half * 3, 500_000));
+      expect(big, figures).toBeLessThanOrEqual(Math.max(small * 3, thresholdMicros));
     }
     return first.result;
   };
 
-  // `n` is 1 for the 100,000-character command, and 0.5 for the shorter one it is compared with.
-  it.each([
+  // `n` is 1 for the 100,000-character command, and `compareScale` (default 0.5, or 2 when 0.5 stays under
+  // MAX_REREAD_CHARS and takes a cheaper path) for the second length it is compared with.
+  const linearRows: Array<[string, (n: number) => string, string, number, (0.5 | 2)?]> = [
     // BOS-4525: a write call that never closes has an unknown path, so it goes to the owner. The commented twins are not
     // calls to the parsing check, so they still run the whole literal check that BOS-4567 made linear.
     ["python3 open(", (n: number) => `python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 1],
@@ -2858,19 +3019,20 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["pnpm options repeated", (n: number) => "pnpm " + "--silent ".repeat(11_200 * n) + "tsx src/main.ts", "allow", 0],
     ["yarn --x node exec repeated", (n: number) => "yarn --x node exec ".repeat(5_300 * n) + "true", "owner", 2],
     // Two readings at every link, so the number of ways to read it doubles: the cap on readings holds. A reading made
-    // before the cap reports its own chain as too long, hence the count.
-    ["npx --cache npx repeated", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true", "owner", 3],
+    // before the cap reports its own chain as too long, hence the count. Half length falls below MAX_REREAD_CHARS and
+    // skips the cap path, so compare 1× against 2× (BOS-4948).
+    ["npx --cache npx repeated", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true", "owner", 3, 2],
     ["npx --cache npx npx repeated", (n: number) => "npx --cache npx npx ".repeat(5_000 * n) + "true", "owner", 2],
     // With -c first only the script is read (the word `npx`), as on main.
     ["npx -c npx repeated", (n: number) => "npx -c npx ".repeat(9_000 * n) + "true", "allow", 0],
     // One long quoted word at the end of a chain: every reading of the chain ends in it (Freddy, round 5).
     ["npx chain, python3 open(", (n: number) => `${"npx --cache npx ".repeat(11)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 1],
-    ["npx chain, node rename(", (n: number) => `${"npx --cache npx ".repeat(11)}node -e '${"rename(".repeat(14_300 * n)}'`, "owner", 3],
+    ["npx chain, node rename(", (n: number) => `${"npx --cache npx ".repeat(11)}node -e '${"rename(".repeat(14_300 * n)}'`, "owner", 3, 2],
     // The -c script of python3 was read again from every npx in front of it (over 10 s, on main too). Both rows give two
     // reasons: the chain is too long, and python3's unclosed open( may write anywhere (BOS-4525).
     ["docker exec, npx chain, python3 open(", (n: number) => `docker exec c ${"npx --cache npx ".repeat(60)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 2],
     ["pnpm dlx chain, python3 open(", (n: number) => `${"pnpm dlx -p pnpm dlx ".repeat(6)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 2],
-    ["docker exec, runners repeated", (n: number) => "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600 * n) + "true", "owner", 1],
+    ["docker exec, runners repeated", (n: number) => "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600 * n) + "true", "owner", 1, 2],
     // Not a script sed accepts (`s/s/s/` followed by an unknown flag), so it can't be read as plain editing (BOS-4601).
     ["sed s/ repeated", (n: number) => `sed '${"s/".repeat(50_000 * n)}'`, "owner", 1],
     ["sed newlines repeated", (n: number) => `sed '${"\n".repeat(100_000 * n)}'`, "allow", 0],
@@ -2879,17 +3041,19 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["bwrap many args", (n: number) => "bwrap " + "a ".repeat(10_000 * n), "owner", 1],
     ["dataText > repeated", (n: number) => "echo " + ">".repeat(100_000 * n), "allow", 0],
     ["dataText '' repeated", (n: number) => "echo " + "'' ".repeat(33_400 * n), "allow", 0],
-    ["segments << repeated", (n: number) => "echo " + "<<".repeat(50_000 * n), "allow", 0],
+    // Multiple of 6 so both 0.5× and 1× have 0 mod 3 `<` chars (complete `<<<` here-strings, not a trailing unclosed `<<`).
+    ["segments << repeated", (n: number) => "echo " + "<<".repeat(50_004 * n), "allow", 0],
     ["plainPaths /a/../", (n: number) => "echo " + "/a".repeat(25_000 * n) + "/..".repeat(25_000 * n), "allow", 0],
     ["rm flag -rrr…_", (n: number) => "echo rm -" + "r".repeat(100_000 * n) + "_", "allow", 0],
     ["rm flag -fff…_ after rm -rf", (n: number) => "rm -rf /tmp/a; echo rm -" + "f".repeat(100_000 * n) + "_", "owner", 1],
-  ] as const)("stays linear on 100k-char input (%s)", (_label, build, expectedOutcome, expectedRisks) => {
+  ];
+  it.each<[string, (n: number) => string, string, number, (0.5 | 2)?]>(linearRows)("stays linear on 100k-char input (%s)", (_label, build, expectedOutcome, expectedRisks, compareScale = 0.5) => {
     expect(build(1).length).toBeGreaterThanOrEqual(20_000);
     const seen = readLinearly(build, (cmd) => ({
       risks: commandRisks(cmd).length,
       outcome: evaluatePermission(exec(cmd), []).outcome,
       verdict: recommendedVerdict(exec(cmd)),
-    }));
+    }), compareScale);
     expect(seen.risks).toBe(expectedRisks);
     expect(seen.outcome).toBe(expectedOutcome);
     expect(["allow", "deny"]).toContain(seen.verdict);
@@ -2947,13 +3111,21 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
 
   // One long command is read every way without meeting the limit, so the last one gets no card. A test for each command,
   // as each is a full-size reading of its own (BOS-4917).
-  it.each([
-    ["bunx --cache env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; bunx --cache env", "deny"],
-    ["npx -p x env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; npx -p x env", "deny"],
-    ["bun x --cache env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; bun x --cache env", "deny"],
+  const capRefusalRows: Array<[string, (n: number) => string, string, (0.5 | 2)?]> = [
+    ["bunx --cache env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; bunx --cache env", "deny", 2],
+    ["npx -p x env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; npx -p x env", "deny", 2],
+    ["bun x --cache env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; bun x --cache env", "deny", 2],
     ["one long command", (n: number) => "npx --cache x eslint " + "a.ts ".repeat(20_000 * n), "allow"],
-  ] as const)("still refuses what the first reading refuses once the limit on re-read characters is used up: %s (BOS-4568)", (_label, build, outcome) => {
-    expect(readLinearly(build, (cmd) => evaluatePermission(exec(cmd), []).outcome)).toBe(outcome);
+  ];
+  it.each<[string, (n: number) => string, string, (0.5 | 2)?]>(capRefusalRows)("still refuses what the first reading refuses once the limit on re-read characters is used up: %s (BOS-4568)", (_label, build, outcome, compareScale = 0.5) => {
+    expect(readLinearly(build, (cmd) => evaluatePermission(exec(cmd), []).outcome, compareScale)).toBe(outcome);
+  });
+
+  it("skips repeated idle lone-word commands at the top level without hiding env prints or deletes (BOS-4973)", () => {
+    expect(evaluatePermission(exec("'env'; 'env'"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("python3 -c 'Path('Path('Path('; 'env'"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("python3 -c 'Path('Path('Path('; rm -rf /x"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("'time'; 'time'; 'env'"), []).outcome).toBe("deny");
   });
 
   it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {

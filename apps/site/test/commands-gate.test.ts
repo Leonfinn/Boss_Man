@@ -55,7 +55,7 @@ const RELEASE = "https://github.com/o/r/releases.atom";
 const BASE = "https://github.com/o/r/releases/download";
 // The website's pasted command, with any extra options for the script after the release it found.
 const installWith = (options = "") =>
-  `V=$(curl -fsSL ${RELEASE} | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ]; then curl -fsSL "${BASE}/$V/install-images.sh" | bash -s -- --version "$V"${options}; else echo "Nothing was downloaded."; false; fi`;
+  `V=$(curl -fsSL ${RELEASE} | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ] && S=$(curl -fsSL "${BASE}/$V/install-images.sh") && [ -n "$S" ]; then printf '%s\\n' "$S" | bash -s -- --version "$V"${options}; else echo "Nothing was installed."; false; fi`;
 const INSTALL = installWith();
 
 beforeAll(() => { tmp = mkdtempSync(path.join(tmpdir(), "commands-gate-")); });

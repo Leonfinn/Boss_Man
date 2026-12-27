@@ -6,6 +6,7 @@
 // test (test/docker.test.ts) fails until the new line is added to it too.
 import http from "node:http";
 import { UpdaterError } from "./config.js";
+import { UPDATER_TMPFS } from "./spec.js";
 
 export type Allowed = { method: "GET" | "POST" | "DELETE"; pattern: RegExp; what: string };
 
@@ -129,7 +130,12 @@ export function assertSafeServerCreate(spec: unknown, allow: ServerAllow): void 
   if (Array.isArray(h["Binds"]) && h["Binds"].length > 0) {
     if (!socketKind || !allow.socketBind || h["Binds"].length !== 1 || h["Binds"][0] !== allow.socketBind) refuse("it asks for a host folder");
   } else if (socketKind && allow.socketBind) refuse("it would have no Docker socket");
-  if (allow.kind === "launcher" && h["ReadonlyRootfs"] !== true) refuse("the launcher must have a read-only root");
+  if (socketKind && h["ReadonlyRootfs"] !== true) refuse(`the ${allow.kind} must have a read-only root`);
+  // BOS-4805: one temporary folder, for the updater only, in memory and with its size limit. No other path, option or container.
+  if (h["Tmpfs"] !== undefined) {
+    const t = (h["Tmpfs"] ?? {}) as Record<string, unknown>;
+    if (allow.kind !== "updater" || Object.keys(t).join() !== Object.keys(UPDATER_TMPFS).join() || t["/tmp"] !== UPDATER_TMPFS["/tmp"]) refuse("it asks for a temporary folder other than the updater's own");
+  }
   const mounts = Array.isArray(h["Mounts"]) ? (h["Mounts"] as Record<string, unknown>[]) : [];
   for (const m of mounts) if (m["Type"] !== "volume" || typeof m["Source"] !== "string" || !allow.volumes.includes(m["Source"])) refuse("it mounts something the install does not list");
   if (!(allow.kind === "migrate") && h["RestartPolicy"] === undefined) refuse("it has no restart policy");

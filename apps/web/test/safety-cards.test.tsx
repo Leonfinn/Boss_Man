@@ -56,6 +56,9 @@ describe("the safety cards", () => {
     expect(fence.textContent).toMatch(/can read other agents' keys/);
     expect(fence.textContent).not.toContain(GUARD_OFF_LINE);
     expect(guard.textContent).not.toContain(FENCE_OFF_CONSEQUENCE);
+    // BOS-4885: working without the fence costs the owner the ChatGPT sign-in; the network guard's card says nothing of it.
+    expect(fence.textContent).toContain("if you signed in with ChatGPT, this also signs you out");
+    expect(guard.textContent).not.toContain("ChatGPT");
     fireEvent.click(screen.getByText("Run agents without the fence"));
     await waitFor(() => expect(posts).toEqual([{ feature: "fence", run: true }]));
   });

@@ -3,6 +3,7 @@ import { api, usd, type BudgetRow, type Company, type FundingSharesView, type Fu
 import { usePoll } from "../hooks";
 import { agyRealResetDate, byCompanyBreakdown, compareAgyWindowKeys, fundingTokensBreakdown, GOOGLE_NO_CREDITS, GOOGLE_SIGNIN_COPY_READ, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, type CompanyStanding, type ShareStanding, type ShareStep } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
+import { ChatgptAccount } from "../components/ChatgptAccount";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -1556,6 +1557,7 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
         </span>
       </div>
       {s.source.provider === "google" && <GoogleAccount source={s.source} />}
+      {s.source.provider === "openai" && s.source.kind === "subscription" && <ChatgptAccount source={s.source} />}
       <CardTokens s={s} />
       {allowanceUnknown(s) ? (
         // BOS-3379: with no current reading the allowance is unknown; an old figure or $0.00 would mislead.

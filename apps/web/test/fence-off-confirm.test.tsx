@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION } from "@boss-man/shared";
+import { CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { FenceSetting } from "../src/pages/Settings";
 
@@ -38,6 +38,8 @@ describe("Agent fence in Settings", () => {
     render(<FenceSetting company={company()} onChanged={() => {}} />);
     fireEvent.change(await screen.findByLabelText("Fence"), { target: { value: "off" } });
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining(FENCE_OFF_CONSEQUENCE));
+    // BOS-4885: turning it off costs the owner the ChatGPT sign-in, so it is said before, not found out after.
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(CHATGPT_FENCE_OFF_WARNING));
     expect(FENCE_OFF_CONSEQUENCE).toContain("agents can read the runner's key and this company's git login");
     expect(FENCE_OFF_CONSEQUENCE).toContain("other agents' keys");
     expect(FENCE_OFF_ISOLATION).toContain("another run's memory");
@@ -61,11 +63,13 @@ describe("Agent fence in Settings", () => {
 
   it("says agent work is held on a host that can't fence until the owner chooses Off, and the button records that choice (BOS-373)", async () => {
     const calls = stub("unavailable");
-    vi.stubGlobal("confirm", vi.fn(() => true));
+    const confirm = vi.fn((_text: string) => true);
+    vi.stubGlobal("confirm", confirm);
     const { unmount } = render(<FenceSetting company={company({ fenceMode: "off" })} onChanged={() => {}} />);
     expect(await screen.findByText(`Nobody chose Off, so agent work is held while this host can't fence. Choose Off below only if you accept: ${FENCE_OFF_CONSEQUENCE}`)).toBeTruthy();
     expect(screen.getByText(/Agent work is held until the host can fence, or you choose Off/)).toBeTruthy();
     fireEvent.click(screen.getByTestId("fence-choose-off"));
+    expect(confirm.mock.calls[0]![0]).toContain(CHATGPT_FENCE_OFF_WARNING);
     await vi.waitFor(() => expect(patches(calls)).toEqual([expect.objectContaining({ body: { fenceMode: "off" } })]));
     unmount();
     // A Watch the host can't keep: held too, and Off from the list is the way out.

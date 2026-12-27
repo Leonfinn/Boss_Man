@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION, GUARD_OFF_LINE, RUNNER_ADDONS, type AddonReport } from "@boss-man/shared";
+import { CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION, GUARD_OFF_LINE, RUNNER_ADDONS, type AddonReport } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { copyMessage, copyText } from "../../clipboard";
 import { usePoll } from "../../hooks";
@@ -275,7 +275,7 @@ export function SafetyCards({ companyId, safety, connected, onChanged }: { compa
             {f.feature === "guard" ? GUARD_OFF_LINE : `${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION}`}
           </p>
           <p className="muted" style={{ fontSize: 13 }}>
-            Your choice is kept for this host{safety.fingerprint ? ` (${safety.fingerprint})` : ""}; a new host or kernel asks again.
+            Your choice is kept for this host{safety.fingerprint ? ` (${safety.fingerprint})` : ""}; a new host or kernel asks again.{f.feature === "fence" ? ` Running agents without the fence: ${CHATGPT_FENCE_OFF_WARNING.charAt(0).toLowerCase()}${CHATGPT_FENCE_OFF_WARNING.slice(1)}` : ""}
           </p>
           <div className="row" style={{ gap: 8 }}>
             <button type="button" className={f.state.runWithout ? "btn" : "btn primary"} disabled={act.busy} onClick={() => void choose(f.feature, false)} aria-pressed={!f.state.runWithout}>
