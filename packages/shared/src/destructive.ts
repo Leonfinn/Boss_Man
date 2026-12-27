@@ -1803,7 +1803,60 @@ function decodeNameEscapes(code: string): string {
 
 // BOS-4560: the escapes NAME_ESCAPE leaves: any printable character by number (octal too), a line carried on, and, in JS,
 // a backslash before a character that needs none ("pro\cess" is "process"). `.` matches all but JS's four line ends.
-const SPELLED_ESCAPE = /(?<!\\)\\+(?:u\{0*([\da-fA-F]{2})\}|u00([\da-fA-F]{2})|U000000([\da-fA-F]{2})|x([\da-fA-F]{2})|([0-3]?[0-7]{1,2})|(\r\n|(?!.)[^])|((?=.)[^\\'"`0-7bfnrtvxu]))/g;
+// BOS-4875: Python `\N{...}` Unicode named escapes for printable ASCII characters (bounded length to stay linear).
+const SPELLED_ESCAPE = /(?<!\\)\\+(?:u\{0*([\da-fA-F]{2})\}|u00([\da-fA-F]{2})|U000000([\da-fA-F]{2})|x([\da-fA-F]{2})|([0-3]?[0-7]{1,2})|N\{([A-Za-z0-9 -]{1,64})\}|(\r\n|(?!.)[^])|((?=.)[^\\'"`0-7bfnrtvxu]))/g;
+
+const PY_UNICODE_DIGITS: Record<string, string> = {
+  ZERO: "0", ONE: "1", TWO: "2", THREE: "3", FOUR: "4",
+  FIVE: "5", SIX: "6", SEVEN: "7", EIGHT: "8", NINE: "9",
+};
+
+const PY_UNICODE_ASCII: Record<string, string> = {
+  SPACE: " ",
+  "EXCLAMATION MARK": "!",
+  "NUMBER SIGN": "#",
+  "DOLLAR SIGN": "$",
+  "PERCENT SIGN": "%",
+  AMPERSAND: "&",
+  "LEFT PARENTHESIS": "(",
+  "RIGHT PARENTHESIS": ")",
+  ASTERISK: "*",
+  "PLUS SIGN": "+",
+  COMMA: ",",
+  "HYPHEN-MINUS": "-",
+  "FULL STOP": ".",
+  SOLIDUS: "/",
+  COLON: ":",
+  SEMICOLON: ";",
+  "LESS-THAN SIGN": "<",
+  "EQUALS SIGN": "=",
+  "GREATER-THAN SIGN": ">",
+  "QUESTION MARK": "?",
+  "COMMERCIAL AT": "@",
+  "LEFT SQUARE BRACKET": "[",
+  "RIGHT SQUARE BRACKET": "]",
+  "CIRCUMFLEX ACCENT": "^",
+  "LOW LINE": "_",
+  "LEFT CURLY BRACKET": "{",
+  "VERTICAL LINE": "|",
+  "RIGHT CURLY BRACKET": "}",
+  TILDE: "~",
+};
+
+/** Decodes Python's case-insensitive `\N{...}` name for printable ASCII characters (excluding quotes and backslash). */
+function decodePythonUnicodeName(raw: string): string | null {
+  const name = raw.toUpperCase();
+  if (name.startsWith("LATIN SMALL LETTER ") && name.length === 20) {
+    const ch = name[19]!;
+    if (ch >= "A" && ch <= "Z") return ch.toLowerCase();
+  }
+  if (name.startsWith("LATIN CAPITAL LETTER ") && name.length === 22) {
+    const ch = name[21]!;
+    if (ch >= "A" && ch <= "Z") return ch;
+  }
+  if (name.startsWith("DIGIT ")) return PY_UNICODE_DIGITS[name.slice(6)] ?? null;
+  return PY_UNICODE_ASCII[name] ?? null;
+}
 
 /**
  * For each index, where a gap that starts there ends: whitespace, comments and brackets, as may stand between two joined
@@ -1836,8 +1889,9 @@ function spellOutInlineNames(prog: string, code: string): string {
   const isPy = isPythonProgram(prog);
   const isJs = isJsInlineProgram(prog);
   const text = code.replace(SPELLED_ESCAPE, (all, ...groups: Array<string | undefined>) => {
-    const [brace, u4, u8, hex, octal, carried, needless] = groups;
+    const [brace, u4, u8, hex, octal, pyName, carried, needless] = groups;
     if (carried) return "";
+    if (pyName) return isPy ? (decodePythonUnicodeName(pyName) ?? all) : isJs ? `N{${pyName}}` : all;
     if (needless) return isJs ? needless : all;
     const ch = String.fromCharCode(octal ? parseInt(octal, 8) : parseInt((brace ?? u4 ?? u8 ?? hex)!, 16));
     return /[ -~]/.test(ch) && !/['"`\\]/.test(ch) ? ch : all;
@@ -1885,20 +1939,306 @@ const PROCESS_AS_VALUE = /(?<![\w$])process\b(?!\s*\.\s*(?:version|versions|plat
 // Reflect reads and property descriptors read a named field of any object, including process, from a computed name.
 const REFLECT_READ = /\bReflect\s*\.\s*(?:get|ownKeys|getOwnPropertyDescriptors?)\b|\bgetOwnPropertyDescriptors?\b|\bgetOwnPropertyNames\b/;
 
-// BOS-4560: the global object indexed by anything but one plain literal can reach process, as process[...] can reach env.
-// `this` is the global object at the top of an inline script; `self` is its name in Bun and Deno.
-const GLOBAL_OBJECT_NAME = /(?<![\w$])(?:globalThis|global|this|self)(?![\w$])/g;
-const PLAIN_KEY = /'[^'\\\r\n]*'|"[^"\\\r\n]*"|\d+/y;
+// BOS-4560 / BOS-4875: the global object (or an alias of it) indexed or destructured by anything but one plain literal
+// can reach process, as process[...] can reach env. `this` is the global object at the top of an inline script; `self`
+// is its name in Bun and Deno. Accessing `.global`/`.self` on a non-global receiver (`c.global[k]`, `c.self[i]`) or
+// calling `self([1,2])` as a function is left alone.
+const GLOBAL_OBJECT_NAME = /(?<![\w$])(?:globalThis|global|this|self)(?![\w$])/;
+const GLOBAL_ROOTS = ["globalThis", "global", "this", "self"] as const;
+const GLOBAL_SELF_PROPS = new Set(["globalThis", "global", "self"]);
+const JS_PAREN_NOT_CALL = new Set(["return", "typeof", "void", "delete", "throw", "case", "in", "of", "yield", "await", "new", "if", "while", "for", "with", "else", "do", "eval"]);
+const JS_ALIAS_RHS_END = new Set([";", ",", ")", "}", "]", "=", "||", "??"]);
+const JS_ALIAS_RHS_NON_END_IDS = new Set(["in", "instanceof", "of"]);
+
+type JsTok = { kind: "id" | "plain" | "lit" | "p"; text: string };
+
+/** Single linear JS tokeniser for global-alias, computed-index and computed-destructuring checks (BOS-4875). */
+function tokenizeJsForGlobal(code: string): JsTok[] {
+  const toks: JsTok[] = [];
+  const tplBraces: number[] = [];
+  let inTemplate = false;
+  let noSingleUntil = -1;
+  let noDoubleUntil = -1;
+  const regexState = newJsRegexState();
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    if (inTemplate) {
+      if (c === "\\") { i++; continue; }
+      if (c === "$" && code[i + 1] === "{") {
+        inTemplate = false;
+        tplBraces.push(0);
+        toks.push({ kind: "p", text: "${" });
+        i++;
+        continue;
+      }
+      if (c === "`") {
+        inTemplate = false;
+        toks.push({ kind: "lit", text: "" });
+      }
+      continue;
+    }
+    if (/\s/.test(c)) continue;
+    if (c === "/" && code[i + 1] === "/") {
+      i += 2;
+      while (i < code.length && !JS_LINE_END.test(code[i]!)) i++;
+      continue;
+    }
+    if (c === "/" && code[i + 1] === "*") {
+      const end = code.indexOf("*/", i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    if (c === "/") {
+      const end = jsRegexLiteralEnd(code, i, regexState);
+      if (end > 0) {
+        toks.push({ kind: "lit", text: "" });
+        i = end - 1;
+        continue;
+      }
+    }
+    if (c === "'" || c === '"') {
+      const limit = c === "'" ? noSingleUntil : noDoubleUntil;
+      if (i >= limit) {
+        const end = inlineLiteralEnd(code, i);
+        if (end > 0) {
+          const plain = !code.slice(i + 1, end - 1).includes("\\");
+          toks.push({ kind: plain ? "plain" : "lit", text: "" });
+          i = end - 1;
+          continue;
+        }
+        const stop = inlineLiteralUnclosedStop(code, i + 1, c);
+        if (c === "'") noSingleUntil = stop;
+        else noDoubleUntil = stop;
+      }
+      toks.push({ kind: "lit", text: "" });
+      continue;
+    }
+    if (c === "`") {
+      inTemplate = true;
+      continue;
+    }
+    if (tplBraces.length > 0) {
+      if (c === "{") {
+        tplBraces[tplBraces.length - 1]!++;
+        toks.push({ kind: "p", text: "{" });
+        continue;
+      }
+      if (c === "}") {
+        if (tplBraces[tplBraces.length - 1] === 0) {
+          tplBraces.pop();
+          inTemplate = true;
+          toks.push({ kind: "p", text: "}" });
+          continue;
+        }
+        tplBraces[tplBraces.length - 1]!--;
+        toks.push({ kind: "p", text: "}" });
+        continue;
+      }
+    }
+    if (c >= "0" && c <= "9") {
+      let j = i + 1;
+      while (j < code.length && code[j]! >= "0" && code[j]! <= "9") j++;
+      if (j < code.length && (code[j] === "." || /[\w$]/.test(code[j]!))) {
+        while (j < code.length && /[\w$.]/.test(code[j]!)) j++;
+        toks.push({ kind: "lit", text: "" });
+      } else {
+        toks.push({ kind: "plain", text: code.slice(i, j) });
+      }
+      i = j - 1;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      let j = i + 1;
+      while (j < code.length && /[\w$]/.test(code[j]!)) j++;
+      toks.push({ kind: "id", text: code.slice(i, j) });
+      i = j - 1;
+      continue;
+    }
+    const two = code.slice(i, i + 2);
+    const three = code.slice(i, i + 3);
+    if (three === "===" || three === "!==" || three === "..." || three === "**=" || three === "&&=" || three === "||=" || three === "??=" || three === "<<=" || three === ">>=") {
+      toks.push({ kind: "p", text: three });
+      i += 2;
+      continue;
+    }
+    if (two === "?." || two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "=>" || two === "||" || two === "??" || two === "&&" || (two[1] === "=" && "+-*/%&|^".includes(two[0]!))) {
+      toks.push({ kind: "p", text: two });
+      i++;
+      continue;
+    }
+    toks.push({ kind: "p", text: c });
+  }
+  return toks;
+}
+
+function isAliasRhsEnd(tok: JsTok | undefined): boolean {
+  return !tok || JS_ALIAS_RHS_END.has(tok.text) || (tok.kind === "id" && !JS_ALIAS_RHS_NON_END_IDS.has(tok.text));
+}
+
+/** Parses `(((base).global...).self)` for alias edges; returns null if a non-self property or trailing operator/call follows. */
+function readGlobalAliasRhs(toks: JsTok[], start: number): { base: string; end: number } | null {
+  let j = start;
+  let open = 0;
+  while (j < toks.length && toks[j]!.text === "(") {
+    open++;
+    j++;
+    if (toks[j]?.kind === "plain" && toks[j + 1]?.text === ",") j += 2;
+  }
+  if (toks[j]?.kind !== "id") return null;
+  const base = toks[j]!.text;
+  j++;
+  while (j < toks.length) {
+    if (toks[j]!.text === ")" && open > 0) {
+      open--;
+      j++;
+      continue;
+    }
+    if ((toks[j]!.text === "." || toks[j]!.text === "?.") && toks[j + 1]?.kind === "id") {
+      if (!GLOBAL_SELF_PROPS.has(toks[j + 1]!.text)) return null;
+      j += 2;
+      continue;
+    }
+    break;
+  }
+  if (open !== 0 || !isAliasRhsEnd(toks[j])) return null;
+  return { base, end: j };
+}
 
 function hasComputedGlobalIndex(code: string): boolean {
-  let gapEnds: Int32Array | undefined;
-  for (const m of code.matchAll(GLOBAL_OBJECT_NAME)) {
-    gapEnds ??= inlineGapEnds(code, false);
-    let at = gapEnds[m.index + m[0].length]!;
-    if (code.startsWith("?.", at)) at = gapEnds[at + 2]!;
-    if (code[at] !== "[") continue;
-    PLAIN_KEY.lastIndex = gapEnds[at + 1]!;
-    if (!PLAIN_KEY.test(code) || code[gapEnds[PLAIN_KEY.lastIndex]!] !== "]") return true;
+  if (!GLOBAL_OBJECT_NAME.test(code)) return false;
+  const toks = tokenizeJsForGlobal(code);
+
+  // Pass 1: collect alias edges `rhsBase -> lhsName` (assignments, destructuring of global self-props, single-element array destructuring)
+  // and run a linear BFS from GLOBAL_ROOTS.
+  const edges = new Map<string, string[]>();
+  const addEdge = (from: string, to: string) => {
+    let list = edges.get(from);
+    if (!list) edges.set(from, (list = []));
+    list.push(to);
+  };
+  const destructStack: Array<{ aliases: string[] }> = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i]!;
+    if (t.text === "{") {
+      destructStack.push({ aliases: [] });
+      continue;
+    }
+    if (t.text === "}" && destructStack.length > 0) {
+      const frame = destructStack.pop()!;
+      if (frame.aliases.length > 0 && toks[i + 1]?.text === "=") {
+        const rhs = readGlobalAliasRhs(toks, i + 2);
+        if (rhs) for (const alias of frame.aliases) addEdge(rhs.base, alias);
+      }
+      continue;
+    }
+    if (destructStack.length > 0 && t.kind === "id" && GLOBAL_SELF_PROPS.has(t.text) && (toks[i - 1]?.text === "{" || toks[i - 1]?.text === ",") && toks[i + 1]?.text === ":" && toks[i + 2]?.kind === "id") {
+      destructStack[destructStack.length - 1]!.aliases.push(toks[i + 2]!.text);
+      continue;
+    }
+    if (t.text === "[" && toks[i + 1]?.kind === "id" && toks[i + 2]?.text === "]" && toks[i + 3]?.text === "=" && toks[i + 4]?.text === "[") {
+      const rhs = readGlobalAliasRhs(toks, i + 5);
+      if (rhs && toks[rhs.end]?.text === "]") addEdge(rhs.base, toks[i + 1]!.text);
+      continue;
+    }
+    if (t.kind === "id" && (toks[i + 1]?.text === "=" || toks[i + 1]?.text === "||=" || toks[i + 1]?.text === "??=" || toks[i + 1]?.text === "&&=") && toks[i - 1]?.text !== "." && toks[i - 1]?.text !== "?.") {
+      const rhs = readGlobalAliasRhs(toks, i + 2);
+      if (rhs) addEdge(rhs.base, t.text);
+    }
+  }
+  const globalNames = new Set<string>(GLOBAL_ROOTS);
+  const queue: string[] = [...GLOBAL_ROOTS];
+  for (let head = 0; head < queue.length; head++) {
+    const nexts = edges.get(queue[head]!);
+    if (!nexts) continue;
+    for (const name of nexts) {
+      if (!globalNames.has(name)) {
+        globalNames.add(name);
+        queue.push(name);
+      }
+    }
+  }
+
+  // Pass 2: mark every token index that ends a global-object expression, and flag computed indexing `[...]`.
+  const isGlobal = new Uint8Array(toks.length);
+  const parenIsCall: boolean[] = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i]!;
+    if (t.text === "(") {
+      const prev = toks[i - 1];
+      const isFlag = prev?.kind === "id" && i >= 2 && toks[i - 2]?.text === "-";
+      const isCall = !isFlag && !!prev && ((prev.kind === "id" && !JS_PAREN_NOT_CALL.has(prev.text)) || prev.text === ")" || prev.text === "]");
+      parenIsCall.push(isCall);
+      continue;
+    }
+    if (t.text === ")") {
+      const isCall = parenIsCall.pop() ?? false;
+      if (!isCall && i > 0 && isGlobal[i - 1]) isGlobal[i] = 1;
+    } else if (t.kind === "id" && globalNames.has(t.text)) {
+      const prev = toks[i - 1]?.text;
+      if (prev === "." || prev === "?.") {
+        if (i >= 2 && isGlobal[i - 2]) isGlobal[i] = 1;
+      } else if (prev !== "function") {
+        isGlobal[i] = 1;
+      }
+    }
+    if (isGlobal[i]) {
+      let next = i + 1;
+      if (toks[next]?.text === "?.") next++;
+      if (toks[next]?.text === "[") {
+        const plain = toks[next + 1]?.kind === "plain" && toks[next + 2]?.text === "]";
+        if (!plain) return true;
+      }
+    }
+  }
+
+  // Pass 3: flag computed-key destructuring `{ [k]: p } = <global>` (including aliases, parens and nested patterns).
+  const braceStack: Array<{ hasComputedKey: boolean }> = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i]!;
+    if (t.text === "{") {
+      braceStack.push({ hasComputedKey: false });
+      continue;
+    }
+    if (t.text === "[" && braceStack.length > 0 && (toks[i - 1]?.text === "{" || toks[i - 1]?.text === ",")) {
+      const plain = toks[i + 1]?.kind === "plain" && toks[i + 2]?.text === "]";
+      if (!plain) braceStack[braceStack.length - 1]!.hasComputedKey = true;
+      continue;
+    }
+    if (t.text === "}" && braceStack.length > 0) {
+      const frame = braceStack.pop()!;
+      if (!frame.hasComputedKey) continue;
+      if (toks[i + 1]?.text === "=") {
+        let j = i + 2;
+        let open = 0;
+        while (j < toks.length && toks[j]!.text === "(") {
+          open++;
+          j++;
+          if (toks[j]?.kind === "plain" && toks[j + 1]?.text === ",") j += 2;
+        }
+        if (toks[j]?.kind === "id") {
+          let end = j;
+          j++;
+          while (j < toks.length) {
+            if (toks[j]!.text === ")" && open > 0) {
+              open--;
+              end = j;
+              j++;
+              continue;
+            }
+            if ((toks[j]!.text === "." || toks[j]!.text === "?.") && toks[j + 1]?.kind === "id") {
+              end = j + 1;
+              j += 2;
+              continue;
+            }
+            break;
+          }
+          if (open === 0 && isGlobal[end] && isAliasRhsEnd(toks[j])) return true;
+        }
+      } else if (braceStack.length > 0) {
+        braceStack[braceStack.length - 1]!.hasComputedKey = true;
+      }
+    }
   }
   return false;
 }
@@ -3768,9 +4108,11 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
             // BOS-4560: each word list also reads the code with joined and escaped names spelled out.
             const spelled = spellOutInlineNames(prog, text);
             const found = (check: (code: string) => boolean) => check(text) || (spelled !== text && check(spelled));
+            // BOS-4875: check secret/env reads before pushes so inline code that both pushes and reads a secret file is
+            // labelled as the secret read only (suggesting Deny and staying off a "pushes go to the CEO" route).
+            if (found((t) => CODE_SECRETS_ENV.test(t) || CODE_SECRETS_PATH.test(t) || hasHiddenInlineSecretRead(t, prog))) { destroys(`runs ${prog} code that reads secrets or environment values`); return true; }
             if (found((t) => CODE_PUSHES.test(t) || hasInlineGitPush(t))) { add("pushes", `runs ${prog} code that pushes or publishes`, all, plain); return true; }
             if (found((t) => CODE_BRANCH_DELETE_ARGV.test(t) || hasInlineBranchDelete(t))) { destroys(`runs ${prog} code that deletes a git branch`); return true; }
-            if (found((t) => CODE_SECRETS_ENV.test(t) || CODE_SECRETS_PATH.test(t) || hasHiddenInlineSecretRead(t, prog))) { destroys(`runs ${prog} code that reads secrets or environment values`); return true; }
             if (isEvalInline && hasDynamicInlineCode(prog, args)) { destroys(`runs ${prog} code only known when it runs`); return true; }
             if (isJsInlineProgram(prog) && hasDynamicJsImport(text)) { destroys(`runs ${prog} code that loads a dynamic module`); return true; }
             if (found((t) => hasHiddenInlineExecution(prog, t))) { destroys(`runs ${prog} code that hides what it runs`); return true; }

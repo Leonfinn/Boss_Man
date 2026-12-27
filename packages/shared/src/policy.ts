@@ -3,7 +3,7 @@
 // "ceo" and "owner" outcomes become decision-queue rows; the agent waits for the answer.
 
 import { z } from "zod";
-import { commandRisks, DESTRUCTIVE, matchesDestructive, matchesNonDeleteDestructive, printsEnvironment, PUSHING, type Risk } from "./destructive.js";
+import { commandRisks, DESTRUCTIVE, isUncheckedInlineRisk, matchesDestructive, matchesNonDeleteDestructive, printsEnvironment, PUSHING, type Risk } from "./destructive.js";
 import { ENV_PRINT_RULE } from "./env-print.js";
 import { autoTempCleanup, cleanupScope, explainCommand, readPush, removesReservedTmpEntry, TEMP_DELETE, tempCleanup, writesBeyondTmp } from "./explain.js";
 import { isBenignInlineOnly } from "./inline-code.js";
@@ -287,7 +287,10 @@ const checkDestructive = (info: PermissionInfo, cache?: MatchCache): boolean => 
 
 const checkPushing = (info: PermissionInfo, cache?: MatchCache): boolean => {
   if (cache?.pushing !== undefined) return cache.pushing;
-  const v = cachedRisks(info, cache).some((r) => r.kind === "pushes") || PUSHING_RE.test(cachedDataText(info, cache));
+  const risks = cachedRisks(info, cache);
+  // BOS-4875: when commandRisks already labels the command as owner-tier destructive only (e.g. inline code that pushes
+  // and also reads a secret file), don't let the plain text fallback re-label it as a push for a "pushes go to the CEO" rule.
+  const v = risks.some((r) => r.kind === "pushes") || (!risks.some((r) => r.kind === "destroys" && !isUncheckedInlineRisk(r)) && PUSHING_RE.test(cachedDataText(info, cache)));
   if (cache) cache.pushing = v;
   return v;
 };
