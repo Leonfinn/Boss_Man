@@ -80,7 +80,7 @@ check_mode_600 "$T/manual/before-rebuild.sql.gz" "docs/06-install-truenas.md bef
 cmd_upd="$(grep -m1 'pg_dump.*before-restore-' "$root/docs/23-updating.md" || true)"
 [[ -n $cmd_upd ]] || fail "docs/23-updating.md lacks before-restore- pg_dump line"
 (cd "$T/manual/src" && umask 022 && PATH="$T/bin:$PATH" sh -c "$cmd_upd" >"$T/out" 2>&1) || fail "docs/23-updating.md before-restore command failed"
-f_upd="$(find "$T/manual" -maxdepth 1 -type f -name 'before-restore-*.sql.gz' | head -n 1)"
+f_upd="$(find "$T/manual" -maxdepth 1 -type f -name 'before-restore-*.sql.gz' -print -quit)"
 check_mode_600 "$f_upd" "docs/23-updating.md before-restore"
 
 # 4. scripts/deploy.sh: print_rollback_help() before-restore- line
@@ -89,7 +89,7 @@ raw_dep="$(grep -m1 'pg_dump.*before-restore-' "$here/deploy.sh" || true)"
 cmd_dep="$(sed -E 's/^[[:space:]]*say[[:space:]]+"[[:space:]]*//; s/"[[:space:]]*$//; s/\\\$/$/g' <<<"$raw_dep")"
 mkdir -p "$T/manual/dep/src"
 (cd "$T/manual/dep/src" && umask 022 && PATH="$T/bin:$PATH" sh -c "$cmd_dep" >"$T/out" 2>&1) || fail "scripts/deploy.sh before-restore command failed"
-f_dep="$(find "$T/manual/dep" -maxdepth 1 -type f -name 'before-restore-*.sql.gz' | head -n 1)"
+f_dep="$(find "$T/manual/dep" -maxdepth 1 -type f -name 'before-restore-*.sql.gz' -print -quit)"
 check_mode_600 "$f_dep" "scripts/deploy.sh rollback help before-restore"
 
 # 5. docs/15-penpot.md: manual penpot-db.sql.gz and penpot-assets.tar.gz

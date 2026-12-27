@@ -207,7 +207,7 @@ said "only one of" || fail "no message for one file without the other"
 rm -rf "$D"; mv "$T/web/images.env" "$T/web/images.env.off"
 if run --yes; then fail "passed with a release that has no images.env"; fi
 said "could not download" || fail "no message for a missing release file"
-[ -z "$(find "$D" -mindepth 1 -maxdepth 1 | head -n 1)" ] || fail "files left after a failed download: $(ls -A "$D")"
+[ -z "$(find "$D" -mindepth 1 -maxdepth 1 -print -quit)" ] || fail "files left after a failed download: $(ls -A "$D")"
 mv "$T/web/images.env.off" "$T/web/images.env"
 mv "$T/web/releases.atom" "$T/web/releases.atom.off"
 if run --yes; then fail "passed when GitHub gave no release feed"; fi
@@ -272,7 +272,7 @@ nothing_downloaded() {
   said "Nothing was downloaded: the newest Boss Man release could not be found." || fail "a release that could not be found was not said in plain words: $1"
   logged "releases/download" && fail "something was downloaded with no release found: $1"
   grep -q '^docker ' "$FAKE_LOG" && fail "Docker ran with no release found: $1"
-  [ -z "$(find "$T/home" "$T/paste" -mindepth 1 | head -n 1)" ] || fail "something was written with no release found: $1"
+  [ -z "$(find "$T/home" "$T/paste" -mindepth 1 -print -quit)" ] || fail "something was written with no release found: $1"
 }
 commands=0
 for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
@@ -360,7 +360,7 @@ grep -qF '/install-images.sh" | bash -s -- --version "$V" --dir "$PWD/boss-man"'
 # BOS-4137: a placeholder in a command line pastes as a shell redirect ("syntax error near unexpected token newline"), so no guide or doc
 # shows the install command with one, and no TrueNAS guide block asks the reader to paste `cd <your pool>`.
 for g in docs/35-install-from-images.md docs/00-first-time-install.md apps/site/src/guides/install-on-truenas.md apps/site/src/guides/install-on-linux.md apps/site/src/guides/install-on-proxmox.md apps/site/src/guides/_shared/install/one-command.md; do
-  if grep 'install-images.sh" | bash' "$repo_root/$g" | grep -q '<[^<>]*>'; then fail "$g: an install-images.sh command line has a <placeholder> in it"; fi
+  if grep 'install-images.sh" | bash' "$repo_root/$g" | grep '<[^<>]*>' >/dev/null; then fail "$g: an install-images.sh command line has a <placeholder> in it"; fi
 done
 if grep -qE '^(cd|mkdir -p) <' "$repo_root/docs/35-install-from-images.md" "$tn"; then fail "docs/35 or the TrueNAS guide has a cd or mkdir command with a <placeholder>"; fi
 # The guides name the same two Proxmox settings the script's sentence names.
@@ -522,9 +522,9 @@ if NO_DAEMON=1 trun --host 127.0.0.1 --dir "$POOLS/tank/x"; then fail "TrueNAS: 
 said "Apps → Configuration → Choose Pool" || fail "TrueNAS: no hint for Docker that does not answer"
 [ ! -e "$POOLS/tank/x" ] || fail "TrueNAS: a folder was made before Docker was checked"
 # --help names the TrueNAS folder rule.
-"$S" --help | grep -q 'TrueNAS' || fail "--help does not mention TrueNAS"
+"$S" --help | grep 'TrueNAS' >/dev/null || fail "--help does not mention TrueNAS"
 # --help works with nothing installed and prints the options.
-"$S" --help | grep -q -- '--host' || fail "--help does not list --host"
+"$S" --help | grep -- '--host' >/dev/null || fail "--help does not list --host"
 
 # 13. Public --host warning (BOS-4208): warn on public IPv4 or 0.0.0.0 with public hostname -I; silent on private, loopback, link-local, Tailscale.
 rm -rf "$D" "$T/key-made"

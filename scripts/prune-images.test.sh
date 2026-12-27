@@ -35,5 +35,5 @@ grep -q 'whole number' "$t/err" || fail "a bad value is explained"
 run env FAKE_DOCKER=fail >/dev/null 2>"$t/err" || fail "a docker failure must not fail the caller"
 grep -q 'failed (ignored): daemon down' "$t/err" || fail "the failure is reported"
 # No docker command at all (a PATH holding only the tools bash needs): skipped, exit 0.
-env -u BOSSMAN_IMAGE_KEEP_HOURS PATH="$t/empty" "$(command -v bash)" "$here/prune-images.sh" | grep -q 'no docker command' || fail "no docker is skipped"
+env -u BOSSMAN_IMAGE_KEEP_HOURS PATH="$t/empty" "$(command -v bash)" "$here/prune-images.sh" | grep 'no docker command' >/dev/null || fail "no docker is skipped"
 echo "prune-images: all ok"
