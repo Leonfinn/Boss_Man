@@ -418,7 +418,7 @@ describe("risk tiers (R48)", () => {
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Approve and merge" });
     // The merge runs in the background on the owner's answer; its one queued job runs the deeper check after the project's.
     await vi.waitFor(async () => expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]).toMatchObject({ systemState: "done", mergeCommit: "c".repeat(40) }));
-    expect(commands).toEqual(["export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test && pnpm test:e2e"]);
+    expect(commands).toEqual([`export BOSSMAN_MERGE_BASE=${QUEUE_PREPARED.targetSha}; export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test && pnpm test:e2e`]);
   });
 
   it("medium work skips the deeper check and merges on the CEO's approval", async () => {
@@ -428,7 +428,7 @@ describe("risk tiers (R48)", () => {
     await c.db.update((await import("../src/db/schema.js")).projects).set({ deepVerifyCommand: "pnpm test:e2e" });
     const t = await c.ticket({ state: "review" });
     expect(await c.review.submit(t.id, { verdict: "approved", reviewer: "CEO", reviewerAgentId: c.ceo.id })).toMatchObject({ outcome: "merged" });
-    expect(commands).toEqual(["pnpm test"]);
+    expect(commands).toEqual([`export BOSSMAN_MERGE_BASE=${QUEUE_PREPARED.targetSha}; pnpm test`]);
   });
 
   it("high-risk work deploys to staging before production", async () => {
