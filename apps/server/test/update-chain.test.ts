@@ -207,7 +207,7 @@ describe("stepTie: a step that fails, is cancelled or gives up lifts the wrap-up
       [T("09:00"), chain({ runnerQueued: queued })],
       [new Date(T("09:00").getTime() + end * 60_000 + 1000), chain({ runnerQueued: queued })],
     ]);
-    expect(r.at(-1)!.end).toEqual({ how: "gave-up", step: "runner", didNot: "start", minutes: end });
+    expect(r.at(-1)!.end).toEqual({ how: "gave-up", step: "runner", didNot: "start", minutes: end, why: null });
   });
 });
 
@@ -281,6 +281,17 @@ describe("autoWrapDue and autoWrapStuck (BOS-2786)", () => {
     expect(autoWrapDue(chain({ runnerQueued: queued(null) }), T("10:00"), LEAD)).toBeNull();
     expect(autoWrapDue(chain({ wait: wait("sent", { thenRunners: true }) }), T("10:00"), LEAD)).toBeNull();
     expect(autoWrapDue(onTrial(T("10:14").toISOString()), T("10:00"), { offFor: T("10:05").toISOString(), leadMin: 10 })).toBeNull();
+  });
+
+  it("a lasting blocker stops Boss Man's wrap-up: work is not held for an update that cannot start (BOS-4751)", () => {
+    const c = chain({
+      wait: wait("window", { windowUntil: T("10:14").toISOString() }),
+      trialEndsAt: T("10:14").toISOString(),
+      runnerQueued: { ...queued(T("10:14").toISOString()), blocker: "waiting for BOS-7 to go live: it fixes the runner update itself, so the runners can't be updated yet." },
+    });
+    expect(autoWrapDue(c, T("10:00"), LEAD)).toBeNull();
+    const r = stepTie({}, c, T("10:00"), OPTS);
+    expect(r.tie.runner).toMatchObject({ stage: "queued", blocker: "waiting for BOS-7 to go live: it fixes the runner update itself, so the runners can't be updated yet." });
   });
 
   it("gives up only while the press is still queued past the trial's end plus the grace", () => {
