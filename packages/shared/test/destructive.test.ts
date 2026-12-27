@@ -3098,17 +3098,24 @@ describe("corepack, git, env and scripts started through a package runner (BOS-4
 
 describe("long-command linearity in evaluatePermission and commandRisks (BOS-4567)", () => {
   /**
-   * Runs `read` on the command at full length and fails when its processor time shows it is not linear (BOS-4917). Processor
-   * time, not time on the clock, so other work on the machine doesn't count. A linear read takes 10 to 200 ms and stops at the
-   * first look. One above 500 ms (a slow machine, or a quadratic scan: seconds here) is read again and compared with a command
-   * half as long, the lowest of two each: twice the length may take 3 times as long, where a quadratic scan takes 4. The 2 s
-   * cap catches a scan the ratio can't see, because a limit in the judge cuts the longer command short.
+   * Runs `read` on the command at full length and fails when its processor time shows it is not linear (BOS-4917, BOS-4948).
+   * Processor time, not time on the clock, so other work on the machine doesn't count. A linear read takes 10 to 200 ms and
+   * stops at the first look. One above 500 ms (a slow machine, or a quadratic scan: seconds here) is compared against a second
+   * length (`compareScale`, 0.5 by default, or 2 where half length would fall below a judge cap and take a cheaper path) over
+   * three interleaved warm pairs, taking the lowest of each so JIT/GC/contention affect both lengths evenly: twice the length
+   * may take 3 times as long, where a quadratic scan takes 4. The 2 s cap on the 1× command catches a scan the ratio can't
+   * see, because a limit in the judge cuts the longer command short.
    *
    * Only this thread is timed, as the judge runs on it alone. The whole process also counts V8's garbage collection threads,
    * which on a busy machine took one read from 144 to 701 ms (BOS-4843). Node before 22.19 can only time the process.
    */
   const cpuUsage = (since?: NodeJS.CpuUsage): NodeJS.CpuUsage => (process.threadCpuUsage ?? process.cpuUsage).call(process, since);
-  const readLinearly = <T>(build: (scale: number) => string, read: (cmd: string) => T): T => {
+  const readLinearly = <T>(
+    build: (scale: number) => string,
+    read: (cmd: string) => T,
+    compareScale: 0.5 | 2 = 0.5,
+  ): T => {
+    const thresholdMicros = 500_000;
     const cpuOf = (cmd: string): { micros: number; result: T } => {
       const start = cpuUsage();
       const result = read(cmd);
@@ -3116,18 +3123,28 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
       return { micros: used.user + used.system, result };
     };
     const first = cpuOf(build(1));
-    if (first.micros > 500_000) {
-      const half = Math.min(cpuOf(build(0.5)).micros, cpuOf(build(0.5)).micros);
-      const full = Math.min(first.micros, cpuOf(build(1)).micros);
-      const figures = `processor time: ${full} µs, and ${half} µs at half the length`;
+    if (first.micros > thresholdMicros) {
+      const smallScale = Math.min(1, compareScale);
+      const bigScale = Math.max(1, compareScale);
+      const smallCmd = build(smallScale);
+      const bigCmd = build(bigScale);
+      let small = smallScale === 1 ? first.micros : Infinity;
+      let big = bigScale === 1 ? first.micros : Infinity;
+      for (let i = 0; i < 3; i++) {
+        small = Math.min(small, cpuOf(smallCmd).micros);
+        big = Math.min(big, cpuOf(bigCmd).micros);
+      }
+      const full = smallScale === 1 ? small : big;
+      const figures = `processor time: ${big} µs at ${bigScale}×, and ${small} µs at ${smallScale}×`;
       expect(full, figures).toBeLessThan(2_000_000);
-      expect(full, figures).toBeLessThanOrEqual(Math.max(half * 3, 500_000));
+      expect(big, figures).toBeLessThanOrEqual(Math.max(small * 3, thresholdMicros));
     }
     return first.result;
   };
 
-  // `n` is 1 for the 100,000-character command, and 0.5 for the shorter one it is compared with.
-  it.each([
+  // `n` is 1 for the 100,000-character command, and `compareScale` (default 0.5, or 2 when 0.5 stays under
+  // MAX_REREAD_CHARS and takes a cheaper path) for the second length it is compared with.
+  const linearRows: Array<[string, (n: number) => string, string, number, (0.5 | 2)?]> = [
     // BOS-4525: a write call that never closes has an unknown path, so it goes to the owner. The commented twins are not
     // calls to the parsing check, so they still run the whole literal check that BOS-4567 made linear.
     ["python3 open(", (n: number) => `python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 1],
@@ -3167,19 +3184,20 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["pnpm options repeated", (n: number) => "pnpm " + "--silent ".repeat(11_200 * n) + "tsx src/main.ts", "allow", 0],
     ["yarn --x node exec repeated", (n: number) => "yarn --x node exec ".repeat(5_300 * n) + "true", "owner", 2],
     // Two readings at every link, so the number of ways to read it doubles: the cap on readings holds. A reading made
-    // before the cap reports its own chain as too long, hence the count.
-    ["npx --cache npx repeated", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true", "owner", 3],
+    // before the cap reports its own chain as too long, hence the count. Half length falls below MAX_REREAD_CHARS and
+    // skips the cap path, so compare 1× against 2× (BOS-4948).
+    ["npx --cache npx repeated", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true", "owner", 3, 2],
     ["npx --cache npx npx repeated", (n: number) => "npx --cache npx npx ".repeat(5_000 * n) + "true", "owner", 2],
     // With -c first only the script is read (the word `npx`), as on main.
     ["npx -c npx repeated", (n: number) => "npx -c npx ".repeat(9_000 * n) + "true", "allow", 0],
     // One long quoted word at the end of a chain: every reading of the chain ends in it (Freddy, round 5).
     ["npx chain, python3 open(", (n: number) => `${"npx --cache npx ".repeat(11)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 1],
-    ["npx chain, node rename(", (n: number) => `${"npx --cache npx ".repeat(11)}node -e '${"rename(".repeat(14_300 * n)}'`, "owner", 3],
+    ["npx chain, node rename(", (n: number) => `${"npx --cache npx ".repeat(11)}node -e '${"rename(".repeat(14_300 * n)}'`, "owner", 3, 2],
     // The -c script of python3 was read again from every npx in front of it (over 10 s, on main too). Both rows give two
     // reasons: the chain is too long, and python3's unclosed open( may write anywhere (BOS-4525).
     ["docker exec, npx chain, python3 open(", (n: number) => `docker exec c ${"npx --cache npx ".repeat(60)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 2],
     ["pnpm dlx chain, python3 open(", (n: number) => `${"pnpm dlx -p pnpm dlx ".repeat(6)}python3 -c '${"open(".repeat(20_000 * n)}'`, "owner", 2],
-    ["docker exec, runners repeated", (n: number) => "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600 * n) + "true", "owner", 1],
+    ["docker exec, runners repeated", (n: number) => "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600 * n) + "true", "owner", 1, 2],
     // Not a script sed accepts (`s/s/s/` followed by an unknown flag), so it can't be read as plain editing (BOS-4601).
     ["sed s/ repeated", (n: number) => `sed '${"s/".repeat(50_000 * n)}'`, "owner", 1],
     ["sed newlines repeated", (n: number) => `sed '${"\n".repeat(100_000 * n)}'`, "allow", 0],
@@ -3188,17 +3206,19 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     ["bwrap many args", (n: number) => "bwrap " + "a ".repeat(10_000 * n), "owner", 1],
     ["dataText > repeated", (n: number) => "echo " + ">".repeat(100_000 * n), "allow", 0],
     ["dataText '' repeated", (n: number) => "echo " + "'' ".repeat(33_400 * n), "allow", 0],
-    ["segments << repeated", (n: number) => "echo " + "<<".repeat(50_000 * n), "allow", 0],
+    // Multiple of 6 so both 0.5× and 1× have 0 mod 3 `<` chars (complete `<<<` here-strings, not a trailing unclosed `<<`).
+    ["segments << repeated", (n: number) => "echo " + "<<".repeat(50_004 * n), "allow", 0],
     ["plainPaths /a/../", (n: number) => "echo " + "/a".repeat(25_000 * n) + "/..".repeat(25_000 * n), "allow", 0],
     ["rm flag -rrr…_", (n: number) => "echo rm -" + "r".repeat(100_000 * n) + "_", "allow", 0],
     ["rm flag -fff…_ after rm -rf", (n: number) => "rm -rf /tmp/a; echo rm -" + "f".repeat(100_000 * n) + "_", "owner", 1],
-  ] as const)("stays linear on 100k-char input (%s)", (_label, build, expectedOutcome, expectedRisks) => {
+  ];
+  it.each<[string, (n: number) => string, string, number, (0.5 | 2)?]>(linearRows)("stays linear on 100k-char input (%s)", (_label, build, expectedOutcome, expectedRisks, compareScale = 0.5) => {
     expect(build(1).length).toBeGreaterThanOrEqual(20_000);
     const seen = readLinearly(build, (cmd) => ({
       risks: commandRisks(cmd).length,
       outcome: evaluatePermission(exec(cmd), []).outcome,
       verdict: recommendedVerdict(exec(cmd)),
-    }));
+    }), compareScale);
     expect(seen.risks).toBe(expectedRisks);
     expect(seen.outcome).toBe(expectedOutcome);
     expect(["allow", "deny"]).toContain(seen.verdict);
@@ -3256,13 +3276,14 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
 
   // One long command is read every way without meeting the limit, so the last one gets no card. A test for each command,
   // as each is a full-size reading of its own (BOS-4917).
-  it.each([
-    ["bunx --cache env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; bunx --cache env", "deny"],
-    ["npx -p x env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; npx -p x env", "deny"],
-    ["bun x --cache env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; bun x --cache env", "deny"],
+  const capRefusalRows: Array<[string, (n: number) => string, string, (0.5 | 2)?]> = [
+    ["bunx --cache env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; bunx --cache env", "deny", 2],
+    ["npx -p x env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; npx -p x env", "deny", 2],
+    ["bun x --cache env", (n: number) => "npx --cache npx ".repeat(6_300 * n) + "true; bun x --cache env", "deny", 2],
     ["one long command", (n: number) => "npx --cache x eslint " + "a.ts ".repeat(20_000 * n), "allow"],
-  ] as const)("still refuses what the first reading refuses once the limit on re-read characters is used up: %s (BOS-4568)", (_label, build, outcome) => {
-    expect(readLinearly(build, (cmd) => evaluatePermission(exec(cmd), []).outcome)).toBe(outcome);
+  ];
+  it.each<[string, (n: number) => string, string, (0.5 | 2)?]>(capRefusalRows)("still refuses what the first reading refuses once the limit on re-read characters is used up: %s (BOS-4568)", (_label, build, outcome, compareScale = 0.5) => {
+    expect(readLinearly(build, (cmd) => evaluatePermission(exec(cmd), []).outcome, compareScale)).toBe(outcome);
   });
 
   it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {
