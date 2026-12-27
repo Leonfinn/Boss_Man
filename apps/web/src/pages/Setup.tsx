@@ -86,7 +86,7 @@ export function BeforeStep({ items, onFix }: { items: ChecklistItem[]; onFix: (s
         <p className="muted">Nothing. Your agents can start.</p>
       )}
       <h2 style={{ fontSize: 16, fontWeight: 600 }}>When an agent needs your OK</h2>
-      <p style={{ margin: 0 }}>When an agent needs your OK it asks in Decisions. If nobody answers in 10 minutes it is treated as No.</p>
+      <p style={{ margin: 0 }}>When an agent needs your OK it asks in Decisions. A plan on a ticket waits until you answer it. A request to run something, or a plan from a chat, is treated as No if nobody answers in 10 minutes.</p>
       <p style={{ margin: 0 }}>
         Optional: <a href="#/settings/notifications">Get a push on your phone when agents need you</a>.
       </p>

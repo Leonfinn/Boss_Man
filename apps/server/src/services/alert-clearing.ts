@@ -107,6 +107,8 @@ export type ClearWhen =
   | { kind: "costRepairReleased"; companyId: string }
   /** The Google sign-in card (BOS-3379): agy on the company's runner (any runner, on an older card) says it is signed in again. */
   | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string }
+  /** The ChatGPT sign-in card (BOS-4885): the company's runner is signed in again, or its sign-in was removed on purpose. */
+  | { kind: "chatgptSignedIn"; companyId: string }
   /** The Google-agents-stopped card (BOS-4616): the company's runner starts agy again (or there is no Google source or runner any more). */
   | { kind: "googleAgyStarts"; companyId: string }
   /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
@@ -255,6 +257,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "googleSignedIn":
         if (typeof c.fundingSourceId === "string") out.push({ kind: "googleSignedIn", fundingSourceId: c.fundingSourceId, ...(typeof c.companyId === "string" ? { companyId: c.companyId } : {}) });
+        break;
+      case "chatgptSignedIn":
+        if (typeof c.companyId === "string") out.push({ kind: "chatgptSignedIn", companyId: c.companyId });
         break;
       case "googleAgyStarts":
         if (typeof c.companyId === "string") out.push({ kind: "googleAgyStarts", companyId: c.companyId });
@@ -407,7 +412,7 @@ const hhmm = (d: Date) => d.toISOString().slice(11, 16);
  * is read back (held-off portal), and one that only hands the news to someone else (ceoCanAct).
  */
 const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
-  "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "checkFailureQuiet", "companyRanOk", "costBackInBand",
+  "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "chatgptSignedIn", "checkFailureQuiet", "companyRanOk", "costBackInBand",
   "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "gateFaultCleared", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
   "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
   "queueGrowthOver", "quickChecksWithinCeiling", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
@@ -562,6 +567,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
           return r.state === "signed_in" ? "Google's agy on the company's runner is signed in again" : null;
         }
         return s.state === "signed_in" ? "Google's agy on the runner is signed in again" : null;
+      }
+      case "chatgptSignedIn": {
+        const [r] = await db.select({ saved: runners.chatgptSignin, account: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, c.companyId));
+        if (!r) return "the company's runner was removed";
+        if (!r.account) return "the ChatGPT account was removed from Boss Man";
+        if (r.saved?.state === "signed_in") return "the company's runner is signed in with ChatGPT again";
+        return r.saved?.ownerSignedOut ? "the ChatGPT sign-in was removed on purpose" : null;
       }
       case "googleAgyStarts": {
         const [s] = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);

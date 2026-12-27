@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { FENCE_DENIED_PATTERN, FENCE_OFF_CONSEQUENCE, type RunnerCommand } from "@boss-man/shared";
+import { CHAT_OUTSIDE_FENCE, CHATGPT_FENCE_OFF_WARNING, FENCE_DENIED_PATTERN, FENCE_OFF_CONSEQUENCE, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, companies, decisions, runners, wakes } from "../src/db/schema.js";
@@ -291,7 +291,9 @@ describe("no agent run goes unfenced unless the owner chose Off (BOS-373)", () =
     const [card] = await heldCards(c);
     expect(card).toMatchObject({ status: "open", tier: "owner", options: [FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED], recommendedOption: FENCE_KEEP_STOPPED, dedupeKey: fenceUnavailableKey(c.company.id) });
     expect(card!.question).toContain(FENCE_OFF_CONSEQUENCE);
-    expect(card!.question).toContain("Chat with the CEO still works");
+    // Chat still works, and both it and the second way out cost the owner a ChatGPT sign-in (BOS-4885).
+    expect(card!.question).toContain(CHAT_OUTSIDE_FENCE);
+    expect(card!.question).toContain(CHATGPT_FENCE_OFF_WARNING);
     // The CEO can't answer it for the owner.
     const [ceo] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.role, "ceo")));
     await expect(c.decisions.answer(card!.id, FENCE_RUN_UNFENCED, { settledBy: { agentId: ceo!.id } } as never)).rejects.toThrow(/Only the owner/);

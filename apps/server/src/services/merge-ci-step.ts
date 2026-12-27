@@ -15,6 +15,7 @@ import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
 import { classifyGitPushError } from "./github-calls.js";
 import { parseGitPushRateLimitUntil } from "./github-rate-limit.js";
 import { CHECK_AGAIN } from "./decisions.js";
+import { serverIsGoLive } from "./go-live-wait.js";
 import { ensureCiIdentityCard } from "./ci-identity-card.js";
 import { activeCiPause, ciPauseGate, raiseCiPauseCard } from "./ci-token-pause.js";
 import { ensurePauseHold } from "./review-holds.js";
@@ -331,7 +332,9 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   };
   // One owner card per project for what only the owner can fix (the token, the GitHub bill); other tickets wait on it.
   const ciCard = async (why: "access" | "billing" | "error", message: string): Promise<LandOnceResult> => {
-    const switchOff = `To stop waiting for GitHub CI instead, set "GitHub CI" to "Before a release only" or "Off" for this project on the Projects page: the waiting tickets then start again by themselves.`;
+    // Only the first company on the server has a GitHub run before review to keep.
+    const keepsRun = (await serverIsGoLive(db, t.companyId)) ? `"Only before review of CI and image changes", ` : "";
+    const switchOff = `To stop waiting for GitHub CI instead, set "GitHub CI" to ${keepsRun}"Before a release only" or "Off" for this project on the Projects page: the waiting tickets then start again by themselves.`;
     const question =
       why === "access"
         ? `GitHub CI: the company's git token can't read GitHub Actions runs (${message}), so Boss Man can't tell whether CI passed. Nothing in this project merges until it can. To fix it on GitHub: Settings → Developer settings → Personal access tokens → Fine-grained tokens → open the token Boss Man uses → Repository permissions → Actions: Read-only (Metadata: Read-only is set with it) → Update token. Then choose "${CHECK_AGAIN}". ${switchOff}`

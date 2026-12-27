@@ -47,7 +47,7 @@ Each agent is a session of Claude Code, Codex, OpenCode or Google's Antigravity 
 | Agent program | Accounts it can use |
 |---|---|
 | Claude Code | a Claude Pro or Max plan, an Anthropic API key, or a gateway such as OpenRouter |
-| Codex | a ChatGPT plan or an OpenAI API key |
+| Codex | an OpenAI API key. A ChatGPT plan is planned but not available yet. |
 | OpenCode | an OpenRouter, Ollama Cloud or Synthetic key, an OpenAI or Anthropic key, or another OpenAI-compatible service |
 | Antigravity | a Google AI subscription, for Gemini models |
 
@@ -62,7 +62,7 @@ Agents can write documents and research as well as code. In a documents project,
 You need:
 
 - a 64-bit Linux machine (x86-64 or arm64) with Docker. Plan on 16 GB of memory for one company with the default settings, or 8 GB with fewer agents at once.
-- an AI account: a Claude or ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic
+- an AI account: a Claude or Google AI plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A ChatGPT plan is planned but not available yet: use an OpenAI API key for now.
 - a GitHub or Gitea account, only if your agents will work on code
 
 You download two files from a release and start Boss Man with Docker. Nothing is built on your machine. It takes about 5 minutes of your own time once Docker is installed. Follow [Install Boss Man](/guides/install-boss-man), then [Your first company and task](/guides/first-company-and-ticket).

@@ -6,9 +6,9 @@ import { converge, firstStart, installPinned, reconcile, relinkServer } from "./
 import { createLogCapsCache, inspectComposeLogCaps } from "./log-caps.js";
 import { recover, runMove, type MoveDeps } from "./move.js";
 import { createUpdaterCoordinator } from "./scheduler.js";
-import { callHandover, healSelfNetwork, newGate, OLD_SUFFIX } from "./selfupdate.js";
+import { callHandover, healEgress, healSelfNetwork, newGate, OLD_SUFFIX } from "./selfupdate.js";
 import { createServer } from "./server.js";
-import { dropToUnprivileged, readKey } from "./startup.js";
+import { dropToUnprivileged, ensureTempFolder, readKey } from "./startup.js";
 import { stateStore } from "./state.js";
 import { createWatchman } from "./watch.js";
 
@@ -18,6 +18,8 @@ async function main() {
   const cfg = loadConfig();
   for (const w of cfg.watch.warnings) log(`watch config warning: ${w}`);
   log(dropToUnprivileged(cfg.dockerSock));
+  const temp = ensureTempFolder(cfg.stateDir);
+  if (temp) log(temp);
   const key = readKey(cfg.keyFile);
   const sw = cfg.swap;
   const docker = dockerClient(socketTransport(cfg.dockerSock), {
@@ -56,6 +58,10 @@ async function main() {
   } else if (sw) {
     await docker.remove(`${sw.selfName}${OLD_SUFFIX}`).catch(() => undefined);
   }
+  // BOS-4805: before anything downloads a release (a move carried on below, the 5-minute checks). This container is only called
+  // `selfName` once the hand-over above is done.
+  const egressNote = { said: null };
+  await healEgress(deps, egressNote);
   const resumed = await recover(deps, { skipSelfNetwork: takingOver });
   const { server, idle } = createServer(deps, key, resumed ?? Promise.resolve());
   server.listen(cfg.port, "0.0.0.0", () => log(`listening on ${cfg.port}, running release ${state.get().currentVersion ?? cfg.currentVersion}`));
@@ -85,6 +91,7 @@ async function main() {
             if (takingOver) await healSelfNetwork(deps, { waitForOld: true });
           } else {
             await healSelfNetwork(deps);
+            await healEgress(deps, egressNote);
           }
           for (const n of await reconcile(deps)) log(n);
           await converge(deps);
