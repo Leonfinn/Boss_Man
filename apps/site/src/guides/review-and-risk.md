@@ -51,7 +51,7 @@ You can send back any task in the **Review** column, even while an agent is stil
 
 The task goes back to **In progress**, and the agent is told what you wrote. When it is finished again, it is reviewed again.
 
-You can also add a one-line **Lesson learned**. The CEO decides whether to add it to the project's brief, the notes every agent reads, and you are told the outcome.
+You can also add a one-line **Lesson learned**. The CEO decides whether to add it to the project's brief, the notes every agent on the project reads, and you are told the outcome. From 0.1.0-beta.8, a lesson can be kept for every project in the company instead.
 
 If a task goes back and forth too many times, Boss Man stops it and asks you what to do.
 
