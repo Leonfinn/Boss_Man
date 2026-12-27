@@ -461,6 +461,58 @@ describe("merge train landings (BOS-1366)", () => {
     expect(await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, b))).toHaveLength(1);
   }, 60_000);
 
+  it("across two server restarts with the head landing in between, a member behind keeps its running or queued merge job (BOS-4943)", async () => {
+    for (const bState of ["running", "queued"] as const) {
+      const c = await setup({ slots: 2 });
+      const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+      const now = Date.now();
+      await c.db.insert(reviewRequests).values([
+        { ticketId: a, kind: "code", reviewerAgentId: c.workerId, round: 1, seq: 0, status: "approved", decidedAt: new Date(now - 120_000) },
+        { ticketId: b, kind: "code", reviewerAgentId: c.workerId, round: 1, seq: 0, status: "approved", decidedAt: new Date(now - 60_000) },
+      ]);
+      await approveInOrder(c, [a, b]);
+      expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 2)).toBe(true);
+
+      const jobB0 = (await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, b)))[0]!;
+      if (bState === "running") {
+        await c.db.update(checkJobs).set({ state: "running", startedAt: new Date() }).where(eq(checkJobs.id, jobB0.id));
+      }
+
+      // First restart: A gets a new commit id on re-prepare; B reuses its existing job via mergeBaseTree.
+      await c.restart();
+      expect(await c.sweeps.resumeMergesOnPromotion(new Date())).toEqual({ started: 2, waiting: 0 });
+      expect(
+        await c.waitFor(async () => (await c.events(a, "check_queued")).length >= 2 && (await c.events(b, "check_queued")).length >= 2),
+      ).toBe(true);
+      expect((await c.events(b, "check_queued"))[1]!.reused).toBe(true);
+      expect(await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, b))).toHaveLength(1);
+
+      // A passes and lands its rebuilt commit onto main while B's check stays unfinished (running or queued).
+      let passB = false;
+      const stop = c.runJobs((_has, who) => (who === "A" ? false : passB ? false : null));
+      expect(await c.outcome(a)).toBe("merged");
+
+      // Second restart while B is now alone on main (headed by A's rebuilt landed commit) and its check is still running or queued.
+      await c.restart();
+      expect(await c.sweeps.resumeMergesOnPromotion(new Date())).toEqual({ started: 1, waiting: 0 });
+      expect(await c.waitFor(async () => (await c.events(b, "check_queued")).length >= 3)).toBe(true);
+
+      const bJobsAfter2 = await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, b));
+      expect(bJobsAfter2).toHaveLength(1);
+      expect(bJobsAfter2[0]!.id).toBe(jobB0.id);
+      expect(bJobsAfter2[0]!.state).toBe(bState);
+      expect((await c.events(b, "check_queued"))[2]!.reused).toBe(true);
+
+      // Now finish B's single merge job and land B cleanly.
+      passB = true;
+      expect(await c.outcome(b)).toBe("merged");
+      stop();
+
+      expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B"]);
+      expect(await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, b))).toHaveLength(1);
+    }
+  }, 60_000);
+
   it("the unproven cap (BOS-3859): C gets no seat and no check while A and B are both unproven, then is checked on A and B and lands in order", async () => {
     const c = await setup({ unprovenCap: 2 });
     const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];

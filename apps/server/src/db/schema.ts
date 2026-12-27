@@ -386,6 +386,8 @@ export const projects = pgTable("projects", {
   mainStateSince: timestamp("main_state_since", { withTimezone: true }),
   /** The commit on the default branch that the gate last found red (or green). */
   mainStateCommit: text("main_state_commit"),
+  /** BOS-4943: the git tree of mainStateCommit when known from a non-carried merge or main check; null otherwise. */
+  mainStateTree: text("main_state_tree"),
   /** Default spend ceiling per ticket across all its runs (R53). */
   ticketCostCapMicros: micros("ticket_cost_cap_micros"),
   /** Starred projects show under Projects in the sidebar. */

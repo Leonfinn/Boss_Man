@@ -653,7 +653,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       phases.set(ticketId, "merging");
       // The runner may have lost the adopted commit (it restarted too): prepare again rather than fail. A runner that went away stays an error.
       const fin = await landPassed(ref.prep, wasAdopted ? () => finish(ref.prep, undefined, carryOn).catch((err: Error) => { if (err instanceof RunnerGone) throw err; return null; }) : undefined);
-      if (fin && fin.status !== "main_moved") return fin;
+      if (fin && fin.status !== "main_moved") {
+        if (fin.status === "merged" && !fin.carried && !fin.checked) return { ...fin, checked: { sha: ref.prep.commit, tree: ref.prep.tree, ms: 0 } };
+        return fin;
+      }
     }
     return { status: "main_moved" };
   };
@@ -1487,7 +1490,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           const fin = pushed.fin!;
           if (fin.status === "merged") {
             train.landed(ticketId);
-            return fin;
+            return fin.checked ? fin : { ...fin, checked: { sha: ref.prep.commit, tree: ref.prep.tree, ms: 0 } };
           }
           if (fin.status === "main_moved") {
             // Something landed outside the train (a hand merge, a ticket on the old path): prepare again on main.

@@ -764,10 +764,13 @@ describe("check queue", () => {
     const baseB = "b".repeat(40);
     const cmd = "scripts/check-quick.sh";
 
-    const q1 = (await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA1, mergeBaseTree: "tree-A" })).job;
-    const sameLive = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA2, mergeBaseTree: "tree-A" });
+    const q1 = (await s.req({ ticketId: tId, commit: "1".repeat(40), tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA1, mergeBaseTree: "tree-A" })).job;
+    const sameLive = await s.req({ ticketId: tId, commit: "2".repeat(40), tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA2, mergeBaseTree: "tree-A" });
     expect(sameLive.reused).toBe("live");
     expect(sameLive.job.id).toBe(q1.id);
+    // Queued reuse via mergeBaseTree moves commit and mergeBase together (like retarget) so HEAD^1 === BOSSMAN_MERGE_BASE.
+    expect(sameLive.job.mergeBase).toBe(baseA2);
+    expect(sameLive.job.commit).toBe("2".repeat(40));
 
     // Same ticket, same tree, genuinely different base while queued: supersedes q1 and queues a fresh job with baseB.
     const diffQueued = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseB, mergeBaseTree: "tree-B" });
@@ -778,11 +781,27 @@ describe("check queue", () => {
     const [q1Row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, q1.id));
     expect(q1Row!.state).toBe("cancelled");
 
-    // While running with (baseB, tree-B), a rebuilt commit with the same base tree reuses it, while a different base does not.
+    // While running with (baseB, tree-B), a rebuilt commit with the same base tree reuses it without mutating commit/mergeBase,
+    // while a different base does not.
     await s.q.claimNext(null);
     const sameRunning = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: "d".repeat(40), mergeBaseTree: "tree-B" });
     expect(sameRunning.reused).toBe("live");
     expect(sameRunning.job.id).toBe(diffQueued.job.id);
+    expect(sameRunning.job.commit).toBe(diffQueued.job.commit);
+    expect(sameRunning.job.mergeBase).toBe(baseB);
+
+    // After the rebuilt base ("d"*40) lands on main with tree-B, a head-on-main request (mergeBaseTree: null) still reuses
+    // the running job via projects.mainStateTree; a different main commit does not.
+    await s.q.setMainState(s.projectId, "green", "d".repeat(40), new Date(), "tree-B");
+    const afterLand = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: "d".repeat(40), mergeBaseTree: null });
+    expect(afterLand.reused).toBe("live");
+    expect(afterLand.job.id).toBe(diffQueued.job.id);
+
+    // Updating mainStateCommit without a tree clears mainStateTree so an older tree never attaches to a new commit.
+    await s.q.setMainState(s.projectId, "green", "e".repeat(40));
+    const afterOtherMain = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: "e".repeat(40), mergeBaseTree: null });
+    expect(afterOtherMain.reused).toBeNull();
+    expect(afterOtherMain.job.id).not.toBe(diffQueued.job.id);
 
     const diffRunning = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA1, mergeBaseTree: "tree-A" });
     expect(diffRunning.reused).toBeNull();

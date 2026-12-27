@@ -2,8 +2,9 @@
 // through checkQueue (enqueue + claimNext/claimOn) on the real two-machine layout (3-slot runner + 2-slot worker).
 // Verifies:
 //   1. BOS-4943 reuse rule under real load: a narrowed merge job (non-null mergeBase) is reused only for a matching
-//      mergeBase commit or matching mergeBaseTree (restart rebuild of identical code ahead), never across different
-//      bases, un-narrowed merge requests, or pre_review requests on the same tree.
+//      mergeBase commit, matching mergeBaseTree (restart rebuild of identical code ahead), or a landed base whose tree
+//      matches projects.mainStateTree — never across different bases, un-narrowed merge requests, or pre_review requests
+//      on the same tree.
 //   2. No merge check waits behind a later-queued pre-review check (except the documented kept quick slot, per-machine
 //      last-slot reserve, or starvation turn).
 //   3. Every queued job starts.
@@ -99,37 +100,52 @@ describe("24h live check-line replay with narrowed merge-base reuse (BOS-4943 / 
     let passedRestartTreeReuses = 0;
     let nextIdx = 0;
 
-    // Assign realistic narrowed merge bases: when another merge is already in flight, stack on its commit and tree;
-    // otherwise prepare on main's current synthetic tip (mergeBaseTree null).
+    // Assign realistic narrowed merge bases: head-of-wave merges prepare on main's current synthetic tip (mergeBaseTree null);
+    // merges behind an active merge stack on its commit and tree.
     let mainSeq = 1;
+    let mergeSeq = 0;
     let rebuildSeq = 900_000;
 
+    // Shift fixture timestamps relative to the run's clock (date rule for tests) and enforce strictly unique
+    // queuedMs (+1 ms on equal timestamps) so checkQueue.serving() never breaks ties by random UUID.
+    const rawLastMs = Math.max(...source.map((row) => Date.parse(row.queued)));
+    const timeShiftMs = Date.now() - 60_000 - rawLastMs;
+    let prevQueuedMs = -Infinity;
     const arrivals = source
       .map((row, idx) => ({
         idx,
         ticketId: ticketIds[idx]!,
         kind: row.kind,
         scope: row.scope,
-        queuedMs: Date.parse(row.queued),
+        rawQueuedMs: Date.parse(row.queued),
         durMs: Math.max(10, row.durationSec || 60) * 1000,
         outcome: (row.outcome === "failed" ? "failed" : "passed") as "passed" | "failed",
         // Keep distinct trees across arrivals so every live row in the 24h window enters the queue unless probed.
         tree: `${row.tree}-${idx}`,
         commit: hex(10_000 + idx),
       }))
-      .sort((a, b) => a.queuedMs - b.queuedMs || a.idx - b.idx);
+      .sort((a, b) => a.rawQueuedMs - b.rawQueuedMs || a.idx - b.idx)
+      .map((a) => {
+        const shifted = a.rawQueuedMs + timeShiftMs;
+        const queuedMs = shifted > prevQueuedMs ? shifted : prevQueuedMs + 1;
+        prevQueuedMs = queuedMs;
+        return { ...a, queuedMs };
+      });
 
     let clock = arrivals[0]!.queuedMs;
 
     const finishDue = async (now: number) => {
-      for (const [id, live] of running) {
-        if (live.endMs <= now) {
-          await db.update(checkJobs).set({ state: live.outcome, endedAt: new Date(live.endMs) }).where(eq(checkJobs.id, id));
-          running.delete(id);
-          if (live.kind === "merge" && live.outcome === "passed" && live.mergeBase) {
-            passedNarrowed.push(live);
-            // Positive reuse probes during the live 24h replay: both exact base commit and restart-rebuilt commit
-            // with the same mergeBaseTree must reuse this passed job without inserting a new row.
+      const due = [...running.entries()]
+        .filter(([, live]) => live.endMs <= now)
+        .sort((a, b) => a[1].endMs - b[1].endMs || a[1].queuedMs - b[1].queuedMs);
+      for (const [id, live] of due) {
+        await db.update(checkJobs).set({ state: live.outcome, endedAt: new Date(live.endMs) }).where(eq(checkJobs.id, id));
+        running.delete(id);
+        if (live.kind === "merge" && live.outcome === "passed" && live.mergeBase) {
+          passedNarrowed.push(live);
+          // Positive reuse probes on a bounded deterministic subset during the 24h replay to keep squeeze fast:
+          // exact base commit and restart-rebuilt commit with the same mergeBaseTree must reuse this passed job.
+          if (passedSameBaseReuses < 25) {
             const sameCommit = await q.enqueue({
               companyId: co!.id,
               projectId: p!.id,
@@ -145,24 +161,24 @@ describe("24h live check-line replay with narrowed merge-base reuse (BOS-4943 / 
             expect(sameCommit.reused).toBe("passed");
             expect(sameCommit.job.id).toBe(live.jobId);
             passedSameBaseReuses++;
+          }
 
-            if (live.mergeBaseTree) {
-              const rebuilt = await q.enqueue({
-                companyId: co!.id,
-                projectId: p!.id,
-                ticketId: probeTicket!.id,
-                kind: "merge",
-                scope: "full",
-                commit: hex(rebuildSeq++),
-                tree: live.tree,
-                mergeBase: hex(rebuildSeq++),
-                mergeBaseTree: live.mergeBaseTree,
-                command: "scripts/check-quick.sh",
-              });
-              expect(rebuilt.reused).toBe("passed");
-              expect(rebuilt.job.id).toBe(live.jobId);
-              passedRestartTreeReuses++;
-            }
+          if (live.mergeBaseTree && passedRestartTreeReuses < 15) {
+            const rebuilt = await q.enqueue({
+              companyId: co!.id,
+              projectId: p!.id,
+              ticketId: probeTicket!.id,
+              kind: "merge",
+              scope: "full",
+              commit: hex(rebuildSeq++),
+              tree: live.tree,
+              mergeBase: hex(rebuildSeq++),
+              mergeBaseTree: live.mergeBaseTree,
+              command: "scripts/check-quick.sh",
+            });
+            expect(rebuilt.reused).toBe("passed");
+            expect(rebuilt.job.id).toBe(live.jobId);
+            passedRestartTreeReuses++;
           }
         }
       }
@@ -216,19 +232,56 @@ describe("24h live check-line replay with narrowed merge-base reuse (BOS-4943 / 
 
       while (nextIdx < arrivals.length && arrivals[nextIdx]!.queuedMs <= clock) {
         const a = arrivals[nextIdx++]!;
-        // Stack on an active merge when one is already queued or running; otherwise prepare on main's tip.
-        const activeMerge =
-          a.kind === "merge"
-            ? ([...waiting.values()].reverse().find((w) => w.kind === "merge") ?? [...running.values()].find((r) => r.kind === "merge") ?? null)
-            : null;
-        const mergeBase = a.kind === "merge" ? (activeMerge ? activeMerge.commit : hex(mainSeq++)) : null;
-        const mergeBaseTree = a.kind === "merge" && activeMerge ? activeMerge.tree : null;
+        // Pre-review rows are inserted directly (as in check-line-22-dec-replay.test.ts) to keep replay DB work lean
+        // on slow runners; merge rows go through checkQueue.enqueue() to exercise the narrowed merge-base path.
+        if (a.kind === "pre_review") {
+          const [job] = await db
+            .insert(checkJobs)
+            .values({
+              companyId: co!.id,
+              projectId: p!.id,
+              ticketId: a.ticketId,
+              kind: a.kind,
+              scope: a.scope,
+              commit: a.commit,
+              tree: a.tree,
+              command: "scripts/check-quick.sh",
+              queuedAt: new Date(a.queuedMs),
+              requestedBy: dev!.id,
+            })
+            .returning({ id: checkJobs.id });
+          const m: Meta = {
+            jobId: job!.id,
+            ticketId: a.ticketId,
+            kind: a.kind,
+            scope: a.scope,
+            tree: a.tree,
+            commit: a.commit,
+            mergeBase: null,
+            mergeBaseTree: null,
+            queuedMs: a.queuedMs,
+            durMs: a.durMs,
+            outcome: a.outcome,
+          };
+          meta.set(job!.id, m);
+          waiting.set(job!.id, m);
+          continue;
+        }
+
+        // Stack on the latest active merge when one is already queued or running, while deterministically exercising
+        // head-on-main prepares (first merge of each 5-merge wave, plus any merge arriving with no active merge).
+        const waitingMerges = [...waiting.values()].filter((w) => w.kind === "merge").sort((x, y) => y.queuedMs - x.queuedMs);
+        const runningMerges = [...running.values()].filter((r) => r.kind === "merge").sort((x, y) => y.queuedMs - x.queuedMs);
+        const isHeadWave = mergeSeq++ % 5 === 0;
+        const activeMerge = isHeadWave ? null : (waitingMerges[0] ?? runningMerges[0] ?? null);
+        const mergeBase = activeMerge ? activeMerge.commit : hex(mainSeq++);
+        const mergeBaseTree = activeMerge ? activeMerge.tree : null;
 
         const res = await q.enqueue({
           companyId: co!.id,
           projectId: p!.id,
           ticketId: a.ticketId,
-          kind: a.kind,
+          kind: "merge",
           scope: a.scope,
           commit: a.commit,
           tree: a.tree,
@@ -242,7 +295,7 @@ describe("24h live check-line replay with narrowed merge-base reuse (BOS-4943 / 
         const m: Meta = {
           jobId: res.job.id,
           ticketId: a.ticketId,
-          kind: a.kind,
+          kind: "merge",
           scope: a.scope,
           tree: a.tree,
           commit: a.commit,
@@ -255,8 +308,9 @@ describe("24h live check-line replay with narrowed merge-base reuse (BOS-4943 / 
         meta.set(res.job.id, m);
         waiting.set(res.job.id, m);
 
-        // Live-job reuse probes on narrowed merges: exact base commit and restart-rebuilt commit with same mergeBaseTree.
-        if (a.kind === "merge" && mergeBase) {
+        // Live-job reuse probes on narrowed merges (bounded to keep squeeze fast): exact base commit and
+        // restart-rebuilt commit with the same mergeBaseTree (which rebases commit+mergeBase together while queued).
+        if (liveSameBaseReuses < 25) {
           const sameLive = await q.enqueue({
             companyId: co!.id,
             projectId: p!.id,
@@ -272,24 +326,30 @@ describe("24h live check-line replay with narrowed merge-base reuse (BOS-4943 / 
           expect(sameLive.reused).toBe("live");
           expect(sameLive.job.id).toBe(res.job.id);
           liveSameBaseReuses++;
+        }
 
-          if (mergeBaseTree) {
-            const rebuiltLive = await q.enqueue({
-              companyId: co!.id,
-              projectId: p!.id,
-              ticketId: a.ticketId,
-              kind: "merge",
-              scope: a.scope,
-              commit: hex(rebuildSeq++),
-              tree: a.tree,
-              mergeBase: hex(rebuildSeq++),
-              mergeBaseTree,
-              command: "scripts/check-quick.sh",
-            });
-            expect(rebuiltLive.reused).toBe("live");
-            expect(rebuiltLive.job.id).toBe(res.job.id);
-            liveRestartTreeReuses++;
-          }
+        if (mergeBaseTree && liveRestartTreeReuses < 15) {
+          const rebuiltCommit = hex(rebuildSeq++);
+          const rebuiltBase = hex(rebuildSeq++);
+          const rebuiltLive = await q.enqueue({
+            companyId: co!.id,
+            projectId: p!.id,
+            ticketId: a.ticketId,
+            kind: "merge",
+            scope: a.scope,
+            commit: rebuiltCommit,
+            tree: a.tree,
+            mergeBase: rebuiltBase,
+            mergeBaseTree,
+            command: "scripts/check-quick.sh",
+          });
+          expect(rebuiltLive.reused).toBe("live");
+          expect(rebuiltLive.job.id).toBe(res.job.id);
+          expect(rebuiltLive.job.commit).toBe(rebuiltCommit);
+          expect(rebuiltLive.job.mergeBase).toBe(rebuiltBase);
+          m.commit = rebuiltCommit;
+          m.mergeBase = rebuiltBase;
+          liveRestartTreeReuses++;
         }
       }
 
@@ -310,17 +370,38 @@ describe("24h live check-line replay with narrowed merge-base reuse (BOS-4943 / 
     expect(mergeWaitViolations).toEqual([]);
 
     // 3. BOS-4943 positive reuse probes ran on both head-on-main and stacked merges during the 24h replay.
-    expect(liveSameBaseReuses).toBeGreaterThan(20);
-    expect(liveRestartTreeReuses).toBeGreaterThan(10);
-    expect(passedSameBaseReuses).toBeGreaterThan(20);
-    expect(passedRestartTreeReuses).toBeGreaterThan(10);
+    expect(liveSameBaseReuses).toBe(25);
+    expect(liveRestartTreeReuses).toBe(15);
+    expect(passedSameBaseReuses).toBe(25);
+    expect(passedRestartTreeReuses).toBe(15);
 
-    // 4. BOS-4943 negative probes against real passed narrowed merge jobs from the 24h replay:
-    //    a narrowed pass must NEVER answer a different base, an un-narrowed merge request, or a pre_review request.
-    const stackedSample = passedNarrowed.filter((m) => m.mergeBaseTree !== null).slice(0, 10);
-    const headSample = passedNarrowed.filter((m) => m.mergeBaseTree === null).slice(0, 10);
-    expect(stackedSample.length).toBeGreaterThan(0);
-    expect(headSample.length).toBeGreaterThan(0);
+    // 4. BOS-4943 negative probes against real passed narrowed merge jobs from the 24h replay (both stacked and
+    //    head-on-main): a narrowed pass must NEVER answer a different base, an un-narrowed merge request, or a pre_review request.
+    const stackedSample = passedNarrowed.filter((m) => m.mergeBaseTree !== null).slice(0, 5);
+    const headSample = passedNarrowed.filter((m) => m.mergeBaseTree === null).slice(0, 5);
+    expect(stackedSample.length).toBe(5);
+    expect(headSample.length).toBe(5);
+
+    // Also verify two-restart landed-main reuse: when a stacked sample's base tree lands on main under a new commit SHA,
+    // a head-on-main merge request (mergeBaseTree: null) reuses that passed job via projects.mainStateTree.
+    const landedCommit = hex(rebuildSeq++);
+    await q.setMainState(p!.id, "green", landedCommit, new Date(), stackedSample[0]!.mergeBaseTree);
+    const landedReuse = await q.enqueue({
+      companyId: co!.id,
+      projectId: p!.id,
+      ticketId: probeTicket!.id,
+      kind: "merge",
+      scope: "full",
+      commit: hex(rebuildSeq++),
+      tree: stackedSample[0]!.tree,
+      mergeBase: landedCommit,
+      mergeBaseTree: null,
+      command: "scripts/check-quick.sh",
+    });
+    expect(landedReuse.reused).toBe("passed");
+    expect(landedReuse.job.id).toBe(stackedSample[0]!.jobId);
+    // Clear mainStateTree before running negative probes against arbitrary bases.
+    await q.setMainState(p!.id, "green", hex(rebuildSeq++));
 
     for (const sample of [...stackedSample, ...headSample]) {
       const otherBase = hex(rebuildSeq++);

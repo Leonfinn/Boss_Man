@@ -302,7 +302,22 @@ export function checkQueue(db: Db) {
     // job (mergeBase === null) compared against origin/main and still covers the whole tree. Pre-review requests want an
     // un-narrowed check (wantMergeBase === null), so a narrowed merge job never answers them either.
     const wantMergeBase = input.kind === "merge" ? (input.mergeBase ?? null) : null;
-    const wantMergeBaseTree = wantMergeBase ? (input.mergeBaseTree ?? null) : null;
+    let wantMergeBaseTree = wantMergeBase ? (input.mergeBaseTree ?? null) : null;
+    // BOS-4943: after a restart-rebuilt member ahead lands on main, a second restart prepares the ticket behind as head
+    // on main (wantMergeBase = landed commit, wantMergeBaseTree = null). If any candidate on this tree still carries the
+    // old base commit with a mergeBaseTree, resolve wantMergeBase's tree from projects.mainStateTree when mainStateCommit
+    // matches wantMergeBase exactly so queued, running and passed checks stay reusable across any number of restarts.
+    if (
+      wantMergeBase !== null &&
+      wantMergeBaseTree === null &&
+      sameTree.some((j) => j.mergeBase !== null && j.mergeBase !== wantMergeBase && j.mergeBaseTree !== null)
+    ) {
+      const [proj] = await db
+        .select({ commit: projects.mainStateCommit, tree: projects.mainStateTree })
+        .from(projects)
+        .where(eq(projects.id, input.projectId));
+      if (proj?.commit === wantMergeBase && proj.tree) wantMergeBaseTree = proj.tree;
+    }
     const sameBase = (j: CheckJob) =>
       j.mergeBase === null ||
       (wantMergeBase !== null &&
@@ -330,6 +345,22 @@ export function checkQueue(db: Db) {
           .where(and(eq(checkJobs.id, live.id), eq(checkJobs.state, "queued")))
           .returning();
         if (lifted) return { job: lifted, reused: "live" };
+      } else if (
+        input.kind === "merge" &&
+        live.kind === "merge" &&
+        live.state === "queued" &&
+        wantMergeBase !== null &&
+        live.mergeBase !== null &&
+        live.mergeBase !== wantMergeBase
+      ) {
+        // BOS-4943: a queued narrowed merge job reused via mergeBaseTree moves commit and mergeBase together (like retarget),
+        // keeping HEAD^1 === BOSSMAN_MERGE_BASE when dispatched and letting later restarts match wantMergeBase directly.
+        const [rebased] = await db
+          .update(checkJobs)
+          .set({ commit: input.commit, mergeBase: wantMergeBase, mergeBaseTree: wantMergeBaseTree })
+          .where(and(eq(checkJobs.id, live.id), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "merge")))
+          .returning();
+        return { job: rebased ?? live, reused: "live" };
       } else {
         return { job: live, reused: "live" };
       }
@@ -900,12 +931,12 @@ export function checkQueue(db: Db) {
     if (!tip?.commit || tip.commit !== job.commit) return;
     if (ok) {
       const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, job.projectId));
-      if (p?.s === "red") await setMainState(job.projectId, "green", job.commit, now);
+      if (p?.s === "red") await setMainState(job.projectId, "green", job.commit, now, job.tree);
       return;
     }
     const f = checkLogFacts(logTail);
     if (timedOut || typeof job.exitCode !== "number" || (!f.steps.length && !f.test)) return;
-    const { changed } = await setMainState(job.projectId, "red", job.commit, now);
+    const { changed } = await setMainState(job.projectId, "red", job.commit, now, job.tree);
     // BOS-3567: the failing test files are kept with the record, so a branch failing only on them is main's fault (main-rot.ts).
     if (changed) await record(db, { companyId: job.companyId, ticketId: job.ticketId, kind: MAIN_RED_KIND, summary: `Main failed its own check at ${job.commit.slice(0, 12)}, so merges wait for its fix. ${firstFailingLine(logTail) ?? ""}`.trim(), detail: { projectId: job.projectId, commit: job.commit, files: failingTestFiles(logTail, job.id), jobId: job.id }, at: now });
   }
@@ -924,7 +955,7 @@ export function checkQueue(db: Db) {
     if (tip !== job.commit) return void (await note(`The re-run on main of ${named} ended (${verdict}), but main has moved on from ${job.commit.slice(0, 12)} since, so it says nothing about main now. Main's state is unchanged.`, "moved"));
     if (verdict === "passed") return void (await note(`Main (${job.commit.slice(0, 12)}) passed a re-run of ${named}, so main stays as it was: the tickets that failed it are not failing because of main (look at their branches or the machine they ran on).`, verdict));
     if (verdict === "unclear") return void (await note(`The re-run on main of ${named} could not tell (${job.reason ?? "no result"}). Main's state is unchanged.`, verdict));
-    const { changed } = await setMainState(job.projectId, "red", job.commit, now);
+    const { changed } = await setMainState(job.projectId, "red", job.commit, now, job.tree);
     // The re-run's own vitest output names files relative to their package; keep the repo paths it was asked to run that failed.
     const named2 = failingTestFiles(logTail, job.id);
     const hit = files.filter((f) => named2.some((n) => sameFile(f, n)));
@@ -1050,10 +1081,15 @@ export function checkQueue(db: Db) {
   }
 
   /** Main's state for a project, set by the merge gate: red when a check of main's own tip fails, green on its first pass. */
-  async function setMainState(projectId: string, state: "green" | "red" | "unknown", commit: string | null, now = new Date()): Promise<{ changed: boolean }> {
-    const [cur] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, projectId));
+  async function setMainState(projectId: string, state: "green" | "red" | "unknown", commit: string | null, now = new Date(), tree?: string | null): Promise<{ changed: boolean }> {
+    const [cur] = await db.select({ s: projects.mainState, commit: projects.mainStateCommit }).from(projects).where(eq(projects.id, projectId));
     if (!cur) return { changed: false };
-    await db.update(projects).set({ mainState: state, mainStateSince: cur.s === state ? undefined : now, mainStateCommit: commit }).where(eq(projects.id, projectId));
+    // BOS-4943: keep mainStateTree bound strictly to mainStateCommit (never carry an older commit's tree onto a new commit).
+    const mainStateTree = tree !== undefined ? tree : cur.commit === commit ? undefined : null;
+    await db
+      .update(projects)
+      .set({ mainState: state, mainStateSince: cur.s === state ? undefined : now, mainStateCommit: commit, ...(mainStateTree !== undefined ? { mainStateTree } : {}) })
+      .where(eq(projects.id, projectId));
     return { changed: cur.s !== state };
   }
 
