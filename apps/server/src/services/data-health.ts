@@ -34,11 +34,18 @@ export async function reportedScratch(db: Db, now: Date, companyId?: string): Pr
   return sizes;
 }
 
-/** BOS-4051: whose each scratch folder is. A folder is named by its ticket's id, or by its agent's for runs with no ticket. */
-export async function scratchNames(db: Db, ids: string[]): Promise<Map<string, { name: string; isTicket: boolean }>> {
+/** BOS-4051: whose each scratch folder is. A folder is named by its ticket's id, or by its agent's for runs with no ticket.
+ * When `companyId` is given (BOS-4911), only that company's tickets and agents are resolved so no card leaks another company's names. */
+export async function scratchNames(db: Db, ids: string[], companyId?: string): Promise<Map<string, { name: string; isTicket: boolean }>> {
   if (!ids.length) return new Map();
-  const titled = await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(inArray(tickets.id, ids));
-  const people = await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, ids));
+  const titled = await db
+    .select({ id: tickets.id, title: tickets.title })
+    .from(tickets)
+    .where(companyId ? and(inArray(tickets.id, ids), eq(tickets.companyId, companyId)) : inArray(tickets.id, ids));
+  const people = await db
+    .select({ id: agents.id, name: agents.name })
+    .from(agents)
+    .where(companyId ? and(inArray(agents.id, ids), eq(agents.companyId, companyId)) : inArray(agents.id, ids));
   return new Map<string, { name: string; isTicket: boolean }>([
     ...titled.map((t): [string, { name: string; isTicket: boolean }] => [t.id, { name: t.title, isTicket: true }]),
     ...people.map((a): [string, { name: string; isTicket: boolean }] => [a.id, { name: `${a.name}'s runs with no ticket`, isTicket: false }]),
