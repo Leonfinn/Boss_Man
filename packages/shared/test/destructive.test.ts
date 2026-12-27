@@ -3121,6 +3121,13 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(readLinearly(build, (cmd) => evaluatePermission(exec(cmd), []).outcome, compareScale)).toBe(outcome);
   });
 
+  it("skips repeated idle lone-word commands at the top level without hiding env prints or deletes (BOS-4973)", () => {
+    expect(evaluatePermission(exec("'env'; 'env'"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("python3 -c 'Path('Path('Path('; 'env'"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("python3 -c 'Path('Path('Path('; rm -rf /x"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("'time'; 'time'; 'env'"), []).outcome).toBe("deny");
+  });
+
   it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {
     // A backward newline search per `-delete` match took 11.7 s here; a linear scan takes milliseconds.
     expect(readLinearly((n) => "echo " + " -delete".repeat(100_000 * n), matchesDestructive)).toBe(false);
