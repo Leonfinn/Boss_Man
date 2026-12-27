@@ -285,7 +285,12 @@ function entriesOf(dir: FsPath): Array<{ name: string; at: FsPath }> {
  * recursive removal fails, and would then fail at every later run too.
  */
 function removeTree(dir: FsPath): void {
-  makeDirWritable(dir);
+  try {
+    makeDirWritable(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
   // A process still at work in here can add or remove an entry between the listing and the rmdir; a few rounds are enough for that.
   for (let round = 1; ; round++) {
     try {
@@ -316,9 +321,24 @@ export function removeEntrySafe(target: FsPath, removed: string[]): boolean {
   const st = lstatSync(target, { throwIfNoEntry: false });
   if (!st) return false;
   // A name that isn't text comes from `entriesOf`, which has opened its folder.
-  if (typeof target === "string") makeDirWritable(path.dirname(target));
+  if (typeof target === "string") {
+    try {
+      makeDirWritable(path.dirname(target));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw err;
+    }
+  }
   if (st.isDirectory()) removeTree(target);
-  else unlinkSync(target);
+  else {
+    try {
+      unlinkSync(target);
+    } catch (err) {
+      // Another clean-up running on the same agent home at the same time may have already removed it.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw err;
+    }
+  }
   removed.push(target.toString());
   return true;
 }
@@ -350,8 +370,14 @@ export function realDirsUnder(base: string, rel: string): boolean {
   for (const part of rel.split(path.sep).filter(Boolean)) {
     at = path.join(at, part);
     const st = lstatSync(at, { throwIfNoEntry: false });
-    if (!st) mkdirSync(at);
-    else if (!st.isDirectory()) return false;
+    if (!st) {
+      try {
+        mkdirSync(at);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        if (!lstatSync(at, { throwIfNoEntry: false })?.isDirectory()) return false;
+      }
+    } else if (!st.isDirectory()) return false;
   }
   return true;
 }

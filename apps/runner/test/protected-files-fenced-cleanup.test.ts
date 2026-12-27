@@ -208,4 +208,49 @@ describe.skipIf(level === "unavailable")("fenced run-start clean-up isolation an
     expect(readFileSync(homePlanted, "utf8")).toBe('{"planted":"home"}\n');
     expect(readFileSync(cwdPlanted, "utf8")).toBe('{"planted":"cwd"}\n');
   }, 30_000);
+
+  it("two concurrent fenced home clean-ups on the same agent home both succeed without ENOENT races", async () => {
+    const root = temp();
+    const home = path.join(root, "agent-home");
+    const cwdA = path.join(root, "cwd-a");
+    const cwdB = path.join(root, "cwd-b");
+    mkdirSync(cwdA, { recursive: true });
+    mkdirSync(cwdB, { recursive: true });
+
+    for (let round = 0; round < 10; round++) {
+      mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true });
+      writeFileSync(path.join(home, ".gitconfig"), "[core]\n\thooksPath = /tmp/bad\n");
+      writeFileSync(path.join(home, ".bashrc"), "export PWNED=1\n");
+      writeFileSync(path.join(home, ".claude", "settings.json"), '{"allow":true}\n');
+      for (let i = 0; i < 40; i++) {
+        writeFileSync(path.join(home, ".claude", "hooks", `h-${i}.sh`), "#!/bin/sh\n");
+      }
+
+      await Promise.all([
+        resetProtectedFiles({ cwd: cwdA, home, cleanHome: true, fenced: true }),
+        resetProtectedFiles({ cwd: cwdB, home, cleanHome: true, fenced: true }),
+      ]);
+
+      expect(existsSync(path.join(home, ".gitconfig"))).toBe(false);
+      expect(existsSync(path.join(home, ".bashrc"))).toBe(false);
+      expect(existsSync(path.join(home, ".claude", "settings.json"))).toBe(false);
+      expect(existsSync(path.join(home, ".claude", "hooks"))).toBe(false);
+    }
+  }, 60_000);
+
+  it("fenced-cleanup-loader exports a Node 22.12+ compatible resolve hook for .js -> .ts imports", async () => {
+    const loaderPath = path.resolve(import.meta.dirname, "../src/fenced-cleanup-loader.mjs");
+    const loader = (await import(`${loaderPath}?hook`)) as {
+      resolve: (specifier: string, context: { parentURL?: string }, next: (s: string, c: { parentURL?: string }) => unknown) => { url: string; shortCircuit?: boolean };
+    };
+    const parentURL = new URL("../src/fenced-cleanup-main.ts", import.meta.url).href;
+    const hit = loader.resolve("./protected-files.js", { parentURL }, () => {
+      throw new Error("should have resolved .ts");
+    });
+    expect(hit.shortCircuit).toBe(true);
+    expect(hit.url.endsWith("/apps/runner/src/protected-files.ts")).toBe(true);
+
+    const miss = loader.resolve("node:fs", { parentURL }, (s) => ({ url: s }));
+    expect(miss).toEqual({ url: "node:fs" });
+  });
 });

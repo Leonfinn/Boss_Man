@@ -81,7 +81,11 @@ async function runOp(op: CleanupOp): Promise<unknown> {
         const { target, link } = op.memoryLink;
         clearNonFolders(op.home, path.dirname(link), []);
         if (realDirsUnder(op.home, path.relative(op.home, path.dirname(link))) && !lstatSync(link, { throwIfNoEntry: false })) {
-          symlinkSync(target, link);
+          try {
+            symlinkSync(target, link);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "EEXIST" || !lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) throw err;
+          }
         }
       }
       if (op.reset) {
