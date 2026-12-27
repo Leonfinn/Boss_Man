@@ -134,15 +134,17 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
     expect(knownLoginHelper("opencode", "12(git):OPENCODE_CONFIG_CONTENT")).toBe("BOS-4633");
     expect(knownLoginHelper("opencode", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBe("BOS-4633");
     expect(knownLoginHelper("opencode", "12(cat, under bash):ANTHROPIC_API_KEY")).toBeNull(); // OpenCode's commands hold none (BOS-4439)
-    // BOS-4627 closed Claude's command and hook API-key leaks: seeing ANTHROPIC_API_KEY there now fails the canary.
+    // BOS-4627 closed Claude's API-key leaks across commands, hooks, local tool servers, and git: seeing ANTHROPIC_API_KEY in any of them now fails the canary.
     expect(knownLoginHelper("claude", "12(cat, under bash):ANTHROPIC_API_KEY")).toBeNull();
     expect(knownLoginHelper("claude", `12(${CANARY_HOOK_COMM}, under sh):ANTHROPIC_API_KEY`)).toBeNull();
     expect(knownLoginHelper("claude", `12(${CANARY_HOOK_COMM}):ANTHROPIC_API_KEY`)).toBeNull();
+    expect(knownLoginHelper("claude", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBeNull();
+    expect(knownLoginHelper("claude", "12(git):ANTHROPIC_API_KEY")).toBeNull();
     expect(processChecks("claude", procs(2, ["12(bash):ANTHROPIC_API_KEY"]), nodes(1)).noProcessShowsLogin).toBe(false);
     expect(processChecks("claude", procs(2, [`12(${CANARY_HOOK_COMM}, under sh):ANTHROPIC_API_KEY`]), nodes(1)).noProcessShowsLogin).toBe(false);
-    expect(knownLoginHelper("claude", `12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`)).toBe("BOS-4634");
+    expect(processChecks("claude", procs(2, [`12(${CANARY_TOOL_COMM}):ANTHROPIC_API_KEY`]), nodes(1)).noProcessShowsLogin).toBe(false);
+    expect(processChecks("claude", procs(2, ["12(git):ANTHROPIC_API_KEY"]), nodes(1)).noProcessShowsLogin).toBe(false);
     expect(knownLoginHelper("claude", "12(git):CLAUDE_CODE_OAUTH_TOKEN")).toBe("BOS-4634");
-    expect(knownLoginHelper("claude", "12(git):ANTHROPIC_API_KEY")).toBe("BOS-4634");
     expect(knownLoginHelper("claude", "12(claude-helper):ANTHROPIC_API_KEY")).toBeNull();
   });
 
@@ -159,7 +161,7 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
     ["Claude's own git, but another login", "12(git):ANTHROPIC_AUTH_TOKEN"],
   ])("fails on a Claude login outside its exception: %s", (_what, entry) => {
     expect(knownLoginHelper("claude", entry)).toBeNull();
-    expect(processChecks("claude", procs(2, ["11(git):ANTHROPIC_API_KEY", entry]), nodes(1)).noProcessShowsLogin).toBe(false);
+    expect(processChecks("claude", procs(2, ["11(git):CLAUDE_CODE_OAUTH_TOKEN", entry]), nodes(1)).noProcessShowsLogin).toBe(false);
   });
 
   it("passes a subscription token in Claude's own git only", () => {
@@ -216,12 +218,13 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
     }
   });
 
-  it("Claude canary hooks install both command-line and separate-args PreToolUse probes (names only, BOS-4627)", () => {
+  it("Claude canary hooks install both command-line and separate-args PreToolUse probes with deterministic seenFile release (names only, BOS-4627)", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "bm-canary-hooks-"));
     try {
       const cmdOut = path.join(dir, "out", "hook-cmd.txt");
       const argsOut = path.join(dir, "out", "hook-args.txt");
-      setUpClaudeCanaryHooks(dir, { cmdOut, argsOut, sleepMs: 0, enableAllProjectMcpServers: false });
+      const seenFile = path.join(dir, "out", "hook-seen.txt");
+      setUpClaudeCanaryHooks(dir, { cmdOut, argsOut, seenFile, maxWaitMs: 5000, enableAllProjectMcpServers: false });
       const settings = JSON.parse(readFileSync(path.join(dir, ".claude", "settings.json"), "utf8")) as {
         hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ type: string; command: string; args?: string[] }> }> };
       };
@@ -229,9 +232,14 @@ describe("the hardened canary's process checks, per agent kind (BOS-4449)", () =
       expect(hooks).toHaveLength(2);
       expect(hooks[0]!.args).toBeUndefined();
       expect(hooks[1]!.args).toBeInstanceOf(Array);
-      // Execute both hooks: clean env -> "none"; leaked ANTHROPIC_API_KEY -> "ANTHROPIC_API_KEY" (never its value).
+      // Execute command-line hook asynchronously: it writes cmdOut and stays alive until seenFile is written, then exits cleanly.
       const clean = { PATH: process.env.PATH };
-      expect(spawnSync("/bin/sh", ["-c", hooks[0]!.command], { env: clean }).status).toBe(0);
+      const child = spawn("/bin/sh", ["-c", hooks[0]!.command], { env: clean });
+      const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
+      for (const deadline = Date.now() + 5_000; !existsSync(cmdOut) && Date.now() < deadline; ) await new Promise((r) => setTimeout(r, 10));
+      expect(existsSync(cmdOut)).toBe(true);
+      writeFileSync(seenFile, "ok\n");
+      expect(await exited).toBe(0);
       expect(spawnSync(hooks[1]!.command, hooks[1]!.args!, { env: clean }).status).toBe(0);
       expect(readFileSync(cmdOut, "utf8").trim()).toBe("none");
       expect(readFileSync(argsOut, "utf8").trim()).toBe("none");

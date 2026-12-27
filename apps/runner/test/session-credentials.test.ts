@@ -125,5 +125,14 @@ describe("an agent session's environment", () => {
 
     const oauthEnv = launchEnv({ CLAUDE_CODE_OAUTH_TOKEN: "dummy-oauth-token" });
     expect(oauthEnv.CLAUDE_CODE_OAUTH_TOKEN).toBe("dummy-oauth-token");
+
+    // Host baseEnv credentials never hijack a subscription run or strip its custom ANTHROPIC_BASE_URL (Rod round 1).
+    const hostIsolated = launchEnv(
+      { CLAUDE_CODE_OAUTH_TOKEN: "dummy-oauth-token", ANTHROPIC_BASE_URL: "https://oauth-proxy.example" },
+      { PATH: "/usr/bin", ANTHROPIC_API_KEY: "host-leaked-key", ANTHROPIC_BASE_URL: "https://host.example" },
+    );
+    expect(hostIsolated.CLAUDE_CODE_OAUTH_TOKEN).toBe("dummy-oauth-token");
+    expect(hostIsolated.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(hostIsolated.ANTHROPIC_BASE_URL).toBe("https://oauth-proxy.example");
   });
 });

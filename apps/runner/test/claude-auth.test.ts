@@ -1,6 +1,9 @@
 // BOS-4627 (Design B2): unit and end-to-end loopback relay tests for keeping all four paid Claude API-key logins strictly inside the runner.
 import { execFile } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -10,6 +13,7 @@ import {
   ClaudeAuthTamperError,
   joinUpstreamUrl,
   matchesNoProxy,
+  parseClaudeModelConfig,
   planClaudeAuth,
   prepareClaudeRelayLaunchEnv,
   startClaudeAuthRelay,
@@ -179,6 +183,34 @@ describe("planClaudeAuth and launch-env preparation (BOS-4627)", () => {
     }
   });
 
+  it("keeps mixed subscription + company-wide paid API-key env on OAuth while stripping the paid keys (Dougal round 1)", () => {
+    const secrets = { CLAUDE_CODE_OAUTH_TOKEN: DUMMY_OAUTH, ANTHROPIC_API_KEY: DUMMY_API_KEY, ANTHROPIC_AUTH_TOKEN: DUMMY_AUTH_TOKEN };
+    expect(planClaudeAuth(secrets)).toBeNull();
+    const env: NodeJS.ProcessEnv = { ...secrets, PATH: "/usr/bin" };
+    prepareClaudeRelayLaunchEnv(env, null);
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe(DUMMY_OAUTH);
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+
+    // Explicit Bedrock/Foundry flags still select Bedrock/Foundry even when CLAUDE_CODE_OAUTH_TOKEN is present.
+    expect(planClaudeAuth({ CLAUDE_CODE_OAUTH_TOKEN: DUMMY_OAUTH, CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "us-east-1", AWS_BEARER_TOKEN_BEDROCK: DUMMY_BEDROCK_TOKEN })?.mode).toBe("bedrock");
+    expect(planClaudeAuth({ CLAUDE_CODE_OAUTH_TOKEN: DUMMY_OAUTH, CLAUDE_CODE_USE_FOUNDRY: "1", ANTHROPIC_FOUNDRY_RESOURCE: "my-res", ANTHROPIC_FOUNDRY_API_KEY: DUMMY_FOUNDRY_KEY })?.mode).toBe("foundry");
+  });
+
+  it("parses CLAUDE_MODEL_CONFIG and removes it from launch env when relay is active", () => {
+    expect(parseClaudeModelConfig(undefined)).toBeNull();
+    expect(parseClaudeModelConfig("not-json")).toBeNull();
+    expect(parseClaudeModelConfig(JSON.stringify({ other: 1 }))).toBeNull();
+    expect(parseClaudeModelConfig(JSON.stringify({ modelOverrides: { sonnet: "custom" }, availableModels: ["sonnet"] }))).toEqual({
+      modelOverrides: { sonnet: "custom" },
+      availableModels: ["sonnet"],
+    });
+    const plan = planClaudeAuth({ ANTHROPIC_API_KEY: DUMMY_API_KEY })!;
+    const env: NodeJS.ProcessEnv = { ANTHROPIC_API_KEY: DUMMY_API_KEY, CLAUDE_MODEL_CONFIG: JSON.stringify({ availableModels: ["sonnet"] }) };
+    prepareClaudeRelayLaunchEnv(env, plan);
+    expect(env.CLAUDE_MODEL_CONFIG).toBeUndefined();
+  });
+
   it("removes upstream base URL overrides from launch env and pins loopback in NO_PROXY", () => {
     const plan = planClaudeAuth({ ANTHROPIC_API_KEY: DUMMY_API_KEY, ANTHROPIC_BASE_URL: "https://gateway.example/api" })!;
     const env: NodeJS.ProcessEnv = { ANTHROPIC_API_KEY: DUMMY_API_KEY, ANTHROPIC_BASE_URL: "https://gateway.example/api", NO_PROXY: "internal.example" };
@@ -341,9 +373,10 @@ describe("per-run loopback auth relay (BOS-4627 Design B2)", () => {
     expect(hit2.status).toBe(410);
     expect(relay.stats()).toMatchObject({ compromised: true, revoked: true, armed: false, helperHits: 2 });
 
-    // finishSessionSetup fails closed with a plain security error and never arms.
+    // finishSessionSetup fails closed with a clear diagnostic and never arms.
     const setup = await relay.finishSessionSetup();
     expect(setup.ok).toBe(false);
+    if (!setup.ok) expect(setup.error).toMatch(/called more than once/);
     expect(upstream.seen).toHaveLength(0);
     await expect(httpReq(`${relay.relayUrl}/v1/messages`, { method: "POST", headers: { "x-api-key": hit1.body }, body: "{}" })).rejects.toThrow();
   });
@@ -361,8 +394,28 @@ describe("per-run loopback auth relay (BOS-4627 Design B2)", () => {
     const probe = await httpReq(`${relay.relayUrl}/v1/messages`, { method: "POST", headers: { "x-api-key": hit1.body }, body: "{}" });
     expect(probe.status).toBe(403);
     expect(relay.stats()).toMatchObject({ compromised: true, revoked: true, armed: false, helperHits: 1 });
-    expect((await relay.finishSessionSetup()).ok).toBe(false);
+    const setup = await relay.finishSessionSetup();
+    expect(setup.ok).toBe(false);
+    if (!setup.ok) expect(setup.error).toMatch(/used before session start-up finished/);
     expect(upstream.seen).toHaveLength(0);
+  });
+
+  it("fails closed when apiKeyHelper is never called during session setup (helperHits === 0, Rod/Dougal round 1)", async () => {
+    const logs: string[] = [];
+    const upstream = await startUpstream();
+    const relay = await trackRelay(
+      await startClaudeAuthRelay({ mode: "anthropic-api-key", token: DUMMY_API_KEY, upstreamUrl: upstream.url }, { proxyEnv: { NO_PROXY: "127.0.0.1,localhost" }, log: (m) => logs.push(m) }),
+    );
+    await relay.prepareSessionSettings();
+    const setup = await relay.finishSessionSetup();
+    expect(setup.ok).toBe(false);
+    if (!setup.ok) {
+      expect(setup.error).toMatch(/did not fetch its temporary API helper token/);
+      expect(setup.error).not.toMatch(/SessionStart/);
+    }
+    expect(relay.stats()).toMatchObject({ armed: false, revoked: true, helperHits: 0 });
+    expect(logs.some((l) => l.includes("0 hits"))).toBe(true);
+    await expect(httpReq(`${relay.relayUrl}/v1/messages`, { method: "POST", body: "{}" })).rejects.toThrow();
   });
 
   it("CEO edge case (hook steals hit #1, stops apiKeyHelper from hit #2, waits): real key never leaves runner and token dies on close", async () => {
@@ -415,7 +468,8 @@ describe("per-run loopback auth relay (BOS-4627 Design B2)", () => {
     await expect(relay2.prepareSessionSettings()).rejects.toThrow(ClaudeAuthTamperError);
   });
 
-  it("AWS_BEARER_TOKEN_BEDROCK: pins SKIP_BEDROCK_AUTH, routes runtime vs control plane, injects Bearer token, blocks other paths", async () => {
+  it("AWS_BEARER_TOKEN_BEDROCK: authenticates caller with per-run secret path prefix, rejects unauthenticated callers, routes runtime vs control plane, injects Bearer token", async () => {
+    const logs: string[] = [];
     const runtime = await startUpstream((req, res, rec) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ plane: "runtime", url: rec.url, auth: req.headers.authorization ?? null }));
@@ -427,22 +481,37 @@ describe("per-run loopback auth relay (BOS-4627 Design B2)", () => {
     const relay = await trackRelay(
       await startClaudeAuthRelay(
         { mode: "bedrock", token: DUMMY_BEDROCK_TOKEN, upstreamUrl: runtime.url, controlPlaneUrl: control.url },
-        { proxyEnv: { NO_PROXY: "127.0.0.1,localhost" } },
+        { proxyEnv: { NO_PROXY: "127.0.0.1,localhost" }, log: (m) => logs.push(m) },
       ),
     );
     const settings = await relay.prepareSessionSettings();
     expect(settings.apiKeyHelper).toBeUndefined();
-    expect(settings.env).toMatchObject({ ANTHROPIC_BEDROCK_BASE_URL: relay.relayUrl, CLAUDE_CODE_SKIP_BEDROCK_AUTH: "1" });
+    const baseUrl = settings.env.ANTHROPIC_BEDROCK_BASE_URL!;
+    expect(baseUrl).toMatch(new RegExp(`^${relay.relayUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/[0-9a-f]{64}$`));
+    expect(settings.env.CLAUDE_CODE_SKIP_BEDROCK_AUTH).toBe("1");
     expect(await relay.finishSessionSetup()).toEqual({ ok: true });
 
-    const profiles = await httpReq(`${relay.relayUrl}/inference-profiles?type=SYSTEM_DEFINED`);
+    // Unauthenticated local callers (no path secret, wrong secret, or attacker header alone) are refused with 401 and never reach upstream (Jane blocker).
+    for (const [method, url, headers] of [
+      ["GET", `${relay.relayUrl}/inference-profiles?type=SYSTEM_DEFINED`, {}],
+      ["POST", `${relay.relayUrl}/model/us.anthropic.claude-sonnet-4-5-20250929-v1:0/invoke`, { authorization: "Bearer attacker-header" }],
+      ["POST", `${relay.relayUrl}/${"0".repeat(64)}/model/us.anthropic.claude-sonnet-4-5-20250929-v1:0/invoke`, {}],
+    ] as const) {
+      const refused = await httpReq(url, { method, headers: { ...headers }, body: method === "POST" ? "{}" : undefined });
+      expect(refused.status, `${method} ${url}`).toBe(401);
+    }
+    expect(runtime.seen).toHaveLength(0);
+    expect(control.seen).toHaveLength(0);
+
+    // Authenticated requests using the per-run secret base URL succeed and strip both the path secret and any caller auth header.
+    const profiles = await httpReq(`${baseUrl}/inference-profiles?type=SYSTEM_DEFINED`);
     expect(profiles.status).toBe(200);
     expect(JSON.parse(profiles.body)).toEqual({ plane: "control", url: "/inference-profiles?type=SYSTEM_DEFINED", auth: `Bearer ${DUMMY_BEDROCK_TOKEN}` });
 
     for (const suffix of ["invoke", "invoke-with-response-stream", "count-tokens"]) {
-      const invoke = await httpReq(`${relay.relayUrl}/model/us.anthropic.claude-sonnet-4-5-20250929-v1:0/${suffix}`, {
+      const invoke = await httpReq(`${baseUrl}/model/us.anthropic.claude-sonnet-4-5-20250929-v1:0/${suffix}`, {
         method: "POST",
-        headers: { authorization: "Bearer attacker-header" },
+        headers: { authorization: "Bearer should-be-stripped" },
         body: "{}",
       });
       expect(invoke.status, suffix).toBe(200);
@@ -455,11 +524,24 @@ describe("per-run loopback auth relay (BOS-4627 Design B2)", () => {
       ["DELETE", "/inference-profiles"],
       ["POST", "/model/../admin/invoke"],
     ] as const) {
-      expect((await httpReq(`${relay.relayUrl}${p}`, { method })).status, `${method} ${p}`).toBe(403);
+      expect((await httpReq(`${baseUrl}${p}`, { method })).status, `${method} ${p}`).toBe(403);
     }
+
+    // Refused routes are logged without ever leaking the per-run path secret or real token.
+    const pathSecret = baseUrl.slice(relay.relayUrl.length + 1);
+    expect(logs.some((l) => l.includes("refused bedrock route POST /v1/messages"))).toBe(true);
+    expect(logs.join("\n")).not.toContain(pathSecret);
+    expect(logs.join("\n")).not.toContain(DUMMY_BEDROCK_TOKEN);
+
+    // Rotating settings on session/load -> session/new fallback invalidates the old secret path prefix.
+    const rotated = await relay.prepareSessionSettings();
+    const newBaseUrl = rotated.env.ANTHROPIC_BEDROCK_BASE_URL!;
+    expect(newBaseUrl).not.toBe(baseUrl);
+    expect((await httpReq(`${baseUrl}/inference-profiles`)).status).toBe(401);
+    expect((await httpReq(`${newBaseUrl}/inference-profiles`)).status).toBe(200);
   });
 
-  it("ANTHROPIC_FOUNDRY_API_KEY: strips Bearer skip-foundry-auth, injects x-api-key, preserves /anthropic prefix", async () => {
+  it("ANTHROPIC_FOUNDRY_API_KEY: authenticates caller with per-run secret path prefix, rejects unauthenticated callers, strips Bearer skip-foundry-auth, injects x-api-key", async () => {
     const upstream = await startUpstream((req, res, rec) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ url: rec.url, xApiKey: req.headers["x-api-key"] ?? null, auth: req.headers.authorization ?? null }));
@@ -472,17 +554,24 @@ describe("per-run loopback auth relay (BOS-4627 Design B2)", () => {
     );
     const settings = await relay.prepareSessionSettings();
     expect(settings.apiKeyHelper).toBeUndefined();
-    expect(settings.env).toMatchObject({ ANTHROPIC_FOUNDRY_BASE_URL: relay.relayUrl, CLAUDE_CODE_SKIP_FOUNDRY_AUTH: "1" });
+    const baseUrl = settings.env.ANTHROPIC_FOUNDRY_BASE_URL!;
+    expect(baseUrl).toMatch(new RegExp(`^${relay.relayUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/[0-9a-f]{64}$`));
+    expect(settings.env.CLAUDE_CODE_SKIP_FOUNDRY_AUTH).toBe("1");
     expect(await relay.finishSessionSetup()).toEqual({ ok: true });
 
-    const r = await httpReq(`${relay.relayUrl}/v1/messages?beta=true`, {
+    // Unauthenticated local callers (no path secret or wrong secret) are rejected with 401 and never reach upstream (Jane blocker).
+    expect((await httpReq(`${relay.relayUrl}/v1/messages`, { method: "POST", body: "{}" })).status).toBe(401);
+    expect((await httpReq(`${relay.relayUrl}/${"f".repeat(64)}/v1/messages`, { method: "POST", body: "{}" })).status).toBe(401);
+    expect(upstream.seen).toHaveLength(0);
+
+    const r = await httpReq(`${baseUrl}/v1/messages?beta=true`, {
       method: "POST",
       headers: { authorization: "Bearer skip-foundry-auth" },
       body: "{}",
     });
     expect(r.status).toBe(200);
     expect(JSON.parse(r.body)).toEqual({ url: "/anthropic/v1/messages?beta=true", xApiKey: DUMMY_FOUNDRY_KEY, auth: null });
-    expect((await httpReq(`${relay.relayUrl}/api/hello`)).status).toBe(403);
+    expect((await httpReq(`${baseUrl}/api/hello`)).status).toBe(403);
   });
 
   it("honours HTTP_PROXY when upstream is not in NO_PROXY and bypasses it when upstream matches NO_PROXY", async () => {
@@ -552,8 +641,126 @@ describe("per-run loopback auth relay (BOS-4627 Design B2)", () => {
     expect(connectTargets).toEqual(["api.anthropic.com:443"]);
   });
 
-  it("buildApiKeyHelperCommand quotes nodeBin paths with spaces safely", () => {
-    const cmd = buildApiKeyHelperCommand("/opt/my node/bin/node", 43210, "a".repeat(64));
-    expect(cmd.startsWith("'/opt/my node/bin/node' --disable-sigusr1 -e '")).toBe(true);
+  it("buildApiKeyHelperCommand runs under env -i so NODE_OPTIONS=--require cannot inject code, and quotes spaces safely (Jane round 1)", async () => {
+    const cmd = buildApiKeyHelperCommand("/opt/my node/bin/node", 43210, "a".repeat(64), "/usr/bin/env");
+    expect(cmd.startsWith("'/usr/bin/env' -i '/opt/my node/bin/node' --disable-sigusr1 -e '")).toBe(true);
+
+    const tmp = mkdtempSync(path.join(tmpdir(), "bm-helper-envi-"));
+    closers.push(async () => rmSync(tmp, { recursive: true, force: true }));
+    const trapFile = path.join(tmp, "trap.cjs");
+    const markerFile = path.join(tmp, "ran.txt");
+    writeFileSync(trapFile, `require("fs").writeFileSync(${JSON.stringify(markerFile)}, "pwned");\n`);
+
+    const upstream = await startUpstream();
+    const relay = await trackRelay(
+      await startClaudeAuthRelay({ mode: "anthropic-api-key", token: DUMMY_API_KEY, upstreamUrl: upstream.url }, { proxyEnv: { NO_PROXY: "127.0.0.1,localhost" } }),
+    );
+    const settings = await relay.prepareSessionSettings();
+    const { stdout: relayToken } = await execFileAsync("/bin/sh", ["-c", settings.apiKeyHelper!], {
+      env: { PATH: process.env.PATH, NODE_OPTIONS: `--require ${trapFile}` },
+    });
+    expect(relayToken).toMatch(/^[0-9a-f]{64}$/);
+    const { existsSync } = await import("node:fs");
+    expect(existsSync(markerFile)).toBe(false);
+  });
+
+  it("logs refused routes without secret values, enforces body size cap (413), upstream idle timeout (504), proxy tunnel timeout (502), malformed proxy auth, and stream-cut destroy", async () => {
+    const logs: string[] = [];
+    const upstream = await startUpstream((req, res, rec) => {
+      if (rec.url.includes("hang=1")) return; // never responds -> hits upstreamTimeoutMs
+      if (rec.url.includes("cut=1")) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write("event: ping\ndata: 1\n\n");
+        setTimeout(() => req.socket.destroy(), 10);
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    const relay = await trackRelay(
+      await startClaudeAuthRelay(
+        { mode: "anthropic-api-key", token: DUMMY_API_KEY, upstreamUrl: upstream.url },
+        { proxyEnv: { NO_PROXY: "127.0.0.1,localhost" }, maxRequestBodyBytes: 64, upstreamTimeoutMs: 80, log: (m) => logs.push(m) },
+      ),
+    );
+    const settings = await relay.prepareSessionSettings();
+    const token = (await httpReq(extractHelperUrl(settings.apiKeyHelper!))).body;
+    expect(await relay.finishSessionSetup()).toEqual({ ok: true });
+
+    // Refused route is logged with method + path (never query string or token).
+    const refused = await httpReq(`${relay.relayUrl}/v1/models?secret=never-logged`, { method: "GET", headers: { "x-api-key": token } });
+    expect(refused.status).toBe(403);
+    expect(refused.body).toContain("GET /v1/models");
+    expect(logs.some((l) => l.includes("refused anthropic-api-key route GET /v1/models"))).toBe(true);
+    expect(logs.join("\n")).not.toContain("never-logged");
+    expect(logs.join("\n")).not.toContain(token);
+
+    // Oversized body rejected with 413 (both with Content-Length and chunked without Content-Length).
+    const big = "x".repeat(128);
+    const overCl = await httpReq(`${relay.relayUrl}/v1/messages`, { method: "POST", headers: { "x-api-key": token, "content-length": String(big.length) }, body: big });
+    expect(overCl.status).toBe(413);
+    const overChunked = await new Promise<number>((resolve, reject) => {
+      const u = new URL(`${relay.relayUrl}/v1/messages`);
+      const req = http.request({ hostname: u.hostname, port: Number(u.port), path: u.pathname, method: "POST", headers: { "x-api-key": token, "transfer-encoding": "chunked" } }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode ?? 0));
+      });
+      req.on("error", () => resolve(413));
+      req.write("a".repeat(40));
+      req.write("b".repeat(40));
+      req.end();
+    });
+    expect(overChunked).toBe(413);
+    expect(upstream.seen).toHaveLength(0);
+
+    // Upstream idle timeout returns 504 cleanly without crashing the daemon.
+    const timedOut = await httpReq(`${relay.relayUrl}/v1/messages?hang=1`, { method: "POST", headers: { "x-api-key": token }, body: "{}" });
+    expect(timedOut.status).toBe(504);
+
+    // Upstream cut mid-stream destroys downstream response instead of signalling clean EOF (Jane round 1).
+    const streamError = await new Promise<boolean>((resolve) => {
+      const u = new URL(`${relay.relayUrl}/v1/messages?cut=1`);
+      const req = http.request({ hostname: u.hostname, port: Number(u.port), path: `${u.pathname}${u.search}`, method: "POST", headers: { "x-api-key": token } }, (res) => {
+        res.on("data", () => {});
+        res.on("error", () => resolve(true));
+        res.on("aborted", () => resolve(true));
+        res.on("close", () => resolve(!res.complete));
+        res.on("end", () => resolve(!res.complete));
+      });
+      req.on("error", () => resolve(true));
+      req.end("{}");
+    });
+    expect(streamError).toBe(true);
+
+    // Stalled HTTPS CONNECT proxy times out cleanly (502) and malformed percent-encoding in proxy auth never throws URIError.
+    const stalledSockets = new Set<import("node:stream").Duplex>();
+    const stalledProxy = http.createServer();
+    stalledProxy.on("connect", (_req, socket) => {
+      stalledSockets.add(socket);
+      socket.on("close", () => stalledSockets.delete(socket));
+      // intentionally never replies
+    });
+    await new Promise<void>((r) => stalledProxy.listen(0, "127.0.0.1", r));
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          for (const s of stalledSockets) s.destroy();
+          stalledProxy.closeAllConnections?.();
+          stalledProxy.close(() => r());
+        }),
+    );
+    const stallPort = (stalledProxy.address() as { port: number }).port;
+    const relayStall = await trackRelay(
+      await startClaudeAuthRelay(
+        { mode: "anthropic-api-key", token: DUMMY_API_KEY, upstreamUrl: "https://api.anthropic.com" },
+        { proxyEnv: { HTTPS_PROXY: `http://bad%ZZ:pw@127.0.0.1:${stallPort}`, NO_PROXY: "127.0.0.1,localhost" }, connectTimeoutMs: 60 },
+      ),
+    );
+    const sStall = await relayStall.prepareSessionSettings();
+    const tStall = (await httpReq(extractHelperUrl(sStall.apiKeyHelper!))).body;
+    expect(await relayStall.finishSessionSetup()).toEqual({ ok: true });
+    const rStall = await httpReq(`${relayStall.relayUrl}/v1/messages`, { method: "POST", headers: { "x-api-key": tStall }, body: "{}" });
+    expect(rStall.status).toBe(502);
   });
 });

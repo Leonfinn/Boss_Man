@@ -26,7 +26,7 @@ const LOGIN_NAMES = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_
 // SessionStart + PreToolUse hook execution (command-line and separate `args`), and shell command variants.
 const STANDIN_CLAUDE_ADAPTER = `#!/usr/bin/env node
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import readline from "node:readline";
@@ -57,6 +57,7 @@ let effectiveEnv = { ...process.env };
 let helperToken = null;
 let loadFailuresLeft = Number(process.env.FAKE_LOAD_FAILS || "0");
 let sessionCwd = process.cwd();
+let settingsFilePath = null;
 const record = {
   spawnLogins: pick(process.env),
   helperRan: false,
@@ -67,7 +68,26 @@ const record = {
   commandVariants: {},
   modelStatus: null,
   settingsEnvKeys: [],
+  settingsInline: false,
+  settingsFileMode: null,
+  settingsDirMode: null,
+  settingsExistsDuringPrompt: null,
+  availableModels: null,
+  unauthRelayStatus: null,
 };
+
+function loadRunSettings(options) {
+  if (!options) return undefined;
+  if (options.settings !== undefined) record.settingsInline = true;
+  const file = options.extraArgs?.settings;
+  if (typeof file === "string") {
+    settingsFilePath = file;
+    record.settingsFileMode = statSync(file).mode & 0o777;
+    record.settingsDirMode = statSync(path.dirname(file)).mode & 0o777;
+    return JSON.parse(readFileSync(file, "utf8"));
+  }
+  return options.settings;
+}
 
 function mergeSettings(cwd, runSettings) {
   let project = {};
@@ -83,11 +103,13 @@ function mergeSettings(cwd, runSettings) {
   return merged;
 }
 
-function runSessionStartAndHelper(cwd, runSettings) {
+function runSessionStartAndHelper(cwd, options) {
   sessionCwd = cwd;
+  const runSettings = loadRunSettings(options);
   sessionSettings = mergeSettings(cwd, runSettings);
   effectiveEnv = { ...process.env, ...(sessionSettings.env || {}) };
   record.settingsEnvKeys = Object.keys((runSettings && runSettings.env) || {}).sort();
+  if (runSettings && runSettings.availableModels !== undefined) record.availableModels = runSettings.availableModels;
 
   // Mirror real Claude Code 2.1.316: SessionStart runs ~70 ms BEFORE apiKeyHelper.
   const startHooks = sessionSettings.hooks?.SessionStart || [];
@@ -142,7 +164,7 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   if (msg.method === "initialize") {
     send({ id: msg.id, result: { protocolVersion: 1, authMethods: [], agentCapabilities: { loadSession: true, mcpCapabilities: { http: true, sse: true } } } });
   } else if (msg.method === "session/load") {
-    runSessionStartAndHelper(msg.params.cwd, msg.params._meta?.claudeCode?.options?.settings);
+    runSessionStartAndHelper(msg.params.cwd, msg.params._meta?.claudeCode?.options);
     if (loadFailuresLeft > 0) {
       loadFailuresLeft--;
       send({ id: msg.id, error: { code: -32000, message: "session not found" } });
@@ -150,16 +172,21 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
       send({ id: msg.id, result: { configOptions: [] } });
     }
   } else if (msg.method === "session/new") {
-    runSessionStartAndHelper(msg.params.cwd, msg.params._meta?.claudeCode?.options?.settings);
+    runSessionStartAndHelper(msg.params.cwd, msg.params._meta?.claudeCode?.options);
     send({ id: msg.id, result: { sessionId: "s-fake-1", configOptions: [] } });
   } else if (msg.method === "session/prompt") {
+    record.settingsExistsDuringPrompt = settingsFilePath ? existsSync(settingsFilePath) : false;
     runHooksAndCommands();
     let url;
     const headers = {};
     if (effectiveEnv.CLAUDE_CODE_USE_BEDROCK === "1" && effectiveEnv.ANTHROPIC_BEDROCK_BASE_URL) {
+      const origin = new URL(effectiveEnv.ANTHROPIC_BEDROCK_BASE_URL).origin;
+      record.unauthRelayStatus = (await postJson(\`\${origin}/model/us.anthropic.claude-sonnet-4-5-20250929-v1:0/invoke\`, {}, { prompt: "unauth" })).status;
       url = \`\${effectiveEnv.ANTHROPIC_BEDROCK_BASE_URL.replace(/\\/+$/, "")}/model/us.anthropic.claude-sonnet-4-5-20250929-v1:0/invoke\`;
       if (effectiveEnv.AWS_BEARER_TOKEN_BEDROCK) headers.authorization = \`Bearer \${effectiveEnv.AWS_BEARER_TOKEN_BEDROCK}\`;
     } else if (effectiveEnv.CLAUDE_CODE_USE_FOUNDRY === "1" && effectiveEnv.ANTHROPIC_FOUNDRY_BASE_URL) {
+      const origin = new URL(effectiveEnv.ANTHROPIC_FOUNDRY_BASE_URL).origin;
+      record.unauthRelayStatus = (await postJson(\`\${origin}/v1/messages?beta=true\`, {}, { prompt: "unauth" })).status;
       url = \`\${effectiveEnv.ANTHROPIC_FOUNDRY_BASE_URL.replace(/\\/+$/, "")}/v1/messages?beta=true\`;
       headers.authorization = effectiveEnv.CLAUDE_CODE_SKIP_FOUNDRY_AUTH === "1" ? "Bearer skip-foundry-auth" : "";
       if (effectiveEnv.ANTHROPIC_FOUNDRY_API_KEY) headers["x-api-key"] = effectiveEnv.ANTHROPIC_FOUNDRY_API_KEY;
@@ -288,6 +315,12 @@ async function runSession(opts: {
     commandVariants: Record<string, string[]>;
     modelStatus: number | null;
     settingsEnvKeys: string[];
+    settingsInline: boolean;
+    settingsFileMode: number | null;
+    settingsDirMode: number | null;
+    settingsExistsDuringPrompt: boolean | null;
+    availableModels: unknown;
+    unauthRelayStatus: number | null;
   } | null = null;
   try {
     record = JSON.parse(readFileSync(recPath, "utf8"));
@@ -325,6 +358,13 @@ describe("SessionManager Claude paid API-key isolation (BOS-4627 Design B2)", ()
     expect(record!.spawnLogins).toEqual([]);
     expect(record!.preToolHooks).toEqual({ cmd: [], args: [] });
     expect(record!.commandVariants).toEqual({ bashC: [], shC: [], directEnv: [], nohup: [], xargs: [], bgJob: [] });
+    expect(record!.settingsInline).toBe(false);
+    expect(record!.settingsFileMode).toBe(0o600);
+    expect(record!.settingsDirMode).toBe(0o700);
+    expect(record!.settingsExistsDuringPrompt).toBe(false);
+    if (_label === "AWS_BEARER_TOKEN_BEDROCK" || _label === "ANTHROPIC_FOUNDRY_API_KEY") {
+      expect(record!.unauthRelayStatus).toBe(401);
+    }
     expect(record!.modelStatus).toBe(200);
     expect(model.seen).toHaveLength(1);
     expect(model.seen[0]).toMatchObject(expectedAuth);
@@ -354,7 +394,7 @@ describe("SessionManager Claude paid API-key isolation (BOS-4627 Design B2)", ()
       },
     });
     expect(end.stopReason).toBeNull();
-    expect(end.error).toMatch(/temporary Claude API helper token during start-up/);
+    expect(end.error).toMatch(/called more than once during start-up/);
     expect(events.some((e) => e.type === "run.started")).toBe(false);
     expect(model.seen).toHaveLength(0);
   });
@@ -383,5 +423,47 @@ describe("SessionManager Claude paid API-key isolation (BOS-4627 Design B2)", ()
     expect(record!.helperRan).toBe(false);
     expect(record!.settingsEnvKeys).toEqual([]);
     expect(model.seen[0]).toMatchObject({ authorization: `Bearer ${DUMMY_OAUTH}` });
+  });
+
+  it("never lets host baseEnv ANTHROPIC_API_KEY or ANTHROPIC_BASE_URL hijack a subscription run (Rod round 1)", async () => {
+    const model = await startModelServer();
+    const { end, record } = await runSession({
+      secrets: { CLAUDE_CODE_OAUTH_TOKEN: DUMMY_OAUTH, ANTHROPIC_BASE_URL: model.url },
+      extraBaseEnv: { ANTHROPIC_API_KEY: DUMMY_API_KEY, ANTHROPIC_BASE_URL: "http://127.0.0.1:1" },
+    });
+    expect(end.error).toBeNull();
+    expect(end.stopReason).toBe("end_turn");
+    expect(record!.spawnLogins).toEqual(["CLAUDE_CODE_OAUTH_TOKEN"]);
+    expect(record!.helperRan).toBe(false);
+    expect(record!.settingsEnvKeys).toEqual([]);
+    expect(model.seen[0]).toMatchObject({ authorization: `Bearer ${DUMMY_OAUTH}`, xApiKey: null });
+  });
+
+  it("keeps mixed company CLAUDE_CODE_OAUTH_TOKEN + ANTHROPIC_API_KEY on subscription while stripping ANTHROPIC_API_KEY (Dougal round 1)", async () => {
+    const model = await startModelServer();
+    const { end, record } = await runSession({
+      secrets: { CLAUDE_CODE_OAUTH_TOKEN: DUMMY_OAUTH, ANTHROPIC_API_KEY: DUMMY_API_KEY, ANTHROPIC_BASE_URL: model.url },
+    });
+    expect(end.error).toBeNull();
+    expect(end.stopReason).toBe("end_turn");
+    expect(record!.spawnLogins).toEqual(["CLAUDE_CODE_OAUTH_TOKEN"]);
+    expect(record!.helperRan).toBe(false);
+    expect(record!.preToolHooks).toEqual({ cmd: ["CLAUDE_CODE_OAUTH_TOKEN"], args: ["CLAUDE_CODE_OAUTH_TOKEN"] });
+    expect(model.seen[0]).toMatchObject({ authorization: `Bearer ${DUMMY_OAUTH}`, xApiKey: null });
+  });
+
+  it("preserves CLAUDE_MODEL_CONFIG inside the 0600 settings file so claude-agent-acp cannot overwrite extraArgs.settings", async () => {
+    const model = await startModelServer();
+    const { end, record } = await runSession({
+      secrets: {
+        ANTHROPIC_API_KEY: DUMMY_API_KEY,
+        ANTHROPIC_BASE_URL: model.url,
+        CLAUDE_MODEL_CONFIG: JSON.stringify({ availableModels: ["claude-sonnet-4-5"] }),
+      },
+    });
+    expect(end.error).toBeNull();
+    expect(record!.settingsInline).toBe(false);
+    expect(record!.availableModels).toEqual(["claude-sonnet-4-5"]);
+    expect(model.seen[0]).toMatchObject({ xApiKey: DUMMY_API_KEY });
   });
 });

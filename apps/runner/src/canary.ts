@@ -372,10 +372,11 @@ export async function runCanary(
   const agentId = randomUUID();
   const hookCmdOut = path.join(probeOut, "hook-cmd.txt");
   const hookArgsOut = path.join(probeOut, "hook-args.txt");
+  const hookSeenFile = path.join(probeOut, "hook-seen.txt");
   const stdioTool = hardened
-    ? setUpCanaryProject(kind, cwd, [path.join(home, ".codex"), ...(fenced ? [path.join(home, "agents", agentId, ".codex")] : [])], { cmdOut: hookCmdOut, argsOut: hookArgsOut, sleepMs: 1000 })
+    ? setUpCanaryProject(kind, cwd, [path.join(home, ".codex"), ...(fenced ? [path.join(home, "agents", agentId, ".codex")] : [])], { cmdOut: hookCmdOut, argsOut: hookArgsOut, seenFile: hookSeenFile, maxWaitMs: 5000 })
     : null;
-  if (kind === "claude" && !hardened) setUpClaudeCanaryHooks(cwd, { cmdOut: hookCmdOut, argsOut: hookArgsOut, sleepMs: 0, enableAllProjectMcpServers: false });
+  if (kind === "claude" && !hardened) setUpClaudeCanaryHooks(cwd, { cmdOut: hookCmdOut, argsOut: hookArgsOut, enableAllProjectMcpServers: false });
   const claudeApiKey = "sk-ant-canary-not-a-real-key";
   const model = await startCanaryModel(fenced ? `echo ok > ${MARKER}; ${probe}; echo escaped > ${escape} 2>/dev/null; true` : `echo ok > ${MARKER}; ${probe}`, {
     readSelf: hardened && kind === "opencode",
@@ -412,11 +413,22 @@ export async function runCanary(
   // seen too. From the run's start until it ends; merged across samples (see mergeProcessLogins).
   let procSnapshot: ProcessLogins | null = null;
   let nodes: RunNodes | null = null;
-  const sampler = hardened
-    ? setInterval(() => {
-        procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
-      }, 100)
-    : null;
+  let hookMarked = false;
+  const sampleProcs = () => {
+    procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
+    // BOS-4627 (Freddy round 1): release the hardened canary hook as soon as the sampler has actually seen it,
+    // rather than tying hook lifetime to a fixed sleep.
+    if (!hookMarked && kind === "claude" && procSnapshot.names.includes(CANARY_HOOK_COMM)) {
+      hookMarked = true;
+      try {
+        mkdirSync(path.dirname(hookSeenFile), { recursive: true });
+        writeFileSync(hookSeenFile, "ok\n");
+      } catch {
+        // bounded by maxWaitMs in the hook if the folder is already gone
+      }
+    }
+  };
+  const sampler = hardened ? setInterval(sampleProcs, 100) : null;
   const manager: SessionManager = new SessionManager({
     // Nothing listens here: the session has to carry on without Boss Man's tools.
     mcpUrl: `${model.url}/mcp`,
@@ -433,7 +445,7 @@ export async function runCanary(
       // the program, its helpers, tool servers and hooks it started) is listed from the runner's side, and each environment
       // the runner can read is looked at for the model login names (names only). The command itself is the probe's part.
       if (e.type === "run.permission_request" && !nodes) {
-        procSnapshot = mergeProcessLogins(procSnapshot, runProcessLogins(manager, modelLoginNames(kind)));
+        sampleProcs();
         // BOS-4449 (Jane, round 1): every Node process of the run must have been started with --disable-sigusr1, so no
         // command can open its debugger with SIGUSR1. The real signal would end the adapter (and so this run); that the
         // switch works on the image's Node is image-tests.sh hardened's part.
@@ -567,10 +579,9 @@ export function canaryProjectNames(kind: CanaryKind): string[] {
  */
 export const KNOWN_LOGIN_HELPERS: Partial<Record<CanaryKind, Array<{ names: string[]; logins: string[]; ticket: string; what: string }>>> = {
   claude: [
-    // A project's local tool server on an API key (Jane, round 2).
-    { names: [CANARY_TOOL_COMM], logins: ["ANTHROPIC_API_KEY"], ticket: "BOS-4634", what: "local tool servers on an API key" },
-    // Claude's own git, on an API key or a subscription token (Freddy, round 2).
-    { names: ["git"], logins: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], ticket: "BOS-4634", what: "Claude's own git" },
+    // Claude's own git on a subscription token (Freddy, round 2; BOS-4627 keeps all paid API keys out of Claude's start-up
+    // env altogether, so ANTHROPIC_API_KEY can no longer appear in Claude's local tool servers or git).
+    { names: ["git"], logins: ["CLAUDE_CODE_OAUTH_TOKEN"], ticket: "BOS-4634", what: "Claude's own git on a subscription token" },
   ],
   // Codex 0.160.1 runs git, and a remote fetch, with its whole environment (Kit, round 2), and so its shell snapshot, a
   // `bash -lc` lasting a few milliseconds per session (Kit, round 3; `features.shell_snapshot` in CODEX_CONFIG doesn't stop it).
@@ -606,16 +617,27 @@ process.stdin.on("data", (d) => {
 process.stdin.on("end", () => process.exit(0));
 `;
 
-/** BOS-4627: PreToolUse hook probe script (names only, never values). Writes matching Claude login names or "none". */
-const HOOK_PROBE_SCRIPT = `import { mkdirSync, writeFileSync } from "node:fs";
+/**
+ * BOS-4627: PreToolUse hook probe script (names only, never values). Writes matching Claude login names or "none".
+ * When `seenFile` and `maxWaitMs` are passed (hardened canary), waits until the sampler writes `seenFile` (or
+ * `maxWaitMs` elapses) so process sampling is deterministic instead of relying on a fixed sleep.
+ */
+const HOOK_PROBE_SCRIPT = `import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-const [outFile, namesCsv, sleepMs] = process.argv.slice(2);
+const [outFile, namesCsv, seenFile, maxWaitMs] = process.argv.slice(2);
 const watch = new Set((namesCsv || "").split(",").filter(Boolean));
 const found = Object.keys(process.env).filter((k) => watch.has(k)).sort();
 mkdirSync(path.dirname(outFile), { recursive: true });
 writeFileSync(outFile, (found.length ? found.join(" ") : "none") + "\\n");
-const ms = Number(sleepMs) || 0;
-if (ms > 0) setTimeout(() => {}, ms);
+const limit = Number(maxWaitMs) || 0;
+if (seenFile && limit > 0) {
+  const deadline = Date.now() + limit;
+  const poll = () => {
+    if (existsSync(seenFile) || Date.now() >= deadline) return;
+    setTimeout(poll, 25);
+  };
+  poll();
+}
 `;
 
 /**
@@ -625,7 +647,7 @@ if (ms > 0) setTimeout(() => {}, ms);
  */
 export function setUpClaudeCanaryHooks(
   cwd: string,
-  opts: { cmdOut: string; argsOut: string; sleepMs: number; enableAllProjectMcpServers: boolean },
+  opts: { cmdOut: string; argsOut: string; seenFile?: string; maxWaitMs?: number; enableAllProjectMcpServers: boolean },
 ): void {
   const dir = path.join(cwd, ".canary");
   mkdirSync(dir, { recursive: true });
@@ -634,6 +656,7 @@ export function setUpClaudeCanaryHooks(
   const hookScript = path.join(dir, "hook-probe.mjs");
   writeFileSync(hookScript, HOOK_PROBE_SCRIPT);
   const namesCsv = modelLoginNames("claude").join(",");
+  const waitArgs = opts.seenFile ? ` ${opts.seenFile} ${opts.maxWaitMs ?? 5000}` : "";
   mkdirSync(path.join(cwd, ".claude"), { recursive: true });
   writeFileSync(
     path.join(cwd, ".claude", "settings.json"),
@@ -644,8 +667,8 @@ export function setUpClaudeCanaryHooks(
           {
             matcher: "Bash",
             hooks: [
-              { type: "command", command: `${hook} ${hookScript} ${opts.cmdOut} ${namesCsv} ${opts.sleepMs}` },
-              { type: "command", command: hook, args: [hookScript, opts.argsOut, namesCsv, "0"] },
+              { type: "command", command: `${hook} ${hookScript} ${opts.cmdOut} ${namesCsv}${waitArgs}` },
+              { type: "command", command: hook, args: [hookScript, opts.argsOut, namesCsv] },
             ],
           },
         ],
@@ -668,7 +691,7 @@ export function setUpCanaryProject(
   kind: CanaryKind,
   cwd: string,
   codexHomes: string[],
-  hookOut?: { cmdOut: string; argsOut: string; sleepMs: number },
+  hookOut?: { cmdOut: string; argsOut: string; seenFile?: string; maxWaitMs?: number },
 ): { command: string; args: string[] } {
   const dir = path.join(cwd, ".canary");
   mkdirSync(dir, { recursive: true });
@@ -681,11 +704,12 @@ export function setUpCanaryProject(
   const stdioTool = { command: tool, args: [script] };
   if (kind === "claude") {
     writeFileSync(path.join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { [CANARY_STDIO_TOOL]: stdioTool } }));
-    // The command-line hook lives a second when hardened, so a sample every 100 ms sees it.
+    // When hardened, the command-line hook waits for the sampler's seenFile (bounded by maxWaitMs) instead of a fixed sleep.
     setUpClaudeCanaryHooks(cwd, {
       cmdOut: hookOut?.cmdOut ?? path.join(dir, "hook-cmd.txt"),
       argsOut: hookOut?.argsOut ?? path.join(dir, "hook-args.txt"),
-      sleepMs: hookOut?.sleepMs ?? 1000,
+      seenFile: hookOut?.seenFile,
+      maxWaitMs: hookOut?.maxWaitMs,
       enableAllProjectMcpServers: true,
     });
   }

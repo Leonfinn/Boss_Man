@@ -13,8 +13,8 @@ import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods,
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
 import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
-import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
-import { ClaudeAuthTamperError, planClaudeAuth, prepareClaudeRelayLaunchEnv, startClaudeAuthRelay, type ClaudeAuthPlan, type ClaudeAuthSession, type ClaudeAuthSettings } from "./claude-auth.js";
+import { CLAUDE_API_KEY_LOGINS, codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
+import { ClaudeAuthTamperError, parseClaudeModelConfig, planClaudeAuth, prepareClaudeRelayLaunchEnv, startClaudeAuthRelay, type ClaudeAuthPlan, type ClaudeAuthSession, type ClaudeAuthSettings } from "./claude-auth.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
 import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
@@ -1623,7 +1623,7 @@ export class SessionManager {
     look();
   }
 
-  private launchEnv(cmd: StartCommand, secrets: Record<string, string>): NodeJS.ProcessEnv {
+  private launchEnv(cmd: StartCommand, secrets: Record<string, string>, precomputedClaudeAuthPlan?: ClaudeAuthPlan | null): NodeJS.ProcessEnv {
     const base = this.opts.baseEnv ?? process.env;
     const env: NodeJS.ProcessEnv = {};
     for (const k of BASE_ENV_KEYS) if (base[k] !== undefined) env[k] = base[k];
@@ -1641,11 +1641,16 @@ export class SessionManager {
     // BOS-4439: a tool server's login is never in the program's start-up environment, which every command inherits and which a
     // command can read from /proc. The program gets it as a header from the runner's own copy of the secret (session set-up).
     const toolLogins = leaveToolLoginsOut(env, cmd.agentKind, cmd.mcpServers);
-    for (const name of toolLogins.kept) this.opts.log?.(`run ${cmd.runId}: tool-server login ${name} is also this agent's own model login, so it stays in the program's environment`);
+    for (const name of toolLogins.kept) {
+      // BOS-4627: paid Claude API-key logins are stripped below (never kept in Claude's start-up env), so don't log the old line for them.
+      if (cmd.agentKind === "claude" && (CLAUDE_API_KEY_LOGINS as readonly string[]).includes(name)) continue;
+      this.opts.log?.(`run ${cmd.runId}: tool-server login ${name} is also this agent's own model login, so it stays in the program's environment`);
+    }
     if (cmd.agentKind === "claude") {
       // BOS-4627: withhold all four paid Claude API-key logins from Claude's start-up environment so they never reach
-      // commands, hooks, snapshots, tool servers or git. Subscription-only runs (CLAUDE_CODE_OAUTH_TOKEN) are untouched.
-      prepareClaudeRelayLaunchEnv(env, planClaudeAuth(secrets, base));
+      // commands, hooks, snapshots, tool servers or git. Subscription runs (CLAUDE_CODE_OAUTH_TOKEN) bypass the relay.
+      const claudePlan = precomputedClaudeAuthPlan !== undefined ? precomputedClaudeAuthPlan : planClaudeAuth(secrets);
+      prepareClaudeRelayLaunchEnv(env, claudePlan);
       if (cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
         // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
         env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
@@ -1917,8 +1922,8 @@ export class SessionManager {
     try {
       // BOS-4306: Synthetic's own list (no key needed to read it), so a model models.dev hasn't listed yet still runs.
       if (cmd.agentKind === "opencode" && secrets.SYNTHETIC_API_KEY) await refreshSyntheticModels();
-      if (cmd.agentKind === "claude") claudeAuthPlan = planClaudeAuth(secrets, this.opts.baseEnv ?? process.env);
-      env = this.launchEnv(cmd, secrets);
+      if (cmd.agentKind === "claude") claudeAuthPlan = planClaudeAuth(secrets);
+      env = this.launchEnv(cmd, secrets, claudeAuthPlan);
     } catch (err) {
       // BOS-4439: a tool-server list the strip can't read ends the run here, in its own words; it never starts with the login passed on.
       // Otherwise the keys arrived and what failed is the agent's own settings: the OpenCode settings text says what to fix, and any
@@ -2622,7 +2627,16 @@ export class SessionManager {
         claudeOptions = { ...claudeOptions, extraArgs: { "mcp-config": file } };
       }
       if (cmd.agentKind === "claude" && claudeAuthPlan) {
-        const auth = await startClaudeAuthRelay(claudeAuthPlan, { proxyEnv: env, log: this.opts.log });
+        const base = this.opts.baseEnv ?? process.env;
+        const relayProxyEnv: NodeJS.ProcessEnv = { ...env };
+        for (const k of ["https_proxy", "http_proxy", "no_proxy"] as const) {
+          if (relayProxyEnv[k] === undefined && base[k] !== undefined) relayProxyEnv[k] = base[k];
+        }
+        const auth = await startClaudeAuthRelay(claudeAuthPlan, {
+          proxyEnv: relayProxyEnv,
+          modelConfig: parseClaudeModelConfig(secrets.CLAUDE_MODEL_CONFIG),
+          log: this.opts.log,
+        });
         if (!this.runs.has(cmd.runId)) {
           await auth.close();
           return;
@@ -2630,8 +2644,16 @@ export class SessionManager {
         claudeAuth = auth;
       }
       const buildSessionMeta = (authSettings?: ClaudeAuthSettings) => {
-        const opts = authSettings ? { ...(claudeOptions ?? {}), settings: authSettings } : claudeOptions;
-        return opts ? { _meta: { claudeCode: { options: opts } } } : {};
+        if (authSettings && mcpDir) {
+          // BOS-4627: write run-level settings to a 0600 file inside the run's private 0700 mcpDir (inside runTmp when
+          // fenced) and pass its path via extraArgs.settings, never inline in options.settings, so no per-run secret or
+          // helper nonce ever appears on /proc/<claude_pid>/cmdline. Deleted alongside mcp.json in dropMcp() after open.
+          const settingsFile = path.join(mcpDir, "settings.json");
+          writeFileSync(settingsFile, JSON.stringify(authSettings), { mode: 0o600 });
+          const existingExtra = (claudeOptions?.extraArgs as Record<string, string> | undefined) ?? {};
+          return { _meta: { claudeCode: { options: { ...(claudeOptions ?? {}), extraArgs: { ...existingExtra, settings: settingsFile } } } } };
+        }
+        return claudeOptions ? { _meta: { claudeCode: { options: claudeOptions } } } : {};
       };
       const extraDirs = skillsDir ? { additionalDirectories: [skillsDir] } : {};
       // Recovery (R42): reopen the interrupted session if the agent can, else start fresh.

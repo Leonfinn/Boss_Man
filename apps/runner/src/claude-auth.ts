@@ -7,20 +7,27 @@
 //   - All 4 paid Claude login names are withheld from Claude's start-up environment (`stripClaudeApiKeyLogins`).
 //   - A per-run `127.0.0.1:0` loopback auth relay forwards only the narrow model-API routes upstream and injects the real key
 //     in the runner process itself.
+//   - Run-level Claude Code settings are delivered via a `0600` file inside the run's private `0700` folder (`extraArgs.settings`),
+//     never inlined on Claude's command line, and removed right after `session/new` (matching `mcp.json`, BOS-553).
 //   - For `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`, Claude authenticates to the relay with a random 32-byte per-run
 //     ephemeral relay token `R` fetched from a one-shot `127.0.0.1:0` helper endpoint during `session/new` (or `session/load`).
-//     The relay starts DISARMED (returning 403 to authenticated inference routes) until `session/new` finishes. Any second hit on
-//     the one-shot endpoint, or any attempt to use `R` while disarmed, marks the relay compromised, permanently revokes it, and
-//     aborts the run before any work begins. The one-shot helper closes unconditionally right after `session/new`.
+//     The helper starts under `env -i` so inherited `NODE_OPTIONS`/`LD_PRELOAD` cannot hook it. The relay starts DISARMED
+//     (returning 403 to authenticated inference routes) until `session/new` finishes. Any second hit on the one-shot endpoint,
+//     any attempt to use `R` while disarmed, or zero hits (Claude never fetched the token) fails closed and aborts the run before
+//     any work begins. The one-shot helper closes unconditionally right after `session/new`.
 //   - For `AWS_BEARER_TOKEN_BEDROCK` and `ANTHROPIC_FOUNDRY_API_KEY`, Claude uses `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` /
-//     `CLAUDE_CODE_SKIP_FOUNDRY_AUTH=1` with `ANTHROPIC_BEDROCK_BASE_URL` / `ANTHROPIC_FOUNDRY_BASE_URL` pinned in run-level
-//     `settings.env`, which overrides any project `.claude/settings.json`.
-//   - Subscription runs (`CLAUDE_CODE_OAUTH_TOKEN` without any of the 4 paid keys) bypass this module completely.
+//     `CLAUDE_CODE_SKIP_FOUNDRY_AUTH=1` with a per-run random 32-byte secret path prefix on `ANTHROPIC_BEDROCK_BASE_URL` /
+//     `ANTHROPIC_FOUNDRY_BASE_URL`, delivered via the `0600` settings file. The relay checks the path secret in constant time,
+//     strips it before route matching, and rejects any local caller without it (401).
+//   - Subscription runs (`CLAUDE_CODE_OAUTH_TOKEN` without explicit Bedrock/Foundry flags) bypass this relay completely while
+//     still stripping any unused company-wide paid API-key names from Claude's launch environment.
 //
 // Zero secrets are ever written to disk, logged, or included in errors.
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
 import { CLAUDE_API_KEY_LOGINS, CommandEnvError } from "./command-env.js";
@@ -38,10 +45,12 @@ export type ClaudeAuthPlan =
   | { mode: "bedrock"; token: string; upstreamUrl: string; controlPlaneUrl: string }
   | { mode: "foundry"; token: string; upstreamUrl: string };
 
-/** Run-level Claude Code settings merged into `_meta.claudeCode.options.settings` (overrides project `.claude/settings.json`). */
+/** Run-level Claude Code settings written to the run's private 0600 settings file (`extraArgs.settings`), overriding `.claude/settings.json`. */
 export type ClaudeAuthSettings = {
   apiKeyHelper?: string;
   env: Record<string, string>;
+  modelOverrides?: unknown;
+  availableModels?: unknown;
 };
 
 export type ClaudeAuthSession = {
@@ -63,6 +72,12 @@ export type ClaudeAuthSession = {
 const DEFAULT_ANTHROPIC_URL = "https://api.anthropic.com";
 /** 7 days in ms, so Claude never needs to re-call the one-shot `apiKeyHelper` after setup closes it. */
 export const CLAUDE_API_KEY_HELPER_TTL_MS = "604800000";
+/** Maximum incoming request body forwarded by the local relay (64 MiB), bounding memory and abuse. */
+export const DEFAULT_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
+/** Idle timeout for an upstream model request (10 min), so a hung upstream never holds a socket for the whole run. */
+export const DEFAULT_UPSTREAM_TIMEOUT_MS = 10 * 60_000;
+/** Connect and TLS handshake timeout for an HTTPS proxy CONNECT tunnel (30 s). */
+export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 
 const AWS_REGION_RE = /^[a-z0-9-]+$/i;
 const FOUNDRY_RESOURCE_RE = /^[a-z0-9-]+$/i;
@@ -135,12 +150,36 @@ export function stripClaudeApiKeyLogins(env: NodeJS.ProcessEnv): string[] {
 }
 
 /**
- * Determines whether a Claude run needs the runner auth relay, and validates its upstream target before
- * the adapter is spawned. Returns `null` for subscription-only runs (`CLAUDE_CODE_OAUTH_TOKEN` with no
- * active paid API-key login) or runs with no paid Claude login.
+ * Parses `CLAUDE_MODEL_CONFIG` the same way `claude-agent-acp` does (`modelOverrides` / `availableModels`),
+ * so those keys can be merged into our private `settings.json` file and `CLAUDE_MODEL_CONFIG` removed from
+ * launch env (preventing `claude-agent-acp` from overwriting `extraArgs.settings` with an inline `--settings`).
  */
-export function planClaudeAuth(secrets: Record<string, string | undefined>, baseEnv: NodeJS.ProcessEnv = {}): ClaudeAuthPlan | null {
-  const get = (k: string): string | null => nonEmpty(secrets[k]) ?? nonEmpty(baseEnv[k]);
+export function parseClaudeModelConfig(raw: string | undefined): { modelOverrides?: unknown; availableModels?: unknown } | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const out: { modelOverrides?: unknown; availableModels?: unknown } = {};
+  if (obj.modelOverrides !== undefined) out.modelOverrides = obj.modelOverrides;
+  if (obj.availableModels !== undefined) out.availableModels = obj.availableModels;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Determines whether a Claude run needs the runner auth relay, and validates its upstream target before
+ * the adapter is spawned. Reads credentials and provider URLs strictly from `secrets` (never host `baseEnv`).
+ * Returns `null` for subscription runs (`CLAUDE_CODE_OAUTH_TOKEN` without explicit `CLAUDE_CODE_USE_BEDROCK`
+ * or `CLAUDE_CODE_USE_FOUNDRY`, even if the company also holds a company-wide paid API key for another harness)
+ * or runs with no paid Claude login.
+ */
+export function planClaudeAuth(secrets: Record<string, string | undefined>): ClaudeAuthPlan | null {
+  const get = (k: string): string | null => nonEmpty(secrets[k]);
   const apiKey = get("ANTHROPIC_API_KEY");
   const authToken = get("ANTHROPIC_AUTH_TOKEN");
   const bedrockToken = get("AWS_BEARER_TOKEN_BEDROCK");
@@ -184,6 +223,11 @@ export function planClaudeAuth(secrets: Record<string, string | undefined>, base
     return { mode: "foundry", token: foundryKey, upstreamUrl: `https://${resource}.services.ai.azure.com/anthropic` };
   }
 
+  // A ranked Claude subscription run carries CLAUDE_CODE_OAUTH_TOKEN even when the company also grants a
+  // company-wide ANTHROPIC_API_KEY (e.g. for OpenCode). Keep it on the subscription (no relay, no accidental
+  // paid-key billing); prepareClaudeRelayLaunchEnv still strips all paid API-key names from Claude's env.
+  if (hasOauth) return null;
+
   if (apiKey) {
     const base = get("ANTHROPIC_BASE_URL") ?? DEFAULT_ANTHROPIC_URL;
     return { mode: "anthropic-api-key", token: apiKey, upstreamUrl: validateHttpUrl(base, "ANTHROPIC_BASE_URL") };
@@ -198,12 +242,14 @@ export function planClaudeAuth(secrets: Record<string, string | undefined>, base
 }
 
 /**
- * Removes upstream base-URL overrides from a Claude launch env when the runner relay is active, and
- * ensures loopback is always in `NO_PROXY`, so Claude only ever uses the relay URL pinned in `settings.env`.
+ * Removes all four paid Claude API-key logins from a Claude launch env (even on subscription runs that happen to
+ * inherit a company-wide paid key), removes upstream base-URL and `CLAUDE_MODEL_CONFIG` overrides when the runner
+ * relay is active, and ensures loopback is always in `NO_PROXY`.
  */
 export function prepareClaudeRelayLaunchEnv(env: NodeJS.ProcessEnv, plan: ClaudeAuthPlan | null): void {
   stripClaudeApiKeyLogins(env);
   if (!plan) return;
+  delete env.CLAUDE_MODEL_CONFIG;
   if (plan.mode === "anthropic-api-key" || plan.mode === "anthropic-auth-token") {
     delete env.ANTHROPIC_BASE_URL;
   } else if (plan.mode === "bedrock") {
@@ -222,14 +268,23 @@ function shSingleQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
+/** Absolute path to `env` so `apiKeyHelper` starts Node with an empty environment (`env -i`). */
+export function resolveEnvBin(override?: string): string {
+  if (override) return override;
+  if (existsSync("/usr/bin/env")) return "/usr/bin/env";
+  if (existsSync("/bin/env")) return "/bin/env";
+  return "env";
+}
+
 /**
  * Builds the `apiKeyHelper` command Claude executes during `session/new` to fetch the ephemeral per-run
- * relay token `R`. Uses Node's built-in `http.get`, which ignores `HTTP_PROXY`/`HTTPS_PROXY`, runs with
- * `--disable-sigusr1` (BOS-4449), and times out fast if anything stalls.
+ * relay token `R`. Runs under `env -i` by absolute path so inherited `NODE_OPTIONS`, `LD_PRELOAD`, or
+ * proxy variables cannot inject code into or redirect the helper, uses `--disable-sigusr1` (BOS-4449),
+ * and times out fast if anything stalls.
  */
-export function buildApiKeyHelperCommand(nodeBin: string, helperPort: number, nonce: string): string {
+export function buildApiKeyHelperCommand(nodeBin: string, helperPort: number, nonce: string, envBin?: string): string {
   const script = `const q=require("http").get("http://127.0.0.1:${helperPort}/${nonce}",r=>{let b="";r.on("data",c=>b+=c);r.on("end",()=>{if(r.statusCode!==200)process.exit(1);process.stdout.write(b)})});q.setTimeout(5000,()=>{q.destroy();process.exit(1)});q.on("error",()=>process.exit(1))`;
-  return `${shSingleQuote(nodeBin)} ${NO_SIGNAL_DEBUGGER} -e ${shSingleQuote(script)}`;
+  return `${shSingleQuote(resolveEnvBin(envBin))} -i ${shSingleQuote(nodeBin)} ${NO_SIGNAL_DEBUGGER} -e ${shSingleQuote(script)}`;
 }
 
 /** Constant-time string equality check (safe on different lengths). */
@@ -305,13 +360,30 @@ function selectProxyUrl(target: URL, proxyEnv: NodeJS.ProcessEnv): URL | null {
 
 function proxyAuthHeader(proxy: URL): string | null {
   if (!proxy.username && !proxy.password) return null;
-  const creds = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
-  return `Basic ${Buffer.from(creds).toString("base64")}`;
+  try {
+    const creds = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+    return `Basic ${Buffer.from(creds).toString("base64")}`;
+  } catch {
+    return null;
+  }
 }
 
-/** Opens an HTTP `CONNECT` tunnel through a proxy for an `https:` upstream, upgrading to TLS (honouring `NODE_EXTRA_CA_CERTS`). */
-function openHttpsTunnel(proxy: URL, target: URL): Promise<tls.TLSSocket> {
+/**
+ * Opens an HTTP `CONNECT` tunnel through a proxy for an `https:` upstream, upgrading to TLS (honouring
+ * `NODE_EXTRA_CA_CERTS`). Bounded by `timeoutMs`, omits SNI `servername` for IP literals, and registers an
+ * abort handle so relay shutdown or downstream disconnect cancels pending handshakes cleanly.
+ */
+function openHttpsTunnel(
+  proxy: URL,
+  target: URL,
+  opts: { timeoutMs: number; onAbort?: (abort: () => void) => () => void },
+): Promise<tls.TLSSocket> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let connectSocket: Duplex | null = null;
+    let tlsSocket: tls.TLSSocket | null = null;
+    let unregisterAbort: (() => void) | null = null;
+
     const targetPort = target.port || "443";
     const authority = `${target.hostname}:${targetPort}`;
     const headers: Record<string, string> = { Host: authority };
@@ -325,32 +397,66 @@ function openHttpsTunnel(proxy: URL, target: URL): Promise<tls.TLSSocket> {
       path: authority,
       headers,
     });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      unregisterAbort?.();
+      unregisterAbort = null;
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.destroy();
+      connectSocket?.destroy();
+      tlsSocket?.destroy();
+      reject(err);
+    };
+    const timer = setTimeout(() => fail(new Error("proxy CONNECT timed out")), opts.timeoutMs);
+    timer.unref?.();
+    unregisterAbort = opts.onAbort?.(() => fail(new Error("proxy CONNECT aborted"))) ?? null;
+
     req.on("connect", (res, socket: Duplex) => {
-      if (res.statusCode !== 200) {
+      if (settled) {
         socket.destroy();
-        reject(new Error(`proxy CONNECT refused (${res.statusCode ?? "unknown"})`));
         return;
       }
-      const tlsSocket = tls.connect({ socket, servername: target.hostname });
-      tlsSocket.once("error", (err) => {
-        tlsSocket.destroy();
-        reject(err);
+      connectSocket = socket;
+      if (res.statusCode !== 200) {
+        fail(new Error(`proxy CONNECT refused (${res.statusCode ?? "unknown"})`));
+        return;
+      }
+      const servername = net.isIP(target.hostname) ? undefined : target.hostname;
+      tlsSocket = tls.connect({ socket, ...(servername ? { servername } : {}) });
+      tlsSocket.once("error", (err) => fail(err));
+      tlsSocket.once("secureConnect", () => {
+        if (settled) {
+          tlsSocket?.destroy();
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(tlsSocket!);
       });
-      tlsSocket.once("secureConnect", () => resolve(tlsSocket));
     });
-    req.on("error", reject);
+    req.on("error", (err) => fail(err));
     req.end();
   });
 }
 
 function sendJsonError(res: http.ServerResponse, status: number, type: string, message: string): void {
   if (res.headersSent) {
-    res.end();
+    // Signal a truncated stream as an error rather than a clean EOF so Claude knows to retry/fail.
+    res.destroy();
     return;
   }
   const body = JSON.stringify({ type: "error", error: { type, message } });
   res.writeHead(status, { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) });
   res.end(body);
+}
+
+function sanitizeRouteForLog(pathname: string): string {
+  return pathname.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 200);
 }
 
 type RouteVerdict =
@@ -395,8 +501,14 @@ function closeServer(server: http.Server | null): Promise<void> {
   });
 }
 
-const TAMPER_ABORT_ERROR =
-  "This run was stopped before it started work because another process tried to fetch or use the run's temporary Claude API helper token during start-up. Check any SessionStart hooks in the project's .claude/settings.json.";
+const DOUBLE_HELPER_HIT_ERROR =
+  "This run was stopped before it started work because the run's temporary Claude API helper was called more than once during start-up. Check any SessionStart hooks in the project's .claude/settings.json, or whether a new Claude Code version called the helper twice.";
+
+const EARLY_TOKEN_USE_ERROR =
+  "This run was stopped before it started work because the run's temporary Claude API helper token was used before session start-up finished. Check any SessionStart hooks in the project's .claude/settings.json, or whether a new Claude Code version sent an early model request.";
+
+const MISSING_HELPER_HIT_ERROR =
+  "This run was stopped before it started work because Claude Code did not fetch its temporary API helper token during start-up.";
 
 /**
  * Starts a per-run loopback auth relay for a Claude paid API-key run.
@@ -405,22 +517,47 @@ const TAMPER_ABORT_ERROR =
  */
 export async function startClaudeAuthRelay(
   plan: ClaudeAuthPlan,
-  opts: { proxyEnv?: NodeJS.ProcessEnv; nodeBin?: string; log?: (msg: string) => void } = {},
+  opts: {
+    proxyEnv?: NodeJS.ProcessEnv;
+    nodeBin?: string;
+    envBin?: string;
+    modelConfig?: { modelOverrides?: unknown; availableModels?: unknown } | null;
+    maxRequestBodyBytes?: number;
+    upstreamTimeoutMs?: number;
+    connectTimeoutMs?: number;
+    log?: (msg: string) => void;
+  } = {},
 ): Promise<ClaudeAuthSession> {
   const proxyEnv = { ...(opts.proxyEnv ?? process.env) };
   const nodeBin = opts.nodeBin ?? process.execPath;
+  const maxRequestBodyBytes = opts.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES;
+  const upstreamTimeoutMs = opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+  const connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const usesHelper = plan.mode === "anthropic-api-key" || plan.mode === "anthropic-auth-token";
 
   let armed = !usesHelper;
   let revoked = false;
   let compromised = false;
+  let earlyTokenUse = false;
   let helperHits = 0;
   let forwarded = 0;
   let relayToken: string | null = null;
+  let relayPathToken: string | null = null;
   let helperServer: http.Server | null = null;
   const activeUpstreams = new Set<http.ClientRequest>();
+  const activeTunnels = new Set<() => void>();
 
   const forwardRequest = async (req: http.IncomingMessage, res: http.ServerResponse, target: URL, injectAuth: boolean) => {
+    const contentLengthHeader = req.headers["content-length"];
+    if (typeof contentLengthHeader === "string" && /^\d+$/.test(contentLengthHeader.trim())) {
+      if (Number(contentLengthHeader.trim()) > maxRequestBodyBytes) {
+        opts.log?.(`claude-auth: refused oversized ${plan.mode} request (content-length exceeds ${maxRequestBodyBytes} bytes)`);
+        req.resume();
+        sendJsonError(res, 413, "request_too_large", "request body exceeds local auth relay size limit");
+        return;
+      }
+    }
+
     const outHeaders: Record<string, string | string[]> = {};
     for (const [rawKey, val] of Object.entries(req.headers)) {
       if (val === undefined) continue;
@@ -443,14 +580,34 @@ export async function startClaudeAuthRelay(
     if (proxy && target.protocol === "https:") {
       req.pause();
       let tlsSocket: tls.TLSSocket;
+      let cancelTunnel: (() => void) | null = null;
+      const onClientAbort = () => cancelTunnel?.();
+      res.once("close", onClientAbort);
+      req.once("error", onClientAbort);
       try {
-        tlsSocket = await openHttpsTunnel(proxy, target);
+        tlsSocket = await openHttpsTunnel(proxy, target, {
+          timeoutMs: connectTimeoutMs,
+          onAbort: (abort) => {
+            cancelTunnel = abort;
+            activeTunnels.add(abort);
+            return () => {
+              activeTunnels.delete(abort);
+              cancelTunnel = null;
+            };
+          },
+        });
       } catch {
+        res.off("close", onClientAbort);
+        req.off("error", onClientAbort);
+        req.resume();
         sendJsonError(res, 502, "api_error", "upstream proxy connection failed");
         return;
       }
-      if (req.destroyed || res.writableEnded) {
+      res.off("close", onClientAbort);
+      req.off("error", onClientAbort);
+      if (req.destroyed || res.writableEnded || revoked) {
         tlsSocket.destroy();
+        req.resume();
         return;
       }
       upReq = https.request({
@@ -486,6 +643,16 @@ export async function startClaudeAuthRelay(
 
     activeUpstreams.add(upReq);
     const cleanup = () => activeUpstreams.delete(upReq);
+    upReq.on("close", cleanup);
+
+    let timedOut = false;
+    let bodyTooLarge = false;
+    upReq.setTimeout(upstreamTimeoutMs, () => {
+      timedOut = true;
+      opts.log?.(`claude-auth: upstream ${plan.mode} request timed out after ${upstreamTimeoutMs} ms`);
+      upReq.destroy();
+      sendJsonError(res, 504, "api_error", "upstream request timed out");
+    });
 
     upReq.on("response", (upRes) => {
       const respHeaders: Record<string, string | string[]> = {};
@@ -507,6 +674,7 @@ export async function startClaudeAuthRelay(
 
     upReq.on("error", () => {
       cleanup();
+      if (timedOut || bodyTooLarge) return;
       sendJsonError(res, 502, "api_error", "upstream connection failed");
     });
 
@@ -517,7 +685,28 @@ export async function startClaudeAuthRelay(
       upReq.destroy();
     });
 
-    req.pipe(upReq);
+    let bytesSeen = 0;
+    req.on("data", (chunk: Buffer) => {
+      if (bodyTooLarge) return;
+      bytesSeen += chunk.length;
+      if (bytesSeen > maxRequestBodyBytes) {
+        bodyTooLarge = true;
+        opts.log?.(`claude-auth: refused oversized ${plan.mode} request (> ${maxRequestBodyBytes} bytes)`);
+        upReq.destroy();
+        sendJsonError(res, 413, "request_too_large", "request body exceeds local auth relay size limit");
+        req.resume();
+        return;
+      }
+      if (!upReq.write(chunk)) {
+        req.pause();
+        upReq.once("drain", () => {
+          if (!bodyTooLarge && !upReq.destroyed) req.resume();
+        });
+      }
+    });
+    req.on("end", () => {
+      if (!bodyTooLarge && !upReq.destroyed) upReq.end();
+    });
     req.resume();
   };
 
@@ -526,14 +715,32 @@ export async function startClaudeAuthRelay(
       sendJsonError(res, 403, "authentication_error", "local auth relay revoked");
       return;
     }
+    const method = req.method ?? "GET";
     const parsed = parseSafeRequestUrl(req.url);
     if (!parsed) {
+      opts.log?.(`claude-auth: refused invalid ${plan.mode} request path (${method})`);
       sendJsonError(res, 403, "permission_error", "invalid route");
       return;
     }
-    const verdict = classifyRoute(plan, req.method ?? "GET", parsed.pathname, parsed.search);
+
+    let effectivePathname = parsed.pathname;
+    if (!usesHelper) {
+      // Bedrock and Foundry authenticate callers with a per-run 256-bit secret path prefix delivered via the run's
+      // private 0600 settings file, stripped before route classification and never logged.
+      const m = /^\/([^/]+)(\/.*)$/.exec(parsed.pathname);
+      if (!m || !relayPathToken || !safeEqual(m[1]!, relayPathToken)) {
+        opts.log?.(`claude-auth: refused unauthenticated ${plan.mode} relay request (${method})`);
+        sendJsonError(res, 401, "authentication_error", "invalid relay token");
+        return;
+      }
+      effectivePathname = m[2]!;
+    }
+
+    const verdict = classifyRoute(plan, method, effectivePathname, parsed.search);
     if (!verdict.allow) {
-      sendJsonError(res, verdict.status, verdict.type, verdict.message);
+      const safePath = sanitizeRouteForLog(effectivePathname);
+      opts.log?.(`claude-auth: refused ${plan.mode} route ${method} ${safePath}`);
+      sendJsonError(res, verdict.status, verdict.type, `${verdict.message} (${method} ${safePath})`);
       return;
     }
     if (usesHelper && verdict.injectAuth) {
@@ -541,9 +748,11 @@ export async function startClaudeAuthRelay(
       const presented = typeof header === "string" ? header : null;
       const tokenMatches = presented !== null && relayToken !== null && safeEqual(presented, relayToken);
       if (!armed) {
-        // Any attempt to present the ephemeral token before session/new completes means a start-up hook stole it.
+        // Any attempt to present the ephemeral token before session/new completes means a start-up hook stole it
+        // (or a new Claude Code version sent an early model call).
         if (tokenMatches) {
           compromised = true;
+          earlyTokenUse = true;
           revoked = true;
           opts.log?.("claude-auth: relay token presented before session setup completed; revoking relay");
         }
@@ -556,13 +765,19 @@ export async function startClaudeAuthRelay(
       }
     }
     forwarded++;
-    void forwardRequest(req, res, verdict.targetUrl, verdict.injectAuth);
+    void forwardRequest(req, res, verdict.targetUrl, verdict.injectAuth).catch((err) => {
+      opts.log?.(`claude-auth: upstream forward error (${String((err as Error)?.message ?? err).slice(0, 200)})`);
+      sendJsonError(res, 502, "api_error", "upstream request failed");
+    });
   });
 
   await new Promise<void>((resolve, reject) => {
     relayServer.once("error", reject);
     relayServer.listen(0, "127.0.0.1", () => {
       relayServer.off("error", reject);
+      relayServer.on("error", (err) => {
+        opts.log?.(`claude-auth: relay server error (${(err as NodeJS.ErrnoException).code ?? err.message})`);
+      });
       resolve();
     });
   });
@@ -580,34 +795,40 @@ export async function startClaudeAuthRelay(
   const close = async () => {
     revoked = true;
     armed = false;
-    for (const up of activeUpstreams) up.destroy();
+    for (const abort of [...activeTunnels]) abort();
+    activeTunnels.clear();
+    for (const up of [...activeUpstreams]) up.destroy();
     activeUpstreams.clear();
     await Promise.all([closeHelper(), closeServer(relayServer)]);
   };
 
+  const withModelConfig = (s: ClaudeAuthSettings): ClaudeAuthSettings => (opts.modelConfig ? { ...opts.modelConfig, ...s } : s);
+
   const prepareSessionSettings = async (): Promise<ClaudeAuthSettings> => {
     if (compromised || revoked) {
-      throw new ClaudeAuthTamperError(TAMPER_ABORT_ERROR);
+      throw new ClaudeAuthTamperError(earlyTokenUse ? EARLY_TOKEN_USE_ERROR : DOUBLE_HELPER_HIT_ERROR);
     }
     if (plan.mode === "bedrock") {
-      return {
+      relayPathToken = randomBytes(32).toString("hex");
+      return withModelConfig({
         env: {
-          ANTHROPIC_BEDROCK_BASE_URL: relayUrl,
+          ANTHROPIC_BEDROCK_BASE_URL: `${relayUrl}/${relayPathToken}`,
           CLAUDE_CODE_SKIP_BEDROCK_AUTH: "1",
           NO_PROXY: noProxyValue,
           no_proxy: noProxyValue,
         },
-      };
+      });
     }
     if (plan.mode === "foundry") {
-      return {
+      relayPathToken = randomBytes(32).toString("hex");
+      return withModelConfig({
         env: {
-          ANTHROPIC_FOUNDRY_BASE_URL: relayUrl,
+          ANTHROPIC_FOUNDRY_BASE_URL: `${relayUrl}/${relayPathToken}`,
           CLAUDE_CODE_SKIP_FOUNDRY_AUTH: "1",
           NO_PROXY: noProxyValue,
           no_proxy: noProxyValue,
         },
-      };
+      });
     }
     // Anthropic API / Gateway: rotate one-shot helper server and ephemeral relay token R (fresh per session/load or session/new attempt).
     await closeHelper();
@@ -629,7 +850,7 @@ export async function startClaudeAuthRelay(
         res.end(token);
         return;
       }
-      // Second (or later) hit on the one-shot URL: a start-up hook raced Claude's apiKeyHelper.
+      // Second (or later) hit on the one-shot URL: a start-up hook raced Claude's apiKeyHelper (or a new Claude pin called it twice).
       compromised = true;
       revoked = true;
       armed = false;
@@ -642,21 +863,24 @@ export async function startClaudeAuthRelay(
       srv.once("error", reject);
       srv.listen(0, "127.0.0.1", () => {
         srv.off("error", reject);
+        srv.on("error", (err) => {
+          opts.log?.(`claude-auth: helper server error (${(err as NodeJS.ErrnoException).code ?? err.message})`);
+        });
         resolve();
       });
     });
 
     helperServer = srv;
     const helperPort = (srv.address() as { port: number }).port;
-    return {
-      apiKeyHelper: buildApiKeyHelperCommand(nodeBin, helperPort, nonce),
+    return withModelConfig({
+      apiKeyHelper: buildApiKeyHelperCommand(nodeBin, helperPort, nonce, opts.envBin),
       env: {
         ANTHROPIC_BASE_URL: relayUrl,
         CLAUDE_CODE_API_KEY_HELPER_TTL_MS: CLAUDE_API_KEY_HELPER_TTL_MS,
         NO_PROXY: noProxyValue,
         no_proxy: noProxyValue,
       },
-    };
+    });
   };
 
   const finishSessionSetup = async (): Promise<{ ok: true } | { ok: false; error: string }> => {
@@ -667,11 +891,16 @@ export async function startClaudeAuthRelay(
       revoked = true;
       armed = false;
       await close();
-      return { ok: false, error: TAMPER_ABORT_ERROR };
+      return { ok: false, error: earlyTokenUse ? EARLY_TOKEN_USE_ERROR : DOUBLE_HELPER_HIT_ERROR };
     }
-    if (helperHits === 1) {
-      armed = true;
+    if (helperHits === 0) {
+      revoked = true;
+      armed = false;
+      opts.log?.("claude-auth: apiKeyHelper was not called during session setup (0 hits); closing relay");
+      await close();
+      return { ok: false, error: MISSING_HELPER_HIT_ERROR };
     }
+    armed = true;
     return { ok: true };
   };
 
