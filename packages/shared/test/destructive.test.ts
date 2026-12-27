@@ -3128,6 +3128,54 @@ describe("long-command linearity in evaluatePermission and commandRisks (BOS-456
     expect(evaluatePermission(exec("'time'; 'time'; 'env'"), []).outcome).toBe("deny");
   });
 
+  it("keeps env prints, deletes, -c scripts and -- separators intact through offset-tracked package-runner hops (BOS-4995)", () => {
+    // Container + package-runner chains still refuse env prints and /proc/self/environ reads when checkEnv runs.
+    expect(evaluatePermission(exec("docker exec c npx --cache npx pnpm dlx -p x env"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("docker exec c pnpm dlx cat /proc/self/environ"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("docker exec c npx --cache npx pnpm dlx -p x rm -rf /srv/x"), []).outcome).toBe("owner");
+    // Package-runner chains with --, -c and version pins keep exact verdicts.
+    expect(evaluatePermission(exec("npx --cache x rm -- -rf /srv/x"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("npx --cache x -c 'rm -rf /srv/x'"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("npx --cache x -c 'env'"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("pnpm dlx tsx@4 -- -e 'require(\"fs\").rmSync(\"/srv/x\")'"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("yarn --silent dlx -p x rm -rf /srv/x"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("bun x --cache env"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("bun x -p x env"), []).outcome).toBe("deny");
+    expect(evaluatePermission(exec("pnpx -c 'rm -rf /srv/x'"), []).outcome).toBe("owner");
+    expect(evaluatePermission(exec("npx --cache x eslint src/a.ts"), []).outcome).toBe("allow");
+    // Unquoted vs quoted git push still caught by recommendedVerdict.
+    expect(recommendedVerdict(exec("git push origin main"))).toBe("deny");
+    expect(recommendedVerdict(exec("git '' push origin main"))).toBe("deny");
+    expect(recommendedVerdict(exec("echo 'git push origin main'"))).toBe("allow");
+  });
+
+  it("reads repeated package-runner chains in the same order of CPU time as a plain command of the same size (BOS-4995)", () => {
+    // Before BOS-4995, each hop copied the whole ~20,000-word tail several times, re-scanned for `--`/`-c`, re-summed chars
+    // in `follow`, and ran `showsInside` even when `commandRisks` discards `printsEnv` — making these two rows 3.5-5.7x
+    // slower than a plain same-size command and timing out on busy CI runners.
+    const cpuMicros = (cmd: string): number => {
+      const start = process.cpuUsage();
+      commandRisks(cmd);
+      const used = process.cpuUsage(start);
+      return used.user + used.system;
+    };
+    const plain = "docker exec c " + "a-1 ".repeat(21_600) + "true";
+    const npxChain = "npx --cache npx ".repeat(6_300) + "true";
+    const dockerRunners = "docker exec c " + "npx --cache npx pnpm dlx -p ".repeat(3_600) + "true";
+    // Warm up once, then take the lowest of three interleaved rounds so GC/contention affect every command evenly.
+    for (const c of [plain, npxChain, dockerRunners]) cpuMicros(c);
+    let base = Infinity;
+    let npx = Infinity;
+    let docker = Infinity;
+    for (let i = 0; i < 3; i++) {
+      base = Math.min(base, cpuMicros(plain));
+      npx = Math.min(npx, cpuMicros(npxChain));
+      docker = Math.min(docker, cpuMicros(dockerRunners));
+    }
+    expect(npx, `npx=${npx}us plain=${base}us`).toBeLessThan(base * 2.5);
+    expect(docker, `docker=${docker}us plain=${base}us`).toBeLessThan(base * 2.5);
+  });
+
   it("stays linear on 800,000 chars of repeated ' -delete' with no newline (BOS-4567 review round 2)", () => {
     // A backward newline search per `-delete` match took 11.7 s here; a linear scan takes milliseconds.
     expect(readLinearly((n) => "echo " + " -delete".repeat(100_000 * n), matchesDestructive)).toBe(false);
