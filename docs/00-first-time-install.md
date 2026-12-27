@@ -314,7 +314,7 @@ Make each secret in your browser or on your own computer, then paste it into the
 
 - **A setup token (Claude plan).** It is shown once and lasts a year. If Claude Code isn't installed yet, install it first (the step links the page for a Mac and a Windows PC), then run `claude setup-token`, sign in, and paste the token; it starts `sk-ant-oat01-`.
 - **An API key.** Everything happens in the browser, on the site the step links (for Anthropic, platform.claude.com). Add credit, set a spending limit where the site offers one, create the key, and paste it.
-- **The ChatGPT and Ollama Cloud plans** can't pay for agents yet, so their rows can't be picked. Use that provider's API key instead. You can already sign in with ChatGPT in Settings → Funding, on the card of an OpenAI subscription, but no agent uses that sign-in until a later version. Don't sign in to Codex on the runner's computer: that sign-in doesn't reach an agent.
+- **The ChatGPT and Ollama Cloud plans** can't pay for agents yet, so their rows can't be picked. Use that provider's API key instead. Don't sign in to Codex on the runner's computer: that sign-in doesn't reach an agent.
 
 Saving an API key or a setup token also makes the funding source and sets the CEO to run on it, so **"What pays for the CEO" is skipped**. The step then shows **Connected** once an API key or setup token is saved; to change it later, use **Settings → Money and access → Secrets**, in the section named after your company (for example "Acme's variables"). A key that starts the wrong way (for example an API key pasted as a setup token) is refused with what to copy and paste again.
 
