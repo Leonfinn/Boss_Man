@@ -19,6 +19,7 @@ group("run transcript", () => {
     expect(describe(item(2, "run.update", { update: { kind: "tool_call", title: "Run pnpm test", status: "in_progress" } }))).toEqual({ tone: "tool", label: "Run pnpm test", body: "in_progress" });
     expect(describe(item(3, "run.ended", { error: "The runner restarted while this run was going.", interrupted: true }))).toEqual({ tone: "bad", label: "Interrupted", body: "The runner restarted while this run was going." });
     expect(describe(item(4, "run.workspace", { branch: "bossman/t1", baseCommit: "abcdef0123", created: true, restoredPatch: false })).label).toBe("New workspace on bossman/t1 from abcdef0");
+    expect(describe(item(5, "run.update", { update: { kind: "project_settings", text: "They were not loaded." } }))).toEqual({ tone: "note", label: "Project settings not loaded", body: "They were not loaded." });
   });
 
   it("pages through a long run and keeps only the newest events (R43)", async () => {

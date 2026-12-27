@@ -8,6 +8,7 @@ import { decisions, tickets } from "../db/schema.js";
 import { CI_TIMING } from "./ci-publish.js";
 import { CEO_FIRST_MERGE_WHY, ceoFirstLadder, CHECK_AGAIN, CHECK_SEND_BACK, CHECK_SKIP, clearMergeCards } from "./decisions.js";
 import { lineEvent } from "./merge-line.js";
+import { overlappingFiles } from "./review-diff-page.js";
 import type { HoldWaitInput } from "./review-holds.js";
 
 export class ReviewError extends Error {
@@ -130,8 +131,6 @@ export const HANDED_OVER_WHY = "this server copy handed over";
  */
 export const TRAIN_TRIAL_MIN_MS = Number(process.env.BOSSMAN_TRAIN_TRIAL_MIN_MS) > 0 ? Number(process.env.BOSSMAN_TRAIN_TRIAL_MIN_MS) : 30_000;
 export const TRAIN_TRIAL_FALLBACK_MS = 10 * 60_000;
-/** BOS-1070: the owner's switch for waiting on the git host's CI before a merge. Off until they turn it on. */
-export const WAIT_FOR_CI_KEY = "wait_for_ci";
 /** BOS-1762: the owner's switch for landing a passed merge across a main move that touches none of its files. On unless set to false. */
 export const MERGE_CARRY_KEY = "merge_carry";
 /** BOS-1762: the landing turn's cap in minutes (0 = no landing turns). */
@@ -189,9 +188,14 @@ export function landingText(r: { outcome: string; detail?: unknown }, ctx: { bra
     case "branch_changed":
       if (d.why === "approved_heads_differ") return `Approved, but not merged: the round's approvals were on different commits (or one had no commit recorded). ${back} and the ticket needs a fresh review round.`;
       return `Approved, but not merged: new code was added to the branch after the approval, so the reviewers haven't seen it. ${back} and the ticket needs a new review.`;
-    case "uncommitted":
+    case "uncommitted": {
+      if (overlappingFiles(d).length) {
+        const all = [...new Set([...(d.files ?? []), ...(d.foreign ?? [])])];
+        return `Approved, but not merged: the ticket's copy is at an older commit: it may have fallen behind its branch, or hold a staged undo of recent commits. These files in it aren't on the branch: ${all.slice(0, 10).join(", ")}${all.length > 10 ? ", …" : ""}. Don't commit them unless an undo was intended (then commit it); otherwise the copy needs restoring to its branch head, and look before restoring, since restoring discards an intended undo. The CEO has been told; the branch itself is unchanged.`;
+      }
       if (d.foreign?.length) return `Approved, but not merged: the ticket's copy on the runner holds changes that aren't this ticket's work (${d.foreign.join(", ")}). The CEO has been told; the branch itself is unchanged.`;
       return `Approved, but not merged: some work isn't saved to the branch yet (${(d.files ?? []).join(", ")}). ${back} to commit it.`;
+    }
     default:
       return `Approved, but not merged (${r.outcome.replace(/_/g, " ")}).`;
   }
@@ -238,7 +242,7 @@ export type LandOnceResult = { outcome: "done" | "merged" | "pull_request" | "em
 
 /** Narrow on purpose: only the owner's "Merge without the check" uses skipChecks, for one landing. */
 /** `adopt` (BOS-1371): a server that took charge picks up a merge whose check job is still live: skip "prepare" and wait on the job for this commit and tree; "finish" still pushes only if that exact tree is what the merge gives now. */
-export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree: string } };
+export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree: string; mergeBase?: string | null; mergeBaseTree?: string | null } };
 
 /**
  * A merge that can't start because the owner's sign-off card is still open (BOS-471): the ticket waits for

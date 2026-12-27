@@ -32,6 +32,7 @@ reads:
   - /api/agents/:id/record
   - /api/companies/:id/agent-records
   - /api/companies/:id/agents
+  - /api/companies/:id/funding-sources
   - /api/companies/:id/models
   - /api/companies/:id/review-policy
   - /api/funding-sources
@@ -56,6 +57,7 @@ sections:
   - Your starter team
 reads: 
   - /api/companies/:id/features
+  - /api/companies/:id/funding-sources
   - /api/companies/:id/merge-queue
   - /api/companies/:id/objectives
   - /api/companies/:id/projects
@@ -91,6 +93,7 @@ sections:
   - Weekly summary
 reads: 
   - /api/companies/:id/dashboard
+  - /api/companies/:id/funding-sources
   - /api/companies/:id/import-checklist
   - /api/companies/:id/merge-queue
   - /api/companies/:id/models
@@ -101,7 +104,6 @@ reads:
   - /api/decisions/answered
   - /api/decisions/can-take-back
   - /api/decisions/tally
-  - /api/funding-sources
   - /api/runs/:id/transcript
   - /api/setup-progress
   - /api/tickets/:id
@@ -276,6 +278,7 @@ reads:
   - /api/budgets
   - /api/companies/:id/projects
   - /api/funding-sources
+  - /api/funding-sources/:id/chatgpt
   - /api/funding-sources/:id/status
   - /api/projects/:id/spend
   - /api/secrets
@@ -294,7 +297,6 @@ reads:
   - /api/settings/check-workers/line
   - /api/settings/check-workers/stats
   - /api/settings/merge-carry
-  - /api/settings/wait-for-ci
   - /api/wip-limits
 
 ## #/settings/<company>/notifications
@@ -381,6 +383,7 @@ reads:
 
 ## #/settings/<company>/team
 sections: 
+  - A cheaper model for look-only wakes
   - Asking the CEO for advice
   - CEO chapters
   - Nudges
@@ -396,6 +399,7 @@ reads:
   - /api/companies/:id/retro-settings
   - /api/companies/:id/standing-rules
   - /api/companies/:id/standing-rules/history
+  - /api/companies/:id/wake-models
 
 ## #/settings/<company>/tools
 sections: 
@@ -455,6 +459,7 @@ sections:
   - When an agent needs your OK
   - Your starter team
 reads: 
+  - /api/companies/:id/funding-sources
   - /api/companies/:id/grants
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy

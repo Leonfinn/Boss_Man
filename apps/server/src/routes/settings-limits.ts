@@ -316,9 +316,6 @@ export function settingsLimitsRoutes(
     const q = z.object({ companyId: Uuid.optional(), tz: z.string().max(64).optional() }).parse(req.query);
     return checkLineStats(db, { companyId: q.companyId, timeZone: q.tz });
   });
-  // BOS-1070: the merge gate waits for GitHub CI on the merge commit before it merges.
-  owner.get("/api/settings/wait-for-ci", async () => ({ on: await review.waitForCi() }));
-  owner.put("/api/settings/wait-for-ci", async (req) => ({ on: await review.setWaitForCi(z.object({ on: z.boolean() }).parse(req.body).on) }));
   // BOS-1762: land a passed merge across a main move that touches none of its files, and the landing turn's cap (0 = off).
   // BOS-1900: `refresh` is the merge_retarget switch (BOS-1344/1820/1821): rebuild a waiting merge on a moved main while it waits.
   const mergeCarryView = async () => ({ on: await review.mergeCarry(), turnMinutes: await review.mergeTurnMinutes(), refresh: await review.mergeRetarget() });

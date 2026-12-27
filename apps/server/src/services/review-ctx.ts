@@ -42,7 +42,7 @@ import type { notificationsService } from "./notifications.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mergeFacts, recordTicketMerge } from "./ticket-merges.js";
 import { landingTurns } from "./landing-turn.js";
-import { cardHeld, highestRisk, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_DEFAULT_MIN, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, MERGE_WAIT_MS, raiseCheckStuck, ReviewError, ReviewHeldError, SignoffPendingError, WAIT_FOR_CI_KEY, type CarriedInfo, type GitTemplates, type HoldInput, type LandingStatus, type NotifyHook } from "./review-common.js";
+import { cardHeld, highestRisk, MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_DEFAULT_MIN, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, MERGE_WAIT_MS, raiseCheckStuck, ReviewError, ReviewHeldError, SignoffPendingError, type CarriedInfo, type GitTemplates, type HoldInput, type LandingStatus, type NotifyHook } from "./review-common.js";
 
 export type ReviewDeps = {
     runners: ReturnType<typeof runnersService>;
@@ -97,6 +97,8 @@ export type ReviewDeps = {
     preflightActive?: (ticketId: string) => boolean;
     /** Clock override for tests (used by the CI branch sweep and batcher). */
     now?: () => Date;
+    /** BOS-4575: opens a review round the move-to-review hook missed (a restart or a failed open in between). */
+    openReviewRound?: (ticketId: string) => Promise<unknown>;
 };
 
 /**
@@ -426,7 +428,9 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     await db
       .update(tickets)
       // mergedAt and touchesRunner (BOS-1021) place the merge and say whether the runners need a rebuild for it.
-      .set({ mergeCommit: commit, pullRequestNote: null, ...(commit ? { mergedAt, ...mergeFacts(files) } : {}), ...(carry ? { acceptanceCriteria: carry.criteria, stateNote: carry.note, stateNoteAt: new Date() } : {}) })
+      // BOS-4626: a no-code ticket whose approved work landed has no commit, but still records mergedAt so its watch
+      // has a start and an end date.
+      .set({ mergeCommit: commit, pullRequestNote: null, mergedAt, ...(commit ? { ...mergeFacts(files) } : {}), ...(carry ? { acceptanceCriteria: carry.criteria, stateNote: carry.note, stateNoteAt: new Date() } : {}) })
       .where(eq(tickets.id, t.id));
     // BOS-2653: kept beside every earlier merge of this ticket, which the line above overwrites on a second merge.
     if (commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: t.id, commit, at: mergedAt, files });
@@ -658,12 +662,6 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     return deliveredWords((await state.wake(ticket.assigneeAgentId, { ticketId: ticket.id, reason, priority: 3, note: text, causedByRunId })) as { status: string; statusReason?: string | null });
   }
 
-  /** BOS-1070: whether the merge gate waits for the git host's CI on the merge commit. Off until the owner turns it on; off keeps today's path. */
-  async function waitForCi(): Promise<boolean> {
-    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, WAIT_FOR_CI_KEY));
-    return row?.value === true;
-  }
-
   /** BOS-1762: whether finish may carry a passed merge across a file-disjoint main move. On unless the owner turned it off. */
   async function mergeCarry(): Promise<boolean> {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MERGE_CARRY_KEY));
@@ -854,8 +852,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     const text = `Passed, held: ${w.label}. ${whyHalfMade} It stays approved and merges by itself when the window closes; leave it in review.`;
     if (!t) return new ReviewHeldError(text);
     const holdReason = w.halfMade
-      ? `Release window: a half-made release${w.halfMade.version ? ` of ${w.halfMade.version}` : ""} is waiting to be finished, so this change to ${what} waits until a Release run succeeds.`
-      : `Release window: it changes ${what}, so it merges by itself once the next Release run ends.`;
+      ? `Release window: a half-made release${w.halfMade.version ? ` of ${w.halfMade.version}` : ""} is waiting to be finished, so this change to ${what} waits until a Release run finishes the release.`
+      : `Release window: it changes ${what}, so it merges by itself once a Release run releases or is refused.`;
     const { added } = await ensureSystemHold(db, t.id, [], holdReason);
     if (added) {
       await lineEvent(db, t, { event: "hold_started", hold: "release_window", note: w.label.slice(0, 200) });
@@ -963,7 +961,6 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     setGitNote,
     wait,
     tellAgent,
-    waitForCi,
     mergeCarry,
     mergeRetarget,
     mergeTurnMinutes,

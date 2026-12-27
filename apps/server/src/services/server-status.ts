@@ -14,6 +14,7 @@ import type { AddonFacts } from "./addons.js";
 import type { HostFactsRecord } from "./host-facts.js";
 import type { BlueGreen } from "./bluegreen.js";
 import { checkQueue } from "./check-queue.js";
+import { dataHealthService, type BackupsReport, type DiskCardView, type DockerDf } from "./data-health.js";
 import type { ErrorBuffer } from "./error-buffer.js";
 import type { MemorySampler } from "./memory-sampler.js";
 import type { NetguardAllowReport } from "./netguard-allow.js";
@@ -94,10 +95,18 @@ export type ServerStatusDeps = {
    * line gives the same two figures, so a line waiting on GitHub does not read as "0 merge checks running". Absent: null.
    */
   mergeChecks?: () => { running: number; waitingForGithub: number } | Promise<{ running: number; waitingForGithub: number }>;
+  /** BOS-4386: the banner the owner sees on Decisions for this company's merge line, as one sentence; null when the line shows none (merge-line-health.ts lineBannerText). Absent: null. */
+  mergeLineBanner?: (companyId: string) => Promise<string | null>;
   /** BOS-2119: each project's landing turn on this server: holder, cap, the line in order, and what each waiter shows (merge-status.ts). Absent: null. */
   landingTurns?: (companyId: string) => Promise<unknown>;
   /** R46: free check slots not taking a queued job, each with its reason ("free, not taking X because …"). */
   idleCheckSlots?: (companyId: string) => unknown[] | Promise<unknown[]>;
+  /** BOS-4721: the stored host reports the Server health disk card reads (Docker disk use and backup folder sizes). */
+  dockerDf?: () => Promise<DockerDf | null>;
+  backupsReport?: () => Promise<BackupsReport | null>;
+  /** BOS-4721: test overrides for the disk card's stored-reading view (the same deps data-health.ts takes). */
+  statfs?: (dir: string) => { bavail: number; blocks: number; bsize: number; bfree?: number };
+  dataDir?: string;
   commit: string;
   startedAt: Date;
   now?: () => Date;
@@ -256,6 +265,8 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
     stackWhy: s.stackWhy,
     runLimits: s.runLimits,
     mergeChecks: s.mergeChecks,
+    // BOS-4386: the owner's banner, word for word, so the CEO never tells the owner merges are fine while it says they are stuck.
+    mergeLineBanner: s.mergeLineBanner ?? null,
     mergeTrainOn: s.mergeTrainOn,
     mergeTrain,
     landingTurns: turns.length ? landingTurns : { note: "no project is holding a landing turn (empty while the merge train runs)", read: 'server_status section="mergeTrain"' },
@@ -296,7 +307,7 @@ export function workspaceDiskView(
     note: "workspacesGb is the figure on the Workspaces line of Settings → Runner: ticket copies, shared repositories, saved patches, kept scratch and the shared package store. Per-ticket copy sizes are not stored by the server.",
     folders: f
       ? {
-          note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not stored.",
+          note: "volumeTotalBytes and this list may be older than readAt: they are measured less often, and a report without them keeps the last ones. When they were read is not shown here.",
           volumeTotalBytes: f.totalBytes,
           list: f.folders.map((x) => ({ key: x.key, bytes: x.bytes, gb: gib(x.bytes), inDockerVolume: x.inDockerVolume, ...(x.insideKey ? { insideKey: x.insideKey } : {}) })),
         }
@@ -434,6 +445,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         mergeEstimates: deps.mergeEstimates ? await deps.mergeEstimates(companyId).catch(() => null) : null,
         // BOS-3116: merges running a check beside those waiting on GitHub CI, so "0 running" is never read as "nothing is being checked".
         mergeChecks: deps.mergeChecks ? await Promise.resolve(deps.mergeChecks()).catch(() => null) : null,
+        mergeLineBanner: deps.mergeLineBanner ? await deps.mergeLineBanner(companyId).catch(() => null) : null,
         mergeTrain: deps.mergeTrain ? await deps.mergeTrain(companyId).catch(() => null) : null,
         // BOS-2360: the owner's merge train switch (Settings → Checks), so "is the train on?" is read, not inferred from the records.
         mergeTrainOn: await checkQueue(db).train().catch(() => null),
@@ -474,6 +486,16 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
           : null,
         // BOS-4498: the runner's last stored workspace disk report, the same stored figure Settings → Runner "Workspaces" reads. Nothing is measured here.
         workspaceDisk: workspaceDiskView(runner, at),
+        // BOS-4721: the Server health disk card's last stored figures, from the same service and stored reports the card reads.
+        diskCard: await dataHealthService(db, {
+          now,
+          dockerDf: deps.dockerDf,
+          backupsReport: deps.backupsReport,
+          ...(deps.statfs ? { statfs: deps.statfs } : {}),
+          ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
+        })
+          .diskCard()
+          .catch((): DiskCardView => ({ reported: false, note: "The Server health disk card could not be read just now." })),
         wakes: {
           waiting: waiting.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, ticketId: w.ticketId, urgent: !!w.ticketUrgent, held: w.statusReason, waitingSeconds: ageSeconds(w.createdAt, at) })),
           failed: failedWakes.map((w) => ({ id: w.id, agent: w.agent, reason: w.reason, why: w.statusReason, at: w.createdAt.toISOString(), ageSeconds: ageSeconds(w.createdAt, at) })),

@@ -57,6 +57,8 @@ export type ClearWhen =
   | { kind: "costRepairReleased"; companyId: string }
   /** The Google sign-in card (BOS-3379): agy on the company's runner says it is signed in again. */
   | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string }
+  /** The ChatGPT sign-in card (BOS-4885): the company's runner is signed in again, or the owner no longer wants it to be. */
+  | { kind: "chatgptSignedIn"; companyId: string }
   /** The Google-agents-stopped card (BOS-4616): the company's runner starts agy again. */
   | { kind: "googleAgyStarts"; companyId: string }
   /** The owner's Google-agents-stopped card (BOS-4616): the CEO can act again, so the next reading tells it instead. */
@@ -407,6 +409,11 @@ export const ALERT_KINDS = {
   google_signin: {
     topRung: "owner",
   },
+  // chatgpt-signin.ts (BOS-4885): the owner's ChatGPT sign-in on a runner stopped working by itself. Only the owner can sign in
+  // to their own account, so it goes to the owner; one card per company, closed by itself (chatgptSignedIn).
+  chatgpt_signin: {
+    topRung: "owner",
+  },
   // app.ts (BOS-4616): the runner isn't starting Google's agy (it no longer keeps other programs from its sign-in, or that
   // couldn't be confirmed twice running), so Google agents wait. The owner can't fix it and no sign-in helps; the CEO can move
   // the agents to another model. Stops at the CEO; one card per company, closed by itself (googleAgyStarts). The `_owner` row is
@@ -454,8 +461,9 @@ export const ALERT_KINDS = {
     clearWhen: () => [],
     followsCeoCard: "host_warning",
   },
-  // sweep-step-guard.ts (BOS-2160): a background safety step failed in 3 sweeps in a row. Only the owner can fix or
-  // restart the server; one card per step, closes by itself (sweepStepOk) after the step's next success.
+  // sweep-step-guard.ts (BOS-2160): a background safety step failed in 3 sweeps in a row. One card per step, closes by
+  // itself (sweepStepOk) after the step's next success. It can reach the owner, who alone can restart the server; where
+  // it starts is the guard's call (BOS-4786).
   sweep_step_failing: {
     topRung: "owner",
   },

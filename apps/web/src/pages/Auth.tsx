@@ -86,19 +86,22 @@ export function Auth({ firstRun: firstRunProp, onDone }: { firstRun: boolean; on
               <label htmlFor="setup-code">Setup code</label>
               <input id="setup-code" autoComplete="one-time-code" required placeholder="XXXX-XXXX-XXXX-XXXX" aria-describedby="setup-code-hint" value={setupCode} onChange={(e) => setSetupCode(e.target.value)} />
               <small id="setup-code-hint" className="muted">
-                Printed in your terminal when Boss Man installed.
+                Printed when Boss Man installed.
               </small>
               <details>
                 <summary>Can't find the code?</summary>
-                <p className="muted">Print it again, on the machine Boss Man runs on, in the folder you installed it in. The code stays the same.</p>
-                <p>If you installed from ready-made images:</p>
+                <p className="muted">You can see it again. The code stays the same.</p>
+                <p>If you installed from ready-made images with a command, run this in the folder you installed it in:</p>
                 <pre className="chapter-text">
                   <code>docker compose --env-file images.env -f docker-compose.images.yml run --rm setup</code>
                 </pre>
-                <p>If you built Boss Man from its code:</p>
+                <p>If you built Boss Man from its code, run this in its folder:</p>
                 <pre className="chapter-text">
                   <code>docker compose logs server | grep "One-time setup code"</code>
                 </pre>
+                <p>
+                  If you installed it as an app on TrueNAS, there is nothing to run: on the Apps screen, open <code>boss-man</code>. In <strong>Workloads</strong>, press <strong>View Logs</strong> on the <code>setup</code> row, then <strong>Connect</strong>.
+                </p>
               </details>
             </div>
           </>

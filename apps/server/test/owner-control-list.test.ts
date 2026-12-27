@@ -87,6 +87,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   // BOS-2669 ticket 3: the Edit shortcuts dialog, opened from the menu on any screen.
   "shortcuts-editor.tsx": "Any screen",
   "components/ImageAttach.tsx": "Any screen",
+  // BOS-4444: the choice of who gets a key, on the Secrets page's Add form and the Penpot form.
+  "components/AgentChoice.tsx": "Secrets",
   // The "Finish moving in" list an import leaves on the Dashboard: its per-step Skip and "Hide this list" (BOS-3269).
   "components/ImportChecklist.tsx": "Any screen",
   // The Dashboard's "Company paused" notice has a Resume button: the same "Resume" the stop-all banner lists.
@@ -149,6 +151,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/settings/Notifications.tsx": "Notifications",
   // The "Other places to send alerts" card on the Notifications page (BOS-2199).
   "components/AlertDestinations.tsx": "Notifications",
+  // Signing in with ChatGPT, on an OpenAI subscription's card (BOS-4885).
+  "components/ChatgptAccount.tsx": "Funding",
   "pages/Plan.tsx": "Plan",
   // The Search page (BOS-2378); its first field is the Open tickets only tick box (BOS-2477).
   "pages/Search.tsx": "Search",
@@ -250,6 +254,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>CeoApprovals": "Team and CEO",
   "pages/Settings.tsx>NudgeCap": "Team and CEO",
   "pages/Settings.tsx>RunTimeLimit": "Team and CEO",
+  "pages/Settings.tsx>WakeModels": "Team and CEO",
   "pages/Settings.tsx>WorkspaceDisk": "Server and runner",
   "pages/Settings.tsx>AdviceTimeout": "Team and CEO",
   "pages/Settings.tsx>StandingRules": "Team and CEO",
