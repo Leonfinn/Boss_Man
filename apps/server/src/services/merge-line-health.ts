@@ -319,11 +319,10 @@ export function slowText(s: SlowLine, clock: (iso: string) => string): string {
  */
 export function stuckWords(s: StuckLine): { title: string; body: string } {
   const end = (t: string) => (/[.!?]$/.test(t) ? t : `${t}.`);
-  return {
-    title: s.title,
-    // R43: the banner's own words for this figure (mergeQueue.behindIt).
-    body: `${end(s.reason)} Fix: ${end(s.fix)}${s.others > 0 ? ` ${figureText("mergeQueue.behindIt", s.others)}.` : ""}`,
-  };
+  // R43: the banner's own words for this figure (mergeQueue.behindIt). A fault whose words are only its headline has no
+  // body reason, so the body starts with the fix and never a stray full stop (BOS-4118).
+  const parts = [s.reason.trim() ? end(s.reason.trim()) : "", `Fix: ${end(s.fix.trim())}`, s.others > 0 ? `${figureText("mergeQueue.behindIt", s.others)}.` : ""];
+  return { title: s.title, body: parts.filter(Boolean).join(" ") };
 }
 
 /** The held line as one plain sentence; `clock` turns the start into HH:MM (the server uses UTC). Amber, never "stuck". */
