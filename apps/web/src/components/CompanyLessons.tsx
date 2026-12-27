@@ -86,7 +86,7 @@ export function CompanyLessons({ companyId }: { companyId: string }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    if (read.data) setLessons(read.data.lessons);
+    if (Array.isArray(read.data?.lessons)) setLessons(read.data.lessons);
   }, [read.data]);
   const remove = async (l: CompanyLesson) => {
     if (!window.confirm(`Remove this company-wide lesson?\n\n"${l.text}"\n\nAgents in all projects stop seeing it from their next run.`)) return;
@@ -94,7 +94,7 @@ export function CompanyLessons({ companyId }: { companyId: string }) {
     setError(null);
     try {
       const r = await api<{ lessons: CompanyLesson[] }>(`/api/companies/${companyId}/company-lessons`, { method: "DELETE", body: { text: l.text } });
-      setLessons(r.lessons);
+      if (Array.isArray(r.lessons)) setLessons(r.lessons);
       read.reload();
     } catch (err) {
       setError((err as Error).message);

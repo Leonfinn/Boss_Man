@@ -125,6 +125,7 @@ const SCREEN_BY_PATTERN: Record<string, string> = {
   "/api/companies/:id/agent-approvals": "Approvals",
   "/api/companies/:id/wiki-semantic": "Wiki search",
   "/api/companies/:id/wiki-link-health": "Wiki links",
+  "/api/companies/:id/company-lessons": "Company-wide lessons",
   "/api/companies/:id/feedback": "Feedback",
   "/api/companies/:id/feedback-settings": "Feedback settings",
   "/api/companies/:id/feedback-customers": "Feedback customers",
