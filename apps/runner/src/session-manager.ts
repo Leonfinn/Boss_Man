@@ -16,7 +16,7 @@ import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
-import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
+import { opencodeAddOnRefusal, prepareOpencodeInstructions, readCodexProjectNotes, skippedNotesNote, unloadedSettingsNote } from "./project-config.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
@@ -2087,17 +2087,38 @@ export class SessionManager {
     // BOS-4549: the folder with the run's own `bash`, which agy starts its commands with (agy-command-fence.ts).
     let agyCommands = "";
     let agyGrant: { readWrite: string[]; readOnly: string[] } | undefined;
+    // BOS-4716: OpenCode's runner-owned copy of verified project notes (removed when the run ends), and Codex's user-level notes text.
+    let notesDir: string | null = null;
+    let codexNotes: string | null = null;
     let launchArgs = adapterArgs(cmd.agentKind);
     const dropAgy = () => {
       for (const d of [agyDir, agyCommands]) if (d) rmSync(d, { recursive: true, force: true });
     };
+    const dropNotes = () => notesDir && rmSync(notesDir, { recursive: true, force: true });
     try {
       mkdirSync(cmd.cwd, { recursive: true });
-      // BOS-4629: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start.
+      // BOS-4629 & BOS-4716: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start;
+      // accepted project notes are copied once into a runner-owned read-only folder so links cannot be swapped after check.
       if (cmd.agentKind === "opencode") {
         const refusal = opencodeAddOnRefusal(cmd.cwd);
         if (refusal) throw new Error(refusal);
-        env.OPENCODE_CONFIG_CONTENT = withProjectInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
+        const prepared = prepareOpencodeInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
+        env.OPENCODE_CONFIG_CONTENT = prepared.settings;
+        notesDir = prepared.notesDir;
+        const skipped = skippedNotesNote(prepared.skipped);
+        if (skipped) {
+          emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_notes", text: skipped } });
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${skipped}` });
+        }
+      }
+      if (cmd.agentKind === "codex") {
+        const loaded = readCodexProjectNotes(cmd.cwd);
+        codexNotes = loaded.text;
+        const skipped = skippedNotesNote(loaded.skipped);
+        if (skipped) {
+          emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_notes", text: skipped } });
+          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${skipped}` });
+        }
       }
       if (cmd.agentKind === "codex" || cmd.agentKind === "opencode") {
         const note = unloadedSettingsNote(cmd.agentKind, cmd.cwd);
@@ -2111,6 +2132,7 @@ export class SessionManager {
         const blocked = await agy.blocked(AGY_RUN_STOPPED);
         if (this.cancelledEarly.delete(cmd.runId)) {
           dropSkills();
+          dropNotes();
           emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
           return;
         }
@@ -2137,6 +2159,7 @@ export class SessionManager {
     } catch (err) {
       dropSkills();
       dropAgy();
+      dropNotes();
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: String((err as Error)?.message ?? err) });
       return;
     }
@@ -2147,6 +2170,7 @@ export class SessionManager {
     let runTmp: string | null = null;
     const dropTmp = () => {
       dropAgy();
+      dropNotes();
       if (!runTmp) return;
       rmSync(runTmp, { recursive: true, force: true });
       this.liveTmpNames.delete(path.basename(runTmp));
@@ -2158,7 +2182,8 @@ export class SessionManager {
         if (!this.willFence(cmd)) {
           emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId} was asked to run fenced, but this runner can't fence agents, so it runs unfenced.` });
         } else {
-          const set = this.fenceRun(cmd, env, bin, launch.args, skillsDir, agyGrant);
+          const extraGrant = agyGrant || notesDir ? { readWrite: agyGrant?.readWrite ?? [], readOnly: [...(agyGrant?.readOnly ?? []), ...(notesDir ? [notesDir] : [])] } : undefined;
+          const set = this.fenceRun(cmd, env, bin, launch.args, skillsDir, extraGrant);
           launch = set.command;
           runTmp = set.tmp;
           outer = set.rules;
@@ -2198,7 +2223,7 @@ export class SessionManager {
           this.closeOpencodeConfigHome(xdg);
         } catch (err) {
           dropSkills();
-          dropAgy();
+          dropTmp();
           emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: String((err as Error)?.message ?? err).slice(0, 500) });
           return;
         }
@@ -2852,7 +2877,9 @@ export class SessionManager {
       };
       promptSent = true;
       turnOpen = true;
-      let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: first }] });
+      // BOS-4716: Codex gets verified project notes at user level ahead of Boss Man's prompt, never as developer instructions.
+      const firstPrompt = !session.resumed && cmd.agentKind === "codex" && codexNotes ? `${codexNotes}\n\n${first}` : first;
+      let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: firstPrompt }] });
       turnEnded();
       await countTokens(result);
       await checkpoint("after a turn");

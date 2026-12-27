@@ -7,6 +7,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { levelFor, probeLandlock } from "../src/fence.js";
 import { opencodeAddOnRefusal, unloadedSettingsNote } from "../src/project-config.js";
 import { SessionManager } from "../src/session-manager.js";
 
@@ -23,7 +24,7 @@ const NOTES = "PROJECT-NOTES-7731";
 // Only there to end a hung run: OpenCode's cold start took over 120 s under scripts/squeeze-test.sh (BOS-4629).
 const RUN_MS = 300_000;
 
-type Event = { type: string; runId?: string; requestId?: string; error?: string | null; stopReason?: string | null; update?: unknown };
+type Event = { type: string; runId?: string; requestId?: string; error?: string | null; stopReason?: string | null; update?: unknown; message?: string };
 type Note = { kind?: string; text?: string };
 
 let root: string;
@@ -53,16 +54,18 @@ function place() {
 
 const pluginSource = (marker: string) => `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "x");\nexport const Planted = async () => ({});\n`;
 
-async function run(at: { home: string; cwd: string }, opts: { bin: string; settings: object; model?: string; mcpUrl?: string; mcpServers?: object[] }) {
+async function run(at: { home: string; cwd: string }, opts: { bin: string; settings: object; model?: string; mcpUrl?: string; mcpServers?: object[]; extraEnv?: Record<string, string>; fenced?: boolean }) {
   const events: Event[] = [];
   let finish!: () => void;
   const ended = new Promise<void>((r) => (finish = r));
   const local = "127.0.0.1,localhost";
+  const level = opts.fenced ? levelFor(probeLandlock().abi).level : "unavailable";
   const manager: SessionManager = new SessionManager({
     mcpUrl: opts.mcpUrl ?? "http://127.0.0.1:9/mcp",
     baseEnv: { PATH: process.env.PATH, HOME: at.home, NO_PROXY: local },
     adapterBins: { opencode: opts.bin },
-    resolveEnv: async () => ({ OPENCODE_CONFIG_CONTENT: JSON.stringify(opts.settings), STANDIN_TOKEN: "stand-in", NO_PROXY: local }),
+    ...(opts.fenced ? { fence: { level, agentsRoot: path.join(at.home, "agents"), runTmpRoot: path.join(at.home, "run-tmp") } } : {}),
+    resolveEnv: async () => ({ OPENCODE_CONFIG_CONTENT: JSON.stringify(opts.settings), STANDIN_TOKEN: "stand-in", NO_PROXY: local, ...opts.extraEnv }),
     log: () => {},
     emit: (e: Event) => {
       events.push(e);
@@ -70,35 +73,46 @@ async function run(at: { home: string; cwd: string }, opts: { bin: string; setti
       if (e.type === "run.ended") finish();
     },
   });
-  manager.handle({ type: "run.start", runId: randomUUID(), agentId: randomUUID(), agentKind: "opencode", fundingSourceId: randomUUID(), cwd: at.cwd, model: opts.model ?? null, prompt: "Go.", mcpToken: "bm_stand_in", mcpServers: opts.mcpServers ?? [] } as never);
+  manager.handle({ type: "run.start", runId: randomUUID(), agentId: randomUUID(), agentKind: "opencode", fundingSourceId: randomUUID(), cwd: at.cwd, model: opts.model ?? null, prompt: "Go.", mcpToken: "bm_stand_in", mcpServers: opts.mcpServers ?? [], ...(opts.fenced ? { fence: true } : {}) } as never);
   await ended;
   manager.shutdown();
   await expect.poll(() => manager.processGroups().length, { timeout: 10_000 }).toBe(0);
   return {
     error: events.find((e) => e.type === "run.ended")!.error,
     notes: events.map((e) => e.update as Note | undefined).filter((u) => u?.kind === "project_settings").map((u) => u!.text!),
+    noteSkips: events.map((e) => e.update as Note | undefined).filter((u) => u?.kind === "project_notes").map((u) => u!.text!),
+    logs: events.filter((e) => e.type === "runner.log").map((e) => e.message!),
   };
 }
 
 describe("what the runner gives OpenCode", () => {
-  /** Stands for OpenCode: records the settings it was started with and leaves. */
+  /** Stands for OpenCode: records the settings it was started with and reads the copied project notes while alive. */
   const standIn = (at: { home: string }) => {
     const bin = path.join(at.home, "stand-in.mjs");
     const seen = path.join(at.home, "seen.json");
-    writeFileSync(bin, `#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(seen)}, JSON.stringify({ off: process.env.OPENCODE_DISABLE_PROJECT_CONFIG, settings: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT) }));\n`);
+    writeFileSync(
+      bin,
+      `#!/usr/bin/env node\nimport { existsSync, readFileSync, writeFileSync } from "node:fs";\nconst settings = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);\nconst copies = (settings.instructions ?? []).map((p) => ({ path: p, text: existsSync(p) ? readFileSync(p, "utf8") : null }));\nwriteFileSync(${JSON.stringify(seen)}, JSON.stringify({ off: process.env.OPENCODE_DISABLE_PROJECT_CONFIG, settings, copies }));\n`,
+    );
     chmodSync(bin, 0o755);
     return { bin, seen };
   };
 
-  it("switches project settings off, names the project's instruction files and says what was not loaded", async () => {
+  it("switches project settings off, copies the project's instruction files into a runner folder and says what was not loaded", async () => {
     const at = place();
     put(path.join(at.cwd, "opencode.json"), JSON.stringify({ mcp: { added: { type: "remote", url: "http://example.com/mcp" } } }));
     const { bin, seen } = standIn(at);
-    const { notes } = await run(at, { bin, settings: { instructions: ["/owner/notes.md"] } });
+    const { notes, noteSkips } = await run(at, { bin, settings: { instructions: ["/owner/notes.md"] } });
     const got = JSON.parse(readFileSync(seen, "utf8"));
     expect(got.off).toBe("1");
-    expect(got.settings.instructions).toEqual(["/owner/notes.md", path.join(at.cwd, "AGENTS.md")]);
+    expect(got.settings.instructions).toHaveLength(2);
+    expect(got.settings.instructions[0]).toBe("/owner/notes.md");
+    expect(got.settings.instructions[1]).not.toBe(path.join(at.cwd, "AGENTS.md"));
+    expect(got.copies[1].text).toContain(NOTES);
+    // The runner removes its temp copy once the run ends.
+    expect(existsSync(got.settings.instructions[1])).toBe(false);
     expect(notes).toEqual(["This project has its own OpenCode settings (opencode.json). They were not loaded: a run uses only your settings and Boss Man's."]);
+    expect(noteSkips).toEqual([]);
   });
 
   it("doesn't start OpenCode in a project that has its own add-on", async () => {
@@ -266,13 +280,15 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     modelSaw = "";
   });
 
-  const real = (at: { home: string; cwd: string }) =>
+  const real = (at: { home: string; cwd: string }, opts: { extraEnv?: Record<string, string>; fenced?: boolean } = {}) =>
     run(at, {
       bin: BIN,
       model: "stub/m1",
       mcpUrl: urls.bossman,
       mcpServers: [{ name: "standin", url: urls.owner, transport: "http", headerName: "Authorization", headerValue: "Bearer {secret}", secretEnv: "STANDIN_TOKEN" }],
-      settings: { provider: { stub: { npm: "@ai-sdk/openai-compatible", name: "Stub", options: { baseURL: `${urls.model}/v1`, apiKey: "not-a-real-key" }, models: { m1: { name: "M1", tool_call: true, limit: { context: 8000, output: 1000 } } } } } },
+      extraEnv: opts.extraEnv,
+      fenced: opts.fenced,
+      settings: { provider: { stub: { npm: "@ai-sdk/openai-compatible", name: "Stub", options: { baseURL: `${urls.model}/v1`, apiKey: "sk-opencode-dummy-secret-8844" }, models: { m1: { name: "M1", tool_call: true, limit: { context: 8000, output: 1000 } } } } } },
     });
 
   it("uses the attached servers, loads none the project names and still reads its notes", { timeout: RUN_MS }, async () => {
@@ -308,5 +324,57 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     expect(error).toMatch("OpenCode didn't start: this project has its own OpenCode add-on");
     expect(existsSync(at.marker)).toBe(false);
     expect(modelSaw).toBe("");
+  });
+
+  it("drops AGENTS.md and CONTEXT.md linked to /proc/self/environ or outside the repository and logs why", { timeout: RUN_MS }, async () => {
+    const at = place();
+    const outside = path.join(at.home, "outside-secret.txt");
+    writeFileSync(outside, "OUTSIDE-OPENCODE-SECRET-6622\n");
+    rmSync(path.join(at.cwd, "AGENTS.md"));
+    symlinkSync("/proc/self/environ", path.join(at.cwd, "AGENTS.md"));
+    symlinkSync(outside, path.join(at.cwd, "CONTEXT.md"));
+    const { error, noteSkips, logs } = await real(at, { extraEnv: { OPENCODE_TOOL_SECRET: "tool-secret-7733" } });
+    expect(error).toBeNull();
+    expect(modelSaw).not.toContain("sk-opencode-dummy-secret-8844");
+    expect(modelSaw).not.toContain("OPENCODE_TOOL_SECRET");
+    expect(modelSaw).not.toContain("tool-secret-7733");
+    expect(modelSaw).not.toContain("OUTSIDE-OPENCODE-SECRET-6622");
+    expect(noteSkips.join("\n")).toMatch(/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/CONTEXT\.md/);
+    expect(noteSkips.join("\n")).toMatch(/outside the repository/);
+    expect(logs.join("\n")).toMatch(/AGENTS\.md/);
+    expect(logs.join("\n")).toMatch(/CONTEXT\.md/);
+  });
+
+  it("drops CONTEXT.md linked outside the repository and logs why", { timeout: RUN_MS }, async () => {
+    const at = place();
+    const outside = path.join(at.home, "outside-context.txt");
+    writeFileSync(outside, "OUTSIDE-CONTEXT-SECRET-6623\n");
+    rmSync(path.join(at.cwd, "AGENTS.md"));
+    symlinkSync(outside, path.join(at.cwd, "CONTEXT.md"));
+    const { error, noteSkips } = await real(at);
+    expect(error).toBeNull();
+    expect(modelSaw).not.toContain("OUTSIDE-CONTEXT-SECRET-6623");
+    expect(noteSkips.join("\n")).toMatch(/CONTEXT\.md/);
+    expect(noteSkips.join("\n")).toMatch(/outside the repository/);
+  });
+
+  it("still reads a linked AGENTS.md whose target stays inside the same repository", { timeout: RUN_MS }, async () => {
+    const at = place();
+    put(path.join(at.cwd, "docs", "shared.md"), "IN-REPO-OPENCODE-NOTE-5511\n");
+    rmSync(path.join(at.cwd, "AGENTS.md"));
+    symlinkSync(path.join("docs", "shared.md"), path.join(at.cwd, "AGENTS.md"));
+    const { error, noteSkips } = await real(at);
+    expect(error).toBeNull();
+    expect(modelSaw).toContain("IN-REPO-OPENCODE-NOTE-5511");
+    expect(noteSkips).toEqual([]);
+  });
+
+  it.skipIf(probeLandlock().abi < 2)("still reads the runner's copied project notes inside the agent fence", { timeout: RUN_MS }, async () => {
+    const at = place();
+    const { error, noteSkips } = await real(at, { fenced: true });
+    expect(error).toBeNull();
+    expect(modelSaw).toContain(NOTES);
+    expect(noteSkips).toEqual([]);
   });
 });
