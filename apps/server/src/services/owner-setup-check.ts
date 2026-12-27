@@ -9,7 +9,7 @@ import { READBACK_MARKER } from "@boss-man/shared";
 import { type CompanyFacts, fillCompanyFacts } from "./company-facts.js";
 import { composeFactsFrom } from "./compose-steps.js";
 import { type WhenFacts, WHEN_MARKER, branchingFindings, settleWhen } from "./owner-setup-when.js";
-import { isRunnerOnlyStep } from "./runner-image.js";
+import { isRunnerOnlyStep, namesRunnerUpdate, RUNNER_UPDATE_STEP } from "./runner-image.js";
 import { type Readback, takeReadbacks } from "./setup-readback-facts.js";
 import { type LintOverrideInput, type OverrideEntry, cleanOverride, overrideTooShort, resolveOverride, serializeOverride } from "./lint-override.js";
 import { type HostFacts, type LintFinding, NOT_OVERRIDABLE, THIS_HOST_POINTER, fillServerHost, lintLines, lintOwnerSteps, placeFindings } from "./steps.js";
@@ -163,7 +163,12 @@ export function checkOwnerSetup(steps: readonly string[], facts: OwnerSetupFacts
   // BOS-1880: the same place check a card gets (BOS-1660), on the steps as the owner reads them, so a go-live card
   // can't send the owner to "the card" for a place. Its Where lines go on the card.
   const place = placeFindings(shown, facts.serverHost);
-  const refuse = [...settled.findings, ...reread.findings, ...company.findings, ...lint.refuse, ...branchingFindings(shown), ...place.findings];
+  // BOS-4666: when written, a step naming the runner update in any other wording is refused, so the owner never gets a
+  // card for a runner-update step that Boss Man's own runner card already covers. Anything else goes on its own line.
+  const runnerWording = mode === "write"
+    ? shown.flatMap((step, i) => (namesRunnerUpdate(step) && !isRunnerOnlyStep(step) ? [{ step: i + 1, rule: "R34" as const, problem: `names "Build and update runners" in wording Boss Man doesn't recognise. Write this exact line on its own: "${RUNNER_UPDATE_STEP}". If the step asks for anything else too, put that on its own line` }] : []))
+    : [];
+  const refuse = [...settled.findings, ...reread.findings, ...company.findings, ...runnerWording, ...lint.refuse, ...branchingFindings(shown), ...place.findings];
   const warn = lint.warn;
   // When written, a company token may have no record yet (the other company adds its target before go-live); a
   // known host fact may be unreported. At go-live both stay, and the steps go to the CEO.

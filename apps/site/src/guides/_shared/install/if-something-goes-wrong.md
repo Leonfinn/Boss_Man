@@ -1,5 +1,5 @@
 - **`permission denied` on `docker.sock` (Docker's connection file).** Your login does not have Docker rights yet. Type `exit`, open the terminal again, and run the command again.
-- **`curl: (22)` while getting the files, or the first line of "Get the files" prints no version.** GitHub did not answer the version question, often because it limits how often one address can ask. Wait a few minutes and run the three lines again, in the `boss-man` folder.
+- **A `curl:` error while getting the files, or "the newest Boss Man release could not be found".** Your machine could not reach GitHub, or GitHub did not answer or is turning away too many requests from your address. Wait a few minutes and paste the whole block in "Get the files" again, in the `boss-man` folder.
 - **`no configuration file provided` or `required variable BOSSMAN_REGISTRY is missing`.** You are not in the `boss-man` folder, or part of the command is missing. Go back into the folder, then copy the whole command again.
 - **The server cannot read `master.key`, or the database says its password file is missing.** Run "Make the keys" first.
 - **A download is refused or "denied".** You may have hit Docker Hub's limit (see "Pick a registry"). Run `docker login` for that registry (the site the download comes from).

@@ -212,6 +212,8 @@ const PUSHING_RE = new RegExp(PUSHING, "i");
  * redirect into a file keeps the text too (`echo 'rm -rf x' >> ~/.bashrc`).
  */
 function dataText(cmd: string): string {
+  // Only a lone DATA_ONLY command can have its quoted text blanked; bail out before scanning long commands (BOS-4995).
+  if (!DATA_ONLY.test(cmd.trimStart())) return cmd;
   if (/<<|[<>]\(|`|\$\(|\$['"]|\(\s*\)|\bfunction\s|\balias\b|\bPATH=|\bhash\s/.test(cmd)) return cmd;
   const segs: Array<{ start: number; quotes: Array<[number, number]>; writes?: boolean }> = [{ start: 0, quotes: [] }];
   for (let i = 0; i < cmd.length; i++) {
@@ -606,10 +608,10 @@ export function recommendedVerdict(info: PermissionInfo): "allow" | "deny" {
   const hasDestructiveHit = hasNonDeleteHit || matchesDestructive(run);
   // Destructive commands that aren't file deletes are Deny even in /tmp (shred /tmp/a); find -delete counts as a delete.
   if (hasNonDeleteHit || found.some((r) => !/^(rm|find)\b/i.test(r.text))) return "deny";
+  if (!hasDestructiveHit && !found.length) return "allow";
   // A command that only works in /tmp, with nothing in it Boss Man can't check, is safe too.
   const scratch = explainCommand(cmd).scratch;
   if (scratch && !scratch.unchecked.length) return "allow";
-  if (!hasDestructiveHit && !found.length) return "allow";
   // A shell still runs $( ), backticks and <( ) inside double quotes, which `run` blanked out, so the pieces below can't be judged without seeing them (security round 2).
   if (/\$\(|`|[<>]\(/.test(cmd)) return "deny";
   const pieces = run.split(/&&|\|\||[;|\n]|(?<!>)&(?!>)/).map((s) => s.trim());
