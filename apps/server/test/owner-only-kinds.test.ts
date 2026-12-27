@@ -157,14 +157,18 @@ const OWNER_ROUTES: Array<[site: string, reason: Reason | null | "passes on" | "
   // A fault becomes the owner's kind, or keeps to the fixer.
   ["services/stuck-ledger.ts raiseFault kind fault_owner", "passes on"],
   ["services/idle-slots-alert.ts raise toOwner", null], // BOS-4872 takes this one out
+  // BOS-4262: git-host push refusals (expired/revoked token, billing, permissions) start directly with the owner.
+  ["services/review-ctx.ts ref toOwner", "secret"],
   ["services/review-holds.ts chaseReadyHolds toOwner", null],
   ["services/stuck-ledger-handover.ts signed-off-not-in-review blocksOwner", null],
   ["services/stuck-ledger-runs.ts plan-approved-no-run blocksOwner", null],
   ["services/stuck-ledger-runs.ts owner-answer-no-result blocksOwner", null],
   ["services/stuck-ledger.ts blocker-done-not-moved blocksOwner", null],
+  ["services/stuck-ledger.ts found toOwner", "passes on"],
   ["services/stuck-ledger.ts regular-job-not-started blocksOwner", null],
   ["services/stuck-line-rules.ts eventRule blocksOwner", "passes on"],
   ["services/stuck-line-rules.ts shared-check-failure owner", null],
+  ["services/stuck-line-rules.ts shared-gate-fault owner", "host step"],
   ["services/stuck-line-rules.ts no-landing blocksOwner", null],
   ["services/stuck-line-rules.ts queue-growing blocksOwner", null],
   // The ledger's own cards about itself.

@@ -423,6 +423,15 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
       expect(await ctx.approve(b)).toMatchObject({ outcome: "held" });
       expect(ctx.host.pushAttempts).toEqual([a]);
 
+      // Even if another ticket waits on a held blocker for more than 24 h while the answered card stands,
+      // staleBlockers treats it as gate-held and raises no false stale_blocker alert (BOS-4286 / BOS-4262).
+      const waitingOnA = await ctx.ticket("Blocked on A");
+      await ctx.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, waitingOnA));
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: waitingOnA, blockerTicketId: a });
+      ctx.advance(25 * 60 * MIN);
+      expect((await ctx.built.sweeps.run()).staleBlockers).toEqual({ open: 0, raised: 0 });
+      await ctx.db.delete(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, waitingOnA));
+
       await ctx.probe();
       await ctx.landed(a);
       expect(ctx.host.pushAttempts).toEqual([a, a]);
@@ -664,5 +673,10 @@ describe("shared gate-fault hold and self-resuming merge queue (BOS-4262)", () =
       sql`SELECT id FROM decisions WHERE company_id = ${company.id} AND (status = 'open' OR (${STANDING_GATE_FAULT} AND EXISTS (SELECT 1 FROM review_hold_waits w INNER JOIN review_holds h ON h.id = w.hold_id WHERE w.blocker_decision_id = decisions.id AND h.status = 'open')))`,
     );
     expect(openLinePlan).toContain("decisions_shared_gate_fault");
+
+    const sweepsFaultPlan = await planText(
+      sql`SELECT company_id FROM decisions WHERE company_id IN (${company.id}) AND ((status = 'open' AND (dedupe_key LIKE 'merge-pause:%' OR context->>'type' = 'merge_pause')) OR ${STANDING_GATE_FAULT})`,
+    );
+    expect(sweepsFaultPlan).toContain("decisions_shared_gate_fault");
   }, TEST_TIMEOUT);
 });

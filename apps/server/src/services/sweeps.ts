@@ -59,6 +59,7 @@ import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
 import { checkPassedSince, lastAttemptCancelled, lineEvent } from "./merge-line.js";
 import { STALE_BLOCKER_CLEANUP_NOTE } from "./queue-cleanup.js";
 import { BANNER_FAULT_KINDS } from "./line-faults.js";
+import { STANDING_GATE_FAULT } from "./gate-fault-hold.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { startForRegularJobs } from "./stuck-ledger.js";
@@ -314,9 +315,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
   const SHARED_GATE_FAULT_KINDS = [...BANNER_FAULT_KINDS, "merge-failures"] as const;
 
   /**
-   * BOS-4286: approved blockers in review that are held only by an active merge pause, a shared gate fault,
-   * or an open merge card (a refused push raises one). Only what is open now counts: a past failed attempt with
-   * nothing open is a stall. Batched into O(1) queries so the sweep stays constant-query per live dependency count (BOS-409).
+   * BOS-4286: approved blockers in review that are held only by an active merge pause, a shared gate fault (including an
+   * answered "Got it" standing gate-fault card, BOS-4262), or an open merge card (a refused push raises one). Only what is
+   * live now counts: a past failed attempt with nothing open or standing is a stall. Batched into O(1) queries so the sweep
+   * stays constant-query per live dependency count (BOS-409).
    */
   async function approvedHeldByGateOrPause(reviewBlockers: Array<{ id: string; companyId: string }>, t: Date): Promise<Set<string>> {
     if (!reviewBlockers.length) return new Set();
@@ -358,7 +360,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             .select({ holdId: reviewHoldWaits.holdId })
             .from(reviewHoldWaits)
             .innerJoin(decisions, eq(decisions.id, reviewHoldWaits.blockerDecisionId))
-            .where(and(inArray(reviewHoldWaits.holdId, systemHolds.map((h) => h.id)), eq(decisions.status, "open"))))
+            .where(and(inArray(reviewHoldWaits.holdId, systemHolds.map((h) => h.id)), or(eq(decisions.status, "open"), STANDING_GATE_FAULT))))
             .flatMap((r) => {
               const tid = holdTicketById.get(r.holdId);
               return tid ? [tid] : [];
@@ -378,15 +380,20 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         .where(
           and(
             inArray(decisions.companyId, candidateCompanies),
-            eq(decisions.status, "open"),
             or(
               and(
-                sql`(${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner')`,
-                sql`${decisions.context}->'fault'->>'kind' in (${sql.join(SHARED_GATE_FAULT_KINDS.map((k) => sql`${k}`), sql`, `)})`,
+                eq(decisions.status, "open"),
+                or(
+                  and(
+                    sql`(${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner')`,
+                    sql`${decisions.context}->'fault'->>'kind' in (${sql.join(SHARED_GATE_FAULT_KINDS.map((k) => sql`${k}`), sql`, `)})`,
+                  ),
+                  like(decisions.dedupeKey, "owner-todo:ci-token-paused:%"),
+                  like(decisions.dedupeKey, "merge-pause:%"),
+                  sql`${decisions.context}->>'type' = 'merge_pause'`,
+                ),
               ),
-              like(decisions.dedupeKey, "owner-todo:ci-token-paused:%"),
-              like(decisions.dedupeKey, "merge-pause:%"),
-              sql`${decisions.context}->>'type' = 'merge_pause'`,
+              STANDING_GATE_FAULT,
             ),
           ),
         ))
