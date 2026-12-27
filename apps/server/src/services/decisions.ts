@@ -775,7 +775,7 @@ export async function raiseOwnerTodo(
       question: t.question,
       options,
       recommendedOption: t.quietFirst ? QUIET_FIRST : NO_RECOMMENDATION,
-      ...(t.quietFirst ? { recommendedWhy: "the machine may be busy; Boss Man waits for the reading that shows it is quiet enough before you run the update" } : {}),
+      ...(t.quietFirst ? { recommendedWhy: "Boss Man checks free memory, running checks and runs, and tells you when the machine is quiet enough to apply it" } : {}),
       tier: "owner",
       raisedByAgentId: t.raisedByAgentId ?? null,
       dedupeKey: t.key,
@@ -2547,6 +2547,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             question: `Policy ${outcome === "allow" ? "allowed" : "denied"}: ${typeof (event.rawInput as { command?: unknown } | null)?.command === "string" ? (event.rawInput as { command: string }).command : (event.title ?? "a tool")}`,
             options: [ALLOW, DENY],
             recommendedOption: outcome === "allow" ? ALLOW : DENY,
+            recommendedWhy: `${outcome === "allow" ? "Boss Man's rule allowed it" : "Boss Man's rule denied it"}; the runner was offline, so this record goes out when it reconnects`,
             status: "answered",
             answer: outcome === "allow" ? ALLOW : DENY,
             answeredAt: now(),
@@ -2779,6 +2780,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // one after another and the first one stored reads as the repeat.
       let raced = false;
       if (input.agentId) raced = await lockWaiterExists(db, input.agentId).catch(() => false);
+      const [raiserRow] = input.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, input.agentId)).limit(1) : [];
+      const whyView = input.agentId && !input.plan && raiserRow?.name ? raiserRow.name : undefined;
       const raised = await db.transaction(async (tx) => {
         if (!input.plan && input.agentId) {
           await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`decision-raise:${input.agentId}`}))`);
@@ -2804,7 +2807,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             recommendedWhy: cleanRecommendedWhy(input.why),
             raisedByAgentId: input.agentId,
             ...(route.tier === "ceo" ? { tier: "ceo" as const } : {}),
-            context: { type: "question", ...(input.ownerOnly ? { ownerOnly: input.ownerOnly, ...(input.ownerOnlyWhy?.trim() ? { ownerOnlyWhy: input.ownerOnlyWhy.trim().slice(0, 200) } : {}) } : {}), ...(route.tier === "ceo" ? { ladder: { rung: "ceo", since: now().toISOString(), minutes: CEO_QUESTION_HANDOVER_MINUTES, ticketId: input.blocksTicketId ?? null, about: input.agentId ? [input.agentId] : [], hops: [{ to: "ceo", at: now().toISOString(), why: route.why }] } } : {}), ...(input.blocksTicketId ? { ticketId: input.blocksTicketId } : {}), ...(input.blocksTicketId && input.holdsMerge ? { holdsMerge: true as const } : {}), ...(input.criterionIndexes?.length ? { criterionIndexes: input.criterionIndexes } : {}), ...(input.criterionIndexes?.length && input.optionVerdicts ? { optionVerdicts: input.optionVerdicts } : {}), ...(input.triedFirst ? { triedFirst: input.triedFirst } : {}), ...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}) } : {}), ...(input.stillNeeded ? { stillNeeded: input.stillNeeded } : {}), ...(input.opening ? { opening: input.opening } : {}), ...(input.ownerMustDo ? { ownerMustDo: true as const } : {}), ...(input.approveSummary ? { approveSummary: input.approveSummary } : {}), ...(input.lint ? { lint: input.lint } : {}), ...(input.plan ? { plan: true, planText: input.plan, ...(input.ownerSummary ? { ownerSummary: input.ownerSummary } : {}), ...(input.outcomeLine ? { outcomeLine: input.outcomeLine } : {}), ...(input.outcomeWarning ? { outcomeWarning: input.outcomeWarning } : {}) } : {}), ...(input.goLive ? { goLive: true as const, ...(input.releasesCommit ? { releasesCommit: input.releasesCommit } : {}) } : {}), ...(input.attachOptions?.some((o) => input.options.includes(o)) ? { attachOptions: input.attachOptions.filter((o) => input.options.includes(o)) } : {}), ...(input.noteOptions?.some((o) => input.options.includes(o)) ? { noteOptions: input.noteOptions.filter((o) => input.options.includes(o)) } : {}),
+            context: { type: "question", ...(whyView ? { whyView } : {}), ...(input.ownerOnly ? { ownerOnly: input.ownerOnly, ...(input.ownerOnlyWhy?.trim() ? { ownerOnlyWhy: input.ownerOnlyWhy.trim().slice(0, 200) } : {}) } : {}), ...(route.tier === "ceo" ? { ladder: { rung: "ceo", since: now().toISOString(), minutes: CEO_QUESTION_HANDOVER_MINUTES, ticketId: input.blocksTicketId ?? null, about: input.agentId ? [input.agentId] : [], hops: [{ to: "ceo", at: now().toISOString(), why: route.why }] } } : {}), ...(input.blocksTicketId ? { ticketId: input.blocksTicketId } : {}), ...(input.blocksTicketId && input.holdsMerge ? { holdsMerge: true as const } : {}), ...(input.criterionIndexes?.length ? { criterionIndexes: input.criterionIndexes } : {}), ...(input.criterionIndexes?.length && input.optionVerdicts ? { optionVerdicts: input.optionVerdicts } : {}), ...(input.triedFirst ? { triedFirst: input.triedFirst } : {}), ...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}) } : {}), ...(input.stillNeeded ? { stillNeeded: input.stillNeeded } : {}), ...(input.opening ? { opening: input.opening } : {}), ...(input.ownerMustDo ? { ownerMustDo: true as const } : {}), ...(input.approveSummary ? { approveSummary: input.approveSummary } : {}), ...(input.lint ? { lint: input.lint } : {}), ...(input.plan ? { plan: true, planText: input.plan, ...(input.ownerSummary ? { ownerSummary: input.ownerSummary } : {}), ...(input.outcomeLine ? { outcomeLine: input.outcomeLine } : {}), ...(input.outcomeWarning ? { outcomeWarning: input.outcomeWarning } : {}) } : {}), ...(input.goLive ? { goLive: true as const, ...(input.releasesCommit ? { releasesCommit: input.releasesCommit } : {}) } : {}), ...(input.attachOptions?.some((o) => input.options.includes(o)) ? { attachOptions: input.attachOptions.filter((o) => input.options.includes(o)) } : {}), ...(input.noteOptions?.some((o) => input.options.includes(o)) ? { noteOptions: input.noteOptions.filter((o) => input.options.includes(o)) } : {}),
               // BOS-3513: the other tickets one answer released with blocksTicketId (BOS-1591). Kept so a take-back can
               // refuse a card whose answer freed several tickets (the dependency rows are gone once it is answered).
               ...(input.alsoBlocksTicketIds?.length ? { alsoBlockedTicketIds: input.alsoBlocksTicketIds } : {}),
@@ -3046,6 +3049,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             question: input.question,
             options,
             recommendedOption: APPROVE_MILESTONE_DATE,
+            recommendedWhy: cleanRecommendedWhy(`the milestone date was proposed for a reason: ${input.reason}`),
             raisedByAgentId: input.agentId,
             dedupeKey,
             context: { type: "milestone_date", milestoneId: input.milestoneId, milestoneTitle: input.milestoneTitle, oldTargetDate: input.oldTargetDate, targetDate: input.targetDate, reason: input.reason } satisfies Extract<DecisionContext, { type: "milestone_date" }>,
@@ -3842,7 +3846,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
      * blocked onto it and closes the original without an answer; "handled" settles it (never an owner-only kind).
      * Returns null when the owner answered first.
      */
-    async advise(input: { id: string; companyId: string; agentId: string | null; outcome: "reissue"; runId?: string; question: string; options: string[]; recommended: string; triedFirst: string; steps?: string[]; stepSources?: Array<StepSource | null>; /** BOS-1660: the opening of a card with steps. */ opening?: CardOpening; lint?: CardLint; /** What each new option means for the criteria the card settles (BOS-1155); needed when the card is linked to criteria. */ optionVerdicts?: Record<string, string>; /** The owner must act now (BOS-1110): stored as the card's urgent mark, so it also reaches their phone. */ urgentWhy?: string; /** DR-078 (BOS-2798): new options that need an attachment or a note; each must be one of the options. */ attachOptions?: string[]; noteOptions?: string[] } | { id: string; companyId: string; agentId: string | null; outcome: "handled"; runId?: string; summary: string; answer?: string } | { id: string; companyId: string; agentId: string | null; outcome: "advice"; runId?: string; what?: string; needed?: string; recommendation?: "allow" | "deny"; why: string }) {
+    async advise(input: { id: string; companyId: string; agentId: string | null; outcome: "reissue"; runId?: string; question: string; options: string[]; recommended: string; triedFirst: string; recommendedWhy?: string; steps?: string[]; stepSources?: Array<StepSource | null>; /** BOS-1660: the opening of a card with steps. */ opening?: CardOpening; lint?: CardLint; /** What each new option means for the criteria the card settles (BOS-1155); needed when the card is linked to criteria. */ optionVerdicts?: Record<string, string>; /** The owner must act now (BOS-1110): stored as the card's urgent mark, so it also reaches their phone. */ urgentWhy?: string; /** DR-078 (BOS-2798): new options that need an attachment or a note; each must be one of the options. */ attachOptions?: string[]; noteOptions?: string[] } | { id: string; companyId: string; agentId: string | null; outcome: "handled"; runId?: string; summary: string; answer?: string } | { id: string; companyId: string; agentId: string | null; outcome: "advice"; runId?: string; what?: string; needed?: string; recommendation?: "allow" | "deny"; why: string }) {
       const via = input.runId ? ` (CEO run ${input.runId})` : "";
       const [d] = await db.select().from(decisions).where(and(eq(decisions.id, input.id), eq(decisions.companyId, input.companyId)));
       if (!d) throw new AnswerError("No decision with that id.");
@@ -3937,6 +3941,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             .returning({ id: decisions.id });
           if (!claimed) return false;
           await revokeApproveTokens(tx as unknown as Db, d.id, now());
+          const oldWhy = (d.context as { whyView?: string } | null)?.whyView;
+          const reissuedWhy = input.recommendedWhy !== undefined ? cleanRecommendedWhy(input.recommendedWhy) : input.recommended === d.recommendedOption ? d.recommendedWhy : null;
           await tx.insert(decisions).values({
             id: newId,
             companyId: d.companyId,
@@ -3944,10 +3950,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             question: input.question,
             options: input.options,
             recommendedOption: input.recommended,
+            recommendedWhy: reissuedWhy,
             raisedByAgentId: d.raisedByAgentId,
             // The card says the CEO wrote it and points back at the original (advice.replaces).
             // A card that held its ticket's merge still does once reworded (BOS-1078): the hold moves with the link below.
-            context: { type: "question", ...(linked?.length ? { criterionIndexes: linked, optionVerdicts: input.optionVerdicts as OptionVerdicts } : {}), triedFirst: input.triedFirst.trim(), ...urgentMark, ...(needFlags.attachOptions?.length ? { attachOptions: needFlags.attachOptions } : {}), ...(needFlags.noteOptions?.length ? { noteOptions: needFlags.noteOptions } : {}),...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}), ...(input.opening ? { opening: input.opening } : {}) } : {}), ...(input.lint ? { lint: input.lint } : {}), ...((d.context as { holdsMerge?: boolean } | null)?.holdsMerge ? { holdsMerge: true as const, ...((d.context as { ticketId?: string }).ticketId ? { ticketId: (d.context as { ticketId?: string }).ticketId } : {}) } : {}), advice: { state: "replacement", replaces: d.id, at } satisfies Advice },
+            context: { type: "question", ...(oldWhy ? { whyView: oldWhy } : {}), ...(linked?.length ? { criterionIndexes: linked, optionVerdicts: input.optionVerdicts as OptionVerdicts } : {}), triedFirst: input.triedFirst.trim(), ...urgentMark, ...(needFlags.attachOptions?.length ? { attachOptions: needFlags.attachOptions } : {}), ...(needFlags.noteOptions?.length ? { noteOptions: needFlags.noteOptions } : {}),...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}), ...(input.opening ? { opening: input.opening } : {}) } : {}), ...(input.lint ? { lint: input.lint } : {}), ...((d.context as { holdsMerge?: boolean } | null)?.holdsMerge ? { holdsMerge: true as const, ...((d.context as { ticketId?: string }).ticketId ? { ticketId: (d.context as { ticketId?: string }).ticketId } : {}) } : {}), advice: { state: "replacement", replaces: d.id, at } satisfies Advice },
           });
           await tx.update(ticketDependencies).set({ blockerDecisionId: newId }).where(eq(ticketDependencies.blockerDecisionId, d.id));
           return true;

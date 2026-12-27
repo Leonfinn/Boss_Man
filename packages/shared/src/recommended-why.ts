@@ -35,7 +35,7 @@ export function taggedRecommendation(d: CardShape): string | null {
   return options.includes(d.recommendedOption) ? d.recommendedOption : null;
 }
 
-type WhyShape = CardShape & { recommendedWhy?: string | null; context?: { whyView?: unknown } | Record<string, unknown> | null };
+type WhyShape = CardShape & { recommendedWhy?: string | null; context?: unknown };
 
 /** The words under the recommended button: "Why: …" (or "Why (Kit's view): …" for an agent's own card), or null when the card saved no reason or tags no button. */
 export function recommendedWhyLine(d: WhyShape): string | null {

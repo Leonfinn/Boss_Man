@@ -1902,6 +1902,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             question: `"${ticket.title}" looks stuck. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it; it was last active ${ago(t.getTime() - lastActive.getTime())} ago.${reassign ? ` ${agent} has run on it ${empty} times with no new commit, state change or review, so reassign it (assign_ticket).` : " Look into it, or reassign it."}`,
             options: reassign ? [REASSIGN, "Got it"] : ["Got it"],
             recommended: reassign ? REASSIGN : "Got it",
+            ...(reassign ? { recommendedWhy: `${agent} has run on "${ticket.title}" ${empty} times with no new commit or move, so reassigning gives it a new owner` } : {}),
             dedupeKey: key,
             clearWhen: [{ kind: "ticketDone", ticketId: ticket.id }],
           });

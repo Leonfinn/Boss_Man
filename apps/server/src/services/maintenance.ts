@@ -12,7 +12,7 @@ import { CANCEL_RUNNER_UPDATE, CANCEL_UPDATE, DEADLINE_WAIT_MINUTES, STOP_AND_UP
 import type { NotifyInput } from "./notifications.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { expectRestart } from "./runner-restarts.js";
-import { untrusted, wrapUpEndWords, wrapUpWords, type WrapEnd, type WrapTieView } from "@boss-man/shared";
+import { cleanRecommendedWhy, untrusted, wrapUpEndWords, wrapUpWords, type WrapEnd, type WrapTieView } from "@boss-man/shared";
 import { autoWrapDue, autoWrapStuck, EMPTY_CHAIN, forUpdateOf, handsOverAtGoLive, stepTie, tieView, type AutoWrap, type UpdateChain, type WrapTie } from "./update-chain.js";
 import { chatRunsByCompany, runnerBusy, runnerChecks, runsByCompany, serverWaitCheckList, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
 import { TEXT_MAX as HOLD_EVENT_TEXT_MAX, updateHoldHistory } from "./update-hold-history.js";
@@ -686,7 +686,15 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     const stillGoing = [...checks.map(checkLine), ...shown.map(runLine)].map((l) => `- ${l}`).join("\n");
     // The swap is expected when the last check ends at its usual length; with runs going it cannot be forecast.
     const lefts = checks.map((c) => (c.usuallyMinutes === null ? null : Math.max(0, c.usuallyMinutes - c.runningForMinutes)));
-    const expected = shown.length ? "when the last run ends (agent runs have no fixed length)" : lefts.length && lefts.every((m): m is number => m !== null) ? `about ${fmtTime(new Date(now().getTime() + Math.max(0, ...lefts) * 60_000))} if the checks take their usual time` : "when the last check ends (no usual length is known)";
+    const forecastAt = !shown.length && lefts.length && lefts.every((m): m is number => m !== null) ? new Date(now().getTime() + Math.max(0, ...lefts) * 60_000) : null;
+    const expected = shown.length ? "when the last run ends (agent runs have no fixed length)" : forecastAt ? `about ${fmtTime(forecastAt)} if the checks take their usual time` : "when the last check ends (no usual length is known)";
+    const canSwap = !h.swapWhenDone && options.includes(SWAP_WHEN_DONE);
+    const recommended = canSwap ? SWAP_WHEN_DONE : WAIT_TEN_MORE;
+    const why = canSwap
+      ? "nothing is lost. The work finishes, then the runners swap by themselves."
+      : forecastAt
+        ? `the checks should finish about ${fmtTime(forecastAt)} if they take their usual time; waiting keeps the work they have saved`
+        : "the safe choice. Stopping the runs loses what they haven't saved.";
     const goAt = drainGoAheadAt(h);
     const swapLine = h.swapWhenDone ? `You chose "${SWAP_WHEN_DONE}", and the work is still going.` : `"${SWAP_WHEN_DONE}" keeps new runs and checks held and swaps by itself, with nothing more to press (for at most ${SWAP_WHEN_DONE_CAP_MINUTES} minutes).`;
     const stopText = [
@@ -700,7 +708,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         kind: "approval",
         question: `The runner update has waited ${h.minutes} minutes and ${n ? `${n} run${n === 1 ? " is" : "s are"}` : ""}${n && checksN ? " and " : ""}${checksN ? `${checksN} check${checksN === 1 ? " is" : "s are"}` : ""} still going in ${inCompanies} compan${inCompanies === 1 ? "y" : "ies"}:\n${stillGoing}\nThe swap is expected ${expected}. ${swapLine}${stopText} Or wait ${DEADLINE_WAIT_MINUTES} more minutes, or cancel the runner update (the work going carries on). Until you answer, new runs and checks stay held; if you don't answer, the update goes ahead by itself at ${fmtTime(goAt)}: the runs still going are stopped (their tickets wake again after the update) and any check cut off starts again after the swap.`,
         options,
-        recommendedOption: SWAP_WHEN_DONE,
+        recommendedOption: recommended,
+        recommendedWhy: cleanRecommendedWhy(why),
         dedupeKey: `maintenance:${h.since}:${h.deadline}`,
         context: { type: "maintenance", since: h.since, runIds: shown.map((r) => r.runId) },
       })

@@ -23,8 +23,8 @@ const one = (s: string, n = 160) => {
   return t.length > n ? `${t.slice(0, n)}…` : t;
 };
 /** BOS-3849: "; Why: …" after a card's recommended answer when it saved a reason (at most 160 characters), else nothing. */
-const whyTail = (d: { options: unknown; recommendedOption: string; recommendedWhy: string | null }) => {
-  const line = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+const whyTail = (d: { options: unknown; recommendedOption: string; recommendedWhy: string | null; context?: unknown }) => {
+  const line = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy, context: d.context });
   return line ? `; ${line}` : "";
 };
 const capped = (lines: string[], max: number) => (lines.length > max ? [...lines.slice(0, max), MORE(lines.length - max)] : lines);

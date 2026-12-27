@@ -64,6 +64,7 @@ export function runTimeLimitSweep(db: Db, opts: { now: () => Date; cancel: (runI
             why: "the run time limit is the owner's setting",
             options: [RAISE_RUN_LIMIT, LEAVE_RUN_LIMIT],
             recommended: LEAVE_RUN_LIMIT,
+            recommendedWhy: `the safe choice. The limit stays at ${limit} minutes and no other run is stopped`,
             about: [r.agentId],
             dedupeKey: `run-time-limit:${r.id}`,
             clearWhen: [],

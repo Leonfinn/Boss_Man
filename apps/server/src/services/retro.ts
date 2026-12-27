@@ -21,6 +21,7 @@ import {
   WORKFLOW_LEVERS,
   WORKFLOW_METRICS,
   WatchdogSettings,
+  cleanRecommendedWhy,
   leverApprover,
   readWatchdogSettings,
   normaliseMarked,
@@ -541,7 +542,7 @@ export function retroService(
         const question = `Add this lesson to ${plan.projectName}'s brief? "${plan.lesson}"\n\nIt came from a workflow retro, from tickets ${refs.join(", ")}. Expected: ${plain(input.expected)}\n\n${await lessonsForCeo(db, companyId, plan.projectId!)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note. Pass company: true when answering to keep it once for every project in this company ("Every project in this company"); otherwise it stays in this project's brief only.`;
         const [row] = await db
           .insert(decisions)
-          .values({ companyId, kind: "question", question, options: [LESSON_ADD, LESSON_EDIT, LESSON_DROP], recommendedOption: LESSON_ADD, tier: approver, raisedByAgentId: agentId, dedupeKey: `lesson:${evidence[0]}:${plan.lesson}`, context: { type: "lesson", ticketId: evidence[0]!, projectId: plan.projectId!, projectName: plan.projectName!, lesson: plan.lesson! } })
+          .values({ companyId, kind: "question", question, options: [LESSON_ADD, LESSON_EDIT, LESSON_DROP], recommendedOption: LESSON_ADD, recommendedWhy: cleanRecommendedWhy(`the workflow retro suggested it from ticket${refs.length === 1 ? "" : "s"} ${refs.slice(0, 3).join(", ")}; adding it writes it into ${plan.projectName}'s brief`), tier: approver, raisedByAgentId: agentId, dedupeKey: `lesson:${evidence[0]}:${plan.lesson}`, context: { type: "lesson", ticketId: evidence[0]!, projectId: plan.projectId!, projectName: plan.projectName!, lesson: plan.lesson! } })
           .onConflictDoNothing()
           .returning({ id: decisions.id });
         if (!row) {
@@ -561,7 +562,7 @@ export function retroService(
         ].join("\n\n");
         const [row] = await db
           .insert(decisions)
-          .values({ companyId, kind: "approval", question, options: [APPLY_CHANGE, SKIP_CHANGE], recommendedOption: APPLY_CHANGE, tier: approver, raisedByAgentId: agentId, dedupeKey: `workflow:${changeId}`, context: { type: "workflow_change", changeId } })
+          .values({ companyId, kind: "approval", question, options: [APPLY_CHANGE, SKIP_CHANGE], recommendedOption: APPLY_CHANGE, recommendedWhy: cleanRecommendedWhy(`the workflow retro suggests this (expected: ${plain(input.expected)}); skipping leaves everything as it is`), tier: approver, raisedByAgentId: agentId, dedupeKey: `workflow:${changeId}`, context: { type: "workflow_change", changeId } })
           .returning({ id: decisions.id });
         decisionId = row!.id;
         if (approver === "ceo") await self.tellCeo(companyId, question);
@@ -918,12 +919,19 @@ export function retroService(
         `A workflow change made ${days} days ago is due its check: ${c.summary}`,
         `Measured by: ${METRIC_LABEL[c.metric]}${scopeText(scope)}. Before it: ${showMetric(c.metric, c.baseline)}. Now: ${showMetric(c.metric, value)}.`,
         `That rests on ${sample} ${unit} since it was applied${sample < CHECK_MIN_SAMPLES ? `. Fewer than ${CHECK_MIN_SAMPLES} happened in ${days} days, so treat it with care` : ""}.`,
-        `${verdict} ${worse ? "Revert" : "Keep"} is recommended.`,
+        verdict,
         `Keep leaves the change as it is. Revert ${revertText(c, playbookInstalled)}.`,
       ].join("\n\n");
+      const resultWhy = worse
+        ? `it got worse: ${showMetric(c.metric, c.baseline)} before and ${showMetric(c.metric, value)} now; reverting restores the old setting`
+        : value === null || c.baseline === null
+          ? "one of the measurements can't be taken, so keeping leaves the change as it is"
+          : value === c.baseline
+            ? `it held steady at ${showMetric(c.metric, value)}; keeping leaves the change as it is`
+            : `it moved the right way: ${showMetric(c.metric, c.baseline)} before and ${showMetric(c.metric, value)} now; keeping leaves it in place`;
       const [row] = await db
         .insert(decisions)
-        .values({ companyId: c.companyId, kind: "approval", question, options: [KEEP_CHANGE, REVERT_CHANGE], recommendedOption: worse ? REVERT_CHANGE : KEEP_CHANGE, tier: c.approver, dedupeKey: `workflow-check:${c.id}`, context: { type: "workflow_check", changeId: c.id } })
+        .values({ companyId: c.companyId, kind: "approval", question, options: [KEEP_CHANGE, REVERT_CHANGE], recommendedOption: worse ? REVERT_CHANGE : KEEP_CHANGE, recommendedWhy: cleanRecommendedWhy(resultWhy), tier: c.approver, dedupeKey: `workflow-check:${c.id}`, context: { type: "workflow_check", changeId: c.id } })
         .onConflictDoNothing()
         .returning({ id: decisions.id });
       const [made] = row ? [row] : await db.select({ id: decisions.id }).from(decisions).where(eq(decisions.dedupeKey, `workflow-check:${c.id}`));

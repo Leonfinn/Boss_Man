@@ -58,6 +58,7 @@ export function registerDecisionTools(
         question: z.string().min(1).max(1000).optional(),
         options: z.array(z.string().min(1).max(200)).min(2).max(6).optional(),
         recommended: z.string().max(200).optional(),
+        recommendedWhy: z.string().max(300).optional().describe("With outcome reissue: one line saying why the recommended answer is recommended (at most 160 characters)."),
         summary: z.string().max(1000).optional(),
         id: cardIdInput().optional(),
         answer: z.string().max(200).optional(),
@@ -147,7 +148,7 @@ export function registerDecisionTools(
             `Question: ${untrusted("decision card", card.question)}`,
             `Options: ${card.options.join(" | ") || "none"} (recommended: ${card.recommended || "none"})`,
             // BOS-3849: the card's one-line reason for the recommended answer, when it saved one.
-            ...(recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy }) ? [untrusted("decision card why", recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy })!)] : []),
+            ...(recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy, context: card.context }) ? [untrusted("decision card why", recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy, context: card.context })!)] : []),
             // The same steps lines as the list (BOS-2211), so reading one card by id doesn't hide them.
             ...cardStepLines((card.context ?? {}) as { triedFirst?: string; steps?: string[]; handSteps?: string[] }),
             card.answer ? `Answer: ${untrusted("decision card answer", card.answer)}${note}` : "Answer: not answered yet.",
@@ -228,7 +229,7 @@ export function registerDecisionTools(
                     ...(signoff ? [signoff] : []),
                     ...(r.reasons?.length ? [`Why it ranks here: ${r.reasons.join("; ")}`] : []),
                     `Options: ${(r.options as string[]).join(" | ") || "none"} (recommended: ${r.recommendedOption ?? "none"})`,
-                    ...(recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy }) ? [untrusted("decision card why", recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy })!)] : []),
+                    ...(recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy, context: r.context }) ? [untrusted("decision card why", recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy, context: r.context })!)] : []),
                     ...(ctx.explain?.command ? [`Command: ${untrusted("decision card command", ctx.explain.command)}`] : []),
                     ...(ctx.planText ? ["Plan:", untrusted("decision card plan", ctx.planText.slice(0, 1500))] : []),
                     ...(ctx.output ? ["Last output:", untrusted("decision card check output", ctx.output.slice(0, 1500))] : []),
@@ -266,7 +267,7 @@ export function registerDecisionTools(
           open
             .map((d) => {
               const { planText: plan, explain, tempCleanup, workingCopy } = d.context as { planText?: string | null; explain?: { command?: string }; tempCleanup?: boolean; workingCopy?: unknown };
-              const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+              const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy, context: d.context });
               return [`${d.id}: ${tempCleanup ? "TEMP-FILE CLEANUP: " : workingCopy ? "WORKING-COPY CLEANUP: " : ""}${d.question}`, ...(explain?.command ? [`Command: ${explain.command}`] : []), `Options: ${(d.options as string[]).filter((o) => o !== "Let the CEO decide").join(" | ")} (recommended: ${d.recommendedOption ?? "none"})`, ...(why ? [untrusted("decision card why", why)] : []), ...(plan ? ["Plan:", plan.slice(0, 8000)] : [])].join("\n");
             })
             .join("\n\n"),
@@ -298,7 +299,7 @@ export function registerDecisionTools(
             // BOS-1660: the owner reads the question, options and triedFirst with host tokens filled; a recommendation or verdict names its option's new text.
             const filledAs = new Map(input.options.map((o, i) => [o, ask.options?.[i] ?? o]));
             const verdicts = input.optionVerdicts ? Object.fromEntries(Object.entries(input.optionVerdicts).map(([k, v]) => [filledAs.get(k) ?? k, v])) : undefined;
-            r = await decisions.advise({ id: input.id, companyId: scope.companyId, agentId: scope.agentId, outcome: "reissue", runId: scope.runId, question: ask.question ?? input.question, options: ask.options ?? input.options, recommended: filledAs.get(input.recommended) ?? input.recommended, triedFirst: (ask.triedFirst ?? input.triedFirst ?? "").trim(), steps: reissueSteps?.length ? reissueSteps : undefined, ...(reissueSteps?.length && ask.stepSources ? { stepSources: ask.stepSources } : {}), ...(reissueSteps?.length && ask.opening ? { opening: ask.opening } : {}), lint: ask.lint, ...(verdicts ? { optionVerdicts: verdicts } : {}), ...(input.urgent ? { urgentWhy: input.urgentWhy!.trim() } : {}), ...(input.needsAttachment?.length ? { attachOptions: input.needsAttachment.map((o) => filledAs.get(o) ?? o) } : {}), ...(input.needsNote?.length ? { noteOptions: input.needsNote.map((o) => filledAs.get(o) ?? o) } : {}) });
+            r = await decisions.advise({ id: input.id, companyId: scope.companyId, agentId: scope.agentId, outcome: "reissue", runId: scope.runId, question: ask.question ?? input.question, options: ask.options ?? input.options, recommended: filledAs.get(input.recommended) ?? input.recommended, triedFirst: (ask.triedFirst ?? input.triedFirst ?? "").trim(), ...(input.recommendedWhy ? { recommendedWhy: input.recommendedWhy } : {}), steps: reissueSteps?.length ? reissueSteps : undefined, ...(reissueSteps?.length && ask.stepSources ? { stepSources: ask.stepSources } : {}), ...(reissueSteps?.length && ask.opening ? { opening: ask.opening } : {}), lint: ask.lint, ...(verdicts ? { optionVerdicts: verdicts } : {}), ...(input.urgent ? { urgentWhy: input.urgentWhy!.trim() } : {}), ...(input.needsAttachment?.length ? { attachOptions: input.needsAttachment.map((o) => filledAs.get(o) ?? o) } : {}), ...(input.needsNote?.length ? { noteOptions: input.needsNote.map((o) => filledAs.get(o) ?? o) } : {}) });
           } else if (input.outcome === "advice") {
             const [card] = await db.select({ kind: decisionsTable.kind, context: decisionsTable.context }).from(decisionsTable).where(and(eq(decisionsTable.id, input.id), eq(decisionsTable.companyId, scope.companyId)));
             const permission = !!card && card.kind === "permission" && (card.context as { type?: string }).type === "permission";

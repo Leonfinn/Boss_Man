@@ -4,9 +4,10 @@
 // The requester sees the status and the thread, never the provider's tickets.
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { olderThan, pageLimit, type Page } from "./list-page.js";
-import { findCredential, ticketRef, untrusted, UNTRUSTED_NOTE, usdToMicros } from "@boss-man/shared";
+import { cleanRecommendedWhy, findCredential, ticketRef, untrusted, UNTRUSTED_NOTE, usdToMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { closeCardBySystem } from "./card-validity.js";
+import { NO_RECOMMENDATION } from "./decisions.js";
 import { agents, companies, costEvents, decisions, engagementMessages, engagements, projects, runs, ticketDependencies, tickets } from "../db/schema.js";
 
 export class EngagementError extends Error {
@@ -162,12 +163,14 @@ export function engagementsService(db: Db, deps: { release: (ticketId: string) =
       .where(and(eq(decisions.kind, "engagement"), eq(decisions.status, "open"), eq(decisions.companyId, e.providerCompanyId)));
     if (!open.some((d) => (d.context as { engagementId?: string }).engagementId === e.id)) {
       const cap = e.budgetCapMicros != null ? `, capped at $${(e.budgetCapMicros / 1e6).toFixed(2)}` : ", with no cost cap";
+      const requesterName = await companyName(e.requesterCompanyId);
       await db.insert(decisions).values({
         companyId: e.providerCompanyId,
         kind: "engagement",
-        question: `${provider.name} has agreed to do "${e.title}" for ${await companyName(e.requesterCompanyId)}${cap}. Approve the work?`,
+        question: `${provider.name} has agreed to do "${e.title}" for ${requesterName}${cap}. Approve the work?`,
         options: ["Approve", "Reject"],
-        recommendedOption: "Approve",
+        recommendedOption: e.scope?.trim() ? "Approve" : NO_RECOMMENDATION,
+        ...(e.scope?.trim() ? { recommendedWhy: cleanRecommendedWhy(`${requesterName} asked for this: ${e.scope}`) } : {}),
         raisedByAgentId: actor.agentId,
         context: { type: "engagement", engagementId: e.id },
       });

@@ -58,7 +58,7 @@ export function buildPaServer(db: Db, { notes, wiki, skills, skillProposals, rev
     async () => {
       const open = await db.select().from(decisionsTable).where(and(eq(decisionsTable.companyId, scope.companyId), eq(decisionsTable.status, "open"))).orderBy(decisionsTable.createdAt).limit(40);
       const rows = open.map((d) => {
-        const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+        const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy, context: d.context });
         return { id: d.id, question: d.question, options: d.options, recommended: d.recommendedOption, ...(why ? { why: untrusted("decision card why", why) } : {}), waitingOn: d.tier, raisedAt: d.createdAt };
       });
       return text(open.length ? JSON.stringify(rows) : "No decisions are waiting.");

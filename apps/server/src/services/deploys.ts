@@ -7,7 +7,7 @@
 // the runner's daemon moves that tag on the project's remote to the commit the deploy was asked
 // for, with the merge token. No agent ever names the tag, the refspec or the commit pushed.
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { DEPLOY_REF, deployTagNameProblem, findCredential, parseRepoUrl, riskOf, stagingFirst, ticketRef, type ResolveResult, type RUNNER_FEATURES, type RunnerCommand, type TagResult } from "@boss-man/shared";
+import { DEPLOY_REF, cleanRecommendedWhy, deployTagNameProblem, findCredential, parseRepoUrl, riskOf, stagingFirst, ticketRef, type ResolveResult, type RUNNER_FEATURES, type RunnerCommand, type TagResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, decisions, deploys, deployTargets, projects, runners as runnersTable, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -16,6 +16,7 @@ import { olderThan } from "./list-page.js";
 import { readyUrgentFor } from "./priority-group.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { ownerActed } from "./stale-requests.js";
+import { NO_RECOMMENDATION } from "./decisions.js";
 import { withStagingLock } from "./staging-lock.js";
 
 export class DeployError extends Error {
@@ -635,7 +636,8 @@ export function deploysService(
         kind: "approval",
         question: `${ready ? `${ready.heading}.\n\n` : ""}${again ? "You asked to" : `${agent?.name ?? "An agent"} wants to`} ${again ? "deploy again" : "deploy"} ${again ? `${short(resolved.commit)} (the version from ${again.of.finishedAt?.toISOString().slice(0, 10) ?? "earlier"})` : input.ref}${again ? "" : ships} to ${t.name}${t.isProduction ? " (production)" : ""}.${input.notes ? ` Notes: ${input.notes}` : ""}${tagNote}`,
         options: ["Approve", "Reject"],
-        recommendedOption: "Approve",
+        recommendedOption: input.notes?.trim() ? "Approve" : NO_RECOMMENDATION,
+        ...(input.notes?.trim() ? { recommendedWhy: cleanRecommendedWhy(`${agent?.name ?? "An agent"} asked for this: ${input.notes}`) } : {}),
         raisedByAgentId: actor.agentId,
         tier: "owner",
         context: { type: "deploy", deployId: d!.id, ...(resolved.commit ? { commit: resolved.commit } : {}), ...(ready ? { urgent: ready } : {}) },

@@ -98,6 +98,9 @@ export async function raiseHeldPortalCards(db: Db, at: Date): Promise<{ raised: 
           question: portalHoldQuestion(f),
           options: PORTAL_OPTIONS,
           recommendedOption: f.hasPublicSummary ? PORTAL_PUBLISH : PORTAL_KEEP_OFF,
+          recommendedWhy: f.hasPublicSummary
+            ? `"${f.title}" has a public summary written, so publishing shows it on the portal`
+            : `"${f.title}" has no public summary yet, so keeping it off hides nothing visitors could read`,
           tier: "owner" as const,
           dedupeKey: featurePortalKey(f.id),
           createdAt: at,

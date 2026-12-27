@@ -54,7 +54,7 @@ type Decision = typeof decisions.$inferSelect;
 type Ctx = Record<string, unknown>;
 const ctxOf = (d: Decision): Ctx => (d.context && typeof d.context === "object" && !Array.isArray(d.context) ? (d.context as Ctx) : {});
 /** BOS-3849: "Why: …" for the card's recommended answer, the same words the Decisions page and the Dashboard show; null when it has none. */
-const whyLineOf = (d: Decision) => recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+const whyLineOf = (d: Decision) => recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy, context: ctxOf(d) });
 const summaryOf = (d: Decision) => {
   const s = ctxOf(d).approveSummary;
   return typeof s === "string" ? s : null;

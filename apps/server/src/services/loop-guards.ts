@@ -2,8 +2,8 @@
 // times, or too many rounds, goes to the owner instead of round four. Failures (run errors,
 // failed checks) are reduced to signatures; the same one three times in two hours means the
 // agent is going round in circles and needs a different approach.
-import { and, count, eq, gt } from "drizzle-orm";
-import { AGY_SIGNIN_NEEDED, failureSignature, findingFingerprint, movableFailures, readCriteria, type ReviewComment } from "@boss-man/shared";
+import { and, count, eq, gt, sql } from "drizzle-orm";
+import { AGY_SIGNIN_NEEDED, cleanRecommendedWhy, failureSignature, findingFingerprint, movableFailures, readCriteria, type ReviewComment } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, failureSignatures, fundingSources, runs, ticketReviews, tickets } from "../db/schema.js";
 import { servedAccounts } from "./served-account.js";
@@ -95,6 +95,16 @@ export function loopGuards(
       const parts = input.parts?.length ? input.parts : [{ notes: input.message, comments: input.comments }];
       const each = parts.map((p) => movableFailures(criteria, p.comments, p.notes));
       const movable = each.every((m) => m.length) ? [...new Set(each.flat())] : [];
+      const earlier = await db
+        .select({ id: decisions.id })
+        .from(decisions)
+        .where(and(eq(decisions.companyId, t!.companyId), eq(decisions.kind, "approval"), sql`${decisions.context}->>'type' = 'review_loop'`, sql`${decisions.context}->>'ticketId' = ${input.ticketId}`));
+      const recommended = movable.length ? MOVE_AFTER_MERGE : earlier.length === 0 ? SEND_BACK : STOP_WORK;
+      const recommendedWhy = movable.length
+        ? cleanRecommendedWhy(`${movable.map((c) => `"${c}"`).join(", ")} can only be checked once the work is live, so the review can't pass it now`)
+        : earlier.length === 0
+          ? cleanRecommendedWhy(`${why}; sending it back asks for a fresh look`)
+          : cleanRecommendedWhy(`${why}; the review has looped ${earlier.length + 1} times, so another round is unlikely to pass it`);
       const ask = {
         companyId: t!.companyId,
         question: `Review of "${t!.title}" looks stuck: ${why}. Send the review back again, or stop work on the ticket?${movable.length ? ` Or move ${movable.map((c) => `"${c}"`).join(", ")} to after the merge, since it can only be checked once the work is live?` : ""}`,
@@ -102,10 +112,10 @@ export function loopGuards(
         context: { type: "review_loop", ticketId: input.ticketId, message: input.message, reviewer: input.reviewer, ...(movable.length ? { movable } : {}) },
       };
       const [d] = opts.alert
-        ? [await opts.alert({ ...ask, cardKind: "approval", kind: "review_loop", recommended: STOP_WORK, ticketId: input.ticketId, from: "ceo" })]
+        ? [await opts.alert({ ...ask, cardKind: "approval", kind: "review_loop", recommended, recommendedWhy: recommendedWhy ?? undefined, ticketId: input.ticketId, from: "ceo" })]
         : await db
             .insert(decisions)
-            .values({ ...ask, kind: "approval", recommendedOption: STOP_WORK })
+            .values({ ...ask, kind: "approval", recommendedOption: recommended, recommendedWhy })
             .returning({ id: decisions.id });
       await addTicketDependency(db, { companyId: t!.companyId, blockedTicketId: input.ticketId, blockerDecisionId: d!.id, actor: { type: "system" }, hold: true, now });
       return { round: rounds.length, escalated: d!.id };

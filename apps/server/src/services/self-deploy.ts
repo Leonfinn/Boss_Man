@@ -8,7 +8,7 @@ import path from "node:path";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { infraEngineer } from "./stuck-ledger.js";
 import { z } from "zod";
-import { ticketRef } from "@boss-man/shared";
+import { cleanRecommendedWhy, ticketRef } from "@boss-man/shared";
 import { wakeUpdateWatchers, wakeWatchers } from "./watch-triggers.js";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
@@ -17,7 +17,7 @@ import { releaseClearedKey } from "./card-keys.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { priorityGroup } from "./priority-group.js";
-import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, QUIET_FIRST, TODO_DONE, TODO_FAILED, UPDATE_RUNNERS,clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseHandApplyTodo, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
+import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NO_RECOMMENDATION, NOT_NOW, QUIET_FIRST, TODO_DONE, TODO_FAILED, UPDATE_RUNNERS,clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseHandApplyTodo, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
 import { currentHold, endHold, FAILED_UPDATE_REASON, heldFor, holdCardLead, holdMinutes, holdStamp, linkNewDiagnosis, markWoken, openHold, pickupOf, pickupWords, PICKUP_CHASE_MS, timeOutHolds, type HoldSubject, type OwnerHold } from "./owner-holds.js";
 import { atWords, leaveClosedNotice, liveNotice, newerNotice, replacedNotice, NOTICE_MS, type ClosedNotice } from "./closed-notice.js";
@@ -1215,6 +1215,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         question: question + handLine + (target === "server" && !infra ? await stagingLine(commit, !!urgent) : ""),
         options,
         recommendedOption: held?.notNow ? NOT_NOW : options[0]!,
+        recommendedWhy: cleanRecommendedWhy(
+          held?.notNow
+            ? "the last update did not finish, so leaving this one for now lets you check before another goes out"
+            : target === "runner"
+              ? "the runner image is built and checked, and swapping it now lets the waiting work use the new code"
+              : `the latest checked work is ready (${update?.changes?.length ?? 0} change${(update?.changes?.length ?? 0) === 1 ? "" : "s"}); approving sends it now`,
+        ),
         // BOS-2554: after a hold the commit is often the one whose (answered) card still holds the plain key, so that
         // key would silently drop the offer. Each hold and outcome gets a key of its own: the card appears once, and an
         // owner's "Not now" on it still sticks.
@@ -2085,7 +2092,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (!steps) return { left, e, needs };
     const { quiet: _quiet, ...kept } = row.ctx;
     const ctx: TodoCtx = { ...kept, steps, check: c.check, handLeft: left, handProgress: p, ...(!row.ctx.rollback && c.rollback ? { rollback: c.rollback } : {}) };
-    await db.update(decisions).set({ question, context: ctx, options, recommendedOption: TODO_DONE }).where(and(eq(decisions.id, row.id), eq(decisions.status, "open")));
+    await db.update(decisions).set({ question, context: ctx, options, recommendedOption: NO_RECOMMENDATION, recommendedWhy: null }).where(and(eq(decisions.id, row.id), eq(decisions.status, "open")));
     return { left, e, needs };
   }
 

@@ -3,9 +3,10 @@
 // the CEO or the owner. The order is PERMISSION_TABLE in shared/policy.ts (BOS-307): guards, company deny and allow rules, built-in allows, then company routing rules (CEO/owner) only for requests that would ask. Within the company rules, company ones come before
 // rules for every company; the first match in a row decides.
 import { and, asc, eq, gt, isNotNull, isNull, lt, or } from "drizzle-orm";
-import { DEFAULT_POLICY, PERMISSION_TABLE, decidePermission, ruleProblems, shadowedRoutingRules, type PermissionInfo, type PolicyMatch, type PolicyOutcome, type PolicyRuleSpec } from "@boss-man/shared";
+import { DEFAULT_POLICY, PERMISSION_TABLE, cleanRecommendedWhy, decidePermission, ruleProblems, shadowedRoutingRules, type PermissionInfo, type PolicyMatch, type PolicyOutcome, type PolicyRuleSpec } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, policyRules } from "../db/schema.js";
+import { NO_RECOMMENDATION } from "./decisions.js";
 
 export const ADD_RULE = "Add this rule";
 export const DONT_ADD_RULE = "Don't add";
@@ -83,7 +84,8 @@ export function policyRulesService(db: Db, now: () => Date = () => new Date()) {
           tier: "owner",
           question: `The CEO proposes a rule: ${input.name}\n\n${input.explanation}${input.outcome === "allow" ? "\n\nBecause it allows things, it never overrides the built-in protection against destructive commands and pushes." : ""}`,
           options: [ADD_RULE, DONT_ADD_RULE],
-          recommendedOption: ADD_RULE,
+          recommendedOption: input.explanation?.trim() ? ADD_RULE : NO_RECOMMENDATION,
+          ...(input.explanation?.trim() ? { recommendedWhy: cleanRecommendedWhy(`the CEO asked for this: ${input.explanation}`) } : {}),
           context: { type: "rule_proposal", rule: { name: input.name, match, outcome: input.outcome } },
         })
         .returning({ id: decisions.id });
