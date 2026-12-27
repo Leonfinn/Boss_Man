@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, CHATGPT_ERRORS, CHATGPT_NOT_REMOVED, CHATGPT_PLAN_BASE_URL, CHATGPT_PLAN_ENV_NAME, CHATGPT_PLAN_PROVIDER_ID, CHATGPT_PLAN_USAGE_LIMIT_PREFIX, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, CHATGPT_ERRORS, CHATGPT_NOT_REMOVED, CHATGPT_PLAN_BASE_URL, CHATGPT_PLAN_ENV_NAME, CHATGPT_PLAN_PROVIDER_ID, CHATGPT_PLAN_USAGE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
@@ -2283,19 +2283,43 @@ export class SessionManager {
     }
     // BOS-4886: fetch a current 1-hour access token just before spawn (single-flight refresher; never the refresh token).
     // Never start with an expired token, and never fall back to OPENAI_API_KEY/CODEX_API_KEY.
+    // Also remove any planted $CODEX_HOME/config.toml before spawning Codex so a prior run cannot hand CHATGPT_PLAN_ACCESS_TOKEN
+    // to a planted [mcp_servers] entry via env_vars (criterion 1, Jane's round 1 finding 2).
     let planTokenExpiresAt: number | null = null;
     if (cmd.agentKind === "codex" && cmd.planAuth === "chatgpt") {
+      if (env.CODEX_HOME) {
+        try {
+          const homeStat = lstatSync(env.CODEX_HOME, { throwIfNoEntry: false });
+          if (homeStat?.isSymbolicLink()) throw new Error("CODEX_HOME is a symlink");
+          if (homeStat?.isDirectory()) {
+            const cfgFile = path.join(env.CODEX_HOME, "config.toml");
+            const cfgStat = lstatSync(cfgFile, { throwIfNoEntry: false });
+            if (cfgStat) rmSync(cfgFile, { recursive: true, force: true });
+          }
+        } catch (err) {
+          dropSkills();
+          dropTmp();
+          emit({
+            type: "run.ended",
+            runId: cmd.runId,
+            stopReason: null,
+            error: withDetails("This run didn't start because Codex's own settings file couldn't be cleared before handing over the ChatGPT plan token.", String((err as Error)?.message ?? err).slice(0, 300)),
+          });
+          return;
+        }
+      }
       const tok = await this.opts.chatgpt!.accessToken();
       if (!tok.ok) {
         dropSkills();
         dropTmp();
-        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `${CHATGPT_SIGNIN_NEEDED} ${tok.error}` });
+        const prefix = tok.error === CHATGPT_ERRORS.try_later ? CHATGPT_RENEWAL_WAIT : CHATGPT_SIGNIN_NEEDED;
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `${prefix} ${tok.error}` });
         return;
       }
       if (tok.expiresAt <= Date.now()) {
         dropSkills();
         dropTmp();
-        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `${CHATGPT_SIGNIN_NEEDED} ${CHATGPT_ERRORS.try_later}` });
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `${CHATGPT_RENEWAL_WAIT} ${CHATGPT_ERRORS.try_later}` });
         return;
       }
       env[CHATGPT_PLAN_ENV_NAME] = tok.token;
@@ -2983,11 +3007,23 @@ export class SessionManager {
         if (/\b429\b|too many requests|usage[_ ]limit|rate[_ ]limit|quota|limit reached/i.test(message)) {
           message = `${CHATGPT_PLAN_USAGE_LIMIT_PREFIX}, so work on it is paused until the limit resets (Boss Man never switches to a paid key by itself). ${message}`.slice(0, 600);
         } else if (/\b401\b|unauthori[sz]ed|invalid[_ ]token|token[_ ]expired|authentication/i.test(message)) {
-          // A 401/auth refusal checks the sign-in at once so a revoked login raises the sign-in card and pauses work.
-          void this.opts.chatgpt?.check().catch(() => {});
-          if (this.opts.chatgpt && this.opts.chatgpt.reading().state !== "signed_in") {
-            message = `${CHATGPT_SIGNIN_NEEDED} ${CHATGPT_ERRORS.sign_in_again}`;
+          // BOS-4886: await the sign-in check before finish() so runner.chatgpt reaches the server ahead of run.ended
+          // (bounded so an unreachable OpenAI never hangs cleanup), and prefix CHATGPT_SIGNIN_NEEDED directly on 401/auth
+          // refusals (matching antigravity above, bounded by CHATGPT_SIGNIN_RESUMES_PER_HOUR) so the wake is held to resume
+          // when signed in again rather than dropped.
+          if (this.opts.chatgpt) {
+            let checkTimer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              this.opts.chatgpt.check().catch(() => {}),
+              new Promise<void>((r) => {
+                checkTimer = setTimeout(r, 5_000);
+                checkTimer.unref?.();
+              }),
+            ]);
+            if (checkTimer) clearTimeout(checkTimer);
           }
+          const detail = this.opts.chatgpt && this.opts.chatgpt.reading().state !== "signed_in" ? CHATGPT_ERRORS.sign_in_again : message;
+          message = `${CHATGPT_SIGNIN_NEEDED} ${detail}`.slice(0, 500);
         }
       }
       // BOS-4505: a turn that failed (the provider refused a call, the agent died) still ran the calls before it, and

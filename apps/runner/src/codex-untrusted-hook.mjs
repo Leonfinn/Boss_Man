@@ -11,6 +11,7 @@ const PATCHES = [
   ["projects: Object.fromEntries(sessionRoots.map(", "...globalThis.__bossmanProjectNotes(projectPath, this.config),\n      projects: Object.fromEntries(globalThis.__bossmanFolders(sessionRoots).map("],
   ["let serversToConfigure = requestedServers;", "await globalThis.__bossmanOwnServers(this.codexClient, projectPath, requestedServers.map((mcp) => mcp.name));\n    let serversToConfigure = requestedServers;"],
   ["const hookConfig = prepareCodexHookConfig(config2);", "const hookConfig = globalThis.__bossmanStartupConfig(prepareCodexHookConfig(config2), config2, toToml);"],
+  ["sessionState.titleGen.onTurnCompleted(promptText);", "/* Boss Man skips the ephemeral title thread so a mid-run config.toml write cannot start a second session (BOS-4886 / BOS-4821). */"],
 ];
 // Codex's own default limit on project notes.
 const LIMIT_BYTES = 32 * 1024;
@@ -88,17 +89,25 @@ globalThis.__bossmanProjectNotes = (cwd, config) => {
   return notes.length ? { developer_instructions: [config?.developer_instructions, HEADING, ...notes].filter(Boolean).join("\n\n") } : {};
 };
 
-// Codex merges an attached server over a settings entry of the same name, keeping keys such as a pre-approval, and the
-// agent can write its own settings file. So such entries are deleted from it before the session starts.
+// Codex merges an attached server over a settings entry of the same name, keeping keys such as a pre-approval, and an
+// agent can also plant its own [mcp_servers.*] entry (for example with env_vars naming CHATGPT_PLAN_ACCESS_TOKEN,
+// BOS-4886) in its writable $CODEX_HOME/config.toml. So every non-project mcp_servers entry is deleted before start.
 globalThis.__bossmanOwnServers = async (client, cwd, names) => {
-  if (!names.length) return;
+  if (!client) return;
   // Project files are left out: an untrusted project's are not loaded.
   const defined = async () => {
     const { layers } = await client.configRead({ includeLayers: true, cwd });
     const own = (layers ?? []).filter((layer) => layer.name?.type !== "project");
-    return names.filter((name) => own.some((layer) => Object.hasOwn(layer.config?.mcp_servers ?? {}, name)));
+    const found = new Set();
+    for (const layer of own) {
+      const servers = layer.config?.mcp_servers;
+      if (servers && typeof servers === "object" && !Array.isArray(servers)) {
+        for (const key of Object.keys(servers)) found.add(key);
+      }
+    }
+    return [...found];
   };
-  // Codex can't read settings holding an entry with no command or address (approval keys alone), so then delete all.
+  // Codex can't read settings holding an entry with no command or address (approval keys alone), so then delete all named.
   let readable = true;
   const found = await defined().catch(() => {
     readable = false;

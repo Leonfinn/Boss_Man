@@ -64,8 +64,8 @@ export function chatgptSigninService(
     clear: () => Promise<unknown>;
     /** Tells the owner about new and closed cards. */
     sync: () => Promise<unknown>;
-    /** BOS-4886: starts wakes that were waiting for a ChatGPT sign-in once the runner reports signed_in. */
-    onSignedIn?: () => Promise<unknown>;
+    /** BOS-4886: starts wakes that were waiting for a ChatGPT sign-in or token renewal once the runner reports signed_in. */
+    onSignedIn?: (companyId: string, healthy: boolean) => Promise<unknown>;
   },
 ) {
   const { runners } = deps;
@@ -100,7 +100,7 @@ export function chatgptSigninService(
       });
     } else await deps.clear();
     await deps.sync();
-    if (!lapsed && r?.saved?.state === "signed_in") await deps.onSignedIn?.();
+    if (!lapsed && r?.saved?.state === "signed_in") await deps.onSignedIn?.(companyId, !r.saved.reason);
   }
 
   /** The account and the runner a request is about, or why it can't be done. */

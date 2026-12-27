@@ -124,6 +124,8 @@ export const CHATGPT_PLAN_BASE_URL = "https://api.openai.com/v1";
 export const CHATGPT_TOKEN_EXPIRED_STOP = "The ChatGPT plan sign-in's one-hour pass ran out; Boss Man is continuing with a fresh one.";
 /** Prefix for a ChatGPT plan run that could not start or continue because the runner has no working ChatGPT sign-in. */
 export const CHATGPT_SIGNIN_NEEDED = "ChatGPT sign-in needed:";
+/** Prefix for a ChatGPT plan run whose token renewal failed transiently (e.g. OpenAI unreachable); retried with backoff, not sign-in loss. */
+export const CHATGPT_RENEWAL_WAIT = "ChatGPT token renewal waiting:";
 /** Prefix for a ChatGPT plan run that hit a usage limit (429 / quota / usage limit), paused without switching to a paid key. */
 export const CHATGPT_PLAN_USAGE_LIMIT_PREFIX = "The ChatGPT plan hit its usage limit";
 /** Held reason when the company's runner predates BOS-4886 and cannot supply the ChatGPT plan access token. */
