@@ -77,7 +77,7 @@ describe("a server that takes charge keeps live merge checks and caps the restar
     const tickets3= [await c.approved(10 * MIN), await c.approved(9 * MIN), await c.approved(8 * MIN)];
     const jobs = [];
     for (const [i, t] of tickets3.entries()) {
-      const [j] = await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "merge", scope: "full", commit: String(i + 1).repeat(40), tree: String(i + 4).repeat(40), command: "pnpm test", state: i === 0 ? "queued" : "running", startedAt: i === 0 ? null : new Date() }).returning();
+      const [j] = await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "merge", scope: "full", commit: String(i + 1).repeat(40), tree: String(i + 4).repeat(40), mergeBase: i === 2 ? "a".repeat(40) : null, command: "pnpm test", state: i === 0 ? "queued" : "running", startedAt: i === 0 ? null : new Date() }).returning();
       jobs.push(j!);
     }
     expect(await c.built.sweeps.resumeMergesOnPromotion(new Date())).toEqual({ started: 3, waiting: 0 });

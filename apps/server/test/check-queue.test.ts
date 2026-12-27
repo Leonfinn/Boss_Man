@@ -687,4 +687,77 @@ describe("check queue", () => {
     expect(lifted.job.mergeBase).toBeNull();
     await s.close();
   });
+
+  // BOS-4943: a narrowed merge pass (non-null mergeBase) covers only the browser tests for that base, so it can never answer
+  // a merge request with a different/null mergeBase or a pre-review request on the same tree.
+  it("only reuses a passed merge job on the same tree when mergeBase is null or matches, never across different bases or for pre_review (BOS-4943)", async () => {
+    const s = await setup();
+    const baseA = "a".repeat(40);
+    const baseB = "b".repeat(40);
+    const cmd = "scripts/check-quick.sh";
+
+    const narrowed = (await s.req({ tree: "same-tree", kind: "merge", command: cmd, mergeBase: baseA })).job;
+    await s.q.claimNext(null);
+    await s.q.complete(narrowed.id, { commit: narrowed.commit, exitCode: 0, logTail: "ok", runnerId: null });
+
+    // Same mergeBase: safe to reuse.
+    const same = await s.req({ tree: "same-tree", kind: "merge", command: cmd, mergeBase: baseA });
+    expect(same.reused).toBe("passed");
+    expect(same.job.id).toBe(narrowed.id);
+
+    // Different mergeBase (e.g. ticket A re-queued on top of B after B passed stacked on A): must NOT reuse.
+    const diff = await s.req({ tree: "same-tree", kind: "merge", command: cmd, mergeBase: baseB });
+    expect(diff.reused).toBeNull();
+    expect(diff.job.id).not.toBe(narrowed.id);
+    expect(diff.job.mergeBase).toBe(baseB);
+
+    // Un-narrowed merge request (mergeBase: null): must NOT reuse a narrowed pass.
+    const unnarrowedReq = await s.req({ tree: "same-tree", kind: "merge", command: cmd, mergeBase: null });
+    expect(unnarrowedReq.reused).toBeNull();
+    expect(unnarrowedReq.job.id).not.toBe(narrowed.id);
+    expect(unnarrowedReq.job.mergeBase).toBeNull();
+
+    // Pre-review request on the same tree: must NOT reuse a narrowed merge pass.
+    const preReq = await s.req({ tree: "same-tree", kind: "pre_review", scope: "quick", command: cmd });
+    expect(preReq.reused).toBeNull();
+    expect(preReq.job.id).not.toBe(narrowed.id);
+    expect(preReq.job.mergeBase).toBeNull();
+
+    // An un-narrowed merge pass (mergeBase: null, compared against origin/main) still answers any mergeBase on the same tree.
+    const fullPass = (await s.req({ tree: "full-tree", kind: "merge", command: cmd, mergeBase: null })).job;
+    await s.db.update(checkJobs).set({ state: "passed", exitCode: 0, endedAt: new Date() }).where(eq(checkJobs.id, fullPass.id));
+    const afterFull = await s.req({ tree: "full-tree", kind: "merge", command: cmd, mergeBase: baseA });
+    expect(afterFull.reused).toBe("passed");
+    expect(afterFull.job.id).toBe(fullPass.id);
+    await s.close();
+  });
+
+  it("only reuses a ticket's live merge job on the same tree when mergeBase is null or matches (BOS-4943)", async () => {
+    const s = await setup();
+    const tId = await s.ticket();
+    const baseA = "a".repeat(40);
+    const baseB = "b".repeat(40);
+    const cmd = "scripts/check-quick.sh";
+
+    const q1 = (await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA })).job;
+    const sameLive = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA });
+    expect(sameLive.reused).toBe("live");
+    expect(sameLive.job.id).toBe(q1.id);
+
+    // Same ticket, same tree, different mergeBase while queued: supersedes q1 and queues a fresh job with baseB.
+    const diffQueued = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseB });
+    expect(diffQueued.reused).toBeNull();
+    expect(diffQueued.job.id).not.toBe(q1.id);
+    expect(diffQueued.job.mergeBase).toBe(baseB);
+    const [q1Row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, q1.id));
+    expect(q1Row!.state).toBe("cancelled");
+
+    // While running with baseB, a request with baseA does not reuse the running job.
+    await s.q.claimNext(null);
+    const diffRunning = await s.req({ ticketId: tId, tree: "live-tree", kind: "merge", command: cmd, mergeBase: baseA });
+    expect(diffRunning.reused).toBeNull();
+    expect(diffRunning.job.id).not.toBe(diffQueued.job.id);
+    expect(diffRunning.job.mergeBase).toBe(baseA);
+    await s.close();
+  });
 });

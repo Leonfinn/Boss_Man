@@ -322,6 +322,54 @@ describe("merge train landings (BOS-1366)", () => {
     expect(cPassed.mergeBase).not.toBe(jobB.commit);
   });
 
+  it("never reuses another ticket's narrowed merge pass on the same tree when mergeBase differs (BOS-4943)", async () => {
+    const c = await setup();
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    await approveInOrder(c, [a, b]);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 2)).toBe(true);
+
+    // 1. Server ticket B passes stacked on web ticket A (tree:A,B, mergeBase = A's commit), before A's check finishes.
+    let failA = false;
+    const stop = c.runJobs((_has, who) => {
+      if (who === "B") return false;
+      return failA ? true : null;
+    });
+    expect(
+      await c.waitFor(async () => {
+        const rows = await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, b));
+        return rows.some((j) => j.tree === "tree:A,B" && j.state === "passed");
+      }),
+    ).toBe(true);
+
+    // 2. A fails its own check (every time) and leaves the merge queue; B rebuilds on main, passes, and lands.
+    failA = true;
+    expect([await c.outcome(a), await c.outcome(b)]).toEqual(["verify_failed", "merged"]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["B"]);
+    const landedB = c.git.main;
+    const runsABeforeRetry = c.runs.get("A") ?? 0;
+    const queuedEventsBefore = (await c.events(a, "check_queued")).length;
+
+    // 3. A is moved back to review and approved again unchanged. Preparing A on main=B yields the same tree ("tree:A,B")
+    //    as B's earlier stacked pass, but with mergeBase = B's landed commit. A must NOT reuse B's pass: it must run its
+    //    own check again and stay unpushed when that check fails.
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, a));
+    await c.approve(a);
+    expect(await c.waitFor(() => (c.runs.get("A") ?? 0) > runsABeforeRetry)).toBe(true);
+    expect(
+      await c.waitFor(async () => (await c.db.select().from(tickets).where(eq(tickets.id, a)))[0]?.systemState === "in_progress" && c.review.runningMerges().length === 0),
+    ).toBe(true);
+    stop();
+
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["B"]);
+    const aJobsOnB = (await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, a))).filter((j) => j.tree === "tree:A,B");
+    expect(aJobsOnB.length).toBeGreaterThanOrEqual(1);
+    expect(aJobsOnB[0]!.mergeBase).toBe(landedB);
+    expect(aJobsOnB[0]!.state).toBe("failed");
+    const newQueued = (await c.events(a, "check_queued")).slice(queuedEventsBefore);
+    expect(newQueued.length).toBeGreaterThanOrEqual(1);
+    expect(newQueued[0]!.reused).toBeUndefined();
+  });
+
   it("the unproven cap (BOS-3859): C gets no seat and no check while A and B are both unproven, then is checked on A and B and lands in order", async () => {
     const c = await setup({ unprovenCap: 2 });
     const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];

@@ -294,13 +294,19 @@ export function checkQueue(db: Db) {
     // merge-kind job. A pass or running job of another kind was scanned without the list and must not stand in for the gate.
     // (A queued job lifted to merge below is dispatched as merge, so it does get the list.)
     const listScanned = (j: CheckJob) => input.kind !== "merge" || j.kind === "merge";
-    const passed = sameTree.find((j) => j.state === "passed" && wide(j) && listScanned(j));
+    // BOS-4943: a merge job with a non-null mergeBase narrowed its web browser tests to that base, so it can only answer
+    // a request with the exact same mergeBase. An un-narrowed job (mergeBase === null) compared against origin/main and
+    // still covers the whole tree. Pre-review requests want an un-narrowed check (wantMergeBase === null), so a narrowed
+    // merge job never answers them either.
+    const wantMergeBase = input.kind === "merge" ? (input.mergeBase ?? null) : null;
+    const sameBase = (j: CheckJob) => j.mergeBase === null || j.mergeBase === wantMergeBase;
+    const passed = sameTree.find((j) => j.state === "passed" && wide(j) && listScanned(j) && sameBase(j));
     if (passed) return { job: passed, reused: "passed" };
     // The same ticket already has a live job on this tree that can answer: it is the answer (BOS-1412). Asking again
     // for code that is already waiting must never cancel or re-queue it: the agent re-reading its own position used to
-    // send the job to the back of a long line. It must be wide enough and, for a merge request, list-scanned unless it is
-    // still queued (it gets lifted to merge below, so it does get the list).
-    const live = sameTree.find((j) => j.ticketId === input.ticketId && j.state !== "passed" && wide(j) && (listScanned(j) || j.state === "queued"));
+    // send the job to the back of a long line. It must be wide enough, cover the same mergeBase, and for a merge request
+    // be list-scanned unless it is still queued (it gets lifted to merge below, so it does get the list).
+    const live = sameTree.find((j) => j.ticketId === input.ticketId && j.state !== "passed" && wide(j) && (listScanned(j) || j.state === "queued") && sameBase(j));
     if (live) {
       // A merge request lifts a live pre-review job on the same tree to merge, so the gate's wait is not spent behind quick checks.
       // BOS-1390: the lift is guarded on state = 'queued' too. A pump holds a different lock (check_jobs_claim), so it can claim
@@ -347,7 +353,7 @@ export function checkQueue(db: Db) {
         scope,
         commit: input.commit,
         tree: input.tree,
-        mergeBase: input.kind === "merge" ? (input.mergeBase ?? null) : null,
+        mergeBase: wantMergeBase,
         command: input.command ?? null,
         priority: input.priority ?? 1,
         fixesMain: input.fixesMain ?? false,
