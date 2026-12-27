@@ -973,6 +973,9 @@ export async function buildApp(opts: AppOptions) {
     planShares: () => planShareAccuracy(db, new Date()),
     addons: addonFacts,
     hostFacts: () => hostFacts.sync(),
+    // BOS-4721: the same stored host reports the Server health disk card reads.
+    dockerDf: () => hostFacts.dockerDf(),
+    backupsReport: () => hostFacts.backupsReport(),
     commit: process.env.BOSSMAN_COMMIT || "dev",
     startedAt: new Date(STARTED_AT),
     now: opts.now,
