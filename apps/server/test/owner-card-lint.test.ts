@@ -3,12 +3,12 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite, type Db } from "../src/db/client.js";
-import { decisions, runs, wakes } from "../src/db/schema.js";
+import { decisions, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { checkAsk } from "../src/services/decisions.js";
 import { lintOwnerSteps, sh, step, type CardLint, type SelfDeployFacts } from "../src/services/steps.js";
@@ -322,11 +322,21 @@ describe("R6: the server's name comes from the host report, never a remembered o
     expect(r.lint?.warn.some((w) => /isn't known to Boss Man yet/.test(w.problem))).toBe(true);
   });
 
-  it("R6 tells an agent naming an unrecorded host to pass newHost rather than point it at the server (BOS-4483)", () => {
-    const f = lintOwnerSteps([step("Look at the new machine: this prints nothing.", sh("df -h", { host: "spare-box", as: "root" }))], { hosts: HOSTS, serverHost: "Docker01" }).refuse.filter((x) => x.rule === "R6");
-    expect(f).toHaveLength(1);
-    expect(f[0]!.problem).toMatch(/runs on "spare-box", but Boss Man runs on "Docker01"/);
-    expect(f[0]!.problem).toMatch(/If this is a new machine, pass newHost; the card goes to the CEO to confirm/);
+  it("R6 tailors its newHost hint to the caller rather than pointing a new machine at the server (BOS-4483)", () => {
+    const steps = [step("Look at the new machine: this prints nothing.", sh("df -h", { host: "spare-box", as: "root" }))];
+    const agent = lintOwnerSteps(steps, { hosts: HOSTS, serverHost: "Docker01", newHostMode: "agent" }).refuse.filter((x) => x.rule === "R6");
+    expect(agent).toHaveLength(1);
+    expect(agent[0]!.problem).toMatch(/runs on "spare-box", but Boss Man runs on "Docker01"/);
+    expect(agent[0]!.problem).toMatch(/If this is a new machine, pass newHost; the card goes to the CEO to confirm\./);
+    const ceo = lintOwnerSteps(steps, { hosts: HOSTS, serverHost: "Docker01", newHostMode: "ceo" }).refuse.filter((x) => x.rule === "R6");
+    expect(ceo).toHaveLength(1);
+    expect(ceo[0]!.problem).toMatch(/If this is a new machine, pass newHost\./);
+    expect(ceo[0]!.problem).not.toMatch(/goes to the CEO/);
+    // Callers with no newHost input (ownerSetup, escalate) still don't point a new machine at the server, without mentioning newHost.
+    const plain = lintOwnerSteps(steps, { hosts: HOSTS, serverHost: "Docker01" }).refuse.filter((x) => x.rule === "R6");
+    expect(plain).toHaveLength(1);
+    expect(plain[0]!.problem).toMatch(/and has no record of "spare-box"\. For the server itself, use host="Docker01"/);
+    expect(plain[0]!.problem).not.toMatch(/pass newHost/);
   });
 
   it("refuses a name other than newHost on a new-host card (DR-046)", () => {
@@ -714,13 +724,22 @@ describe("raise_decision checks the owner's steps", () => {
     const ticket = (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Set up the spare box" })).json() as { id: string };
     const steps = [step("Look at the new machine: this prints nothing.", sh("df -h", { host: "spare-box", as: "root" }))];
     const w = await c.mcp(c.worker.id);
+    const ceo = await c.mcp(c.ceo.id);
+    // Without newHost, R6 tailors the hint to the caller: non-CEO hears it goes to the CEO; CEO does not.
+    const refusedWorker = await w.callTool({ name: "raise_decision", arguments: card(steps, { blocksTicketId: ticket.id, question: "Set up the spare box?" }) });
+    expect(isError(refusedWorker)).toBe(true);
+    expect(textOf(refusedWorker)).toMatch(/If this is a new machine, pass newHost; the card goes to the CEO to confirm\./);
+    const refusedCeo = await ceo.callTool({ name: "raise_decision", arguments: card(steps, { blocksTicketId: ticket.id, question: "Set up the spare box?" }) });
+    expect(isError(refusedCeo)).toBe(true);
+    expect(textOf(refusedCeo)).toMatch(/If this is a new machine, pass newHost\./);
+    expect(textOf(refusedCeo)).not.toMatch(/goes to the CEO/);
     const raised = await w.callTool({
       name: "raise_decision",
       arguments: card(steps, { newHost: "spare-box", blocksTicketId: ticket.id, question: "Set up the spare box?" }),
     });
     expect(isError(raised)).toBe(false);
     expect(textOf(raised)).toMatch(/sent to the CEO to confirm the new host "spare-box"/);
-    const rows = await c.db.select().from(decisions);
+    const rows = (await c.db.select().from(decisions)).filter((x) => x.kind === "question" && x.raisedByAgentId === c.worker.id);
     expect(rows).toHaveLength(1);
     const d = rows[0]!;
     expect(d).toMatchObject({ status: "open", tier: "ceo" });
@@ -729,7 +748,6 @@ describe("raise_decision checks the owner's steps", () => {
     expect(ctx0.hostConfirm).toEqual({ host: "spare-box" });
     expect(ctx0.ladder).toMatchObject({ rung: "ceo", topRung: "ceo" });
     // Only the CEO sees it; the owner's view and queue do not list it, and its time running out never hands it over.
-    const ceo = await c.mcp(c.ceo.id);
     expect(textOf(await ceo.callTool({ name: "decisions", arguments: { action: "list" } }))).toContain(d.id);
     expect(textOf(await ceo.callTool({ name: "decisions", arguments: { action: "list", view: "owner" } }))).not.toContain(d.id);
     expect(((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((x) => x.id)).not.toContain(d.id);
@@ -759,13 +777,44 @@ describe("raise_decision checks the owner's steps", () => {
     });
     expect(isError(reissued)).toBe(false);
     expect(textOf(reissued)).toMatch(/Reissued as decision/);
-    const after = await c.db.select().from(decisions);
+    const after = (await c.db.select().from(decisions)).filter((x) => x.kind === "question" && x.raisedByAgentId === c.worker.id);
     expect(after.find((x) => x.id === d.id)!.status).toBe("withdrawn");
     const fresh = after.find((x) => x.id !== d.id)!;
     expect(fresh).toMatchObject({ status: "open", tier: "owner" });
     const ownerIds = ((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((x) => x.id);
     expect(ownerIds).toContain(fresh.id);
     expect(ownerIds).not.toContain(d.id);
+  });
+
+  it("BOS-4483: the CEO can withdraw an unconfirmed new-host card (with steps and ownerOnly), freeing its ticket and waking the raiser", async () => {
+    const c = (ctx = await setup());
+    const project = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Spare box" })).json() as { id: string };
+    const ticket = (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Set up the spare box", assigneeAgentId: c.worker.id })).json() as { id: string };
+    const steps = [step("Look at the new machine: this prints nothing.", sh("df -h", { host: "spare-box", as: "root" }))];
+    const w = await c.mcp(c.worker.id);
+    const raised = await w.callTool({
+      name: "raise_decision",
+      arguments: card(steps, { newHost: "spare-box", ownerOnly: "host", blocksTicketId: ticket.id, question: "Set up the spare box?" }),
+    });
+    expect(isError(raised)).toBe(false);
+    const d = (await c.db.select().from(decisions)).find((x) => x.kind === "question" && x.raisedByAgentId === c.worker.id)!;
+    expect(d).toMatchObject({ status: "open", tier: "ceo" });
+    expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticket.id)))[0]!.state).toBe("blocked");
+    const ceo = await c.mcp(c.ceo.id);
+    const reason = "Not the owner's machine: spare-box is an old lab host we retired.";
+    const withdrawn = await ceo.callTool({
+      name: "decisions",
+      arguments: { action: "withdraw", id: d.id, note: reason, replacedBy: "none" },
+    });
+    expect(isError(withdrawn)).toBe(false);
+    expect((await c.db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, d.id)))[0]!.status).toBe("withdrawn");
+    expect((await c.db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticket.id)))[0]!.state).toBe("ready");
+    expect(await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, d.id))).toHaveLength(0);
+    const raiserWakes = await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id));
+    expect(raiserWakes.filter((x) => x.reason === "decision answered")).toEqual([
+      expect.objectContaining({ ticketId: ticket.id, note: expect.stringMatching(/did not confirm the new host "spare-box"[\s\S]*Not the owner's machine/) }),
+    ]);
+    expect(raiserWakes.filter((x) => x.reason === "unblocked")).toHaveLength(0);
   });
 
   it("BOS-4483: even a dropped CEO wake keeps an unconfirmed new-host card off the owner's queue", async () => {
@@ -795,11 +844,11 @@ describe("raise_decision checks the owner's steps", () => {
     const w = await c.mcp(c.worker.id);
     const raised = await w.callTool({ name: "raise_decision", arguments: card(steps, { newHost: "spare-box", question: "Set up the spare box?" }) });
     expect(isError(raised)).toBe(false);
-    const d = (await c.db.select().from(decisions))[0]!;
+    const d = (await c.db.select().from(decisions)).find((x) => x.kind === "question" && x.raisedByAgentId === c.worker.id)!;
     expect(d).toMatchObject({ status: "open", tier: "ceo" });
     const ladder = (d.context as { ladder?: { rung?: string; topRung?: string; parked?: string } }).ladder;
     expect(ladder).toMatchObject({ rung: "ceo", topRung: "ceo", parked: expect.stringContaining("wake was dropped") });
     expect(((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((x) => x.id)).not.toContain(d.id);
-    expect((await c.db.select().from(wakes).where(eq(wakes.reason, "ceo reply")))[0]).toMatchObject({ status: "dropped" });
+    expect((await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, "ceo reply"))))[0]).toMatchObject({ status: "dropped" });
   });
 });

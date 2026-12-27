@@ -4127,8 +4127,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // proposal the CEO itself made, before anyone answered it, takes no choice away. The card is open (checked above),
       // so nobody has answered it, and it must name this CEO as its author. The withdraw note still goes to the audit list.
       const ownProposal = CEO_OWN_PROPOSAL_TYPES.has(ctx.type) && (ctx as { byAgentId?: string }).byAgentId === input.agentId;
+      // BOS-4483: an agent's unconfirmed new-host card stays on the CEO's tier for the CEO to confirm (reissue with newHost)
+      // or reject (withdraw), even when it has steps or ownerOnly. The note is required and sent to the raiser below.
+      const unconfirmedHost = ctx.type === "question" && !!ctx.hostConfirm?.host && d.tier === "ceo";
       if (ownProposal) {
         // Allowed whether or not the card is stale.
+      } else if (unconfirmedHost) {
+        // Allowed whether or not the card is stale; the card never reached the owner.
       } else if (coveringMergeCard) {
         // BOS-4263: allowed while the named shared-fault or GitHub CI-pause card is open; the ticket stays held on it below.
       } else if (staleOnly) {
@@ -4181,6 +4186,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // open card when there is one, so the owner's surviving question still holds it, and drop it
       // otherwise. A ticket is never blocked on a decision nobody can answer.
       const freed = await db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, d.id));
+      const releasedTickets: Array<{ id: string; assigneeAgentId: string | null }> = [];
       if (freed.length) {
         // BOS-3183: a card replaced by another hands its holds to that card, so the ticket still waits on the question.
         const subject = replacingCard || coveringMergeCard ? null : await cardSubject(d);
@@ -4193,7 +4199,27 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           } else {
             await db.delete(ticketDependencies).where(eq(ticketDependencies.id, f.id));
           }
-          await releaseIfFree(f.blockedTicketId);
+          // BOS-4483: for an unconfirmed new-host card we wake the raiser below with the CEO's reason; defer the
+          // generic unblocked wake so the raiser is not woken twice on the same ticket.
+          const released = await releaseIfFree(f.blockedTicketId, !unconfirmedHost);
+          if (released) releasedTickets.push(released);
+        }
+      }
+      if (unconfirmedHost && wake) {
+        const host = ctx.hostConfirm!.host;
+        const onTicketId = freed[0]?.blockedTicketId ?? (typeof ctx.ticketId === "string" ? ctx.ticketId : null);
+        if (d.raisedByAgentId) {
+          await wake({
+            agentId: d.raisedByAgentId,
+            ticketId: onTicketId,
+            reason: "decision answered",
+            note: `${ceo.name} did not confirm the new host "${host}" and withdrew your card "${d.question.slice(0, 1000)}" (${d.id}): ${note}`.slice(0, 4000),
+          });
+        }
+        for (const t of releasedTickets) {
+          if (t.assigneeAgentId && !(t.assigneeAgentId === d.raisedByAgentId && t.id === onTicketId)) {
+            await wake({ agentId: t.assigneeAgentId, ticketId: t.id, reason: "unblocked", note: await unblockedNote(db, t.id) });
+          }
         }
       }
       return { id: d.id, name: ceo.name };

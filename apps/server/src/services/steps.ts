@@ -79,7 +79,7 @@ const ADDON_STATE_WORDS: Record<AddonState, string> = { not_set_up: "not set up"
  * up and that Boss Man has no record for yet (`newHost`, DR-046), the card's options, and the machine's own update
  * card for R15 (DR-036) with the drain in progress (`selfDeploy.hold`, for R16, DR-046 part 2). Each may be absent,
  * and then that rule only checks what it can without them. */
-export type LintFacts = { /** The host's compose files, blue/green state and live colour, for R31 (compose-steps.ts); absent: R31 stays quiet. */ compose?: ComposeFacts; addons?: AddonFacts; setsUp?: Addon; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; options?: readonly string[]; selfDeploy?: SelfDeployFacts; /** Ticket image id (lower case) → created-at, for R19's 30-day rule; absent when the caller couldn't look them up. */ images?: Record<string, string>; /** Sites (siteKey) whose docs misled the owner → when (ISO), for R19b; absent when the caller has no record to give. */ mismatchedSites?: Record<string, string>; /** The clock for R19; tests set it. */ now?: Date; /** BOS-3262: another company's own product names (otherProducts); a step naming one skips R7 and R8. Absent for Boss Man Co. */ products?: readonly string[]; /** BOS-3680: the company's real project names (projectNames); a path "Projects → X" must name one of them (R8). Absent: any word under Projects passes as a project. */ projects?: readonly string[]; /** BOS-3680: override OWNER_SECTIONS; tests set it. */ sections?: Record<string, readonly string[]>; /** BOS-4557: the card's question text, so R19d can check its first line when nobody on our side can open the page. */ question?: string; /** BOS-4557: what the writer tried first, so R19d catches an unopenable page mentioned only there. */ triedFirst?: string };
+export type LintFacts = { /** The host's compose files, blue/green state and live colour, for R31 (compose-steps.ts); absent: R31 stays quiet. */ compose?: ComposeFacts; addons?: AddonFacts; setsUp?: Addon; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; /** BOS-4483: who is calling a tool that accepts newHost ("agent" or "ceo"); absent when the caller has no newHost input (ownerSetup, escalate). */ newHostMode?: "agent" | "ceo"; options?: readonly string[]; selfDeploy?: SelfDeployFacts; /** Ticket image id (lower case) → created-at, for R19's 30-day rule; absent when the caller couldn't look them up. */ images?: Record<string, string>; /** Sites (siteKey) whose docs misled the owner → when (ISO), for R19b; absent when the caller has no record to give. */ mismatchedSites?: Record<string, string>; /** The clock for R19; tests set it. */ now?: Date; /** BOS-3262: another company's own product names (otherProducts); a step naming one skips R7 and R8. Absent for Boss Man Co. */ products?: readonly string[]; /** BOS-3680: the company's real project names (projectNames); a path "Projects → X" must name one of them (R8). Absent: any word under Projects passes as a project. */ projects?: readonly string[]; /** BOS-3680: override OWNER_SECTIONS; tests set it. */ sections?: Record<string, readonly string[]>; /** BOS-4557: the card's question text, so R19d can check its first line when nobody on our side can open the page. */ question?: string; /** BOS-4557: what the writer tried first, so R19d catches an unopenable page mentioned only there. */ triedFirst?: string };
 
 /**
  * BOS-3262: whether a step's sentences name one of the company's own products (its name or a project's, as a whole word,
@@ -1401,7 +1401,7 @@ export function lintOwnerSteps(steps: string[], facts?: LintFacts | HostFacts[],
     }
     for (const problem of screens.r8) refuse.push({ step, rule: "R8", problem });
     for (const problem of screens.r13) refuse.push({ step, rule: "R13", problem });
-    const host = lintHost(blockPieces, step, given.hosts, given.serverHost, given.newHost, staged, step === 1);
+    const host = lintHost(blockPieces, step, given.hosts, given.serverHost, given.newHost, given.newHostMode, staged, step === 1);
     refuse.push(...host.refuse);
     warn.push(...host.warn);
     for (const c of code) refuse.push(...gitUmaskFindings(step, c));
@@ -1723,7 +1723,7 @@ function modeOpensUp(p: Prog): boolean {
  * `cp`/`rsync` by the login); and a block that opens a backup folder to everyone is refused.
  * `staged` carries the folders earlier blocks made readable, so the check runs across the whole card.
  */
-function lintHost(blockPieces: Array<Extract<StepPiece, { type: "command" }>>, step: number, hosts: HostFacts[] | undefined, serverHost: string | null | undefined, newHost: string | undefined, staged: Map<string, Set<string>>, first: boolean): { refuse: LintFinding[]; warn: LintFinding[] } {
+function lintHost(blockPieces: Array<Extract<StepPiece, { type: "command" }>>, step: number, hosts: HostFacts[] | undefined, serverHost: string | null | undefined, newHost: string | undefined, newHostMode: "agent" | "ceo" | undefined, staged: Map<string, Set<string>>, first: boolean): { refuse: LintFinding[]; warn: LintFinding[] } {
   const refuse: LintFinding[] = [];
   const warn: LintFinding[] = [];
   // R6 runs only when the caller has the host facts (BOS-427): `checkAsk` always passes them, so every card is
@@ -1743,13 +1743,18 @@ function lintHost(blockPieces: Array<Extract<StepPiece, { type: "command" }>>, s
    * new host match case-insensitively. */
   const named = blockPieces.find((p) => p.where !== undefined && !hosts.some((h) => h.name === p.where!.host) && !(ownName !== null && p.where.host.toLowerCase() === ownName.toLowerCase()) && !isSetUp(p.where.host))?.where?.host;
   if (named !== undefined) {
+    // BOS-4483: don't point a new machine at the server's own host. Tailor the newHost hint to callers that accept it.
+    const newHostHint = setUpName
+      ? ""
+      : newHostMode === "agent"
+        ? ` If this is a new machine, pass newHost; the card goes to the CEO to confirm.`
+        : newHostMode === "ceo"
+          ? ` If this is a new machine, pass newHost.`
+          : "";
     if (ownName) {
-      // BOS-4483: don't point a new machine at the server's own host. Say how to mark it as a new host instead.
-      const newHostHint = setUpName ? "" : ` If this is a new machine, pass newHost; the card goes to the CEO to confirm.`;
       return { refuse: [{ step, rule: "R6", problem: `runs on "${named}", but Boss Man runs on "${ownName}"${setUpName ? "" : ` and has no record of "${named}"`}.${newHostHint} For the server itself, use host="${ownName}" in the block` }], warn };
     }
     // No report yet (no deployer, or it hasn't ticked): the name can't be confirmed, so the card says so instead.
-    const newHostHint = setUpName ? "" : ` If this is a new machine, pass newHost; the card goes to the CEO to confirm.`;
     return { refuse, warn: [...warn, { step, rule: "warn" as const, problem: `runs on "${named}", but Boss Man has no host report yet, so it can't confirm that is the server it runs on. Check it is, then go on.${newHostHint}` }] };
   }
   // A block on the host this card is setting up (DR-046): said plainly on the card, and the first step must only
