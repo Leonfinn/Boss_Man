@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { BLOCKED_DATE_MAX_DAYS, BLOCKED_UNTIL_MAX_DAYS } from "../src/watchdog.js";
-import { CARRY_ON_MINUTES, HOW_TO_RUN_CHECK, HOW_TO_WAIT, QUICK_CHECK_MEDIAN_MINUTES, QUICK_CHECK_SLOW_MINUTES, QUICK_CHECK_TIME_TEXT } from "../src/agent-howto.js";
+import { CARRY_ON_MINUTES, HOW_TO_RUN_CHECK, HOW_TO_WAIT, QUICK_CHECK_MEDIAN_MINUTES, QUICK_CHECK_SLOW_MINUTES, QUICK_CHECK_TIME_TEXT, WHEN_TO_RECORD_FAILURE } from "../src/agent-howto.js";
 import { STARTER_RULES_ALL, STARTER_RULES_CODE } from "../src/starter-rules.js";
 import { CEO_TEMPLATE } from "../src/agent-templates.js";
 
@@ -62,5 +62,20 @@ describe("how to run your check", () => {
     expect(QUICK_CHECK_MEDIAN_MINUTES).toBe(11.3);
     expect(QUICK_CHECK_SLOW_MINUTES).toBe(22.8);
     expect(QUICK_CHECK_TIME_TEXT).toContain("about 11 minutes (1 in 10 take 23 or more)");
+  });
+});
+
+describe("recording a check failure's cause (BOS-4708)", () => {
+  it("tells agents when to use record_failure: a proven cause that is not the ticket's own change", () => {
+    expect(WHEN_TO_RECORD_FAILURE).toMatch(/proven cause that is not the ticket's own change/);
+    expect(WHEN_TO_RECORD_FAILURE).toMatch(/a flaky test or a machine fault/);
+    expect(WHEN_TO_RECORD_FAILURE).toContain("tickets record_failure");
+  });
+
+  it("is one sentence carried the same way in the shared how-to, the code starter rules and CLAUDE.md", () => {
+    expect(HOW_TO_RUN_CHECK).toContain(WHEN_TO_RECORD_FAILURE);
+    expect(STARTER_RULES_CODE.filter((r) => r.includes(WHEN_TO_RECORD_FAILURE))).toHaveLength(1);
+    expect(handIn).toContain(WHEN_TO_RECORD_FAILURE);
+    expect(handIn).toContain(`> ${HOW_TO_RUN_CHECK}`);
   });
 });
