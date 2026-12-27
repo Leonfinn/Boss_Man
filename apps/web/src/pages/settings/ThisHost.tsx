@@ -3,6 +3,7 @@ import { ADDRESS_GUARD_UNPROVEN, ADDRESS_OPEN_ALLOWS, ADDRESS_SSH_ALLOWS, ADDRES
 import { api } from "../../api";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
+import { GuideLink } from "../../guide-links";
 import { factDisplayValue, isFailingCheck, NORMALLY_EMPTY_FACTS, OWNER_FACT_LABELS, STOPPED_CONTAINERS_KEY, problemText, stagingFaultLine, stoppedAddonLine, stoppedContainerNames, warningAdvice, type HostFactsView } from "../../host-facts-display";
 import { Section, useAction } from "./shared";
 
@@ -533,11 +534,17 @@ export function ServerCopies({ b, movedAway }: { b: Extract<BlueGreen, { enabled
         <>
           <dt>Note</dt>
           <dd data-testid="copy-down-note">
-            {movedAway
-              ? "This copy was moved to another machine and is held back on purpose, so it is not in charge here. That is right when the live copy now runs on the new machine. To bring this copy back, follow \"Clearing the mark\" in the move guide."
-              : b.colours.find((c) => c.colour === b.self)?.role === "leader"
-                ? "One of the two server copies is not running, so there is nothing to switch back to. This is normal after a finished update (the old copy is stopped on purpose); if it is not, check the last update's result."
-                : "This copy is not in charge and the other copy is not running, so nothing is in charge. Start the live copy on the host; the update's alert lists the exact steps. If both copies are stopped this page cannot load at all, so use that alert."}
+            {movedAway ? (
+              "This copy was moved to another machine and is held back on purpose, so it is not in charge here. That is right when the live copy now runs on the new machine. To bring this copy back, follow \"Clearing the mark\" in the move guide."
+            ) : b.colours.find((c) => { return c.colour === b.self; })?.role === "leader" ? (
+              <>
+                One of the two server copies is not running. This is normal after a finished update: the previous version is stopped on purpose and replaced at the next update. Boss Man only switches back by itself during the 15-minute watch just after an update, and there is no switch back in the app after that. To return to an earlier version, see{" "}
+                <GuideLink slug="updates-and-backups" anchor="go-back-to-an-earlier-version">Go back to an earlier version</GuideLink>{" "}
+                in Updating and backups. If this is not just after an update, check the last update's result.
+              </>
+            ) : (
+              "This copy is not in charge and the other copy is not running, so nothing is in charge. Start the live copy on the host; the update's alert lists the exact steps. If both copies are stopped this page cannot load at all, so use that alert."
+            )}
           </dd>
         </>
       )}

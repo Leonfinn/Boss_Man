@@ -56,7 +56,7 @@ import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_ENGAGEMENTS_REASON, IDLE_SLOT_R
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { PLAN_GRACE_MS, planHoldsAlerts } from "./ceo-plan.js";
 import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
-import { checkPassedSince, lastAttemptCancelled } from "./merge-line.js";
+import { checkPassedSince, lastAttemptCancelled, lineEvent } from "./merge-line.js";
 import { STALE_BLOCKER_CLEANUP_NOTE } from "./queue-cleanup.js";
 import { BANNER_FAULT_KINDS } from "./line-faults.js";
 import { waitingForSeat } from "./merge-train.js";
@@ -1357,6 +1357,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         const since = heldSince ?? t;
         capClock.set(ticket.id, since);
         heldByCap.set(ticket.id, since);
+        // BOS-4217: record the wait on the merge line with its reason, so the reading can tell the restart cap from a full
+        // merge queue. Starting again writes a newer passive "attempt" row (so it is no longer read as waiting), and the hold
+        // ends at the next state change: a new seat hold, a check queued, or the ticket leaving or merging.
+        await lineEvent(db, { id: ticket.id, companyId: ticket.companyId }, { event: "hold_started", hold: "train", why: "interrupted", note: "waiting to restart after the server restart, a few restarts at a time" });
         continue;
       }
       // BOS-4010: held for the limit (an hour). The card is raised before the start, so a start that fails below still reports
