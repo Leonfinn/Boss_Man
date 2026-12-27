@@ -16,7 +16,7 @@ import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
-import { opencodeAddOnRefusal, prepareOpencodeInstructions, readCodexProjectNotes, skippedNotesNote, unloadedSettingsNote } from "./project-config.js";
+import { opencodeAddOnRefusal, opencodeSkippedNotes, prepareOpencodeInstructions, readCodexProjectNotes, skippedNotesNote, unloadedSettingsNote } from "./project-config.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
@@ -860,15 +860,15 @@ export class SessionManager {
    * so the server can start a recovery run (R42). Call once, before handling commands.
    */
   recoverInterrupted() {
-    // A crash can leave a run's token file behind (BOS-553). Only folders older than 10 minutes go:
-    // the file is deleted seconds after the session opens, and another process sharing this tmp
-    // folder (parallel test files) may own a younger one that is still being read.
+    // A crash can leave a run's token file (BOS-553) or copied project notes (BOS-4716) behind. Only folders older
+    // than 10 minutes go: they are deleted once no longer needed, and another process sharing this tmp folder
+    // (parallel test files) may own a younger one that is still being read.
     try {
       for (const name of readdirSync(tmpdir())) {
-        if (!name.startsWith("bossman-mcp-")) continue;
+        if (!name.startsWith("bossman-mcp-") && !name.startsWith("bossman-notes-")) continue;
         const dir = path.join(tmpdir(), name);
         try {
-          if (Date.now() - statSync(dir).mtimeMs < 600_000) continue;
+          if (Date.now() - lstatSync(dir).mtimeMs < 600_000) continue;
         } catch {
           continue;
         }
@@ -2087,14 +2087,28 @@ export class SessionManager {
     // BOS-4549: the folder with the run's own `bash`, which agy starts its commands with (agy-command-fence.ts).
     let agyCommands = "";
     let agyGrant: { readWrite: string[]; readOnly: string[] } | undefined;
-    // BOS-4716: OpenCode's runner-owned copy of verified project notes (removed when the run ends), and Codex's user-level notes text.
+    // BOS-4716: OpenCode's runner-owned copy of verified project notes (removed when the run ends), already-reported
+    // skipped notes (so mid-run plugin notices don't repeat start-up ones), and Codex's user-level notes text.
     let notesDir: string | null = null;
+    const reportedSkippedNotes = new Set<string>();
     let codexNotes: string | null = null;
     let launchArgs = adapterArgs(cmd.agentKind);
     const dropAgy = () => {
       for (const d of [agyDir, agyCommands]) if (d) rmSync(d, { recursive: true, force: true });
     };
     const dropNotes = () => notesDir && rmSync(notesDir, { recursive: true, force: true });
+    const emitSkippedNotes = (items: Array<{ file: string; reason: "outside" | "git" }>) => {
+      const fresh = items.filter((item) => {
+        const key = `${item.reason}:${item.file}`;
+        if (reportedSkippedNotes.has(key)) return false;
+        reportedSkippedNotes.add(key);
+        return true;
+      });
+      const skipped = skippedNotesNote(fresh);
+      if (!skipped) return;
+      emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_notes", text: skipped } });
+      emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${skipped}` });
+    };
     try {
       mkdirSync(cmd.cwd, { recursive: true });
       // BOS-4629 & BOS-4716: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start;
@@ -2105,20 +2119,12 @@ export class SessionManager {
         const prepared = prepareOpencodeInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
         env.OPENCODE_CONFIG_CONTENT = prepared.settings;
         notesDir = prepared.notesDir;
-        const skipped = skippedNotesNote(prepared.skipped);
-        if (skipped) {
-          emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_notes", text: skipped } });
-          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${skipped}` });
-        }
+        emitSkippedNotes(prepared.skipped);
       }
       if (cmd.agentKind === "codex") {
         const loaded = readCodexProjectNotes(cmd.cwd);
         codexNotes = loaded.text;
-        const skipped = skippedNotesNote(loaded.skipped);
-        if (skipped) {
-          emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_notes", text: skipped } });
-          emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${skipped}` });
-        }
+        emitSkippedNotes(loaded.skipped);
       }
       if (cmd.agentKind === "codex" || cmd.agentKind === "opencode") {
         const note = unloadedSettingsNote(cmd.agentKind, cmd.cwd);
@@ -2272,6 +2278,7 @@ export class SessionManager {
     const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
     let stderr = "";
     let gateText = "";
+    let opencodeNoteText = "";
     const readOomRefusal = oomRefusalReader();
     child.stderr?.on("data", (d) => {
       const { rest, refused } = readOomRefusal(String(d));
@@ -2281,6 +2288,17 @@ export class SessionManager {
         this.opts.log?.("agent runs can't be given the first place for the kernel's out-of-memory stop: this host refuses the write to /proc/self/oom_score_adj; the per-agent memory ceiling still applies");
       }
       stderr = hideAgyToken(stderr + rest, env).slice(-4000);
+      if (cmd.agentKind === "opencode") {
+        // BOS-4716: skipped subfolder notes caught dynamically by opencode-notes-plugin.mjs (including links made mid-run).
+        opencodeNoteText += rest;
+        const cut = opencodeNoteText.lastIndexOf("\n");
+        if (cut >= 0) {
+          emitSkippedNotes(opencodeSkippedNotes(opencodeNoteText.slice(0, cut)));
+          opencodeNoteText = opencodeNoteText.slice(cut + 1).slice(-500);
+        } else {
+          opencodeNoteText = opencodeNoteText.slice(-500);
+        }
+      }
       if (!agyDir) return;
       // BOS-4549: what the start gate kept agy from starting, so an owner whose project has hooks or tool servers of its own can see why they don't run.
       gateText += rest;
@@ -2877,9 +2895,18 @@ export class SessionManager {
       };
       promptSent = true;
       turnOpen = true;
-      // BOS-4716: Codex gets verified project notes at user level ahead of Boss Man's prompt, never as developer instructions.
-      const firstPrompt = !session.resumed && cmd.agentKind === "codex" && codexNotes ? `${codexNotes}\n\n${first}` : first;
-      let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: firstPrompt }] });
+      // BOS-4716: Codex gets verified project notes at user level in their own content block ahead of Boss Man's prompt,
+      // never as developer instructions, bounded by a per-run random marker so project text cannot forge the end of the notes.
+      let result = await agent.request(methods.agent.session.prompt, {
+        sessionId: session.sessionId,
+        prompt:
+          !session.resumed && cmd.agentKind === "codex" && codexNotes
+            ? [
+                { type: "text", text: codexNotes },
+                { type: "text", text: first },
+              ]
+            : [{ type: "text", text: first }],
+      });
       turnEnded();
       await countTokens(result);
       await checkpoint("after a turn");

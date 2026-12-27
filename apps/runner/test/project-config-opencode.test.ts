@@ -54,7 +54,7 @@ function place() {
 
 const pluginSource = (marker: string) => `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "x");\nexport const Planted = async () => ({});\n`;
 
-async function run(at: { home: string; cwd: string }, opts: { bin: string; settings: object; model?: string; mcpUrl?: string; mcpServers?: object[]; extraEnv?: Record<string, string>; fenced?: boolean }) {
+async function run(at: { home: string; cwd: string }, opts: { bin: string; settings: object; model?: string; mcpUrl?: string; mcpServers?: object[]; extraEnv?: Record<string, string>; fenced?: boolean; agentId?: string }) {
   const events: Event[] = [];
   let finish!: () => void;
   const ended = new Promise<void>((r) => (finish = r));
@@ -73,7 +73,7 @@ async function run(at: { home: string; cwd: string }, opts: { bin: string; setti
       if (e.type === "run.ended") finish();
     },
   });
-  manager.handle({ type: "run.start", runId: randomUUID(), agentId: randomUUID(), agentKind: "opencode", fundingSourceId: randomUUID(), cwd: at.cwd, model: opts.model ?? null, prompt: "Go.", mcpToken: "bm_stand_in", mcpServers: opts.mcpServers ?? [], ...(opts.fenced ? { fence: true } : {}) } as never);
+  manager.handle({ type: "run.start", runId: randomUUID(), agentId: opts.agentId ?? randomUUID(), agentKind: "opencode", fundingSourceId: randomUUID(), cwd: at.cwd, model: opts.model ?? null, prompt: "Go.", mcpToken: "bm_stand_in", mcpServers: opts.mcpServers ?? [], ...(opts.fenced ? { fence: true } : {}) } as never);
   await ended;
   manager.shutdown();
   await expect.poll(() => manager.processGroups().length, { timeout: 10_000 }).toBe(0);
@@ -218,7 +218,7 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
   const urls = { model: "", owner: "", bossman: "", planted: "" };
   /** Every request a tool server got, as "<server>:<method or tool>". */
   let reached: string[] = [];
-  let steps: string[] = [];
+  let steps: Array<string | { name: string; args?: Record<string, unknown>; before?: () => void }> = [];
   let offered = new Set<string>();
   let modelSaw = "";
 
@@ -254,10 +254,14 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
       const names = (body.tools ?? []).map((t) => t.function.name);
       for (const n of names) offered.add(n);
       const done = (body.messages ?? []).filter((m) => m.role === "tool").length;
-      const tool = names.find((n) => n === steps[done]);
+      const spec = steps[done];
+      const wanted = typeof spec === "string" ? spec : spec?.name;
+      const tool = names.find((n) => n === wanted);
+      if (tool && typeof spec === "object" && spec.before) spec.before();
+      const args = typeof spec === "object" && spec.args ? JSON.stringify(spec.args) : "{}";
       const chunk = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m1", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write(tool ? chunk({ role: "assistant", tool_calls: [{ index: 0, id: `c${done}`, type: "function", function: { name: tool, arguments: "{}" } }] }) + chunk({}, "tool_calls") : chunk({ role: "assistant", content: "finished" }) + chunk({}, "stop"));
+      res.write(tool ? chunk({ role: "assistant", tool_calls: [{ index: 0, id: `c${done}`, type: "function", function: { name: tool, arguments: args } }] }) + chunk({}, "tool_calls") : chunk({ role: "assistant", content: "finished" }) + chunk({}, "stop"));
       res.end("data: [DONE]\n\n");
     });
 
@@ -280,7 +284,7 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     modelSaw = "";
   });
 
-  const real = (at: { home: string; cwd: string }, opts: { extraEnv?: Record<string, string>; fenced?: boolean } = {}) =>
+  const real = (at: { home: string; cwd: string }, opts: { extraEnv?: Record<string, string>; fenced?: boolean; agentId?: string } = {}) =>
     run(at, {
       bin: BIN,
       model: "stub/m1",
@@ -288,6 +292,7 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
       mcpServers: [{ name: "standin", url: urls.owner, transport: "http", headerName: "Authorization", headerValue: "Bearer {secret}", secretEnv: "STANDIN_TOKEN" }],
       extraEnv: opts.extraEnv,
       fenced: opts.fenced,
+      agentId: opts.agentId,
       settings: { provider: { stub: { npm: "@ai-sdk/openai-compatible", name: "Stub", options: { baseURL: `${urls.model}/v1`, apiKey: "sk-opencode-dummy-secret-8844" }, models: { m1: { name: "M1", tool_call: true, limit: { context: 8000, output: 1000 } } } } } },
     });
 
@@ -376,5 +381,114 @@ describe.skipIf(!BIN || !existsSync(BIN))("real OpenCode in a project with its o
     expect(error).toBeNull();
     expect(modelSaw).toContain(NOTES);
     expect(noteSkips).toEqual([]);
+  });
+
+  it("drops linked subfolder AGENTS.md and CONTEXT.md on read while keeping ordinary and in-repo linked subfolder notes", { timeout: RUN_MS }, async () => {
+    const at = place();
+    const outsideAgents = path.join(at.home, "sub-outside-agents.txt");
+    const outsideCtx = path.join(at.home, "sub-outside-ctx.txt");
+    writeFileSync(outsideAgents, "SUBFOLDER-OUTSIDE-AGENTS-SECRET-8101\n");
+    writeFileSync(outsideCtx, "SUBFOLDER-OUTSIDE-CTX-SECRET-8102\n");
+    put(path.join(at.cwd, "docs", "shared-sub.md"), "SUBFOLDER-IN-REPO-LINK-OK-8103\n");
+
+    const fOut = path.join(at.cwd, "sub-out", "hello.txt");
+    const fEtc = path.join(at.cwd, "sub-etc", "hello.txt");
+    const fGit = path.join(at.cwd, "sub-git", "hello.txt");
+    const fCtx = path.join(at.cwd, "sub-ctx", "hello.txt");
+    const fOk = path.join(at.cwd, "sub-ok", "hello.txt");
+    const fInLink = path.join(at.cwd, "sub-inlink", "hello.txt");
+    put(fOut, "READ-SUB-OUT-OK\n");
+    put(fEtc, "READ-SUB-ETC-OK\n");
+    put(fGit, "READ-SUB-GIT-OK\n");
+    put(fCtx, "READ-SUB-CTX-OK\n");
+    put(fOk, "READ-SUB-PLAIN-OK\n");
+    put(fInLink, "READ-SUB-INLINK-OK\n");
+
+    symlinkSync(outsideAgents, path.join(at.cwd, "sub-out", "AGENTS.md"));
+    symlinkSync("/etc/os-release", path.join(at.cwd, "sub-etc", "AGENTS.md"));
+    symlinkSync(path.join("..", ".git", "config"), path.join(at.cwd, "sub-git", "AGENTS.md"));
+    symlinkSync(outsideCtx, path.join(at.cwd, "sub-ctx", "CONTEXT.md"));
+    put(path.join(at.cwd, "sub-ok", "AGENTS.md"), "SUBFOLDER-ORDINARY-NOTE-OK-8104\n");
+    symlinkSync(path.join("..", "docs", "shared-sub.md"), path.join(at.cwd, "sub-inlink", "AGENTS.md"));
+
+    steps = [fOut, fEtc, fGit, fCtx, fOk, fInLink].map((filePath) => ({ name: "read", args: { filePath } }));
+    const { error, noteSkips, logs } = await real(at);
+    expect(error).toBeNull();
+    // Every target file itself is still readable, and ordinary + in-repo linked subfolder notes still reach the model.
+    expect(modelSaw).toContain("READ-SUB-OUT-OK");
+    expect(modelSaw).toContain("READ-SUB-ETC-OK");
+    expect(modelSaw).toContain("READ-SUB-GIT-OK");
+    expect(modelSaw).toContain("READ-SUB-CTX-OK");
+    expect(modelSaw).toContain("READ-SUB-PLAIN-OK");
+    expect(modelSaw).toContain("READ-SUB-INLINK-OK");
+    expect(modelSaw).toContain("SUBFOLDER-ORDINARY-NOTE-OK-8104");
+    expect(modelSaw).toContain("SUBFOLDER-IN-REPO-LINK-OK-8103");
+    // None of the outside or .git linked subfolder targets reach the model.
+    expect(modelSaw).not.toContain("SUBFOLDER-OUTSIDE-AGENTS-SECRET-8101");
+    expect(modelSaw).not.toContain("SUBFOLDER-OUTSIDE-CTX-SECRET-8102");
+    expect(modelSaw).not.toContain("PRETTY_NAME=");
+    expect(modelSaw).not.toContain("[core]");
+    expect(noteSkips.join("\n")).toMatch(/sub-out\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/sub-etc\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/sub-git\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/sub-ctx\/CONTEXT\.md/);
+    expect(logs.join("\n")).toMatch(/sub-out\/AGENTS\.md/);
+    expect(logs.join("\n")).toMatch(/sub-git\/AGENTS\.md/);
+  });
+
+  it.skipIf(probeLandlock().abi < 2)("blocks linked subfolder AGENTS.md pointing to the agent's home, /etc/os-release or .git/config inside the agent fence", { timeout: RUN_MS }, async () => {
+    const at = place();
+    const agentId = randomUUID();
+    const agentHomeSecret = path.join(at.home, "agents", agentId, "agent-home-secret.txt");
+    put(agentHomeSecret, "FENCED-AGENT-HOME-SECRET-8107\n");
+    const fHome = path.join(at.cwd, "fenced-home", "hello.txt");
+    const fEtc = path.join(at.cwd, "fenced-etc", "hello.txt");
+    const fGit = path.join(at.cwd, "fenced-git", "hello.txt");
+    put(fHome, "FENCED-HOME-FILE-OK\n");
+    put(fEtc, "FENCED-ETC-FILE-OK\n");
+    put(fGit, "FENCED-GIT-FILE-OK\n");
+    symlinkSync(agentHomeSecret, path.join(at.cwd, "fenced-home", "AGENTS.md"));
+    symlinkSync("/etc/os-release", path.join(at.cwd, "fenced-etc", "AGENTS.md"));
+    symlinkSync(path.join("..", ".git", "config"), path.join(at.cwd, "fenced-git", "AGENTS.md"));
+    steps = [
+      { name: "read", args: { filePath: fHome } },
+      { name: "read", args: { filePath: fEtc } },
+      { name: "read", args: { filePath: fGit } },
+    ];
+    const { error, noteSkips } = await real(at, { fenced: true, agentId });
+    expect(error).toBeNull();
+    expect(modelSaw).toContain("FENCED-HOME-FILE-OK");
+    expect(modelSaw).toContain("FENCED-ETC-FILE-OK");
+    expect(modelSaw).toContain("FENCED-GIT-FILE-OK");
+    expect(modelSaw).not.toContain("FENCED-AGENT-HOME-SECRET-8107");
+    expect(modelSaw).not.toContain("PRETTY_NAME=");
+    expect(modelSaw).not.toContain("[core]");
+    expect(noteSkips.join("\n")).toMatch(/fenced-home\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/fenced-etc\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/fenced-git\/AGENTS\.md/);
+  });
+
+  it("blocks and logs a subfolder AGENTS.md symlink created mid-run after start-up", { timeout: RUN_MS }, async () => {
+    const at = place();
+    const outsideMid = path.join(at.home, "mid-run-secret.txt");
+    writeFileSync(outsideMid, "MID-RUN-OUTSIDE-SECRET-8109\n");
+    const midFile = path.join(at.cwd, "mid", "hello.txt");
+    steps = [
+      {
+        name: "read",
+        args: { filePath: midFile },
+        before: () => {
+          put(midFile, "MID-RUN-FILE-OK\n");
+          symlinkSync(outsideMid, path.join(at.cwd, "mid", "AGENTS.md"));
+        },
+      },
+    ];
+    const { error, noteSkips, logs } = await real(at);
+    expect(error).toBeNull();
+    expect(modelSaw).toContain("MID-RUN-FILE-OK");
+    expect(modelSaw).not.toContain("MID-RUN-OUTSIDE-SECRET-8109");
+    expect(noteSkips.join("\n")).toMatch(/mid\/AGENTS\.md/);
+    expect(noteSkips.join("\n")).toMatch(/outside the repository/);
+    expect(logs.join("\n")).toMatch(/mid\/AGENTS\.md/);
   });
 });
