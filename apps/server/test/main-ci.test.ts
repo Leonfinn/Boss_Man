@@ -1734,6 +1734,7 @@ describe("the main-CI watcher", () => {
           question: "Please start Release on GitHub for 0.1.0-beta.5",
           options: ["Done, Release started", "My screen looks different (I'll attach a screenshot)", "Not now"],
           recommended: "Done, Release started",
+          recommendedWhy: "the release is ready to start and publishes 0.1.0-beta.5 with install-images.sh so the website command works",
           needsAttachment: ["My screen looks different (I'll attach a screenshot)"],
           blocksTicketId: pressTicket!.id,
           triedFirst: "Checked main is green and images exist; agents cannot trigger GitHub workflow_dispatch.",

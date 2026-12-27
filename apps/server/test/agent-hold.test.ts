@@ -136,6 +136,7 @@ describe("the gate in the scheduler", () => {
     for (let i = 0; i < 3; i++) expect(await guardHoldSweep(c.db, new Date())).toEqual({ raised: 0, released: 0 });
     const [card] = await cards(c, "guard_unavailable");
     expect(card).toMatchObject({ status: "open", options: [GUARD_KEEP_STOPPED, GUARD_RUN_WITHOUT], recommendedOption: GUARD_KEEP_STOPPED });
+    expect(card!.recommendedWhy).toBe("the safe choice. Chat with the CEO still works and agent work waits until the guard is fixed");
     expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: GUARD_RUN_WITHOUT })).statusCode).toBe(200);
     const [row] = await c.db.select().from(companies).where(eq(companies.id, c.co.id));
     expect(row).toMatchObject({ guardOffFingerprint: "6.1.0-test|docker 27.0.1|linux" });

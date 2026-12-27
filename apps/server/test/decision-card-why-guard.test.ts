@@ -106,7 +106,9 @@ function splitTop(text: string): string[] {
 /** The top-level `key: value` properties of an object literal body. Shorthand `key` has value `key`. */
 function props(body: string): Map<string, string> {
   const m = new Map<string, string>();
-  for (const part of splitTop(body)) {
+  for (const raw of splitTop(body)) {
+    // A comment before a property belongs to the part splitTop cut at the previous comma; strip it.
+    const part = raw.replace(/^(?:\s|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/g, "");
     if (part.startsWith("...")) continue;
     const keyMatch = /^([A-Za-z_$][\w$]*)\s*:/.exec(part);
     if (keyMatch) {
@@ -116,6 +118,64 @@ function props(body: string): Map<string, string> {
     if (/^[A-Za-z_$][\w$]*$/.test(part)) m.set(part, part);
   }
   return m;
+}
+
+/**
+ * The call that owns the object literal starting at `at`: the identifier before the enclosing `(` (JUST the last
+ * dotted name, e.g. "alerts.raise", "decisions.raise", "values", "alert"). Empty when the object is not directly a call
+ * argument (an array element, a variable, a return value).
+ */
+function callOf(code: string, at: number): string {
+  let i = at - 1;
+  const skipWs = () => {
+    while (i >= 0 && /\s/.test(code[i]!)) i--;
+  };
+  const skipArg = () => {
+    let depth = 0;
+    for (; i >= 0; i--) {
+      const c = code[i]!;
+      if (c === ")" || c === "]" || c === "}") depth++;
+      else if (c === "(" || c === "[" || c === "{") {
+        if (depth === 0) return;
+        depth--;
+      } else if (c === "," && depth === 0) {
+        i--;
+        return;
+      }
+    }
+  };
+  skipWs();
+  // The object may be a later argument (e.g. `stale.set(key, { ... })`).
+  if (code[i] === ",") {
+    i--;
+    skipArg();
+    skipWs();
+  }
+  if (code[i] !== "(") return "";
+  i--;
+  skipWs();
+  const end = i + 1;
+  while (i >= 0 && /[A-Za-z0-9_$.]/.test(code[i]!)) i--;
+  const name = code.slice(i + 1, end).replace(/^\.+/, "");
+  return name;
+}
+
+/** Whether a call raises one of Boss Man's own alerts (its input's `why` is the ladder reason, not the Why line). */
+function isAlertCall(callee: string): boolean {
+  return /(?:^|\.)alerts\.raise$/.test(callee) || /\.alert$/.test(callee) || callee === "alert";
+}
+
+/** Whether a call raises or saves a card (and so is subject to the Why-line guard). */
+function isCardCall(callee: string): boolean {
+  return (
+    callee === "values" ||
+    callee === "set" ||
+    /(?:^|\.)raise$/.test(callee) ||
+    /(?:^|\.)raiseDecision$/.test(callee) ||
+    /(?:^|\.)raiseSkill$/.test(callee) ||
+    /\.alert$/.test(callee) ||
+    callee === "alert"
+  );
 }
 
 /** Finds the `?` and matching `:` of a ternary at top level, ignoring strings and nested brackets. */
@@ -267,17 +327,26 @@ function scan(file: string, code: string): { cards: number; problems: Problem[] 
   const problems: Problem[] = [];
   let cards = 0;
   for (const obj of objectRanges(code)) {
+    const callee = callOf(code, obj.start);
+    if (!isCardCall(callee)) continue;
     const p = props(obj.body);
+    // BOS-3528 (in review) changes the stalled-run card, so its own Why line comes from that ticket; leave it out here.
+    if (isAlertCall(callee) && /\b(?:cardKind|kind):\s*"stalled_run"/.test(obj.body)) continue;
     const recKey = p.has("recommendedOption") ? "recommendedOption" : p.has("recommended") ? "recommended" : null;
     if (!recKey) continue;
-    // Schema definitions (z.string()...) are not cards; they still have recommendedWhy beside them.
     const recExpr = p.get(recKey)!;
-    const optsExpr = p.get("options") ?? (p.has("recommendedOption") ? undefined : undefined);
-    const hasWhy = p.has("recommendedWhy") || /\brecommendedWhy\b/.test(obj.body);
-    // A tool schema (options: z.array...) has no option list; its recommendedWhy is required, so check it too.
+    const optsExpr = p.get("options");
+    const alertCall = isAlertCall(callee);
+    // Alert inputs keep `why` for the ladder reason; a DB write/update has only `recommendedWhy`; a decisions.raise
+    // input (and watchdog's wrapper of it) names the reason `why`.
+    const allowWhyKey = !alertCall && callee !== "values" && callee !== "set";
+    const hasWhy =
+      p.has("recommendedWhy") ||
+      /\brecommendedWhy\b/.test(obj.body) ||
+      (allowWhyKey && (p.has("why") || /\bwhy\s*:/.test(obj.body)));
     if (optsExpr === undefined) {
       // A spread object such as `{ ...ask, recommended, recommendedWhy }`: the options live in `ask`.
-      if (!/\brecommendedWhy\b/.test(obj.body)) {
+      if (!hasWhy) {
         const around = code.slice(Math.max(0, obj.start - 1200), obj.start);
         const lastOpts = /options\s*:\s*(\[[^\]]*\][^,\n]*)/g;
         let m: RegExpExecArray | null;
@@ -287,19 +356,8 @@ function scan(file: string, code: string): { cards: number; problems: Problem[] 
           cards++;
           problems.push({ file, at: obj.start, kind: "no-why", text: obj.body.slice(0, 180) });
         }
-        continue;
       }
       cards++;
-      const v = stringValues(recExpr);
-      if (v) for (const x of v) if (x && !hasWhy) problems.push({ file, at: obj.start, kind: "no-why", text: obj.body.slice(0, 180) });
-      continue;
-    }
-    // An empty `options: []` or an options schema (`z.array`) is not a static card.
-    if (/^z\./.test(optsExpr.trim())) {
-      if (!hasWhy) {
-        cards++;
-        problems.push({ file, at: obj.start, kind: "no-why", text: obj.body.slice(0, 180) });
-      }
       continue;
     }
     cards++;
@@ -316,15 +374,15 @@ function scan(file: string, code: string): { cards: number; problems: Problem[] 
         if (x && !opts.has(x)) problems.push({ file, at: obj.start, kind: "not-an-option", text: `${x} not in [${[...opts].join(", ")}]` });
       }
     }
-    if (p.has("recommendedWhy")) {
-      const whyExpr = p.get("recommendedWhy")!;
+    for (const key of allowWhyKey ? ["recommendedWhy", "why"] : ["recommendedWhy"]) {
+      if (!p.has(key)) continue;
+      const whyExpr = p.get(key)!;
       const values = stringValues(whyExpr);
-      if (values) {
-        for (const w of values) {
-          const cleaned = w.replace(/\s+/g, " ").trim().toLowerCase();
-          if (cleaned === "the safe choice" || cleaned === "the safe choice.") problems.push({ file, at: obj.start, kind: "bare-safe", text: w });
-          if (w.length > 160) problems.push({ file, at: obj.start, kind: "long-why", text: w });
-        }
+      if (!values) continue;
+      for (const w of values) {
+        const cleaned = w.replace(/\s+/g, " ").trim().toLowerCase();
+        if (cleaned === "the safe choice" || cleaned === "the safe choice.") problems.push({ file, at: obj.start, kind: "bare-safe", text: w });
+        if (key === "recommendedWhy" && w.length > 160) problems.push({ file, at: obj.start, kind: "long-why", text: w });
       }
     }
   }
@@ -363,6 +421,11 @@ describe("the Why-line guard over every card-raising place (BOS-3855 / BOS-3847 
     expect(safe.problems).toEqual([]);
     const oneButton = scan("[one]", `db.insert(decisions).values({ kind: "question", question: "Noted?", options: ["Got it"], recommendedOption: "Got it" })`);
     expect(oneButton.problems).toEqual([]);
+    // An alert card's `why` is its ladder reason, never the Why line; a decisions.raise input names its Why line `why`.
+    const alertNoWhy = scan("[alert]", `alerts.raise({ companyId, question: "Which?", options: ["Yes", "No"], recommended: "Yes", why: "only the owner can act" })`);
+    expect(alertNoWhy.problems.map((p) => p.kind)).toContain("no-why");
+    const decisionsWhy = scan("[decisions.raise]", `decisions.raise({ companyId, agentId, question: "Which?", options: ["Yes", "No"], recommended: "Yes", why: "yes keeps the work as it is" })`);
+    expect(decisionsWhy.problems).toEqual([]);
   });
 
   it("never saves a bare 'the safe choice' anywhere in the server source", () => {

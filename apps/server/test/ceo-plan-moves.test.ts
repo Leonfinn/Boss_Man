@@ -137,7 +137,12 @@ describe("the plan's deadline card in any open state (BOS-1509)", () => {
     await c.sweeps.run();
     await c.sweeps.run();
     const cards = await c.db.select().from(decisions);
-    expect(cards.map((d) => d.question).filter((q) => q.includes("had a deadline of"))).toHaveLength(2);
+    const planCards = cards.filter((d) => d.question.includes("had a deadline of"));
+    expect(planCards).toHaveLength(2);
+    for (const d of planCards) {
+      expect(d.recommendedOption).toBe("Got it");
+      expect(d.recommendedWhy).toMatch(/^the safe choice\. "Work [0-9a-f]{4}" stays as it is for now; work elsewhere carries on$/);
+    }
     expect((await c.row(blocked.id)).ceoPlanAlertedAt).not.toBeNull();
     expect((await c.row(fresh.id)).ceoPlanAlertedAt).toBeNull();
   });

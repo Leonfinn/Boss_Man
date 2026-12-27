@@ -131,7 +131,7 @@ const idOf = (t: string) => /Decision ([0-9a-f-]{36})/.exec(t)?.[1]!;
 const TRIED = "Read the ticket, its branch and server_status; the owner's phone is the only way to check this.";
 async function raise(card: { question: string; options: string[] }, extra: Record<string, unknown> = {}) {
   const c = await ctx.mcp(ctx.dev.id);
-  return c.callTool({ name: "raise_decision", arguments: { ...card, recommended: card.options[0], triedFirst: TRIED, blocksTicketId: ctx.ticket.id, ...extra } });
+  return c.callTool({ name: "raise_decision", arguments: { ...card, recommended: card.options[0], recommendedWhy: "the owner's answer is needed before this can move", triedFirst: TRIED, blocksTicketId: ctx.ticket.id, ...extra } });
 }
 const openCards = () => ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
 
@@ -210,8 +210,8 @@ describe("raise_decision against the record (BOS-1797)", () => {
       // Every other word is a made-up name, so the earlier card's words never read as "already answered" to the other
       // raise (checkOwnerAsk's word search): only the record line differs, and only the repeat check can catch it.
       const ask = "Keep the zorblax address on the flimquat and close the snazzle?";
-      const plain = { name: "raise_decision", arguments: { question: ask, options, recommended: "Keep it", triedFirst: TRIED } };
-      const withRecord = { name: "raise_decision", arguments: { question: `Boss Man's record says: the phone reached Boss Man at https://old.example.net. The record may be out of date, so this is asked.\n\n${ask}`, options, recommended: "Keep it", triedFirst: TRIED } };
+      const plain = { name: "raise_decision", arguments: { question: ask, options, recommended: "Keep it", recommendedWhy: "keeping the current address changes nothing", triedFirst: TRIED } };
+      const withRecord = { name: "raise_decision", arguments: { question: `Boss Man's record says: the phone reached Boss Man at https://old.example.net. The record may be out of date, so this is asked.\n\n${ask}`, options, recommended: "Keep it", recommendedWhy: "keeping the current address changes nothing", triedFirst: TRIED } };
       const [first, second] = await Promise.all(recordFirst ? [c.callTool(plain), c.callTool(withRecord)] : [c.callTool(withRecord), c.callTool(plain)]);
       expect([textOf(first), textOf(second)].some((t) => /already in the owner's queue|went to the CEO first|Decision [0-9a-f-]{36}/.test(t))).toBe(true);
       const open = await openCards();

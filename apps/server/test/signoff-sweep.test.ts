@@ -126,7 +126,12 @@ describe("the files count on a sign-off card (BOS-1236)", () => {
     const id = await raiseSignoffCard(c.db, ticket, { reviewer: "Sam", reviewerAgentId: c.senior.id, head: "b".repeat(40), files: 7 });
     const filesOf = async () => ((await c.req("GET", "/api/decisions")).json() as Array<{ id: string; context: { files?: number | null } }>).find((d) => d.id === id)!.context.files;
     expect(await filesOf()).toBe(7);
+    const whyOf = async (cardId: string) => (await c.db.select().from(decisions).where(eq(decisions.id, cardId)))[0]!.recommendedWhy;
+    // BOS-3855: the Why line is built from this ticket's own reviews and last quick check.
+    expect(await whyOf(id)).toBe("1 review passed (code) and no quick check is recorded");
+    await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: ticket.projectId, ticketId: t.id, kind: "pre_review", scope: "quick", commit: "d".repeat(40), tree: "3".repeat(40), state: "passed", exitCode: 0, endedAt: new Date() });
     const id2 = await raiseSignoffCard(c.db, ticket, { reviewer: "Sam", reviewerAgentId: c.senior.id, head: "b".repeat(40) });
+    expect(await whyOf(id2)).toBe("1 review passed (code) and the quick check passed");
     const listed = ((await c.req("GET", "/api/decisions")).json() as Array<{ id: string; context: { files?: number | null } }>).find((d) => d.id === id2)!;
     expect(listed.context.files).toBeNull();
   });

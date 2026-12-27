@@ -766,6 +766,7 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     const [d] = await c.open();
     expect(d!.options).toEqual(["Stop these and carry on", "Stop the checks and update now", "Swap as soon as these finish", "Wait 10 more minutes", "Cancel the runner update"]);
     expect(d!.recommendedOption).toBe("Swap as soon as these finish");
+    expect(d!.recommendedWhy).toBe("nothing is lost. The work finishes, then the runners swap by themselves.");
     expect(d!.question).toMatch(/merge check for .*\(full\): running \d+ min, usually 40 min, about \d+ min left/);
     expect(d!.question).toMatch(/running \d+ min, an agent run has no usual length/);
     expect(d!.question).toContain("The swap is expected when the last run ends");
@@ -784,6 +785,8 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     await c.maintenance.step();
     const [again] = await c.open();
     expect(again!.options).toEqual(["Stop these and carry on", "Stop the checks and update now", "Wait 10 more minutes", "Cancel the runner update"]);
+    expect(again!.recommendedOption).toBe("Wait 10 more minutes");
+    expect(again!.recommendedWhy).toBe("the safe choice. Stopping the runs loses what they haven't saved.");
     expect(again!.question).toContain("You chose");
     expect(await c.maint()).toMatchObject({ on: true, blocking: true });
     c.advance(28 * MIN); // 59 minutes after the answer

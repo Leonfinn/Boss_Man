@@ -415,6 +415,8 @@ describe("proposing a change", () => {
     for (const d of ds) {
       const change = rows.find((r) => r.decisionId === d.id)!;
       expect(d).toMatchObject({ tier: change.approver, options: ["Apply", "Skip"], recommendedOption: "Apply", status: "open", raisedByAgentId: c.pm!.id, dedupeKey: `workflow:${change.id}`, context: { type: "workflow_change", changeId: change.id } });
+      expect(d.recommendedWhy).toContain("the workflow retro suggests this");
+      expect(d.recommendedWhy).toContain("skipping leaves everything as it is");
       expect(d.question).toContain("A workflow retro suggests a change");
       expect(d.question).toContain("Measured by: first-time review pass rate for engineer, now 40%");
     }
@@ -701,6 +703,9 @@ describe("proposing a change", () => {
     expect(ch).toMatchObject({ approver: "ceo", status: "proposed" });
     const [d] = await c.db.select().from(decisions).where(eq(decisions.id, id));
     expect(d).toMatchObject({ kind: "question", tier: "ceo", options: ["Add", "Edit", "Drop"], context: { type: "lesson", projectId: c.project.id, lesson: "Always cover the null case in importers." } });
+    expect(d!.recommendedOption).toBe("Add");
+    expect(d!.recommendedWhy).toContain("the workflow retro suggested it");
+    expect(d!.recommendedWhy).toContain("adding it writes it into");
     // No second decision type is made.
     expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(0);
     expect((await answer(c, id, LESSON_ADD)).statusCode).toBe(200);
@@ -835,6 +840,7 @@ describe("checking a change's result (part 4)", () => {
     expect(ch.result).toMatchObject({ value: 1, sample: 10, capped: false });
     const d = await decisionRow(c, ch.checkDecisionId!);
     expect(d).toMatchObject({ kind: "approval", tier: "owner", options: ["Keep", "Revert"], recommendedOption: "Keep", status: "open", dedupeKey: `workflow-check:${id}`, context: { type: "workflow_check", changeId: id } });
+    expect(d.recommendedWhy).toMatch(/^it (moved the right way|held steady)/);
     // Once only.
     expect(await c.retro.checkSweep()).toBe(0);
     expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `workflow-check:${id}`))).toHaveLength(1);
@@ -874,6 +880,8 @@ describe("checking a change's result (part 4)", () => {
       const d = await decisionRow(c, (await changeRow(c, ch!.id)).checkDecisionId!);
       expect(d.question).toMatch(k.say);
       expect(d.recommendedOption).toBe(k.pick);
+      if (k.pick === "Revert") expect(d.recommendedWhy).toMatch(/^it got worse: .*; reverting restores the old setting$/);
+      else expect(d.recommendedWhy).toMatch(/it moved the right way|held steady|one of the measurements can't be taken/);
       await Promise.all(c.clients.map((x) => x.close()));
       ctx = undefined;
     }

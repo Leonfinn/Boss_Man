@@ -3811,7 +3811,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const [held] = ticketId
         ? await db.select({ ticketId: tickets.id, title: tickets.title }).from(tickets).where(eq(tickets.id, ticketId))
         : [dependency];
-      const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+      const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy, context: d.context });
       const lines = permission
         ? [
             "The owner asked for your advice on a permission request. It stays open and the owner can still answer it.",

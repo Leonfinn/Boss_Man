@@ -159,7 +159,7 @@ describe("after-merge checks wait for go-live", () => {
     expect(await ctx.review.releaseGoLiveWaiters(ctx.co.company.id)).toBe(0);
     // The agent can neither ask the owner nor close it yet.
     const c = await ctx.agent(ctx.dev.id);
-    const card = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does the panel show the host?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: id, criterion: 1, optionVerdicts: { Yes: "pass", No: "fail" }, triedFirst: "Looked at it myself; only the owner sees their server.", ownerMustDo: false } }));
+    const card = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does the panel show the host?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the owner can see the panel on their own server", blocksTicketId: id, criterion: 1, optionVerdicts: { Yes: "pass", No: "fail" }, triedFirst: "Looked at it myself; only the owner sees their server.", ownerMustDo: false } }));
     expect(card).toContain("isn't live yet");
     // BOS-3050 (N4a): the goLiveWait column is set, so releaseGoLiveWaiters will wake it: the promise stands.
     expect(card).toContain("Boss Man wakes you when it is live");
@@ -219,7 +219,7 @@ describe("after-merge checks wait for go-live", () => {
     const old = await mk(NEW, "2026-11-02T00:00:00Z"); // no go_live_wait flag: a row from before this change
     await serverRuns(OLD);
     const c = await ctx.agent(ctx.dev.id);
-    const ask = { question: "Is the new thing live?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: old, triedFirst: "Looked at it myself; only the owner sees their server.", ownerMustDo: false };
+    const ask = { question: "Is the new thing live?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the owner can see their own site", blocksTicketId: old, triedFirst: "Looked at it myself; only the owner sees their server.", ownerMustDo: false };
     // F2: a card that settles no after-merge criterion is posted, with a server-written "not live" line (BOS-1654).
     const posted = textOf(await c.callTool({ name: "raise_decision", arguments: ask }));
     expect(posted).toMatch(/Decision .* (is in the owner's queue|went to the CEO first)/);
@@ -376,7 +376,7 @@ describe("go-live for a company that puts its own work live", () => {
     expect(await ctx.review.releaseGoLiveWaiters(ctx.co.company.id)).toBe(0);
     expect(await afterMergeWakes(id)).toHaveLength(1);
     const dev = await ctx.agent(ctx.dev.id);
-    const ask = { question: "Is the new thing live?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: id, triedFirst: "Looked at it myself; only the owner sees their site.", ownerMustDo: false };
+    const ask = { question: "Is the new thing live?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the owner can see their own site", blocksTicketId: id, triedFirst: "Looked at it myself; only the owner sees their site.", ownerMustDo: false };
     expect(textOf(await dev.callTool({ name: "raise_decision", arguments: ask }))).not.toContain("isn't live yet");
     // With the check reported, the ticket closes.
     expect(textOf(await dev.callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "done", summary: "1 pass: the panel shows the host" } }))).not.toContain("isn't live yet");

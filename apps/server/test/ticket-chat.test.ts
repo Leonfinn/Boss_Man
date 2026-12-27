@@ -252,7 +252,7 @@ describe("ticket conversation (R65)", () => {
     expect(textOf(heldAsk)).toContain("ownerSetup");
     expect(await c.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, t.id))).toHaveLength(1);
     // Once an open decision blocks this ticket, the reply posts.
-    await client.callTool({ name: "raise_decision", arguments: { question: "Apply the deploy by hand?", options: ["Done", "Not now"], recommended: "Done", blocksTicketId: t.id, triedFirst: "I tried to deploy from here, but the change touches deployment files the host refuses." } });
+    await client.callTool({ name: "raise_decision", arguments: { question: "Apply the deploy by hand?", options: ["Done", "Not now"], recommended: "Done", recommendedWhy: "the hand-applied deploy moves the work forward", blocksTicketId: t.id, triedFirst: "I tried to deploy from here, but the change touches deployment files the host refuses." } });
     expect(textOf(await client.callTool({ name: "ticket_reply", arguments: { ticketId: t.id, text: "Please run scripts/deploy.sh on the server, then let me know." } }))).toBe("Posted on the ticket's conversation.");
     await client.close();
   });
@@ -266,7 +266,7 @@ describe("ticket conversation (R65)", () => {
     const ask = "Please run scripts/deploy.sh on the server, then let me know.";
     const posted = async () => (await c.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, t.id))).length;
     // The agent has an open card, but on another ticket: it must not cover this reply (it did before).
-    await client.callTool({ name: "raise_decision", arguments: { question: "Apply the header deploy by hand?", options: ["Done", "Not now"], recommended: "Done", blocksTicketId: other.id, triedFirst: "I tried to deploy from here, but the change touches deployment files the host refuses." } });
+    await client.callTool({ name: "raise_decision", arguments: { question: "Apply the header deploy by hand?", options: ["Done", "Not now"], recommended: "Done", recommendedWhy: "the hand-applied deploy moves the work forward", blocksTicketId: other.id, triedFirst: "I tried to deploy from here, but the change touches deployment files the host refuses." } });
     expect(await client.callTool({ name: "ticket_reply", arguments: { ticketId: t.id, text: ask } })).toMatchObject({ isError: true });
     expect(await posted()).toBe(0);
     // notAnAsk posts a status reply that only sounds like an ask.
@@ -284,7 +284,7 @@ describe("ticket conversation (R65)", () => {
     await c.scheduler.tick();
     const client = await c.mcp(c.starts()[0]!.runId);
     const raise = async (blocksTicketId: string, question: string) => {
-      await client.callTool({ name: "raise_decision", arguments: { question, options: ["Yes", "No"], recommended: "Yes", blocksTicketId, triedFirst: "I tried everything from here, but the host refuses the step." } });
+      await client.callTool({ name: "raise_decision", arguments: { question, options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the answer is needed before the change can go ahead", blocksTicketId, triedFirst: "I tried everything from here, but the host refuses the step." } });
     };
     await raise(other.id, "Release the header change now?");
     await raise(t.id, "Release the footer change now?");
@@ -320,7 +320,7 @@ describe("ticket conversation (R65)", () => {
     await c.scheduler.tick();
     const client = await c.mcp(c.starts()[0]!.runId);
     for (const [i, id] of [t.id, ...others.map((o) => o.id)].entries()) {
-      await client.callTool({ name: "raise_decision", arguments: { question: `Owner card number ${i + 1}?`, options: ["Yes", "No"], recommended: "Yes", blocksTicketId: id, triedFirst: "I tried everything from here, but the host refuses the step." } });
+      await client.callTool({ name: "raise_decision", arguments: { question: `Owner card number ${i + 1}?`, options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the answer is needed before the change can go ahead", blocksTicketId: id, triedFirst: "I tried everything from here, but the host refuses the step." } });
     }
     await c.db.update(decisions).set({ tier: "owner" }).where(eq(decisions.status, "open"));
     const ids = (await c.db.select().from(decisions).where(eq(decisions.status, "open"))).map((d) => d.id.slice(0, 8));
@@ -343,7 +343,7 @@ describe("ticket conversation (R65)", () => {
     // A note that only mentions the owner, or negates the wait, is saved.
     expect(textOf(await client.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "in_progress", summary: "Nothing is waiting on the owner; building the footer." } }))).toContain("is now in_progress");
     // With a card on the ticket the same note is saved.
-    await client.callTool({ name: "raise_decision", arguments: { question: "Keep or drop the footer fix?", options: ["Keep", "Drop"], recommended: "Keep", blocksTicketId: t.id, triedFirst: "I looked at the cost and it is small, but it is the owner's call." } });
+    await client.callTool({ name: "raise_decision", arguments: { question: "Keep or drop the footer fix?", options: ["Keep", "Drop"], recommended: "Keep", recommendedWhy: "keeping keeps the fix that is already made", blocksTicketId: t.id, triedFirst: "I looked at the cost and it is small, but it is the owner's call." } });
     expect(textOf(await client.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "in_progress", summary: "Waiting on the owner to say keep or drop." } }))).toContain("is now in_progress");
     await client.close();
   });
@@ -368,7 +368,7 @@ describe("ticket conversation (R65)", () => {
     expect(textOf(await client.callTool({ name: "ticket_reply", arguments: { ticketId: t.id, text: ask, notAnAsk: true } }))).toContain("Posted on the ticket's conversation.");
     expect(await posted()).toBe(2);
     // With an open card blocking the ticket it posts with no flag.
-    await client.callTool({ name: "raise_decision", arguments: { question: "Apply the deploy by hand?", options: ["Done", "Not now"], recommended: "Done", blocksTicketId: t.id, triedFirst: "I tried to deploy from here, but the change touches deployment files the host refuses." } });
+    await client.callTool({ name: "raise_decision", arguments: { question: "Apply the deploy by hand?", options: ["Done", "Not now"], recommended: "Done", recommendedWhy: "the hand-applied deploy moves the work forward", blocksTicketId: t.id, triedFirst: "I tried to deploy from here, but the change touches deployment files the host refuses." } });
     expect(textOf(await client.callTool({ name: "ticket_reply", arguments: { ticketId: t.id, text: ask } }))).toBe("Posted on the ticket's conversation.");
     expect(await posted()).toBe(3);
     await client.close();

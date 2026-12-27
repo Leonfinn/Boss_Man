@@ -88,6 +88,8 @@ describe("did it move the goal? follow-up", () => {
     expect(d!.question).toContain("Invite links");
     expect(d!.question).toContain("Signups: now 40 users, target 100 users");
     expect(d!.options).toEqual(["Keep", "Change", "Drop"]);
+    expect(d!.recommendedOption).toBe("Keep");
+    expect(d!.recommendedWhy).toBe('the safe choice. "Invite links" and its goal stay as they are');
 
     expect((await ctx.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Maybe" })).status).toBe(422);
     expect((await ctx.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Change" })).status).toBe(200);

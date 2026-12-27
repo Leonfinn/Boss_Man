@@ -88,7 +88,7 @@ describe("wiki link check (BOS-359)", () => {
     const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Deploy it", assigneeAgentId: c.worker.id })).json() as { id: string };
     await c.scheduler.tick();
     const client = await c.mcp(c.starts()[0]!.runId);
-    const decision = textOf(await client.callTool({ name: "raise_decision", arguments: { question: "Read [[engineering/rfc-that-is-gone]] and approve?", options: ["Done", "Not yet"], recommended: "Done", blocksTicketId: t.id, triedFirst: "I tried to deploy here, but the change touches deployment files the host refuses." } }));
+    const decision = textOf(await client.callTool({ name: "raise_decision", arguments: { question: "Read [[engineering/rfc-that-is-gone]] and approve?", options: ["Done", "Not yet"], recommended: "Done", recommendedWhy: "approving lets the deploy go ahead", blocksTicketId: t.id, triedFirst: "I tried to deploy here, but the change touches deployment files the host refuses." } }));
     expect(decision).toContain('to no such page: "engineering/rfc-that-is-gone"');
     const note = textOf(await client.callTool({ name: "notify_owner", arguments: { level: "note", title: "Report ready", body: "See [[reports/week-that-is-gone]].", ticketId: t.id } }));
     expect(note).toContain('to no such page: "reports/week-that-is-gone"');

@@ -55,7 +55,7 @@ const idOf = (t: string) => /Decision ([0-9a-f-]{36})/.exec(t)?.[1]!;
 const TRIED = "Read the ticket and its branch; nothing here can be settled without a person";
 async function ask(as: string, question: string, args: Record<string, unknown> = {}) {
   const c = await ctx.mcp(as);
-  return c.callTool({ name: "raise_decision", arguments: { question, options: ["Publish it", "Hold it back"], recommended: "Publish it", triedFirst: TRIED, ...args } });
+  return c.callTool({ name: "raise_decision", arguments: { question, options: ["Publish it", "Hold it back"], recommended: "Publish it", recommendedWhy: "publishing is what was asked for; holding back changes nothing", triedFirst: TRIED, ...args } });
 }
 async function list(as: string) {
   const c = await ctx.mcp(as);

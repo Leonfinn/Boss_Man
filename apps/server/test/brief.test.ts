@@ -113,7 +113,7 @@ describe("activity log (R83)", () => {
     const c = await agent(ctx.dev.id, run!.id);
     await ctx.req("POST", `/api/tickets/${a.id}/messages`, { text: "Please hurry" });
     await c.callTool({ name: "ticket_reply", arguments: { ticketId: a.id, text: "x".repeat(900) } });
-    await c.callTool({ name: "raise_decision", arguments: { question: "Ship it?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: a.id, triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
+    await c.callTool({ name: "raise_decision", arguments: { question: "Ship it?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "shipping is the next step the ticket asks for", blocksTicketId: a.id, triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
     await c.callTool({ name: "create_ticket", arguments: { size: 3, title: "Follow-up" } });
     await c.close();
     const kinds = (await log()).map((r) => r.kind).sort();
@@ -442,7 +442,7 @@ describe("owner-facing text the record contradicts (BOS-1596)", () => {
     const reply = await c.callTool({ name: "ticket_reply", arguments: { ticketId: a.id, text: claim } });
     expect(textOf(reply)).toMatch(/Not sent[\s\S]*0 ever connected/);
     expect(textOf(await c.callTool({ name: "notify_owner", arguments: { level: "note", title: "Worker", body: claim } }))).toMatch(/Not sent/);
-    const card = await c.callTool({ name: "raise_decision", arguments: { question: claim, options: ["Redo it", "Leave it"], recommended: "Leave it", triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
+    const card = await c.callTool({ name: "raise_decision", arguments: { question: claim, options: ["Redo it", "Leave it"], recommended: "Leave it", recommendedWhy: "leaving it changes nothing while the claim is checked", triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
     expect(textOf(card)).toMatch(/Not sent/);
     await ctx.db.insert(checkWorkers).values({ name: "box", tokenHash: randomUUID(), lastSeenAt: new Date(), companyIds: [cid()] });
     expect(textOf(await c.callTool({ name: "notify_owner", arguments: { level: "note", title: "Worker", body: claim } }))).toMatch(/Sent as/);

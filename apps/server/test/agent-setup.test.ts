@@ -71,7 +71,7 @@ const TRIED = "Read the ticket, its branch and server_status; the owner is the o
 const openCards = () => ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open")));
 async function raise(question: string, options = ["Yes", "No"]) {
   const c = await ctx.mcp(ctx.dev.id);
-  return c.callTool({ name: "raise_decision", arguments: { question, options, recommended: options[0], triedFirst: TRIED, blocksTicketId: ctx.ticket.id } });
+  return c.callTool({ name: "raise_decision", arguments: { question, options, recommended: options[0], recommendedWhy: "the owner's answer is needed before this can move", triedFirst: TRIED, blocksTicketId: ctx.ticket.id } });
 }
 
 describe("agent_setup: every agent reads a colleague's setup and latest runs", () => {
@@ -223,7 +223,7 @@ describe("the record check knows what an agent runs on and which account paid fo
     ];
     const c = await ctx.mcp(ctx.dev.id);
     for (const [i, q] of questions.entries()) {
-      const r = await c.callTool({ name: "raise_decision", arguments: { question: q, options: ["Yes", "No"], recommended: "Yes", triedFirst: TRIED, blocksTicketId: ticketIds[i]! } });
+      const r = await c.callTool({ name: "raise_decision", arguments: { question: q, options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the owner's answer is needed before this can move", triedFirst: TRIED, blocksTicketId: ticketIds[i]! } });
       expect(r.isError, `${q} -> ${textOf(r)}`).not.toBe(true);
     }
     expect(await openCards()).toHaveLength(3);

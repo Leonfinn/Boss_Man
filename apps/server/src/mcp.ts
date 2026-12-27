@@ -754,6 +754,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           question: `Plan for "${t.title}": approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}\n\n${plan}`.slice(0, 4000),
           options: [APPROVE_PLAN, KEEP_PLANNING],
           recommended: APPROVE_PLAN,
+          why: "Boss Man's plan checks found nothing missing. It has not judged the plan itself.",
           blocksTicketId: ticketId,
           plan,
           ownerSummary: summary.summary,

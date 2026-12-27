@@ -105,6 +105,7 @@ describe("features land on the roadmap and the portal (BOS-1358)", () => {
     expect(card!.question).toContain("Rotate API keys");
     expect(card!.options).toEqual([PORTAL_KEEP_OFF, PORTAL_PUBLISH]);
     expect(card!.recommendedOption).toBe(PORTAL_KEEP_OFF);
+    expect(card!.recommendedWhy).toBe('"Rotate API keys" has no public summary yet, so keeping it off hides nothing visitors could read');
     // No public summary yet, so the card says publishing needs one first.
     expect(card!.question).toContain("public summary");
     // A second pass asks nothing more for the same feature.
@@ -153,6 +154,7 @@ describe("features land on the roadmap and the portal (BOS-1358)", () => {
     await ctx.sweep();
     const [card] = await ctx.cards(ready.id);
     expect(card!.recommendedOption).toBe(PORTAL_PUBLISH);
+    expect(card!.recommendedWhy).toBe('"Internal pilot" has a public summary written, so publishing shows it on the portal');
     expect(card!.question).not.toContain("public summary");
   });
 

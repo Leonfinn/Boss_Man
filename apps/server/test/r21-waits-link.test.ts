@@ -121,7 +121,7 @@ describe("one card holds several tickets (criterion 2)", () => {
     const b = await c.ticket("Website launch", c.other.id);
     const d = await c.ticket("Docs site", c.worker.id);
     const mcp = await c.mcp(c.worker.id);
-    const raised = await mcp.callTool({ name: "raise_decision", arguments: { question: REPO_Q, options: ["Yes", "No"], recommended: "Yes", blocksTicketId: a.id, alsoBlocks: [b.id, d.id], triedFirst: "Read the repo settings" } });
+    const raised = await mcp.callTool({ name: "raise_decision", arguments: { question: REPO_Q, options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the repository is ready to be made public", blocksTicketId: a.id, alsoBlocks: [b.id, d.id], triedFirst: "Read the repo settings" } });
     expect(isError(raised)).toBe(false);
     const [card] = await c.db.select().from(decisions).where(eq(decisions.question, REPO_Q));
     const held = await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, card!.id));
@@ -141,7 +141,7 @@ describe("one card holds several tickets (criterion 2)", () => {
     const c = (ctx = await setup());
     const a = await c.ticket("Make the repo public");
     const mcp = await c.mcp(c.worker.id);
-    const base = { question: REPO_Q, options: ["Yes", "No"], recommended: "Yes", triedFirst: "Read the repo settings" };
+    const base = { question: REPO_Q, options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the repository is ready to be made public", triedFirst: "Read the repo settings" };
     expect(textOf(await mcp.callTool({ name: "raise_decision", arguments: { ...base, alsoBlocks: [a.id] } }))).toContain("alsoBlocks goes with blocksTicketId");
     expect(textOf(await mcp.callTool({ name: "raise_decision", arguments: { ...base, blocksTicketId: a.id, alsoBlocks: [randomUUID()] } }))).toMatch(/alsoBlocks: no ticket/);
   });
@@ -160,7 +160,7 @@ describe("an answered question is not asked again, anywhere in the company (crit
     const { card } = await answeredOnOtherTicket(c);
     const asking = await c.ticket("Website launch", c.worker.id);
     const mcp = await c.mcp(c.worker.id);
-    const ask = (extra: Record<string, unknown> = {}) => mcp.callTool({ name: "raise_decision", arguments: { question: "Is the repository public yet?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: asking.id, triedFirst: "Looked at the ticket", ...extra } });
+    const ask = (extra: Record<string, unknown> = {}) => mcp.callTool({ name: "raise_decision", arguments: { question: "Is the repository public yet?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the repository is ready to be made public", blocksTicketId: asking.id, triedFirst: "Looked at the ticket", ...extra } });
 
     const refused = await ask();
     expect(isError(refused)).toBe(true);
@@ -176,7 +176,7 @@ describe("an answered question is not asked again, anywhere in the company (crit
     const c = (ctx = await setup());
     const { card } = await answeredOnOtherTicket(c);
     const mcp = await c.mcp(c.worker.id);
-    const bare = () => mcp.callTool({ name: "raise_decision", arguments: { question: "Is the repository public yet?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "Read the repo settings page and the earlier tickets about it." } });
+    const bare = () => mcp.callTool({ name: "raise_decision", arguments: { question: "Is the repository public yet?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the repository is ready to be made public", triedFirst: "Read the repo settings page and the earlier tickets about it." } });
     const first = await bare();
     expect(isError(first) ? textOf(first) : "ok").toContain("I've made it public");
     await c.db.update(decisions).set({ answeredAt: new Date(Date.now() - 31 * 86_400_000) }).where(eq(decisions.id, card.id));

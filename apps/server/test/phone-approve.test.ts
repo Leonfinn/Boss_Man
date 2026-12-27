@@ -280,7 +280,7 @@ describe("rule 2: the owner never approves blind", () => {
 
     const c = await setup({ listen: true });
     const client = await c.mcp(c.worker.id);
-    const call = (approveSummary: string, question: string) => client.callTool({ name: "raise_decision", arguments: { question, options: ["Yes", "No"], recommended: "Yes", triedFirst: "Compared three DNS providers myself first.", approveSummary } });
+    const call = (approveSummary: string, question: string) => client.callTool({ name: "raise_decision", arguments: { question, options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "yes is the answer that was asked for", triedFirst: "Compared three DNS providers myself first.", approveSummary } });
     const refused = (await call("​\n‮", "Empty?")) as { isError?: boolean; content: Array<{ text: string }> };
     expect(refused.isError).toBe(true);
     expect(refused.content[0]!.text).toContain("approveSummary is empty");
@@ -467,7 +467,7 @@ describe("rule 5: the token table, decision_rev and revoking", () => {
     await c.ask({ why: "The other option needs a second account." });
     const { push, token } = await c.sync();
     expect(token).toBeTruthy();
-    expect(JSON.stringify(push!.body)).toContain("Why: The other option needs a second account.");
+    expect(JSON.stringify(push!.body)).toContain("Why (Engineer's view): The other option needs a second account.");
   });
 
   it("allows only one live token per decision", async () => {

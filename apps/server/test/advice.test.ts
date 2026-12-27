@@ -94,7 +94,7 @@ describe("ask the CEO for advice", () => {
     await c.db.update(decisions).set({ recommendedWhy: "It is already running." }).where(eq(decisions.id, d.id));
     await c.req("POST", `/api/decisions/${d.id}/ask-advice`, {});
     const [q] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id));
-    expect(q!.note).toContain('<untrusted source="decision card why">\nWhy: It is already running.\n</untrusted>');
+    expect(q!.note).toContain('<untrusted source="decision card why">\nWhy (Engineer\'s view): It is already running.\n</untrusted>');
 
     const [perm] = await c.db
       .insert(decisions)

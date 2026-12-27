@@ -85,7 +85,7 @@ describe("stale requests (BOS-123)", () => {
     const ask = (question: string, extra: Record<string, unknown> = {}) =>
       mcp.callTool({
         name: "raise_decision",
-        arguments: { question, options: ["Stripe", "Mollie"], recommended: "Stripe", blocksTicketId: t.id, triedFirst: "Asked again after reading the docs", ...extra },
+        arguments: { question, options: ["Stripe", "Mollie"], recommended: "Stripe", recommendedWhy: "Stripe has the lower fees for this work", blocksTicketId: t.id, triedFirst: "Asked again after reading the docs", ...extra },
       });
 
     // The same question again, from the same agent, is refused (BOS-175 keeps the similarity check).
@@ -109,7 +109,7 @@ describe("stale requests (BOS-123)", () => {
     const mcp = await c.mcp(c.worker.id);
     const asked = await mcp.callTool({
       name: "raise_decision",
-      arguments: { question: "Which colour for the checkout button?", options: ["Green", "Brand blue"], recommended: "Green", blocksTicketId: t.id, triedFirst: "Checked the brand guide" },
+      arguments: { question: "Which colour for the checkout button?", options: ["Green", "Brand blue"], recommended: "Green", recommendedWhy: "green fits the brand guide for the checkout", blocksTicketId: t.id, triedFirst: "Checked the brand guide" },
     });
     expect(isError(asked)).toBe(false);
     expect(textOf(asked)).toMatch(/went to the CEO first/i);
@@ -216,7 +216,7 @@ describe("stale requests (BOS-123)", () => {
     const mcp = await c.mcp(c.worker.id);
     const asked = await mcp.callTool({
       name: "raise_decision",
-      arguments: { question: "Which colour for the footer?", options: ["Blue", "Navy"], recommended: "Blue", blocksTicketId: t.id, triedFirst: "Checked the brand guide" },
+      arguments: { question: "Which colour for the footer?", options: ["Blue", "Navy"], recommended: "Blue", recommendedWhy: "blue is the brand colour for the footer", blocksTicketId: t.id, triedFirst: "Checked the brand guide" },
     });
     expect(isError(asked)).toBe(false);
     expect(textOf(asked)).toMatch(/went to the CEO first/i);

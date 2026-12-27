@@ -124,7 +124,7 @@ describe("raising a card whose option promises a hand-over (DR-078 N2)", () => {
   it("raise_decision refuses 'Done, link below' with no flag, and nothing is raised", async () => {
     const c = (ctx = await setup());
     const m = await c.mcp(c.worker.id);
-    const r = await m.callTool({ name: "raise_decision", arguments: { question: "Make the share link and give it to me.", options: ["Done, link below", "Not now"], recommended: "Done, link below", blocksTicketId: c.ticket.id, triedFirst: "Only the owner can sign in to the drive." } });
+    const r = await m.callTool({ name: "raise_decision", arguments: { question: "Make the share link and give it to me.", options: ["Done, link below", "Not now"], recommended: "Done, link below", recommendedWhy: "the link completes the share the owner asked for", blocksTicketId: c.ticket.id, triedFirst: "Only the owner can sign in to the drive." } });
     expect(textOf(r)).toMatch(/"Done, link below".*flag this option needsNote.*or reword it/);
     expect(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).toEqual([]);
   });
@@ -138,7 +138,7 @@ describe("raising a card whose option promises a hand-over (DR-078 N2)", () => {
   it("raise_decision needsNote flags an option whatever its words, and refuses one that isn't an option", async () => {
     const c = (ctx = await setup());
     const m = await c.mcp(c.worker.id);
-    const base = { question: "Send me the version the host prints.", options: ["Sent", "Not now"], recommended: "Sent", blocksTicketId: c.ticket.id, triedFirst: "I can't reach the host; only the owner can." };
+    const base = { question: "Send me the version the host prints.", options: ["Sent", "Not now"], recommended: "Sent", recommendedWhy: "the version answers what the ticket asks for", blocksTicketId: c.ticket.id, triedFirst: "I can't reach the host; only the owner can." };
     const bad = await m.callTool({ name: "raise_decision", arguments: { ...base, needsNote: ["Sent it"] } });
     expect(textOf(bad)).toMatch(/needsNote names "Sent it"/);
     await m.callTool({ name: "raise_decision", arguments: { ...base, needsNote: ["Sent"] } });

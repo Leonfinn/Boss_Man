@@ -3155,7 +3155,9 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
     const same = await byId(c, todo!.id);
     expect(same.options).not.toContain("Quiet the machine first");
     expect(same.options).toContain("Done, it's applied");
-    expect(same.recommendedOption).toBe("Done, it's applied");
+    // BOS-3853 (D4): a report of done steps is not advice, so the card tags no button.
+    expect(same.recommendedOption).toBe("");
+    expect(same.recommendedWhy).toBeNull();
     expect(same.context).not.toHaveProperty("quiet");
   });
 

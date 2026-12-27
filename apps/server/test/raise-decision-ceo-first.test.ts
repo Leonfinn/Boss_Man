@@ -58,7 +58,7 @@ const row = async (id: string) => (await ctx.db.select().from(decisions).where(e
 let n = 0;
 async function ask(as: string, args: Record<string, unknown> = {}) {
   const c = await ctx.mcp(as);
-  return c.callTool({ name: "raise_decision", arguments: { question: `Housekeeping question ${++n}?`, options: ["Close it", "Keep it open"], recommended: "Close it", triedFirst: "Read the ticket and its branch; nothing needs the owner", ...args } });
+  return c.callTool({ name: "raise_decision", arguments: { question: `Housekeeping question ${++n}?`, options: ["Close it", "Keep it open"], recommended: "Close it", recommendedWhy: "closing it changes nothing and the work is done", triedFirst: "Read the ticket and its branch; nothing needs the owner", ...args } });
 }
 const ctxOf = (d: { context: unknown }) => d.context as { ladder?: { rung: string; minutes?: number; ticketId: string | null }; ownerOnly?: string; triedFirst?: string };
 
@@ -84,6 +84,19 @@ describe("where a raise_decision card goes (BOS-1318)", () => {
     expect(ctxOf(d).ladder).toBeUndefined();
     expect(ctxOf(d).ownerOnly).toBe(kind);
     expect((await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.ceo.id))).length).toBe(0);
+  });
+
+  // BOS-3852/BOS-3855: an agent's two-button card must say why its answer is recommended, and the line names whose view it is.
+  it("refuses a two-button card with no recommendedWhy, and saves the reason with the asking agent's view", async () => {
+    const c = await ctx.mcp(ctx.dev.id);
+    const refused = await c.callTool({ name: "raise_decision", arguments: { question: "Keep or drop the footer?", options: ["Keep", "Drop"], recommended: "Keep", triedFirst: "Read the ticket and its history." } });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toContain("recommendedWhy");
+    const r = await ask(ctx.dev.id, { recommendedWhy: "keeping keeps the fix that is already made" });
+    expect(r.isError).not.toBe(true);
+    const d = await row(idOf(textOf(r)));
+    expect(d.recommendedWhy).toBe("keeping keeps the fix that is already made");
+    expect(ctxOf(d)).toMatchObject({ whyView: "Developer" });
   });
 
   it("owner_choice needs a one-line reason, and keeps it", async () => {

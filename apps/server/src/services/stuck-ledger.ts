@@ -671,6 +671,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       // The owner is not asked to judge whether it was a fault: their card keeps the one answer it always had.
       options: f.toOwner ? [GOT_IT] : [GOT_IT, NOT_A_FAULT],
       recommended: GOT_IT,
+      recommendedWhy: f.why ?? "Boss Man's stuck-work check found it; Got it confirms it is with you",
       cause: { faultKey: f.key, faultWords: f.evidence },
       fixerAgentId: f.fixerAgentId,
       ...(f.about?.length ? { about: f.about } : {}),

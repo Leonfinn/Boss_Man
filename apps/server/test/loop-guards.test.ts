@@ -55,6 +55,8 @@ describe("bounded review loops (R49)", () => {
     const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
     expect(d!.question).toMatch(/the same comment has now come back 3 times: "src\/limit\.ts: Read the limit from config\."/);
     expect(d!.tier).toBe("ceo");
+    expect(d!.recommendedOption).toBe("Send it back anyway");
+    expect(d!.recommendedWhy).toContain("sending it back asks for a fresh look");
 
     // The owner can still answer it first from the queue.
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Send it back anyway" });
@@ -189,6 +191,8 @@ describe("spend caps (R53)", () => {
     expect(await c.scheduler.tick()).toMatchObject({ launched: 0, deferred: 1 });
     const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "budget"));
     expect(d!.question).toBe('"Add rate limiting" has used $1.10 of its $1.00 cap across all its runs. Raise the cap by half, or stop work on it?');
+    expect(d!.recommendedOption).toBe("Stop work on it");
+    expect(d!.recommendedWhy).toBe('the safe choice. "Add rate limiting" stops here and spends no more; other work carries on');
 
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Raise the cap by half" });
     expect((await c.state()).costCapMicros).toBe(1_500_000);
@@ -230,6 +234,8 @@ describe("spend caps (R53)", () => {
     expect(await c.scheduler.tick()).toMatchObject({ launched: 0, deferred: 1 });
     const asked = () => c.db.select().from(decisions).where(eq(decisions.kind, "budget"));
     expect((await asked())[0]!.question).toMatch(/^Customer app reached its monthly cap of \$1\.00/);
+    expect((await asked())[0]!.recommendedOption).toBe("Keep it paused");
+    expect((await asked())[0]!.recommendedWhy).toBe("the safe choice. Customer app stays paused until next month and spends no more");
 
     clock = new Date(clock.getTime() + 6 * 60_000);
     expect(await c.scheduler.tick()).toMatchObject({ launched: 0, deferred: 1 });
@@ -294,6 +300,8 @@ describe("spend caps (R53)", () => {
     const asks = await c.db.select().from(decisions).where(eq(decisions.kind, "budget"));
     expect(asks).toHaveLength(1);
     expect(asks[0]!.question).toBe("App Co has used $2.00 of a $1.50 budget in total. Work carries on, because this limit only asks. Raise it by half, make it a hard stop, or leave it as it is?");
+    expect(asks[0]!.recommendedOption).toBe("Leave it");
+    expect(asks[0]!.recommendedWhy).toBe("the safe choice. Work carries on either way, and this spends no more.");
 
     await c.req("POST", `/api/decisions/${asks[0]!.id}/answer`, { answer: "Raise it by half" });
     expect((await c.db.select().from(budgetPolicies).where(eq(budgetPolicies.id, policy.id)))[0]!.limitMicros).toBe(2_250_000);
@@ -364,6 +372,8 @@ describe("stuck review card: move the checks to after the merge (BOS-422)", () =
     await send(`Criterion 1 fails: ${LIVE_CHECK}`);
     const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
     expect(d!.options).toEqual(["Send it back anyway", "Stop work on it", "Move these checks to after the merge"]);
+    expect(d!.recommendedOption).toBe("Move these checks to after the merge");
+    expect(d!.recommendedWhy).toContain(`"${LIVE_CHECK}" can only be checked once the work is live, so the review can't pass it now`);
     await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Move these checks to after the merge" });
     expect((await c.state()).acceptanceCriteria).toEqual([{ text: LIVE_CHECK, after: "merge" }, "Health check returns 200"]);
     expect((await c.state()).systemState).not.toBe("blocked");

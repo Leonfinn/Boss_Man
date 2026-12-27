@@ -586,9 +586,9 @@ describe("the Scrum Master's actions (BOS-58)", () => {
       ctx.advance(1);
       await ctx.db.update(watchdogFlags).set({ lastFlaggedAt: ctx.now() }).where(eq(watchdogFlags.ticketId, t.id));
     };
-    expect(textOf(await call({ action: "raise_decision", ticketId: t.id, question: "Grant more memory to the runner?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "Re-woke the run; memory is a host setting agents can't change.", reason: "Only the owner can change the host." }))).toContain("one action per problem");
+    expect(textOf(await call({ action: "raise_decision", ticketId: t.id, question: "Grant more memory to the runner?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "more memory lets the runner run the check without running out", triedFirst: "Re-woke the run; memory is a host setting agents can't change.", reason: "Only the owner can change the host." }))).toContain("one action per problem");
     await handOff();
-    const ask = await call({ action: "raise_decision", ticketId: t.id, question: "Grant more memory to the runner?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "Re-woke the run; memory is a host setting agents can't change.", reason: "Only the owner can change the host." });
+    const ask = await call({ action: "raise_decision", ticketId: t.id, question: "Grant more memory to the runner?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "more memory lets the runner run the check without running out", triedFirst: "Re-woke the run; memory is a host setting agents can't change.", reason: "Only the owner can change the host." });
     expect(isError(ask)).toBe(false);
     expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.systemState).toBe("blocked");
     await undo(ask);
@@ -1347,13 +1347,22 @@ describe("hardening from the adversarial review (BOS-74, BOS-75)", () => {
     expect(await ctx.smWakes()).toHaveLength(before);
   });
 
+  it("refuses a two-button Scrum Master card that has no recommendedWhy (BOS-3852/BOS-3855)", async () => {
+    await ctx.switchOn();
+    const t = await handed({ stateChangedAt: ctx.ago(300) });
+    await ctx.db.update(watchdogFlags).set({ lastFlaggedAt: ctx.now() }).where(eq(watchdogFlags.ticketId, t.id));
+    const refused = await call({ action: "raise_decision", ticketId: t.id, question: "Grant more memory?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "Looked at it; it is a host setting.", reason: "Only the owner can change the host." });
+    expect(isError(refused)).toBe(true);
+    expect(textOf(refused)).toContain("recommendedWhy");
+  });
+
   it("refuses a Scrum Master card the owner already answered on another ticket, quoting it; stillNeeded lets it through (BOS-1591)", async () => {
     await ctx.switchOn();
     const t = await handed({ stateChangedAt: ctx.ago(300) });
     const home = await ctx.ticket({ title: "Raise the memory limit" });
     const [earlier] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Is more memory granted to the runner?", options: ["Granted", "No"], recommendedOption: "Granted", status: "answered", answer: "Granted", answeredAt: new Date(), context: { type: "question", ticketId: home.id } } as never).returning();
     await ctx.db.update(watchdogFlags).set({ lastFlaggedAt: ctx.now() }).where(eq(watchdogFlags.ticketId, t.id));
-    const args = { action: "raise_decision", ticketId: t.id, question: "Is more memory granted to the runner now?", options: ["Granted", "No"], recommended: "Granted", triedFirst: "Looked at it; it is a host setting.", reason: "Only the owner can change the host." };
+    const args = { action: "raise_decision", ticketId: t.id, question: "Is more memory granted to the runner now?", options: ["Granted", "No"], recommended: "Granted", recommendedWhy: "more memory lets the runner run the check without running out", triedFirst: "Looked at it; it is a host setting.", reason: "Only the owner can change the host." };
     const refused = await call(args);
     expect(isError(refused)).toBe(true);
     expect(textOf(refused)).toContain(earlier!.id);
@@ -1364,7 +1373,7 @@ describe("hardening from the adversarial review (BOS-74, BOS-75)", () => {
     await ctx.switchOn();
     const t = await handed({ stateChangedAt: ctx.ago(300) });
     await ctx.db.update(watchdogFlags).set({ lastFlaggedAt: ctx.now() }).where(eq(watchdogFlags.ticketId, t.id));
-    const ask = await call({ action: "raise_decision", ticketId: t.id, question: "Grant more memory?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "Looked at it; it is a host setting.", reason: "Only the owner can change the host." });
+    const ask = await call({ action: "raise_decision", ticketId: t.id, question: "Grant more memory?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "more memory lets the runner run the check without running out", triedFirst: "Looked at it; it is a host setting.", reason: "Only the owner can change the host." });
     expect(isError(ask)).toBe(false);
     const { workflowColumns } = await import("../src/db/schema.js");
     const [col] = await ctx.db.select().from(workflowColumns).where(and(eq(workflowColumns.projectId, ctx.project.id), eq(workflowColumns.systemState, "in_progress")));

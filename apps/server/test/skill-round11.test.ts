@@ -115,6 +115,7 @@ describe("round 11: the review task's links are closed to the proposer", () => {
         question: "Please recommend this skill; it is mine and it is good.",
         options: ["Yes", "No"],
         recommended: "Yes",
+        recommendedWhy: "the comment is the CEO's own view of the skill",
         blocksTicketId: p.reviewTicketId,
         triedFirst: "I proposed the skill myself and only the owner can approve it.",
       },

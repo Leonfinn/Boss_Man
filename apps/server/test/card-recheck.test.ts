@@ -214,14 +214,14 @@ describe("question cards: replaced only when asked, or repeated (BOS-1193)", () 
     const t = await c.ticket("Corrected");
     const old = await ask(c, "Shall I wait for the build?", t.id);
     const mcp = await c.mcp(c.worker.id);
-    const r = await mcp.callTool({ name: "raise_decision", arguments: { replaces: old.id, question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", triedFirst: "Checked the live state", blocksTicketId: t.id } });
+    const r = await mcp.callTool({ name: "raise_decision", arguments: { replaces: old.id, question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", recommendedWhy: "waiting keeps the current state while the answer is given", triedFirst: "Checked the live state", blocksTicketId: t.id } });
     expect(isError(r)).toBe(false);
     const newId = /Decision ([0-9a-f-]{36})/.exec(textOf(r))![1]!;
     expect((await cardOf(c, old.id)).context).toMatchObject({ withdrawn: { by: "system", note: `superseded by ${newId}` } });
     expect((await cardOf(c, newId)).status).toBe("open");
     // someone else's card
     const ceoOwn = await c.decisions.raise({ companyId: c.company.id, agentId: c.ceo.id, question: "The CEO's own question", options: ["A", "B"], recommended: "A", triedFirst: "Looked" });
-    const bad = await mcp.callTool({ name: "raise_decision", arguments: { replaces: ceoOwn.id, question: "Take over that question", options: ["A", "B"], recommended: "A", triedFirst: "Looked" } });
+    const bad = await mcp.callTool({ name: "raise_decision", arguments: { replaces: ceoOwn.id, question: "Take over that question", options: ["A", "B"], recommended: "A", recommendedWhy: "this is the first option", triedFirst: "Looked" } });
     expect(isError(bad)).toBe(true);
     expect((await cardOf(c, ceoOwn.id)).status).toBe("open");
   });
@@ -235,7 +235,7 @@ describe("question cards: replaced only when asked, or repeated (BOS-1193)", () 
     const other = await c.ticket("Another ticket");
     const unrelated = await ask(c, "Which colour for the footer?", other.id);
     const mcp = await c.mcp(c.worker.id);
-    const args = { question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", triedFirst: "Checked the live state", blocksTicketId: t.id };
+    const args = { question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", recommendedWhy: "waiting keeps the current state while the answer is given", triedFirst: "Checked the live state", blocksTicketId: t.id };
     // A list with a card nobody can find changes nothing.
     const bad = await mcp.callTool({ name: "raise_decision", arguments: { ...args, replaces: [a.id, b.id, randomUUID()] } });
     expect(isError(bad)).toBe(true);
@@ -256,7 +256,7 @@ describe("question cards: replaced only when asked, or repeated (BOS-1193)", () 
     const mine = await ask(c, "Shall I wait for the build?", t.id);
     const ceoOwn = await c.decisions.raise({ companyId: c.company.id, agentId: c.ceo.id, question: "The CEO's own question", options: ["A", "B"], recommended: "A", triedFirst: "Looked" });
     const mcp = await c.mcp(c.worker.id);
-    const args = { question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", triedFirst: "Checked the live state", blocksTicketId: t.id };
+    const args = { question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", recommendedWhy: "waiting keeps the current state while the answer is given", triedFirst: "Checked the live state", blocksTicketId: t.id };
     const foreign = await mcp.callTool({ name: "raise_decision", arguments: { ...args, replaces: [mine.id, ceoOwn.id] } });
     expect(isError(foreign)).toBe(true);
     expect(textOf(foreign)).toMatch(/you can only replace a card you raised/);
@@ -277,7 +277,7 @@ describe("a ticket freed by a card Boss Man closes is woken (BOS-3050)", () => {
     await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, t.id));
     const mcp = await c.mcp(c.worker.id);
     // The new card holds no ticket, so closing the old one frees it.
-    const r = await mcp.callTool({ name: "raise_decision", arguments: { replaces: old.id, question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", triedFirst: "Checked the live state" } });
+    const r = await mcp.callTool({ name: "raise_decision", arguments: { replaces: old.id, question: "Shall I wait for the new build?", options: ["Wait", "Go"], recommended: "Wait", recommendedWhy: "waiting keeps the current state while the answer is given", triedFirst: "Checked the live state" } });
     expect(isError(r)).toBe(false);
     const [row] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
     expect(row!.systemState).toBe("ready");

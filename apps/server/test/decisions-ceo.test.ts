@@ -88,7 +88,7 @@ describe("the CEO sees the whole Decisions queue (BOS-149)", () => {
     await c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question: "Use deSEC for DNS?", options: ["Yes", "No"], recommended: "Yes", why: "It is the cheaper of the two.", triedFirst: "Looked at both providers." });
     const list = textOf(await (await c.mcp(c.ceo.id)).callTool({ name: "decisions", arguments: { action: "list" } }));
     expect(list).toContain("Options: Yes | No (recommended: Yes)");
-    expect(list).toContain('<untrusted source="decision card why">\nWhy: It is the cheaper of the two.\n</untrusted>');
+    expect(list).toContain('<untrusted source="decision card why">\nWhy (Engineer\'s view): It is the cheaper of the two.\n</untrusted>');
   });
 
   it("shows a plan approver's own card list with the Why line, marked untrusted (BOS-3849)", async () => {
@@ -472,6 +472,7 @@ describe("merge cards clean themselves up (BOS-149)", () => {
     await raiseMergeStuck(c.db, { id: t.id, title: "Merge me", companyId: c.company.id }, "the merge check timed out after 10 min");
     expect(await mergeCards()).toHaveLength(1);
     const first = (await mergeCards())[0]!;
+    expect(first.recommendedWhy).toBe("the safe choice. This changes nothing and work carries on.");
 
     await raiseMergeStuck(c.db, { id: t.id, title: "Merge me", companyId: c.company.id }, "approved but the merge didn't finish");
     expect(await mergeCards()).toHaveLength(1);

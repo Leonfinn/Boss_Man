@@ -123,6 +123,7 @@ const read = () => {
     buttons: buttons.map(box),
     contrast: (hi! + 0.05) / (lo! + 0.05),
     whyOverflow: why.scrollWidth - why.clientWidth,
+    whyClipped: why.scrollHeight - why.clientHeight,
     pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     viewportWidth: window.innerWidth,
   };
@@ -191,4 +192,92 @@ describe.skipIf(!browser)("the Why line under the recommended button, in a real 
       await page.close();
     }
   });
+});
+
+// BOS-3855: three of the cards that gained a Why line in this ticket, with their real words, buttons and contexts.
+const signoff: Decision = {
+  ...base,
+  kind: "approval",
+  question: 'Merge "Export CSV"? Rod approved it, and it is rated high risk.',
+  options: ["Approve and merge", "Send it back"],
+  recommendedOption: "Approve and merge",
+  recommendedWhy: "2 reviews passed (code, security) and the quick check passed",
+  context: {
+    type: "risk_review",
+    ticketId: "t1",
+    builder: "Moss",
+    risk: "high",
+    reviews: [{ name: "Rod", kind: "code", verdict: "passed" }, { name: "Fred", kind: "security", verdict: "passed" }],
+    quickCheck: { result: "passed", sha: "0123456789abcdef", at: new Date().toISOString() },
+  },
+};
+const reviewStalled: Decision = {
+  ...base,
+  kind: "question",
+  question: "\"Export CSV\" is waiting for Kit's code review. Kit was woken about it this round 3 times without giving a verdict. What should happen to the review?",
+  options: ["Take the review", "Reassign the review", "Send it back for the merge", "Leave it another hour"],
+  recommendedOption: "Leave it another hour",
+  recommendedWhy: "the safe choice. Kit's code review stays as it is for one more hour; nothing is lost",
+  context: { type: "review_stall", reviewId: "r1", ticketId: "t1", reviewerAgentId: "a1", kind: "code" },
+};
+const monthlyCap: Decision = {
+  ...base,
+  kind: "budget",
+  question: "Customer app reached its monthly cap of $20.00 ($21.50 spent this month). Raise the cap by half, or keep it paused until next month?",
+  options: ["Raise the cap by half", "Keep it paused"],
+  recommendedOption: "Keep it paused",
+  recommendedWhy: "the safe choice. Customer app stays paused until next month and spends no more",
+  context: { type: "project_cap", projectId: "p1" },
+};
+const threeCards = [
+  { name: "owner-signoff", card: signoff },
+  { name: "review-stalled", card: reviewStalled },
+  { name: "monthly-cap", card: monthlyCap },
+];
+
+describe.skipIf(!browser)("three BOS-3855 cards: Why line fully visible and every button fully visible at 390 and 1550 px", () => {
+  for (const d of devices) {
+    for (const c of threeCards) {
+      it(`${d.name}, ${c.name}: Why line inside the card with no clipping, every button fully visible`, async () => {
+        const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          await page.setContent(html(c.card), { waitUntil: "load" });
+          const got = await page.evaluate(read);
+          expect(got).not.toBeNull();
+          const g = got!;
+          expect(g.text).toBe(`Why: ${c.card.recommendedWhy}`);
+          // The Why line is fully visible inside the card: within its edges and not clipped.
+          expect(g.why.height).toBeGreaterThan(0);
+          expect(g.why.top).toBeGreaterThanOrEqual(g.card.top - 0.5);
+          expect(g.why.bottom).toBeLessThanOrEqual(g.card.bottom + 0.5);
+          expect(g.why.left).toBeGreaterThanOrEqual(g.card.left - 0.5);
+          expect(g.why.right).toBeLessThanOrEqual(g.card.right + 0.5);
+          expect(g.whyOverflow).toBeLessThanOrEqual(1);
+          expect(g.whyClipped).toBeLessThanOrEqual(1);
+          expect(g.pageOverflow).toBeLessThanOrEqual(1);
+          // Directly under the recommended button.
+          expect(g.why.top).toBeGreaterThanOrEqual(g.recommended.bottom - 0.5);
+          expect(g.why.top - g.recommended.bottom).toBeLessThanOrEqual(12);
+          // Every button is present, fully inside the card and the screen, and clear of the Why line.
+          expect(g.buttons.length).toBe(c.card.options.length);
+          for (const b of g.buttons) {
+            expect(b.width).toBeGreaterThan(40);
+            expect(b.height).toBeGreaterThan(20);
+            expect(b.top).toBeGreaterThanOrEqual(g.card.top - 0.5);
+            expect(b.bottom).toBeLessThanOrEqual(g.card.bottom + 0.5);
+            expect(b.left).toBeGreaterThanOrEqual(g.card.left - 0.5);
+            expect(b.right).toBeLessThanOrEqual(g.card.right + 0.5);
+            expect(b.right).toBeLessThanOrEqual(g.viewportWidth + 0.5);
+            expect(overlaps(b, g.why)).toBe(false);
+          }
+          // Readable, and a screenshot word for the proof folder when BOSSMAN_SCRATCH is set.
+          expect(g.contrast).toBeGreaterThanOrEqual(4.5);
+          const path = await shotPath(`card-${d.name}-${c.name}`);
+          if (path) await page.screenshot({ path, fullPage: true });
+        } finally {
+          await page.close();
+        }
+      });
+    }
+  }
 });

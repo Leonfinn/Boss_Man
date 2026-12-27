@@ -74,6 +74,8 @@ describe("owner hand-back (BOS-2077)", () => {
     expect(hb!.status).toBe("open");
     expect(hb!.tier).toBe("ceo");
     expect(hb!.question).toContain("you should be able to add the sitemap");
+    expect(hb!.recommendedOption).toBe(HAND_BACK_TICKETED);
+    expect(hb!.recommendedWhy).toContain("has no agent watching it; a follow-up ticket keeps it tracked");
     expect((hb!.context as { ladder: { minutes: number; rung: string } }).ladder).toMatchObject({ rung: "ceo", minutes: HAND_BACK_MINUTES });
     expect(HAND_BACK_MINUTES).toBe(120);
   });
