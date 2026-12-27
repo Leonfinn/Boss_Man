@@ -525,10 +525,12 @@ function parse(src: string): { cmds: Cmd[]; unparsed: boolean; loose: Cmd[] } {
   return { cmds, unparsed, loose };
 }
 
-/** A command of one plain word and nothing else: no input, pipe, redirect or keyword that could change what it does. */
-const loneWord = (c: Cmd): boolean => {
+/** A key for a command of one non-dynamic word and nothing else: no input, pipe, redirect or keyword that could change what it does. */
+const loneWordKey = (c: Cmd): string | null => {
+  if (c.words.length !== 1) return null;
   const w = c.words[0]!;
-  return !(w.dynamic || w.quoted || c.stdin.length || c.piped || c.procIn || c.redirs || c.next || c.readBy || c.keyword || c.named || c.pattern);
+  if (w.dynamic || w.lead || w.split || w.many || c.stdin.length || c.piped || c.procIn || c.redirs || c.next || c.readBy || c.keyword || c.named || c.pattern || c.elsewhere || c.wrapped || c.guess) return null;
+  return `${c.nested ? 1 : 0}:${w.quoted ? 1 : 0}:${w.text}`;
 };
 
 const plainWords = (texts: string[]): Word[] => texts.map((text) => ({ text, dynamic: false, lead: false, split: false, many: false, quoted: false }));
@@ -2689,6 +2691,21 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
     };
     collectEnv(top.cmds);
 
+    // `open(open(open(…` or `python3 -c 'Path('Path(…`, a script in another language read as shell commands: the same
+    // single-word command thousands of times over. When one left nothing behind (no risk and no env print), the same
+    // command straight after it can't either, as nothing ran in between (BOS-4917, BOS-4973).
+    const judgeList = (cmds: Cmd[], depth: number, nested: boolean, elsewhere?: boolean) => {
+      let idle: string | null = null;
+      for (const c of cmds) {
+        const only = loneWordKey(c);
+        if (only !== null && only === idle) continue;
+        const before = risks.length;
+        const envBefore = printsEnv;
+        judge(nested ? { ...c, nested: true, elsewhere } : c, depth, false);
+        idle = risks.length === before && printsEnv === envBefore ? only : null;
+      }
+    };
+
     const add = (kind: Risk["kind"], why: string, words: Word[], plain: boolean) => risks.push({ kind, why, text: words.map((w) => w.text).join(" "), plain });
     const readScript = (script: string, depth: number, elsewhere?: boolean) => {
       if (depth > MAX_DEPTH) return add("destroys", "commands nested too deeply to read", [], false);
@@ -2699,16 +2716,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
       looseReads(p.loose);
       collectEnv(p.cmds);
       checkRootAssigns(p.cmds);
-      // `open(open(open(…`, a script in another language read as a shell one: the same word thousands of times over. When one
-      // left nothing behind, the same command straight after it can't either, as nothing ran in between (BOS-4917).
-      let idle: string | null = null;
-      for (const c of p.cmds) {
-        const only = c.words.length === 1 && loneWord(c) ? c.words[0]!.text : null;
-        if (only !== null && only === idle) continue;
-        const before = risks.length;
-        judge({ ...c, nested: true, elsewhere }, depth, false);
-        idle = risks.length === before ? only : null;
-      }
+      judgeList(p.cmds, depth, true, elsewhere);
     };
 
     function judge(cmd: Cmd, depth: number, bulk: boolean) {
@@ -3843,7 +3851,7 @@ function readCommand(command: string | string[]): { risks: Risk[]; printsEnv: bo
       add("destroys", "too many wrapping programs to read", w, false);
     }
 
-    for (const c of top.cmds) judge(c, 0, false);
+    judgeList(top.cmds, 0, false);
   } catch {
     unread = true;
     risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: String(command), plain: false });
