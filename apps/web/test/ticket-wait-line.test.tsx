@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Ticket } from "../src/pages/Ticket";
 import { readFileSync } from "node:fs";
@@ -12,7 +12,16 @@ import { stubFetchByUrl } from "./stub-fetch";
 // BOS-3077: the ticket page says at the top what the ticket waits for, as the Board card does.
 
 Element.prototype.scrollIntoView = () => {};
-afterEach(cleanup);
+// Pin Date so fixed 2026 dates stay in the current year and same-year wording ("1 Dec", "2 Dec, …") does not drift on 1 Jan (BOS-4942).
+const NOW = new Date(2026, 11, 1, 8, 0);
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+});
 
 const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
 
@@ -21,7 +30,7 @@ const dec1 = new Date(2026, 11, 1, 9, 0).toISOString();
 
 function show(over: Record<string, unknown>, waitsOn: unknown[] = []) {
   const at = new Date().toISOString();
-  const ticket = { id: "t1", title: "Fix typo", systemState: "in_progress", risk: "low", repoUrl: null, defaultBranch: "main", branch: null, landing: "merge", ownerSignoff: false, projectId: "p1", project: "App", companyId: "c1", assignee: "Ada", assigneeAgentId: "a1", createdAt: at, lastActivityAt: at, monitorAttempts: 0, monitorMax: 5, ...over };
+  const ticket = { id: "t1", title: "Fix typo", systemState: "in_progress", risk: "low", repoUrl: null, defaultBranch: "main", branch: null, landing: "merge", ownerSignoff: false, projectId: "p1", project: "App", companyId: "c1", assignee: "Ada", assigneeAgentId: "a1", createdAt: at, lastActivityAt: at, monitorAttempts: 0, monitorMax: 5, ...over, watchEndsAt: (over.watchEndsAt as string | null | undefined) ?? (over.watchUntil as string | null | undefined) ?? null };
   stubFetchByUrl({
     "/api/tickets/t1": ticket,
     "/api/tickets/t1/reviews": [],
@@ -42,7 +51,7 @@ describe("ticket page wait line (BOS-3077)", () => {
     expect(line.textContent).toMatch(/Merged and live\. Watching for: No spam message reaches the inbox for three days · until /);
     expect(line.textContent).toMatch(/not blocked/);
     // BOS-3138: the day is in words, so "1 Dec" can't be read as 12 January.
-    expect(line.textContent).toMatch(/· until 1 Dec\b/);
+    expect(line.textContent).toMatch(/· until 1 Dec\./);
     expect(line.textContent).not.toMatch(/\d{1,2}[./]\d{1,2}[./]\d{2,4}/);
   });
 
@@ -115,11 +124,18 @@ describe("ticket page wait line (BOS-3077)", () => {
 
 describe("page and Board card use the same words (BOS-3077)", () => {
   it("the ticket page's watching line contains exactly the words the Board card builds from the same facts", () => {
-    const facts = { watchingFor: "No spam reaches the inbox", watchUntil: dec1 };
+    const facts = { watchingFor: "No spam reaches the inbox", watchEndsAt: dec1, watchEndDefault: false };
     const page = waitLine({ systemState: "watching", ...facts }, false)!;
-    expect(page.text).toContain(watchingWords({ ...facts, watchEndsAt: facts.watchUntil }));
-    const noDate = waitLine({ systemState: "watching", watchingFor: "x", mergedAt: "2026-11-20T00:00:00Z" }, false)!;
+    expect(page.text).toContain(watchingWords(facts));
+    const base = Date.now() - 20 * 86_400_000;
+    const defaultEnd = new Date(base + 14 * 86_400_000).toISOString();
+    const noDate = waitLine({ systemState: "watching", watchingFor: "x", watchEndsAt: defaultEnd, watchEndDefault: true }, false)!;
     expect(noDate.text).toMatch(/\(14-day default\)/);
+    // BOS-4626: an event watch's 7-day date is a real rule date, not the 14-day default.
+    const eventEnd = new Date(base + 7 * 86_400_000).toISOString();
+    const event = waitLine({ systemState: "watching", watchingFor: "x", watchEndsAt: eventEnd, watchEndDefault: false }, false)!;
+    expect(event.text).not.toMatch(/14-day default/);
+    expect(event.text).toContain(watchingWords({ watchingFor: "x", watchEndsAt: eventEnd, watchEndDefault: false }));
   });
   it("the Board card builds its words with the same function, so they cannot drift", () => {
     expect(readFileSync(resolve(process.cwd(), "src/pages/Board.tsx"), "utf8")).toContain("`${watchingWords(t)}.");
@@ -197,7 +213,7 @@ describe("ticket page: Blocked on a task or an event (BOS-3163)", () => {
 });
 
 describe("watching line and an open owner card (BOS-3157)", () => {
-  const watching = { systemState: "watching", mergeCommit: "a", watchingFor: "No spam reaches the inbox", watchUntil: dec1 };
+  const watching = { systemState: "watching", mergeCommit: "a", watchingFor: "No spam reaches the inbox", watchUntil: dec1, watchEndsAt: dec1, watchEndDefault: false };
   const card = { id: "card-1", question: "Shall I keep watching another week?" };
 
   it("still says nothing is asked of the owner when no card is open", () => {

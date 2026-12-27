@@ -18,11 +18,13 @@ import { folderMeter, folderPaths } from "./disk-folders.js";
 import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import type { OpencodeDatabaseReport } from "@boss-man/shared";
 import { fencedRemover, historyDaysFrom, pruneAgentHistory, pruneSharedHistory } from "./agent-history.js";
+import { cleanUpFenceLine } from "./remove-folder.js";
 import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
 import { SessionManager } from "./session-manager.js";
 import { Antigravity } from "./antigravity.js";
+import { ChatgptSignin } from "./chatgpt-signin.js";
 import { agyCommandCheck } from "./agy-canary.js";
 import { assertSeparateStore, gateStoreDir, storeEnv } from "./store.js";
 import { safeRunnerToken } from "./token.js";
@@ -97,6 +99,7 @@ workspaces.cpuLanes = CpuLanes.create({ slots: Math.max(1, checkSlots), env, log
 // A merge check asked to run fenced gets a home of its own beside the agents', and the shared pnpm store.
 if (sandbox.level !== "unavailable") workspaces.checkFence = { home: path.join(dataDir, "agents", "merge-check"), pnpmStore: storeDir, tmpRoot: path.join(dataDir, "ct") };
 log(`agent fence: ${sandbox.level} (Landlock ABI ${sandbox.landlockAbi}${sandbox.errno ? `, ${sandbox.errno}` : ""}${sandbox.missing.length ? `; missing: ${sandbox.missing.join(", ")}` : ""})`);
+log(cleanUpFenceLine(sandbox.level !== "unavailable"));
 
 let connection: RunnerConnection;
 // BOS-2182: free space on the workspaces volume. Below the floor new runs and checks wait; running ones are left alone.
@@ -156,8 +159,18 @@ const antigravity = new Antigravity({
   log,
 });
 antigravity.clearRunDirs();
-const sessions = new SessionManager({
+// BOS-4885: the owner's ChatGPT sign-in, kept and renewed here only. It is given up before anything works outside the fence.
+const chatgpt = new ChatgptSignin({
+  root: path.join(dataDir, "chatgpt"),
+  fence: sandbox.level,
+  emit: (reading) => connection.emit(reading),
+  log,
+  unfencedLive: () => sessions.unfencedRunLive() || workspaces.unfencedWorkLive(),
+});
+workspaces.removeSavedLogin = () => chatgpt.removeForUnfenced();
+const sessions: SessionManager = new SessionManager({
   antigravity,
+  chatgpt,
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
   emit: (event) => connection.emit(event),
@@ -219,6 +232,7 @@ const interrupted = sessions.recoverInterrupted();
 if (interrupted.length) log(`reported ${interrupted.length} interrupted run(s) for recovery`);
 connection.start();
 antigravity.startTimer(); // does nothing until agy was installed here once
+chatgpt.startTimer(); // says and does nothing until somebody signed in here once
 // The network guard proves itself: a connect to our own gateway must be refused at once (DR-049 point 2).
 // Reported with the sandbox report at start and every 5 minutes.
 // BOS-1362: the launcher connects the runner's network only after the guard loads, so the first probe waits

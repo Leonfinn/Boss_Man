@@ -203,7 +203,7 @@ describe("Synthetic quota warnings (BOS-239)", () => {
   it("warns on the weekly credits at 60%, 80% and 92% used, naming the agents paid from it, and not twice", async () => {
     const c = (ctx = await setup().build());
     // A worker paid from Synthetic, so the warning names it.
-    await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", fundingSourceId: c.source.id });
+    await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", agentKind: "opencode", fundingSourceId: c.source.id });
     // 51.7% used: below the first warning.
     await c.refreshSyntheticQuota();
     expect(await c.db.select().from(notifications)).toHaveLength(0);
@@ -344,7 +344,7 @@ describe("Synthetic quota warnings (BOS-239)", () => {
 describe("Synthetic usage for the CEO (BOS-239)", () => {
   it("is in server_status: current used/limit/renewal, the reading's age, history and the agents on it", async () => {
     const c = (ctx = await setup().build());
-    await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", fundingSourceId: c.source.id });
+    await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", agentKind: "opencode", fundingSourceId: c.source.id });
     const client = await c.mcp();
     // BOS-3678: the no-section reply is a summary; the plan's quota is read as its own section.
     const view = jsonOfSection(await client.callTool({ name: "server_status", arguments: { section: "syntheticUsage" } })) as Array<{ name: string; reading: { history: unknown[] }; agents: Array<{ name: string }> }>;
@@ -358,11 +358,11 @@ describe("Synthetic usage for the CEO (BOS-239)", () => {
 
   it("names only the calling company's agents, and counts the other company's without naming them", async () => {
     const c = (ctx = await setup().build());
-    await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", fundingSourceId: c.source.id });
+    await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", agentKind: "opencode", fundingSourceId: c.source.id });
     // A second company on the same Synthetic plan, with an agent of its own.
     const b = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string }; ceo: { id: string } };
     await c.req("POST", `/api/secrets/${c.secret.id}/grants`, { companyId: b.company.id, envName: "SYNTHETIC_API_KEY" });
-    await c.req("POST", `/api/companies/${b.company.id}/agents`, { name: "Secret Agent", fundingSourceId: c.source.id });
+    await c.req("POST", `/api/companies/${b.company.id}/agents`, { name: "Secret Agent", agentKind: "opencode", fundingSourceId: c.source.id });
 
     const aView = await c.funding.syntheticUsage(c.company.id);
     expect(aView[0]!.agents.map((a) => a.name)).toEqual(["Engineer"]);

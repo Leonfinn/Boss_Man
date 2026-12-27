@@ -24,6 +24,8 @@ How to create the VM, and which Proxmox options to pick, is not covered here. Se
 
 A Proxmox backup of the VM is a useful extra safety net. It does not replace Boss Man's own database backups (`scripts/deploy.sh` makes one before every update), because a copy of a running database may not restore cleanly. Keep both, and keep `secrets/master.key` off the host.
 
+If you signed in with ChatGPT on a Funding card, a backup of the whole machine holds that sign-in too, because it is a file on the VM's disk. Boss Man's own database backups never do. Boss Man can't change what your backup tool copies, so if the backup leaves the machine, encrypt it. If the tool can skip folders, leave out the `chatgpt` folder in each company's `runner-data`. After you restore a backup of the machine, the card may say "Sign in again": the copy in the backup can be older than the last renewal.
+
 ## If you use an LXC container
 
 Not yet confirmed on a real Proxmox host (5 Dec 2026): the one command is tested against a fake Docker only. In a Debian or Ubuntu container with Docker installed, paste the one command from [docs/35-install-from-images.md](35-install-from-images.md). It notices the LXC container (`systemd-detect-virt --container` says `lxc`) and:

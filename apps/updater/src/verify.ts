@@ -3,6 +3,7 @@
 // official TUF mirror and is cached in the state volume; the library's embedded copy is the starting point and the fallback.
 import { createHash, X509Certificate } from "node:crypto";
 import { verify as sigstoreVerify } from "sigstore";
+import { causeCode, kindOf, logCause } from "./cause.js";
 import { UpdaterError } from "./config.js";
 
 export const OIDC_ISSUER = "https://token.actions.githubusercontent.com";
@@ -71,6 +72,9 @@ const ROOT_CODES = new Set(["CERTIFICATE_ERROR", "TLOG_INCLUSION_PROMISE_ERROR",
 export const ROOT_MESSAGE =
   "The updater's list of trusted signers is out of date and it could not refresh it (there is no connection to the signers' mirror). Nothing was changed. Once the mirror is reachable, try again; if that does not help, install the newer updater from the release notes and recreate only the updater container.";
 
+/** BOS-4805: the check needs a small temporary file; when this machine refuses it, the signers' mirror is not to blame. */
+export const DISK_MESSAGE = "The updater couldn't write a temporary file on this machine, so it couldn't check the release's signature. Nothing was changed.";
+
 /**
  * Verifies release.json's signature against the pinned identity. Order: refresh the trusted root through TUF and verify. If TUF
  * cannot be reached, verify again from the cached or embedded root only (so an offline start still works for a current release);
@@ -90,23 +94,37 @@ export async function verifyRelease(
     timeout: 15_000,
     retry: 1,
   };
-  let usedCacheOnly = false;
+  let diskFault = false;
   try {
     await verifyFn(bundle as never, args.data, base);
     return;
   } catch (first) {
-    if (!codeOf(first).startsWith("TUF_")) throw classify(first, false);
+    diskFault = isDiskFault(first);
+    if (codeOf(first).startsWith("TUF_") || diskFault) logCause("could not refresh the list of trusted signers", first, mirrorHost(args.tufMirrorURL));
+    else throw classify(first, false, false);
   }
-  usedCacheOnly = true;
   try {
     await verifyFn(bundle as never, args.data, { ...base, tufForceCache: true });
   } catch (second) {
-    throw classify(second, usedCacheOnly);
+    logCause("could not check the signature with the list of trusted signers this updater holds", second);
+    throw classify(second, true, diskFault || isDiskFault(second));
   }
 }
 
-function classify(e: unknown, cacheOnly: boolean): UpdaterError {
+const mirrorHost = (url?: string): string => {
+  try {
+    return new URL(url ?? "").hostname;
+  } catch {
+    return "tuf-repo-cdn.sigstore.dev";
+  }
+};
+
+const isDiskFault = (e: unknown): boolean => kindOf(causeCode(e) ?? "") === "local-disk";
+
+function classify(e: unknown, cacheOnly: boolean, diskFault: boolean): UpdaterError {
   const code = codeOf(e);
+  // A disk fault always refuses the release; it only changes the words, and never for a signature that was read and found wrong.
+  if (cacheOnly && diskFault && (code.startsWith("TUF_") || ROOT_CODES.has(code) || isDiskFault(e))) return new UpdaterError("no_temp_space", DISK_MESSAGE);
   if (cacheOnly && (code.startsWith("TUF_") || ROOT_CODES.has(code))) return new UpdaterError("root_stale", ROOT_MESSAGE);
   if (code === "UNTRUSTED_SIGNER_ERROR") return new UpdaterError("not_signed", "This release was not signed by this project's release workflow, so it was refused.");
   if (code === "SIGNATURE_ERROR") return new UpdaterError("not_signed", "The signature does not match release.json (the file was changed), so the release was refused.");

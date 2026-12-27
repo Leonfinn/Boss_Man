@@ -46,7 +46,8 @@ afterAll(async () => {
 });
 const scratch = process.env.BOSSMAN_SCRATCH;
 
-const merged: WaitLineTicket = { systemState: "watching", watchingFor: "No spam message reaches the inbox for three days", watchUntil: "2026-12-01T09:00:00Z" };
+const mergedEnd = new Date(Date.now() + 3 * 86_400_000).toISOString();
+const merged: WaitLineTicket = { systemState: "watching", watchingFor: "No spam message reaches the inbox for three days", watchUntil: mergedEnd, watchEndsAt: mergedEnd, watchEndDefault: false };
 const blockedUntil: WaitLineTicket = { systemState: "blocked", blockedUntil: "2026-12-02T17:37:53Z", blockedUntilReason: "the vendor ships the fix on 12/2, then the agent retries the import" };
 const checking: WaitLineTicket = { systemState: "review", checkHoldAt: "2026-11-29T10:00:00Z" };
 // BOS-4621: a ticket held in review with its quick check passed and GitHub's CI deferred (a refused push, or an open fix).

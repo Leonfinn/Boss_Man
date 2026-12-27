@@ -110,8 +110,8 @@ describe("the Agents tab (R62)", () => {
     // A harness change on a worker drops a queued recovery resume that pointed at an old session.
     await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode" });
     expect((await c.db.select().from(wakes).where(eq(wakes.id, first!.id)))[0]!.resumeRunId).toBeNull();
-    // A funding-source (provider) change does the same.
-    const [fund] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    // A funding-source (provider) change does the same. OpenCode can use an Anthropic API key, not a Claude plan.
+    const [fund] = await c.db.insert(fundingSources).values({ name: "Anthropic API", kind: "api_payg", provider: "anthropic" }).returning();
     await c.req("PATCH", `/api/agents/${eng.id}`, { fundingSourceId: fund!.id });
     const [second] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: eng.id, reason: "recovery", resumeRunId: randomUUID(), status: "queued" }).returning();
     await c.req("PATCH", `/api/agents/${eng.id}`, { fundingSourceId: null });
@@ -561,10 +561,10 @@ describe("the Agents tab (R62)", () => {
     await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "subscription", provider: "ollama" });
     // Valid to start: a Claude model on the Claude plan.
     await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: max!.id }).where(eq(agents.id, eng.id));
-    // Naming the Claude plan with a kimi model on OpenCode is refused, not stored (a Claude plan serves Claude only).
+    // Naming the Claude plan with a kimi model on OpenCode is refused, not stored (OpenCode can't read a Claude plan).
     const asClaude = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: max!.id });
     expect(asClaude.statusCode).toBe(422);
-    expect(asClaude.json().message).toMatch(/Ollama|Claude models only/);
+    expect(asClaude.json().message).toMatch(/Claude plan|Ollama|Claude models only/);
     expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "claude-opus-4-5", fundingSourceId: max!.id });
     // The same kimi model saved against the Ollama account is accepted.
     const ollama = (await c.db.select().from(fundingSources).where(eq(fundingSources.provider, "ollama")))[0]!;
