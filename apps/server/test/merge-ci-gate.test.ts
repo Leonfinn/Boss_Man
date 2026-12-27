@@ -1137,6 +1137,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     // BOS-1873: only the owner can change the token, so it carries no CEO ladder.
     expect((cards[0]!.context as { ladder?: unknown }).ladder).toBeUndefined();
     expect(cards[0]!.question).toMatch(/can't read GitHub Actions runs.*Repository permissions → Actions: Read-only/);
+    expect(cards[0]!.question).toContain('set "GitHub CI" to "Only before review of CI and image changes", "Before a release only" or "Off"');
     // No GitHub Checks permission named ("Settings → Server and runner → Checks" is Boss Man's own page).
     expect(cards[0]!.question).not.toMatch(/Checks:/);
     expect(cards[0]!.context).toMatchObject({ type: "check_stuck", ticketId: c.ticket.id });
@@ -1145,6 +1146,15 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     await c.db.update(tickets).set({ branch: `bossman/${second.id}` }).where(eq(tickets.id, second.id));
     expect((await approveAndWait(c.req, second.id)).json()).toMatchObject({ outcome: "check_stuck" });
     expect(await c.db.select().from(decisions).where(eq(decisions.status, "open"))).toHaveLength(1);
+  });
+
+  it("outside the first company on the server, the GitHub CI card offers no run before review (BOS-4847)", async () => {
+    const c = (ctx = await setup());
+    await c.db.insert(companies).values({ name: "Older Co", createdAt: new Date(Date.now() - 86_400_000) });
+    c.gh.state.status = 403;
+    await approveAndWait(c.req, c.ticket.id);
+    const [card] = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `ci-access:${c.project.id}`));
+    expect(card!.question).toContain('set "GitHub CI" to "Before a release only" or "Off"');
   });
 
   it("an Actions API that keeps failing is retried, then never merges and raises a card, with the CEO first (BOS-1873)", async () => {
