@@ -59,9 +59,9 @@ import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.
 import { briefSlug, companyLessons, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
-import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
+import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, probeGapMs, unclaimProbe, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
-import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
+import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, FAIR_TURN_REVIEWS_IN_A_ROW, FAIR_TURN_WAIT_MS, fairTurnDue, isOwnWorkWake, OWN_WORK_FAIR_TURN, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { loadWakeModelRunState, loadWakeModelSources, readWakeModelSettings, wakeModelApplies, wakeModelChoiceFor, type WakeModelChoice, type WakeModelPass } from "./wake-models.js";
 import { isNoBranchHeadError, START_HEAD_ABSENT, START_HEAD_NONE, START_HEAD_UNKNOWN } from "./run-changes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
@@ -1525,7 +1525,7 @@ export function schedulerService(
   }
 
   /** The launch of one wake, or why it doesn't start (BOS-256); see launch(). */
-  async function launch(w: typeof wakes.$inferSelect, onSource?: string, pre?: { agent: boolean; company: boolean; runnerId: string | null }, step?: WakeModelChoice | null): Promise<{ ok: true } | { ok: false; reason: string; early?: true } | { ok: false; claimed: true }> {
+  async function launch(w: typeof wakes.$inferSelect, onSource?: string, pre?: { agent: boolean; company: boolean; runnerId: string | null }, step?: WakeModelChoice | null, /** A used-up account's probe starts at the moment it was claimed (claimProbe). */ probeAt?: Date): Promise<{ ok: true } | { ok: false; reason: string; early?: true } | { ok: false; claimed: true }> {
     // BOS-3815: a pass judges the two early outs from the rows it read once for all its wakes, so a burst of wakes waiting
     // for an offline runner costs no reads here. A wake that gets past them reads its rows fresh below, as a start always has.
     // `early` tells the pass nothing was written.
@@ -1630,7 +1630,7 @@ export function schedulerService(
     // What the run may have, decided here once. It is written on the run (toolServersGiven) as well as used below for what is sent, so the server
     // answers the runner's secrets fetch from this record and never works it out again from the agent's role, duty or the run's purpose (BOS-4547).
     const caps = runCapabilities(agent, !!chat);
-    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: runSource, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: runModel, steppedDown: !!step, stepModel: step ? step.model : null, startHead, startedAt: now() });
+    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: runSource, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, toolServersGiven: caps.skillsAndToolServers, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: runModel, steppedDown: !!step, stepModel: step ? step.model : null, startHead, startedAt: probeAt ?? now() });
     if (chat) await chat.claim(w.companyId, w.agentId, runId);
     // BOS-1082: a run with no ticket checkout (no ticket, a watch or a reply) is told so, so it doesn't take its folder for a lost checkout.
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
@@ -1700,6 +1700,9 @@ export function schedulerService(
       // A plan-first ticket starts in plan mode until its plan is approved (R40). Plan mode is the assignee's: a reviewer is never put in it (BOS-371),
       // and neither is the approver woken to answer the plan card, or any other run that is not the planner's (BOS-4425).
       ...(ticket?.planFirst && !ticket.planApprovedAt && ticket.assigneeAgentId === agent.id && !reply && w.reason !== REVIEW_REASON ? { mode: "plan" as const } : {}),
+      ...(ticket?.planApprovedAt && ticket.assigneeAgentId === agent.id ? { leavePlanMode: true } : {}),
+      // A chat's plan request is an ordinary card, and a ticketless one has nothing to wake.
+      ...(!chat && runTicketId ? { planWakes: true } : {}),
       ...(ticket?.repoUrl && workTicketId && !copy ? { workspace: { projectId: ticket.projectId, ticketId: workTicketId, repoUrl: ticket.repoUrl, baseRef: ticket.defaultBranch } } : {}),
       ...(copy ? { workspace: { projectId: copy.projectId, ticketId: copy.ticketId, repoUrl: copy.repoUrl, baseRef: copy.baseRef, review: true } } : {}),
       // BOS-4472: a run with no checkout (a no-repo ticket, a run with no ticket) still gets a kept BOSSMAN_SCRATCH:
@@ -2662,11 +2665,14 @@ export function schedulerService(
       // A wake for an urgent ticket gains 1 more, within its class (BOS-346): the ticket's flag counts, not only the reason.
       const queuedTicketIds = [...new Set(queue.flatMap((w) => (w.ticketId ? [w.ticketId] : [])))];
       // BOS-2088: the same read gives what the update hold needs (urgent or fixes-live, and still open and unmerged).
-      const ticketFacts = new Map<string, HoldTicketFacts>(
-        queuedTicketIds.length
-          ? (await db.select({ id: tickets.id, urgent: tickets.urgent, fixesLive: tickets.fixesLive, systemState: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, queuedTicketIds))).map(({ id, ...f }) => [id, f])
-          : [],
-      );
+      const ticketRows = queuedTicketIds.length
+        ? await db
+            .select({ id: tickets.id, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent, fixesLive: tickets.fixesLive, systemState: tickets.systemState, mergeCommit: tickets.mergeCommit })
+            .from(tickets)
+            .where(inArray(tickets.id, queuedTicketIds))
+        : [];
+      const ticketFacts = new Map<string, HoldTicketFacts>(ticketRows.map(({ id, assigneeAgentId: _assignee, ...f }) => [id, f]));
+      const ticketAssignee = new Map<string, string | null>(ticketRows.map((r) => [r.id, r.assigneeAgentId]));
       const urgentIds = new Set([...ticketFacts].filter(([, f]) => f.urgent).map(([id]) => id));
       // BOS-3133: a resume of a cut-off run on a ticket goes ahead of fresh work, however long that has aged: the agent was
       // told it would be woken, and a newly assigned ticket must not take its slot. Still behind the someone-is-waiting class.
@@ -2674,6 +2680,60 @@ export function schedulerService(
         Math.max(agedRank(w.priority, wakeClassOf(w), t.getTime() - w.createdAt.getTime()) + (w.ticketId && urgentIds.has(w.ticketId) ? 1 : 0), w.reason === "resume" && w.ticketId ? AGE_RANK_CAP + 2 : 0);
       const first = (w: (typeof queue)[number]) => (wakeClassOf(w) === "waiting" ? 1 : 0);
       queue.sort((a, b) => first(b) - first(a) || rank(b) - rank(a) || a.createdAt.getTime() - b.createdAt.getTime());
+
+      // BOS-4706: a review request is class waiting, so it always sorted ahead of the agent's own work wakes and an
+      // agent who also reviews never got to work that had waited hours. Once an agent with an ordinary review queued is
+      // due a fair turn (own work has waited long enough, or its last work runs were reviews), its own work wakes move
+      // ahead of its own ordinary review requests, within the queue positions that agent already holds. Other agents'
+      // and other companies' wakes never move, other waiting wakes (urgent and fixes-live reviews, cards, messages)
+      // stay ahead, and all the agent's own work wakes go together so one held by a check result, cost cap or quota
+      // does not spend the turn without the wake that can start getting its chance.
+      const fairTurnPromoted = new Set<string>();
+      if (OWN_WORK_FAIR_TURN) {
+        const protectedTicket = (w: (typeof queue)[number]) => !!w.ticketId && passesForTicket(ticketFacts.get(w.ticketId));
+        const ordinaryReview = (w: (typeof queue)[number]) => w.reason === REVIEW_REASON && !protectedTicket(w);
+        const agentsWithReview = new Set(queue.filter(ordinaryReview).map((w) => w.agentId));
+        for (const agentId of agentsWithReview) {
+          const slots: number[] = [];
+          const mine: (typeof queue)[number][] = [];
+          for (let i = 0; i < queue.length; i++) {
+            if (queue[i]!.agentId !== agentId) continue;
+            slots.push(i);
+            mine.push(queue[i]!);
+          }
+          // Class-waiting wakes (the owner's Run now, message or answer, and card wakes) already sort first; they are not part of the fair turn and must never be promoted or re-ordered.
+          const ownWork = mine.filter((w) => isOwnWorkWake(w, w.ticketId ? ticketAssignee.get(w.ticketId) : null) && wakeClassOf(w) !== "waiting");
+          if (!ownWork.length) continue;
+          const waited = (w: (typeof queue)[number]) => t.getTime() - w.createdAt.getTime();
+          let reviewsInARow = 0;
+          if (!ownWork.some((w) => waited(w) >= FAIR_TURN_WAIT_MS)) {
+            const recent = await db
+              .select({ origin: runs.origin })
+              .from(runs)
+              .where(and(eq(runs.agentId, agentId), or(isNull(runs.purpose), and(ne(runs.purpose, "chat"), ne(runs.purpose, REPLY_PURPOSE))), or(isNull(runs.origin), ne(runs.origin, WATCH_REASON))))
+              .orderBy(desc(runs.startedAt))
+              .limit(FAIR_TURN_REVIEWS_IN_A_ROW);
+            for (const r of recent) {
+              if (r.origin === REVIEW_REASON) reviewsInARow++;
+              else break;
+            }
+          }
+          // A turn starts only when an own work wake is really due: a young check result or resume alone never goes ahead of a review.
+          if (!ownWork.some((w) => fairTurnDue(waited(w), reviewsInARow))) continue;
+          // Keep the order the queue already gave (resumes first per BOS-3133, then urgent work and age), and carry with the turn
+          // a young resume, a check result (BOS-1555) and an urgent or fixes-live own ticket so each keeps its place.
+          const promoted = ownWork.filter((w) => fairTurnDue(waited(w), reviewsInARow) || w.reason === "resume" || w.reason === CHECK_RESULT_REASON || protectedTicket(w));
+          for (const w of promoted) fairTurnPromoted.add(w.id);
+          const promotedIds = new Set(promoted.map((w) => w.id));
+          const desired = [
+            ...mine.filter((w) => wakeClassOf(w) === "waiting" && !ordinaryReview(w)),
+            ...promoted,
+            ...mine.filter(ordinaryReview),
+            ...mine.filter((w) => wakeClassOf(w) !== "waiting" && !ordinaryReview(w) && !promotedIds.has(w.id)),
+          ];
+          for (let k = 0; k < slots.length; k++) queue[slots[k]!] = desired[k]!;
+        }
+      }
 
       // BOS-1555: of several unstarted wakes of one reason for the same agent and ticket (a check result, a
       // "check due", a "checking an old card"), only the newest is worth a run: it says what is true now. The older
@@ -2903,10 +2963,17 @@ export function schedulerService(
        * funding source that would pay for it, and takes the used-up probe when one is due. For a step-down, returning
        * `unavailable` (any hold fails) makes the caller fall back to the agent's own model and account under their own
        * checks; for the agent's own model it returns `defer` with the reason the wake must wait. The chosen account is
-       * returned as `onSource`, so launch() and shares.started() count the account that really pays.
+       * returned as `onSource`, so launch() and shares.started() count the account that really pays. A probe taken is
+       * returned as `claim`: the caller starts the run at `claim.at`, and gives the claim back if the start fails (BOS-4630).
        */
+      type ProbeClaim = { source: HoldTarget; at: Date; until: Date };
+      // The default login's hold is read once a pass (BOS-3815), so a move of its next try is copied to that reading.
+      const copyToPass = (source: HoldTarget, until: Date | null) => {
+        const c = "defaultOf" in source ? passCompanies.get(source.defaultOf) : undefined;
+        if (c) c.usedUpUntil = until;
+      };
       type FundingOutcome =
-        | { kind: "ok"; onSource: string | undefined }
+        | { kind: "ok"; onSource: string | undefined; claim: ProbeClaim | null }
         | { kind: "defer"; reason: string; notBefore: Date | null }
         | { kind: "unavailable" };
       const chooseFunding = async (
@@ -2946,7 +3013,7 @@ export function schedulerService(
 
         // BOS-3701: an account the provider refused for a usage limit holds every wake but a chat with the owner, whatever
         // its class or priority: a run there fails at once. An account in its list with room runs; otherwise the wake waits
-        // for the reset, or one wake per account takes the 30-minute probe.
+        // for the reset, or, with no reset known, one wake per account takes each probe (probeGapMs).
         // BOS-3730: a Claude agent with no account is held by its company's default login the same way; the owner's Run
         // now (OWNER_OVERRIDE_PRIORITY) and an urgent ticket's own work pass the hold: the owner chose to try the account.
         const usedUpSkip = new Set<string>();
@@ -3067,22 +3134,25 @@ export function schedulerService(
         // BOS-3701: the probe of a used-up account with no known reset is taken here, just before the start, so a wake
         // another hold stops never uses it up. Exactly one wake per account wins it; the rest fall back to any free account
         // (BOS-4283) or wait for the next probe when every account is unavailable.
+        // BOS-4630: a claim can cost up to 12 hours, for every company on the account, so a wake whose own runner is offline
+        // takes none (the caller doesn't get here then: canStart), and a claim whose start fails is given back.
+        let claim: ProbeClaim | null = null;
         if (usedUpProbe) {
-          const claimed = await claimProbe(db, usedUpProbe, t);
-          if ("defaultOf" in usedUpProbe) {
-            const c = passCompanies.get(usedUpProbe.defaultOf);
-            if (c) c.usedUpUntil = new Date(t.getTime() + PROBE_MS);
-          }
-          if (claimed) {
+          const claimAt = now();
+          const until = await claimProbe(db, usedUpProbe, claimAt);
+          const nextProbe = until ?? new Date(claimAt.getTime() + probeGapMs(usedUpProbe.usedUpSince, claimAt));
+          copyToPass(usedUpProbe, nextProbe);
+          if (until) {
+            claim = { source: usedUpProbe, at: claimAt, until };
             // A default login's probe runs on the company's token, recorded as no funding source.
             if (!("defaultOf" in usedUpProbe)) onSource = usedUpProbe.id;
           } else if (shareHold) {
             return fail(shareHold.reason, shareHold.until);
           } else if (!usedUpFallback) {
-            return fail(usedUpReason(usedUpProbe.name, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
+            return fail(usedUpReason(usedUpProbe.name, nextProbe, false), nextProbe);
           }
         }
-        return { kind: "ok", onSource };
+        return { kind: "ok", onSource, claim };
       };
 
       for (const w of fairOrder(pass, (id) => !byCompany.get(id), (x) => x.reason === CHAT_REASON || isReplyLane(x.reason))) {
@@ -3216,7 +3286,8 @@ export function schedulerService(
         const stepChoice = waker ? (stepByWake.get(w.id) ?? null) : null;
         const backgroundWake = !isChat && !isReply && isInfiniteModel(stepChoice?.model ?? waker?.model);
         // Chats with the owner are held only by their agent's one chat slot; work wakes face all three limits.
-        const spare = wakeClassOf(w) === "waiting" ? 0 : reserved;
+        // BOS-4706: a promoted own-work wake takes the slot the agent's own waiting review would have taken.
+        const spare = wakeClassOf(w) === "waiting" || fairTurnPromoted.has(w.id) ? 0 : reserved;
         // The most specific limit that holds the wake is the one named, so server_status tells the
         // all-companies limit apart from the company's own (BOS-582). A company with nothing running
         // may use the slot kept for cards across all companies, as a card may: otherwise a busy
@@ -3333,6 +3404,7 @@ export function schedulerService(
         const holdApplies = w.priority < limits.highPriority || (w.priority < OWNER_OVERRIDE_PRIORITY && wakeClassOf(w) !== "waiting") || !!urgentTicket?.urgent;
         const ownerBypass = w.priority >= OWNER_OVERRIDE_PRIORITY || (!!urgentTicket?.urgent && urgentTicket.assigneeAgentId === w.agentId);
         let onSource: string | undefined;
+        let claim: ProbeClaim | null = null;
         let chosenStep: WakeModelChoice | null = agent ? stepChoice : null;
         // BOS-3726/BOS-3815: launch() early-outs an offline runner or a gone agent/company before any DB read; skip the
         // funding reads then too, so a burst of waiting wakes stays flat even with a wake model saved.
@@ -3344,7 +3416,7 @@ export function schedulerService(
           // The owner's bypass (Run now, urgent ticket) applies to the agent's own account, never to the step's account:
           // a cheaper run must not start on a used-up account while the agent's own has room.
           const attempt = await chooseFunding(w, agent, stepChoice.model, { kind: "step", sourceId: stepChoice.fundingSourceId }, holdApplies, !!urgentTicket?.urgent, false, isChat);
-          if (attempt.kind === "ok") onSource = attempt.onSource;
+          if (attempt.kind === "ok") ({ onSource, claim } = attempt);
           else chosenStep = null;
         }
         if (canStart && agent && !chosenStep) {
@@ -3353,9 +3425,17 @@ export function schedulerService(
             await defer(attempt.reason, attempt.notBefore);
             continue;
           }
-          if (attempt.kind === "ok") onSource = attempt.onSource;
+          if (attempt.kind === "ok") ({ onSource, claim } = attempt);
         }
-        const launched = await launch(w, onSource, launchPre, chosenStep);
+        // A probe whose run never starts gives its claim back, so the account is tried again at once (BOS-4630).
+        let started = false;
+        let launched: Awaited<ReturnType<typeof launch>>;
+        try {
+          launched = await launch(w, onSource, launchPre, chosenStep, claim?.at);
+          started = launched.ok;
+        } finally {
+          if (claim && !started && (await unclaimProbe(db, claim.source, claim.until))) copyToPass(claim.source, claim.source.usedUpUntil);
+        }
         // Past launch()'s early outs a start may have moved the ticket and stamped the agent: read them fresh from here on.
         if (!("early" in launched)) {
           changedAgents.add(w.agentId);

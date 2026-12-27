@@ -14,7 +14,7 @@ You need:
 
 - A **64-bit** machine (x86-64 or arm64) with **at least 4 GB of RAM**, running Linux. Docker Engine with Docker Compose v2; "Install Docker" below installs it.
 - Internet access from that machine.
-- A Claude account (a Pro or Max plan, or an Anthropic API key) for the first start: the CEO is a Claude Code agent. Other AI providers can be added later, under Settings → Secrets.
+- An AI account: a Claude Pro or Max plan, a Google AI plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A ChatGPT plan is planned but not available yet: use an OpenAI API key for now. A Claude Pro or Max plan is the easiest start, because the CEO is a Claude Code agent unless you change it.
 - A GitHub or Gitea account, only if your agents will work on code. A team that works on documents and research does not need one.
 - A browser on any computer that can reach the machine.
 
@@ -68,7 +68,7 @@ hostname -I
 It prints one or more addresses; use the first (usually `192.168.…` or `10.…`; the `172.…` ones belong to Docker). Then paste this one command. It finds the newest release (pre-releases included) and runs the `install-images.sh` file that release published:
 
 ```
-V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ]; then curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$V/install-images.sh" | bash -s -- --version "$V"; else echo "Nothing was downloaded: the newest Boss Man release could not be found. Wait a few minutes and paste the command again."; false; fi
+V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ] && S=$(curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$V/install-images.sh") && [ -n "$S" ]; then printf '%s\n' "$S" | bash -s -- --version "$V"; else echo "Nothing was installed: the Boss Man installer could not be downloaded. Wait a few minutes and paste the command again."; false; fi
 ```
 
 It needs only Docker with Compose, `curl` and `bash`: no `openssl`, `git`, `sudo` or source code. It makes `~/boss-man`, downloads `docker-compose.images.yml` and `images.env` from the release (and checks their signatures when `cosign` is installed; it says so when it is not), asks one question (the address the web page listens on: the address from above, or Enter for `127.0.0.1`, this machine only), writes `BOSSMAN_BIND` into `images.env` (with `BOSSMAN_INSECURE_COOKIES=1` when it is not `127.0.0.1`: login over plain `http://` on your own network; keep the port off the internet), makes the keys (section 3, step 1), starts the stack (step 3) and waits until `/api/health` answers, up to 15 minutes. It ends by printing the link to open and the command that copies the two keys to a file (see "Back up two volumes").
@@ -76,14 +76,14 @@ It needs only Docker with Compose, `curl` and `bash`: no `openssl`, `git`, `sudo
 For an unattended run, give the address with `--host`; the command below fills in this machine's own address (the first one `hostname -I` prints), so it can be pasted as it is (BOS-4137: it used to show a `<host-ip>` placeholder, which a shell reads as a redirect). A machine without `hostname -I` uses the plain command above, or types an address after `--host`. With no `--host` and no terminal to ask on, the command stops at once with a sentence saying how to give it, before it makes the folder or downloads anything, so nothing is left half-installed. Use `127.0.0.1` for this machine only, or `0.0.0.0` for every address:
 
 ```
-V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ]; then curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$V/install-images.sh" | bash -s -- --version "$V" --host "$(hostname -I | cut -d ' ' -f 1)"; else echo "Nothing was downloaded: the newest Boss Man release could not be found. Wait a few minutes and paste the command again."; false; fi
+V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ] && S=$(curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$V/install-images.sh") && [ -n "$S" ]; then printf '%s\n' "$S" | bash -s -- --version "$V" --host "$(hostname -I | cut -d ' ' -f 1)"; else echo "Nothing was installed: the Boss Man installer could not be downloaded. Wait a few minutes and paste the command again."; false; fi
 ```
 
 The other options are `--port <port>` (default 3100), `--dir <folder>` (default `~/boss-man`), `--version <x.y.z>` (a release other than the newest) and `--yes` (ask nothing and, with no `--host`, listen on `127.0.0.1`). `BOSSMAN_DOCKER_SOCK=<path>` in front of `bash` is for a Docker whose socket is not `/var/run/docker.sock`; it is written into `images.env`.
 
 **Running it again is safe** (a week on, or after it stopped half way). With `docker-compose.images.yml` and `images.env` already in the folder, it keeps both (and ignores `--host` and `--port`: edit `images.env`), runs the keys step, which never replaces a key that exists, and the start command, which changes nothing that is running. It ends with a "kept as it was" list: the two files and each key it found, then the key copy command again ("if you have not copied them yet"): a first run that stopped at the wait for the server would otherwise never have shown it. It never installs a newer release over a running one: use Settings → Server and runner → Updates. A folder with only one of the two files is refused, because they must come from the same release.
 
-**The file is a release file.** It is signed in the release workflow like `images.env`, and is taken from the commit the release is made from. A release made before this one has no `install-images.sh`: the command then prints a `curl: (22)` error, and you use "Do it by hand" below. If GitHub does not name the newest release, the command downloads nothing, says so and ends with an error: wait and paste it again. The command finds the name in GitHub's releases feed (`releases.atom`), not GitHub's API, which answers one address only 60 times an hour, so everyone behind one office or VPN address shared that allowance (BOS-4825). It hands that name to the script with `--version`, so the script does not ask GitHub a second time (the `install-images.sh` of `v0.1.0-beta.7` and earlier would ask the API). The pasted command itself fetches the script unchecked (that is how a pasted command works); `cosign verify-blob` on the downloaded file works as in section 1 if you want to check it first: download `install-images.sh` and `install-images.sh.sigstore.json` from the release page and verify the first with the second, with the same issuer and identity as the other two files.
+**The file is a release file.** It is signed in the release workflow like `images.env`, and is taken from the commit the release is made from. A release made before this one has no `install-images.sh`: the command then prints a `curl: (22)` error, says nothing was installed and ends with an error, and you use "Do it by hand" below. If GitHub does not name the newest release or the script download fails (or cuts off part-way), the command runs nothing, says nothing was installed and ends with an error: wait and paste it again. The command finds the name in GitHub's releases feed (`releases.atom`), not GitHub's API, which answers one address only 60 times an hour, so everyone behind one office or VPN address shared that allowance (BOS-4825). It hands that name to the script with `--version`, so the script does not ask GitHub a second time (the `install-images.sh` of `v0.1.0-beta.7` and earlier would ask the API). The pasted command itself fetches the script unchecked (that is how a pasted command works); `cosign verify-blob` on the downloaded file works as in section 1 if you want to check it first: download `install-images.sh` and `install-images.sh.sigstore.json` from the release page and verify the first with the second, with the same issuer and identity as the other two files.
 
 Not yet confirmed by a person on a real host (5 Dec 2026). Covered by `scripts/install-images-script.test.sh` (a fake Docker, no daemon) and by the real install test below, which installs by running this script.
 
@@ -111,7 +111,7 @@ Go into one: type `cd`, a space and the pool's name (for example `cd tank`), the
 mkdir -p boss-man && cd boss-man
 ```
 
-Then find the newest release (these lines print its tag, such as `v0.1.0-beta.3`; the same list is on the [release page](https://github.com/Leonfinn/Boss_Man/releases)) and download its two files, `docker-compose.images.yml` and `images.env`:
+Then find the newest release (these lines print its tag, which starts with `v`; every release is listed on the [release page](https://github.com/Leonfinn/Boss_Man/releases)) and download its two files, `docker-compose.images.yml` and `images.env`:
 
 ```
 V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3)
@@ -254,6 +254,68 @@ The restore steps were confirmed on a Debian 12 machine with Docker 29.1.2 (x86)
 **The updater updates itself last, and repairs its own network connection.** The new updater checks that its container is on the updater's own Docker network, under the right names, as soon as it has taken over from the old one, at every later start, and every 5 minutes while it runs. If it is not, it reconnects itself; you do nothing. If a reconnect fails, the updater records one notice: "Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed." The notice never replaces a different problem already recorded, and it clears by itself once the connection is back. The Updates screen shows the notice too, even after the updater has updated itself and is idle, until the connection is back or you press **Got it**. The updater's log stays useful for diagnosis: `ensuring self-network failed` is a failed try, and `re-attached` means it is connected again.
 
 The **Build and update runners** button in Settings builds images from source on the machine. It does not apply to this install, because there is no source here.
+
+#### Updating when the Install button fails (installs made from 0.1.0-beta.5, or any later release without the fix)
+
+On these installs the button cannot work until the owner does one step by hand (BOS-4805). To see which an install is, run `grep -c '/tmp:size=16m' docker-compose.images.yml` in the folder with `images.env`: 0 means it was made before the fix and needs the step, 1 or more means it has the fix. An updater from before the fix has a read-only disk and no temporary folder, so it cannot check a release's signature. In beta.5 and beta.6 it also has no network with a way out, so it cannot download a release either. An updater made by such a release has the same faults, so a repair on the machine holds only until the next update, unless that update is to a release with the fix.
+
+From the first release with the fix, the way out is one paste: it puts the new release's two files in place and the new updater moves the server by itself. The block is in the website guide [Updating and backups](../apps/site/src/guides/updates-and-backups.md), under "Updating when the Install button fails". `scripts/updater-press.sh --by-hand` runs that same block, taken from the guide, against a real older install. The block moved installs of beta.5 and of beta.6 to beta.7 on an x86 Debian 12 host (Docker 29.1.2) and on an arm64 Debian 13 host (a Raspberry Pi 4, Docker 29.10.2), 26 Dec 2026, with the fixed install file and updater supplied by the test because no release had them yet. Not yet confirmed: the Install button after this step, starting from beta.7 or later, TrueNAS and Proxmox.
+
+Nobody should have to repeat the step: an updater with the fix gives the next one its temporary folder, and one that finds itself without its network joins it when it starts. The joining part is covered by unit tests only and is not yet confirmed on a real install: in every real run so far the updater already had its network when it started.
+
+**Until a release with the fix is out**, these steps give the updater what it lacks. Confirmed exactly as written on one x86 Debian 12 host (Docker 29.1.2, Compose 5.0.0), 25 Dec 2026, on installs of beta.6 and beta.7. Not tested: beta.5 (its install file is the same as beta.6's), ARM, TrueNAS and Proxmox. Back up first, run them in the folder with `images.env`, and not during an update or its 15-minute watch. If you changed the project name, use yours in place of `boss-man`.
+
+1. **On beta.5 or beta.6**, paste this, then press **Install** and wait until the 15-minute watch is over:
+
+   ```
+   cat > update-fix.yml <<'EOF'
+   services:
+     updater:
+       networks: [updater, front, launcher, egress]
+       tmpfs:
+         - /tmp:size=16m
+       environment:
+         UPDATER_EGRESS_NETWORK: ${COMPOSE_PROJECT_NAME:-boss-man}_egress
+   networks:
+     egress: {}
+   EOF
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
+   ```
+
+2. **After that update**, the updater has replaced itself and lost the repair. This puts beta.7's own files in place, with your settings lines carried across, and repairs the new updater:
+
+   ```
+   V=v0.1.0-beta.7
+   mkdir -p before-update-fix && cp -n images.env docker-compose.images.yml before-update-fix/
+   curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/docker-compose.images.yml
+   curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env
+   awk -F= 'NR==FNR { if (/^[A-Za-z_]/) new[$1]=1; next } /^[A-Za-z_]/ && !($1 in new)' images.env before-update-fix/images.env >> images.env
+   cat > update-fix.yml <<'EOF'
+   services:
+     updater:
+       tmpfs:
+         - /tmp:size=16m
+   EOF
+   docker rm -f boss-man-updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env rm -sf updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
+   ```
+
+3. **On an install made from beta.7** (or from a later release without the fix, which is not tested), paste only this:
+
+   ```
+   cat > update-fix.yml <<'EOF'
+   services:
+     updater:
+       tmpfs:
+         - /tmp:size=16m
+   EOF
+   docker rm -f boss-man-updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env rm -sf updater
+   docker compose -f docker-compose.images.yml -f update-fix.yml --env-file images.env up -d --no-deps updater
+   ```
+
+Added settings lines are carried over. A value you changed on a line the release also has is not, and changes made inside `docker-compose.images.yml` are replaced. Until you move to a release with the fix, add `-f update-fix.yml` to every later `docker compose` command, or the repair is dropped. The line that removes the updater is a stopgap: an updater that has replaced itself keeps its name, and compose then refuses to start another (BOS-4820).
 
 #### Moving an install made with an earlier compose file (server and launcher run by compose)
 
@@ -578,7 +640,7 @@ Not yet confirmed on a real TrueNAS machine (22 Dec 2026).
 This is the older route. It has been tested only against a fake Docker and a pretend pool folder (5 Dec 2026), never on a real TrueNAS machine, and it makes a Compose project named `boss-man` that the Apps screen does not list. Open **System → Shell** and paste the one command with `--dir`, naming a folder inside a storage pool. The command names the folder from where you stand, so the path never needs typing out: `cd /mnt && ls` lists your pools; go into one by typing `cd` and its name (for example `cd tank`). Then:
 
 ```
-V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ]; then curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$V/install-images.sh" | bash -s -- --version "$V" --dir "$PWD/boss-man"; else echo "Nothing was downloaded: the newest Boss Man release could not be found. Wait a few minutes and paste the command again."; false; fi
+V=$(curl -fsSL https://github.com/Leonfinn/Boss_Man/releases.atom | grep -o 'releases/tag/v[0-9][0-9A-Za-z.-]*' | head -n 1 | cut -d / -f 3); if [ -n "$V" ] && S=$(curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$V/install-images.sh") && [ -n "$S" ]; then printf '%s\n' "$S" | bash -s -- --version "$V" --dir "$PWD/boss-man"; else echo "Nothing was installed: the Boss Man installer could not be downloaded. Wait a few minutes and paste the command again."; false; fi
 ```
 
 `/mnt` holds your pools. The command notices a TrueNAS shell, has **no default folder** (the home folder is on the boot disk), and refuses a folder that is not inside a pool that exists (a pool's top, a typo in the pool's name, a folder made straight in `/mnt`, a hidden folder) or is TrueNAS's own `.ix-apps` folder, before it makes anything. With no `--dir` it asks on a terminal, or stops and says how to give it (`--yes` never asks, so with it `--dir` is required). Add `--host <address>` after `--dir` to skip the address question. If Docker does not answer, it says to choose the apps pool. The compose file does not assume TrueNAS: it uses Docker volumes, which TrueNAS's Docker keeps in its own storage pool (the folder holds only the two release files and `images.env`). For backups, snapshots and the self-update helper, the fuller worked example is [docs/06-install-truenas.md](06-install-truenas.md), which builds on the NAS. This route has not been run on a real TrueNAS machine (5 Dec 2026): the script is tested with a fake Docker and a pretend pool folder only. If TrueNAS's shell turns out not to run it, "Do it by hand" (section 1, "On TrueNAS, make it on a dataset instead") is the fallback.
@@ -599,7 +661,7 @@ The launcher finds where Docker keeps its data volume inside Docker Desktop's ow
 
 - **`sudo: command not found`** (Debian): type `su -` and the root password, then run the "Install Docker" lines without `sudo`.
 - **`permission denied` on `docker.sock`**: your login has no Docker rights yet. Type `exit`, open the terminal again, and run the command again.
-- **`curl: (22)` while getting the files, or "the newest Boss Man release could not be found"**: GitHub did not answer, or is turning away too many requests from your address. Wait a few minutes and paste the same lines again in the folder.
+- **A `curl:` error while getting the files, or "the newest Boss Man release could not be found"**: your machine could not reach GitHub, or GitHub did not answer or is turning away too many requests from your address. Wait a few minutes and paste the same lines again in the folder.
 - **`no configuration file provided`** or **`required variable BOSSMAN_REGISTRY is missing`**: you are not in the folder with the two files, or part of the command is missing (`-f docker-compose.images.yml` or `--env-file images.env`). `cd` into the folder and copy the whole command again.
 - **The server cannot read `master.key`** or the database says its password file is missing: run step 1 first.
 - **A pull is refused or "denied"**: the package may be private, or you hit Docker Hub's limit (section 2). Run `docker login` for that registry.

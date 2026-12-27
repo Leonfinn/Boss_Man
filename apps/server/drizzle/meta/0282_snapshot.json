@@ -1,5 +1,5 @@
 {
-  "id": "845b86d4-8511-4190-af91-1640531295e4",
+  "id": "3834a192-d59f-406a-ad44-014cfa6805ef",
   "prevId": "25689e62-dc85-4948-87aa-4c2d42046d14",
   "version": "7",
   "dialect": "postgresql",
@@ -1801,6 +1801,18 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "merge_base": {
+          "name": "merge_base",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "merge_base_tree": {
+          "name": "merge_base_tree",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "state": {
           "name": "state",
@@ -9608,6 +9620,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "main_state_tree": {
+          "name": "main_state_tree",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "ticket_cost_cap_micros": {
           "name": "ticket_cost_cap_micros",
           "type": "bigint",
@@ -13299,13 +13317,6 @@
           "type": "boolean",
           "primaryKey": false,
           "notNull": false
-        },
-        "gate_pushed": {
-          "name": "gate_pushed",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         }
       },
       "indexes": {
