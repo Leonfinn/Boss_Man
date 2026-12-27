@@ -24,6 +24,7 @@ import {
 import { runCanary } from "../src/canary.js";
 import { ChatgptSignin } from "../src/chatgpt-signin.js";
 import { levelFor, probeLandlock } from "../src/fence.js";
+import { runProcs, type RunRoot } from "../src/run-procs.js";
 import { SessionManager } from "../src/session-manager.js";
 import { standInOpenAi } from "./stand-in-openai.js";
 
@@ -36,7 +37,8 @@ afterEach(async () => {
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
-  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  // Codex can still be writing into its home for a moment after it is told to stop (same as project-config-codex.test.ts).
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }));
   return dir;
 }
 
@@ -375,6 +377,7 @@ describe.skipIf(level === "unavailable")("real Codex against a stand-in Response
 
     const runTurn = async (prompt: string, resumeSessionId?: string) => {
       const events: RunnerEvent[] = [];
+      let root: RunRoot | undefined;
       const manager = new SessionManager({
         mcpUrl: `http://127.0.0.1:${port}/mcp`,
         programLaunch: null,
@@ -383,7 +386,10 @@ describe.skipIf(level === "unavailable")("real Codex against a stand-in Response
         chatgptPlanBaseUrl: baseUrl,
         baseEnv: { PATH: process.env.PATH, NO_PROXY: "127.0.0.1,localhost" },
         resolveEnv: async () => ({ NO_PROXY: "127.0.0.1,localhost" }),
-        emit: (e) => events.push(e),
+        emit: (e) => {
+          events.push(e);
+          if (e.type === "run.started") root = manager.runRoots()[0];
+        },
       });
       const { ended } = runWithManager(manager, events, {
         agentId,
@@ -394,6 +400,13 @@ describe.skipIf(level === "unavailable")("real Codex against a stand-in Response
         ...(resumeSessionId ? { resumeSessionId } : {}),
       });
       const end = await ended;
+      // Verify every Codex process of the run exits after run.ended (none lingers holding the 1-hour access token).
+      let leftover: number[] = root ? runProcs.pidsOf(root) : [];
+      for (let i = 0; i < 200 && root && leftover.length; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        leftover = runProcs.pidsOf(root);
+      }
+      expect(leftover).toEqual([]);
       const started = events.find((e): e is Extract<RunnerEvent, { type: "run.started" }> => e.type === "run.started");
       return { events, end, started };
     };
