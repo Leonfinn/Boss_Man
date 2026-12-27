@@ -133,6 +133,8 @@ export interface OpencodePruneOptions {
   vacuumRetryOnly?: boolean;
   /** When set, only process these data-home paths (used by bounded retries of deferred databases, BOS-4515). */
   onlyDataHomes?: ReadonlySet<string>;
+  /** Real disk bytes used by an OpenCode database and its -wal file; injectable so tests don't depend on the file system's block accounting (BOS-4776). */
+  diskBytes?: (file: string) => number;
 }
 
 export interface VacuumCut {
@@ -568,8 +570,13 @@ function run(bin: string, args: string[], env: NodeJS.ProcessEnv, cwd: string): 
 }
 
 const dbFileSize = (file: string) => statSync(file).size + (statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0);
-/** Real disk use (allocated blocks, not apparent size) so a sparse or padded file can't count as gigabytes against everyone else (BOS-4776). */
-const dbDiskBytes = (file: string) => {
+/**
+ * Real disk use (allocated blocks, not apparent size) so a sparse or padded file can't count as gigabytes against
+ * everyone else (BOS-4776). This is the measure the total limit uses and the one reported to the server, so the
+ * clean-up, the server's figures and the warning card all agree on compressed or sparse file systems.
+ */
+export type DbDiskBytes = (file: string) => number;
+export const dbDiskBytes: DbDiskBytes = (file) => {
   const disk = (f: string) => {
     const s = statSync(f, { throwIfNoEntry: false });
     return s && s.isFile() ? s.blocks * 512 : 0;
@@ -594,8 +601,10 @@ export async function inspectOpencodeDatabases(opts: {
   agentsRoot?: string | null;
   now?: number;
   failureCounts?: OpencodePruneFailureState;
+  diskBytes?: DbDiskBytes;
 }): Promise<OpencodeDatabaseReport[]> {
   const now = opts.now ?? Date.now();
+  const readDiskBytes = opts.diskBytes ?? dbDiskBytes;
   const reports: OpencodeDatabaseReport[] = [];
   for (const dataHome of opts.dataHomes) {
     const db = databaseFile(dataHome, opts.agentsRoot);
@@ -609,7 +618,7 @@ export async function inspectOpencodeDatabases(opts: {
     }
     let bytes = 0;
     try {
-      bytes = dbFileSize(db.file);
+      bytes = readDiskBytes(db.file);
     } catch {
       continue;
     }
@@ -636,6 +645,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
   const result: OpencodePruneResult = { databases: 0, deleted: 0, failed: 0, reclaimedBytes: 0, converted: 0, backedUp: 0, vacuumBlocked: 0, deferred: 0, deferredDataHomes: [] };
   const maxDbBytes = opts.maxDbBytes ?? DEFAULT_MAX_DB_BYTES;
   const totalMaxBytes = opts.totalMaxBytes ?? DEFAULT_TOTAL_MAX_BYTES;
+  const readDiskBytes = opts.diskBytes ?? dbDiskBytes;
   if (!(opts.keepDays > 0) && !(maxDbBytes > 0) && !(totalMaxBytes > 0)) return result;
   const bin = opts.bin ?? "opencode";
   const batch = opts.batch ?? DEFAULT_BATCH;
@@ -1004,7 +1014,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
       let physical = 0;
       try {
         size = dbFileSize(db.file);
-        physical = dbDiskBytes(db.file);
+        physical = readDiskBytes(db.file);
       } catch {
         continue;
       }
@@ -1212,7 +1222,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
               }
             }
             try {
-              target.physicalBytes = dbDiskBytes(target.file);
+              target.physicalBytes = readDiskBytes(target.file);
             } catch {
               /* the file is gone */
             }

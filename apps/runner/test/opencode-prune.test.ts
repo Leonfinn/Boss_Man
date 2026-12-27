@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { summariseOpencodeDatabases } from "@boss-man/shared";
-import { inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, opencodeDiskReport, pruneOpencodeSessions, totalMaxBytesFrom, type OpencodePruneFailureState } from "../src/opencode-prune.js";
+import { inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, opencodeDiskReport, pruneOpencodeSessions, totalMaxBytesFrom, type DbDiskBytes, type OpencodePruneFailureState } from "../src/opencode-prune.js";
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-opencode-db.mjs");
 const DAY = 86_400_000;
@@ -52,6 +52,11 @@ const one = (file: string, sql: string) => {
   }
 };
 const backups = (state: string) => (existsSync(path.join(state, "backups")) ? readdirSync(path.join(state, "backups")).sort() : []);
+/**
+ * File-size reader injected as `diskBytes` for size-dependent tests, so they don't depend on the file system's
+ * block accounting (ZFS allocates blocks late and compresses, BOS-4776).
+ */
+const apparentBytes = (file: string) => statSync(file).size + (existsSync(`${file}-wal`) ? statSync(`${file}-wal`).size : 0);
 
 function setup() {
   const root = mkdtempSync(path.join(tmpdir(), "bm-oc-prune-"));
@@ -492,7 +497,7 @@ describe("OpenCode session prune (BOS-616)", () => {
     db.close();
     fakeControl(main, { deleteFromSqlite: true });
 
-    const beforeSnap = await inspectOpencodeDatabases({ dataHomes: [main], now: NOW });
+    const beforeSnap = await inspectOpencodeDatabases({ dataHomes: [main], now: NOW, diskBytes: apparentBytes });
     const beforeBytes = beforeSnap[0]!.bytes;
     expect(beforeBytes).toBeGreaterThan(400_000);
     // Cap at 300 KB: deleting 2 sessions (~240 KB) brings live data and compacted file under 300 KB.
@@ -508,6 +513,7 @@ describe("OpenCode session prune (BOS-616)", () => {
       stateDir,
       activeSessionIds: () => ["ses_live"],
       whileOpencodeIdle: (fn) => fn(),
+      diskBytes: apparentBytes,
       bin,
       now: NOW,
       env: { PATH: process.env.PATH },
@@ -517,7 +523,7 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(left(main)).toEqual(["ses_live", "ses_new"]);
     expect(logs.join("\n")).toMatch(/exceeded .* cap; deleted 2 oldest session\(s\)/);
 
-    const afterSnap = await inspectOpencodeDatabases({ dataHomes: [main], now: NOW });
+    const afterSnap = await inspectOpencodeDatabases({ dataHomes: [main], now: NOW, diskBytes: apparentBytes });
     expect(afterSnap[0]!.bytes).toBeLessThan(capBytes);
     expect(afterSnap[0]!.sessions).toBe(2);
     expect(statSync(file).size).toBeLessThan(capBytes);
@@ -531,6 +537,7 @@ describe("OpenCode session prune (BOS-616)", () => {
       stateDir,
       activeSessionIds: () => ["ses_live"],
       whileOpencodeIdle: (fn) => fn(),
+      diskBytes: apparentBytes,
       bin,
       now: NOW,
       env: { PATH: process.env.PATH },
@@ -674,21 +681,21 @@ describe("OpenCode session prune (BOS-616)", () => {
 
     // Fail listing twice in a row on the agent database -> consecutiveFailures reaches 2.
     fakeControl(agentHome, { listFail: true });
-    await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures });
-    let snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures });
+    await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures, diskBytes: apparentBytes });
+    let snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures, diskBytes: apparentBytes });
     expect(snap).toHaveLength(2);
     expect(snap[0]).toMatchObject({ agentId: null, sessions: 2, oldestSessionAgeMs: 5 * DAY, consecutiveFailures: 0 });
     expect(snap[0]!.bytes).toBeGreaterThan(0);
     expect(snap[1]).toMatchObject({ agentId, sessions: 1, oldestSessionAgeMs: 10 * DAY, consecutiveFailures: 1, lastFailure: "couldn't list sessions: database is locked" });
 
-    await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures });
-    snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures });
+    await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures, diskBytes: apparentBytes });
+    snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures, diskBytes: apparentBytes });
     expect(snap[1]).toMatchObject({ agentId, consecutiveFailures: 2, lastFailure: "couldn't list sessions: database is locked" });
 
     // Clear the fault -> next clean pass resets consecutiveFailures back to 0.
     fakeControl(agentHome, {});
-    await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures });
-    snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures });
+    await pruneOpencodeSessions({ keepDays: 3, dataHomes: homes, agentsRoot: agents, stateDir, bin, now: NOW, env: { PATH: process.env.PATH }, failureCounts: failures, diskBytes: apparentBytes });
+    snap = await inspectOpencodeDatabases({ dataHomes: homes, agentsRoot: agents, now: NOW, failureCounts: failures, diskBytes: apparentBytes });
     expect(snap[1]).toMatchObject({ agentId, consecutiveFailures: 0 });
     expect(snap[1]!.lastFailure).toBeUndefined();
   });
@@ -1043,7 +1050,7 @@ describe("OpenCode session prune (BOS-616)", () => {
       addPayload(home, [...ids]);
       fakeControl(home, { deleteFromSqlite: true });
     }
-    const before = await inspectOpencodeDatabases({ dataHomes: [a, b, c], now: NOW });
+    const before = await inspectOpencodeDatabases({ dataHomes: [a, b, c], now: NOW, diskBytes: apparentBytes });
     expect(Math.max(...before.map((d) => d.bytes))).toBeLessThan(10 * 1024 ** 3);
     const beforeTotal = before.reduce((sum, d) => sum + d.bytes, 0);
     const totalMaxBytes = Math.floor(beforeTotal * 0.8);
@@ -1061,13 +1068,14 @@ describe("OpenCode session prune (BOS-616)", () => {
       stateDir,
       whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => false }),
       freeBytes: () => 1024 ** 4,
+      diskBytes: apparentBytes,
       bin,
       now: NOW,
       env: { PATH: process.env.PATH },
       log: (m: string) => logs.push(m),
     });
     expect(r.failed).toBe(0);
-    const after = await inspectOpencodeDatabases({ dataHomes: [a, b, c], now: NOW });
+    const after = await inspectOpencodeDatabases({ dataHomes: [a, b, c], now: NOW, diskBytes: apparentBytes });
     const afterTotal = after.reduce((sum, d) => sum + d.bytes, 0);
     expect(afterTotal).toBeLessThan(totalMaxBytes);
     expect(afterTotal).toBeLessThanOrEqual(totalTrimTargetBytes);
@@ -1089,7 +1097,7 @@ describe("OpenCode session prune (BOS-616)", () => {
       addPayload(home, [...ids]);
       fakeControl(home, { deleteFromSqlite: true });
     }
-    const before = await inspectOpencodeDatabases({ dataHomes: [a, b], now: NOW });
+    const before = await inspectOpencodeDatabases({ dataHomes: [a, b], now: NOW, diskBytes: apparentBytes });
     const beforeTotal = before.reduce((sum, d) => sum + d.bytes, 0);
     const totalMaxBytes = Math.floor(beforeTotal * 0.4);
     const r = await pruneOpencodeSessions({
@@ -1102,6 +1110,7 @@ describe("OpenCode session prune (BOS-616)", () => {
       activeSessionIds: () => ["ses_active"],
       whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => false }),
       freeBytes: () => 1024 ** 4,
+      diskBytes: apparentBytes,
       bin,
       now: NOW,
       env: { PATH: process.env.PATH },
@@ -1111,7 +1120,7 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect(left(b)).toEqual(["ses_young2"]);
     const deletedIds = [a, b].flatMap((home) => calls(home).filter((c) => c[0] === "session").map((c) => c[2]));
     expect(deletedIds.sort()).toEqual(["ses_old", "ses_old2"]);
-    const after = await inspectOpencodeDatabases({ dataHomes: [a, b], now: NOW });
+    const after = await inspectOpencodeDatabases({ dataHomes: [a, b], now: NOW, diskBytes: apparentBytes });
     expect(after.reduce((sum, d) => sum + d.bytes, 0)).toBeGreaterThan(totalMaxBytes);
   });
 
@@ -1134,6 +1143,7 @@ describe("OpenCode session prune (BOS-616)", () => {
       stateDir,
       whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => false }),
       freeBytes: () => 1024 ** 4,
+      diskBytes: apparentBytes,
       bin,
       now: NOW,
       env: { PATH: process.env.PATH },
@@ -1160,6 +1170,7 @@ describe("OpenCode session prune (BOS-616)", () => {
       stateDir,
       whileDatabaseIdle: <T,>(_agentId: string | null, fn: (ctx: { shouldYield: () => boolean }) => Promise<T>) => fn({ shouldYield: () => false }),
       freeBytes: () => 1024 ** 4,
+      diskBytes: apparentBytes,
       bin,
       now: NOW,
       env: { PATH: process.env.PATH },
@@ -1169,7 +1180,7 @@ describe("OpenCode session prune (BOS-616)", () => {
     expect([...failures.values()][0]).toMatchObject({ count: 1 });
     await pruneOpencodeSessions(base);
     expect([...failures.values()][0]).toMatchObject({ count: 2 });
-    const snap = await inspectOpencodeDatabases({ dataHomes: [a], now: NOW, failureCounts: failures });
+    const snap = await inspectOpencodeDatabases({ dataHomes: [a], now: NOW, failureCounts: failures, diskBytes: apparentBytes });
     expect(snap[0]).toMatchObject({ consecutiveFailures: 2 });
     expect(snap[0]!.lastFailure).toMatch(/couldn't delete ses_a1/);
   });
@@ -1189,7 +1200,6 @@ describe("OpenCode session prune (BOS-616)", () => {
     writeFileSync(badFile, "not a sqlite database\n");
     truncateSync(badFile, 4 * 1024 * 1024);
     expect(statSync(badFile).size).toBe(4 * 1024 * 1024);
-    expect(statSync(badFile).blocks * 512).toBeLessThan(64 * 1024);
 
     const r = await pruneOpencodeSessions({
       keepDays: 0,
@@ -1200,11 +1210,51 @@ describe("OpenCode session prune (BOS-616)", () => {
       stateDir,
       whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => false }),
       freeBytes: () => 1024 ** 4,
+      diskBytes: (file) => (file === badFile ? 4096 : apparentBytes(file)),
       bin,
       now: NOW,
       env: { PATH: process.env.PATH },
     });
     expect(r.deleted).toBe(0);
+    expect(left(a)).toEqual(["ses_a1", "ses_a2"]);
+    expect(left(b)).toEqual(["ses_b1", "ses_b2"]);
+  });
+
+  it("judges the total limit on real disk use, so disk use well below file size does not trigger deletes (BOS-4776)", async () => {
+    const { root, bin, stateDir } = setup();
+    const a = dataHome(root, "a", { ses_a1: 2.5, ses_a2: 1.5 });
+    const b = dataHome(root, "b", { ses_b1: 2.4, ses_b2: 1.4 });
+    for (const [home, ids] of [[a, ["ses_a1", "ses_a2"]], [b, ["ses_b1", "ses_b2"]]] as const) {
+      addPayload(home, [...ids]);
+      fakeControl(home, { deleteFromSqlite: true });
+    }
+    // The file system reports only a quarter of each file's apparent size as allocated (compressed or sparse).
+    const compressed: DbDiskBytes = (file) => Math.floor(apparentBytes(file) / 4);
+    const files = [a, b].map((home) => path.join(home, "opencode", "opencode.db"));
+    const apparentTotal = files.reduce((sum, file) => sum + apparentBytes(file), 0);
+    const diskTotal = files.reduce((sum, file) => sum + compressed(file), 0);
+    expect(apparentTotal).toBeGreaterThan(400_000);
+    expect(diskTotal).toBeLessThan(apparentTotal / 2);
+    // A limit between real disk use and apparent size: over on file size, under on disk use.
+    const limit = Math.floor((apparentTotal + diskTotal) / 2);
+    const before = await inspectOpencodeDatabases({ dataHomes: [a, b], now: NOW, diskBytes: compressed });
+    expect(before.reduce((sum, d) => sum + d.bytes, 0)).toBe(diskTotal); // reports real disk use, not file size
+
+    const r = await pruneOpencodeSessions({
+      keepDays: 3,
+      maxDbBytes: 10 * 1024 ** 3,
+      totalMaxBytes: limit,
+      totalTrimTargetBytes: 1,
+      dataHomes: [a, b],
+      stateDir,
+      whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => false }),
+      freeBytes: () => 1024 ** 4,
+      diskBytes: compressed,
+      bin,
+      now: NOW,
+      env: { PATH: process.env.PATH },
+    });
+    expect(r).toMatchObject({ deleted: 0, failed: 0 });
     expect(left(a)).toEqual(["ses_a1", "ses_a2"]);
     expect(left(b)).toEqual(["ses_b1", "ses_b2"]);
   });
@@ -1228,6 +1278,7 @@ describe("OpenCode session prune (BOS-616)", () => {
       stateDir,
       whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => false }),
       freeBytes: () => 1024 ** 4,
+      diskBytes: apparentBytes,
       bin,
       now: NOW,
       env: { PATH: process.env.PATH },
@@ -1256,6 +1307,7 @@ describe("OpenCode session prune (BOS-616)", () => {
       stateDir,
       whileDatabaseIdle: (_agentId, fn) => fn({ shouldYield: () => false }),
       freeBytes: () => 1024 ** 4,
+      diskBytes: apparentBytes,
       bin,
       now: NOW,
       env: { PATH: process.env.PATH },
@@ -1286,6 +1338,7 @@ describe("OpenCode session prune (BOS-616)", () => {
       agentsRoot: agents,
       stateDir,
       freeBytes: () => 1024 ** 4,
+      diskBytes: apparentBytes,
       bin,
       now: NOW,
       env: { PATH: process.env.PATH },

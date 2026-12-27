@@ -217,6 +217,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
         z.object({
           /** Fenced agent folder name (typically the agent UUID), or null for the runner's own OpenCode DB. */
           agentId: z.string().max(120).nullable(),
+          /** Real disk bytes used by the database and its WAL (allocated blocks), so figures match `df` and the total-limit clean-up (BOS-4776). */
           bytes: z.number().nonnegative(),
           /** BOS-3475: empty pages inside the file (freelist_count * page_size); absent from an older runner. */
           freeBytes: z.number().nonnegative().optional(),
