@@ -570,12 +570,12 @@ export function schedulerService(
       let unknownEngagement = false;
       for (const entry of entries) {
         if (entry.reason === "engagement") {
-          const m = /^Engagement ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(entry.note);
-          if (m) engIds.push(m[1]!);
+          const found = [...entry.note.matchAll(/^Engagement ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gim)].map((x) => x[1]!);
+          if (found.length) engIds.push(...found);
           else unknownEngagement = true;
         } else if (entry.reason === "chased") {
-          const m = /^The engagement [\s\S]+? \(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/i.exec(entry.note);
-          if (m) engIds.push(m[1]!);
+          const found = [...entry.note.matchAll(/^The engagement [\s\S]+? \(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/gim)].map((x) => x[1]!);
+          if (found.length) engIds.push(...found);
         } else if (entry.reason === IDLE_ENGAGEMENTS_REASON) {
           const found = [...entry.note.matchAll(/\(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12});/gi)].map((x) => x[1]!);
           if (found.length) engIds.push(...found);

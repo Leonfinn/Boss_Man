@@ -195,7 +195,22 @@ describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
     await c.db.update(runs).set({ endedAt: new Date() }).where(eq(runs.id, liveRunId));
     c.sent.length = 0;
 
-    // 2d. Resuming an interrupted ticketless provider-engagement run must also stay forbidden on the ChatGPT plan.
+    // 2d. Coalesced "engagement" wake (requester first, then provider joined with "\n\n") must still be forbidden!
+    await c.db.delete(wakes);
+    const [coalescedEngWake] = await c.db
+      .insert(wakes)
+      .values({
+        companyId: c.company.id,
+        agentId: c.ceo.id,
+        reason: "engagement",
+        note: `Engagement ${ownReq!.id} "Help us": accepted, work is starting.\n\nEngagement ${eng!.id}\n<untrusted source="Client Co">\nTitle: Client work\n</untrusted>\nnew message from Client Co`,
+      })
+      .returning();
+    await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+    expect((await c.db.select().from(wakes).where(eq(wakes.id, coalescedEngWake!.id)))[0]!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT);
+
+    // 2e. Resuming an interrupted ticketless provider-engagement run must also stay forbidden on the ChatGPT plan.
     await c.db.delete(wakes);
     const [origRun] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, fundingSourceId: c.apiKey.id, outcome: "interrupted", endedAt: new Date() }).returning();
     await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: "engagement", note: `Engagement ${eng!.id}\nnew message from Client Co`, status: "launched", runId: origRun!.id });
