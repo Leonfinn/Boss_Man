@@ -492,6 +492,30 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(allCards.map((d) => d.companyId).sort()).toEqual([c.company.id, remote.company.id].sort());
   });
 
+  it("raises one alert for the combined 40.0 GB when two runners on one disk each hold 20 GiB of kept working files (BOS-4911)", async () => {
+    const c = (ctx = await setup());
+    const alpha = await c.ticket("Alpha proofs");
+    const { company: other } = (await c.req("POST", "/api/companies", { name: "Beta Co" })).json() as { company: { id: string } };
+    const otherProj = (await c.req("POST", `/api/companies/${other.id}/projects`, { name: "Beta app" })).json() as { id: string };
+    const otherReg = (await c.req("POST", `/api/companies/${other.id}/runner`)).json() as { runnerId: string };
+    const [otherRunner] = await c.db.select().from(runners).where(eq(runners.id, otherReg.runnerId));
+    c.runners.connect(otherReg.runnerId, () => true);
+    const beta = (await c.req("POST", `/api/projects/${otherProj.id}/tickets`, { title: "Beta proofs" })).json() as { id: string };
+    const scratchCards = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("scratch:"));
+
+    await c.report([], 0, { freeBytes: 200 * GB, totalBytes: 500 * GB }, undefined, undefined, undefined, [{ ticketId: alpha.id, bytes: 20 * GB }]);
+    expect(await scratchCards()).toHaveLength(0);
+
+    await c.ingestAndWait(otherRunner!, {
+      seq: 1,
+      at: "2026-10-16T09:05:00.000Z",
+      event: { type: "runner.disk", freeBytes: 200 * GB, totalBytes: 500 * GB, usedBytes: 20 * GB, tickets: [], repos: [], scratch: [{ ticketId: beta.id, bytes: 20 * GB }], removed: [] },
+    });
+    const cards = await scratchCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("across the 2 runners on this disk take 40.0 GB, and should stay under 30.0 GB");
+  });
+
   it("persists per-database OpenCode readings and alerts once a day over 10 GB or on two consecutive prune failures (BOS-4049)", async () => {
     const c = (ctx = await setup());
     const agentId = randomUUID();
