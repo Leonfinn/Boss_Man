@@ -14,6 +14,7 @@ import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, Se
 import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
+import { ClaudeAuthTamperError, planClaudeAuth, prepareClaudeRelayLaunchEnv, startClaudeAuthRelay, type ClaudeAuthPlan, type ClaudeAuthSession, type ClaudeAuthSettings } from "./claude-auth.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
 import { opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
@@ -1641,9 +1642,14 @@ export class SessionManager {
     // command can read from /proc. The program gets it as a header from the runner's own copy of the secret (session set-up).
     const toolLogins = leaveToolLoginsOut(env, cmd.agentKind, cmd.mcpServers);
     for (const name of toolLogins.kept) this.opts.log?.(`run ${cmd.runId}: tool-server login ${name} is also this agent's own model login, so it stays in the program's environment`);
-    if (cmd.agentKind === "claude" && cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
-      // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
-      env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
+    if (cmd.agentKind === "claude") {
+      // BOS-4627: withhold all four paid Claude API-key logins from Claude's start-up environment so they never reach
+      // commands, hooks, snapshots, tool servers or git. Subscription-only runs (CLAUDE_CODE_OAUTH_TOKEN) are untouched.
+      prepareClaudeRelayLaunchEnv(env, planClaudeAuth(secrets, base));
+      if (cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
+        // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
+        env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
+      }
     }
     if (cmd.agentKind === "codex") {
       // Codex's default mode sends approvals to its own reviewer instead of Boss Man (spike S2).
@@ -1801,6 +1807,8 @@ export class SessionManager {
     const readOnly = [
       skillsDir,
       real(onPath(bin)) && path.dirname(real(onPath(bin))!),
+      // BOS-4627: Claude's one-shot apiKeyHelper runs through the runner's Node executable inside the fence.
+      real(process.execPath) && path.dirname(real(process.execPath)!),
       real(base.CLAUDE_CODE_EXECUTABLE) && path.dirname(real(base.CLAUDE_CODE_EXECUTABLE)!),
       // BOS-4449: Codex's native program, which its adapter starts directly on a hardened runner (under /usr in the image).
       real(env.CODEX_PATH) && path.dirname(real(env.CODEX_PATH)!),
@@ -1905,9 +1913,11 @@ export class SessionManager {
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: secretsLoadError(err) });
       return;
     }
+    let claudeAuthPlan: ClaudeAuthPlan | null = null;
     try {
       // BOS-4306: Synthetic's own list (no key needed to read it), so a model models.dev hasn't listed yet still runs.
       if (cmd.agentKind === "opencode" && secrets.SYNTHETIC_API_KEY) await refreshSyntheticModels();
+      if (cmd.agentKind === "claude") claudeAuthPlan = planClaudeAuth(secrets, this.opts.baseEnv ?? process.env);
       env = this.launchEnv(cmd, secrets);
     } catch (err) {
       // BOS-4439: a tool-server list the strip can't read ends the run here, in its own words; it never starts with the login passed on.
@@ -2121,6 +2131,9 @@ export class SessionManager {
     // Where this run's MCP config file lives (Claude only): its own 0700 folder, removed when the run ends.
     let mcpDir: string | null = null;
     const dropMcp = () => mcpDir && rmSync(mcpDir, { recursive: true, force: true });
+    // BOS-4627: per-run runner loopback auth relay (and one-shot helper) for paid Claude API-key runs; closed on run end.
+    let claudeAuth: ClaudeAuthSession | null = null;
+    const dropClaudeAuth = () => void claudeAuth?.close();
     // OpenCode's database is being pruned or vacuumed (BOS-616, BOS-4515): wait, since OpenCode gives up on its lock after 5 s.
     if (cmd.agentKind === "opencode") {
       const activeHold = () => this.opencodeHeld ?? (fenced === true ? this.opencodeAgentHolds.get(cmd.agentId) : this.opencodeSharedHold) ?? null;
@@ -2472,6 +2485,7 @@ export class SessionManager {
       dropSkills();
       dropTmp();
       dropMcp();
+      dropClaudeAuth();
     };
     state.end = (error) => finish(null, error);
     // BOS-4404: a stop before the session opens ends the run as cancelled and kills the agent's group. Until then the
@@ -2607,7 +2621,18 @@ export class SessionManager {
         sentServers = [];
         claudeOptions = { ...claudeOptions, extraArgs: { "mcp-config": file } };
       }
-      const sessionMeta = claudeOptions ? { _meta: { claudeCode: { options: claudeOptions } } } : {};
+      if (cmd.agentKind === "claude" && claudeAuthPlan) {
+        const auth = await startClaudeAuthRelay(claudeAuthPlan, { proxyEnv: env, log: this.opts.log });
+        if (!this.runs.has(cmd.runId)) {
+          await auth.close();
+          return;
+        }
+        claudeAuth = auth;
+      }
+      const buildSessionMeta = (authSettings?: ClaudeAuthSettings) => {
+        const opts = authSettings ? { ...(claudeOptions ?? {}), settings: authSettings } : claudeOptions;
+        return opts ? { _meta: { claudeCode: { options: opts } } } : {};
+      };
       const extraDirs = skillsDir ? { additionalDirectories: [skillsDir] } : {};
       // Recovery (R42): reopen the interrupted session if the agent can, else start fresh.
       // A crash before Claude Code flushes its transcript leaves nothing to load (spike S4).
@@ -2615,14 +2640,17 @@ export class SessionManager {
         if (cmd.resumeSessionId && (init.agentCapabilities as { loadSession?: boolean } | undefined)?.loadSession) {
           try {
             replaying = true;
-            const loaded = await agent.request(methods.agent.session.load, { sessionId: cmd.resumeSessionId, cwd: cmd.cwd, mcpServers: sentServers, ...extraDirs, ...sessionMeta }).finally(() => (replaying = false));
+            const meta = buildSessionMeta(claudeAuth ? await claudeAuth.prepareSessionSettings() : undefined);
+            const loaded = await agent.request(methods.agent.session.load, { sessionId: cmd.resumeSessionId, cwd: cmd.cwd, mcpServers: sentServers, ...extraDirs, ...meta }).finally(() => (replaying = false));
             emit({ type: "run.update", runId: cmd.runId, update: { kind: "resumed", mode: "load" } });
             return { sessionId: cmd.resumeSessionId, configOptions: (loaded as { configOptions?: unknown[] | null } | null)?.configOptions ?? null, resumed: true };
           } catch (err) {
+            if (err instanceof ClaudeAuthTamperError) throw err;
             this.opts.log?.(`couldn't reopen session ${cmd.resumeSessionId}: ${String((err as Error)?.message ?? err)}; starting fresh`);
           }
         }
-        const fresh = await agent.request(methods.agent.session.new, { cwd: cmd.cwd, mcpServers: sentServers, ...extraDirs, ...sessionMeta });
+        const meta = buildSessionMeta(claudeAuth ? await claudeAuth.prepareSessionSettings() : undefined);
+        const fresh = await agent.request(methods.agent.session.new, { cwd: cmd.cwd, mcpServers: sentServers, ...extraDirs, ...meta });
         if (cmd.resumeSessionId) emit({ type: "run.update", runId: cmd.runId, update: { kind: "resumed", mode: "fresh" } });
         return { ...(fresh as { sessionId: string; configOptions?: unknown[] | null }), resumed: false };
       };
@@ -2639,6 +2667,16 @@ export class SessionManager {
       }
       // Claude Code has read the file by now. Production runs are unfenced and share one user, so don't leave the token readable for the whole run (BOS-553 review).
       if (cmd.agentKind === "claude") dropMcp();
+      // BOS-4627: close the one-shot helper endpoint immediately after session open; arm the relay if clean, or abort on tamper.
+      if (claudeAuth) {
+        const ready = await claudeAuth.finishSessionSetup();
+        if (!this.runs.has(cmd.runId)) return;
+        if (!ready.ok) {
+          killGroup(child, 0, mark);
+          finish(null, ready.error);
+          return;
+        }
+      }
       state.sessionId = session.sessionId;
       // BOS-4449: the program has started (Claude Code and Codex start theirs by session/new): checked before it gets any work.
       // The session id is set first (the OpenCode prune leaves a live run's session alone), so a Stop now goes to cancel,
@@ -2762,6 +2800,11 @@ export class SessionManager {
       }
       finish(result.stopReason, null);
     } catch (err) {
+      if (err instanceof ClaudeAuthTamperError) {
+        killGroup(child, 0, mark);
+        if (this.runs.has(cmd.runId)) finish(null, err.message);
+        return;
+      }
       // A dying agent shows first as "ACP connection closed"; wait briefly so its exit message (with stderr) is reported instead.
       if (child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 2000));
       let message = hideAgyToken(String((err as Error)?.message ?? err), env);
