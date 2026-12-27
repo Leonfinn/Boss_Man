@@ -30,22 +30,25 @@ const PLAN_HAND_IN_FROM = new Set<SystemState>(["backlog", "ready", "in_progress
 
 /**
  * BOS-4900: true when a move into review or done must be refused because the ticket is plan-first and its plan
- * is not approved. Applies from backlog, ready, in_progress or blocked (tickets already in review or watching can
- * still finish), only for an agent's move (`opts.by`) or Boss Man's own (`opts.internal`), and never for a cancel.
+ * is not approved. Applies from backlog, ready, in_progress, blocked, or done with outcome cancelled (tickets
+ * already in review or watching, or already completed, can still finish), only for an agent's move (`opts.by`)
+ * or Boss Man's own (`opts.internal`), and never for a cancel (to done with cancelled outcome, or a note-only
+ * edit on a cancelled ticket).
  */
 export function needsPlanApproval(
-  t: { planFirst: boolean; planApprovedAt: Date | null; systemState: SystemState },
+  t: { planFirst: boolean; planApprovedAt: Date | null; systemState: SystemState; outcome?: string | null },
   target: SystemState,
   opts: { by?: string | null; internal?: boolean; outcome?: "completed" | "cancelled" },
 ): boolean {
-  return (
-    t.planFirst &&
-    !t.planApprovedAt &&
-    PLAN_HAND_IN_FROM.has(t.systemState) &&
-    (target === "review" || target === "done") &&
-    (!!opts.by || !!opts.internal) &&
-    opts.outcome !== "cancelled"
-  );
+  if (!t.planFirst || t.planApprovedAt || (!opts.by && !opts.internal)) return false;
+  const fromHandIn = PLAN_HAND_IN_FROM.has(t.systemState) || (t.systemState === "done" && t.outcome === "cancelled");
+  if (!fromHandIn) return false;
+  if (target === "review") return true;
+  if (target === "done") {
+    const nextOutcome = opts.outcome ?? (t.systemState === "done" ? t.outcome : null) ?? "completed";
+    return nextOutcome !== "cancelled";
+  }
+  return false;
 }
 
 /** BOS-4900: true when an error from moveTicket is the plan-approval refusal. */

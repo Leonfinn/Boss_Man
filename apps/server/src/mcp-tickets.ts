@@ -726,9 +726,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       const notMine = await moveRefusal(db, scope, ticketId, state === "done" && outcome === "cancelled");
       if (notMine) return fail(notMine);
       // BOS-4900: refuse handing in an unapproved plan-first ticket before running repo/diff checks, pre-writes, or queueing a quick check/CI push.
-      if ((state === "review" || state === "done") && outcome !== "cancelled") {
+      if (state === "review" || (state === "done" && outcome !== "cancelled")) {
         const [plan] = await db
-          .select({ planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt, systemState: tickets.systemState })
+          .select({ planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt, systemState: tickets.systemState, outcome: tickets.outcome })
           .from(tickets)
           .where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
         if (plan && needsPlanApproval(plan, state, { by: scope.agentId, outcome })) return fail(PLAN_APPROVAL_REFUSAL);

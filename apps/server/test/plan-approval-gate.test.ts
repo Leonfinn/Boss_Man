@@ -134,6 +134,13 @@ describe("plan-first hand-in refusal (BOS-4900)", () => {
     expect(isError(toDone)).toBe(true);
     expect(textOf(toDone)).toBe(PLAN_APPROVAL_REFUSAL);
 
+    // Passing outcome "cancelled" on a move to review is still a hand-in, not a cancel, and is refused before any check.
+    const toReviewWithCancelOutcome = await workerMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", outcome: "cancelled", summary: "Finished" } });
+    expect(isError(toReviewWithCancelOutcome)).toBe(true);
+    expect(textOf(toReviewWithCancelOutcome)).toBe(PLAN_APPROVAL_REFUSAL);
+    expect(await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, t.id))).toHaveLength(0);
+    expect(c.sent.filter((cmd) => cmd.type === "workspace.diff" || cmd.type === "check.run")).toHaveLength(0);
+
     // Same for a no-code plan-first ticket.
     const noCode = await c.ticket({ planFirst: true, risk: "medium", noCode: true, state: "in_progress" });
     const noCodeDone = await workerMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: noCode.id, state: "done", summary: "Finished" } });
@@ -397,5 +404,65 @@ describe("plan-first hand-in refusal (BOS-4900)", () => {
     expect(res.outcome).toBe("merged");
     const [after] = await c.db.select().from(tickets).where(eq(tickets.id, t.id));
     expect(after).toMatchObject({ systemState: "done", outcome: "completed", mergeCommit: MERGED, planApprovedAt: null });
+  });
+
+  it("refuses handing in a cancelled unapproved plan-first ticket (to review or completed) as CEO or assignee, while keeping note edits, reopening and owner moves working", async () => {
+    const c = await setup({ listen: true });
+    const ceoMcp = await c.mcp(c.ceo.id);
+    const workerMcp = await c.mcp(c.worker.id);
+
+    // 1. Cancel then move to review (code ticket): refused for both CEO and assignee before any check or diff.
+    const code = await c.ticket({ planFirst: true, risk: "high", state: "in_progress" });
+    await c.db.update(tickets).set({ branch: `bossman/${code.id}` }).where(eq(tickets.id, code.id));
+    const c1 = await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: code.id, state: "done", outcome: "cancelled", summary: "Cancelled." } });
+    expect(isError(c1), textOf(c1)).toBe(false);
+    c.sent.length = 0;
+
+    for (const caller of [ceoMcp, workerMcp]) {
+      const r = await caller.callTool({ name: "set_ticket_state", arguments: { ticketId: code.id, state: "review", summary: "Finished." } });
+      expect(isError(r)).toBe(true);
+      expect(textOf(r)).toBe(PLAN_APPROVAL_REFUSAL);
+    }
+    expect(await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, code.id))).toHaveLength(0);
+    expect(c.sent.filter((cmd) => cmd.type === "workspace.diff" || cmd.type === "check.run")).toHaveLength(0);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, code.id)))[0]).toMatchObject({ systemState: "done", outcome: "cancelled" });
+
+    // 2. Cancel then mark completed (no-code ticket): refused for both CEO and assignee.
+    const noCode = await c.ticket({ planFirst: true, risk: "high", noCode: true, state: "in_progress" });
+    const c2 = await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: noCode.id, state: "done", outcome: "cancelled", summary: "Cancelled." } });
+    expect(isError(c2), textOf(c2)).toBe(false);
+
+    for (const caller of [ceoMcp, workerMcp]) {
+      const r = await caller.callTool({ name: "set_ticket_state", arguments: { ticketId: noCode.id, state: "done", outcome: "completed", summary: "Finished." } });
+      expect(isError(r)).toBe(true);
+      expect(textOf(r)).toBe(PLAN_APPROVAL_REFUSAL);
+    }
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, noCode.id)))[0]).toMatchObject({ systemState: "done", outcome: "cancelled" });
+
+    // 3. Note-only edit on a cancelled ticket passing no outcome still works and keeps outcome "cancelled".
+    const noteEdit = await workerMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: noCode.id, state: "done", summary: "Clarified why it was cancelled." } });
+    expect(isError(noteEdit), textOf(noteEdit)).toBe(false);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, noCode.id)))[0]).toMatchObject({ systemState: "done", outcome: "cancelled", stateNote: "Clarified why it was cancelled." });
+
+    // 4. Reopening a cancelled ticket to backlog, ready or in_progress still works.
+    for (const reopenTo of ["backlog", "ready", "in_progress"] as const) {
+      const t = await c.ticket({ planFirst: true, risk: "high", state: "in_progress" });
+      await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", outcome: "cancelled", summary: "Cancelled." } });
+      const reopened = await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: reopenTo, summary: `Reopened to ${reopenTo}.` } });
+      expect(isError(reopened), textOf(reopened)).toBe(false);
+      expect((await c.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.systemState).toBe(reopenTo);
+    }
+
+    // 5. Owner's own moves from done(cancelled) to review and to done(completed) still work.
+    const rOwnerReview = await c.req("POST", `/api/tickets/${code.id}/state`, { state: "review" });
+    expect(rOwnerReview.statusCode).toBe(200);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, code.id)))[0]!.systemState).toBe("review");
+
+    const rOwnerDone = await c.req("PATCH", `/api/tickets/${noCode.id}`, { state: "done", outcome: "completed" });
+    expect(rOwnerDone.statusCode).toBe(200);
+    expect((await c.db.select().from(tickets).where(eq(tickets.id, noCode.id)))[0]).toMatchObject({ systemState: "done", outcome: "completed" });
+
+    await ceoMcp.close();
+    await workerMcp.close();
   });
 });
