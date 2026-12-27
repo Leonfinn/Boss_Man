@@ -38,7 +38,13 @@
     },
     "weeks": [],
     "totalSpentMicros": 0,
-    "coverage": "boss_man_runs_only"
+    "coverage": "boss_man_runs_only",
+    "incompleteSince": "2026-12-07T08:00:00.000Z",
+    "incompleteUntil": "2026-12-08T08:00:00.000Z",
+    "fallbackLowSince": "2026-12-09T08:00:00.000Z",
+    "fallbackLowUntil": "2026-12-10T08:00:00.000Z",
+    "titleCallLowSince": "2026-12-10T08:00:00.000Z",
+    "titleCallLowUntil": "2026-12-11T08:00:00.000Z"
   },
   "/api/funding-sources/fs-claude/status": {
     "source": { "id": "fs-claude", "name": "Claude Max 1", "kind": "subscription", "provider": "anthropic", "monthlyGrantMicros": null, "quotaHoldAt": 0.95, "quotaOverage": "pause", "fallbackRank": 1 },

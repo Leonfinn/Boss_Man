@@ -56,7 +56,7 @@ Boss Man can suggest which button to press. Under **Settings → Permissions**, 
 
 The advice only picks a suggested button. It never answers a card for you.
 
-You can also turn on a **Second opinion**. It can only make the advice stricter, and it never answers a card.
+You can also turn on a **Second opinion**. It can only make the advice stricter, and it never answers a card. To use a model on your own Ollama, enter the network address of the computer Ollama runs on, such as `http://192.168.1.20:11434/v1`, not `localhost`. Ollama must also accept connections from other computers: set `OLLAMA_HOST=0.0.0.0:11434` for it.
 
 ## Agent fence
 
