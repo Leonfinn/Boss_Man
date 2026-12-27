@@ -68,13 +68,15 @@ describe("milestone history and scope (BOS-4925)", () => {
   it("an approved date proposal records the owner and the proposal's reason", async () => {
     const c = await setup();
     const m = await c.milestone("Launch", "2026-11-30");
-    const svc = milestoneDateService(c.db, { wake: async () => undefined, now: () => new Date("2026-12-27T10:00:00Z") });
+    // The milestone is created on the real clock, so the approval is dated a minute after it, never in the past.
+    const approvedAt = new Date(Date.now() + 60_000);
+    const svc = milestoneDateService(c.db, { wake: async () => undefined, now: () => approvedAt });
     const ctx = { type: "milestone_date" as const, milestoneId: m.id, targetDate: "2026-12-14", oldTargetDate: "2026-11-30", milestoneTitle: "Launch", reason: "Needs a real install" };
     const result = await svc.answered(ctx, c.company.id, "Approve", { raisedByAgentId: null, question: "Move it?" });
     expect(result.applied).toBe(true);
     const change = (await c.history(m.id)).find((e) => e.kind === "date_change")!;
     expect(change).toMatchObject({ oldDate: "2026-11-30", newDate: "2026-12-14", actorKind: "owner", reason: "Needs a real install", estimated: false });
-    expect(change.at.toISOString()).toBe("2026-12-27T10:00:00.000Z");
+    expect(change.at.toISOString()).toBe(approvedAt.toISOString());
     const scopes = await c.scopes(m.id);
     expect(scopes.at(-1)).toMatchObject({ kind: "date_change", estimated: false });
   });
