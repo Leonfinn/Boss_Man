@@ -278,6 +278,7 @@ reads:
   - /api/budgets
   - /api/companies/:id/projects
   - /api/funding-sources
+  - /api/funding-sources/:id/chatgpt
   - /api/funding-sources/:id/status
   - /api/projects/:id/spend
   - /api/secrets

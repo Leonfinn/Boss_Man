@@ -1,5 +1,5 @@
 {
-  "id": "e3104dc9-419c-42af-9abb-292799e32cc5",
+  "id": "3834a192-d59f-406a-ad44-014cfa6805ef",
   "prevId": "25689e62-dc85-4948-87aa-4c2d42046d14",
   "version": "7",
   "dialect": "postgresql",
@@ -1801,6 +1801,18 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "merge_base": {
+          "name": "merge_base",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "merge_base_tree": {
+          "name": "merge_base_tree",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "state": {
           "name": "state",
@@ -9608,6 +9620,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "main_state_tree": {
+          "name": "main_state_tree",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "ticket_cost_cap_micros": {
           "name": "ticket_cost_cap_micros",
           "type": "bigint",
@@ -14286,12 +14304,6 @@
         },
         "review_held_at": {
           "name": "review_held_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "needs_main_merged_at": {
-          "name": "needs_main_merged_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false

@@ -54,7 +54,7 @@ async function held() {
   const b = await mk("Image clean-up", { systemState: "blocked" });
   await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
   const { addTicketDependency } = await import("../src/services/ticket-links.js");
-  await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: b.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, now: () => new Date() });
+  await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: b.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
   await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: b.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
   return { a, b };
 }
@@ -215,7 +215,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     for (let i = 0; i < 10; i++) {
       const b = await mk(`Held branch ${i}`, { systemState: "blocked", branch: `bossman/held-${i}` });
       await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: b.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
-      await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: b.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, now: () => new Date() });
+      await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: b.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
       await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: b.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
       held10.push(b);
     }
@@ -235,7 +235,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     answer = "error";
     const c = await mk("Held branch error reply", { systemState: "blocked", branch: "bossman/held-error" });
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: c.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
-    await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: c.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, now: () => new Date() });
+    await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: c.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
     await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: c.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
     expect(await ctx.scheduler.releaseIfUnblocked(c.id)).toBe(true);
     expect(tries).toBe(11);
@@ -247,7 +247,7 @@ describe("BOS-4495: ten held branches released at once all go back to review, on
     answer = "prepared";
     const d = await mk("Held branch after error", { systemState: "blocked", branch: "bossman/held-after-error" });
     await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: d.id, kind: OVERLAP_HOLD_KIND, summary: "held", detail: { blockerIds: [a.id], files: ["x"] } });
-    await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: d.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, now: () => new Date() });
+    await addTicketDependency(ctx.db, { companyId: ctx.co.company.id, blockedTicketId: d.id, blockerTicketId: a.id, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
     await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, ticketId: d.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: "tree-1", state: "passed" });
     expect(await ctx.scheduler.releaseIfUnblocked(d.id)).toBe(true);
     expect(tries).toBe(12);
@@ -320,7 +320,7 @@ describe("BOS-4495 review fixes: per-runner queues, overlapping releases, restar
     ctx.runners.resolveReply({ requestId, ok: true, data: { status: "prepared", commit: "d".repeat(40), tree: "t".repeat(40), targetSha: "e".repeat(40), renamed: [{ from: "0220_cost", to: "0222_cost" }] } });
   const addTicketDependency = async (blockedTicketId: string, blockerTicketId: string, companyId = ctx.co.company.id) => {
     const { addTicketDependency: add } = await import("../src/services/ticket-links.js");
-    await add(ctx.db, { companyId, blockedTicketId, blockerTicketId, until: "merged", actor: { type: "system" }, now: () => new Date() });
+    await add(ctx.db, { companyId, blockedTicketId, blockerTicketId, until: "merged", actor: { type: "system" }, origin: "overlap_hold", now: () => new Date() });
   };
   const heldInReview = async (aId: string, title: string, companyId = ctx.co.company.id, projectId = ctx.project.id, devId = ctx.dev.id) => {
     const b = (await ctx.db.insert(tickets).values({ companyId, projectId, title, assigneeAgentId: devId, systemState: "review", reviewHeldAt: new Date(), branch: `bossman/${title}` }).returning())[0]!;
