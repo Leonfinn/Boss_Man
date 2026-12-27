@@ -56,7 +56,7 @@ const facts: [string, string][] = [
 
 // The same structure ThisHost renders: the intro, the folded reported-facts block, then the owner's boxes.
 // A phone keeps the styles.css layout (the menu above the page, phone padding) rather than the desktop overrides.
-const HTML = (open: boolean, phone = false) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}
+const HTML = (open: boolean, phone = false) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
 body { margin: 0; } ${phone ? "" : ".app { flex-wrap: nowrap; } .app > nav { flex: 0 0 232px; } main { padding: 32px 40px 56px; }"}
 </style></head><body><div class="app"><nav class="side" aria-label="Main"></nav><main>
 <section class="card" aria-labelledby="this-host-h" style="display: flex; flex-direction: column; gap: 14px">

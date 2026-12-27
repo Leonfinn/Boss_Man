@@ -153,7 +153,7 @@ const bothLowRollback: FundingStatus = {
 } as unknown as FundingStatus;
 
 const page = (s: FundingStatus) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div data-card>${renderToStaticMarkup(<SourceCard s={s} />)}</div></main></body></html>`;
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div data-card>${renderToStaticMarkup(<SourceCard s={s} />)}</div></main></body></html>`;
 
 // Reads: the low-run line's text and where it sits, and any sideways scroll of the card.
 const read = () => {

@@ -46,7 +46,7 @@ afterAll(async () => {
 });
 
 const activity = renderToStaticMarkup(<TicketActivity ticketId="t1" assignee="Engineer" />);
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="ticket-layout"><main class="main ticket-main"><h1>${"A made-up two-hundred-character ticket title ".repeat(5).slice(0, 200)}</h1><section class="card" id="desc"><h2>Description</h2><p>Made-up text.</p></section>${activity}</main></div></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="ticket-layout"><main class="main ticket-main"><h1>${"A made-up two-hundred-character ticket title ".repeat(5).slice(0, 200)}</h1><section class="card" id="desc"><h2>Description</h2><p>Made-up text.</p></section>${activity}</main></div></body></html>`;
 
 const read = () => {
   const inset = (card: Element, el: Element) => {

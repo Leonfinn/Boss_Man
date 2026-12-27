@@ -69,7 +69,7 @@ const turns: LandingTurn[] = [
   },
 ];
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${turns
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${turns
   .map((t) => `<p class="mq-held-fix" role="status" data-landing-turn="true">${landingTurnText(t)}</p>`)
   .join("")}</main></body></html>`;
 

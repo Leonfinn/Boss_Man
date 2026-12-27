@@ -80,7 +80,7 @@ const cards: Record<string, Decision> = {
   plan: { ...base, question: "Here is the plan.", options: ["Approve", "Keep planning"], recommendedOption: "Approve" },
 };
 
-const html = (d: Decision) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => undefined} />)}</main></body></html>`;
+const html = (d: Decision) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => undefined} />)}</main></body></html>`;
 
 /** The attach area's boxes, read from the rendered page. */
 const read = () => {

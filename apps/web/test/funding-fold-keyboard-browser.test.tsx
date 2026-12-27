@@ -67,7 +67,7 @@ const claude: FundingStatus = {
   coverage: "boss_man_runs_only",
 };
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="grid-cards" id="card">${renderToStaticMarkup(<SourceCard s={claude} />)}</div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="grid-cards" id="card">${renderToStaticMarkup(<SourceCard s={claude} />)}</div></main></body></html>`;
 
 /** The first fold summary: focus it, read whether it has a visible focus ring, whether it and its <details> are open. */
 const readFirstFold = () => {

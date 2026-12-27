@@ -59,7 +59,7 @@ const one: ReleaseWindow = {
 };
 const two: ReleaseWindow = { ...one, projectId: "p2", project: "Website", closes: "closes when the Release run going now releases or is refused, or at 3 Dec 22:00 UTC" };
 
-const page = (windows: ReleaseWindow[]) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseWindowLines windows={windows} />)}<p id="after">next</p></main></body></html>`;
+const page = (windows: ReleaseWindow[]) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseWindowLines windows={windows} />)}<p id="after">next</p></main></body></html>`;
 
 const read = () => {
   const main = document.querySelector("main")!.getBoundingClientRect();

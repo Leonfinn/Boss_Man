@@ -43,7 +43,7 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const states = ["backlog", "ready", "in_progress", "blocked", "review", "done"];
 const tasks = Array.from({ length: 12 }, (_, i) => ({ id: `t${i}`, title: `Made-up task number ${i}`, state: states[i % 6]!, outcome: i === 5 ? "cancelled" : null, assignee: null }));
-const html = `<!doctype html><html><head><style>${css}</style></head><body><main style="padding:12px"><section class="card"><p class="label">Tasks delivering it</p>${renderToStaticMarkup(<TaskList tasks={tasks} />)}</section></main></body></html>`;
+const html = `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main style="padding:12px"><section class="card"><p class="label">Tasks delivering it</p>${renderToStaticMarkup(<TaskList tasks={tasks} />)}</section></main></body></html>`;
 
 describe.skipIf(!browser)("feature task chips in a real browser", () => {
   for (const [name, width] of [["desktop", 1280], ["phone", 380]] as const) {

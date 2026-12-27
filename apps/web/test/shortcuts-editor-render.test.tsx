@@ -57,7 +57,7 @@ const company: Company = { id: "c1", name: "Fernleaf Studio", mission: null, pau
 const noop = () => {};
 const SAVED = [{ id: "updates" }, { id: "limits", name: "Checks and limits for the whole team" }, { id: "agents" }, { id: "runs" }, { id: "funding" }, { id: "roadmap" }];
 
-const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>${css}</style></head><body><div class="app">${body}</div></body></html>`;
+const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app">${body}</div></body></html>`;
 
 const dialogPage = () => html(renderToStaticMarkup(<ShortcutsEditor saved={SAVED} companyId="c1" onSave={async () => true} onClose={noop} />));
 

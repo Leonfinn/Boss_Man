@@ -70,7 +70,7 @@ describe("Board card feature chip (BOS-3880)", () => {
 });
 
 const scratch = process.env.BOSSMAN_SCRATCH;
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="board"><section class="lane" style="width:200px;box-sizing:border-box">${names
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="board"><section class="lane" style="width:200px;box-sizing:border-box">${names
   .map((n, i) => card(ticket(i, n), "c1"))
   .join("")}</section></div></main></body></html>`;
 

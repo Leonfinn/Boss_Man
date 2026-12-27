@@ -70,7 +70,7 @@ const li = (r: HistoryRow) => {
     </li>
   );
 };
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="upd-cols"><div class="upd-col"><p>Server and runner</p></div><div class="upd-col"><h3>Recent updates</h3><ul style="margin:0;padding:0;display:flex;flex-direction:column;gap:6px;font-size:14px">${renderToStaticMarkup(<>{rows.map(li)}</>)}</ul></div></div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="upd-cols"><div class="upd-col"><p>Server and runner</p></div><div class="upd-col"><h3>Recent updates</h3><ul style="margin:0;padding:0;display:flex;flex-direction:column;gap:6px;font-size:14px">${renderToStaticMarkup(<>{rows.map(li)}</>)}</ul></div></div></main></body></html>`;
 
 const read = () =>
   [...document.querySelectorAll("li.upd-row")].map((el) => {

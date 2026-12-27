@@ -63,7 +63,7 @@ const parts = [
 ];
 const breakdown = sharedBreakdown(253.2 * GB, parts);
 
-const html = (b: typeof breakdown) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>
+const html = (b: typeof breakdown) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body>
 <div class="app">
   <nav class="side" aria-label="Main"><div class="brand"><span>Boss Man</span></div></nav>
   <main class="main">

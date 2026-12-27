@@ -97,7 +97,7 @@ const priced: FundingStatus = {
 } as unknown as FundingStatus;
 
 const page = (s: FundingStatus) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div data-card>${renderToStaticMarkup(<SourceCard s={s} />)}</div></main></body></html>`;
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main style="max-width:1160px;margin:0 auto;padding:16px"><div data-card>${renderToStaticMarkup(<SourceCard s={s} />)}</div></main></body></html>`;
 
 // Reads: the card's text, whether the "cost not counted" line is inside the card and its height, and any sideways scroll.
 const read = () => {

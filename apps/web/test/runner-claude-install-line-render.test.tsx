@@ -53,7 +53,7 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `runner-claude-install-line-${name}.png`) : null);
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <Section id="runner-h" title="Runner">
     <ClaudeInstallLine reason="the install didn't finish in 15 minutes" />
     <p data-testid="after">Next thing on the page.</p>

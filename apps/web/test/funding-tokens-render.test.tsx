@@ -37,7 +37,7 @@ const status: FundingStatus = {
   coverage: "boss_man_runs_only",
 };
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="grid-cards">${renderToStaticMarkup(<SourceCard s={status} />)}</div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="grid-cards">${renderToStaticMarkup(<SourceCard s={status} />)}</div></main></body></html>`;
 
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;

@@ -44,7 +44,7 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const reason =
   'this copy was moved away on 2026-12-09 and stays on standby on purpose, so no agents, merges or runners start from it. Only if you are rolling the move back to this machine: run the "Clearing the mark" command in the move guide (docs/21-move-to-new-host.md) on this machine';
-const page = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card"><dl class="facts" data-testid="server-role">${inner}</dl></section></main></body></html>`;
+const page = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="card"><dl class="facts" data-testid="server-role">${inner}</dl></section></main></body></html>`;
 const held = page(renderToStaticMarkup(<RoleFact role="standby" standbyReason={reason} />));
 const plainStandby = page(renderToStaticMarkup(<RoleFact role="standby" standbyReason={null} />));
 

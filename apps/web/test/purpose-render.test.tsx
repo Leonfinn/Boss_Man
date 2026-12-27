@@ -59,7 +59,7 @@ const company: Company = {
   agents: [],
 } as Company;
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="card" style="padding:16px"><h1>Settings</h1>${renderToStaticMarkup(<PurposeSetting company={company} onChanged={() => {}} />)}</div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="card" style="padding:16px"><h1>Settings</h1>${renderToStaticMarkup(<PurposeSetting company={company} onChanged={() => {}} />)}</div></main></body></html>`;
 
 type Box = { left: number; right: number; top: number; bottom: number; width: number; height: number };
 const read = () => {
@@ -84,7 +84,7 @@ const devices = [
 // BOS-3941: the owner's case: Purpose not set, merge train on. The boxes show what the company really does, each with its
 // source line, and nothing runs off the page at the three devices.
 const unsetCompany: Company = { id: "c2", name: "Fernleaf Studio", mission: null, paused: false, mergeTrainOn: true, agents: [] } as Company;
-const unsetHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="card" style="padding:16px"><h1>Settings</h1>${renderToStaticMarkup(<PurposeSetting company={unsetCompany} onChanged={() => {}} />)}</div></main></body></html>`;
+const unsetHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="card" style="padding:16px"><h1>Settings</h1>${renderToStaticMarkup(<PurposeSetting company={unsetCompany} onChanged={() => {}} />)}</div></main></body></html>`;
 
 describe.skipIf(!browser)("Purpose not set, merge train on, in a real browser (BOS-3941)", () => {
   for (const d of devices) {

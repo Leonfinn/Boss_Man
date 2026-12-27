@@ -60,7 +60,7 @@ const rows: MilestoneTicketRow[] = [
   row(7, "Stay in step with the server", { group: "building", state: "in_progress", updatedDaysAgo: 0 }),
   row(8, "Finished work", { group: null, state: "done" }),
 ];
-const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>${css}</style></head><body><main class="main"><div class="rm-detail">${renderToStaticMarkup(<MilestoneLeft rows={rows} today={TODAY} />)}</div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="rm-detail">${renderToStaticMarkup(<MilestoneLeft rows={rows} today={TODAY} />)}</div></main></body></html>`;
 
 const read = () => {
   const groups = [...document.querySelectorAll(".rm-left-group[data-group]")].map((g) => g.getAttribute("data-group"));

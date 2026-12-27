@@ -73,7 +73,7 @@ const makeView = (watch: UpdaterWatchStatus, composeLogCaps?: ComposeLogCaps | n
 });
 
 const renderPage = (v: Active) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card" style="padding:16px">${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}</section></main></body></html>`;
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="card" style="padding:16px">${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}</section></main></body></html>`;
 
 const devices = [
   { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },

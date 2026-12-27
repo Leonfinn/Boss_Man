@@ -78,7 +78,7 @@ const proposal: SkillProposalView = {
   ],
 };
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card">${renderToStaticMarkup(<SkillProposalBody p={proposal} />)}</section></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="card">${renderToStaticMarkup(<SkillProposalBody p={proposal} />)}</section></main></body></html>`;
 
 const read = () => {
   document.querySelectorAll("details").forEach((d) => (d.open = true));

@@ -63,7 +63,7 @@ const setup: RecommendedSetup = {
   ],
 };
 const none: RecommendedSetup = { purpose: "code", items: [] };
-const html = (s: RecommendedSetup) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card" style="display:flex;flex-direction:column;gap:14px"><h2>Recommended setup</h2>${renderToStaticMarkup(<RecommendedRows setup={s} busy={false} working={null} onPress={() => {}} />)}</section></main></body></html>`;
+const html = (s: RecommendedSetup) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="card" style="display:flex;flex-direction:column;gap:14px"><h2>Recommended setup</h2>${renderToStaticMarkup(<RecommendedRows setup={s} busy={false} working={null} onPress={() => {}} />)}</section></main></body></html>`;
 
 const read = () => {
   const rows = [...document.querySelectorAll("li.rec-row")] as HTMLElement[];

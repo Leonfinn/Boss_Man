@@ -54,7 +54,7 @@ const docker = [
   { key: "containers" as const, sizeBytes: 2 * GB, reclaimableBytes: 0, weekAgoBytes: 2 * GB },
 ];
 
-const html = (rows: typeof docker | undefined) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+const html = (rows: typeof docker | undefined) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <section className="card" data-testid="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
     <h2 style={{ fontSize: 17, fontWeight: 600 }}>Server health</h2>
     <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>

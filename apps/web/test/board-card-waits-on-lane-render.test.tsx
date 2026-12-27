@@ -104,7 +104,7 @@ describe("Board card 'Waits on' line names the blocker's Board lane (BOS-3636)",
   });
 });
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="board"><section class="lane" style="width:260px;box-sizing:border-box">${card(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="board"><section class="lane" style="width:260px;box-sizing:border-box">${card(
   blocked([
     { n: 3609, state: "review", stage: "held" },
     { n: 3610, state: "review", stage: "checking" },

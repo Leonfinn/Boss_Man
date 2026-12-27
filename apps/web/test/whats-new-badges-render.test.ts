@@ -13,7 +13,7 @@ afterAll(async () => {
   await browser?.close();
 });
 
-const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><style>${css}</style></head><body>
+const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body>
 <div class="wrap guide news">
 <main class="g-main">
 <h1>What's new</h1>

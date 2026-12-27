@@ -86,7 +86,7 @@ const waitingCi = {
   statusLine: { ...status("waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge line)"), ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge line" }] } },
 };
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <>
     <Running rows={[restarted, unrecorded, firstRun]} slots={3} />
     <Waiting rows={[waitingCi]} />

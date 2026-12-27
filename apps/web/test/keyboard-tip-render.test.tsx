@@ -53,7 +53,7 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 const company: Company = { id: "c1", name: "Fernleaf Studio", mission: null, paused: false, agents: [] };
 const noop = () => {};
 const page = (collapsed: boolean) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="app${collapsed ? " side-collapsed" : ""}">` +
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app${collapsed ? " side-collapsed" : ""}">` +
   renderToStaticMarkup(
     <Sidebar active="dashboard" companies={[company]} current={company} decisions={[]} unread={0} feedback={0} mergeWaiting={0} mergeStuck={0} collapsed={collapsed} narrow={false} onToggleCollapsed={noop} onPickCompany={noop} onCreateCompany={async () => {}} onLogout={noop} />,
   ) +
@@ -122,7 +122,7 @@ describe.skipIf(!browser)("the one-time tip stays clear of the menu's pinned row
 const controlsPage = (withTip: boolean) => {
   const rows = Array.from({ length: 40 }, (_, i) => `<label><input type="checkbox"> Settings control ${i + 1}</label>`).join("");
   return (
-    `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="app">` +
+    `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app">` +
     `<main id="main-content" tabindex="-1">${rows}</main>` +
     (withTip ? renderToStaticMarkup(<Shortcuts go={() => {}} hasProjects keyboardTipSeen={false} onTipSeen={() => {}} initialTip />) : "") +
     "</div></body></html>"

@@ -38,7 +38,7 @@ afterAll(async () => {
 });
 
 const box = (inner: string) =>
-  `<!doctype html><body style="margin:0"><div class="card" style="box-sizing:border-box;width:200px;padding:40px;border:1px solid #000;font:14px monospace">${inner}</div></body>`;
+  `<!doctype html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body style="margin:0"><div class="card" style="box-sizing:border-box;width:200px;padding:40px;border:1px solid #000;font:14px monospace">${inner}</div></body>`;
 
 describe.skipIf(!browser)("content-edge helper (BOS-3552)", () => {
   const run = async (html: string) => {

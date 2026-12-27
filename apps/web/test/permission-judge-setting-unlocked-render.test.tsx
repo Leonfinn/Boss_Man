@@ -64,7 +64,7 @@ const company = {
   agents: [],
 } as unknown as Company;
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<PermissionJudgeSetting company={company} onChanged={() => {}} />)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<PermissionJudgeSetting company={company} onChanged={() => {}} />)}</main></body></html>`;
 
 const read = () => {
   const card = document.querySelector("section.card") as HTMLElement | null;

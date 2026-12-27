@@ -80,7 +80,7 @@ const modes = [
   { mode: "owner", p: proposal({ reviewBy: "owner" }) },
 ];
 
-const pageHtml = (p: SkillProposalView) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><section class="card" data-mode="${p.reviewBy}">${renderToStaticMarkup(<SkillProposalBody p={p} />)}</section></main></body></html>`;
+const pageHtml = (p: SkillProposalView) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="card" data-mode="${p.reviewBy}">${renderToStaticMarkup(<SkillProposalBody p={p} />)}</section></main></body></html>`;
 
 const read = () => {
   const root = document.querySelector(".skill-proposal") as HTMLElement;

@@ -27,7 +27,7 @@ const body = (title: string) => `
   </div>
 </details>`;
 
-const HTML = (title: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}
+const HTML = (title: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
 body { margin: 0; } main { padding: 20px; }
 </style></head><body><main>
 <ul class="queue"><li class="decision">

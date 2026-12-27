@@ -62,7 +62,7 @@ const screens: { name: string; active: string; main: string }[] = [
   { name: "tickets", active: "tickets", main: `<div class="table-wrap"><table><tbody><tr><td>${wide}</td></tr></tbody></table></div>` },
 ];
 const html = (s: { active: string; main: string }) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="app">${side(s.active)}<main>${s.main}</main></div></body></html>`;
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app">${side(s.active)}<main>${s.main}</main></div></body></html>`;
 
 const measure = () => {
   const nav = document.querySelector("nav.side")!.getBoundingClientRect();

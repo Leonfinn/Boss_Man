@@ -65,7 +65,7 @@ const breakdown = sharedBreakdown(250 * GB, parts, { apart });
 // The parts came to more than the total (read at different times): an overlap, not a leftover.
 const overlapping = sharedBreakdown(100 * GB, parts, { apart });
 
-const html = (b: typeof breakdown | null) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+const html = (b: typeof breakdown | null) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <section className="card" data-testid="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
     <h2 style={{ fontSize: 17, fontWeight: 600 }}>Server health</h2>
     <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>

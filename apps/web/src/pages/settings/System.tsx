@@ -322,7 +322,7 @@ export function DockerLine({ docker }: { docker: ServerHealthView["docker"] }) {
           What Docker keeps on the disk. <strong>Rebuild leftovers</strong>: pieces Docker keeps on the disk to speed up building a server update; they are safe to clear.
         </p>
         <div style={{ overflowX: "auto", marginTop: 4 }}>
-          <table style={{ borderCollapse: "collapse" }}>
+          <table style={{ borderCollapse: "collapse", minWidth: 0, width: "100%" }}>
             <tbody>
               {rows.map((r) => {
                 const diff = r.weekAgoBytes === null ? null : r.sizeBytes - r.weekAgoBytes;

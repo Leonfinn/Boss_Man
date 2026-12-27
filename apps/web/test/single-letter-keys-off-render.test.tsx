@@ -76,7 +76,7 @@ const tip = () =>
     <Shortcuts go={() => {}} hasProjects keyboardTipSeen={false} onTipSeen={() => {}} initialTip />,
   );
 
-const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="app">${body}</div></body></html>`;
+const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="app">${body}</div></body></html>`;
 
 const readAccount = () => {
   const section = document.querySelector("#keyboard-shortcuts-h")?.closest("section") as HTMLElement | null;

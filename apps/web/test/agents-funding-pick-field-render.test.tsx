@@ -66,7 +66,7 @@ const boxes = [
   // BOS-3586: a blank model (the harness's default) reads the account that can run the harness, not a refusal.
   `<div class="field" id="blank">${field({ id: "f5", model: "", agentKind: "claude", value: "", onChange: noop, sources: several, lists: null })}</div>`,
 ];
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><form style="max-width:520px;display:flex;flex-direction:column;gap:12px">${boxes.join("")}</form></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><form style="max-width:520px;display:flex;flex-direction:column;gap:12px">${boxes.join("")}</form></main></body></html>`;
 
 /** What the owner sees in each field, measured from the rendered page. */
 const read = () =>

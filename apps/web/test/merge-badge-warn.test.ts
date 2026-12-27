@@ -21,7 +21,7 @@ const normal = (waiting: number) => `<div class="app"><nav class="side" aria-lab
 <li><a class="nav" href="#/merge-queue"><span class="nav-label">Merge queue</span><span class="count" aria-label="${waiting} in the merge line">${waiting}</span><span class="count-dot" aria-hidden="true"></span></a></li>
 </ul></section></div></nav><main></main></div>`;
 
-const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>${body}</body></html>`;
+const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body>${body}</body></html>`;
 
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;

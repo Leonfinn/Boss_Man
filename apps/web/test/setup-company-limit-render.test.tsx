@@ -55,7 +55,7 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 
 const company: Company = { id: "c1", name: "A very long company name, the kind a new owner might paste in", mission: "Research and write a monthly report on garden-centre trends for our customers.", paused: false, maxRunMinutes: 480, agents: [] };
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="page">${renderToStaticMarkup(<CompanyStep company={company} onCreated={() => {}} />)}</div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="page">${renderToStaticMarkup(<CompanyStep company={company} onCreated={() => {}} />)}</div></main></body></html>`;
 
 /** What the owner sees in the company step, read from the rendered page. */
 const read = () => {

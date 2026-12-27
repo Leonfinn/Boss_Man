@@ -46,7 +46,7 @@ const mk = (id: string, number: number, title: string) => ({ id, number, title, 
 const waiting = [mk("a", 974, "Cut the beta release notes"), mk("b", 1488, "Tag the beta build"), mk("c", 2271, "Publish the beta page")];
 const ref = (n: number) => `BOS-${n}`;
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <>
     <OwnerAsksStrip waiting={waiting} decisionsOpen={2} />
     <section className="lane mine">
@@ -85,7 +85,7 @@ describe("same-question wording", () => {
 // BOS-3073: the strip names the oldest waiting task with a label and full stops, so a title never reads as an order.
 const fern = (n: number) => `FERN-${n}`;
 const stripOf = (w: typeof waiting, open: number) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
     <OwnerAsksStrip waiting={w} decisionsOpen={open} refOf={fern} />,
   )}</main></body></html>`;
 const one: typeof waiting = [{ id: "x", number: 5, title: "Move the site to the new host", ownerQuestionId: null as unknown as string }];

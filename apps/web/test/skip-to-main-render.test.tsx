@@ -70,7 +70,7 @@ const shell = renderToStaticMarkup(
   </div>,
 );
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>${shell}</body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body>${shell}</body></html>`;
 
 const read = () => {
   const link = document.querySelector("a.skip-link") as HTMLAnchorElement;
@@ -79,6 +79,7 @@ const read = () => {
   const unreached = link.getBoundingClientRect();
   const computed = getComputedStyle(link);
   const shellTop = { nav: Math.round(nav.getBoundingClientRect().top), main: Math.round(main.getBoundingClientRect().top) };
+  const navBottom = Math.round(nav.getBoundingClientRect().bottom);
   link.focus();
   const r = link.getBoundingClientRect();
   return {
@@ -89,14 +90,15 @@ const read = () => {
     focused: document.activeElement === link,
     focusedBox: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, winW: window.innerWidth, winH: window.innerHeight },
     shellTop,
+    navBottom,
     mainFocusable: main.tabIndex === -1,
   };
 };
 
 const devices = [
-  { name: "brave-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
-  { name: "safari-1550x1611", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
-  { name: "phone-380", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+  { name: "brave-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true, stacked: false },
+  { name: "safari-1550x1611", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2, stacked: false },
+  { name: "phone-380", viewport: { width: 380, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, stacked: true },
 ];
 
 describe.skipIf(!browser)("skip to main content link in a real browser (BOS-3624)", () => {
@@ -114,8 +116,11 @@ describe.skipIf(!browser)("skip to main content link in a real browser (BOS-3624
         expect(got.focused, "focusing it works").toBe(true);
         expect(got.focusedBox.top >= 0 && got.focusedBox.bottom > 0, "on screen when focused").toBe(true);
         expect(got.focusedBox.left >= 0 && got.focusedBox.right <= got.focusedBox.winW, "fits the width when focused").toBe(true);
-        // It takes no room in the shell: the menu and the page still start at the top.
-        expect(got.shellTop).toEqual({ nav: 0, main: 0 });
+        // It takes no room in the shell: the menu starts at the top, and the page starts at the top beside it
+        // on a wide screen or directly under the menu on a phone (where the menu stacks above the page).
+        expect(got.shellTop.nav).toBe(0);
+        if (d.stacked) expect(got.shellTop.main).toBe(got.navBottom);
+        else expect(got.shellTop).toEqual({ nav: 0, main: 0 });
         expect(got.mainFocusable, "the page can take focus").toBe(true);
         // The link points at the page's own id, so following it (and the app's handler) lands on main, not the menu.
         const wiring = await page.evaluate(() => {

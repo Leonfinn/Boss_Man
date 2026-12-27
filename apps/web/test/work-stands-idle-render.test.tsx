@@ -47,7 +47,7 @@ const idle = [
   { id: "a", ref: "BOS-3522", title: "A long ticket title that goes on and on to check that wrapping stays inside the screen", reason: "held by the quota hold" },
   { id: "b", ref: "BOS-3485", title: "Planning", reason: "waiting on a plan approval" },
 ];
-const page = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${body}</main></body></html>`;
+const page = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${body}</main></body></html>`;
 const livePage = page(renderToStaticMarkup(<WorkStands counts={counts} working={1} idle={idle} startOpen />));
 const nobodyPage = page(renderToStaticMarkup(<WorkStands counts={counts} working={0} idle={idle} />));
 

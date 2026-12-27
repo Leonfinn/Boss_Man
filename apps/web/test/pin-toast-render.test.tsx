@@ -53,7 +53,7 @@ afterAll(async () => {
 
 const scratch = process.env.BOSSMAN_SCRATCH;
 
-const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>${body}</body></html>`;
+const html = (body: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body>${body}</body></html>`;
 
 // Read what the owner sees in the toast: Undo's text against the toast's own background (the WCAG ratio),
 // both buttons on one line, the toast inside the window, and its content inside its padding.
