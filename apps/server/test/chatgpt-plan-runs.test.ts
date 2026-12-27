@@ -138,38 +138,42 @@ describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
     expect(c.starts()).toEqual([]);
     expect((await c.db.select().from(wakes).where(eq(wakes.id, revWake!.id)))[0]!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT);
 
-    // 2b. Provider CEO direct "engagement" wakes (request, acceptance, client message) and inside a "ceo batch" — all forbidden!
+    // 2b. Provider CEO direct "engagement", "chased", "idle engagements" wakes and "ceo batch" items (both engagement wakes and engagement tickets) — all forbidden!
     await c.db.update(agents).set({ fundingSourceId: c.plan.id, agentKind: "codex" }).where(eq(agents.id, c.ceo.id));
-    for (const note of [
-      `Engagement ${eng!.id}\n<untrusted source="Client Co">\nTitle: Client work\n</untrusted>\nClient Co asks for this work.`,
-      `Engagement ${eng!.id}\n<untrusted source="Client Co">\nTitle: Client work\n</untrusted>\nthe deal is agreed. Plan the work as tickets in your own company`,
-      `Engagement ${eng!.id}\n<untrusted source="Client Co">\nTitle: Client work\n</untrusted>\nnew message from Client Co`,
+    for (const row of [
+      { reason: "engagement", note: `Engagement ${eng!.id}\n<untrusted source="Client Co">\nTitle: Client work\n</untrusted>\nClient Co asks for this work.` },
+      { reason: "engagement", note: `Engagement ${eng!.id}\n<untrusted source="Client Co">\nTitle: Client work\n</untrusted>\nthe deal is agreed. Plan the work as tickets in your own company` },
+      { reason: "engagement", note: `Engagement ${eng!.id}\n<untrusted source="Client Co">\nTitle: Client work\n</untrusted>\nnew message from Client Co` },
+      { reason: "chased", note: `The engagement "Client work" (${eng!.id}) is holding up the requesting company's work. Move it forward.` },
+      { reason: "idle engagements", note: `One engagement has sat with nothing happening for 3 days or more.\n\n- <untrusted source="Client Co">Title: Client work</untrusted> (${eng!.id}; accepted, 4d idle, your move): deliver it.` },
     ]) {
       await c.db.delete(wakes);
-      const [ceoEngWake] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: "engagement", note }).returning();
+      const [ceoEngWake] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: row.reason, note: row.note }).returning();
       await c.scheduler.tick();
       expect(c.starts()).toEqual([]);
       expect((await c.db.select().from(wakes).where(eq(wakes.id, ceoEngWake!.id)))[0]!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT);
     }
-    await c.db.delete(wakes);
-    const [ceoBatchEng] = await c.db
-      .insert(wakes)
-      .values({
-        companyId: c.company.id,
-        agentId: c.ceo.id,
-        reason: "ceo batch",
-        note: "Batched CEO notes",
-        batchItems: [
-          { reason: "nudge", ticketId: null, ticketRef: null, ticketTitle: null, fromAgent: "Dev", note: "Quick check", at: new Date().toISOString() },
-          { reason: "engagement", ticketId: null, ticketRef: null, ticketTitle: null, fromAgent: null, note: `Engagement ${eng!.id}\nnew message from Client Co`, at: new Date().toISOString() },
-        ],
-      })
-      .returning();
-    await c.scheduler.tick();
-    expect(c.starts()).toEqual([]);
-    expect((await c.db.select().from(wakes).where(eq(wakes.id, ceoBatchEng!.id)))[0]!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT);
+    for (const batchItems of [
+      [
+        { reason: "nudge", ticketId: null, ticketRef: null, ticketTitle: null, fromAgent: "Dev", note: "Quick check", at: new Date().toISOString() },
+        { reason: "engagement", ticketId: null, ticketRef: null, ticketTitle: null, fromAgent: null, note: `Engagement ${eng!.id}\nnew message from Client Co`, at: new Date().toISOString() },
+      ],
+      [
+        { reason: "nudge", ticketId: engTicket.id, ticketRef: "BOS-1", ticketTitle: "Client work", fromAgent: "Dev", note: "Need review", at: new Date().toISOString() },
+      ],
+    ]) {
+      await c.db.delete(wakes);
+      const [ceoBatchEng] = await c.db
+        .insert(wakes)
+        .values({ companyId: c.company.id, agentId: c.ceo.id, reason: "ceo batch", note: "Batched CEO notes", batchItems })
+        .returning();
+      await c.scheduler.tick();
+      expect(c.starts()).toEqual([]);
+      expect((await c.db.select().from(wakes).where(eq(wakes.id, ceoBatchEng!.id)))[0]!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT);
+    }
 
-    // 2c. Requester's own engagement wake (this company is the requester, not the provider) IS allowed on the ChatGPT plan.
+    // 2c. Requester's own engagement wake (this company is the requester, not the provider) IS allowed on the ChatGPT plan,
+    //     and a provider-engagement "chased" notice arriving while that live ChatGPT-plan run is open must NOT steer into it!
     const [ownReq] = await c.db
       .insert(engagements)
       .values({ requesterCompanyId: c.company.id, providerCompanyId: clientCo.id, title: "Help us", scope: "Design", status: "accepted" })
@@ -179,8 +183,26 @@ describe("ChatGPT plan scheduling & isolation (BOS-4886)", () => {
     await c.scheduler.tick();
     expect(c.starts()).toHaveLength(1);
     expect(c.starts()[0]).toMatchObject({ agentId: c.ceo.id, fundingSourceId: c.plan.id, planAuth: "chatgpt" });
-    await c.db.update(runs).set({ endedAt: new Date() });
+    const liveRunId = c.starts()[0]!.runId;
     c.sent.length = 0;
+    const chaseRes = await c.scheduler.notify(c.ceo.id, {
+      reason: "chased",
+      priority: 3,
+      note: `The engagement "Client work" (${eng!.id}) is holding up the requesting company's work.`,
+    });
+    expect(chaseRes.status).not.toBe("steered");
+    expect(c.sent.filter((m) => m.type === "run.message")).toEqual([]);
+    await c.db.update(runs).set({ endedAt: new Date() }).where(eq(runs.id, liveRunId));
+    c.sent.length = 0;
+
+    // 2d. Resuming an interrupted ticketless provider-engagement run must also stay forbidden on the ChatGPT plan.
+    await c.db.delete(wakes);
+    const [origRun] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, fundingSourceId: c.apiKey.id, outcome: "interrupted", endedAt: new Date() }).returning();
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: "engagement", note: `Engagement ${eng!.id}\nnew message from Client Co`, status: "launched", runId: origRun!.id });
+    const [resumeEngWake] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: "resume", note: "Continue previous run", resumeRunId: origRun!.id }).returning();
+    await c.scheduler.tick();
+    expect(c.starts()).toEqual([]);
+    expect((await c.db.select().from(wakes).where(eq(wakes.id, resumeEngWake!.id)))[0]!.statusReason).toBe(CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT);
 
     // 3. Portal feedback wake (and mixed CEO batch containing a portal feedback item).
     await c.db.delete(wakes);

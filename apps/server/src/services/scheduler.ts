@@ -541,15 +541,20 @@ export function schedulerService(
     (w.reason === FEEDBACK_NOTE_REASON && /\(via portal\)/.test(w.note ?? "")) ||
     !!w.batchItems?.some((item) => item.reason === FEEDBACK_NOTE_REASON && /\(via portal\)/.test(item.note ?? ""));
   /**
-   * BOS-4886: shared criterion-3 check used in both chooseFunding() and launch(). Forbids using the owner's ChatGPT plan
-   * for (1) any ticket belonging to an engagement, (2) any direct or CEO-batched "engagement" (or engagement "chased") wake
-   * where this company is the provider (a requester's own engagement wake is allowed), and (3) any portal feedback wake.
+   * BOS-4886: shared criterion-3 check used in chooseFunding(), launch() and notify() steer-gating. Forbids using the
+   * owner's ChatGPT plan for (1) any ticket belonging to an engagement (direct, multi-ticket note, review list, or CEO
+   * batch item), (2) any direct or CEO-batched "engagement", engagement "chased", or "idle engagements" wake where this
+   * company is the provider (a requester's own engagement wake is allowed), (3) any portal feedback wake, and (4) any
+   * resumed wake whose interrupted run or original wake falls under (1)-(3).
    */
   async function chatgptPlanForbidForWake(
-    w: Pick<typeof wakes.$inferSelect, "companyId" | "ticketId" | "reason" | "note" | "batchItems">,
+    w: Pick<typeof wakes.$inferSelect, "companyId" | "ticketId" | "reason" | "note" | "batchItems"> & { resumeRunId?: string | null },
     extraTicketIds: string[] = [],
-  ) {
-    const ticketIds = [...new Set([...(w.ticketId ? [w.ticketId] : []), ...(w.reason === REVIEW_REASON ? reviewTicketsOf(w.note) : wakeTicketIds(w)), ...extraTicketIds])];
+    depth = 0,
+  ): Promise<ReturnType<typeof chatgptPlanForbidsWork>> {
+    const noteTicketIds = w.reason === REVIEW_REASON ? reviewTicketsOf(w.note) : [...new Set(w.note?.match(NOTE_TICKET_IDS) ?? [])];
+    const batchTicketIds = (w.batchItems ?? []).flatMap((item) => [...(item.ticketId ? [item.ticketId] : []), ...(item.note?.match(NOTE_TICKET_IDS) ?? [])]);
+    const ticketIds = [...new Set([...(w.ticketId ? [w.ticketId] : []), ...noteTicketIds, ...batchTicketIds, ...extraTicketIds])];
     let providerEngagementId: string | null = null;
     if (ticketIds.length) {
       const [eng] = await db
@@ -569,8 +574,12 @@ export function schedulerService(
           if (m) engIds.push(m[1]!);
           else unknownEngagement = true;
         } else if (entry.reason === "chased") {
-          const m = /^The engagement .+ \(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/i.exec(entry.note);
+          const m = /^The engagement [\s\S]+? \(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/i.exec(entry.note);
           if (m) engIds.push(m[1]!);
+        } else if (entry.reason === IDLE_ENGAGEMENTS_REASON) {
+          const found = [...entry.note.matchAll(/\(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12});/gi)].map((x) => x[1]!);
+          if (found.length) engIds.push(...found);
+          else unknownEngagement = true;
         }
       }
       if (engIds.length) {
@@ -583,7 +592,16 @@ export function schedulerService(
       }
       if (!providerEngagementId && unknownEngagement) providerEngagementId = "unknown";
     }
-    return chatgptPlanForbidsWork({ engagementId: providerEngagementId, isPortalFeedback: isPortalFeedbackWake(w) });
+    const direct = chatgptPlanForbidsWork({ engagementId: providerEngagementId, isPortalFeedback: isPortalFeedbackWake(w) });
+    if (direct.forbidden || !w.resumeRunId || depth >= 5) return direct;
+    const [prevRun] = await db.select({ engagementId: runs.engagementId }).from(runs).where(eq(runs.id, w.resumeRunId)).limit(1);
+    if (prevRun?.engagementId) return chatgptPlanForbidsWork({ engagementId: prevRun.engagementId, isPortalFeedback: false });
+    const [prevWake] = await db
+      .select({ companyId: wakes.companyId, ticketId: wakes.ticketId, reason: wakes.reason, note: wakes.note, batchItems: wakes.batchItems, resumeRunId: wakes.resumeRunId })
+      .from(wakes)
+      .where(eq(wakes.runId, w.resumeRunId))
+      .limit(1);
+    return prevWake ? chatgptPlanForbidForWake(prevWake, [], depth + 1) : direct;
   }
   /** BOS-4886: can a ChatGPT plan run start on the company's runner (signed in for this account, and runner supports planAuth)? */
   async function companyChatgptReady(companyId: string, sourceId: string): Promise<boolean> {
@@ -2352,14 +2370,25 @@ export function schedulerService(
         const [who] = ticketId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, agentId)) : [];
         const hasCheckout = ticketId && who?.role !== "ceo" ? sql`not exists (select 1 from ${wakes} where ${wakes.runId} = ${runs.id} and ${wakes.ticketId} is null and ${wakes.reason} <> ${REVIEW_REASON})` : undefined;
         const [live] = await db
-          .select({ id: runs.id })
+          .select({ id: runs.id, companyId: runs.companyId, fundingSourceId: runs.fundingSourceId })
           .from(runs)
           // BOS-1082: a reply run and a watch run name the ticket but have no checkout of it, so work is never steered into them.
           // BOS-4583: a run already stopping (cancelRequestedAt set) takes no steer; the wake queues instead.
           .where(and(eq(runs.agentId, agentId), isNull(runs.endedAt), isNull(runs.cancelRequestedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), ticketId ? or(isNull(runs.origin), ne(runs.origin, WATCH_REASON)) : undefined, ticketId ? eq(runs.ticketId, ticketId) : isNull(runs.ticketId), hasCheckout, input.causedByRunId ? ne(runs.id, input.causedByRunId) : undefined))
           .orderBy(desc(runs.startedAt))
           .limit(1);
-        if (live) return this.wake({ ...input, agentId, steerRunId: live.id });
+        if (live) {
+          // BOS-4886: never steer provider engagement or portal work into a live run funded by the ChatGPT plan.
+          let steerBlockedByPlan = false;
+          if (live.fundingSourceId) {
+            const [liveSrc] = await db.select({ kind: fundingSources.kind, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, live.fundingSourceId));
+            if (isChatgptPlan(liveSrc)) {
+              const forbid = await chatgptPlanForbidForWake({ companyId: live.companyId, ticketId, reason: input.reason, note, batchItems: null, resumeRunId: input.resumeRunId ?? null });
+              steerBlockedByPlan = forbid.forbidden;
+            }
+          }
+          if (!steerBlockedByPlan) return this.wake({ ...input, agentId, steerRunId: live.id });
+        }
       }
       // How long a reason waits for more of itself; 0 still joins a wake that is already waiting.
       // An urgent ticket's note takes no wait at all (BOS-253): no batch window and no quiet hours.
