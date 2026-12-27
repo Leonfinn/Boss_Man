@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, asc, eq, sql } from "drizzle-orm";
@@ -70,7 +71,7 @@ function fakeGitea() {
 // held in pin.branch; workspace.covers answers pin.covers. The pins the pushes carried are kept in pin.pins.
 // checks: the project's check answers each workspace.verify by the commit asked for (a failure for one listed in failing);
 // old: the runner is from before "verify-commit"; during: what happens while the check runs.
-type PinRunner = { branch: string; covers: boolean; pins: Array<string | undefined>; ignores?: boolean; checks?: { failing: string[]; old?: boolean; during?: () => Promise<unknown> } };
+type PinRunner = { branch: string; covers: boolean; pins: Array<string | undefined>; ignores?: boolean; checks?: { failing: string[]; old?: boolean; during?: () => Promise<unknown>; run?: (command: string) => boolean } };
 
 async function setup(opts: { token?: boolean; pin?: PinRunner } = {}) {
   const gitea = fakeGitea();
@@ -103,7 +104,7 @@ async function setup(opts: { token?: boolean; pin?: PinRunner } = {}) {
     }
     if (c.type === "workspace.verify") {
       const commit = c.commit ?? opts.pin!.branch;
-      const ok = !opts.pin!.checks!.failing.includes(commit);
+      const ok = opts.pin!.checks!.run ? opts.pin!.checks!.run(c.command) : !opts.pin!.checks!.failing.includes(commit);
       void Promise.resolve(opts.pin!.checks!.during?.()).then(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { ok, exitCode: ok ? 0 : 1, timedOut: false, output: ok ? "passed" : "1 test failed", ms: 1, fenced: true, commit } }));
     }
     if (c.type === "workspace.covers") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { covers: opts.pin?.covers ?? false, reason: "", newCommits: opts.pin?.covers ? 0 : 1, handMerges: 0 } }));
@@ -237,8 +238,30 @@ describe("the pull-request push is pinned to the reviewed head (BOS-1413 follow-
     expect((await c.approve()).json()).toMatchObject({ outcome: "merged" });
     const asks = c.sent.filter((x) => x.type === "workspace.verify");
     // The two share one clock, so they get the time both had.
-    expect(asks).toEqual([expect.objectContaining({ command: "export BOSSMAN_FULL_CHECK_NEXT=1; pnpm install && pnpm typecheck && pnpm test:e2e", timeoutMs: 2 * VERIFY_TIMEOUT_MS })]);
+    expect(asks).toEqual([expect.objectContaining({ command: "(export BOSSMAN_FULL_CHECK_NEXT=1; pnpm install && pnpm typecheck\n) && (pnpm test:e2e\n)", timeoutMs: 2 * VERIFY_TIMEOUT_MS })]);
     expect(await c.db.select({ sha: checkResults.sha, kind: checkResults.kind, passed: checkResults.passed }).from(checkResults).where(eq(checkResults.ticketId, c.ticket.id))).toEqual([{ sha: REVIEWED, kind: "deep_verify", passed: true }]);
+  });
+
+  // BOS-4700: joining the two commands must keep the same verdict as running them separately, even with `;`, `||`, `#` or `exit`.
+  it("runs the joined project and deeper checks in subshells so neither alters the other's verdict", async () => {
+    const run = (command: string) => spawnSync("sh", ["-c", command], { stdio: "ignore" }).status === 0;
+    const { c } = await withChecks({ branch: REVIEWED, covers: false, pins: [], checks: { failing: [], run } });
+    await c.db.update(tickets).set({ risk: "high" }).where(eq(tickets.id, c.ticket.id));
+    for (const [verifyCommand, deepVerifyCommand] of [
+      ["false", "echo build; echo e2e"],
+      ["false", "true || echo never"],
+      ["true # unit tests", "false"],
+      ["test -f no-such-file || exit 0", "false"],
+    ]) {
+      await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand, deepVerifyCommand });
+      await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, c.ticket.id));
+      expect((await c.approve()).json()).toMatchObject({ outcome: "verify_failed" });
+    }
+    expect(c.gitea.calls.some((x) => x.method === "POST")).toBe(false);
+    // A trailing semicolon in the project check must not cause a syntax error before `&&`.
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { verifyCommand: "true;", deepVerifyCommand: "true" });
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, c.ticket.id));
+    expect((await c.approve()).json()).toMatchObject({ outcome: "merged" });
   });
 
   it("checks the commit main was merged into too, before it gets a pull request", async () => {

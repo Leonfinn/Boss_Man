@@ -381,7 +381,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const fullNext = needsDeep && !!deepVerifyCommand && !!verifyCommand && deepVerifyCommand !== verifyCommand;
   const project = verifyCommand && fullNext ? `export ${FULL_CHECK_NEXT}=1; ${verifyCommand}` : verifyCommand;
   // BOS-1365: the server queue runs both checks as ONE job (project check, then deep check), so no merge lands between them.
-  const combinedCommand = fullNext ? `${project} && ${deepVerifyCommand}` : null;
+  // BOS-4700: a pull-request landing used to run the two separately; grouping each in a subshell (newline before `)`) stops
+  // `;`, `||`, `#` or `exit` in one command from changing what the other means or swallowing a failure.
+  const combinedCommand = fullNext ? (landing === "pull_request" ? `(${project}\n) && (${deepVerifyCommand}\n)` : `${project} && ${deepVerifyCommand}`) : null;
   const combinedName = fullNext ? `${verifyCommand} && ${deepVerifyCommand}` : null;
   const named = (command: string) => (combinedCommand && command === combinedCommand ? combinedName! : command === project && verifyCommand ? verifyCommand : command);
   const checks = opts?.skipChecks ? [] : [project, needsDeep ? deepVerifyCommand : null].filter((c): c is string => !!c);

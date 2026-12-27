@@ -287,7 +287,7 @@ describe("a merge check that runs long", () => {
     await vi.waitFor(async () => expect((await c.row(t.id)).systemState).toBe("done"));
     const commands = c.sent.filter((x) => x.type === "workspace.verify").map((x) => (x as { command: string }).command);
     // The project check is told the deep check follows, so it can skip what that repeats (BOS-665).
-    expect(commands).toEqual(["export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test && pnpm test:e2e"]);
+    expect(commands).toEqual(["(export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test\n) && (pnpm test:e2e\n)"]);
     expect(c.sent.filter((x) => x.type === "workspace.push")).toHaveLength(1);
   });
 
@@ -300,7 +300,7 @@ describe("a merge check that runs long", () => {
     await (await c.mcp(c.senior.id)).callTool({ name: "review", arguments: { action: "submit", ticketId: t.id, verdict: "approved" } });
     await vi.waitFor(async () => expect((await c.row(t.id)).systemState).toBe("in_progress"));
     // One command: `&&` keeps the deep check from starting once the cheap one failed. The agent is told the two commands as the project has them.
-    expect(c.sent.filter((x) => x.type === "workspace.verify").map((x) => (x as { command: string }).command)).toEqual(["export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test && pnpm test:e2e"]);
+    expect(c.sent.filter((x) => x.type === "workspace.verify").map((x) => (x as { command: string }).command)).toEqual(["(export BOSSMAN_FULL_CHECK_NEXT=1; pnpm test\n) && (pnpm test:e2e\n)"]);
     const notes = (await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).map((w) => JSON.stringify(w));
     expect(notes.some((n) => n.includes("the check `pnpm test && pnpm test:e2e` exited with code 1"))).toBe(true);
     expect(notes.some((n) => n.includes("BOSSMAN_FULL_CHECK_NEXT"))).toBe(false);
