@@ -163,6 +163,8 @@ Not sure which roles you need, or what the model and thinking settings mean for 
 
 The **Model** list starts with **Default**, which uses the agent program's own default. Below that are the models the runner reports for that agent program, and the models your API key offers. Choose **Other…** to type a model name yourself. If the list is empty, choose **Refresh models**.
 
+**A cheaper model for runs that only look.** Boss Man starts some runs by itself, such as a scheduled re-check, and many of them only read what is going on and reply. From 0.1.0-beta.8, you can choose a cheaper model for each kind of these: open **Settings → Team and CEO** and find **A cheaper model for look-only wakes**. The table shows how many runs of each kind there were in the last 7 days and what they cost. It is off until you choose a model. If a cheaper run on a ticket does real work, the next run on that ticket goes back to the agent's own model.
+
 ## Choose a thinking level
 
 **Thinking** sets how hard the model thinks before it answers: Default, Low, Medium, High, Extra high or Max. Not every model offers every level. A level the model does not offer is left at the model's default.
