@@ -314,9 +314,14 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           const now = await this.diff(ticketId).catch((err: Error) => {
             throw new RunnerGone(`The runner couldn't say whether the merge had reached ${defaultBranch} (${err.message}).`);
           });
-          if (now.mergedInto?.commit && (now.mergedInto.commit === prep.commit || (carryOn && !now.files.length))) {
-            const commit = now.mergedInto.commit;
-            return await whilePushing(async () => ({ status: "merged" as const, commit, checked: { sha: commit, tree: prep.tree, ms: 0 }, ...(prep.renamed ? { renamed: prep.renamed } : {}) }));
+          if (now.mergedInto?.commit === prep.commit) {
+            return await whilePushing(async () => ({ status: "merged" as const, commit: prep.commit, checked: { sha: prep.commit, tree: prep.tree, ms: 0 }, ...(prep.renamed ? { renamed: prep.renamed } : {}) }));
+          }
+          // BOS-4596: any other landed commit (e.g. a carried push whose answer was lost, or a branch head moved onto main
+          // while the runner was away) is not the checked commit. Hand back to land() via RunnerGone so recordLanded
+          // compares the reviewed head and records a real landing without claiming its tree passed checks.
+          if (now.mergedInto?.commit && !now.files.length) {
+            throw new RunnerGone(`The branch appears to have landed on ${defaultBranch} at a different commit (${now.mergedInto.commit.slice(0, 12)}) while the runner was away.`);
           }
         }
         await heldBeforePush();
