@@ -198,6 +198,8 @@ The `bossman-`, `rebuild-` and `daily-` files together stay under 35 GiB: when t
 
 To change the numbers, set `BOSSMAN_BACKUP_KEEP` (14) or `BOSSMAN_BACKUP_MAX_GB` (35, or `off`) in `.env`. If you keep more files, raise the size too. With the host deployer you get an alert if the backups go over the size you set, or if they take over half of it and grow by more than 20% in 7 days.
 
+If you signed in with ChatGPT on a card in **Settings → Funding**, that sign-in is in none of these files. It is kept only on the runner, in the `chatgpt` folder of each company's `runner-data`. A backup you make of the whole machine does include it: leave that folder out if your tool can, and encrypt a copy that leaves the machine. On a new machine, sign in again on the card.
+
 ## Check a backup restores
 
 ```sh Run on the Linux machine, as root

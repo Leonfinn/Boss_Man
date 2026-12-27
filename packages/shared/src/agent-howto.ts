@@ -31,6 +31,13 @@ export const HOW_TO_WAIT =
   "Unfinished work that only waits is Blocked, never In progress. Finished work goes to review and stays there, even while it waits on another ticket.";
 
 /**
+ * Record a check failure whose proven cause is not the ticket's own change (a flaky test or a machine fault), so a later
+ * failure with the same signature shows the cause and fix on its bounce message (BOS-3671, BOS-4708).
+ */
+export const WHEN_TO_RECORD_FAILURE =
+  "When a check failure has a proven cause that is not the ticket's own change (a flaky test or a machine fault), record the cause and fix with tickets record_failure, so a later check that fails the same way shows a \"Seen before\" line with them on its bounce message.";
+
+/**
  * How to run your check. Before review: the project's typecheck and the tests you added or changed, by path. During the work:
  * request_check. At the end: the move to review, which queues the check itself. The script by hand only when request_check fails.
  */
@@ -39,4 +46,5 @@ export const HOW_TO_RUN_CHECK =
   "For a check in the middle of the work, commit and call request_check: the runner runs it outside your session and wakes you with the result. " +
   "When your code is finished, move the ticket to review: Boss Man queues the quick check itself, holds the ticket as \"Being checked\", opens the reviews on a pass and sends it back with the failing step on a failure. " +
   "Do not also request a check, poll, start a background loop or run the check script by hand, and do not wait in In progress; run the script yourself only if request_check is missing or the request fails. " +
-  "Say in your note what you ran and what passed.";
+  "Say in your note what you ran and what passed. " +
+  WHEN_TO_RECORD_FAILURE;
