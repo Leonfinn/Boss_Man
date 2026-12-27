@@ -98,12 +98,21 @@ const friendly = (p: string) => FRIENDLY.find(([re]) => re.test(p))?.[1] ?? p;
 
 const HEREDOC_START = /<<-?\s*(['"]?)(\w+)\1/y;
 
+/** POSIX shell token delimiters (ASCII blanks and metacharacters) after which an unquoted `#` starts a comment. */
+function isWordBoundary(c: string): boolean {
+  return c === " " || c === "\t" || c === "\n" || c === ";" || c === "&" || c === "|" || c === "(" || c === ")" || c === "<" || c === ">";
+}
+
 /** Splits on ; && || | and newlines outside quotes, leaving out heredoc bodies (text fed to a program, not commands). shortcut: no escapes or subshells; commands that use $( ) or backticks are flagged unknown instead. */
-function segments(command: string): string[] {
+function segments(command: string, legacy = false): string[] {
   const out: string[] = [];
   let cur = "";
   let quote = "";
   let comment = false;
+  let wordStart = true;
+  let paramDepth = 0;
+  // Track whether each open `(` is a `$(` command substitution (whose closing `)` is part of a word, not a token boundary) or a subshell/arithmetic `(`.
+  const parens: Array<"$" | "("> = [];
   const heredocs: string[] = [];
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
@@ -115,29 +124,40 @@ function segments(command: string): string[] {
     if (comment) comment = false;
     // A backslash outside single quotes escapes the next character: \" stays inside the quote, \; is not a separator, and \ at the end of a line joins it to the next with nothing between (BOS-752, BOS-4783).
     if (c === "\\" && quote !== "'" && i + 1 < command.length) {
-      cur += command[i + 1] === "\n" ? "" : c + command[i + 1];
+      if (command[i + 1] === "\n") {
+        // Line continuation is removed before tokenising, so wordStart is unchanged.
+        cur += legacy ? " " : "";
+      } else {
+        cur += c + command[i + 1];
+        wordStart = false;
+      }
       i++;
       continue;
     }
     if (quote) {
       if (c === quote) quote = "";
-    } else if (c === "'" || c === '"') quote = c;
-    else if (c === "#" && (cur === "" || /[\s(]/.test(cur[cur.length - 1]!))) {
+      wordStart = false;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      wordStart = false;
+    } else if (!legacy && c === "#" && wordStart && paramDepth === 0) {
       comment = true;
-    }
-    else if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<") {
+    } else if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<") {
       HEREDOC_START.lastIndex = i;
       const m = HEREDOC_START.exec(command);
       if (m) {
         heredocs.push(m[2]!);
         cur += m[0];
         i += m[0].length - 1;
+        wordStart = false;
         continue;
       }
+      wordStart = true;
     } else if (c === ";" || c === "|" || c === "\n" || (c === "&" && (command[i + 1] === "&" || (command[i - 1] !== ">" && command[i + 1] !== ">")))) {
       if ((c === "&" && command[i + 1] === "&") || (c === "|" && command[i + 1] === "|")) i++;
       out.push(cur);
       cur = "";
+      wordStart = true;
       // Skip each heredoc's body, up to its closing word on a line of its own.
       if (c === "\n") {
         for (const end of heredocs.splice(0)) {
@@ -158,6 +178,23 @@ function segments(command: string): string[] {
         }
       }
       continue;
+    } else if (c === "$" && command[i + 1] === "(") {
+      parens.push("$");
+      cur += "$(";
+      i++;
+      wordStart = true;
+      continue;
+    } else {
+      if (c === "$" && command[i + 1] === "{") paramDepth++;
+      else if (c === "}" && paramDepth > 0) paramDepth--;
+      else if (c === "(") parens.push("(");
+      else if (c === ")") {
+        const opened = parens.pop();
+        wordStart = opened !== "$";
+        cur += c;
+        continue;
+      }
+      wordStart = isWordBoundary(c);
     }
     cur += c;
   }
@@ -613,11 +650,7 @@ function plainPaths(s: string): string {
  * path elsewhere in the command all count. Plain removes of other paths are untouched. Shortcut: a symlink in /tmp
  * that points at a reserved entry isn't followed, and a bare name is judged only after a `cd /tmp` (cwd is unknown).
  */
-export function removesReservedTmpEntry(command: string): boolean {
-  // Every REMOVER word holds one of these, and reading the segments only joins \<newline> continuations and drops quotes and backslashes from inside a word:
-  // without one there is nothing to split up (BOS-4780, BOS-4783). Keep in step with REMOVER.
-  if (!/rm|unlink|remove/.test(command.replace(/\\\n|["'\\]/g, ""))) return false;
-  const segs = segments(command).map(plainPaths);
+function removesReservedInSegments(segs: string[]): boolean {
   const cdTmp = segs.some((s) => CD_TMP.test(s));
   const reservedNamed = (s: string) => [...s.matchAll(TMP_CHILD)].some((m) => mayBeReservedName(m[1] ?? ""));
   const mentionsReserved = segs.some(reservedNamed);
@@ -628,6 +661,16 @@ export function removesReservedTmpEntry(command: string): boolean {
     if (mentionsReserved && (/\bxargs\b/.test(s) || /[$`]/.test(s.replace(/\$\{?TMPDIR\}?/g, "")))) return true;
   }
   return false;
+}
+
+export function removesReservedTmpEntry(command: string): boolean {
+  // Every REMOVER word holds one of these, and reading the segments only joins \<newline> continuations and drops quotes and backslashes from inside a word:
+  // without one there is nothing to split up (BOS-4780, BOS-4783). Keep in step with REMOVER.
+  if (!/rm|unlink|remove/.test(command.replace(/\\\n|["'\\]/g, ""))) return false;
+  if (removesReservedInSegments(segments(command).map(plainPaths))) return true;
+  // Also judge the spaced reading (no comment tracking, \<newline> as space) when the command has a backslash or #,
+  // so no quoted $( ) comment or edge-case comment boundary can hide a delete that main already caught (BOS-4783).
+  return (command.includes("\\") || command.includes("#")) && removesReservedInSegments(segments(command, true).map(plainPaths));
 }
 
 /**

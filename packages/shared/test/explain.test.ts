@@ -407,14 +407,74 @@ describe("removesReservedTmpEntry (BOS-1948)", () => {
       "echo hi;# x\\\nrm /tmp/bossman-check-all.slot.1",
       "# cat <<EOF\nrm /tmp/bossman-check-all.slot.1",
       "echo a\\\\\nrm /tmp/bossman-check-all.slot.1",
+      "(true)# c\\\nrm /tmp/bossman-check-all.slot.1",
+      "((1))# x\\\nrm /tmp/bossman-check-all.slot.1",
+      "(echo a)# x\\\nrm /tmp/bossman-check-all.slot.1",
+      "case x in x)# c\\\nrm /tmp/bossman-x;; esac",
     ]) {
       expect(removes(c), c).toBe(true);
+      expect(evaluatePermission({ title: c, kind: "execute", rawInput: { command: c } }, []).outcome, c).toBe("ceo");
       expect(explainCommand(c).effect, c).toBe("deletes");
+    }
+    // Comments inside double-quoted $( ) still route reserved deletes to the CEO via the legacy reading (including cd /tmp).
+    for (const c of [
+      'echo "$(# x\\\nrm /tmp/bossman-check-all.slot.1)"',
+      'echo "$(echo a # x\\\nrm /tmp/bossman-check-all.slot.1)"',
+      'cd /tmp\necho "$(# x\\\nrm bossman-x)"',
+    ]) {
+      expect(removes(c), c).toBe(true);
+      expect(evaluatePermission({ title: c, kind: "execute", rawInput: { command: c } }, []).outcome, c).toBe("ceo");
     }
     expect(explainCommand("r\\\nm /tmp/bossman-check-all.slot.1")).toMatchObject({
       effect: "deletes",
       summary: "Deletes files (/tmp/bossman-check-all.slot.1).",
     });
+  });
+
+  it("only starts comments at unescaped POSIX word boundaries, never after escaped chars, NBSP, $( ) or inside ${ } (BOS-4783)", () => {
+    const deleteOutcome = evaluatePermission({ title: "rm -rf /home/x", kind: "execute", rawInput: { command: "rm -rf /home/x" } }, []).outcome;
+    for (const c of [
+      "echo a\\ #; rm -rf /home/x",
+      "echo a\\(#; rm -rf /home/x",
+      "echo $(echo hi)#; rm -rf /home/x",
+      "echo ${x:- #}; rm -rf /home/x",
+    ]) {
+      expect(explainCommand(c).effect, c).toBe("deletes");
+      expect(evaluatePermission({ title: c, kind: "execute", rawInput: { command: c } }, []).outcome, c).toBe(deleteOutcome);
+    }
+    expect(explainCommand("echo $(echo hi)#; rm /etc/passwd").effect).toBe("deletes");
+    // Escaped space or NBSP before # must not swallow an opening quote and turn a quoted <<EOF into a heredoc.
+    for (const c of [
+      'echo \\ # "\n<<EOF\n"\nrm /tmp/bossman-check-all.slot.1',
+      'echo a\u00a0# "\n<<EOF\n"\nrm /tmp/bossman-check-all.slot.1',
+    ]) {
+      expect(removes(c), c).toBe(true);
+      expect(evaluatePermission({ title: c, kind: "execute", rawInput: { command: c } }, []).outcome, c).toBe("ceo");
+    }
+    for (const c of [
+      'echo \\ # "\n<<EOF\n"\ntouch /srv/example',
+      "echo \\ #; touch /srv/example",
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(explainCommand(c).effect, c).toBe("changes");
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
+    }
+  });
+
+  it("stays linear on a long command full of # characters (BOS-4783)", () => {
+    const measureCpuMs = (command: string) => {
+      let best = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const start = process.cpuUsage();
+        evaluatePermission({ title: command, kind: "execute", rawInput: { command } }, []);
+        const used = process.cpuUsage(start);
+        best = Math.min(best, (used.user + used.system) / 1000);
+      }
+      return best;
+    };
+    const baseline = measureCpuMs("aa".repeat(100_000));
+    const withHashes = measureCpuMs("a#".repeat(100_000));
+    expect(withHashes, `withHashes=${Math.round(withHashes)}ms vs baseline=${Math.round(baseline)}ms`).toBeLessThan(Math.max(baseline * 5, 50));
   });
 });
 
