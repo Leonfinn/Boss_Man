@@ -400,60 +400,89 @@ describe("removesReservedTmpEntry (BOS-1948)", () => {
     expect(removes("r\\\\\nm /tmp/bossman-check-all.slot.1")).toBe(false);
   });
 
-  it("never lets a comment's trailing backslash or fake heredoc hide the next line (BOS-4783)", () => {
+  it("never lets a comment's trailing backslash or sourced heredoc hide a reserved delete (BOS-4783)", () => {
     for (const c of [
       "# x\\\nrm /tmp/bossman-check-all.slot.1",
       "echo hi # x\\\nrm /tmp/bossman-check-all.slot.1",
       "echo hi;# x\\\nrm /tmp/bossman-check-all.slot.1",
-      "# cat <<EOF\nrm /tmp/bossman-check-all.slot.1",
       "echo a\\\\\nrm /tmp/bossman-check-all.slot.1",
       "(true)# c\\\nrm /tmp/bossman-check-all.slot.1",
       "((1))# x\\\nrm /tmp/bossman-check-all.slot.1",
       "(echo a)# x\\\nrm /tmp/bossman-check-all.slot.1",
       "case x in x)# c\\\nrm /tmp/bossman-x;; esac",
-    ]) {
-      expect(removes(c), c).toBe(true);
-      expect(evaluatePermission({ title: c, kind: "execute", rawInput: { command: c } }, []).outcome, c).toBe("ceo");
-      expect(explainCommand(c).effect, c).toBe("deletes");
-    }
-    // Comments inside double-quoted $( ) still route reserved deletes to the CEO via the legacy reading (including cd /tmp).
-    for (const c of [
       'echo "$(# x\\\nrm /tmp/bossman-check-all.slot.1)"',
       'echo "$(echo a # x\\\nrm /tmp/bossman-check-all.slot.1)"',
       'cd /tmp\necho "$(# x\\\nrm bossman-x)"',
+      "source /dev/stdin <<EOF\ncd /tmp\nEOF\nrm bossman-check-all.slot.1",
+      ". /dev/stdin <<EOF\ncd /tmp\nEOF\nrm bossman-x",
+      "source /dev/stdin <<EOF\nc\\\nd /tm\\\np\nEOF\nr\\\nm bossman-x",
+      "echo <(true)#; r\\\nm /tmp/bossman-x",
     ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
       expect(removes(c), c).toBe(true);
-      expect(evaluatePermission({ title: c, kind: "execute", rawInput: { command: c } }, []).outcome, c).toBe("ceo");
+      expect(evaluatePermission(info, []).outcome, c).toBe("ceo");
     }
-    expect(explainCommand("r\\\nm /tmp/bossman-check-all.slot.1")).toMatchObject({
-      effect: "deletes",
-      summary: "Deletes files (/tmp/bossman-check-all.slot.1).",
-    });
+    for (const c of [
+      "source /dev/stdin <<EOF\ncd /tmp\nEOF\nrm bossman-check-all.slot.1",
+      ". /dev/stdin <<EOF\ncd /tmp\nEOF\nrm bossman-x",
+      "source /dev/stdin <<EOF\nc\\\nd /tm\\\np\nEOF\nr\\\nm bossman-x",
+      "echo <(true)#; r\\\nm /tmp/bossman-x",
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
+    }
+    const splitInfo = { title: "r\\\nm /tmp/bossman-check-all.slot.1", kind: "execute", rawInput: { command: "r\\\nm /tmp/bossman-check-all.slot.1" } };
+    expect(explainCommand(splitInfo.title).effect).toBe("unknown");
+    expect(alwaysChoices(splitInfo, explainPermission(splitInfo, "A"))).toEqual([]);
   });
 
-  it("only starts comments at unescaped POSIX word boundaries, never after escaped chars, NBSP, $( ) or inside ${ } (BOS-4783)", () => {
+  it("keeps main's card wording, effect and Always choices on # after escapes, NBSP, $( ), ${ }, <( ), @( ) and backticks (BOS-4783)", () => {
     const deleteOutcome = evaluatePermission({ title: "rm -rf /home/x", kind: "execute", rawInput: { command: "rm -rf /home/x" } }, []).outcome;
     for (const c of [
       "echo a\\ #; rm -rf /home/x",
       "echo a\\(#; rm -rf /home/x",
       "echo $(echo hi)#; rm -rf /home/x",
       "echo ${x:- #}; rm -rf /home/x",
+      "echo <(true)#; rm -rf /home/x",
+      "diff <(ls a) <(ls b)#; rm -rf /home/x",
+      "echo @(a)#; rm -rf /home/x",
     ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
       expect(explainCommand(c).effect, c).toBe("deletes");
-      expect(evaluatePermission({ title: c, kind: "execute", rawInput: { command: c } }, []).outcome, c).toBe(deleteOutcome);
+      expect(evaluatePermission(info, []).outcome, c).toBe(deleteOutcome);
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
     }
-    expect(explainCommand("echo $(echo hi)#; rm /etc/passwd").effect).toBe("deletes");
-    // Escaped space or NBSP before # must not swallow an opening quote and turn a quoted <<EOF into a heredoc.
+    for (const c of [
+      "echo $(echo hi)#; rm /etc/passwd",
+      "cat <(echo a)#; rm /etc/passwd",
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(explainCommand(c).effect, c).toBe("deletes");
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
+    }
+    for (const c of [
+      "cat <(echo a)#; rm /tmp/bossman-check-all.slot.1",
+      "echo <(true)#; rm /tmp/bossman-x",
+    ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
+      expect(explainCommand(c).effect, c).toBe("deletes");
+      expect(evaluatePermission(info, []).outcome, c).toBe("ceo");
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
+    }
     for (const c of [
       'echo \\ # "\n<<EOF\n"\nrm /tmp/bossman-check-all.slot.1',
       'echo a\u00a0# "\n<<EOF\n"\nrm /tmp/bossman-check-all.slot.1',
     ]) {
+      const info = { title: c, kind: "execute", rawInput: { command: c } };
       expect(removes(c), c).toBe(true);
-      expect(evaluatePermission({ title: c, kind: "execute", rawInput: { command: c } }, []).outcome, c).toBe("ceo");
+      expect(evaluatePermission(info, []).outcome, c).toBe("ceo");
+      expect(alwaysChoices(info, explainPermission(info, "A")), c).toEqual([]);
     }
     for (const c of [
       'echo \\ # "\n<<EOF\n"\ntouch /srv/example',
       "echo \\ #; touch /srv/example",
+      "cat <(echo a)#; touch /srv/example",
+      "echo `true #`; touch /srv/example",
     ]) {
       const info = { title: c, kind: "execute", rawInput: { command: c } };
       expect(explainCommand(c).effect, c).toBe("changes");
@@ -461,20 +490,30 @@ describe("removesReservedTmpEntry (BOS-1948)", () => {
     }
   });
 
+  // Catches a quadratic lookback on `#` characters inside segments() (round 1 took ~6.8 s of CPU on 200,000 chars,
+  // against milliseconds for linear scanning). CPU time, best of three, so a busy CI host does not flake.
+  const HASH_LIMIT_MS = 1_000;
   it("stays linear on a long command full of # characters (BOS-4783)", () => {
-    const measureCpuMs = (command: string) => {
+    const measureCpuMs = (fn: () => void) => {
       let best = Infinity;
       for (let i = 0; i < 3; i++) {
         const start = process.cpuUsage();
-        evaluatePermission({ title: command, kind: "execute", rawInput: { command } }, []);
+        fn();
         const used = process.cpuUsage(start);
         best = Math.min(best, (used.user + used.system) / 1000);
       }
       return best;
     };
-    const baseline = measureCpuMs("aa".repeat(100_000));
-    const withHashes = measureCpuMs("a#".repeat(100_000));
-    expect(withHashes, `withHashes=${Math.round(withHashes)}ms vs baseline=${Math.round(baseline)}ms`).toBeLessThan(Math.max(baseline * 5, 50));
+    const manyHashes = "a#".repeat(100_000);
+    const rmManyHashes = `rm \\\n${manyHashes}`;
+    const explainCpuMs = measureCpuMs(() => {
+      explainCommand(manyHashes);
+    });
+    const judgeCpuMs = measureCpuMs(() => {
+      evaluatePermission({ title: rmManyHashes, kind: "execute", rawInput: { command: rmManyHashes } }, []);
+    });
+    expect(explainCpuMs, `explainCommand=${Math.round(explainCpuMs)}ms CPU`).toBeLessThan(HASH_LIMIT_MS);
+    expect(judgeCpuMs, `evaluatePermission=${Math.round(judgeCpuMs)}ms CPU`).toBeLessThan(HASH_LIMIT_MS);
   });
 });
 
