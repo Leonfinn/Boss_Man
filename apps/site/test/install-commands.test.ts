@@ -126,7 +126,8 @@ describe("install guide commands match the repo docs", () => {
   const docs = docFiles.map((f) => ({ f, lines: docLines(readFileSync(path.join(root, f), "utf8")) }));
 
   it("finds the commands on every built path", () => {
-    for (const p of builtPaths) expect(guideCommands(builtText(p)).length, p).toBeGreaterThan(5);
+    // BOS-4545: the TrueNAS page installs by pasting one file into the Apps screen, so its only command is the keys copy-off.
+    for (const p of builtPaths) expect(guideCommands(builtText(p)).length, p).toBeGreaterThan(p === "install-on-truenas.md" ? 0 : 5);
   });
 
   it("every command on every built path is in docs/35 or docs/00", () => {

@@ -33,8 +33,9 @@ function standIn(mode: AgyMode): string {
   return agyInMode(path.join(dir, "bin"), mode);
 }
 
-async function run(opts: { signedIn: boolean; bin?: string; agentKind?: string; granted?: Record<string, string>; mcpServers?: unknown[]; serverCheckTimeoutMs?: number; prompt?: string; fenced?: boolean; commandCheck?: (bin: string) => Promise<AgyVerdict> }) {
+async function run(opts: { signedIn: boolean; bin?: string; agentKind?: string; granted?: Record<string, string>; mcpServers?: unknown[]; serverCheckTimeoutMs?: number; prompt?: string; fenced?: boolean; commandCheck?: (bin: string) => Promise<AgyVerdict>; programCheck?: boolean }) {
   const events: RunnerEvent[] = [];
+  const logs: string[] = [];
   const level = opts.fenced ? levelFor(probeLandlock().abi).level : "unavailable";
   const agy = new Antigravity({ root: path.join(dir, "antigravity"), binOverride: opts.bin ?? standIn("enforces"), emit: (r) => events.push(r), serverCheckTimeoutMs: opts.serverCheckTimeoutMs, fence: level, commandCheck: opts.commandCheck });
   if (opts.signedIn) {
@@ -49,6 +50,8 @@ async function run(opts: { signedIn: boolean; bin?: string; agentKind?: string; 
     baseEnv: { PATH: process.env.PATH },
     antigravity: agy,
     adapterBins: { claude: FAKE },
+    programCheck: opts.programCheck,
+    log: (l) => logs.push(l),
     resolveEnv: async () => ({ FAKE_AGY_REPORT: reportFile, ...opts.granted }),
     ...(opts.fenced ? { fence: { level, agentsRoot: path.join(dir, "agents"), runTmpRoot: path.join(dir, "run-tmp") } } : {}),
     emit: (e) => {
@@ -63,7 +66,7 @@ async function run(opts: { signedIn: boolean; bin?: string; agentKind?: string; 
   manager.shutdown();
   const lines = existsSync(reportFile) ? readFileSync(reportFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>) : [];
   const end = events.find((e) => e.type === "run.ended") as Extract<RunnerEvent, { type: "run.ended" }>;
-  return { agy, end, lines, events };
+  return { agy, end, lines, events, logs };
 }
 /** The server was told that Google runs are stopped before the run ended, so it holds the work instead of starting it again. */
 const stopToldFirst = (events: RunnerEvent[]) => {
@@ -225,6 +228,12 @@ describe.each(fenceSettings)("what the runner keeps agy itself from, with the fe
     expect(lines.find((l) => l.start)).toEqual({ start: program, error: "EACCES", out: "" });
     // The gate says it on agy's error output, a pipe of its own: it can be read just after the answer that ends the run.
     await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: "runner.log", message: expect.stringMatching(/tried to start "project-program" by itself.*Boss Man skipped it/) })), { timeout: 10_000 });
+  });
+
+  it("passes the start-up check of agent programs, and the log says its logins can be read only when they can: with no fence (BOS-4449)", async () => {
+    const { end, logs } = await run({ signedIn: true, fenced, programCheck: true });
+    expect(end).toMatchObject({ stopReason: "end_turn", error: null });
+    expect(logs.filter((l) => /can read the logins of a Google run's agy program/.test(l))).toHaveLength(fenced ? 0 : 1);
   });
 
   it("starts agy with only its own arguments, and with the run's own bash first on PATH, which knows the tool servers' login names", async () => {

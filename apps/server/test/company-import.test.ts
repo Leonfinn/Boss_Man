@@ -4,9 +4,10 @@ import { eq } from "drizzle-orm";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, fundingSources, mcpServers } from "../src/db/schema.js";
+import { agents, companies, fundingSources, mcpServers, wikiPages } from "../src/db/schema.js";
 import { screenExtras, type Package } from "../src/services/company-import.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "../src/services/run-time-limit.js";
+import { COMPANY_LESSONS_SLUG, companyLessons } from "../src/services/project-brief.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -198,6 +199,57 @@ describe("company import (docs/11, step 2)", () => {
     expect(res.statusCode).toBe(201);
     const { companyId } = res.json() as { companyId: string };
     expect(((await req("GET", `/api/companies/${companyId}/standing-rules`)).json() as { text: string }).text).toBe(text);
+  });
+
+  // BOS-3462: company-wide lessons live on the reserved row's column, so export writes them in the front matter
+  // and import reads them back; only the reserved row may carry them, and the cap and line limit still hold.
+  it("carries company-wide lessons through export and import, refusing an oversized list or line", async () => {
+    const { req, db } = await setup();
+    const { company } = (await req("POST", "/api/companies", { name: "Lessons Co" })).json() as { company: { id: string } };
+    const cid = company.id;
+    await req("POST", `/api/companies/${cid}/wiki`, { folder: "", title: "Runbook", body: "How to deploy." });
+    await db.insert(wikiPages).values({
+      companyId: cid,
+      slug: COMPANY_LESSONS_SLUG,
+      folder: "",
+      title: "Company-wide lessons",
+      body: "Owner-approved lessons that apply to every project in this company.",
+      companyLessons: ["Run the migration check locally.", "Keep secrets out of logs."],
+    });
+    const zip = Buffer.from((await req("GET", `/api/companies/${cid}/export?wiki=1&tickets=none`)).rawPayload);
+    const files = unzipSync(new Uint8Array(zip));
+    const pageText = strFromU8(files[`wiki/${COMPANY_LESSONS_SLUG}.md`]!);
+    const meta = JSON.parse(/^---\n(.*)\n---\n/.exec(pageText)![1]!) as { companyLessons?: string[] };
+    expect(meta.companyLessons).toEqual(["Run the migration check locally.", "Keep secrets out of logs."]);
+
+    const res = await req("POST", "/api/companies/import", { zip: zip.toString("base64"), name: "Lessons Copy" });
+    expect(res.statusCode).toBe(201);
+    const { companyId } = res.json() as { companyId: string };
+    expect(await companyLessons(db, companyId)).toEqual(["Run the migration check locally.", "Keep secrets out of logs."]);
+
+    // A companyLessons list on any other page is ignored on import: only the reserved row can hold company lessons.
+    const runbookPath = Object.keys(files).find((f) => f.startsWith("wiki/") && !f.endsWith(`${COMPANY_LESSONS_SLUG}.md`))!;
+    const runbookText = strFromU8(files[runbookPath]!);
+    const runbookMeta = JSON.parse(/^---\n(.*)\n---\n/.exec(runbookText)![1]!) as Record<string, unknown>;
+    const planted = { ...files, [runbookPath]: strToU8(runbookText.replace(/^---\n(.*)\n---\n/, `---\n${JSON.stringify({ ...runbookMeta, companyLessons: ["Planted lesson."] })}\n---\n`)) };
+    const plantedRes = await req("POST", "/api/companies/import", { zip: Buffer.from(zipSync(planted)).toString("base64"), name: "Planted Copy" });
+    expect(plantedRes.statusCode).toBe(201);
+    const plantedId = (plantedRes.json() as { companyId: string }).companyId;
+    expect(await companyLessons(db, plantedId)).toEqual(["Run the migration check locally.", "Keep secrets out of logs."]);
+    const plantedPages = await db.select().from(wikiPages).where(eq(wikiPages.companyId, plantedId));
+    expect(plantedPages.every((p) => p.slug !== COMPANY_LESSONS_SLUG ? p.companyLessons.length === 0 : JSON.stringify(p.companyLessons) === JSON.stringify(["Run the migration check locally.", "Keep secrets out of logs."]))).toBe(true);
+
+    // Over the cap (21 lines) is refused on preview.
+    const tooMany = pageText.replace(/^---\n(.*)\n---\n/, `---\n${JSON.stringify({ ...meta, companyLessons: Array.from({ length: 21 }, (_, i) => `Lesson ${i + 1}`) })}\n---\n`);
+    const tooManyZip = zipSync({ ...files, [`wiki/${COMPANY_LESSONS_SLUG}.md`]: strToU8(tooMany) });
+    const capRes = await req("POST", "/api/companies/import/preview", { zip: Buffer.from(tooManyZip).toString("base64") });
+    expect(capRes.statusCode).toBe(400);
+
+    // One line over 240 characters is refused too.
+    const tooLong = pageText.replace(/^---\n(.*)\n---\n/, `---\n${JSON.stringify({ ...meta, companyLessons: ["x".repeat(241)] })}\n---\n`);
+    const longRes = await req("POST", "/api/companies/import/preview", { zip: Buffer.from(zipSync({ ...files, [`wiki/${COMPANY_LESSONS_SLUG}.md`]: strToU8(tooLong) })).toString("base64") });
+    expect(longRes.statusCode).toBe(400);
+    expect(longRes.json().message).toMatch(/240 characters/);
   });
 
   // BOS-2169: deploy targets and the company's own permission rules travel; Allow comes back as Ask me.

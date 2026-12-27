@@ -1839,8 +1839,15 @@
     {
       "idx": 281,
       "version": "7",
-      "when": 1798312284232,
-      "tag": "0281_windy_arachne",
+      "when": 1798224488822,
+      "tag": "0281_company_lessons",
+      "breakpoints": true
+    },
+    {
+      "idx": 282,
+      "version": "7",
+      "when": 1798362311075,
+      "tag": "0282_bizarre_vivisector",
       "breakpoints": true
     }
   ]
