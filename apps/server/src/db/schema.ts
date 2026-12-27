@@ -1,7 +1,7 @@
 // Boss Man's v1 data model (docs/02-architecture.md). Every company-owned row carries
 // company_id; cross-company links exist only through engagements.
 import { sql } from "drizzle-orm";
-import { DEFAULT_REVIEW_POLICY, DEFAULT_WATCHDOG, PERMISSION_JUDGE_MODES, FENCE_MODES, type AddonReport, type RetroFinding, type SandboxReport, type ReviewPolicy, type Criterion, type WatchdogSettings, type DeviceMeasures, type TraceBody, PURPOSE_IDS, type PurposeToggles } from "@boss-man/shared";
+import { DEFAULT_REVIEW_POLICY, DEFAULT_WATCHDOG, PERMISSION_JUDGE_MODES, FENCE_MODES, type AddonReport, type ChatgptSaved, type RetroFinding, type SandboxReport, type ReviewPolicy, type Criterion, type WatchdogSettings, type DeviceMeasures, type TraceBody, PURPOSE_IDS, type PurposeToggles } from "@boss-man/shared";
 import {
   type AnyPgColumn,
   bigint,
@@ -288,6 +288,10 @@ export const runners = pgTable("runners", {
   agySigninCheckedAt: timestamp("agy_signin_checked_at", { withTimezone: true }),
   /** BOS-4616: why this runner is not starting Google's agy at all, whatever its sign-in; null while it does. The sign-in state above keeps its last real answer. */
   agyStopReason: text("agy_stop_reason"),
+  /** BOS-4885: what this runner last said about its ChatGPT sign-in; null until it says anything. The login itself is only ever on the runner. */
+  chatgptSignin: jsonb("chatgpt_signin").$type<ChatgptSaved>(),
+  /** BOS-4885: the account the owner signed this runner in for. */
+  chatgptFundingSourceId: uuid("chatgpt_funding_source_id").references((): AnyPgColumn => fundingSources.id, { onDelete: "set null" }),
   createdAt: createdAt(),
 });
 
