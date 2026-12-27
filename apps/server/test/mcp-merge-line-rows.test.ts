@@ -156,7 +156,7 @@ describe("reusedRow", () => {
 
   it("is a repeat unless told otherwise, and says which check answered it (BOS-3710)", () => {
     const live = reusedRow({ ticketId: "t-2", at: queued, detail: { reused: "live" } });
-    expect(live).toMatchObject({ repeats: 1, reason: "Answered by a check of the same code already in line, so it never ran." });
+    expect(live).toMatchObject({ repeats: 1, reason: "Answered by a check of the same code already in the merge queue, so it never ran." });
     expect(reusedRow({ ticketId: "t-2", at: queued, detail: { reused: "passed" } }, 4)).toMatchObject({ repeats: 4 });
     expect(reusedRow({ ticketId: "t-2", at: queued, detail: {} })).toMatchObject({ repeats: 1, reason: null });
   });
